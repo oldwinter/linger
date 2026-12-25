@@ -25,8 +25,53 @@ import { openKitchenHandoffMessages as hm } from "./open-kitchen-handoff.message
 import {
   computeElapsedSeconds,
   formatCompactElapsed,
+  resolveWaitingAnchorIso,
   sanitizeOpenKitchenErrorMessage,
 } from "./takeover-elapsed";
+import type { OpenKitchenSessionView } from "../open-kitchen-types";
+
+/**
+ * Anchors the takeover elapsed timestamp to when `user_taking_over` started
+ * for the current `sessionId`, preventing per-frame `updatedAt` ticks from
+ * resetting the elapsed timer back to `0s`.
+ */
+export function useStableWaitingAnchorIso(
+  session: Pick<
+    OpenKitchenSessionView,
+    "blocker" | "sessionId" | "state" | "updatedAt"
+  >,
+  inheritedTakeoverAnchorIso?: string,
+): string | undefined {
+  const [takeoverAnchor, setTakeoverAnchor] = useState<{
+    readonly iso: string;
+    readonly sessionId: string;
+  } | null>(() => {
+    if (session.state !== "user_taking_over") return null;
+    const initialIso =
+      resolveWaitingAnchorIso(session, inheritedTakeoverAnchorIso) ??
+      new Date().toISOString();
+    return { iso: initialIso, sessionId: session.sessionId };
+  });
+
+  if (session.state === "user_taking_over") {
+    if (!takeoverAnchor || takeoverAnchor.sessionId !== session.sessionId) {
+      const nextIso =
+        resolveWaitingAnchorIso(session, inheritedTakeoverAnchorIso) ??
+        new Date().toISOString();
+      setTakeoverAnchor({ iso: nextIso, sessionId: session.sessionId });
+      return nextIso;
+    }
+    return resolveWaitingAnchorIso(
+      session,
+      inheritedTakeoverAnchorIso ?? takeoverAnchor.iso,
+    );
+  }
+
+  if (takeoverAnchor !== null) {
+    setTakeoverAnchor(null);
+  }
+  return resolveWaitingAnchorIso(session);
+}
 
 const MAX_HANDOFF_NOTE_LENGTH = 240;
 
@@ -282,7 +327,6 @@ export function TakeoverHandoffBar({
           {canSendNote && simple && !noteExpanded ? (
             <Button
               data-testid="open-kitchen-handoff-note-toggle"
-              data-voice-risk="never"
               disabled={resumePending}
               onClick={handleRevealNoteInput}
               size="compact"
@@ -436,7 +480,6 @@ export function OpenKitchenErrorRecoveryCard({
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             <Button
               data-testid="open-kitchen-error-retry"
-              data-voice-risk="never"
               disabled={checking}
               onClick={() => void handleRetry()}
               size="compact"
@@ -448,7 +491,6 @@ export function OpenKitchenErrorRecoveryCard({
             <Button
               data-testid="open-kitchen-error-dismiss"
               data-voice-close=""
-              data-voice-risk="never"
               disabled={checking}
               onClick={onDismiss}
               size="compact"

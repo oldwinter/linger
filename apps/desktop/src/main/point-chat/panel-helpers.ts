@@ -35,7 +35,9 @@ export function applyPointChatAlwaysOnTop(
       win.setAlwaysOnTop?.(true, macLevel);
     } else {
       win.setAlwaysOnTop?.(false);
-      win.setVisibleOnAllWorkspaces?.(false);
+      win.setVisibleOnAllWorkspaces?.(false, {
+        skipTransformProcessType: true,
+      });
     }
   } else {
     win.setMenuBarVisibility?.(false);

@@ -510,7 +510,7 @@ export function SettingsLayout() {
         {isToolsRoute ? (
           <Suspense
             fallback={
-              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 md:px-8 md:py-6">
+              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas px-4 py-4 md:px-8 md:py-6">
                 <SettingsSectionLoading computers={false} />
               </div>
             }
@@ -521,7 +521,7 @@ export function SettingsLayout() {
           /* Positioned so absolute descendants (screen-reader text) clip here instead of
              stretching the window and letting the whole app scroll. */
           <ViewportTag
-            className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
+            className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
             data-testid="settings-content-viewport"
             ref={setViewportEl}
           >

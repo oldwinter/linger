@@ -586,7 +586,7 @@ describe("Human Takeover 10s (#08 light)", () => {
     expect(owned.pausedForTakeover).toBe(false);
     expect(owned.navGeneration).toBeGreaterThan(genBeforeResume);
     expect(h.groupUpdates.at(-1)?.color).toBe("purple");
-    expect(h.groupUpdates.at(-1)?.title).toBe("Linger");
+    expect(h.groupUpdates.at(-1)?.title).toBe("LingerX Assistant");
     expect(broker.status()[0]?.takeover).toBeUndefined();
 
     // CDP commands work again post-resume.
@@ -982,6 +982,9 @@ describe("Human Takeover 10s (#08 light)", () => {
     vi.useFakeTimers();
     const elements = new Map<string, FakeElement>();
     for (const id of [
+      "group-info",
+      "group-title",
+      "group-privacy",
       "status-dot",
       "status-text",
       "status-sub",

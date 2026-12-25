@@ -35,6 +35,7 @@ import { ActionMenu, type MenuSection } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { ProcessIcon } from "./process-icon";
@@ -516,13 +517,17 @@ export function ExpertProcessTree({
             {/* Hover / Focus-Within Row Actions (absolute overlay: zero column shift & zero resting truncation) */}
             <div
               className={cn(
-                "pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-app-surface/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                "pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-app-surface/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
                 confirmingKill && "pointer-events-auto opacity-100",
               )}
             >
               {confirmingKill ? (
                 <>
                   <Button
+                    aria-label={t(a11y.confirmForceKillTarget, {
+                      name: displayLabel,
+                      pid: node.pid,
+                    })}
                     data-testid={`confirm-kill-${node.pid}`}
                     data-voice-risk="never"
                     disabled={busyKey !== null}
@@ -557,8 +562,10 @@ export function ExpertProcessTree({
                 <>
                   {canStopOp ? (
                     <button
-                      aria-label={t(m.expertActionStopTask)}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                      aria-label={t(a11y.stopTaskTarget, {
+                        name: displayLabel,
+                      })}
+                      className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                       data-testid={`stop-op-${node.pid}`}
                       data-voice-risk="never"
                       disabled={busyKey !== null}
@@ -571,7 +578,7 @@ export function ExpertProcessTree({
                           `stop:${node.operationId}`,
                         )
                       }
-                      title={t(m.expertActionStopTask)}
+                      title={t(a11y.stopTaskTarget, { name: displayLabel })}
                       type="button"
                     >
                       <Icon icon={StopCircleIcon} size={13} />
@@ -580,8 +587,11 @@ export function ExpertProcessTree({
                   {canTerminateOrKill ? (
                     <>
                       <button
-                        aria-label={t(m.expertActionTerminate)}
-                        className="inline-flex h-6 cursor-pointer items-center justify-center rounded px-1.5 font-mono text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                        aria-label={t(a11y.terminateProcessTarget, {
+                          name: displayLabel,
+                          pid: node.pid,
+                        })}
+                        className="inline-flex h-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded px-1.5 font-mono text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         data-testid={`terminate-${node.pid}`}
                         data-voice-risk="never"
                         disabled={busyKey !== null}
@@ -595,14 +605,20 @@ export function ExpertProcessTree({
                             `term:${node.pid}`,
                           )
                         }
-                        title={t(m.expertActionTerminate)}
+                        title={t(a11y.terminateProcessTarget, {
+                          name: displayLabel,
+                          pid: node.pid,
+                        })}
                         type="button"
                       >
                         TERM
                       </button>
                       <button
-                        aria-label={t(m.expertActionForceKill)}
-                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--app-status-danger-surface)] hover:text-[var(--app-status-danger-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                        aria-label={t(a11y.forceKillProcessTarget, {
+                          name: displayLabel,
+                          pid: node.pid,
+                        })}
+                        className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--app-status-danger-surface)] hover:text-[var(--app-status-danger-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         data-testid={`force-kill-${node.pid}`}
                         data-voice-risk="never"
                         disabled={busyKey !== null}
@@ -613,7 +629,10 @@ export function ExpertProcessTree({
                             startTimeNs: node.startTimeNs,
                           });
                         }}
-                        title={t(m.expertActionForceKill)}
+                        title={t(a11y.forceKillProcessTarget, {
+                          name: displayLabel,
+                          pid: node.pid,
+                        })}
                         type="button"
                       >
                         <Icon icon={Delete02Icon} size={13} />
@@ -621,14 +640,20 @@ export function ExpertProcessTree({
                     </>
                   ) : null}
                   <button
-                    aria-label={t(m.inspectDetails)}
-                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-label={t(a11y.inspectProcessTarget, {
+                      name: displayLabel,
+                      pid: node.pid,
+                    })}
+                    className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() =>
                       setInspectedRowId((prev) =>
                         prev === row.id ? null : row.id,
                       )
                     }
-                    title={t(m.inspectDetails)}
+                    title={t(a11y.inspectProcessTarget, {
+                      name: displayLabel,
+                      pid: node.pid,
+                    })}
                     type="button"
                   >
                     <Icon icon={InformationCircleIcon} size={13} />
@@ -694,6 +719,10 @@ export function ExpertProcessTree({
 
               <div className="flex items-center gap-1.5">
                 <Button
+                  aria-label={t(a11y.copyPidTarget, {
+                    name: displayLabel,
+                    pid: node.pid,
+                  })}
                   onClick={() => handleCopyPid(node.pid)}
                   size="compact"
                   tone="ghost"

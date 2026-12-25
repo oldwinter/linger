@@ -12,6 +12,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubPersonalProfileDocument } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { truncateUnicode } from "@/lib/unicode-slice";
 
 import { chatMessages } from "./chat.messages";
 
@@ -33,9 +34,7 @@ export function profilePreview(
     .map((text) => text.replace(/\s+/g, " ").trim())
     .find((text) => text.length >= 40);
   if (!paragraph) return undefined;
-  return paragraph.length > 280
-    ? `${paragraph.slice(0, 280).trimEnd()}…`
-    : paragraph;
+  return truncateUnicode(paragraph, 280, "\u2026", { trimEnd: true });
 }
 
 export function useProfileCardContent({

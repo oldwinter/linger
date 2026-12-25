@@ -41,8 +41,11 @@ type RuntimeDiagnostic struct {
 	ExecutionPath  string           `json:"-"`
 	// Local-only effective account identity metadata for cooldown scoping and
 	// wrapper switch detection; never serialized on the wire or logged.
-	AccountKeyHash       string `json:"-"`
-	AccountIdentityKnown bool   `json:"-"`
+	AccountKeyHash         string                                          `json:"-"`
+	AccountIdentityKnown   bool                                            `json:"-"`
+	AntigravityLoginSource localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	AntigravityFileRetry   bool                                            `json:"-"`
+	AntigravityFileLogin   localworkspace.AntigravityFileLogin             `json:"-"`
 	// AccountObservationCached marks a replayed or retained diagnostic that did
 	// not come from a fresh accepted probe in the current refresh cycle, so
 	// callers must not treat it as a fresh identity confirmation or conflict.
@@ -680,25 +683,10 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
-		if outcome.accountIdentityInconclusive {
-			observation.AccountIdentityInconclusive = true
-		} else {
-			email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
-				kind,
-				outcome.accountEmail,
-				outcome.accountKeyHash,
-				outcome.accountIdentityKnown,
-				environment,
-			)
-			if inconclusive {
-				observation.AccountIdentityInconclusive = true
-			} else {
-				observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = email, keyHash, known
-			}
-		}
+		observation.applyReadyIdentity(outcome)
 	} else {
 		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
-		observation.AccountIdentityInconclusive = false
+		observation.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth

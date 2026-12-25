@@ -18,7 +18,9 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -40,6 +42,21 @@ import {
 import { SettingRow, SettingsCard, SettingsSection } from "./settings-ui";
 
 const FOLLOW_DEFAULT_SENTINEL = "__follow_default__";
+
+const QUICK_ACTION_ICON_LABELS: Readonly<
+  Record<DesktopPointChatQuickActionIcon, Message<string>>
+> = {
+  sparkles: a11y.pointChatIconSparkles,
+  list: a11y.pointChatIconList,
+  translate: a11y.pointChatIconTranslate,
+  wrench: a11y.pointChatIconWrench,
+  copy: a11y.pointChatIconCopy,
+  note: a11y.pointChatIconNote,
+  code: a11y.pointChatIconCode,
+  search: a11y.pointChatIconSearch,
+  shield: a11y.pointChatIconShield,
+  bolt: a11y.pointChatIconBolt,
+};
 
 interface EditorDraft {
   readonly mode: "new" | "edit";
@@ -449,43 +466,43 @@ export function PointChatQuickActionsSection({
 
               <div className="flex shrink-0 items-center gap-1">
                 <button
-                  aria-label={t(m.actionMoveUp)}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                  aria-label={t(a11y.pointChatActionMoveUp, { name: label })}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
                   disabled={saving || index === 0}
                   onClick={() => moveAction(index, index - 1)}
-                  title={t(m.actionMoveUp)}
+                  title={t(a11y.pointChatActionMoveUp, { name: label })}
                   type="button"
                 >
                   <Icon icon={ArrowUp01Icon} size={13} />
                 </button>
                 <button
-                  aria-label={t(m.actionMoveDown)}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                  aria-label={t(a11y.pointChatActionMoveDown, { name: label })}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
                   disabled={saving || index === actions.length - 1}
                   onClick={() => moveAction(index, index + 1)}
-                  title={t(m.actionMoveDown)}
+                  title={t(a11y.pointChatActionMoveDown, { name: label })}
                   type="button"
                 >
                   <Icon icon={ArrowDown01Icon} size={13} />
                 </button>
                 <button
-                  aria-label={t(m.actionEdit)}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                  aria-label={t(a11y.pointChatActionEdit, { name: label })}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
                   disabled={saving}
                   onClick={() => openEditEditor(action)}
-                  title={t(m.actionEdit)}
+                  title={t(a11y.pointChatActionEdit, { name: label })}
                   type="button"
                 >
                   <Icon icon={Edit02Icon} size={13} />
                 </button>
                 {!action.builtIn ? (
                   <button
-                    aria-label={t(m.actionDelete)}
-                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-(--app-status-danger-surface) hover:text-app-danger disabled:opacity-35"
+                    aria-label={t(a11y.pointChatActionDelete, { name: label })}
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-(--app-status-danger-surface) hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
                     data-voice-risk="never"
                     disabled={saving}
                     onClick={() => void deleteAction(action.id)}
-                    title={t(m.actionDelete)}
+                    title={t(a11y.pointChatActionDelete, { name: label })}
                     type="button"
                   >
                     <Icon icon={Delete02Icon} size={13} />
@@ -552,23 +569,32 @@ export function PointChatQuickActionsSection({
                 <span className="text-xs font-medium text-muted-foreground">
                   {t(m.actionFieldIcon)}
                 </span>
-                <div className="flex flex-wrap items-center gap-1">
-                  {POINT_CHAT_QUICK_ACTION_ICONS.map((iconKey) => (
-                    <button
-                      aria-pressed={editor.icon === iconKey}
-                      className={cn(
-                        "inline-flex size-8 items-center justify-center rounded-lg border transition-colors",
-                        editor.icon === iconKey
-                          ? "border-primary bg-primary/10 text-primary"
-                          : "border-border bg-background text-muted-foreground hover:text-foreground",
-                      )}
-                      key={iconKey}
-                      onClick={() => setEditor({ ...editor, icon: iconKey })}
-                      type="button"
-                    >
-                      <Icon icon={QUICK_ACTION_ICON_MAP[iconKey]} size={14} />
-                    </button>
-                  ))}
+                <div
+                  aria-label={t(a11y.pointChatIconGroupAria)}
+                  className="flex flex-wrap items-center gap-1"
+                  role="group"
+                >
+                  {POINT_CHAT_QUICK_ACTION_ICONS.map((iconKey) => {
+                    const iconLabel = t(QUICK_ACTION_ICON_LABELS[iconKey]);
+                    return (
+                      <button
+                        aria-label={iconLabel}
+                        aria-pressed={editor.icon === iconKey}
+                        className={cn(
+                          "inline-flex size-8 items-center justify-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          editor.icon === iconKey
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-border bg-background text-muted-foreground hover:text-foreground",
+                        )}
+                        key={iconKey}
+                        onClick={() => setEditor({ ...editor, icon: iconKey })}
+                        title={iconLabel}
+                        type="button"
+                      >
+                        <Icon icon={QUICK_ACTION_ICON_MAP[iconKey]} size={14} />
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>

@@ -1,5 +1,9 @@
 import "@/app/library-surface.css";
-import { ArrowRight01Icon, Plug01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowRight01Icon,
+  ComputerTerminal01Icon,
+  Plug01Icon,
+} from "@hugeicons/core-free-icons";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { useQuery } from "@tanstack/react-query";
 import { lazy, Suspense } from "react";
@@ -46,6 +50,7 @@ function ToolConnectorsPanelContent({
     : [];
   const connectedCount = activeExternalConnections(visibleConnections).length;
   const appsHref = `/t/${encodeURIComponent(tenantId)}/apps`;
+  const cliToolsHref = `/t/${encodeURIComponent(tenantId)}/settings/tools/cli-tools`;
 
   return (
     <ToolPanelShell
@@ -96,6 +101,27 @@ function ToolConnectorsPanelContent({
       <Suspense fallback={<Skeleton className="h-36 w-full rounded-2xl" />}>
         <LazyWebhooksManagementSection tenantId={tenantId} />
       </Suspense>
+
+      <SettingsCard divided={false}>
+        <SettingRow
+          data-testid="tool-connectors-cli-tools-crosslink"
+          description={t(tm.connectorsCliToolsCrossLinkDescription)}
+          label={t(tm.connectorsCliToolsCrossLinkTitle)}
+          leading={
+            <span className="flex size-8 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
+              <Icon icon={ComputerTerminal01Icon} size={16} />
+            </span>
+          }
+        >
+          <Link
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={cliToolsHref}
+          >
+            <span>{t(tm.connectorsCliToolsCrossLinkAction)}</span>
+            <Icon icon={ArrowRight01Icon} size={13} />
+          </Link>
+        </SettingRow>
+      </SettingsCard>
     </ToolPanelShell>
   );
 }

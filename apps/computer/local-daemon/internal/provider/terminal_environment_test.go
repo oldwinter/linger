@@ -15,6 +15,16 @@ import (
 	"time"
 )
 
+func TestAppendNPMBinWindows(t *testing.T) {
+	const path = `C:\Tools;C:\Users\Example\AppData\Roaming\npm`
+	if got := appendNPMBin(path, `c:\users\example\appdata\roaming\NPM`, "windows"); got != path {
+		t.Fatalf("duplicate npm directory in %q", got)
+	}
+	if got := appendNPMBin(path, `D:\npm`, "windows"); got != path+`;D:\npm` {
+		t.Fatalf("unexpected search order in %q", got)
+	}
+}
+
 func TestDiscoverUsesInteractiveTerminalPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX terminal fixture")
@@ -209,8 +219,11 @@ func TestTerminalEnvironmentAppendsCommonRuntimeDirectories(t *testing.T) {
 	// Without a terminal PATH the user's own directories precede the inherited
 	// /usr/local/bin, which can hold an older global install.
 	want := strings.Join([]string{filepath.Join(root, ".local/bin"), filepath.Join(root, ".npm-global/bin"),
-		filepath.Join(root, ".volta/bin"), filepath.Join(root, ".bun/bin"), filepath.Join(root, ".claude/local"),
+		filepath.Join(root, ".volta/bin"), filepath.Join(root, ".bun/bin"), filepath.Join(root, "go/bin"), filepath.Join(root, ".cargo/bin"), filepath.Join(root, ".local/share/mise/shims"), filepath.Join(root, ".asdf/shims"), filepath.Join(root, ".claude/local"),
 		"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"}, ":")
+	if runtime.GOOS == "linux" {
+		want += ":/home/linuxbrew/.linuxbrew/bin"
+	}
 	if environment["PATH"] != want {
 		t.Fatalf("PATH=%q, want %q", environment["PATH"], want)
 	}

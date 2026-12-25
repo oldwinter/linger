@@ -1107,6 +1107,83 @@ describe("ContextExecutor Runtime", () => {
     await restored.executor.stop();
   });
 
+  it.each(["compact", "configure"] as const)(
+    "serializes %s with idle expiry and protects its final write",
+    async (operation) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const provider = new RecordingProvider();
+      const harness = await createHarness(provider);
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const compacting = deferred<void>();
+      const receipt = deferred<void>();
+      const persist = async () => {
+        entered.resolve(undefined);
+        await release.promise;
+      };
+      const interval = 20 * 60_000;
+      try {
+        await harness.create();
+        const executor = harness.executor;
+        expect(await executor.requestCompaction("codex")).toBe("suspended");
+        await executor.requestActive("trusted_turn");
+        Object.assign(executor.features, {
+          configureCompaction: async () => {
+            await persist();
+            return true;
+          },
+          decideMaintenance: (trigger: { kind: string }) =>
+            trigger.kind === "manual"
+              ? { kind: "compact", reason: "manual" }
+              : null,
+          flush: persist,
+        });
+        const compact = vi
+          .spyOn(executor, "compactSession")
+          .mockImplementation(async () => {
+            compacting.resolve(undefined);
+            await receipt.promise;
+            return { status: "compacted" };
+          });
+        await vi.advanceTimersByTimeAsync(interval - 1);
+        const result = executor.requestCompaction(
+          "codex",
+          operation === "configure"
+            ? { percent: 75, window: 200000 }
+            : undefined,
+        );
+        if (operation === "compact") {
+          await compacting.promise;
+          await vi.advanceTimersByTimeAsync(interval + 1);
+          expect(harness.deactivations).toBe(0);
+          receipt.resolve(undefined);
+        }
+        await entered.promise;
+        expect(await executor.requestCompaction("codex")).toBe("busy");
+        await vi.advanceTimersByTimeAsync(interval + 1);
+        expect(harness.deactivations).toBe(0);
+        release.resolve(undefined);
+        expect(await result).toBe(
+          operation === "configure" ? "configured" : "compacted",
+        );
+        if (operation === "compact")
+          expect(compact).toHaveBeenCalledWith(
+            expect.objectContaining({ trigger: "manual" }),
+          );
+        else expect(compact).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(interval - 1);
+        expect(harness.deactivations).toBe(0);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(harness.deactivations).toBe(1);
+      } finally {
+        receipt.resolve(undefined);
+        release.resolve(undefined);
+        vi.useRealTimers();
+        await harness.executor.stop();
+      }
+    },
+  );
+
   it("reports aggregate busyness and only suspends after the configured idle duration", async () => {
     const provider = new RecordingProvider();
     const harness = await createHarness(provider);

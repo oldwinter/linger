@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
+import { clearToasts } from "@/components/ui/toast-store";
 import { clearVaultCitations } from "@/features/local-vaults/impact/storage";
 import {
   deleteRoomDocumentLocalCopies,
@@ -92,6 +93,7 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
         await import("@/features/rooms/chat/room-message-outbox");
       await browserRoomMessageOutbox.clearAccount(identity.account.id);
       const endSignOut = beginTeamHubSignOut();
+      clearToasts();
       try {
         markDesktopLocalAccountSignedOut();
         try {

@@ -819,8 +819,14 @@ func TestE2E_4_ZeroConfigNoiseXKRelayAndInstantHostDeviceRevocation(t *testing.T
 	}
 
 	activeRelays, err := svc.ActiveRelayNodes(ctx)
-	if err != nil || len(activeRelays) != 1 || activeRelays[0].AuthToken == "" {
-		t.Fatalf("ActiveRelayNodes = %+v, err = %v", activeRelays, err)
+	if err != nil || len(activeRelays) != 1 || activeRelays[0].AuthToken != "" || activeRelays[0].StaticPublicKey != relayView.StaticPublicKey {
+		t.Fatalf("expected a pinned cross-origin advertisement without credentials, err = %v", err)
+	}
+	// Use the issuing process's loopback proxy for the owner-scoped revocation
+	// test. The advertised public hostname must never receive this token.
+	issuer, _, localToken, blocked := svc.PeerRelayLink(ctx, "ten_e2e", "acct_r")
+	if blocked || issuer != cloudProc.baseURL || localToken == "" {
+		t.Fatal("missing local host registration session")
 	}
 
 	// Switch to the real pinned Ed25519 StaticPublicKey + bearer token returned by Companion -> connects through proxy to real companion-cloud /v1/host.
@@ -829,7 +835,7 @@ func TestE2E_4_ZeroConfigNoiseXKRelayAndInstantHostDeviceRevocation(t *testing.T
 		URL:             proxyWSURL,
 		Label:           "Companion Cloud Relay",
 		StaticPublicKey: relayView.StaticPublicKey,
-		AuthToken:       activeRelays[0].AuthToken,
+		AuthToken:       localToken,
 	}})
 	waitUntil(t, 5*time.Second, "mobilegateway RelayConnected", func() bool {
 		return gw.RelayConnected(proxyWSURL)

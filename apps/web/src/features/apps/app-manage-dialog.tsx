@@ -307,6 +307,7 @@ function ConnectionRow({
         {!["disconnecting", "revoke_pending"].includes(connection.status) ? (
           <Button
             aria-label={t(m.disconnectAccount, { account })}
+            data-voice-risk="never"
             onClick={onDisconnect}
             size="compactIcon"
             title={t(m.disconnect)}
@@ -548,7 +549,7 @@ function ConnectionWritePolicies({
             {!access.isPending && !access.error && grantedAgents.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <Button
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   disabled={isMutating || !hasKnownDefaultPolicy}
                   onClick={() => {
                     if (!isKnownWritePolicy(rawDefaultPolicy)) return;
@@ -837,6 +838,7 @@ export function DisconnectConnectionDialog({
           </Button>
           {!disconnected ? (
             <Button
+              data-voice-risk="never"
               loading={disconnect.isPending}
               onClick={() => {
                 if (disconnectInFlightRef.current) return;

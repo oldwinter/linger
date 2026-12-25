@@ -1,6 +1,7 @@
 import { skipToken, useQuery } from "@tanstack/react-query";
 
 import { useExperimentalFeature } from "@/features/labs/use-labs";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoom,
   TeamHubRoomPage,
@@ -8,7 +9,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { roomQueryKey, tenantRoomsQueryKey } from "../bootstrap-queries";
-import { tenantSideChatsQueryKey } from "../side-chat/side-chat-queries";
+import {
+  tenantSideChatsQueryKey,
+  tenantSideChatsQueryOptions,
+} from "../side-chat/side-chat-queries";
 
 export function useCanTearOffMessage(
   tenantId: string,
@@ -23,8 +27,13 @@ export function useCanTearOffMessage(
     queryFn: skipToken,
     queryKey: tenantRoomsQueryKey(tenantId),
   });
+  const runtime = useOptionalTeamHubRuntime();
   const { data: sideChats } = useQuery<TeamHubSideChatList>({
-    queryFn: skipToken,
+    // An invalidation after cleanup must still use the live sidebar query.
+    enabled: false,
+    queryFn: runtime
+      ? tenantSideChatsQueryOptions(runtime.client, tenantId).queryFn
+      : skipToken,
     queryKey: tenantSideChatsQueryKey(tenantId),
   });
   const roomsList = Array.isArray(roomsPage?.items)

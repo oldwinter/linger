@@ -27,9 +27,9 @@ func TestParseAndFormatRelayPairingURI(t *testing.T) {
 		HostKey:   relaytransport.EncodeKey(kp.Public),
 		Invite:    "inv_test_123456",
 		ExpiresAt: time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339),
-		Relay:     "wss://relay.heylinger.com",
+		Relay:     "wss://companion.example",
 		Relays: []RelayEndpoint{
-			{ID: "official", URL: "wss://relay.heylinger.com", Label: "Official"},
+			{ID: "relay_companion", URL: "wss://companion.example", Label: "Companion"},
 			{ID: "custom", URL: "wss://relay.example.com/", Label: "Custom"},
 		},
 		LAN: []string{"ws://192.168.1.20:7787", "ws://100.88.12.3:7787"},
@@ -166,7 +166,7 @@ func TestParseRelayPairingURIUTF8SafeNameTruncation(t *testing.T) {
 				Name:    tc.raw,
 				HostKey: relaytransport.EncodeKey(kp.Public),
 				Invite:  "inv_utf8_test_01",
-				Relay:   "wss://relay.heylinger.com",
+				Relay:   "wss://companion.example",
 			})
 			if err != nil {
 				t.Fatalf("FormatRelayPairingURI: %v", err)

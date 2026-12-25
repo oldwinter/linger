@@ -65,7 +65,6 @@ export function WikiLivingActions({
     <>
       <Button
         aria-label={t(m.askAboutPage)}
-        data-voice-risk="never"
         onClick={() => setActiveDialog("ask")}
         size="compact"
         title={t(m.askAboutPage)}
@@ -76,7 +75,6 @@ export function WikiLivingActions({
       </Button>
       <Button
         aria-label={t(m.dispatchToAgent)}
-        data-voice-risk="never"
         onClick={() => setActiveDialog("dispatch")}
         size="compact"
         title={t(m.dispatchToAgent)}
@@ -87,7 +85,6 @@ export function WikiLivingActions({
       </Button>
       <Button
         aria-label={t(m.evolutionTimeline)}
-        data-voice-risk="never"
         onClick={() => setActiveDialog("timeline")}
         size="compactIcon"
         title={t(m.evolutionTimeline)}

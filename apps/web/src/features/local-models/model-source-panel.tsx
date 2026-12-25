@@ -490,6 +490,7 @@ function LeaveSubscriptionDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={confirmDisabled}
             onClick={onConfirm}
             size="compact"
@@ -540,7 +541,12 @@ function TerminateTasksDialog({
       footer={
         <>
           <Button onClick={onClose}>{t(commonMessages.cancel)}</Button>
-          <Button disabled={confirmDisabled} onClick={onConfirm} tone="danger">
+          <Button
+            data-voice-risk="never"
+            disabled={confirmDisabled}
+            onClick={onConfirm}
+            tone="danger"
+          >
             {t(m.terminateConfirm)}
           </Button>
         </>

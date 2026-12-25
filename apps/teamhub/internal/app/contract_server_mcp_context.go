@@ -154,7 +154,7 @@ func (a *App) writeMcpContextServiceError(c *gin.Context, action string, err err
 		a.writeMcpContextError(c, http.StatusBadRequest, teamhubinternal.McpContextErrorCodeInvalidRequest, "MCP Context request is invalid")
 	case errors.Is(err, mcpcontext.ErrIdentityInvalid):
 		a.writeMcpContextError(c, http.StatusForbidden, teamhubinternal.McpContextErrorCodeContextIdentityInvalid, "MCP Context identity is invalid")
-	case errors.Is(err, mcpcontext.ErrDependencyFailed):
+	case errors.Is(err, mcpcontext.ErrDependencyFailed), databaseFailureCode(err) != "":
 		a.writeMcpContextError(c, http.StatusServiceUnavailable, teamhubinternal.McpContextErrorCodeDependencyUnavailable, "MCP Context dependency is unavailable")
 	default:
 		if a.logger != nil {

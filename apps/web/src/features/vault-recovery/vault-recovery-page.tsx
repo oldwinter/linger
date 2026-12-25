@@ -523,6 +523,7 @@ export function VaultRecoveryPage({
               {t(m.downloadZip)}
             </Button>
             <Button
+              data-voice-risk="never"
               loading={syncMutation.isPending}
               onClick={() => void handleSyncNow()}
               size="compact"
@@ -588,7 +589,7 @@ export function VaultRecoveryPage({
 
         {/* Live Status Strip */}
         {status ? (
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs tabular-nums">
             <StatusPill tone="neutral">
               {t(m.statFiles, { count: status.file_count })} ·{" "}
               {formatBytes(status.total_mirror_bytes)}
@@ -635,6 +636,7 @@ export function VaultRecoveryPage({
         >
           <p className="font-medium text-app-ink">{t(m.undoRollbackBanner)}</p>
           <Button
+            data-voice-risk="never"
             loading={restoreMutation.isPending}
             onClick={() =>
               void handleRestoreSnapshot(undoRollbackSafetyId, true)
@@ -773,6 +775,7 @@ export function VaultRecoveryPage({
                 {t(m.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 form="vault-recovery-create-backup-form"
                 loading={createSnapshotMutation.isPending}
                 tone="primary"

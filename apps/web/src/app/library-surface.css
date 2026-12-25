@@ -81,6 +81,11 @@
 }
 /* More cards past the right edge: they fade out rather than stop short. */
 .workspace-recent-cards[data-more] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    #000 calc(100% - 64px),
+    transparent
+  );
   mask-image: linear-gradient(to right, #000 calc(100% - 64px), transparent);
 }
 .workspace-recent-head {
@@ -397,9 +402,10 @@
 .workspace-recent-card:focus-within .workspace-recent-frame {
   background: hsl(var(--town-accent));
 }
-/* A guide's card: its cover over the title, in a white card as tall as the
-   page sketches' frames. */
+/* A guide's card: its cover over the title, in an elevated card as tall as the
+   page sketches' frames. Dark & Pure Black OLED calibrate bright pastel covers. */
 .workspace-recent-guide {
+  position: relative;
   height: 148px;
   overflow: hidden;
   background: hsl(var(--town-card));
@@ -409,12 +415,43 @@
 .workspace-recent-guide:hover {
   box-shadow: var(--town-shadow-sm);
 }
-.workspace-recent-guide > img {
+.workspace-recent-guide-media {
+  position: relative;
+  display: block;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+  background: var(--app-guide-art-bg);
+}
+.workspace-recent-guide > img,
+.workspace-recent-guide-media > img {
   display: block;
   width: 100%;
+  height: 100%;
   min-height: 0;
   flex: 1;
   object-fit: cover;
+  filter: var(--app-guide-art-filter);
+  transition: filter 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.library-guide-artwork-frame {
+  position: relative;
+  overflow: hidden;
+  background: var(--app-guide-art-bg);
+}
+.library-guide-artwork {
+  filter: var(--app-guide-art-filter);
+}
+:root[data-theme="dark"] .workspace-recent-guide-media::after,
+:root[data-theme="dark"] .library-guide-artwork-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--app-guide-art-scrim);
+}
+:root[data-theme="dark"] .workspace-recent-guide-media {
+  border-bottom: 1px solid hsl(var(--town-border) / 0.55);
 }
 .workspace-recent-sheet {
   display: flex;
@@ -473,7 +510,9 @@
   margin-left: -12px;
 }
 @media (prefers-reduced-motion: reduce) {
-  .workspace-recent-sheet {
+  .workspace-recent-sheet,
+  .workspace-recent-guide > img,
+  .workspace-recent-guide-media > img {
     transition: none;
   }
   .workspace-recent-card:hover .workspace-recent-sheet {

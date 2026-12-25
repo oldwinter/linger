@@ -73,15 +73,19 @@ export function AgentChangeDecision(props: RoomMessageCardProps) {
           create
             ? {
                 approve: cardsMessages.create,
+                approveRisk: "never",
                 approved: cardsMessages.created,
                 deny: cardsMessages.dontCreate,
+                denyRisk: "never",
                 denied: cardsMessages.notCreated,
                 running: cardsMessages.creating,
               }
             : {
                 approve: cardsMessages.apply,
+                approveRisk: "never",
                 approved: cardsMessages.applied,
                 deny: cardsMessages.dontApply,
+                denyRisk: "never",
                 denied: cardsMessages.notApplied,
                 running: cardsMessages.applying,
               }

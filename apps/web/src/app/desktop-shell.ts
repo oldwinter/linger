@@ -1473,3 +1473,47 @@ export function desktopPowerAwake(): DesktopPowerAwakeBridge | undefined {
     ? candidate
     : undefined;
 }
+
+export interface DesktopDockVisibilityStateSnapshot {
+  readonly supported: boolean;
+  readonly hideDockOnClose: boolean;
+  readonly dockHidden: boolean;
+}
+
+export interface DesktopDockVisibilityPreferencesPatch {
+  readonly hideDockOnClose: boolean;
+}
+
+export interface DesktopDockVisibilityBridge {
+  getState(): Promise<DesktopDockVisibilityStateSnapshot>;
+  update(
+    patch: DesktopDockVisibilityPreferencesPatch,
+  ): Promise<DesktopDockVisibilityStateSnapshot>;
+  onState?(
+    callback: (state: DesktopDockVisibilityStateSnapshot) => void,
+  ): () => void;
+}
+
+/**
+ * macOS-only Dock visibility bridge exposed by LingerX Desktop.
+ * Returns `undefined` on Windows, Linux, pure Web browsers, and older shells.
+ */
+export function desktopDockVisibility():
+  | DesktopDockVisibilityBridge
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  const desktop = (
+    window as {
+      lingerDesktop?: {
+        platform?: string;
+        dockVisibility?: DesktopDockVisibilityBridge;
+      };
+    }
+  ).lingerDesktop;
+  if (desktop?.platform !== "darwin") return undefined;
+  const candidate = desktop.dockVisibility;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.update === "function"
+    ? candidate
+    : undefined;
+}

@@ -90,6 +90,55 @@ function mountRecoveryPage(options: {
 
 describe("startup-recovery-lingerx.html (standalone recovery shell page)", () => {
   it.each(["zh-CN", "en"] as const)(
+    "offers a safe restart without setup when the disk is full (%s)",
+    (language) => {
+      const state = buildColdStartRecoveryState({
+        phase: "failed",
+        metadata: { errorCode: "LOCAL_DISK_FULL", causeCode: "ENOSPC" },
+        attempt: 1,
+        maxAutoAttempts: 3,
+      });
+      const page = mountRecoveryPage({ language, state });
+      try {
+        expect(document.getElementById("title")?.textContent).toBe(
+          language === "en"
+            ? "Your disk is full"
+            : zhCnCatalog.startupRecovery.titleDiskFull,
+        );
+        expect(document.getElementById("desc")?.textContent).toContain(
+          language === "en"
+            ? "Free up"
+            : zhCnCatalog.startupRecovery.descriptionDiskFull,
+        );
+        expect(document.getElementById("reset-btn")?.hidden).toBe(true);
+        expect(
+          document.getElementById("emblem-alert")?.hasAttribute("hidden"),
+        ).toBe(false);
+        expect(
+          document.getElementById("emblem-clock")?.hasAttribute("hidden"),
+        ).toBe(true);
+        for (const id of ["reset-btn", "replan-setup-btn", "reset-confirm"]) {
+          document.getElementById(id)?.dispatchEvent(new MouseEvent("click"));
+          expect(
+            document
+              .getElementById("reset-backdrop")
+              ?.classList.contains("open"),
+          ).toBe(false);
+        }
+        expect(page.submitted).toEqual([]);
+        expect(document.getElementById("safe-strip")?.dataset.kind).toBe(
+          "caution",
+        );
+        expect(
+          (document.getElementById("retry-btn") as HTMLButtonElement).disabled,
+        ).toBe(false);
+      } finally {
+        page.cleanup();
+      }
+    },
+  );
+
+  it.each(["zh-CN", "en"] as const)(
     "renders %s timeout failure with zero developer jargon in primary copy and keeps diagnostics collapsed by default",
     (language) => {
       const state = buildColdStartRecoveryState({

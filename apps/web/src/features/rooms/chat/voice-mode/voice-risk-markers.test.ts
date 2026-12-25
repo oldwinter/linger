@@ -117,6 +117,66 @@ const notActions: Record<string, string> = {
     "aria-label for batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
   "/src/features/memory/meeting-reader.tsx: meetings.hideThisMeeting":
     "opens the hide-meeting confirmation dialog (marked voiceRisk='never'); it closes no dialog or panel",
+  "/src/features/onboarding-lx/onboarding-modal.tsx: onboardingLx.toggleIslandHidePreviewBtn":
+    "toggles the inline HUD Island preview pill in place; it closes no dialog or panel",
+  "/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx: herdrCoreUx.promptCardSubmit":
+    "submits a terminal interactive prompt reply (intentionally marked stricter data-voice-risk='never')",
+  "/src/features/agents/package/agent-package-trial-modal.tsx: agentPackage.trialDiscardAction":
+    "closes the unsaved sandbox trial modal without persisting changes (marked data-voice-close='')",
+  "/src/features/companion/companion-conflict-dialog.tsx: companion.conflictDismissAction":
+    "resolves a sync conflict by dismissing it (marked data-voice-risk='never'); it closes no dialog or panel by itself",
+  "/src/features/companion/companion-recovery-dialog.tsx: companion.recoveryHideWords":
+    "toggles recovery phrase visibility in place (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/evolution-atlas/evolution-atlas-page.tsx: evolutionAtlas.clearFilters":
+    "clears read-only search and lineage filters in place; it mutates no data",
+  "/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-automations-section.tsx: agentTaskSidebarArchivedLingerx.tidyMemoryArchivedHint":
+    "tooltip explaining an archived assistant's memory is paused; clicking only opens the read-only memory view",
+  "/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-up-next-section.tsx: agentTaskSidebar.upNextDismiss":
+    "30-day blacklists a proactive Look Around suggestion (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/team-bots/team-bots-page.tsx: teamBots.leakGuardStrictOption":
+    "dropdown option raising anti-leak protection ('Strict block'); describes privacy guard mode, not a destructive ban",
+  "/src/features/team-bots/team-bots-page.tsx: teamBots.leakGuardStrictBadge":
+    "status badge inside a read-only team bot selection card; clicking only selects the bot to inspect",
+  "/src/features/unified-gateway/unified-gateway-page.tsx: unifiedGateway.apiKeyHideAria":
+    "toggles local gateway API key secret visibility in place (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/webhooks/webhook-deliveries-panel.tsx: webhooks.deliveryHidePayload":
+    "folds the inline delivery payload summary in place; it closes no dialog or panel",
+  "/src/features/webhooks/webhook-deliveries-panel.tsx: webhooks.deliveryShowPayload":
+    "expands the read-only webhook payload summary ('Payload' is not a payment action)",
+  "/src/features/work-items/task-budget.tsx: taskBudget.exhausted":
+    "status line inside the read-only <summary> disclosure; clicking only expands or collapses budget details",
+  "/src/features/enterprise/enterprise-audit-tab.tsx: enterprise.auditBoundaryInternet":
+    "read-only audit log boundary filter option ('Internet / Blocked'); it filters audit entries without mutating policy",
+  "/src/features/memory-governance/correction-rule-card.tsx: memoryGovernance.evidenceToggleHide":
+    "folds the inline matched reminders evidence list in place; it closes no dialog or panel",
+  "/src/features/personal-pulse/moments-page.tsx: personalPulse.hideHiddenMoments":
+    "toggles the read-only snoozed & muted Moments filter in place; it closes no dialog or panel",
+  "/src/features/resource-manager/minimal-resource-view.tsx: resourceManager.coreEngineCollapse":
+    "collapses the inline Core Engine component list in place; it closes no dialog or panel",
+  "/src/features/rooms/archived-rooms-section.tsx: roomList.archivedSectionToggle":
+    "expands or collapses the read-only Archived Rooms sidebar section; it archives nothing",
+  "/src/features/rooms/archived-rooms-section.tsx: helpers.archivedHelpersTitle":
+    "opens the read-only Archived Helpers lookup drawer; it archives or deletes nothing",
+  "/src/features/settings/shadow-rule-review-page.tsx: myRules.leaveInShadow":
+    "advances to the next shadow rule card locally without promoting, editing, or deleting anything",
+  "/src/features/system-monitor/network-activity-panel.tsx: networkActivity.noSend":
+    "read-only status badge inside a <summary> disclosure row ('Stopped before sending'); clicking only expands event details",
+  "/src/features/trust-network/trust-network-page.tsx: trustNetwork.closeGroupAction":
+    "permanently closes an isolated trust group (marked data-voice-risk='never'); it closes no UI dialog or panel",
+  "/src/features/vault-recovery/vault-mirror-browser.tsx: vaultRecovery.mirrorHideAdvancedFiles":
+    "folds the inline advanced config file rows in place; it closes no dialog or panel",
+  "/src/features/wiki/wiki-curation-panel.tsx: wiki.archivedBadge":
+    "status badge inside the read-only curation <summary> disclosure; clicking only expands or collapses annotations",
+  "/src/features/wiki/wiki-curation-panel.tsx: wiki.hide":
+    "persists hiding the Wiki page from the catalog (marked data-voice-risk='never'); it closes no UI dialog or panel",
+  "/src/features/wiki/wiki-proposals-panel.tsx: wiki.proposalsHideNoteAction":
+    "folds the inline decision note input in place; it closes no dialog or panel",
+  "/src/features/work-items/work-items-page.tsx: workItems.archived":
+    "read-only filter toggle showing archived work items in the dashboard; it archives nothing",
+  "/src/features/world-radio/world-radio-page.tsx: worldRadio.favoriteRemove":
+    "toggles the local World Radio station favorite heart in place; reversible UI preference",
+  "/src/features/world-radio/world-radio-popover.tsx: worldRadio.favoriteRemove":
+    "toggles the local World Radio station favorite heart in place; reversible UI preference",
 };
 
 type Need = "confirm" | "never" | "close";
@@ -163,8 +223,14 @@ function hasMarker(tag: JsxTag, need: Need) {
   if (!marker) return false;
   if (need === "close") return true;
   const value = marker.initializer;
-  // A value worked out at render time is trusted; a literal must match.
-  return !value || !ts.isStringLiteral(value) || value.text === need;
+  // A value worked out at render time is trusted; a literal must match or be
+  // strictly stronger (`never` always satisfies `confirm`).
+  return (
+    !value ||
+    !ts.isStringLiteral(value) ||
+    value.text === need ||
+    (need === "confirm" && value.text === "never")
+  );
 }
 
 /** The JSX tag a name inside it names: an attribute's tag or a text's control. */
@@ -210,7 +276,11 @@ function itemMarker(item: ts.ObjectLiteralExpression, need: Need) {
   if (!property) return false;
   if (need === "close" || !ts.isPropertyAssignment(property)) return true;
   const value = property.initializer;
-  return !ts.isStringLiteral(value) || value.text === need;
+  return (
+    !ts.isStringLiteral(value) ||
+    value.text === need ||
+    (need === "confirm" && value.text === "never")
+  );
 }
 
 /** `m` for `import { fooMessages as m }` or `const m = fooMessages`. */

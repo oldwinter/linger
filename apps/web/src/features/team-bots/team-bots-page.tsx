@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 
 import {
   teamBotKnowledgeQueryOptions,
@@ -75,18 +76,28 @@ function contributionStatusMeta(status: string) {
   }
 }
 
+export interface TeamBotsPanelProps {
+  readonly canWrite?: boolean;
+  readonly client: TeamHubClient;
+  readonly isAuditor?: boolean;
+  readonly tenantId: string;
+}
+
 /**
  * Reusable Enterprise Shared Team Bots panel mounted inside both the Enterprise
  * Console (`tab=team-bots`) and the standalone Settings route
  * `/t/:tenantId/settings/team-bots`.
  */
-export function TeamBotsPanel({
+export function TeamBotsPanel(props: TeamBotsPanelProps) {
+  return <TeamBotsPanelBody key={props.tenantId} {...props} />;
+}
+
+function TeamBotsPanelBody({
+  canWrite,
   client,
+  isAuditor: isAuditorProp,
   tenantId,
-}: {
-  client: TeamHubClient;
-  tenantId: string;
-}) {
+}: TeamBotsPanelProps) {
   const t = useT();
   const listQuery = useQuery({
     ...teamBotsListQueryOptions(client, tenantId),
@@ -143,11 +154,32 @@ export function TeamBotsPanel({
     ? listQuery.data.items.filter(Boolean)
     : [];
   const callerRole = listQuery.data?.caller_role ?? "member";
-  const canManage = listQuery.data?.can_manage ?? false;
-  const isAuditor = callerRole === "auditor";
+  const isAuditor = isAuditorProp ?? callerRole === "auditor";
+  const canManage =
+    (listQuery.data?.can_manage ?? false) && (canWrite ?? true) && !isAuditor;
   const effectiveBot =
     bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = effectiveBot?.id ?? "";
+  const previousBotIdRef = useRef(effectiveBotId);
+
+  useEffect(() => {
+    if (previousBotIdRef.current === effectiveBotId) return;
+    previousBotIdRef.current = effectiveBotId;
+    setPrivateInput("");
+    setMemoryKey("");
+    setMemoryContent("");
+    setConnectorId("");
+    setConnectorLabel("");
+    setConnectorScopes("");
+    setContribTitle("");
+    setContribSummary("");
+    setContribContent("");
+    setContribTags("");
+    setRoomId("room_team_general");
+    setCandidateBody("");
+    setLeakCheckResult(null);
+    setFeedback(null);
+  }, [effectiveBotId]);
 
   const privateSessionQuery = useQuery({
     ...teamBotPrivateSessionQueryOptions(client, tenantId, effectiveBotId),
@@ -488,7 +520,7 @@ export function TeamBotsPanel({
                   }
                   value={leakGuardMode}
                 >
-                  <SelectItem data-voice-risk="confirm" value="strict_block">
+                  <SelectItem value="strict_block">
                     {t(m.leakGuardStrictOption)}
                   </SelectItem>
                   <SelectItem value="redact_and_audit">
@@ -579,9 +611,23 @@ export function TeamBotsPanel({
                       : "border-border bg-muted/15 hover:bg-accent/50"
                   }`}
                   data-team-bot-card={bot.slug}
-                  data-voice-risk="confirm"
                   key={bot.id}
                   onClick={() => {
+                    if (bot.id !== effectiveBotId) {
+                      setPrivateInput("");
+                      setMemoryKey("");
+                      setMemoryContent("");
+                      setConnectorId("");
+                      setConnectorLabel("");
+                      setConnectorScopes("");
+                      setContribTitle("");
+                      setContribSummary("");
+                      setContribContent("");
+                      setContribTags("");
+                      setRoomId("room_team_general");
+                      setCandidateBody("");
+                      setFeedback(null);
+                    }
                     setSelectedBotId(bot.id);
                     setLeakCheckResult(null);
                   }}
@@ -666,403 +712,480 @@ export function TeamBotsPanel({
                   <span>{t(m.privateIsolationBanner)}</span>
                 </div>
 
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                    <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                      <Icon icon={BubbleChatIcon} size={15} />
-                      {t(m.privateChatHeading)}
-                    </h3>
-                    <div className="max-h-72 space-y-2 overflow-y-auto">
-                      {(privateSessionQuery.data?.messages ?? []).length ===
-                      0 ? (
-                        <p className="text-xs text-muted-foreground">
-                          {t(m.privateChatEmpty)}
-                        </p>
-                      ) : (
-                        (privateSessionQuery.data?.messages ?? []).map(
-                          (msg) => (
-                            <div
-                              className={`rounded-xl border p-2.5 text-xs ${
-                                msg.sender_role === "member"
-                                  ? "border-primary/30 bg-primary/5"
-                                  : "border-border bg-muted/30"
-                              }`}
-                              key={msg.id}
-                            >
-                              <p className="mb-0.5 font-semibold text-foreground">
-                                {msg.sender_role === "member"
-                                  ? t(m.senderMemberLabel)
-                                  : t(m.senderBotLabel)}
-                              </p>
-                              <p className="whitespace-pre-wrap text-foreground">
-                                {msg.body}
-                              </p>
-                            </div>
-                          ),
-                        )
-                      )}
-                    </div>
-                    <form
-                      className="flex gap-2"
-                      onSubmit={(e) => void handleSendPrivate(e)}
-                    >
-                      <input
-                        className={fieldControlClassName}
-                        onChange={(e) => setPrivateInput(e.target.value)}
-                        placeholder={t(m.privateMessagePlaceholder)}
-                        value={privateInput}
-                      />
+                {privateSessionQuery.isError ? (
+                  <div
+                    className="space-y-3 rounded-2xl border border-border bg-card p-4"
+                    data-team-bot-private-error="true"
+                  >
+                    <FormFeedback tone="danger">
+                      {errorMessage(privateSessionQuery.error) ||
+                        t(uxm.teamBotPrivateLoadError)}
+                    </FormFeedback>
+                    <div>
                       <Button
-                        data-voice-risk="never"
-                        disabled={mutations.sendPrivateMessage.isPending}
+                        loading={privateSessionQuery.isFetching}
+                        onClick={() => void privateSessionQuery.refetch()}
                         size="compact"
-                        tone="primary"
-                        type="submit"
+                        tone="secondary"
+                        type="button"
                       >
-                        {t(m.sendPrivateAction)}
+                        {t(m.retryAction)}
                       </Button>
-                    </form>
-                  </section>
-
-                  <div className="space-y-4">
+                    </div>
+                  </div>
+                ) : privateSessionQuery.isPending ? (
+                  <div
+                    aria-busy="true"
+                    className="grid gap-4 lg:grid-cols-2"
+                    role="status"
+                  >
+                    <Skeleton className="h-56 w-full rounded-2xl" />
+                    <Skeleton className="h-56 w-full rounded-2xl" />
+                  </div>
+                ) : (
+                  <div className="grid gap-4 lg:grid-cols-2">
                     <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
                       <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                        <Icon icon={AiBrain01Icon} size={15} />
-                        {t(m.privateMemoriesHeading)}
+                        <Icon icon={BubbleChatIcon} size={15} />
+                        {t(m.privateChatHeading)}
                       </h3>
-                      {(privateSessionQuery.data?.memories ?? []).length ===
-                      0 ? (
-                        <p className="text-xs text-muted-foreground">
-                          {t(m.privateMemoriesEmpty)}
-                        </p>
-                      ) : (
-                        <ul className="space-y-2">
-                          {(privateSessionQuery.data?.memories ?? []).map(
-                            (mem) => (
-                              <li
-                                className="flex items-start justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
-                                key={mem.id}
+                      <div className="max-h-72 space-y-2 overflow-y-auto">
+                        {(privateSessionQuery.data?.messages ?? []).length ===
+                        0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            {t(m.privateChatEmpty)}
+                          </p>
+                        ) : (
+                          (privateSessionQuery.data?.messages ?? []).map(
+                            (msg) => (
+                              <div
+                                className={`rounded-xl border p-2.5 text-xs ${
+                                  msg.sender_role === "member"
+                                    ? "border-primary/30 bg-primary/5"
+                                    : "border-border bg-muted/30"
+                                }`}
+                                key={msg.id}
                               >
-                                <div className="min-w-0">
-                                  <p className="font-mono font-semibold text-foreground">
-                                    {mem.memory_key}
-                                  </p>
-                                  <p className="text-muted-foreground">
-                                    {mem.content}
-                                  </p>
-                                </div>
-                                <Button
-                                  data-voice-risk="never"
-                                  disabled={
-                                    mutations.deletePrivateMemory.isPending
-                                  }
-                                  onClick={() =>
-                                    void handleDeleteMemory(mem.id)
-                                  }
-                                  size="compact"
-                                  tone="danger"
-                                >
-                                  <Icon icon={Delete02Icon} size={12} />
-                                  {t(m.deleteAction)}
-                                </Button>
-                              </li>
+                                <p className="mb-0.5 font-semibold text-foreground">
+                                  {msg.sender_role === "member"
+                                    ? t(m.senderMemberLabel)
+                                    : t(m.senderBotLabel)}
+                                </p>
+                                <p className="whitespace-pre-wrap text-foreground">
+                                  {msg.body}
+                                </p>
+                              </div>
                             ),
-                          )}
-                        </ul>
-                      )}
+                          )
+                        )}
+                      </div>
                       <form
-                        className="space-y-2"
-                        onSubmit={(e) => void handleSaveMemory(e)}
+                        className="flex gap-2"
+                        onSubmit={(e) => void handleSendPrivate(e)}
                       >
                         <input
                           className={fieldControlClassName}
-                          onChange={(e) => setMemoryKey(e.target.value)}
-                          placeholder={t(m.memoryKeyPlaceholder)}
-                          required
-                          value={memoryKey}
-                        />
-                        <input
-                          className={fieldControlClassName}
-                          onChange={(e) => setMemoryContent(e.target.value)}
-                          placeholder={t(m.memoryContentPlaceholder)}
-                          required
-                          value={memoryContent}
+                          onChange={(e) => setPrivateInput(e.target.value)}
+                          placeholder={t(m.privateMessagePlaceholder)}
+                          value={privateInput}
                         />
                         <Button
-                          disabled={mutations.upsertPrivateMemory.isPending}
+                          data-voice-risk="never"
+                          disabled={mutations.sendPrivateMessage.isPending}
                           size="compact"
-                          tone="secondary"
+                          tone="primary"
                           type="submit"
                         >
-                          {t(m.saveMemoryAction)}
+                          {t(m.sendPrivateAction)}
                         </Button>
                       </form>
                     </section>
 
-                    <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                      <h3 className="text-sm font-semibold text-foreground">
-                        {t(m.privateConnectorsHeading)}
-                      </h3>
-                      {(privateSessionQuery.data?.connectors ?? []).length ===
-                      0 ? (
-                        <p className="text-xs text-muted-foreground">
-                          {t(m.privateConnectorsEmpty)}
-                        </p>
-                      ) : (
-                        <ul className="space-y-2">
-                          {(privateSessionQuery.data?.connectors ?? []).map(
-                            (conn) => (
-                              <li
-                                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
-                                key={conn.id}
-                              >
-                                <div className="min-w-0">
-                                  <p className="font-medium text-foreground">
-                                    {conn.connector_label}
-                                  </p>
-                                  <p className="font-mono text-[11px] text-muted-foreground">
-                                    {conn.connector_id}
-                                  </p>
-                                </div>
-                                <Button
-                                  data-voice-risk="never"
-                                  disabled={
-                                    mutations.deletePrivateConnector.isPending
-                                  }
-                                  onClick={() =>
-                                    void handleDeleteConnector(conn.id)
-                                  }
-                                  size="compact"
-                                  tone="danger"
+                    <div className="space-y-4">
+                      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                          <Icon icon={AiBrain01Icon} size={15} />
+                          {t(m.privateMemoriesHeading)}
+                        </h3>
+                        {(privateSessionQuery.data?.memories ?? []).length ===
+                        0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            {t(m.privateMemoriesEmpty)}
+                          </p>
+                        ) : (
+                          <ul className="space-y-2">
+                            {(privateSessionQuery.data?.memories ?? []).map(
+                              (mem) => (
+                                <li
+                                  className="flex items-start justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                  key={mem.id}
                                 >
-                                  {t(m.deleteAction)}
-                                </Button>
-                              </li>
-                            ),
-                          )}
-                        </ul>
-                      )}
-                      <form
-                        className="grid gap-2 sm:grid-cols-2"
-                        onSubmit={(e) => void handleSaveConnector(e)}
-                      >
-                        <input
-                          className={fieldControlClassName}
-                          onChange={(e) => setConnectorId(e.target.value)}
-                          placeholder={t(m.connectorIdPlaceholder)}
-                          required
-                          value={connectorId}
-                        />
-                        <input
-                          className={fieldControlClassName}
-                          onChange={(e) => setConnectorLabel(e.target.value)}
-                          placeholder={t(m.connectorLabelPlaceholder)}
-                          required
-                          value={connectorLabel}
-                        />
-                        <input
-                          className={`${fieldControlClassName} sm:col-span-2`}
-                          onChange={(e) => setConnectorScopes(e.target.value)}
-                          placeholder={t(m.connectorScopesLabel)}
-                          value={connectorScopes}
-                        />
-                        <div>
+                                  <div className="min-w-0">
+                                    <p className="font-mono font-semibold text-foreground">
+                                      {mem.memory_key}
+                                    </p>
+                                    <p className="text-muted-foreground">
+                                      {mem.content}
+                                    </p>
+                                  </div>
+                                  <Button
+                                    data-voice-risk="never"
+                                    disabled={
+                                      mutations.deletePrivateMemory.isPending
+                                    }
+                                    onClick={() =>
+                                      void handleDeleteMemory(mem.id)
+                                    }
+                                    size="compact"
+                                    tone="danger"
+                                  >
+                                    <Icon icon={Delete02Icon} size={12} />
+                                    {t(m.deleteAction)}
+                                  </Button>
+                                </li>
+                              ),
+                            )}
+                          </ul>
+                        )}
+                        <form
+                          className="space-y-2"
+                          onSubmit={(e) => void handleSaveMemory(e)}
+                        >
+                          <input
+                            className={fieldControlClassName}
+                            onChange={(e) => setMemoryKey(e.target.value)}
+                            placeholder={t(m.memoryKeyPlaceholder)}
+                            required
+                            value={memoryKey}
+                          />
+                          <input
+                            className={fieldControlClassName}
+                            onChange={(e) => setMemoryContent(e.target.value)}
+                            placeholder={t(m.memoryContentPlaceholder)}
+                            required
+                            value={memoryContent}
+                          />
                           <Button
-                            disabled={
-                              mutations.upsertPrivateConnector.isPending
-                            }
+                            disabled={mutations.upsertPrivateMemory.isPending}
                             size="compact"
                             tone="secondary"
                             type="submit"
                           >
-                            {t(m.saveConnectorAction)}
+                            {t(m.saveMemoryAction)}
                           </Button>
-                        </div>
-                      </form>
-                    </section>
+                        </form>
+                      </section>
+
+                      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                        <h3 className="text-sm font-semibold text-foreground">
+                          {t(m.privateConnectorsHeading)}
+                        </h3>
+                        {(privateSessionQuery.data?.connectors ?? []).length ===
+                        0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            {t(m.privateConnectorsEmpty)}
+                          </p>
+                        ) : (
+                          <ul className="space-y-2">
+                            {(privateSessionQuery.data?.connectors ?? []).map(
+                              (conn) => (
+                                <li
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                  key={conn.id}
+                                >
+                                  <div className="min-w-0">
+                                    <p className="font-medium text-foreground">
+                                      {conn.connector_label}
+                                    </p>
+                                    <p className="font-mono text-[11px] text-muted-foreground">
+                                      {conn.connector_id}
+                                    </p>
+                                  </div>
+                                  <Button
+                                    data-voice-risk="never"
+                                    disabled={
+                                      mutations.deletePrivateConnector.isPending
+                                    }
+                                    onClick={() =>
+                                      void handleDeleteConnector(conn.id)
+                                    }
+                                    size="compact"
+                                    tone="danger"
+                                  >
+                                    {t(m.deleteAction)}
+                                  </Button>
+                                </li>
+                              ),
+                            )}
+                          </ul>
+                        )}
+                        <form
+                          className="grid gap-2 sm:grid-cols-2"
+                          onSubmit={(e) => void handleSaveConnector(e)}
+                        >
+                          <input
+                            className={fieldControlClassName}
+                            onChange={(e) => setConnectorId(e.target.value)}
+                            placeholder={t(m.connectorIdPlaceholder)}
+                            required
+                            value={connectorId}
+                          />
+                          <input
+                            className={fieldControlClassName}
+                            onChange={(e) => setConnectorLabel(e.target.value)}
+                            placeholder={t(m.connectorLabelPlaceholder)}
+                            required
+                            value={connectorLabel}
+                          />
+                          <input
+                            className={`${fieldControlClassName} sm:col-span-2`}
+                            onChange={(e) => setConnectorScopes(e.target.value)}
+                            placeholder={t(m.connectorScopesLabel)}
+                            value={connectorScopes}
+                          />
+                          <div>
+                            <Button
+                              disabled={
+                                mutations.upsertPrivateConnector.isPending
+                              }
+                              size="compact"
+                              tone="secondary"
+                              type="submit"
+                            >
+                              {t(m.saveConnectorAction)}
+                            </Button>
+                          </div>
+                        </form>
+                      </section>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             )
           ) : null}
 
           {activeTab === "knowledge" ? (
-            <div className="grid gap-5 lg:grid-cols-2">
-              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                  <Icon icon={BookOpen01Icon} size={15} />
-                  {t(m.sharedKnowledgeHeading)}
-                </h3>
-                {(knowledgeQuery.data?.shared_knowledge ?? []).length === 0 ? (
-                  <p className="text-xs text-muted-foreground">
-                    {t(m.sharedKnowledgeEmpty)}
-                  </p>
-                ) : (
-                  <ul className="space-y-2.5">
-                    {(knowledgeQuery.data?.shared_knowledge ?? []).map(
-                      (entry) => (
-                        <li
-                          className="space-y-1 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
-                          key={entry.id}
-                        >
-                          <p className="font-semibold text-foreground">
-                            {entry.title}
-                          </p>
-                          {entry.summary ? (
-                            <p className="text-muted-foreground">
-                              {entry.summary}
-                            </p>
-                          ) : null}
-                          <p className="whitespace-pre-wrap text-foreground">
-                            {entry.content_markdown}
-                          </p>
-                        </li>
-                      ),
-                    )}
-                  </ul>
-                )}
-
-                {!isAuditor ? (
-                  <form
-                    className="space-y-2.5 border-t border-border pt-3"
-                    onSubmit={(e) => void handleSubmitContribution(e)}
+            knowledgeQuery.isError ? (
+              <div
+                className="space-y-3 rounded-2xl border border-border bg-card p-4"
+                data-team-bot-knowledge-error="true"
+              >
+                <FormFeedback tone="danger">
+                  {errorMessage(knowledgeQuery.error) ||
+                    t(uxm.teamBotKnowledgeLoadError)}
+                </FormFeedback>
+                <div>
+                  <Button
+                    loading={knowledgeQuery.isFetching}
+                    onClick={() => void knowledgeQuery.refetch()}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
                   >
-                    <h4 className="text-xs font-semibold text-foreground">
-                      {t(m.contributeHeading)}
-                    </h4>
-                    <p className="text-[11px] text-muted-foreground">
-                      {t(m.contributeHint)}
+                    {t(m.retryAction)}
+                  </Button>
+                </div>
+              </div>
+            ) : knowledgeQuery.isPending ? (
+              <div
+                aria-busy="true"
+                className="grid gap-5 lg:grid-cols-2"
+                role="status"
+              >
+                <Skeleton className="h-56 w-full rounded-2xl" />
+                <Skeleton className="h-56 w-full rounded-2xl" />
+              </div>
+            ) : (
+              <div className="grid gap-5 lg:grid-cols-2">
+                <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                  <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                    <Icon icon={BookOpen01Icon} size={15} />
+                    {t(m.sharedKnowledgeHeading)}
+                  </h3>
+                  {(knowledgeQuery.data?.shared_knowledge ?? []).length ===
+                  0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.sharedKnowledgeEmpty)}
                     </p>
-                    <input
-                      className={fieldControlClassName}
-                      onChange={(e) => setContribTitle(e.target.value)}
-                      placeholder={t(m.contribTitlePlaceholder)}
-                      required
-                      value={contribTitle}
-                    />
-                    <input
-                      className={fieldControlClassName}
-                      onChange={(e) => setContribSummary(e.target.value)}
-                      placeholder={t(m.contribSummaryPlaceholder)}
-                      value={contribSummary}
-                    />
-                    <textarea
-                      className={fieldControlClassName}
-                      onChange={(e) => setContribContent(e.target.value)}
-                      placeholder={t(m.contribContentPlaceholder)}
-                      required
-                      rows={3}
-                      value={contribContent}
-                    />
-                    <input
-                      className={fieldControlClassName}
-                      onChange={(e) => setContribTags(e.target.value)}
-                      placeholder={t(m.contribTagsLabel)}
-                      value={contribTags}
-                    />
-                    <Button
-                      data-voice-risk="confirm"
-                      disabled={mutations.submitContribution.isPending}
-                      size="compact"
-                      tone="primary"
-                      type="submit"
-                    >
-                      {t(m.submitContribAction)}
-                    </Button>
-                  </form>
-                ) : null}
-              </section>
+                  ) : (
+                    <ul className="space-y-2.5">
+                      {(knowledgeQuery.data?.shared_knowledge ?? []).map(
+                        (entry) => (
+                          <li
+                            className="space-y-1 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                            key={entry.id}
+                          >
+                            <p className="font-semibold text-foreground">
+                              {entry.title}
+                            </p>
+                            {entry.summary ? (
+                              <p className="text-muted-foreground">
+                                {entry.summary}
+                              </p>
+                            ) : null}
+                            <p className="whitespace-pre-wrap text-foreground">
+                              {entry.content_markdown}
+                            </p>
+                          </li>
+                        ),
+                      )}
+                    </ul>
+                  )}
 
-              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {t(m.reviewQueueHeading)}
-                </h3>
-                {(knowledgeQuery.data?.contributions ?? []).length === 0 ? (
-                  <p className="text-xs text-muted-foreground">
-                    {t(m.reviewQueueEmpty)}
-                  </p>
-                ) : (
-                  <ul className="space-y-3">
-                    {(knowledgeQuery.data?.contributions ?? []).map((item) => (
-                      <li
-                        className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
-                        key={item.id}
+                  {!isAuditor ? (
+                    <form
+                      className="space-y-2.5 border-t border-border pt-3"
+                      onSubmit={(e) => void handleSubmitContribution(e)}
+                    >
+                      <h4 className="text-xs font-semibold text-foreground">
+                        {t(m.contributeHeading)}
+                      </h4>
+                      <p className="text-[11px] text-muted-foreground">
+                        {t(m.contributeHint)}
+                      </p>
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setContribTitle(e.target.value)}
+                        placeholder={t(m.contribTitlePlaceholder)}
+                        required
+                        value={contribTitle}
+                      />
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setContribSummary(e.target.value)}
+                        placeholder={t(m.contribSummaryPlaceholder)}
+                        value={contribSummary}
+                      />
+                      <textarea
+                        className={fieldControlClassName}
+                        onChange={(e) => setContribContent(e.target.value)}
+                        placeholder={t(m.contribContentPlaceholder)}
+                        required
+                        rows={3}
+                        value={contribContent}
+                      />
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setContribTags(e.target.value)}
+                        placeholder={t(m.contribTagsLabel)}
+                        value={contribTags}
+                      />
+                      <Button
+                        data-voice-risk="confirm"
+                        disabled={mutations.submitContribution.isPending}
+                        size="compact"
+                        tone="primary"
+                        type="submit"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-foreground">
-                            {item.title}
-                          </span>
-                          <div className="flex flex-wrap gap-1">
-                            <StatusPill
-                              tone={
-                                item.privacy_precheck_passed
-                                  ? "success"
-                                  : "warning"
-                              }
-                            >
-                              {item.privacy_precheck_passed
-                                ? t(m.precheckPassedBadge)
-                                : t(m.precheckWarnBadge)}
-                            </StatusPill>
-                            {(() => {
-                              const statusMeta = contributionStatusMeta(
-                                item.status,
-                              );
-                              return (
-                                <StatusPill tone={statusMeta.tone}>
-                                  {t(statusMeta.message)}
+                        {t(m.submitContribAction)}
+                      </Button>
+                    </form>
+                  ) : null}
+                </section>
+
+                <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                  <h3 className="text-sm font-semibold text-foreground">
+                    {t(m.reviewQueueHeading)}
+                  </h3>
+                  {(knowledgeQuery.data?.contributions ?? []).length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.reviewQueueEmpty)}
+                    </p>
+                  ) : (
+                    <ul className="space-y-3">
+                      {(knowledgeQuery.data?.contributions ?? []).map(
+                        (item) => (
+                          <li
+                            className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                            key={item.id}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-foreground">
+                                {item.title}
+                              </span>
+                              <div className="flex flex-wrap gap-1">
+                                <StatusPill
+                                  tone={
+                                    item.privacy_precheck_passed
+                                      ? "success"
+                                      : "warning"
+                                  }
+                                >
+                                  {item.privacy_precheck_passed
+                                    ? t(m.precheckPassedBadge)
+                                    : t(m.precheckWarnBadge)}
                                 </StatusPill>
-                              );
-                            })()}
-                          </div>
-                        </div>
-                        <p className="whitespace-pre-wrap text-muted-foreground">
-                          {item.content_markdown}
-                        </p>
-                        {Array.isArray(item.privacy_precheck_warnings) &&
-                        item.privacy_precheck_warnings.length > 0 ? (
-                          <ul className="list-disc pl-4 text-[11px] text-app-warning">
-                            {item.privacy_precheck_warnings.map((w) => (
-                              <li key={w}>{w}</li>
-                            ))}
-                          </ul>
-                        ) : null}
-                        {canManage && item.status === "pending_approval" ? (
-                          <div className="flex items-center gap-2 pt-1">
-                            <Button
-                              data-voice-risk="confirm"
-                              disabled={mutations.reviewContribution.isPending}
-                              onClick={() =>
-                                void handleReviewContribution(
-                                  item.id,
-                                  "approve",
-                                )
-                              }
-                              size="compact"
-                              tone="primary"
-                            >
-                              <Icon icon={CheckmarkCircle02Icon} size={13} />
-                              {t(m.approveContribAction)}
-                            </Button>
-                            <Button
-                              data-voice-risk="confirm"
-                              disabled={mutations.reviewContribution.isPending}
-                              onClick={() =>
-                                void handleReviewContribution(item.id, "reject")
-                              }
-                              size="compact"
-                              tone="danger"
-                            >
-                              {t(m.rejectContribAction)}
-                            </Button>
-                          </div>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            </div>
+                                {(() => {
+                                  const statusMeta = contributionStatusMeta(
+                                    item.status,
+                                  );
+                                  return (
+                                    <StatusPill tone={statusMeta.tone}>
+                                      {t(statusMeta.message)}
+                                    </StatusPill>
+                                  );
+                                })()}
+                              </div>
+                            </div>
+                            <p className="whitespace-pre-wrap text-muted-foreground">
+                              {item.content_markdown}
+                            </p>
+                            {Array.isArray(item.privacy_precheck_warnings) &&
+                            item.privacy_precheck_warnings.length > 0 ? (
+                              <ul className="list-disc pl-4 text-[11px] text-app-warning">
+                                {item.privacy_precheck_warnings.map((w) => (
+                                  <li key={w}>{w}</li>
+                                ))}
+                              </ul>
+                            ) : null}
+                            {canManage && item.status === "pending_approval" ? (
+                              <div className="flex items-center gap-2 pt-1">
+                                <Button
+                                  data-voice-risk="confirm"
+                                  disabled={
+                                    mutations.reviewContribution.isPending
+                                  }
+                                  onClick={() =>
+                                    void handleReviewContribution(
+                                      item.id,
+                                      "approve",
+                                    )
+                                  }
+                                  size="compact"
+                                  tone="primary"
+                                >
+                                  <Icon
+                                    icon={CheckmarkCircle02Icon}
+                                    size={13}
+                                  />
+                                  {t(m.approveContribAction)}
+                                </Button>
+                                <Button
+                                  data-voice-risk="confirm"
+                                  disabled={
+                                    mutations.reviewContribution.isPending
+                                  }
+                                  onClick={() =>
+                                    void handleReviewContribution(
+                                      item.id,
+                                      "reject",
+                                    )
+                                  }
+                                  size="compact"
+                                  tone="danger"
+                                >
+                                  {t(m.rejectContribAction)}
+                                </Button>
+                              </div>
+                            ) : null}
+                          </li>
+                        ),
+                      )}
+                    </ul>
+                  )}
+                </section>
+              </div>
+            )
           ) : null}
 
           {activeTab === "anti-leak" ? (
@@ -1177,6 +1300,29 @@ export function TeamBotsPanel({
                   <p className="text-xs text-muted-foreground">
                     {t(m.leakAuditAdminOnly)}
                   </p>
+                ) : leakAuditQuery.isError ? (
+                  <div
+                    className="space-y-3"
+                    data-team-bot-leak-audit-error="true"
+                  >
+                    <FormFeedback tone="danger">
+                      {errorMessage(leakAuditQuery.error) ||
+                        t(uxm.teamBotLeakAuditLoadError)}
+                    </FormFeedback>
+                    <div>
+                      <Button
+                        loading={leakAuditQuery.isFetching}
+                        onClick={() => void leakAuditQuery.refetch()}
+                        size="compact"
+                        tone="secondary"
+                        type="button"
+                      >
+                        {t(m.retryAction)}
+                      </Button>
+                    </div>
+                  </div>
+                ) : leakAuditQuery.isPending ? (
+                  <Skeleton className="h-28 w-full rounded-xl" />
                 ) : (leakAuditQuery.data?.items ?? []).length === 0 ? (
                   <p className="text-xs text-muted-foreground">
                     {t(m.leakAuditEmpty)}

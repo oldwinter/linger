@@ -704,16 +704,17 @@ func TestApplyRuntimeDiscoveryPreservesIdentityAndRejectionsOnInconclusiveProbe(
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 
 	initialDiag := provider.RuntimeDiagnostic{
-		Type:                 "antigravity",
-		Status:               "ready",
-		Protocol:             "acp",
-		Version:              "1.5.26",
-		CheckedAt:            now,
-		ExecutablePath:       agyCanonical,
-		EntryPath:            agyBin,
-		AccountEmail:         "confirmed-a@example.com",
-		AccountKeyHash:       "hash-confirmed-a",
-		AccountIdentityKnown: true,
+		Type:                   "antigravity",
+		Status:                 "ready",
+		Protocol:               "acp",
+		Version:                "1.5.26",
+		CheckedAt:              now,
+		ExecutablePath:         agyCanonical,
+		EntryPath:              agyBin,
+		AccountEmail:           "confirmed-a@example.com",
+		AccountKeyHash:         "hash-confirmed-a",
+		AccountIdentityKnown:   true,
+		AntigravityLoginSource: localworkspace.AntigravityStorageKeychain,
 		Models: []provider.RuntimeModel{
 			{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen"},
 			{ID: "gemini-4-neon", Label: "Gemini 4 Neon"},
@@ -830,5 +831,31 @@ func TestApplyRuntimeDiscoveryPreservesIdentityAndRejectionsOnInconclusiveProbe(
 	inst, ok, lookupErr := providerCatalog.Lookup(ctx, "antigravity")
 	if lookupErr != nil || !ok || inst.AccountEmail != "confirmed-a@example.com" || inst.AccountKeyHash != "hash-confirmed-a" {
 		t.Fatalf("ProviderCatalog identity lost on inconclusive probe: %+v (ok=%v err=%v)", inst, ok, lookupErr)
+	}
+	if inst.AntigravityLoginSource != localworkspace.AntigravityStorageKeychain {
+		t.Error("direct refresh changed the confirmed login's quota scope")
+	}
+}
+
+func TestAntigravityInconclusiveRefreshWithoutPublicAccount(t *testing.T) {
+	for _, source := range []localworkspace.AntigravityCredentialStorageMode{localworkspace.AntigravityStorageKeychain, localworkspace.AntigravityStorageAPIKey} {
+		prev := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", ExecutablePath: "agy",
+			AntigravityLoginSource: source, AntigravityFileRetry: source == localworkspace.AntigravityStorageAPIKey}
+		inv := runtimeInventory{diagnostics: []provider.RuntimeDiagnostic{prev}}
+		next := provider.RuntimeDiagnostic{Type: prev.Type, Status: prev.Status, ExecutablePath: prev.ExecutablePath, AccountIdentityInconclusive: true}
+		got := inv.preserveInconclusiveIdentities(provider.DiscoveryResult{Diagnostics: []provider.RuntimeDiagnostic{next}}).Diagnostics[0]
+		if !got.AccountObservationCached || got.AntigravityLoginSource != source || got.AntigravityFileRetry != prev.AntigravityFileRetry {
+			t.Errorf("lost %s routing when no account label was available", source)
+		}
+	}
+}
+
+func TestAntigravityStoreChangeDoesNotRetainOtherAccount(t *testing.T) {
+	prev := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", ExecutablePath: "agy", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore, AccountEmail: "file@example.com", AccountKeyHash: "file", AccountIdentityKnown: true}
+	inv := runtimeInventory{diagnostics: []provider.RuntimeDiagnostic{prev}}
+	next := provider.RuntimeDiagnostic{Type: prev.Type, Status: prev.Status, ExecutablePath: prev.ExecutablePath, AntigravityLoginSource: localworkspace.AntigravityStorageKeychain, AccountIdentityInconclusive: true}
+	got := inv.preserveInconclusiveIdentities(provider.DiscoveryResult{Diagnostics: []provider.RuntimeDiagnostic{next}}).Diagnostics[0]
+	if got.AntigravityLoginSource != next.AntigravityLoginSource || got.AccountEmail != "" || got.AccountKeyHash != "" || got.AccountIdentityKnown {
+		t.Fatal("a confirmed store inherited another store's account")
 	}
 }

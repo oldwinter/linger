@@ -28,11 +28,60 @@ const (
 	AntigravityIdentityInconclusive
 )
 
+// AntigravityFileLogin records local routing evidence from an authenticated session.
+// The scope of an opaque grant is not evidence of a public account change.
+type AntigravityFileLogin struct {
+	// Bind a script's login to the executable validated by full discovery.
+	Script os.FileInfo `json:"-"`
+	// A forwarding script that only saw a file while Keychain was absent
+	// has not demonstrated that it requires the file when Keychain returns.
+	FollowsHost    bool   `json:"-"`
+	AccountKeyHash string `json:"-"`
+	Wrapper        bool   `json:"-"`
+	Independent    bool   `json:"-"`
+	// The account hash uses subject before email. A change in available
+	// metadata alone cannot establish that two grants belong to different users.
+	HasSubject bool `json:"-"`
+}
+
+// Route identifies changes in how a session selects a login. Keep opaque
+// credential rotation separate from executable and storage changes.
+func (login AntigravityFileLogin) Route() string {
+	switch {
+	case !login.Wrapper:
+		return ""
+	case login.Independent:
+		return "independent"
+	case login.FollowsHost:
+		return "forwarder"
+	default:
+		return "file-wrapper"
+	}
+}
+
+// UseKeychain reports whether a fresh session should withhold host files.
+func (login AntigravityFileLogin) UseKeychain(active, wrapper bool) bool {
+	return active && (!wrapper || login.FollowsHost)
+}
+
+// AntigravityHostLoginSource distinguishes an unavailable store from an
+// active Keychain whose public account metadata is temporarily unavailable.
+func AntigravityHostLoginSource(state AntigravityIdentityLookupState, keychain bool) AntigravityCredentialStorageMode {
+	if keychain {
+		return AntigravityStorageKeychain
+	}
+	if state == AntigravityIdentityInconclusive {
+		return ""
+	}
+	return AntigravityStorageFileStore
+}
+
 // AntigravityAppDataTokenState captures strictly non-secret metadata about
 // `<appDataDir>/antigravity-oauth-token` and the isolated keyring-unavailable
 // marker so callers detect file writes or replacements even when the written
 // bytes match the host seed digest.
 type AntigravityAppDataTokenState struct {
+	Unified            bool
 	Exists             bool
 	Digest             string
 	ModTimeUnixNano    int64
@@ -76,18 +125,17 @@ type AntigravityProbeIdentitySignal struct {
 	TokenModified             bool
 	KeyringUnavailableCreated bool
 	CustomWrapper             bool
+	KeychainRejected          bool
 }
 
-// IsCustomAntigravityWrapperPath reports whether an explicitly configured
-// Antigravity executable represents a custom wrapper rather than the official
-// `agy` binary. Explicit paths pointing to the official native `agy` binary
-// (for example `--antigravity-path /opt/homebrew/bin/agy`) return false so
-// macOS Keychain remains authoritative unless the child actually mutates the
-// isolated token or keyring-unavailable marker.
+// IsCustomAntigravityWrapperPath checks the executable itself even when
+// discovery omits an override for a path that matches PATH. A script named
+// agy may select its own login store before launching the native CLI.
 func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
 	trimmedOverride := strings.TrimSpace(overridePath)
 	if trimmedOverride == "" {
-		return false
+		path := strings.TrimSpace(canonicalPath)
+		return path != "" && isAntigravityScriptWrapperFile(path)
 	}
 	// Discovery normally provides a canonical path. Resolve it here too for
 	// consumers that only have the configured alias (including parked runs).
@@ -192,9 +240,13 @@ func ParseAntigravityPublicIdentity(raw []byte) (AntigravityPublicIdentity, bool
 
 // ReadAntigravityPublicIdentityInAppDataDir performs a symlink-safe,
 // zero-prompt read of strictly non-secret account metadata from
-// `<appDataDir>/antigravity-oauth-token` when present. Raw OAuth tokens are
+// the legacy or unified file login when present. Raw OAuth tokens are
 // never returned or retained, and OS Keychain is never accessed.
 func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPublicIdentity, bool) {
+	return readAntigravityPublicIdentityInAppDataDir(appDataDir, true)
+}
+
+func readAntigravityPublicIdentityInAppDataDir(appDataDir string, allowOpaqueLegacy bool) (AntigravityPublicIdentity, bool) {
 	trimmed := strings.TrimSpace(appDataDir)
 	if trimmed == "" {
 		return AntigravityPublicIdentity{}, false
@@ -204,15 +256,25 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 		return AntigravityPublicIdentity{}, false
 	}
 	defer root.Close()
-	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
-	if err != nil || len(data) == 0 {
+	data, name, err := readAntigravityLoginFromRoot(root)
+	if err != nil {
 		return AntigravityPublicIdentity{}, false
 	}
-	return ParseAntigravityPublicIdentity(data)
+	// A rotating, unparseable legacy seed alone is a credential change.
+	// Only a unified login or independent evidence of file use warrants
+	// a payload scope in discovery. Runtime homes retain their local scope.
+	return antigravityFileIdentity(data, name == antigravityUnifiedOAuthTokenFile || allowOpaqueLegacy)
+}
+
+func antigravityFileIdentity(data []byte, allowOpaque bool) (AntigravityPublicIdentity, bool) {
+	if id, ok := ParseAntigravityPublicIdentity(data); ok || !allowOpaque || len(data) == 0 {
+		return id, ok
+	}
+	return AntigravityPublicIdentity{AccountKeyHash: computeAntigravityIdentityHash("", "", "", data)}, true
 }
 
 // AntigravityAppDataTokenDigest returns a one-way SHA-256 hex digest of
-// `<appDataDir>/antigravity-oauth-token` without returning raw token contents,
+// the active file login without returning raw token contents,
 // and ok=false when the file is absent or unreadable. Callers use pre/post
 // digests to detect whether a child `agy` process or wrapper actually created
 // or modified the isolated token file.
@@ -237,16 +299,17 @@ func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataToken
 	if markerInfo, markerErr := root.Lstat(filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile)); markerErr == nil && markerInfo.Mode().IsRegular() {
 		state.KeyringUnavailable = true
 	}
-	info, statErr := root.Lstat(antigravityOAuthTokenFile)
-	if statErr != nil || !info.Mode().IsRegular() {
+	data, name, err := readAntigravityLoginFromRoot(root)
+	if err != nil || data == nil {
 		return state
 	}
-	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
-	if err != nil || data == nil {
+	info, statErr := root.Lstat(name)
+	if statErr != nil || !info.Mode().IsRegular() {
 		return state
 	}
 	sum := sha256.Sum256(data)
 	state.Exists = true
+	state.Unified = name == antigravityUnifiedOAuthTokenFile
 	state.Digest = hex.EncodeToString(sum[:])
 	state.ModTimeUnixNano = info.ModTime().UnixNano()
 	state.Size = info.Size()
@@ -255,7 +318,7 @@ func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataToken
 }
 
 // AntigravityRuntimeHomeTokenDigest returns a one-way SHA-256 hex digest of
-// `<runtimeHome>/gemini/antigravity-cli/antigravity-oauth-token` when present.
+// the Runtime home file login when present.
 func AntigravityRuntimeHomeTokenDigest(runtimeHome string) (string, bool) {
 	state := ReadAntigravityRuntimeHomeTokenState(runtimeHome)
 	return state.Digest, state.Exists
@@ -321,24 +384,26 @@ func AntigravityConfirmedDifferentAccount(left, right AntigravityPublicIdentity)
 // account; a distinct wrapper account without an email preserves an empty
 // email rather than borrowing the host account's email.
 func ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir string, environment map[string]string) (AntigravityPublicIdentity, bool) {
-	if strings.TrimSpace(appDataDir) != "" {
-		if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
-			if strings.TrimSpace(isolated.Email) != "" {
-				return isolated, true
-			}
-			for _, host := range antigravityHostIdentityCandidates(environment) {
-				if strings.TrimSpace(host.Email) != "" && AntigravitySameAccount(isolated, host) {
-					isolated.Email = host.Email
-					if isolated.DisplayName == "" {
-						isolated.DisplayName = host.DisplayName
-					}
-					break
-				}
-			}
-			return isolated, true
-		}
+	if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+		return antigravityIdentityWithMatchingEmail(isolated, environment), true
 	}
 	return ReadAntigravityHostActivePublicIdentity(environment)
+}
+
+func antigravityIdentityWithMatchingEmail(isolated AntigravityPublicIdentity, environment map[string]string) AntigravityPublicIdentity {
+	if isolated.Email != "" || isolated.AuthMethod == "" {
+		return isolated
+	}
+	for _, host := range antigravityHostIdentityCandidates(environment) {
+		if strings.TrimSpace(host.Email) != "" && AntigravitySameAccount(isolated, host) {
+			isolated.Email = host.Email
+			if isolated.DisplayName == "" {
+				isolated.DisplayName = host.DisplayName
+			}
+			break
+		}
+	}
+	return isolated
 }
 
 // ResolveAntigravityProbePublicIdentity resolves the effective public identity
@@ -371,18 +436,12 @@ func ResolveAntigravityProbePublicIdentityState(
 	signal AntigravityProbeIdentitySignal,
 	environment map[string]string,
 ) (AntigravityPublicIdentity, AntigravityIdentityLookupState) {
-	if signal.TokenModified || signal.KeyringUnavailableCreated {
-		if id, ok := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); ok {
-			return id, AntigravityIdentityKnown
+	fileConfirmed := signal.TokenModified || signal.KeyringUnavailableCreated || signal.KeychainRejected
+	if fileConfirmed || signal.CustomWrapper {
+		if id, ok := readAntigravityPublicIdentityInAppDataDir(appDataDir, fileConfirmed); ok {
+			return antigravityIdentityWithMatchingEmail(id, environment), AntigravityIdentityKnown
 		}
 		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent
-	}
-	if signal.CustomWrapper && strings.TrimSpace(appDataDir) != "" {
-		if _, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
-			if id, effOK := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); effOK {
-				return id, AntigravityIdentityKnown
-			}
-		}
 	}
 	hostID, hostState, keychainActive := ReadAntigravityHostActivePublicIdentityStateContext(ctx, environment)
 	if hostState == AntigravityIdentityInconclusive {
@@ -493,6 +552,12 @@ func ReadAntigravityEffectivePublicIdentity(runtimeHome string, environment map[
 // account metadata from the user's local antigravity-oauth-token file when
 // present. It never accesses OS Keychain secrets and never retains tokens.
 func ReadAntigravityLocalPublicIdentity(environment map[string]string) (AntigravityPublicIdentity, bool) {
+	return ReadAntigravityFileIdentity(environment, false)
+}
+
+// ReadAntigravityFileIdentity can include opaque grants for local quota checks.
+// An opaque seed alone is insufficient evidence of a public account change.
+func ReadAntigravityFileIdentity(environment map[string]string, allowOpaque bool) (AntigravityPublicIdentity, bool) {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
 		return AntigravityPublicIdentity{}, false
@@ -501,7 +566,7 @@ func ReadAntigravityLocalPublicIdentity(environment map[string]string) (Antigrav
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
-	return ParseAntigravityPublicIdentity(data)
+	return antigravityFileIdentity(data, allowOpaque)
 }
 
 // antigravityTokenSessionDigest returns a one-way SHA-256 digest identifying

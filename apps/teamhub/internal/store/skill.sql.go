@@ -159,6 +159,7 @@ SELECT skill.skill_id,
        manifest.content_hash,
        manifest.file_count,
        manifest.size_bytes,
+       manifest.frontmatter_extra,
        manifest.files,
        (cardinality(skill.default_agent_types)>0)::boolean AS is_default,
        CASE WHEN manifest.state='active' THEN 'active' ELSE 'disabled' END AS availability,
@@ -186,18 +187,19 @@ type GetReadableSkillManifestParams struct {
 }
 
 type GetReadableSkillManifestRow struct {
-	SkillID         string `json:"skill_id"`
-	ManifestVersion string `json:"manifest_version"`
-	Name            string `json:"name"`
-	Description     string `json:"description"`
-	ConfigSchema    []byte `json:"config_schema"`
-	ContentHash     []byte `json:"content_hash"`
-	FileCount       int32  `json:"file_count"`
-	SizeBytes       int64  `json:"size_bytes"`
-	Files           []byte `json:"files"`
-	IsDefault       bool   `json:"is_default"`
-	Availability    string `json:"availability"`
-	AccessScope     string `json:"access_scope"`
+	SkillID          string `json:"skill_id"`
+	ManifestVersion  string `json:"manifest_version"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	ConfigSchema     []byte `json:"config_schema"`
+	ContentHash      []byte `json:"content_hash"`
+	FileCount        int32  `json:"file_count"`
+	SizeBytes        int64  `json:"size_bytes"`
+	FrontmatterExtra []byte `json:"frontmatter_extra"`
+	Files            []byte `json:"files"`
+	IsDefault        bool   `json:"is_default"`
+	Availability     string `json:"availability"`
+	AccessScope      string `json:"access_scope"`
 }
 
 // Reads one sealed Skill Manifest version the caller may inspect in this Tenant,
@@ -219,6 +221,7 @@ func (q *Queries) GetReadableSkillManifest(ctx context.Context, arg GetReadableS
 		&i.ContentHash,
 		&i.FileCount,
 		&i.SizeBytes,
+		&i.FrontmatterExtra,
 		&i.Files,
 		&i.IsDefault,
 		&i.Availability,

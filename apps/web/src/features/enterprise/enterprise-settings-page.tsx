@@ -35,6 +35,7 @@ import {
   canViewEnterpriseConsole,
   enterpriseStatusQueryOptions,
   isEnterpriseAuditorOnly,
+  isEnterpriseOwner,
 } from "./enterprise-queries";
 
 type EnterpriseConsoleTab =
@@ -175,6 +176,7 @@ export function EnterpriseSettingsPage() {
   }
 
   const isAuditor = isEnterpriseAuditorOnly(status.caller_role);
+  const isOwner = isEnterpriseOwner(status);
   const canWrite = canMutateEnterpriseConsole(status);
   const canWriteOrg = canEditEnterpriseOrganization(status);
   const canInstall = canInstallEnterpriseLicense(status);
@@ -282,6 +284,7 @@ export function EnterpriseSettingsPage() {
           canInstallLicense={canInstall}
           canWriteOrg={canWriteOrg}
           client={client}
+          key={tenantId}
           status={status}
           tenantId={tenantId}
         />
@@ -291,6 +294,8 @@ export function EnterpriseSettingsPage() {
         <EnterpriseIdentityTab
           canWrite={canWrite}
           client={client}
+          isOwner={isOwner}
+          key={tenantId}
           tenantId={tenantId}
         />
       ) : null}
@@ -299,6 +304,7 @@ export function EnterpriseSettingsPage() {
         <EnterprisePolicyTab
           canWrite={canWrite}
           client={client}
+          key={tenantId}
           tenantId={tenantId}
         />
       ) : null}
@@ -306,6 +312,7 @@ export function EnterpriseSettingsPage() {
       {activeTab === "audit" ? (
         <EnterpriseAuditTab
           client={client}
+          key={tenantId}
           status={status}
           tenantId={tenantId}
         />
@@ -315,12 +322,19 @@ export function EnterpriseSettingsPage() {
         <EnterpriseInferenceTab
           canWrite={canWrite}
           client={client}
+          key={tenantId}
           tenantId={tenantId}
         />
       ) : null}
 
       {activeTab === "team-bots" ? (
-        <TeamBotsPanel client={client} tenantId={tenantId} />
+        <TeamBotsPanel
+          canWrite={canWrite}
+          client={client}
+          isAuditor={isAuditor}
+          key={tenantId}
+          tenantId={tenantId}
+        />
       ) : null}
     </div>
   );

@@ -162,6 +162,7 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
                 <button
                   aria-label={t(m.notNow)}
                   className="card-hero-close"
+                  data-voice-risk="never"
                   disabled={busy || saving}
                   onClick={() => void decide({ decision: "deny" })}
                   type="button"

@@ -216,6 +216,7 @@ export function useRoomConversation({
   messagesQueryKey,
   onMessagePresented,
   openLiveActivity,
+  membershipRoomId,
   outboxScope,
   roomId,
   tenantId,
@@ -242,6 +243,7 @@ export function useRoomConversation({
     sourceMessageId?: string,
     focusActivityId?: string,
   ) => void;
+  membershipRoomId?: string;
   outboxScope: RoomMessageOutboxScope;
   roomId: string;
   tenantId: string;
@@ -268,6 +270,7 @@ export function useRoomConversation({
       });
     },
     onMessagePresented,
+    membershipRoomId,
     outboxScope,
     roomId,
   });

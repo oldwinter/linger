@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  BaseWindow,
   BrowserWindow,
   Menu,
   Notification,
@@ -80,6 +81,10 @@ import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
+import {
+  DockVisibilityLingerxModule,
+  markTransientOverlayWindow,
+} from "./dock-visibility-lingerx.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -443,7 +448,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({ quit: () => void requestQuit() });
   const mobileCompanionRef: { current?: MobileCompanionModule } = {};
-  const windows = new WindowManagerModule({
+  const dockVisibilityRef: { current?: DockVisibilityLingerxModule } = {};
+  const windows: WindowManagerModule = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
     gatewayPreload: path.join(here, "../preload/gateway.cjs"),
@@ -452,10 +458,26 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     localServerManaged: (url) => localServer.ownsWindow(url),
     localServerResumable: async (url) =>
       Boolean(config.get().computerId) && (await localServer.isStarting(url)),
-    hideOnClose: () =>
-      process.platform !== "linux" || setup.visible()
+    hideOnClose: () => {
+      if (process.platform === "darwin") {
+        return (
+          dockVisibilityRef.current?.resolveMainWindowCloseDecision(
+            windows.window(),
+          ) ?? true
+        );
+      }
+      return process.platform !== "linux" || setup.visible()
         ? true
-        : tray.checkAvailable(),
+        : tray.checkAvailable();
+    },
+    onBeforeShow: () => {
+      void dockVisibilityRef.current?.restoreDock("window_show");
+    },
+    onHiddenOnClose: () => {
+      void dockVisibilityRef.current?.handleMainWindowClosedToHide(
+        windows.window(),
+      );
+    },
     requestQuit: () => requestQuit(),
     openMobileCompanion: () => mobileCompanionRef.current?.show(),
     ...(process.platform === "darwin"
@@ -776,6 +798,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const herdrCoreBridge = new HerdrCoreBridgeModule({
     daemonStateDirectory: path.join(daemonDirectory, "state"),
     stateDir: path.join(userData, "worktrees"),
+    detectorDeps: { loginShellEnv: loginShell },
+    powerMonitor,
     openPath: (directoryPath) => shell.openPath(directoryPath),
     ...(process.platform === "linux" ? { openWithXdg } : {}),
   });
@@ -1154,6 +1178,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     power,
     herdrCoreBridge,
     sessionCookie: webSessionCookie,
+    onBeforeShow: () => {
+      void dockVisibilityRef.current?.restoreDock("auxiliary_window_show");
+    },
   });
   mobileCompanionRef.current = mobileCompanion;
   const tailscaleMesh = new TailscaleMeshModule({
@@ -1337,6 +1364,38 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       return kind === "downloading" || kind === "installing";
     },
   });
+  const dockVisibility = new DockVisibilityLingerxModule({
+    ...(app.dock ? { dock: app.dock } : {}),
+    checkTrayAvailable: () => tray.checkAvailable(),
+    isTrayAvailableSync: () => tray.isAvailableSync(),
+    isMainWindowVisible: () => Boolean(windows.window()?.isVisible()),
+    isAppHidden: () =>
+      process.platform === "darwin" &&
+      typeof app.isHidden === "function" &&
+      app.isHidden(),
+    getAllWindows: () => BaseWindow.getAllWindows(),
+    observeBrowserWindowCreated: (listener) => {
+      const onCreated = (_event: unknown, win: BrowserWindow): void => {
+        listener(win);
+      };
+      app.on("browser-window-created", onCreated);
+      return () => {
+        app.off("browser-window-created", onCreated);
+      };
+    },
+    observeAppActivated: (listener) => {
+      app.on("did-become-active", listener);
+      app.on("browser-window-focus", listener);
+      return () => {
+        app.off("did-become-active", listener);
+        app.off("browser-window-focus", listener);
+      };
+    },
+    onEmergencyRecoverWindow: () => {
+      windows.show();
+    },
+  });
+  dockVisibilityRef.current = dockVisibility;
   const powerAwake = new PowerAwakeLingerxModule({
     host: electronPowerAwake(),
     ...(localVaultsHost.unifiedGateway
@@ -1372,6 +1431,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     status,
     power,
     powerAwake,
+    dockVisibility,
     windows,
     localServer,
     mobileCompanion,
@@ -1553,6 +1613,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     prepareQuit: () => {
       // Only release PowerAwakeGuard once quit is confirmed (never before
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
+      dockVisibility.prepareQuit();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1648,7 +1709,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       readyMs: readyAt,
       startedMs: Math.round(process.uptime() * 1000),
     });
-    lifecycle.markStarted(() => setup.showApp());
+    lifecycle.markStarted(() => {
+      void dockVisibility.restoreDock("activate");
+      setup.showApp();
+    });
   } catch (error) {
     lifecycle.markStartFailed();
     if (lifecycle.shouldAbortStart()) {
@@ -1941,6 +2005,7 @@ async function renderHtmlToPdfExclusive(html: string): Promise<Uint8Array> {
         javascript: false,
       },
     });
+    markTransientOverlayWindow(win);
     const renderPromise = (async (): Promise<Uint8Array> => {
       await win.loadFile(htmlPath);
       const pdf = await win.webContents.printToPDF({

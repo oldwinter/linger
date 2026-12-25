@@ -1,10 +1,8 @@
 import {
   Alert02Icon,
-  Cancel01Icon,
   Clock01Icon,
   CommandLineIcon,
   SentIcon,
-  Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useMemo, useState } from "react";
@@ -23,6 +21,7 @@ import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { roomRunStatusesQueryOptions } from "../room-queries";
 import {
   projectRuntimeChatPresentation,
+  runtimeStoppedEvent,
   type RuntimeActivityPresentation,
 } from "../runtime-status/runtime-presentation-events";
 import { roomRuntimePresentationEventsQueryOptions } from "../runtime-status/runtime-presentation-events-query";
@@ -39,8 +38,7 @@ import {
   waitingBackgroundPrimaryLabel,
   waitingBackgroundUnresponsiveLabel,
 } from "../runtime-status/waiting-background-presentation";
-import { latestPlan, type SteerPlanStep } from "../steer-run";
-import { steerRunMessages } from "../steer-run.messages";
+import { latestPlan } from "../steer-run";
 import type { MessageComposition } from "./message-composer";
 import { liveRunCapsuleMessages as m } from "./live-run-capsule.messages";
 import {
@@ -50,10 +48,10 @@ import {
   type LiveRunDisplayMode,
 } from "./live-run-lingerx/live-run-calm-model";
 import {
-  LiveRunCalmProgressStrip,
   LiveRunCalmTechnicalDetailsRow,
   LiveRunCalmTelemetryLayer,
 } from "./live-run-lingerx/live-run-calm-summary";
+import { LiveRunPlan } from "./live-run-lingerx/live-run-plan";
 
 export interface LiveRunDetailsPanelProps {
   client: TeamHubClient;
@@ -377,45 +375,20 @@ export function LiveRunDetailsPanel({
         </div>
       ) : null}
 
-      <LiveRunCalmProgressStrip
+      <LiveRunPlan
+        active={
+          steps.length > 0 &&
+          run.status === "active" &&
+          !run.replied &&
+          !runtimeStoppedEvent(eventRecords)
+        }
         activeStage={phaseState.stage}
         displayMode={resolvedDisplayMode}
+        key={JSON.stringify([tenantId, roomId, run.id, run.run_id])}
         progress={progress}
+        steps={steps}
         toolCount={phaseState.toolCount}
       />
-
-      {steps.length > 0 ? (
-        <ol
-          aria-label={t(steerRunMessages.runPlan)}
-          className="max-h-40 space-y-1 overflow-y-auto pr-0.5"
-        >
-          {steps.map((step, index) => (
-            <li
-              className={cn(
-                "flex items-start gap-2 rounded-lg px-2 py-1 text-xs",
-                step.status === "in_progress"
-                  ? "bg-card text-foreground shadow-outline"
-                  : "text-muted-foreground",
-              )}
-              key={`${index}-${step.content}`}
-            >
-              <StepStatusGlyph status={step.status} />
-              <span
-                className={cn(
-                  "min-w-0 flex-1 leading-4",
-                  step.status === "completed" && "line-through opacity-75",
-                  step.status === "canceled" && "line-through opacity-60",
-                )}
-              >
-                {step.content}
-              </span>
-              <span className="shrink-0 text-2xs text-app-subtle">
-                {t(stepStatusMessage(step.status))}
-              </span>
-            </li>
-          ))}
-        </ol>
-      ) : null}
 
       <form
         className="flex items-center gap-1.5"
@@ -472,50 +445,6 @@ export function LiveRunDetailsPanel({
       ) : null}
     </div>
   );
-}
-
-function StepStatusGlyph({ status }: { status: SteerPlanStep["status"] }) {
-  if (status === "completed") {
-    return (
-      <span
-        aria-hidden="true"
-        className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center text-app-status-success-text"
-      >
-        <Icon icon={Tick02Icon} size={12} />
-      </span>
-    );
-  }
-  if (status === "in_progress") {
-    return (
-      <span
-        aria-hidden="true"
-        className="mt-1 size-2 shrink-0 rounded-full bg-app-info ring-2 ring-(--app-info)/25"
-      />
-    );
-  }
-  if (status === "canceled") {
-    return (
-      <span
-        aria-hidden="true"
-        className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center text-app-subtle"
-      >
-        <Icon icon={Cancel01Icon} size={12} />
-      </span>
-    );
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className="mt-1 size-2 shrink-0 rounded-full border border-border-hover"
-    />
-  );
-}
-
-function stepStatusMessage(status: SteerPlanStep["status"]) {
-  if (status === "completed") return steerRunMessages.stepCompleted;
-  if (status === "in_progress") return steerRunMessages.stepInProgress;
-  if (status === "canceled") return steerRunMessages.stepCanceled;
-  return steerRunMessages.stepPending;
 }
 
 function resolveActiveToolTitle(

@@ -222,6 +222,7 @@ export function RoomHistoryShareDialog({
         ) : (
           <Button
             className="mt-4 w-full"
+            data-voice-risk="never"
             tone="primary"
             disabled={create.isPending || !canCreate}
             onClick={() => {
@@ -369,7 +370,7 @@ export function RoomHistoryShareDialog({
                       </span>
                     ) : isConfirming ? null : (
                       <Button
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         disabled={revoke.isPending}
                         loading={isRevokingRow}
                         onClick={() => setConfirmingRevokeId(item.id)}
@@ -387,6 +388,7 @@ export function RoomHistoryShareDialog({
                       </p>
                       <div className="flex items-center gap-1.5">
                         <Button
+                          data-voice-close=""
                           disabled={revoke.isPending}
                           onClick={() => setConfirmingRevokeId(null)}
                           size="compact"
@@ -395,7 +397,7 @@ export function RoomHistoryShareDialog({
                           {t(commonMessages.cancel)}
                         </Button>
                         <Button
-                          data-voice-risk="confirm"
+                          data-voice-risk="never"
                           disabled={revoke.isPending && !isRevokingRow}
                           loading={isRevokingRow}
                           onClick={() => {

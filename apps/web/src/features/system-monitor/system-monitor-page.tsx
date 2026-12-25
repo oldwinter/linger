@@ -295,7 +295,11 @@ export function SystemMonitorPage({
         </Suspense>
       ) : activeSurfaceTab === "network" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" />}>
-          <NetworkActivityPanel client={client} tenantId={tenantId} />
+          <NetworkActivityPanel
+            client={client}
+            key={tenantId}
+            tenantId={tenantId}
+          />
         </Suspense>
       ) : activeSurfaceTab === "usage" ? (
         <UsageTelemetryView tenantId={tenantId} />

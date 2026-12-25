@@ -222,7 +222,6 @@ export function CitationProvenancePopover({
           className="inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-lg border border-app-border/60 bg-app-surface-soft/45 px-2 py-0.5 text-left text-[11px] leading-4 text-app-muted transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/85 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] motion-reduce:transition-none"
           data-testid="citations-toggle-pill"
           data-voice-close={expanded ? "" : undefined}
-          data-voice-risk="never"
           onClick={() => setExpanded((current) => !current)}
           ref={toggleButtonRef}
           type="button"
@@ -270,11 +269,6 @@ export function CitationProvenancePopover({
             <button
               className="inline-flex min-h-7 max-w-[180px] items-center gap-1.5 rounded-lg border border-app-border/55 bg-app-surface-soft/35 px-2 py-0.5 text-[11px] leading-4 text-app-body transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] sm:max-w-[200px] motion-reduce:transition-none"
               data-citation-chip-id={citation.id}
-              data-voice-risk={
-                citation.kind === "document" || airgapEnabled
-                  ? "never"
-                  : undefined
-              }
               key={citation.id}
               onClick={() => handleQuickChipClick(citation)}
               title={formatCitationChipTooltip(citation)}
@@ -298,7 +292,6 @@ export function CitationProvenancePopover({
             className="inline-flex min-h-7 shrink-0 items-center rounded-lg border border-app-border/55 bg-app-surface-soft/35 px-2 py-0.5 text-[11px] font-medium leading-4 tabular-nums text-app-muted transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] motion-reduce:transition-none"
             data-testid="citations-overflow-pill"
             data-voice-close={expanded ? "" : undefined}
-            data-voice-risk="never"
             onClick={() => setExpanded((current) => !current)}
             type="button"
           >
@@ -340,7 +333,6 @@ export function CitationProvenancePopover({
               className="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
               data-testid="citations-close-button"
               data-voice-close=""
-              data-voice-risk="never"
               onClick={() => collapsePanel(true)}
               type="button"
             >
@@ -387,7 +379,6 @@ export function CitationProvenancePopover({
                     <button
                       aria-pressed={isActive}
                       className="flex min-w-0 flex-1 items-start gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      data-voice-risk="never"
                       onClick={() => setActiveCitationId(citation.id)}
                       type="button"
                     >
@@ -431,7 +422,6 @@ export function CitationProvenancePopover({
                         citation.documentId && onOpenMessageFile ? (
                           <button
                             className="inline-flex min-h-7 items-center gap-1 rounded-md border border-app-border/75 bg-app-surface px-2 py-1 text-[11px] font-medium leading-4 text-app-ink transition-colors duration-150 hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-                            data-voice-risk="never"
                             onClick={(event) => {
                               event.stopPropagation();
                               handleOpenDocument(citation);
@@ -465,7 +455,6 @@ export function CitationProvenancePopover({
                                   ? "border-app-border/75 bg-app-surface font-medium text-app-ink hover:bg-app-surface-soft"
                                   : "border-transparent text-app-muted hover:border-app-border/60 hover:bg-app-surface hover:text-app-ink",
                               )}
-                              data-voice-risk="never"
                               onClick={(event) => {
                                 event.stopPropagation();
                                 handleCopyUrl(citation);

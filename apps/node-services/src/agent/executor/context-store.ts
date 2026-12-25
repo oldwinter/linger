@@ -997,6 +997,13 @@ function freezeCompactionState(
 ): ContextCompactionState {
   return Object.freeze({
     succeededRuns: state.succeededRuns,
+    ...(state.thresholdPercent
+      ? { thresholdPercent: state.thresholdPercent }
+      : {}),
+    ...(state.thresholdWindow
+      ? { thresholdWindow: state.thresholdWindow }
+      : {}),
+    ...(state.postTokens ? { postTokens: state.postTokens } : {}),
     ...(state.periodStartedAtMs !== undefined
       ? { periodStartedAtMs: state.periodStartedAtMs }
       : {}),
@@ -1016,6 +1023,13 @@ function contextCompactionState(
   if (!state) return undefined;
   return freezeCompactionState({
     succeededRuns: state.succeeded_runs,
+    ...(state.threshold_percent
+      ? { thresholdPercent: state.threshold_percent }
+      : {}),
+    ...(state.threshold_window
+      ? { thresholdWindow: state.threshold_window }
+      : {}),
+    ...(state.post_tokens ? { postTokens: state.post_tokens } : {}),
     ...(state.period_started_at_ms !== undefined
       ? { periodStartedAtMs: state.period_started_at_ms }
       : {}),
@@ -1043,6 +1057,13 @@ export function toWireCompactionState(
   if (!state) return undefined;
   return {
     succeeded_runs: state.succeededRuns,
+    ...(state.thresholdPercent
+      ? { threshold_percent: state.thresholdPercent }
+      : {}),
+    ...(state.thresholdWindow
+      ? { threshold_window: state.thresholdWindow }
+      : {}),
+    ...(state.postTokens ? { post_tokens: state.postTokens } : {}),
     ...(state.periodStartedAtMs !== undefined
       ? { period_started_at_ms: state.periodStartedAtMs }
       : {}),

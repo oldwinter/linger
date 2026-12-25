@@ -420,7 +420,7 @@ func agyFakeHookCommand(doc map[string]map[string][]map[string]any, eventName, n
 }
 
 func (f *agyFakeProcess) checkAuth(id json.RawMessage) bool {
-	if f.mode == "signed-out" && !f.authed {
+	if (f.mode == "signed-out" || f.mode == "signed-out-quota") && !f.authed {
 		f.fail(id, acpAuthRequired, "Authentication required")
 		return false
 	}
@@ -497,6 +497,9 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		f.result(id, agyFakeInitializeResult())
 	case "authenticate":
 		f.authed = params["methodId"] == "gemini-api-key"
+		if f.authed && f.mode == "signed-out-quota" {
+			f.mode = "midturn-quota-429-after-text"
+		}
 		f.result(id, map[string]any{})
 	case "session/list":
 		if !f.checkAuth(id) {

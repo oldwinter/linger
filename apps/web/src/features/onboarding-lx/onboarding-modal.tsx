@@ -66,7 +66,11 @@ export function OnboardingLxModal({
   const [rehearsed, setRehearsed] = useState(() =>
     Boolean(onboarding.state.milestones.quick_panel),
   );
-  const [previewIsland, setPreviewIsland] = useState(false);
+  const [previewIslandOverride, setPreviewIslandOverride] = useState<
+    boolean | null
+  >(null);
+  const showingIslandPreview =
+    previewIslandOverride ?? Boolean(desktopState?.hudIslandEnabled);
   const [selectedStarter, setSelectedStarter] = useState<number>(0);
 
   const platform = desktopState?.platform ?? "darwin";
@@ -580,6 +584,7 @@ export function OnboardingLxModal({
                       label={t(m.toggleTrayTitle)}
                       onChange={(next) => void onboarding.setOpenAtLogin(next)}
                       testId="onboarding-lx-toggle-tray"
+                      voiceRisk="never"
                     />
                   </div>
                   <div className="inline-flex w-fit items-center gap-2 rounded-md border border-border bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
@@ -611,25 +616,28 @@ export function OnboardingLxModal({
                       checked={desktopState?.hudIslandEnabled ?? false}
                       label={t(m.toggleIslandTitle)}
                       onChange={(next) => {
-                        setPreviewIsland(next);
+                        setPreviewIslandOverride(next);
                         void onboarding.setHudIsland(next);
                       }}
                       testId="onboarding-lx-toggle-island"
+                      voiceRisk="never"
                     />
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
-                      className="olx-accent-text text-xs font-medium hover:underline"
+                      aria-expanded={showingIslandPreview}
+                      className="olx-accent-text text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-testid="onboarding-lx-preview-island-btn"
-                      data-voice-close=""
-                      onClick={() => setPreviewIsland((prev) => !prev)}
+                      onClick={() =>
+                        setPreviewIslandOverride(!showingIslandPreview)
+                      }
                       type="button"
                     >
-                      {previewIsland || desktopState?.hudIslandEnabled
+                      {showingIslandPreview
                         ? t(m.toggleIslandHidePreviewBtn)
                         : t(m.toggleIslandPreviewBtn)}
                     </button>
-                    {previewIsland || desktopState?.hudIslandEnabled ? (
+                    {showingIslandPreview ? (
                       <div
                         className="olx-island-pill text-[11px]"
                         data-testid="onboarding-lx-island-preview"
@@ -796,6 +804,7 @@ export function OnboardingLxModal({
                       </span>
                       <button
                         className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                        data-voice-risk="never"
                         onClick={() =>
                           void onboarding.cancelBackgroundDownload()
                         }
@@ -877,11 +886,13 @@ function SwitchToggle({
   label,
   onChange,
   testId,
+  voiceRisk,
 }: {
   readonly checked: boolean;
   readonly label: string;
   readonly onChange: (next: boolean) => void;
   readonly testId: string;
+  readonly voiceRisk?: "confirm" | "never";
 }) {
   return (
     <button
@@ -892,6 +903,7 @@ function SwitchToggle({
         checked && "olx-switch--on",
       )}
       data-testid={testId}
+      data-voice-risk={voiceRisk}
       onClick={() => onChange(!checked)}
       role="switch"
       type="button"

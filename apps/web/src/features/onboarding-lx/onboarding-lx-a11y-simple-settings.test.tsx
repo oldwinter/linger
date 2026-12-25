@@ -201,6 +201,13 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     expect(bar).toContainElement(
       screen.getByTestId("simple-settings-quick-pair-phone"),
     );
+    expect(screen.getByTestId("simple-settings-back-btn")).toHaveAttribute(
+      "data-desktop-no-drag",
+      "",
+    );
+    expect(
+      screen.getByTestId("simple-settings-quick-pair-phone"),
+    ).toHaveAttribute("data-desktop-no-drag", "");
     const bounds = vi
       .spyOn(bar, "getBoundingClientRect")
       .mockReturnValue(new DOMRect(0, 44, 1573, 43));
@@ -378,5 +385,140 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     );
     expect(container).not.toHaveAttribute("aria-hidden");
     expect(container.inert).toBe(false);
+  });
+
+  it("allows hiding the HUD Island preview in OnboardingLxModal even when hudIslandEnabled is true and includes Pure Black OLED style overrides", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    const mockDesktopState = {
+      platform: "darwin",
+      version: "0.21.0",
+      enrolled: true,
+      openAtLogin: true,
+      hudIslandEnabled: true,
+      shortcuts: {
+        quickPanel: {
+          enabled: true,
+          accelerator: "CommandOrControl+Alt+Space",
+          defaultAccelerator: "CommandOrControl+Alt+Space",
+          alternateAccelerator: "Alt+Space",
+          registered: true,
+          conflict: false,
+        },
+        quickNoteAccelerator: "CommandOrControl+Shift+L",
+        platform: "darwin",
+      },
+      radar: {
+        scannedAt: "2026-12-25T00:00:00Z",
+        durationMs: 12,
+        outboundBytes: 0,
+        scanning: false,
+        hardware: {
+          platform: "darwin",
+          arch: "arm64",
+          totalMemoryBytes: 24 * 1024 ** 3,
+          unifiedMemory: true,
+          tier: "high",
+          diskSufficient: true,
+        },
+        harnesses: [],
+        engines: [],
+        installAudit: null,
+        summary: {
+          hasReadyLocalEngine: false,
+          hasReadyHarness: false,
+          hasMagpie: false,
+          readyCount: 0,
+        },
+      },
+      backgroundResume: null,
+      grantedFolders: [],
+      completedAt: "2026-12-25T00:00:00Z",
+      checklistDismissed: false,
+      milestones: {},
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      onboardingLx: {
+        getState: vi.fn(async () => mockDesktopState),
+        onState: vi.fn(() => () => {}),
+        onOpen: vi.fn(() => () => {}),
+        open: vi.fn(async () => undefined),
+        refreshRadar: vi.fn(async () => mockDesktopState),
+        setQuickPanelShortcut: vi.fn(async () => mockDesktopState),
+        tryQuickPanel: vi.fn(async () => mockDesktopState),
+        setOpenAtLogin: vi.fn(async () => mockDesktopState),
+        setHudIsland: vi.fn(async () => mockDesktopState),
+        pickReadOnlyFolder: vi.fn(async () => ({
+          granted: null,
+          state: mockDesktopState,
+        })),
+        updateState: vi.fn(async () => mockDesktopState),
+        cancelBackgroundDownload: vi.fn(async () => mockDesktopState),
+      },
+    };
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter
+              initialEntries={["/t/tenant-northstar/rooms/room-am/chat"]}
+            >
+              <InterfaceContext
+                value={makeInterfaceContextValue({ simple: false })}
+              >
+                <OnboardingLxProvider
+                  accountId="acct-hud-preview"
+                  activeRoomId="room-am"
+                  anotherMeRoomId="room-am"
+                  inChat
+                  inert={false}
+                  roomCount={1}
+                  tenantId="tenant-northstar"
+                >
+                  <ModalTriggerButton />
+                </OnboardingLxProvider>
+              </InterfaceContext>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByTestId("open-guide-trigger"));
+      await screen.findByTestId("onboarding-lx-modal");
+
+      const previewBtn = await screen.findByTestId(
+        "onboarding-lx-preview-island-btn",
+      );
+      expect(previewBtn).not.toHaveAttribute("data-voice-close");
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("onboarding-lx-island-preview"),
+        ).toBeVisible(),
+      );
+
+      // Clicking "Hide preview" hides the preview pill even while hudIslandEnabled=true.
+      fireEvent.click(previewBtn);
+      await waitFor(() =>
+        expect(screen.queryByTestId("onboarding-lx-island-preview")).toBeNull(),
+      );
+
+      // Pure Black OLED overrides exist in the injected stylesheet.
+      const styleText =
+        document.getElementById("lingerx-onboarding-lx-styles")?.textContent ??
+        "";
+      expect(styleText).toContain(
+        ':root[data-theme="dark"][data-theme-variant="black"] .olx-modal',
+      );
+    } finally {
+      if (prevDesktop === undefined) {
+        delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+      } else {
+        (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+      }
+    }
   });
 });

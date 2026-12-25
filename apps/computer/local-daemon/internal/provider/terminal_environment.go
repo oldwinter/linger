@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -48,10 +49,45 @@ var allowedTerminalMetaKeys = map[string]bool{
 	"XDG_CONFIG_HOME":     true,
 }
 
+// CachedPath reads the last completed capture without waiting for a shell.
+func (c *TerminalEnvironmentCache) CachedPath() string {
+	if p := c.resolvedPath.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// SetNPMGlobalBin is called after the asynchronous package probe. Resolve
+// never spawns npm on the Runtime discovery or provider-ready path.
+func (c *TerminalEnvironmentCache) SetNPMGlobalBin(bin string) {
+	if filepath.IsAbs(bin) {
+		c.npmBin.Store(&bin)
+	}
+}
+
+func (c *TerminalEnvironmentCache) publishPath(resolved map[string]string) {
+	path := resolved["PATH"]
+	if bin := c.npmBin.Load(); bin != nil {
+		path = appendNPMBin(path, *bin, runtime.GOOS)
+		resolved["PATH"] = path
+	}
+	c.resolvedPath.Store(&path)
+}
+
+func appendNPMBin(path, bin, platform string) string {
+	if platform == "windows" {
+		return AppendWindowsSearchPath(path, bin)
+	}
+	paths := append(filepath.SplitList(path), bin)
+	return strings.Join(deduplicatePathEntries(paths), string(os.PathListSeparator))
+}
+
 // TerminalEnvironmentCache caches the login-shell PATH and shell directory
 // metadata across discovery ticks, re-capturing only when watched shell startup
 // files or version-manager pointers change or when Runtime executables change.
 type TerminalEnvironmentCache struct {
+	resolvedPath            atomic.Pointer[string]
+	npmBin                  atomic.Pointer[string]
 	mu                      sync.Mutex
 	now                     func() time.Time
 	recheckInterval         time.Duration
@@ -120,7 +156,9 @@ func (c *TerminalEnvironmentCache) Resolve(ctx context.Context, source map[strin
 		resolved = make(map[string]string)
 	}
 	if runtime.GOOS == "windows" {
-		return c.resolveWindows(resolved)
+		resolved = c.resolveWindows(resolved)
+		c.publishPath(resolved)
+		return resolved
 	}
 	home := resolved["HOME"]
 	shell := resolved["SHELL"]
@@ -186,6 +224,7 @@ func (c *TerminalEnvironmentCache) Resolve(ctx context.Context, source map[strin
 	} else {
 		resolved["PATH"] = buildFallbackSearchPath(c.stabilizedInheritedPath, home)
 	}
+	c.publishPath(resolved)
 	return resolved
 }
 
@@ -207,7 +246,7 @@ func userRuntimeDirectories(home string) []string {
 	}
 	cleanHome := filepath.Clean(home)
 	directories := make([]string, 0, 5)
-	for _, relative := range []string{".local/bin", ".npm-global/bin", ".volta/bin", ".bun/bin", ".claude/local"} {
+	for _, relative := range []string{".local/bin", ".npm-global/bin", ".volta/bin", ".bun/bin", "go/bin", ".cargo/bin", ".local/share/mise/shims", ".asdf/shims", ".claude/local"} {
 		directories = append(directories, filepath.Join(cleanHome, relative))
 	}
 	directories = append(directories, nodeManagerDirectories(cleanHome)...)
@@ -218,6 +257,9 @@ func userRuntimeDirectories(home string) []string {
 // put executables when a login shell adds them to PATH.
 func commonRuntimeDirectories(home string) []string {
 	directories := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if runtime.GOOS == "linux" {
+		directories = append(directories, "/home/linuxbrew/.linuxbrew/bin")
+	}
 	return append(directories, userRuntimeDirectories(home)...)
 }
 

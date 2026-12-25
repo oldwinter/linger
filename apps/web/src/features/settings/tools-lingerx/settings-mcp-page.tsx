@@ -99,10 +99,14 @@ function formatTransportLabel(
  * two-tab hub while surfacing Enterprise external-MCP policies and RBAC.
  */
 export function SettingsMcpPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <SettingsMcpPageBody key={tenantId} tenantId={tenantId} />;
+}
+
+function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams, setSearchParams] = useSearchParams();
   const formId = useId();
 
@@ -845,6 +849,7 @@ export function SettingsMcpPage() {
                     </Button>
                     <Button
                       data-testid="mcp-shared-submit-btn"
+                      data-voice-risk="never"
                       loading={createSharedMutation.isPending}
                       size="compact"
                       tone="primary"

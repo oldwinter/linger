@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -55,18 +55,22 @@ export function WikiCollectionPage() {
         to={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       />
     );
-  if (collection === "writing") return <WikiWritingWalk />;
+  if (collection === "writing") return <WikiWritingWalk key={tenantId} />;
   if (collection === "graph")
     return (
       // Daily may turn out empty and show its intro, so its loading draws nothing.
       <Suspense fallback={null}>
-        <GraphPage />
+        <GraphPage key={tenantId} />
       </Suspense>
     );
   return (
-    <main className="workspace-scrollbar wiki-landing flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+    <main className="workspace-scrollbar wiki-landing flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-canvas">
       {isWikiCollection(collection) ? (
-        <WikiCollectionContent collection={collection} />
+        <WikiCollectionContent
+          collection={collection}
+          key={`${tenantId}\0${collection}`}
+          tenantId={requireRoomRouteParam(tenantId, "Tenant")}
+        />
       ) : (
         <div className="workspace-content mx-auto w-full px-4 py-6 md:px-8">
           <WikiBack />
@@ -102,8 +106,16 @@ function formatCollectionCount(
     : t(counts.total, { count: total });
 }
 
-function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+function WikiCollectionContent({
+  collection,
+  tenantId,
+}: {
+  collection: WikiCollection;
+  tenantId: string;
+}) {
+  const scopeKey = `${tenantId}\0${collection}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
   const collections = useWikiCollectionPages(tenantId);
   const { hasPublishedWiki, preview } = usePersonalWikiRefresh(tenantId);
   const nodes = useWikiGraphNodes(tenantId, hasPublishedWiki);
@@ -134,6 +146,16 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
   const searchBodies = useRef(
     new Map<string, { source: string; text: string }>(),
   );
+  useEffect(() => {
+    const bodies = searchBodies.current;
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+      bodies.clear();
+    };
+  }, [scopeKey]);
   const bodyText = (entry: WikiEntry) => {
     const source = entry.preview
       ? entry.preview.markdown
@@ -224,7 +246,11 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         <div className="flex flex-col items-start gap-3" role="alert">
           <p className="text-sm text-app-danger">{t(m.documentsUnavailable)}</p>
           <Button
-            onClick={() => collections.refetch()}
+            onClick={() => {
+              if (activeScopeRef.current !== scopeKey) return;
+              seqRef.current += 1;
+              collections.refetch();
+            }}
             size="compact"
             tone="secondary"
             type="button"

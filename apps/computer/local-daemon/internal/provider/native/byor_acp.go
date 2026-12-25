@@ -642,33 +642,37 @@ func DiscoverBYORModels(ctx context.Context, kind string, inv Invocation) (Model
 	return res.Models, nil
 }
 
-func byorSessionEffortSupport(options []acpConfigOption) *EffortSupport {
-	var opt *acpConfigOption
+// ACP categories describe intent, but only the advertised ID can be written.
+func byorEffortOption(options []acpConfigOption) *acpConfigOption {
 	for i := range options {
-		if options[i].ID == "reasoning_effort" || options[i].Category == "thought_level" {
-			opt = &options[i]
-			break
+		opt := &options[i]
+		if opt.ID == "reasoning_effort" || (opt.Category == "thought_level" && strings.TrimSpace(opt.ID) != "") {
+			return opt
 		}
 	}
+	return nil
+}
+
+// DSH advertises an empty string for provider default. OpenCode and Hermes
+// advertise the literal "default". Keep the wire value for writes.
+func byorEffortToken(value string) string {
+	return strings.TrimSpace(cmp.Or(value, "default"))
+}
+
+func byorSessionEffortSupport(options []acpConfigOption) *EffortSupport {
+	opt := byorEffortOption(options)
 	if opt == nil {
 		return nil
 	}
 	var efforts effortCatalog
-	defaultEffort := strings.TrimSpace(opt.CurrentValue)
-	if defaultEffort == "" {
-		defaultEffort = "default"
-	}
 	for _, choice := range opt.flattenedChoices() {
-		val := strings.TrimSpace(choice.Value)
-		if val == "" {
-			val = "default"
-		}
+		val := byorEffortToken(choice.Value)
 		if !ValidEffortToken(val) {
 			continue
 		}
 		efforts.add(val, strings.TrimSpace(choice.Description))
 	}
-	return efforts.support(defaultEffort)
+	return efforts.support(byorEffortToken(opt.CurrentValue))
 }
 
 func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContextWindow int) ModelList {
@@ -768,6 +772,7 @@ func byorCatalogFromSessionWithDefault(byor BYORSpec, session acpSession, discov
 			Label:         byor.DefaultModelLabel,
 			Provider:      byor.Kind,
 			Default:       true,
+			Effort:        sessionEffort,
 			ContextWindow: cw,
 		})
 	} else {
@@ -1628,49 +1633,38 @@ func (t *byorACPTurn) applyReasoningEffortOption(sessionID string, options []acp
 	if logger == nil {
 		logger = slog.Default()
 	}
-	wireValue := strings.TrimSpace(requested)
-	if strings.EqualFold(wireValue, "default") {
-		wireValue = ""
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return nil, false, nil
 	}
-	var opt *acpConfigOption
-	for i := range options {
-		if options[i].ID == "reasoning_effort" || options[i].Category == "thought_level" {
-			opt = &options[i]
-			break
-		}
+	if !ValidEffortToken(requested) {
+		return nil, false, fmt.Errorf("%s received an invalid reasoning_effort token", t.spec.DisplayName)
 	}
+	opt := byorEffortOption(options)
 	if opt == nil {
-		if wireValue == "" {
+		if strings.EqualFold(requested, "default") {
 			return nil, false, nil
 		}
 		logger.Warn("acp.reasoning_effort.missing_option",
 			"provider", t.spec.Kind,
-			"requested", wireValue,
+			"requested", requested,
 		)
-		return nil, false, fmt.Errorf("%s session did not advertise reasoning_effort option for requested effort %q", t.spec.DisplayName, wireValue)
+		return nil, false, fmt.Errorf("%s session did not advertise reasoning_effort option for requested effort %q", t.spec.DisplayName, requested)
 	}
-	configID := strings.TrimSpace(opt.ID)
-	if configID == "" {
-		configID = "reasoning_effort"
-	}
+	configID := opt.ID
 	choices := opt.flattenedChoices()
-	if len(choices) > 0 {
-		matched := false
-		for _, choice := range choices {
-			if strings.EqualFold(strings.TrimSpace(choice.Value), wireValue) {
-				wireValue = choice.Value
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			logger.Warn("acp.reasoning_effort.unsupported",
-				"provider", t.spec.Kind,
-				"requested", wireValue,
-			)
-			return nil, false, fmt.Errorf("%s does not offer reasoning_effort=%q", t.spec.DisplayName, wireValue)
-		}
+	match := slices.IndexFunc(choices, func(choice acpFlattenedConfigChoice) bool {
+		token := byorEffortToken(choice.Value)
+		return ValidEffortToken(token) && strings.EqualFold(token, requested)
+	})
+	if match < 0 {
+		logger.Warn("acp.reasoning_effort.unsupported",
+			"provider", t.spec.Kind,
+			"requested", requested,
+		)
+		return nil, false, fmt.Errorf("%s does not offer reasoning_effort=%q", t.spec.DisplayName, requested)
 	}
+	wireValue := choices[match].Value
 	if opt.CurrentValue == wireValue {
 		return nil, false, nil
 	}
@@ -1694,7 +1688,7 @@ func (t *byorACPTurn) applyReasoningEffortOption(sessionID string, options []acp
 	if json.Unmarshal(rawCfg, &cfgRes) == nil && len(cfgRes.ConfigOptions) > 0 {
 		var postOpt *acpConfigOption
 		for i := range cfgRes.ConfigOptions {
-			if cfgRes.ConfigOptions[i].ID == configID || cfgRes.ConfigOptions[i].ID == "reasoning_effort" || cfgRes.ConfigOptions[i].Category == "thought_level" {
+			if cfgRes.ConfigOptions[i].ID == configID {
 				postOpt = &cfgRes.ConfigOptions[i]
 				break
 			}
@@ -1708,7 +1702,7 @@ func (t *byorACPTurn) applyReasoningEffortOption(sessionID string, options []acp
 			return cfgRes.ConfigOptions, true, fmt.Errorf("%s did not confirm reasoning_effort=%q in updated configOptions", t.spec.DisplayName, wireValue)
 		}
 		actual := strings.TrimSpace(postOpt.CurrentValue)
-		if !strings.EqualFold(actual, wireValue) {
+		if !strings.EqualFold(actual, strings.TrimSpace(wireValue)) {
 			logger.Warn("acp.reasoning_effort.ignored",
 				"provider", t.spec.Kind,
 				"config_id", configID,

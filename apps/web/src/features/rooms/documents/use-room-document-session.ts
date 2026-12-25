@@ -28,10 +28,16 @@ import { useT } from "@/i18n/use-translation";
 
 import { artifactPreviewCache } from "../files/artifact-preview-cache";
 import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
-import { deleteRoomDocumentLocalCopies } from "./room-document-local-copies";
+import {
+  deleteRoomDocumentLocalCopies,
+  DocumentCopyError,
+} from "./room-document-local-copies";
 import { collaborationColor } from "./room-document-presence-model";
 import { preloadDocumentEditor } from "./document-editor-preload";
-import { documentPageMessages as m } from "./document-page.messages";
+import {
+  documentLocalCopyMessages,
+  documentPageMessages as m,
+} from "./document-page.messages";
 
 export function useRoomDocumentSession({
   client,
@@ -268,7 +274,8 @@ export function useRoomDocumentSession({
     }
     if (documentRuntimeUrl === undefined) return;
 
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     let opened: RoomDocumentCollaborationSession | undefined;
     setOpenError(undefined);
     void (async () => {
@@ -291,12 +298,21 @@ export function useRoomDocumentSession({
       void preloadDocumentEditor().catch(() => undefined);
       const { openRoomDocumentSession } =
         await import("./room-document-collaboration");
-      if (!active) return;
+      if (signal.aborted) return;
       opened = await openRoomDocumentSession({
         actorId,
         collaborationCredential: credentialValue,
         documentId: activeDocumentId,
-        onLocalCopiesDeleted: resyncSession,
+        signal,
+        onLocalCopiesDeleted: () => {
+          if (!signal.aborted) resyncSession();
+        },
+        onLocalCopyError: (error) => {
+          if (signal.aborted) return;
+          sessionRef.current = null;
+          setSession(null);
+          setOpenError(error);
+        },
         readOnly: credentialReadOnly,
         refreshCredential: async () => {
           const refreshed = await (
@@ -324,7 +340,7 @@ export function useRoomDocumentSession({
               void deleteRoomDocumentLocalCopies({
                 actorIds: [actorId],
                 documentId: activeDocumentId,
-              });
+              }).catch(() => undefined);
             throw error;
           });
           validateRefreshedCredential({
@@ -339,22 +355,22 @@ export function useRoomDocumentSession({
         stateHashVersion: documentStateHashVersion,
         user,
       });
-      if (!active) {
+      if (signal.aborted) {
         await opened.destroy();
         return;
       }
       sessionRef.current = opened;
       setSession(opened);
     })().catch((error: unknown) => {
-      if (active) setOpenError(error);
+      if (!signal.aborted) setOpenError(error ?? new Error());
     });
 
     return () => {
-      active = false;
+      controller.abort();
       const current = opened;
       sessionRef.current = null;
       setSession(null);
-      if (current !== undefined) void current.destroy();
+      if (current !== undefined) void current.destroy().catch(() => undefined);
     };
   }, [
     activeDocumentId,
@@ -382,7 +398,7 @@ export function useRoomDocumentSession({
     const current = sessionRef.current;
     sessionRef.current = null;
     setSession(null);
-    if (current !== null) void current.destroy();
+    if (current !== null) void current.destroy().catch(() => undefined);
   }
 
   const rawError =
@@ -446,6 +462,8 @@ function collaborationErrorMessage(
   t: Translate,
 ): string | undefined {
   if (error === undefined || error === null) return undefined;
+  if (error instanceof DocumentCopyError)
+    return t(documentLocalCopyMessages.unavailable);
   if (
     error instanceof TeamHubError &&
     error.status === 404 &&
@@ -453,7 +471,9 @@ function collaborationErrorMessage(
   ) {
     return t(m.documentUnavailable);
   }
-  return error instanceof Error ? error.message : t(m.collaborationOpenFailed);
+  return error instanceof Error && error.message.trim()
+    ? error.message
+    : t(m.collaborationOpenFailed);
 }
 
 function validateOpenInputs(input: {

@@ -83,6 +83,12 @@ export class RoomDocumentSaveTracker {
     this.#refresh();
   }
 
+  markLocalCopyFailed(): void {
+    this.#localHydrated = false;
+    this.#unacknowledgedLocalChanges = true;
+    this.#refresh();
+  }
+
   acceptDurableAck(value: unknown): boolean {
     if (!hasEnvelopeType(value, "durability_ack")) {
       return false;

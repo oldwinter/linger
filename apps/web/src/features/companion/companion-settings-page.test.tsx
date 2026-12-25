@@ -341,6 +341,10 @@ describe("CompanionSettingsPage", () => {
       }),
     ).toBeVisible();
 
+    expect(
+      screen.getByRole("button", { name: /Refresh Relay info/i }),
+    ).toBeEnabled();
+
     // Expert-only sections stay hidden in Simple mode
     expect(screen.queryByText("Cloud Time Machine")).not.toBeInTheDocument();
     expect(

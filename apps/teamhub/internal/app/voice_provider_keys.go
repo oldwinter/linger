@@ -117,6 +117,9 @@ func (a *App) getVoiceProviderKeys(c *gin.Context) {
 	} {
 		key, err := a.voiceKeys.Effective(c.Request.Context(), provider)
 		if err != nil {
+			if writeVoiceDatabaseFailure(c, err) {
+				return
+			}
 			a.logger.Error("voice.provider_keys_read_failed", "provider", string(provider), "error", err)
 			c.JSON(http.StatusInternalServerError, teamhubinternal.VoiceError{Code: "INTERNAL_ERROR", Message: "Voice provider keys could not be read"})
 			return
@@ -130,6 +133,9 @@ func (a *App) getVoiceProviderKeys(c *gin.Context) {
 		if !localEnabled && a.voice != nil {
 			enabled, err := a.voice.HasLocalSpeechEnabled(c.Request.Context())
 			if err != nil {
+				if writeVoiceDatabaseFailure(c, err) {
+					return
+				}
 				a.logger.Error("voice.local_speech_state_read_failed", "error", err)
 				c.JSON(http.StatusInternalServerError, teamhubinternal.VoiceError{Code: "INTERNAL_ERROR", Message: "Voice local speech state could not be read"})
 				return

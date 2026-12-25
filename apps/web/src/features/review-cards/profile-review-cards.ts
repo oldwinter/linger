@@ -98,8 +98,12 @@ export function saveReviewCardStore(
   store: ProfileReviewCardStore,
   storage: Pick<Storage, "setItem"> = window.localStorage,
 ): void {
-  storage.setItem(reviewCardsStorageKey(tenantId), JSON.stringify(store));
-  notifyPreferenceChange(REVIEW_CARDS_CHANGED);
+  try {
+    storage.setItem(reviewCardsStorageKey(tenantId), JSON.stringify(store));
+    notifyPreferenceChange(REVIEW_CARDS_CHANGED);
+  } catch {
+    // Storage can be full or blocked in privacy-restricted browser contexts.
+  }
 }
 
 /** Whether this browser keeps profile review cards for any Tenant. */

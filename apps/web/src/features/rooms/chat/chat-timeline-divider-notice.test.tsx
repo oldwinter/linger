@@ -178,10 +178,10 @@ describe("ChatTimelineDividerNotice", () => {
     expect(row).toHaveTextContent(formatShortTime(FIXED_CREATED_AT, "en-US"));
 
     // Previous runtime icon is softly dimmed; new runtime icon stays active.
-    const logos = [...row.querySelectorAll("img")];
+    const logos = [...row.querySelectorAll("svg[data-runtime-logo]")];
     expect(logos).toHaveLength(2);
-    expect(logos[0]!.className).toContain("grayscale");
-    expect(logos[1]!.className).not.toContain("grayscale");
+    expect(logos[0]!.getAttribute("class")).toContain("grayscale");
+    expect(logos[1]!.getAttribute("class")).not.toContain("grayscale");
 
     await act(() => setLanguage("zh-CN"));
     expect(row).toHaveTextContent(zhCN.chatDividers.noticeRuntimeScopeAgent);

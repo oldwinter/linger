@@ -244,7 +244,12 @@ describe(
       await expect(detailsBtn).toBeVisible();
       await detailsBtn.tap();
 
-      const terminalTab = screen.getByRole("tab", "Terminals");
+      const panelTabs = screen
+        .getByRole("complementary", "Panel sidebar", { exact: true })
+        .getByRole("group", "Panel tabs", { exact: true });
+      const terminalTab = panelTabs.getByRole("button", "Terminals", {
+        exact: true,
+      });
       await expect(terminalTab).toBeVisible();
       await terminalTab.tap();
 
@@ -319,13 +324,15 @@ describe(
       ).toBeHidden();
       const restored = await browser.evaluate(() => {
         const sb = document.querySelector<HTMLElement>(".panel-sidebar");
-        const tab = document.querySelector<HTMLElement>(
-          '[role="tab"][aria-selected="true"]',
-        );
         const root = document.getElementById("root");
         const active = document.activeElement as HTMLElement | null;
         return {
-          activeTab: tab?.textContent?.trim(),
+          activeTabs: Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              'aside[aria-label="Panel sidebar"] [role="group"][aria-label="Panel tabs"] button[aria-current="page"]',
+            ),
+            (button) => button.textContent?.trim(),
+          ),
           focusOnToggle:
             active?.getAttribute("data-testid") === "herdr-toggle-fullscreen",
           maximized: sb?.getAttribute("data-maximized"),
@@ -334,7 +341,7 @@ describe(
         };
       });
       expect(restored).toEqual({
-        activeTab: "Terminals",
+        activeTabs: ["Terminals"],
         focusOnToggle: true,
         maximized: null,
         rootInert: false,
@@ -613,7 +620,10 @@ describe(
         .locator('.room-header button[aria-label*="details"]')
         .first()
         .tap();
-      await screen.getByRole("tab", "Terminals").tap();
+      const panelTabs = screen
+        .getByRole("complementary", "Panel sidebar", { exact: true })
+        .getByRole("group", "Panel tabs", { exact: true });
+      await panelTabs.getByRole("button", "Terminals", { exact: true }).tap();
 
       const attachBtn = screen.getByRole("button", "Attach");
       await expect(attachBtn).toBeVisible();
@@ -761,12 +771,14 @@ describe(
       ).toBeHidden();
       await expect(selectPopup).toBeHidden();
       const afterTabSwitch = await browser.evaluate(() => {
-        const tab = document.querySelector<HTMLElement>(
-          '[role="tab"][aria-selected="true"]',
-        );
         const root = document.getElementById("root");
         return {
-          activeTab: tab?.textContent?.trim(),
+          activeTabs: Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              'aside[aria-label="Panel sidebar"] [role="group"][aria-label="Panel tabs"] button[aria-current="page"]',
+            ),
+            (button) => button.textContent?.trim(),
+          ),
           leakedMenus: document.querySelectorAll(
             '[data-select-portal][role="listbox"], [role="menu"], dialog[open]',
           ).length,
@@ -779,7 +791,7 @@ describe(
         };
       });
       expect(afterTabSwitch).toEqual({
-        activeTab: "Collaboration",
+        activeTabs: ["Collaboration"],
         leakedMenus: 0,
         portalPresent: false,
         rootInert: false,
@@ -789,7 +801,7 @@ describe(
       // Switch back to Terminals, expand fullscreen, open owned Launch dialog,
       // then switch tabs via Ctrl+Alt+ArrowRight -> Launch dialog also dismisses
       // cleanly with wsCount === 1.
-      await screen.getByRole("tab", "Terminals").tap();
+      await panelTabs.getByRole("button", "Terminals", { exact: true }).tap();
       await expect(xtermView).toBeVisible();
       await toggleFullscreen.tap();
       await expect(
@@ -823,7 +835,7 @@ describe(
       });
 
       // Switch back to Terminals tab: parked inline, same live session.
-      await screen.getByRole("tab", "Terminals").tap();
+      await panelTabs.getByRole("button", "Terminals", { exact: true }).tap();
       await expect(xtermView).toBeVisible();
 
       // Compact fullscreen (540px): open Pane actions -> focus Terminal tools /
@@ -855,21 +867,24 @@ describe(
       ).toBeHidden();
       await expect(browser.locator('[role="menu"]')).toBeHidden();
       const afterMenuChord = await browser.evaluate(() => ({
-        activeTab: document
-          .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-          ?.textContent?.trim(),
+        activeTabs: Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            'aside[aria-label="Panel sidebar"] [role="group"][aria-label="Panel tabs"] button[aria-current="page"]',
+          ),
+          (button) => button.textContent?.trim(),
+        ),
         menuCount: document.querySelectorAll('[role="menu"]').length,
         wsCount: (window as unknown as { __herdrMockWsCount?: number })
           .__herdrMockWsCount,
       }));
       expect(afterMenuChord).toEqual({
-        activeTab: "Collaboration",
+        activeTabs: ["Collaboration"],
         menuCount: 0,
         wsCount: 1,
       });
 
       await browser.setViewport({ height: 820, width: 1573 });
-      await screen.getByRole("tab", "Terminals").tap();
+      await panelTabs.getByRole("button", "Terminals", { exact: true }).tap();
       await expect(xtermView).toBeVisible();
 
       // Re-enter fullscreen, verify Shift+Tab stays inside dialog, and exit
@@ -895,12 +910,14 @@ describe(
 
       const state = await browser.evaluate(() => {
         const sb = document.querySelector<HTMLElement>(".panel-sidebar");
-        const tab = document.querySelector<HTMLElement>(
-          '[role="tab"][aria-selected="true"]',
-        );
         const active = document.activeElement as HTMLElement | null;
         return {
-          activeTab: tab?.textContent?.trim(),
+          activeTabs: Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              'aside[aria-label="Panel sidebar"] [role="group"][aria-label="Panel tabs"] button[aria-current="page"]',
+            ),
+            (button) => button.textContent?.trim(),
+          ),
           focusOnToggle:
             active?.getAttribute("data-testid") === "herdr-toggle-fullscreen",
           hasXterm: Boolean(
@@ -913,7 +930,7 @@ describe(
         };
       });
       expect(state).toEqual({
-        activeTab: "Terminals",
+        activeTabs: ["Terminals"],
         focusOnToggle: true,
         hasXterm: true,
         maximized: null,

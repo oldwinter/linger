@@ -103,7 +103,10 @@ it("blocks conflicts, excludes individual files, and offers safe partial undo re
     name: /two words.txt/,
   });
   expect(button(/Review moves/)).toBeDisabled();
-  expect(button("Retry undo")).toHaveAttribute("data-voice-risk", "never");
+  expect(button(/^Retry undo for batch from /)).toHaveAttribute(
+    "data-voice-risk",
+    "never",
+  );
   fireEvent.click(checkbox);
   invoke.mockResolvedValueOnce({ view });
   fireEvent.click(button("Save rules"));

@@ -1,4 +1,5 @@
 import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const MAX_SKILL_NAME_LENGTH = 64;
@@ -98,10 +99,10 @@ export function buildSkillMarkdown(input: {
   readonly body: string;
 }): string {
   const safeName = input.name.trim();
-  const safeDescription = input.description
-    .trim()
-    .replace(/\r?\n/g, " ")
-    .slice(0, MAX_SKILL_DESCRIPTION_LENGTH);
+  const safeDescription = sliceUnicodeCodePoints(
+    input.description.trim().replace(/\r?\n/g, " "),
+    MAX_SKILL_DESCRIPTION_LENGTH,
+  );
   const quotedDescription = JSON.stringify(safeDescription);
   const trimmedBody = input.body.trim();
   const bodySection = trimmedBody

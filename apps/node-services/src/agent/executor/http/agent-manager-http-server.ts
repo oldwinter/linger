@@ -71,6 +71,10 @@ import {
   type ModelCall,
   type ModelCallErrorKind,
 } from "../../../runtime-model-call.js";
+import {
+  EPHEMERAL_CHAT_PATH,
+  ephemeralChat,
+} from "../../../ephemeral-chat-lingerx.js";
 import { answerModelCall, readModelCallRequest } from "./model-call-http.js";
 import {
   registerVoiceLiveLlmRoute,
@@ -287,6 +291,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         "/internal/v1/voice/local-tts/synthesize",
         "/internal/v1/voice/local-tts/stream",
         "/internal/v1/local-mcp-relay/revoke",
+        EPHEMERAL_CHAT_PATH,
         VOICE_LIVE_LLM_STREAM_PATH,
       ],
       fetch: (request) => app.fetch(request),
@@ -428,7 +433,16 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   admission?: { isDraining(): boolean; enter(): () => void },
   proactiveEvents?: ProactiveEventJudgePort,
   modelCall?: ModelCall,
-  computerTools?: Pick<RunnerGateway, "callComputerTool" | "callHerdrCore">,
+  computerTools?: Pick<
+    RunnerGateway,
+    | "callComputerTool"
+    | "callHerdrCore"
+    | "invokeModel"
+    | "runtimeModels"
+    | "supportsModelInvokeModel"
+    | "supportsModelInvokeDelta"
+    | "supportsModelInvoke"
+  >,
   memoryTidy?: AgentMemoryTidyPort,
 ): Hono => {
   const app = new Hono();
@@ -461,6 +475,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/voice/local-tts/synthesize", admissionGuard);
   app.use("/internal/v1/voice/local-tts/stream", admissionGuard);
   app.use("/internal/v1/local-mcp-relay/revoke", admissionGuard);
+  app.use(EPHEMERAL_CHAT_PATH, admissionGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, admissionGuard);
   const agentLifecycle = new AgentLifecycleCoordinator();
   if (contextViewContent) {
@@ -519,6 +534,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     const revokedCount = localMcpRelay?.revokeByMcpId(mcpServerId) ?? 0;
     return context.json({ revoked_count: revokedCount }, 200);
   });
+  app.use(EPHEMERAL_CHAT_PATH, bearerGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, bearerGuard);
 
   const localComputerHandlers = createLocalComputerRouteHandlers({
@@ -875,6 +891,68 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
       methodNotAllowed(context, allow),
   };
   AgentManagementRoutes.registerAgentManagementRoutes(app, handlers);
+  const compactPath = "/v1/agents/:agentId/context-compact";
+  app.post(compactPath, async (context: Context) => {
+    const agentId = pathId(context, "agentId");
+    const body = await readJsonBody(context);
+    if (
+      !isRecord(body) ||
+      !isNonEmptyString(body.room_id) ||
+      !isNonEmptyString(body.runtime_type) ||
+      Object.keys(body).some(
+        (k) =>
+          ![
+            "room_id",
+            "runtime_type",
+            "threshold_percent",
+            "context_window",
+          ].includes(k),
+      )
+    )
+      throw new RequestError(
+        400,
+        "invalid_compaction",
+        "A Room and Runtime are required",
+      );
+    const percent = body.threshold_percent;
+    const window = body.context_window;
+    let threshold;
+    if (percent !== undefined || window !== undefined) {
+      if (
+        typeof percent !== "number" ||
+        ![0, 60, 75, 85].includes(percent) ||
+        typeof window !== "number" ||
+        !Number.isSafeInteger(window) ||
+        window < 1 ||
+        body.runtime_type === "pi"
+      )
+        throw new RequestError(
+          400,
+          "invalid_compaction",
+          "Invalid compaction threshold",
+        );
+      threshold = { percent, window };
+    }
+    if (!["codex", "claude", "pi", "antigravity"].includes(body.runtime_type))
+      return writeJson(context, 200, { status: "unsupported" });
+    const status = await api.requestCompaction?.(
+      { kind: "meta", agentId, roomId: body.room_id },
+      body.runtime_type,
+      threshold,
+    );
+    return writeJson(context, 200, { status: status ?? "unavailable" });
+  });
+  app.all(compactPath, (context) => methodNotAllowed(context, "POST"));
+  app.post(EPHEMERAL_CHAT_PATH, async (context) => {
+    const input = await readJsonBody(context, 512 * 1024);
+    return ephemeralChat(
+      computerTools,
+      input,
+      context.req.raw.signal,
+      (status, code) =>
+        writeProtocolError(context, status, code, "Temporary chat unavailable"),
+    );
+  });
   const memoryTidyPath = "/v1/agents/:agentId/memory:tidy";
   app.post(memoryTidyPath, async (context: Context) => {
     const agentId = pathId(context, "agentId");

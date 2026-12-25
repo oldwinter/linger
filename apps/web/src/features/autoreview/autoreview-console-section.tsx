@@ -19,6 +19,7 @@ import {
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import {
   type AutoReviewClient,
@@ -485,7 +486,7 @@ export function AutoreviewConsoleSection({
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
             <span>{t(m.breakerRpmLabel)}</span>
             <input
-              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink"
+              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_outbound_requests_per_minute || 600}
               min={1}
               onChange={(event) => setRpmDraft(event.target.value)}
@@ -496,7 +497,7 @@ export function AutoreviewConsoleSection({
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
             <span>{t(m.breakerRphLabel)}</span>
             <input
-              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink"
+              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_outbound_requests_per_hour || 10000}
               min={1}
               onChange={(event) => setRphDraft(event.target.value)}
@@ -507,7 +508,7 @@ export function AutoreviewConsoleSection({
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
             <span>{t(m.breakerConsecutiveErrorsLabel)}</span>
             <input
-              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink"
+              className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_consecutive_errors || 20}
               min={1}
               onChange={(event) => setConsecDraft(event.target.value)}
@@ -670,7 +671,9 @@ export function AutoreviewConsoleSection({
                 </div>
                 {rule.source !== "enterprise" ? (
                   <Button
-                    aria-label={t(m.deleteRuleAction)}
+                    aria-label={t(a11y.deleteAutoreviewRuleTarget, {
+                      rule: rule.instruction,
+                    })}
                     data-testid={`autoreview-delete-rule-${rule.id}`}
                     data-voice-risk="never"
                     disabled={!overview.online || deleteRuleMutation.isPending}
@@ -773,6 +776,9 @@ export function AutoreviewConsoleSection({
                 </div>
                 {cat.auto_allowed || cat.clean_approval_streak > 0 ? (
                   <Button
+                    aria-label={t(a11y.revokeAutonomyTarget, {
+                      category: cat.category,
+                    })}
                     data-testid={`autonomy-revoke-${cat.category}`}
                     data-voice-risk="confirm"
                     disabled={revokeAutonomyMutation.isPending}

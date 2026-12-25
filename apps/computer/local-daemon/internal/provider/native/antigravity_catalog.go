@@ -35,7 +35,7 @@ func wrapAntigravityProbePrepareError(err error) error {
 
 // AntigravityProbe reports authentication, model availability, and the
 // non-secret active account email plus local-only effective account key hash
-// when observable from the effective token file. An explicit login requirement
+// and login source when observable. An explicit login requirement
 // remains authoritative even when process cleanup fails.
 type AntigravityProbe struct {
 	// Stage identifies the last probe step for local failure diagnostics.
@@ -43,9 +43,12 @@ type AntigravityProbe struct {
 	AuthenticationRequired      bool
 	Models                      ModelList
 	AccountEmail                string
-	AccountIdentityKnown        bool   `json:"-"`
-	AccountIdentityInconclusive bool   `json:"-"`
-	AccountKeyHash              string `json:"-"`
+	AccountIdentityKnown        bool                                            `json:"-"`
+	AccountIdentityInconclusive bool                                            `json:"-"`
+	AccountKeyHash              string                                          `json:"-"`
+	LoginSource                 localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	FileLogin                   localworkspace.AntigravityFileLogin             `json:"-"`
+	FileRetry                   bool                                            `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -55,11 +58,25 @@ type AntigravityProbe struct {
 // tempBase; when empty, it falls back to the hardened OS temporary directory.
 // Preparation failures wrap ErrAntigravityProbePrepare.
 func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) {
-	args, _, release, err := prepareAntigravityProbe(tempBase, nil, false)
+	args, _, _, release, err := prepareAntigravityProbeWithAppData(tempBase)
 	return args, release, err
 }
 
-func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCredentials bool) (string, string, error) {
+func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool, login localworkspace.AntigravityFileLogin) *localworkspace.AntigravityRuntimeHomeOptions {
+	if apiKeyFallback || fileWrapper && login.Independent {
+		return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: true}
+	}
+	_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	if localworkspace.AntigravityHostLoginSource(state, active) == "" {
+		if login.Wrapper && !fileWrapper {
+			login.AccountKeyHash = ""
+		}
+		return &localworkspace.AntigravityRuntimeHomeOptions{PreserveLogin: true, ExpectedAccountKeyHash: login.AccountKeyHash}
+	}
+	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: login.UseKeychain(active, fileWrapper)}
+}
+
+func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seed *localworkspace.AntigravityRuntimeHomeOptions) (string, string, error) {
 	geminiDir := localworkspace.AntigravityGeminiDir(baseDir)
 	appDataDir := localworkspace.AntigravityAppDataDir(baseDir)
 	for _, dir := range []string{baseDir, geminiDir, appDataDir} {
@@ -67,26 +84,21 @@ func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCr
 			return "", "", err
 		}
 	}
-	if seedCredentials {
-		if err := localworkspace.SeedAntigravityAppDataDir(appDataDir, env); err != nil {
+	if seed != nil {
+		if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, *seed); err != nil {
 			return "", "", err
 		}
 	}
 	return geminiDir, localworkspace.AntigravityACPLogPath(baseDir), nil
 }
 
-func prepareAntigravityProbe(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, func(), error) {
-	args, workDir, _, release, err := prepareAntigravityProbeWithAppData(tempBase, env, seedCredentials)
-	return args, workDir, release, err
-}
-
-func prepareAntigravityProbeWithAppData(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, string, func(), error) {
+func prepareAntigravityProbeWithAppData(tempBase string) ([]string, string, string, func(), error) {
 	root, removeRoot, err := localworkspace.PrivateTempRoot(tempBase, "linger-antigravity-probe-")
 	if err != nil {
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	release := func() { _ = removeRoot() }
-	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, env, seedCredentials)
+	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, nil, nil)
 	if err != nil {
 		release()
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
@@ -111,7 +123,7 @@ type AntigravityProbeOptions struct {
 	// SkipContextWindows lets steady-state authentication refreshes carry
 	// previously resolved windows forward.
 	SkipContextWindows bool
-	// CustomWrapper signals that the probe invoked an explicit custom wrapper
+	// CustomWrapper signals that the probe invoked a custom wrapper
 	// (for example an account-locking wrapper) rather than the official `agy`
 	// binary.
 	CustomWrapper bool
@@ -127,7 +139,10 @@ type AntigravityProbeOptions struct {
 // unchanged so OS keyring auth and GEMINI_API_KEY continue working alongside
 // the copied file-based OAuth token and settings.
 func ProbeAntigravity(ctx context.Context, inv Invocation, tempBase string) (AntigravityProbe, error) {
-	return ProbeAntigravityWithOptions(ctx, inv, AntigravityProbeOptions{TempBase: tempBase})
+	return ProbeAntigravityWithOptions(ctx, inv, AntigravityProbeOptions{
+		TempBase:      tempBase,
+		CustomWrapper: localworkspace.IsCustomAntigravityWrapperPath(inv.Program, ""),
+	})
 }
 
 // ProbeAntigravityWithOptions is ProbeAntigravity with explicit probe options.
@@ -137,15 +152,69 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return result, err
 	}
 	env := invocationEnvironment(inv)
-	if localworkspace.AntigravityUserAppDataDir(env) == "" {
+	sourceDir := localworkspace.AntigravityUserAppDataDir(env)
+	if sourceDir == "" {
 		return result, errors.New("Antigravity probe requires HOME")
 	}
-	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase, env, true)
+	// A script can simply forward to agy. First ask for an empty session
+	// without exposing a stale file login to a Keychain-capable process.
+	identity, state, keychain := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	source := localworkspace.AntigravityHostLoginSource(state, keychain)
+	if source == "" {
+		// The initial session, catalog retry and context-window sessions
+		// must all remain inconclusive rather than selecting another login.
+		for name := range env {
+			if slices.Contains(antigravityAPIKeyEnv, strings.ToUpper(name)) {
+				delete(env, name)
+			}
+		}
+		inv = inv.WithEnvironment(env)
+	}
+	tryFile := false
+	preferFile := func() bool {
+		tryFile = keychain && opts.CustomWrapper && localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists
+		return tryFile
+	}
+	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, source, preferFile)
+	if tryFile {
+		if pending := errors.Join(err, ctx.Err()); pending != nil {
+			return result.pendingFileChallenge(pending)
+		}
+		// Only an explicit ACP authentication challenge warrants a second
+		// empty session in a fresh file-backed home. Never retry a prompt.
+		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
+		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
+	}
+	return result, err
+}
+
+// Only the Keychain attempt was challenged. An unconfirmed process exit or
+// cancellation before the file attempt cannot establish a full sign-out.
+func (p AntigravityProbe) pendingFileChallenge(err error) (AntigravityProbe, error) {
+	p.AuthenticationRequired = false
+	p.AccountIdentityInconclusive = true
+	return p, err
+}
+
+func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
+	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState,
+	source localworkspace.AntigravityCredentialStorageMode, preferFile func() bool,
+) (AntigravityProbe, error) {
+	result := AntigravityProbe{Stage: "prepare"}
+	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
 	if err != nil {
 		return result, err
 	}
 	defer release()
+	homeOptions := localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: source != localworkspace.AntigravityStorageFileStore}
+	if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, homeOptions); err != nil {
+		return result, wrapAntigravityProbePrepareError(err)
+	}
 	preRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
+	var seed localworkspace.AntigravityPublicIdentity
+	if opts.CustomWrapper && preRunTokenState.Exists {
+		seed, _ = localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+	}
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -161,10 +230,20 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 			return err
 		}
 		openSession := func() (acpSession, bool, error) {
-			raw, err := acpOpenSession(ctx, conn, env, func() (json.RawMessage, error) {
+			var deferKey func() bool
+			if result.Stage == "session_new" {
+				deferKey = preferFile
+			}
+			raw, err := acpOpenSession(ctx, conn, env, deferKey, func() (json.RawMessage, error) {
 				return conn.call(ctx, "session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
 			})
 			if acpNeedsAuth(err) {
+				// We deliberately withheld files when the Keychain lookup
+				// failed. A challenge in that empty home cannot prove logout.
+				if source == "" {
+					result.AccountIdentityInconclusive = true
+					return acpSession{}, false, localworkspace.ErrAntigravityLoginUnavailable
+				}
 				return acpSession{}, true, nil
 			}
 			if err != nil {
@@ -235,13 +314,49 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		err = errors.New("Antigravity probe process did not exit")
 	}
 	if err == nil && !result.AuthenticationRequired {
+		if proc.conn.apiKeySelected.Load() {
+			// A known, empty identity prevents discovery from filling in an
+			// unrelated Google account from the host or the rejected file.
+			result.LoginSource = localworkspace.AntigravityStorageAPIKey
+			result.AccountIdentityKnown = true
+			return result, nil
+		}
+		if source == "" {
+			// A successful session cannot tell us which store was available.
+			result.AccountIdentityInconclusive = true
+			return result, nil
+		}
 		postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
-			CustomWrapper:             opts.CustomWrapper,
+			CustomWrapper:             opts.CustomWrapper && source == localworkspace.AntigravityStorageFileStore,
+			// Only the second, file-backed attempt runs without a fallback.
+			KeychainRejected: preferFile == nil,
 		}
-		identity, lookupState := localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+		result.LoginSource = source
+		if signal.CustomWrapper || signal.TokenModified || signal.KeyringUnavailableCreated {
+			result.LoginSource = localworkspace.AntigravityStorageFileStore
+			identity, lookupState = localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+			// A file-backed handshake without a readable account must not
+			// be backfilled from a different host login during discovery.
+			result.AccountIdentityKnown = lookupState == localworkspace.AntigravityIdentityAbsent
+		}
+		if result.LoginSource == localworkspace.AntigravityStorageFileStore {
+			login, _ := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+			// Unified-only file stores have a local quota identity even when
+			// their payload is opaque. An untouched legacy seed does not.
+			if lookupState == localworkspace.AntigravityIdentityAbsent && postRunTokenState.Unified && login.AccountKeyHash != "" {
+				identity, lookupState = login, localworkspace.AntigravityIdentityKnown
+			}
+			result.FileLogin = localworkspace.AntigravityFileLogin{
+				HasSubject:     login.Subject != "",
+				AccountKeyHash: login.AccountKeyHash,
+				Wrapper:        opts.CustomWrapper,
+				FollowsHost:    !opts.CustomWrapper || signal.CustomWrapper && !signal.KeychainRejected && !signal.TokenModified && !signal.KeyringUnavailableCreated,
+				Independent:    opts.CustomWrapper && signal.TokenModified && login.AccountKeyHash != "" && login.AccountKeyHash != seed.AccountKeyHash,
+			}
+		}
 		switch lookupState {
 		case localworkspace.AntigravityIdentityKnown:
 			result.AccountIdentityKnown = true
@@ -530,20 +645,6 @@ func parseAntigravityContextWindow(raw json.RawMessage) (int, bool) {
 	return size, true
 }
 
-func antigravityModelConfigOption(session acpSession) *acpConfigOption {
-	for i := range session.ConfigOptions {
-		if session.ConfigOptions[i].Category == "model" {
-			return &session.ConfigOptions[i]
-		}
-	}
-	for i := range session.ConfigOptions {
-		if session.ConfigOptions[i].ID == "model" {
-			return &session.ConfigOptions[i]
-		}
-	}
-	return nil
-}
-
 type antigravityWindowProber struct {
 	conn         *acpConn
 	env          map[string]string
@@ -572,7 +673,7 @@ func probeAntigravityContextWindows(
 	if !gotNew || initialSize <= 0 {
 		return nil
 	}
-	families := antigravityModelConfigOption(session)
+	families := antigravityConfigOption(session.ConfigOptions, "model")
 	if families == nil {
 		return map[string]int{}
 	}
@@ -611,7 +712,7 @@ func (p *antigravityWindowProber) openFreshSession(ctx context.Context) (session
 	if ctx.Err() != nil {
 		return "", 0, false
 	}
-	raw, err := acpOpenSession(ctx, p.conn, p.env, func() (json.RawMessage, error) {
+	raw, err := acpOpenSession(ctx, p.conn, p.env, nil, func() (json.RawMessage, error) {
 		return p.conn.call(ctx, "session/new", map[string]any{"cwd": p.workDir, "mcpServers": []any{}})
 	})
 	if err != nil {
@@ -799,9 +900,9 @@ func (p *antigravityWindowProber) resolveDeferred(
 // antigravityCatalog turns a session's model selector into the catalog.
 // Antigravity selects a model family and a thinking level separately, and
 // names each family-and-level pair "<family>-<level>" in availableModels;
-// the levels a family offers are the suffixes of its pairs.
+// a family's explicit pairs take precedence over the session selector.
 func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
-	families := antigravityModelConfigOption(session)
+	families := antigravityConfigOption(session.ConfigOptions, "model")
 	var catalog catalogModels
 	if families == nil {
 		return catalog.list()
@@ -814,20 +915,39 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 		}
 		current = session.Models.CurrentModelID
 	}
-	for _, family := range families.Options {
+	var fallback effortCatalog
+	fallbackDefault := ""
+	if thought := antigravityConfigOption(session.ConfigOptions, "thought_level"); thought != nil {
+		if strings.TrimSpace(thought.ID) != "" {
+			for _, choice := range thought.flattenedChoices() {
+				level := strings.TrimSpace(choice.Value)
+				if ValidEffortToken(level) {
+					fallback.add(level, strings.TrimSpace(choice.Description))
+				}
+			}
+			fallbackDefault = strings.TrimSpace(thought.CurrentValue)
+		}
+	}
+	for _, family := range families.flattenedChoices() {
 		var efforts effortCatalog
 		for _, level := range antigravityLevels {
 			if slices.Contains(pairs, family.Value+"-"+level) {
 				efforts.add(level, "")
 			}
 		}
+		isCurrent := family.Value == families.CurrentValue
 		defaultEffort := ""
-		if family.Value == families.CurrentValue {
+		if len(efforts.options) == 0 {
+			if isCurrent {
+				efforts = fallback
+				defaultEffort = fallbackDefault
+			}
+		} else if isCurrent {
 			defaultEffort, _ = strings.CutPrefix(current, family.Value+"-")
 		}
 		catalog.add(ModelOption{
 			ID: family.Value, Label: family.Name, Provider: "antigravity",
-			Default: family.Value == families.CurrentValue, Effort: efforts.support(defaultEffort),
+			Default: isCurrent, Effort: efforts.support(defaultEffort),
 			ContextWindow: windows[family.Value],
 		})
 	}

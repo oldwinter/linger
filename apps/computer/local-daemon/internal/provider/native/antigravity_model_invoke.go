@@ -41,6 +41,8 @@ const (
 // AntigravityModelInvokeOptions configures one stateless headless Antigravity
 // model invocation via `agy --input-format text --output-format stream-json`.
 type AntigravityModelInvokeOptions struct {
+	FileWrapper  bool                                `json:"-"`
+	FileLogin    localworkspace.AntigravityFileLogin `json:"-"`
 	WorkDir      string
 	ScratchDir   string
 	Instructions string
@@ -878,7 +880,8 @@ func invokeAntigravityModelAttempt(
 		return Outcome{}, "", false, errors.New("Antigravity background call requires HOME or Gemini API key")
 	}
 	homeBase := filepath.Join(opts.ScratchDir, "antigravity-home")
-	geminiDir, logFile, err := prepareAntigravityIsolatedDir(homeBase, profile.Env, true)
+	seed := antigravityBackgroundSeed(ctx, profile.Env, opts.FileWrapper, apiKeyFallback, opts.FileLogin)
+	geminiDir, logFile, err := prepareAntigravityIsolatedDir(homeBase, profile.Env, seed)
 	if err != nil {
 		return Outcome{}, "", false, err
 	}

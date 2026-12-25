@@ -62,6 +62,9 @@ type AntigravityAccountInfo struct {
 // AntigravityStatusSnapshot is the complete read-only, secret-free Antigravity
 // status view returned by AntigravityAccountInspector.
 type AntigravityStatusSnapshot struct {
+	// Only explicit, account-scoped Orca readings qualify for cooldown checks.
+	// Never reconstruct evidence from the display buckets or current selection.
+	quotaBySubject       map[string]*orcaRateLimitSnapshot
 	IdentityInconclusive bool                                            `json:"-"`
 	Source               string                                          `json:"source"`
 	OrcaInstalled        bool                                            `json:"orca_installed"`
@@ -156,6 +159,10 @@ func (i *AntigravityAccountInspector) Inspect(
 	if err := ctx.Err(); err != nil {
 		return AntigravityStatusSnapshot{}, err
 	}
+	return i.inspect(ctx, env, false)
+}
+
+func (i *AntigravityAccountInspector) inspect(ctx context.Context, env map[string]string, quotaOnly bool) (AntigravityStatusSnapshot, error) {
 	resolvedEnv := i.effectiveEnv(env)
 	goos := i.goosFn()
 	orcaExecutable := strings.TrimSpace(i.resolveOrca(goos, resolvedEnv))
@@ -184,6 +191,10 @@ func (i *AntigravityAccountInspector) Inspect(
 		i.log().Debug("antigravity.orca_inspect.unavailable", "error", err)
 	}
 
+	if quotaOnly {
+		// A native login probe cannot establish remaining quota.
+		return AntigravityStatusSnapshot{}, nil
+	}
 	snap := i.inspectNativeSingle(ctx, resolvedEnv, orcaInstalled)
 	if err := ctx.Err(); err != nil {
 		return AntigravityStatusSnapshot{}, err
@@ -307,14 +318,23 @@ type orcaAntigravityRateLimit struct {
 }
 
 type orcaRateLimitSnapshot struct {
+	Provider      string          `json:"provider"`
+	Status        string          `json:"status"`
+	UpdatedAt     int64           `json:"updatedAt"`
+	Error         json.RawMessage `json:"error"`
+	UsageMetadata struct {
+		Account struct {
+			ID string `json:"id"`
+		} `json:"account"`
+	} `json:"usageMetadata"`
 	Buckets []orcaRateLimitBucket `json:"buckets"`
 }
 
 type orcaRateLimitBucket struct {
-	ID            string  `json:"id"`
-	UsedPercent   float64 `json:"usedPercent"`
-	WindowMinutes int     `json:"windowMinutes"`
-	ResetsAt      *int64  `json:"resetsAt"`
+	ID            string   `json:"id"`
+	UsedPercent   *float64 `json:"usedPercent"`
+	WindowMinutes int      `json:"windowMinutes"`
+	ResetsAt      *int64   `json:"resetsAt"`
 }
 
 func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) {
@@ -398,6 +418,7 @@ func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) 
 	}
 
 	return AntigravityStatusSnapshot{
+		quotaBySubject:       orcaQuotaReadings(section.Accounts, envelope.Result.RateLimits),
 		IdentityInconclusive: parsed.State == localworkspace.AntigravityIdentityInconclusive,
 		Source:               AntigravityAccountSourceOrca,
 		OrcaInstalled:        true,
@@ -414,17 +435,11 @@ func parseOrcaQuotaBuckets(src []orcaRateLimitBucket) []AntigravityQuotaBucketIn
 	out := make([]AntigravityQuotaBucketInfo, 0, min(len(src), 8))
 	for _, item := range src {
 		id := strings.TrimSpace(item.ID)
-		if id == "" {
+		if id == "" || item.UsedPercent == nil || *item.UsedPercent < 0 || *item.UsedPercent > 100 {
 			continue
 		}
 		bucket, window := classifyOrcaQuotaBucket(id, item.WindowMinutes)
-		pct := int(item.UsedPercent + 0.5)
-		if pct < 0 {
-			pct = 0
-		}
-		if pct > 100 {
-			pct = 100
-		}
+		pct := int(*item.UsedPercent + 0.5)
 		var resetsAt *time.Time
 		if item.ResetsAt != nil && *item.ResetsAt > 0 {
 			resetsAt = unixMillisPtr(*item.ResetsAt)

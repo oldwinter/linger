@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubTenantUsageDailyBucket } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
@@ -49,6 +50,9 @@ export function DailyTokenBarChart({
 }: DailyTokenBarChartProps) {
   const t = useT();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const [rovingIndex, setRovingIndex] = useState<number>(0);
+  const barRefs = useRef<Array<SVGGElement | null>>([]);
 
   const seriesMeta = useMemo(
     () => [
@@ -114,6 +118,35 @@ export function DailyTokenBarChart({
     activeIndex !== null && activeIndex >= 0 && activeIndex < safeBuckets.length
       ? safeBuckets[activeIndex]
       : null;
+  const effectiveRovingIndex =
+    safeBuckets.length > 0
+      ? Math.max(0, Math.min(rovingIndex, safeBuckets.length - 1))
+      : 0;
+
+  function moveFocusToIndex(nextIndex: number) {
+    if (safeBuckets.length === 0) return;
+    const clamped = Math.max(0, Math.min(nextIndex, safeBuckets.length - 1));
+    setRovingIndex(clamped);
+    setActiveIndex(clamped);
+    barRefs.current[clamped]?.focus();
+  }
+
+  function handleBarKeyDown(event: KeyboardEvent<SVGGElement>, index: number) {
+    if (safeBuckets.length === 0) return;
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      moveFocusToIndex(Math.min(safeBuckets.length - 1, index + 1));
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveFocusToIndex(Math.max(0, index - 1));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveFocusToIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveFocusToIndex(safeBuckets.length - 1);
+    }
+  }
 
   return (
     <div
@@ -186,7 +219,7 @@ export function DailyTokenBarChart({
           aria-label={t(m.dailyChartAria)}
           className="block h-auto w-full select-none"
           onMouseLeave={() => setActiveIndex(null)}
-          role="img"
+          role={safeBuckets.length > 0 ? "group" : "img"}
           viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
         >
           {/* Horizontal grid hairlines & Y-axis ticks */}
@@ -265,16 +298,34 @@ export function DailyTokenBarChart({
               index === lastIndex ||
               (index % labelStep === 0 && lastIndex - index >= minEndGap);
             const isHovered = activeIndex === index;
+            const isFocused = focusedIndex === index;
+            const totalTokens = totals[index] ?? 0;
 
             return (
               <g
-                className="cursor-pointer"
+                aria-label={t(a11y.dailyTokenBarAria, {
+                  date: bucket.date,
+                  tokens: formatCompactTokens(totalTokens),
+                })}
+                className="cursor-pointer focus:outline-none"
                 data-day={bucket.date}
                 key={bucket.date}
-                onBlur={() => setActiveIndex(null)}
-                onFocus={() => setActiveIndex(index)}
+                onBlur={() => {
+                  setFocusedIndex(null);
+                  setActiveIndex(null);
+                }}
+                onFocus={() => {
+                  setRovingIndex(index);
+                  setFocusedIndex(index);
+                  setActiveIndex(index);
+                }}
+                onKeyDown={(event) => handleBarKeyDown(event, index)}
                 onMouseEnter={() => setActiveIndex(index)}
-                tabIndex={0}
+                ref={(node) => {
+                  barRefs.current[index] = node;
+                }}
+                role="button"
+                tabIndex={index === effectiveRovingIndex ? 0 : -1}
               >
                 <rect
                   fill={
@@ -282,6 +333,8 @@ export function DailyTokenBarChart({
                   }
                   height={INNER_HEIGHT}
                   rx={isDense ? 1.5 : 3}
+                  stroke={isFocused ? "var(--color-ring)" : "none"}
+                  strokeWidth={isFocused ? 1.75 : 0}
                   width={Math.max(slotWidth - (isDense ? 0 : 2), barWidth)}
                   x={PAD_LEFT + index * slotWidth + (isDense ? 0 : 1)}
                   y={PAD_TOP}

@@ -10,7 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -25,6 +25,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { enterpriseMessages as m } from "./enterprise.messages";
@@ -53,6 +54,7 @@ export interface EnterpriseIdentityTabProps {
   readonly client: TeamHubClient;
   readonly tenantId: string;
   readonly canWrite: boolean;
+  readonly isOwner?: boolean;
 }
 
 type SSOPresetId =
@@ -322,9 +324,13 @@ function ssoFormFromProvider(provider: EnterpriseSSOProvider): SSOFormState {
 export function EnterpriseIdentityTab({
   canWrite,
   client,
+  isOwner = true,
   tenantId,
 }: EnterpriseIdentityTabProps) {
   const t = useT();
+  const assignableRoles = isOwner
+    ? ASSIGNABLE_ROLES
+    : ASSIGNABLE_ROLES.filter((role) => role !== "owner");
 
   const [roleFilter, setRoleFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -332,6 +338,7 @@ export function EnterpriseIdentityTab({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [ssoDialogOpen, setSsoDialogOpen] = useState(false);
+  const [ssoModalError, setSsoModalError] = useState<string | null>(null);
   const [ssoForm, setSsoForm] = useState<SSOFormState>(createEmptySSOForm);
   const [ssoTestFeedback, setSsoTestFeedback] = useState<{
     tone: "info" | "danger";
@@ -345,6 +352,7 @@ export function EnterpriseIdentityTab({
   const [offboardReason, setOffboardReason] = useState("");
 
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const [inviteModalError, setInviteModalError] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<EnterpriseRole>("member");
   const [inviteTtlHours, setInviteTtlHours] = useState("168");
@@ -352,6 +360,46 @@ export function EnterpriseIdentityTab({
     null,
   );
   const [inviteCopied, setInviteCopied] = useState(false);
+
+  useEffect(() => {
+    setRoleFilter("all");
+    setStatusFilter("all");
+    setNotice(null);
+    setErrorBanner(null);
+    setSsoDialogOpen(false);
+    setSsoModalError(null);
+    setSsoForm(createEmptySSOForm());
+    setSsoTestFeedback(null);
+    setDeletingProvider(null);
+    setOffboardingMember(null);
+    setOffboardReason("");
+    setInviteDialogOpen(false);
+    setInviteModalError(null);
+    setInviteEmail("");
+    setInviteRole("member");
+    setIssuedInviteToken(null);
+    setInviteCopied(false);
+  }, [tenantId]);
+
+  useEffect(() => {
+    if (!issuedInviteToken) return;
+    const timer = window.setTimeout(() => {
+      setIssuedInviteToken(null);
+      setInviteCopied(false);
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [issuedInviteToken]);
+
+  function closeSsoDialog() {
+    setSsoDialogOpen(false);
+    setSsoModalError(null);
+    setSsoForm((prev) => ({ ...prev, clientSecret: "" }));
+  }
+
+  function closeInviteDialog() {
+    setInviteDialogOpen(false);
+    setInviteModalError(null);
+  }
 
   const providersQuery = useQuery(
     enterpriseSSOProvidersQueryOptions(client, tenantId),
@@ -465,6 +513,7 @@ export function EnterpriseIdentityTab({
       return;
     }
     setErrorBanner(null);
+    setSsoModalError(null);
     setNotice(null);
     const domains = ssoForm.allowedEmailDomains
       .split(",")
@@ -507,10 +556,10 @@ export function EnterpriseIdentityTab({
         },
         {
           onSuccess: () => {
-            setSsoDialogOpen(false);
+            closeSsoDialog();
             setNotice(t(m.ssoSavedNotice));
           },
-          onError: (error) => setErrorBanner(errorMessage(error)),
+          onError: (error) => setSsoModalError(errorMessage(error)),
           onSettled: releaseSsoSave,
         },
       );
@@ -542,10 +591,10 @@ export function EnterpriseIdentityTab({
       },
       {
         onSuccess: () => {
-          setSsoDialogOpen(false);
+          closeSsoDialog();
           setNotice(t(m.ssoSavedNotice));
         },
-        onError: (error) => setErrorBanner(errorMessage(error)),
+        onError: (error) => setSsoModalError(errorMessage(error)),
         onSettled: releaseSsoSave,
       },
     );
@@ -593,6 +642,7 @@ export function EnterpriseIdentityTab({
   function handleCreateInvitation() {
     if (createInvitePendingRef.current || createInvite.isPending) return;
     setErrorBanner(null);
+    setInviteModalError(null);
     setNotice(null);
     const trimmedEmail = inviteEmail.trim();
     if (!trimmedEmail) return;
@@ -601,17 +651,18 @@ export function EnterpriseIdentityTab({
     createInvite.mutate(
       {
         email: trimmedEmail,
-        role: inviteRole,
+        role: !isOwner && inviteRole === "owner" ? "member" : inviteRole,
         ttl_hours: ttl,
       },
       {
         onSuccess: (result) => {
           setInviteDialogOpen(false);
+          setInviteModalError(null);
           setInviteEmail("");
           setIssuedInviteToken(result.invite_token);
           setInviteCopied(false);
         },
-        onError: (error) => setErrorBanner(errorMessage(error)),
+        onError: (error) => setInviteModalError(errorMessage(error)),
         onSettled: () => {
           createInvitePendingRef.current = false;
         },
@@ -621,9 +672,11 @@ export function EnterpriseIdentityTab({
 
   function handleCopyInviteToken() {
     if (!issuedInviteToken) return;
-    void writeClipboardText(issuedInviteToken).then(() => {
-      setInviteCopied(true);
-    });
+    void writeClipboardText(issuedInviteToken)
+      .then(() => {
+        setInviteCopied(true);
+      })
+      .catch(() => undefined);
   }
 
   return (
@@ -645,6 +698,7 @@ export function EnterpriseIdentityTab({
               data-enterprise-add-sso="true"
               onClick={() => {
                 setSsoForm(createEmptySSOForm());
+                setSsoModalError(null);
                 setSsoTestFeedback(null);
                 setSsoDialogOpen(true);
               }}
@@ -776,6 +830,7 @@ export function EnterpriseIdentityTab({
                             <Button
                               onClick={() => {
                                 setSsoForm(ssoFormFromProvider(provider));
+                                setSsoModalError(null);
                                 setSsoDialogOpen(true);
                               }}
                               size="compact"
@@ -810,7 +865,10 @@ export function EnterpriseIdentityTab({
           canWrite ? (
             <Button
               data-enterprise-create-invite="true"
-              onClick={() => setInviteDialogOpen(true)}
+              onClick={() => {
+                setInviteModalError(null);
+                setInviteDialogOpen(true);
+              }}
               size="compact"
               tone="secondary"
             >
@@ -911,7 +969,9 @@ export function EnterpriseIdentityTab({
                     </div>
 
                     <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
-                      {canWrite && member.status !== "offboarded" ? (
+                      {canWrite &&
+                      member.status !== "offboarded" &&
+                      (isOwner || member.role !== "owner") ? (
                         <>
                           <div
                             className="w-40 max-w-full min-w-0 shrink-0 overflow-hidden"
@@ -930,6 +990,7 @@ export function EnterpriseIdentityTab({
                               onValueChange={(nextRole) => {
                                 if (
                                   !isEnterpriseRole(nextRole) ||
+                                  (!isOwner && nextRole === "owner") ||
                                   memberRolePendingRef.current.has(member.id)
                                 ) {
                                   return;
@@ -960,7 +1021,7 @@ export function EnterpriseIdentityTab({
                               value={member.role}
                               variant="field"
                             >
-                              {!ASSIGNABLE_ROLES.includes(member.role) ? (
+                              {!assignableRoles.includes(member.role) ? (
                                 <SelectItem
                                   disabled
                                   key={member.role}
@@ -971,7 +1032,7 @@ export function EnterpriseIdentityTab({
                                     : `${t(m.roleUnknown)} (${String(member.role)})`}
                                 </SelectItem>
                               ) : null}
-                              {ASSIGNABLE_ROLES.map((role) => (
+                              {assignableRoles.map((role) => (
                                 <SelectItem key={role} value={role}>
                                   {t(roleLabelMessage(role))}
                                 </SelectItem>
@@ -1026,6 +1087,17 @@ export function EnterpriseIdentityTab({
             >
               <Icon icon={inviteCopied ? Tick02Icon : Copy01Icon} size={14} />
               {t(inviteCopied ? m.inviteCopiedAction : m.inviteCopyAction)}
+            </Button>
+            <Button
+              data-voice-close=""
+              onClick={() => {
+                setIssuedInviteToken(null);
+                setInviteCopied(false);
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {t(uxm.dismissSecretAction)}
             </Button>
           </div>
         </div>
@@ -1094,7 +1166,9 @@ export function EnterpriseIdentityTab({
           footer={
             <>
               <Button
-                onClick={() => setSsoDialogOpen(false)}
+                data-voice-close=""
+                disabled={createSSO.isPending || updateSSO.isPending}
+                onClick={closeSsoDialog}
                 size="compact"
                 tone="secondary"
               >
@@ -1116,11 +1190,18 @@ export function EnterpriseIdentityTab({
               </Button>
             </>
           }
-          onClose={() => setSsoDialogOpen(false)}
+          onClose={closeSsoDialog}
           size="lg"
-          title={t(m.ssoAddProviderAction)}
+          title={t(
+            ssoForm.editingId
+              ? uxm.ssoEditProviderTitle
+              : m.ssoAddProviderAction,
+          )}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
+            {ssoModalError ? (
+              <FormFeedback tone="danger">{ssoModalError}</FormFeedback>
+            ) : null}
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-foreground">
                 {t(m.ssoPresetHeading)}
@@ -1352,21 +1433,35 @@ export function EnterpriseIdentityTab({
       {inviteDialogOpen ? (
         <ModalDialog
           footer={
-            <Button
-              disabled={!inviteEmail.trim() || createInvite.isPending}
-              loading={createInvite.isPending}
-              onClick={handleCreateInvitation}
-              size="compact"
-              tone="primary"
-            >
-              {t(m.inviteSubmitAction)}
-            </Button>
+            <>
+              <Button
+                data-voice-close=""
+                disabled={createInvite.isPending}
+                onClick={closeInviteDialog}
+                size="compact"
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                disabled={!inviteEmail.trim() || createInvite.isPending}
+                loading={createInvite.isPending}
+                onClick={handleCreateInvitation}
+                size="compact"
+                tone="primary"
+              >
+                {t(m.inviteSubmitAction)}
+              </Button>
+            </>
           }
-          onClose={() => setInviteDialogOpen(false)}
+          onClose={closeInviteDialog}
           size="sm"
           title={t(m.inviteCreateAction)}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
+            {inviteModalError ? (
+              <FormFeedback tone="danger">{inviteModalError}</FormFeedback>
+            ) : null}
             <Field
               label={t(m.inviteEmailLabel)}
               onChange={(event) => setInviteEmail(event.target.value)}
@@ -1386,7 +1481,7 @@ export function EnterpriseIdentityTab({
                 value={inviteRole}
                 variant="field"
               >
-                {ASSIGNABLE_ROLES.map((role) => (
+                {assignableRoles.map((role) => (
                   <SelectItem key={role} value={role}>
                     {t(roleLabelMessage(role))}
                   </SelectItem>

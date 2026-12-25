@@ -234,7 +234,18 @@ function validExcerpt(value: Excerpt) {
 }
 
 export function readLedger(key: string): Commitment[] {
-  const data: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    throw new Error("Commitment storage unavailable");
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(raw ?? "[]");
+  } catch {
+    throw new Error("Invalid commitment records");
+  }
   if (
     !Array.isArray(data) ||
     !data.every(
@@ -320,7 +331,11 @@ export function saveLedger(
 ) {
   if (JSON.stringify(readLedger(key)) !== JSON.stringify(previous))
     throw new Error("Commitments changed in another window");
-  if (next.length) localStorage.setItem(key, JSON.stringify(next));
-  else localStorage.removeItem(key);
+  try {
+    if (next.length) localStorage.setItem(key, JSON.stringify(next));
+    else localStorage.removeItem(key);
+  } catch {
+    throw new Error("Commitment storage unavailable");
+  }
   notifyPreferenceChange(ledgerChanged);
 }

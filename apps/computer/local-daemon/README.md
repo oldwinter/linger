@@ -873,11 +873,10 @@ Computer user's own instruction files:
   neither the user's `SYSTEM.md` nor their `APPEND_SYSTEM.md`.
 - Antigravity runs each Context in an isolated Runtime home
   (`--gemini-dir <RuntimeHome>/gemini`, `--log-file <RuntimeHome>/acp.log`)
-  seeded from the user's OAuth token files (`antigravity-oauth-token`,
-  `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json`, without
-  personal `~/.gemini/config/mcp_config.json`, rules, or global skills copied
-  into that home; workspace-level rules and skills still load normally.
+  seeded with sanitized settings and, for file-based logins, the user's
+  OAuth files. Native macOS Keychain runs omit those files. Personal
+  `~/.gemini/config/mcp_config.json`, rules, and global skills stay outside
+  that home. Workspace-level rules and skills still load normally.
 
 The user's own Claude Skills and the Skills of plugins they installed are still
 offered to Agents (`internal/workspace/claude_skills.go`).
@@ -1069,10 +1068,12 @@ automatic retry with `--settings '{"modelProvider":"gemini"}'` when Google
 sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
 
 - Discovery runs `agy --version`, then an ACP `initialize`, then an empty
-  `session/new` in an isolated temporary directory seeded with the user's
-  OAuth token files (`antigravity-oauth-token`,
-  `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json`. The resident Daemon (and the
+  `session/new` in an isolated temporary directory. The probe uses the same
+  login source as execution. With an active macOS Keychain, the first probe
+  omits file logins, including for scripts on `PATH`. Only a script that
+  receives an ACP authentication challenge on the first empty session can
+  retry with a file login in a fresh directory. No prompt is retried.
+  The resident Daemon (and the
   control CLI when a validated private state directory exists) allocates each
   probe directory under `<state>/operation-tmp` (falling back to the OS
   temporary directory when no private temp base is configured), and reports
@@ -1087,10 +1088,26 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   refreshes run every 4 ticks (and probe immediately on the next tick when
   local credentials change, invalidating parked residents independently of
   public status changes).
-- When `session/new` needs authentication and the environment carries
-  `GEMINI_API_KEY` or `GOOGLE_API_KEY`, the adapter selects the
-  `gemini-api-key` method once and retries. A Google sign-in is never
-  replaced by a key.
+- Discovery checks the first `session/new` authentication challenge before
+  selecting a backup key. A wrapper with a file login gets its isolated
+  file attempt first. If no usable sign-in remains and the environment
+  carries `GEMINI_API_KEY` or `GOOGLE_API_KEY`, the adapter selects the
+  `gemini-api-key` method once and retries the empty session. A key has
+  its own local cooldown per model group and no Google account label.
+  If a grant expires after discovery, a turn using the fallback checks
+  that cooldown before sending a prompt.
+- A Run that hits an active Gemini or third-party cooldown can recheck
+  Orca's read-only account list before the prompt. The normal path adds no
+  probe. Retries for the same login and group share a two-second lookup.
+  Inconclusive reads back off from 15 seconds to five minutes. Refreshing
+  Antigravity accounts in Settings also reconciles existing cooldowns.
+  Only a unique per-account reading for the confirmed OAuth subject can
+  release a limit. It must be successful, less than five minutes old, newer
+  than the last limit, and show headroom in both the five-hour and weekly
+  windows and any additional group windows. An exhausted window keeps
+  the cooldown until the latest trustworthy reset. A concurrent limit or
+  credential change invalidates a pending read. API keys, independent
+  wrappers, unidentified logins and account-wide limits keep their guards.
 - The model catalog is the session's `model` config option: one model per
   family. A family's reasoning efforts are the levels its
   `<family>-<level>` entries in `availableModels` name, and each model's
@@ -1103,15 +1120,21 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
 - Each Antigravity Context gets an owner- and scope-isolated Runtime home under
   `<RuntimeHomeRoot>/antigravity/<hash>` (`--gemini-dir <home>/gemini`,
   `--log-file <home>/acp.log`), plus per-Agent redacted
-  `runner-diagnostics.log`. `PrepareAntigravityRuntimeHome` seeds the user's
+  `runner-diagnostics.log`. When the native CLI uses macOS Keychain,
+  preparation keeps sanitized settings and removes old isolated OAuth files
+  after retiring the home's parked process. The user's files are untouched.
+  A forwarding script uses the same Keychain account and model group
+  cooldown as the native CLI. Changing an unused file login preserves that
+  cooldown. File-based runs can still use the user's
   OAuth token files (`antigravity-oauth-token`,
   `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json` from the user's
-  `~/.gemini/antigravity-cli`, preserves in-home OAuth token refreshes while
-  the user's source digest stays unchanged (recognizing the single-file marker
-  digest of earlier releases, and keeping regular auth files that `agy` wrote
-  in the home while at least one source file is present), and retires a parked
-  resident for that home before mutating any seeded file.
+  and `settings.json` from `~/.gemini/antigravity-cli`. Preparation keeps
+  in-home access token refreshes when the grant is unchanged. Signing in
+  again with the same account replaces a copy of the previous host grant
+  after retiring that home's parked process. A wrapper can keep a
+  separate legacy grant for its adopted account across host login changes.
+  Replacing the script with a native CLI using Keychain at the same path
+  ends that file-based selection.
 - Turn outcomes report `Outcome.CompactionCount` by counting newly appended
   completed `CHECKPOINT` entries in the session's
   `<appDataDir>/brain/<sessionID>/.system_generated/logs/transcript.jsonl`

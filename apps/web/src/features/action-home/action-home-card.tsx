@@ -12,6 +12,7 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -48,6 +49,19 @@ function statusDotClass(item: ActionHomeItem): string {
     return "bg-telemetry-warn";
   }
   return "bg-muted-foreground/55";
+}
+
+function actionHomeVerbVoiceRisk(
+  verb: ActionHomeVerbKind,
+): VoiceRisk | undefined {
+  switch (verb) {
+    case "send_draft":
+    case "approve":
+    case "archive_done":
+      return "never";
+    default:
+      return undefined;
+  }
 }
 
 export interface ActionHomeCardProps {
@@ -89,7 +103,7 @@ export function ActionHomeCard({
             id: `decline:${item.id}`,
             label: t(m.actionDecline),
             onSelect: () => onExecuteVerb(item, "decline"),
-            voiceRisk: "confirm" as const,
+            voiceRisk: "never" as const,
           },
         ]
       : []),
@@ -99,6 +113,7 @@ export function ActionHomeCard({
       id: `ignore:${item.id}`,
       label: t(m.ignoreOnce),
       onSelect: () => onIgnoreOnce(item),
+      voiceRisk: "never" as const,
     },
     ...(item.can_mute && item.mute_key
       ? [
@@ -108,6 +123,7 @@ export function ActionHomeCard({
             id: `mute:${item.id}`,
             label: t(m.muteSimilar),
             onSelect: () => onMuteSimilar(item),
+            voiceRisk: "never" as const,
           },
         ]
       : []),
@@ -162,6 +178,7 @@ export function ActionHomeCard({
               aria-label={t(m.ignoreOnce)}
               className="inline-flex h-6 items-center rounded-md px-1.5 text-[11px] font-medium text-muted-foreground opacity-80 transition-colors hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:hidden"
               data-testid={`action-home-ignore-${item.id}`}
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => onIgnoreOnce(item)}
               type="button"
@@ -189,6 +206,7 @@ export function ActionHomeCard({
         <Button
           className="min-h-8 max-w-full"
           data-testid={`action-home-primary-${item.id}`}
+          data-voice-risk={actionHomeVerbVoiceRisk(item.verb_kind)}
           disabled={busy}
           loading={busy}
           onClick={() => onExecuteVerb(item)}
@@ -205,6 +223,7 @@ export function ActionHomeCard({
           <Button
             className="min-h-8 max-w-full"
             data-testid={`action-home-secondary-${item.id}`}
+            data-voice-risk={actionHomeVerbVoiceRisk(item.secondary_verb_kind)}
             disabled={busy}
             onClick={() => onExecuteVerb(item, item.secondary_verb_kind)}
             size="compact"
@@ -218,6 +237,7 @@ export function ActionHomeCard({
           <button
             className="ml-auto inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:ml-0"
             data-testid={`action-home-mute-${item.id}`}
+            data-voice-risk="never"
             disabled={busy}
             onClick={() => onMuteSimilar(item)}
             type="button"

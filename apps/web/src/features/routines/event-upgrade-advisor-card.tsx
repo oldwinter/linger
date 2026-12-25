@@ -17,7 +17,9 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { routineDisplayName } from "./routines-model";
+import { routineTargetName } from "./automation-targets";
+import { automationTargetMessages } from "./automation-targets.messages";
+import { quotaWaitTask, routineDisplayName } from "./routines-model";
 import { routinesHubMessages as m } from "./routines-page.messages";
 
 const ROLLBACK_TOAST_MS = 8_000;
@@ -262,6 +264,13 @@ export function EventUpgradeAdvisorCard({
 
   const busy = actions.applying || actions.dismissing;
   const displayName = routineDisplayName(routine, t(m.untitledAutomation));
+  const target = routineTargetName(routine, quotaWaitTask(routine), t);
+  const applyLabel = t(
+    actions.applying ? m.eventUpgradeApplying : m.eventUpgradeApplyAction,
+  );
+  const dismissLabel = t(
+    actions.dismissing ? m.eventUpgradeDismissing : m.eventUpgradeDismissAction,
+  );
 
   return (
     <div
@@ -299,7 +308,12 @@ export function EventUpgradeAdvisorCard({
 
       <div className="flex flex-wrap items-center gap-2 pl-7">
         <Button
+          aria-label={t(automationTargetMessages.action, {
+            action: applyLabel,
+            target,
+          })}
           data-testid={`event-upgrade-apply-${routine.id}`}
+          data-voice-risk="never"
           disabled={busy}
           loading={actions.applying}
           onClick={() => actions.apply(routine)}
@@ -307,12 +321,15 @@ export function EventUpgradeAdvisorCard({
           tone="primary"
           type="button"
         >
-          {actions.applying
-            ? t(m.eventUpgradeApplying)
-            : t(m.eventUpgradeApplyAction)}
+          {applyLabel}
         </Button>
         <Button
+          aria-label={t(automationTargetMessages.action, {
+            action: dismissLabel,
+            target,
+          })}
           data-testid={`event-upgrade-dismiss-${routine.id}`}
+          data-voice-risk="never"
           disabled={busy}
           loading={actions.dismissing}
           onClick={() => actions.dismiss(routine)}
@@ -320,9 +337,7 @@ export function EventUpgradeAdvisorCard({
           tone="ghost"
           type="button"
         >
-          {actions.dismissing
-            ? t(m.eventUpgradeDismissing)
-            : t(m.eventUpgradeDismissAction)}
+          {dismissLabel}
         </Button>
       </div>
     </div>
@@ -351,6 +366,13 @@ export function EventUpgradeRollbackStrip({
 
   if (!routine.event_upgrade_rollback_available) return null;
 
+  const target = routineTargetName(routine, quotaWaitTask(routine), t);
+  const rollbackLabel = t(
+    actions.rollingBack
+      ? m.eventUpgradeRollingBack
+      : m.eventUpgradeRollbackAction,
+  );
+
   return (
     <div
       className={cn(
@@ -363,7 +385,12 @@ export function EventUpgradeRollbackStrip({
         <StatusPill tone="info">{t(m.eventUpgradeRollbackBadge)}</StatusPill>
       </div>
       <Button
+        aria-label={t(automationTargetMessages.action, {
+          action: rollbackLabel,
+          target,
+        })}
         data-testid={`event-upgrade-rollback-${routine.id}`}
+        data-voice-risk="never"
         disabled={actions.rollingBack}
         loading={actions.rollingBack}
         onClick={() => actions.rollback(routine)}
@@ -372,11 +399,7 @@ export function EventUpgradeRollbackStrip({
         type="button"
       >
         <Icon icon={Undo02Icon} size={12} />
-        <span>
-          {actions.rollingBack
-            ? t(m.eventUpgradeRollingBack)
-            : t(m.eventUpgradeRollbackAction)}
-        </span>
+        <span>{rollbackLabel}</span>
       </Button>
     </div>
   );

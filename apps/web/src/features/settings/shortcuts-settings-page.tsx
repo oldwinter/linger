@@ -15,6 +15,7 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import {
   filterKeyboardShortcutGroups,
@@ -408,7 +409,7 @@ export function ShortcutsSettingsPage() {
 
       {groups.length === 0 ? (
         <p
-          className="rounded-2xl border border-border bg-background p-5 text-sm text-muted-foreground sm:p-6"
+          className="rounded-2xl border border-border/70 bg-card p-5 text-sm text-muted-foreground shadow-outline sm:p-6"
           role="status"
         >
           {t(m.noMatching)}
@@ -419,7 +420,7 @@ export function ShortcutsSettingsPage() {
           return (
             <section
               aria-labelledby={headingId}
-              className="rounded-2xl border border-border bg-background p-4 sm:p-6"
+              className="rounded-2xl border border-border/70 bg-card p-4 shadow-outline sm:p-6"
               key={group.title}
             >
               <h2
@@ -619,6 +620,12 @@ function DesktopGlobalShortcutsSection({
               </span>
             )}
             <Button
+              aria-label={t(
+                isRecording
+                  ? a11y.cancelShortcutTarget
+                  : a11y.changeShortcutTarget,
+                { action: label },
+              )}
               disabled={saving}
               onClick={() => {
                 setError(null);
@@ -633,6 +640,7 @@ function DesktopGlobalShortcutsSection({
             </Button>
             {isCustom ? (
               <Button
+                aria-label={t(a11y.resetShortcutTarget, { action: label })}
                 data-voice-risk="confirm"
                 disabled={saving}
                 onClick={() => {
@@ -671,7 +679,7 @@ function DesktopGlobalShortcutsSection({
   return (
     <section
       aria-labelledby="desktop-global-shortcuts-heading"
-      className="rounded-2xl border border-border bg-background p-6"
+      className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
     >
       <h2
         className="text-sm font-medium text-foreground"
@@ -763,7 +771,7 @@ function ShortcutStage({ played }: { played: PlayedShortcut[] }) {
     <section
       aria-label={t(m.stageLabel)}
       aria-live="polite"
-      className="rounded-2xl border border-border bg-background p-6"
+      className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
     >
       {played.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t(m.pressPrompt)}</p>

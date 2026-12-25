@@ -151,7 +151,6 @@ export function CellReview({
                 type="button"
                 key={offset + i}
                 aria-label={location(t, line)}
-                data-voice-risk="never"
                 className="flex w-full flex-col gap-1 rounded-sm px-2 py-2 text-left hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-secondary"
                 aria-pressed={line === source}
                 onClick={() => {

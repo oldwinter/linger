@@ -1,3 +1,4 @@
+import type { CompactionTrigger } from "../../usage-totals.js";
 import type {
   AgentCliCredentialFailed,
   AgentCliCredentialPut,
@@ -231,6 +232,7 @@ export interface RunnerModelInvokeUsageEvent {
 }
 
 export interface RunnerSessionCompactUsageEvent {
+  readonly trigger?: CompactionTrigger;
   readonly runtimeType: SessionCompact["runtime_type"];
   readonly outcome: SessionCompacted["outcome"];
   readonly compactId?: string;
@@ -314,11 +316,11 @@ export interface RunnerGatewayOptions {
   /**
    * Hears every matched `session_compact` receipt when `outcome === "compacted"`
    * or token usage was reported, including late receipts after caller abort.
-   * Must not throw or block.
+   * A returned promise signals when TeamHub has recorded the receipt.
    */
   readonly onSessionCompactUsage?: (
     event: RunnerSessionCompactUsageEvent,
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 export interface LocalAgentRunnerOptions {
@@ -368,6 +370,7 @@ export interface ConnectedRunner {
   windowsGitBash: boolean;
   /** Whether this Computer positively advertised dsh_extensions support post-welcome. */
   dshExtensionsSupported: boolean;
+  cliToolsSupported: boolean;
   /** Whether the Computer explicitly advertised `byok_display_name` post-welcome. */
   byokDisplayNameSupported: boolean;
   /**

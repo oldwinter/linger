@@ -52,6 +52,8 @@ func (a *App) changePassword(c *gin.Context) {
 		outcome = "rate_limited"
 		writeRetryAfter(c, limited.RetryAfter)
 		a.writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "wait before changing the password again")
+	case a.writeDatabaseFailure(c, "change account password", err):
+		outcome = "database_unavailable"
 	case err != nil:
 		outcome = "failed"
 		// Database errors may contain row values. Do not log raw errors or credentials.

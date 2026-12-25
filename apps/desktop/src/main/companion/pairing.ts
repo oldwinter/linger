@@ -95,6 +95,16 @@ export type PairOutcome =
       readonly details?: PairErrorDetails;
     };
 
+export interface AuthenticateTokenOptions {
+  readonly allowGrace?: boolean;
+}
+
+interface RotationGraceEntry {
+  readonly token_hash: string;
+  readonly expires_at_wall_ms: number;
+  readonly expires_at_monotonic_ms: number;
+}
+
 export interface PairingManagerOptions {
   readonly directory: string;
   readonly hostId: string;
@@ -107,13 +117,16 @@ export interface PairingManagerOptions {
   readonly onChanged?: () => void;
   readonly log?: Logger;
   readonly now?: () => number;
+  readonly monotonicNow?: () => number;
   readonly pairingTtlMs?: number;
   readonly maxAttempts?: number;
   readonly touchFlushMs?: number;
+  readonly rotationGraceMs?: number;
 }
 
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const MAX_PAIRING_ATTEMPTS = 5;
+export const TOKEN_ROTATION_GRACE_MS = 15_000;
 const DEFAULT_TOUCH_FLUSH_MS = 30_000;
 const TOKEN_PREFIX = "lmc_";
 const DEVICES_FILE = "devices.json";
@@ -276,26 +289,40 @@ export class PairingManager {
   readonly #hostId: string;
   readonly #options: PairingManagerOptions;
   readonly #now: () => number;
+  readonly #monotonicNow: () => number;
   readonly #pairingTtlMs: number;
   readonly #maxAttempts: number;
   readonly #touchFlushMs: number;
+  readonly #rotationGraceMs: number;
   readonly #devices = new Map<string, PairedDeviceRecord>();
   readonly #sessions = new Map<string, DeviceSessionRecord>();
+  // In-memory only: never persisted to devices.json so restarts cannot revive
+  // rotated or revoked tokens.
+  readonly #rotationGrace = new Map<string, RotationGraceEntry>();
   #activePairing: ActivePairingWindow | undefined;
   readonly #inflightPairIds = new Set<string>();
   #latestPairId: string | undefined;
   #lastPairingOutcome: MobileCompanionPairingOutcome | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
-  #touchDirty = false;
+  #devicesPersistPending = false;
+  #sessionsPersistPending = false;
 
   constructor(options: PairingManagerOptions) {
     this.#options = options;
     this.#directory = options.directory;
     this.#hostId = options.hostId;
     this.#now = options.now ?? (() => Date.now());
+    this.#monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.#pairingTtlMs = options.pairingTtlMs ?? PAIRING_TTL_MS;
     this.#maxAttempts = options.maxAttempts ?? MAX_PAIRING_ATTEMPTS;
     this.#touchFlushMs = options.touchFlushMs ?? DEFAULT_TOUCH_FLUSH_MS;
+    const rawGraceMs = options.rotationGraceMs ?? TOKEN_ROTATION_GRACE_MS;
+    // Cap grace TTL at TOKEN_ROTATION_GRACE_MS so misconfigured options cannot
+    // extend previous-token acceptance beyond the security ceiling.
+    this.#rotationGraceMs =
+      Number.isFinite(rawGraceMs) && rawGraceMs > 0
+        ? Math.min(rawGraceMs, TOKEN_ROTATION_GRACE_MS)
+        : 0;
     this.#loadFromDisk();
   }
 
@@ -461,106 +488,174 @@ export class PairingManager {
     const shouldRecordOutcome = (): boolean =>
       this.#activePairing === undefined && this.#latestPairId === pairId;
 
-    let minted: MintedDeviceSession | undefined;
     try {
-      minted = await this.#options.mintDeviceSession();
-    } catch (error) {
-      this.#inflightPairIds.delete(pairId);
-      if (shouldRecordOutcome()) {
-        this.#lastPairingOutcome = {
-          kind: "session_unavailable",
-          at: this.#now(),
+      let minted: MintedDeviceSession | undefined;
+      try {
+        minted = await this.#options.mintDeviceSession();
+      } catch (error) {
+        if (shouldRecordOutcome()) {
+          this.#lastPairingOutcome = {
+            kind: "session_unavailable",
+            at: this.#now(),
+          };
+        }
+        this.#options.log?.warn("companion.session_mint_failed", {
+          error: String(error),
+        });
+        return {
+          ok: false,
+          status: 503,
+          code: "SESSION_UNAVAILABLE",
+          message: "Unable to establish a TeamHub session for this device.",
         };
       }
-      this.#options.log?.warn("companion.session_mint_failed", {
-        error: String(error),
-      });
-      this.#options.onChanged?.();
-      return {
-        ok: false,
-        status: 503,
-        code: "SESSION_UNAVAILABLE",
-        message: "Unable to establish a TeamHub session for this device.",
-      };
-    }
 
-    if (!minted || !minted.sessionCookie) {
-      this.#inflightPairIds.delete(pairId);
-      if (shouldRecordOutcome()) {
-        this.#lastPairingOutcome = {
-          kind: "session_unavailable",
-          at: this.#now(),
+      if (!minted || !minted.sessionCookie) {
+        if (shouldRecordOutcome()) {
+          this.#lastPairingOutcome = {
+            kind: "session_unavailable",
+            at: this.#now(),
+          };
+        }
+        return {
+          ok: false,
+          status: 503,
+          code: "SESSION_UNAVAILABLE",
+          message:
+            "Sign in to LingerX on this desktop before pairing a mobile device.",
         };
       }
-      this.#options.onChanged?.();
-      return {
-        ok: false,
-        status: 503,
-        code: "SESSION_UNAVAILABLE",
-        message:
-          "Sign in to LingerX on this desktop before pairing a mobile device.",
-      };
-    }
 
-    const nowIso = new Date(this.#now()).toISOString();
-    const deviceId = randomUUID();
-    const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-    const deviceRecord: PairedDeviceRecord = {
-      device_id: deviceId,
-      token_hash: hashToken(token),
-      device_name: parsed.deviceName,
-      platform: parsed.platform,
-      ...(parsed.appVersion ? { app_version: parsed.appVersion } : {}),
-      created_at: nowIso,
-      last_seen_at: nowIso,
-      session_mode: minted.sessionMode,
-    };
-    const sessionRecord: DeviceSessionRecord = {
-      session_cookie: minted.sessionCookie,
-      session_mode: minted.sessionMode,
-      updated_at: nowIso,
-    };
-
-    this.#devices.set(deviceId, deviceRecord);
-    this.#sessions.set(deviceId, sessionRecord);
-    this.#persistDevices();
-    this.#persistSessions();
-    this.#inflightPairIds.delete(pairId);
-    if (shouldRecordOutcome()) {
-      this.#lastPairingOutcome = {
-        kind: "paired",
-        at: this.#now(),
-        deviceId,
-        deviceName: parsed.deviceName,
-      };
-    }
-
-    this.#options.log?.info("companion.device_paired", {
-      device_id: deviceId,
-      platform: parsed.platform,
-      session_mode: minted.sessionMode,
-    });
-    this.#options.onChanged?.();
-
-    return {
-      ok: true,
-      payload: {
+      const nowIso = new Date(this.#now()).toISOString();
+      const deviceId = randomUUID();
+      const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+      const deviceRecord: PairedDeviceRecord = {
         device_id: deviceId,
-        token,
-        host_id: this.#hostId,
-        host_name: this.#options.getHostName(),
-        tls_fingerprint: this.#options.getTlsFingerprint(),
-        tenant_id: minted.tenantId ?? this.#options.getTenantId() ?? "",
-        api_version: 1,
+        token_hash: hashToken(token),
+        device_name: parsed.deviceName,
+        platform: parsed.platform,
+        ...(parsed.appVersion ? { app_version: parsed.appVersion } : {}),
+        created_at: nowIso,
+        last_seen_at: nowIso,
         session_mode: minted.sessionMode,
-      },
-    };
+      };
+      const sessionRecord: DeviceSessionRecord = {
+        session_cookie: minted.sessionCookie,
+        session_mode: minted.sessionMode,
+        updated_at: nowIso,
+      };
+
+      // Persist staged snapshots before publishing the new pairing into memory
+      // so a failed write can never leak an undelivered pairing into live maps
+      // or subsequent flush()/revoke retries, while preserving any pre-existing
+      // pending revoke snapshot flags.
+      const priorDevicesPending = this.#devicesPersistPending;
+      const priorSessionsPending = this.#sessionsPersistPending;
+      let devicesWritten = false;
+      let sessionsWritten = false;
+      try {
+        this.#persistDevices([...this.#devices.values(), deviceRecord]);
+        devicesWritten = true;
+        this.#persistSessions([
+          ...this.#sessions.entries(),
+          [deviceId, sessionRecord],
+        ]);
+        sessionsWritten = true;
+      } catch (error) {
+        this.#devices.delete(deviceId);
+        this.#sessions.delete(deviceId);
+        this.#rotationGrace.delete(deviceId);
+
+        if (devicesWritten) {
+          this.#devicesPersistPending = true;
+          try {
+            this.#persistDevices();
+            this.#devicesPersistPending = false;
+          } catch {
+            // Keep #devicesPersistPending set so a later flush/retry removes the partial record.
+          }
+        } else {
+          this.#devicesPersistPending = priorDevicesPending;
+        }
+
+        if (sessionsWritten) {
+          this.#sessionsPersistPending = true;
+          try {
+            this.#persistSessions();
+            this.#sessionsPersistPending = false;
+          } catch {
+            // Keep #sessionsPersistPending set so a later flush/retry removes the partial record.
+          }
+        } else {
+          this.#sessionsPersistPending = priorSessionsPending;
+        }
+
+        if (
+          minted.sessionMode === "dedicated" &&
+          this.#options.logoutDedicatedSession
+        ) {
+          void this.#options
+            .logoutDedicatedSession(minted.sessionCookie)
+            .catch((logoutError: unknown) => {
+              this.#options.log?.warn("companion.logout_cleanup_failed", {
+                device_id: deviceId,
+                error: String(logoutError),
+              });
+            });
+        }
+
+        throw error;
+      }
+
+      this.#devices.set(deviceId, deviceRecord);
+      this.#sessions.set(deviceId, sessionRecord);
+      this.#devicesPersistPending = false;
+      this.#sessionsPersistPending = false;
+
+      if (shouldRecordOutcome()) {
+        this.#lastPairingOutcome = {
+          kind: "paired",
+          at: this.#now(),
+          deviceId,
+          deviceName: parsed.deviceName,
+        };
+      }
+
+      this.#options.log?.info("companion.device_paired", {
+        device_id: deviceId,
+        platform: parsed.platform,
+        session_mode: minted.sessionMode,
+      });
+
+      return {
+        ok: true,
+        payload: {
+          device_id: deviceId,
+          token,
+          host_id: this.#hostId,
+          host_name: this.#options.getHostName(),
+          tls_fingerprint: this.#options.getTlsFingerprint(),
+          tenant_id: minted.tenantId ?? this.#options.getTenantId() ?? "",
+          api_version: 1,
+          session_mode: minted.sessionMode,
+        },
+      };
+    } finally {
+      this.#inflightPairIds.delete(pairId);
+      this.#options.onChanged?.();
+    }
   }
 
-  authenticateToken(rawToken: string): PairedDeviceRecord | undefined {
+  authenticateToken(
+    rawToken: string,
+    options?: AuthenticateTokenOptions,
+  ): PairedDeviceRecord | undefined {
     if (!rawToken.startsWith(TOKEN_PREFIX) || rawToken.length < 20) {
       return undefined;
     }
+    // Fail-closed default: require the current active token unless the caller
+    // explicitly opts in for safe read-only rotation handoff.
+    const allowGrace = options?.allowGrace ?? false;
     const candidateHash = createHash("sha256")
       .update(rawToken, "utf8")
       .digest();
@@ -570,6 +665,34 @@ export class PairingManager {
       if (
         storedHash.length === candidateHash.length &&
         timingSafeEqual(candidateHash, storedHash)
+      ) {
+        matched = device;
+      }
+    }
+    const nowWall = this.#now();
+    const nowMono = this.#monotonicNow();
+    // Enforce both wall-clock and monotonic deadlines so backward clock steps
+    // cannot extend grace and forward wall jumps (suspend/wake) expire it.
+    // Grace entries intentionally remain valid for their bounded TTL even
+    // after the new token is used, because a request carrying the new token on
+    // a warm keep-alive socket can arrive ahead of an already-dispatched SSE
+    // or HTTP read carrying the previous token on a separate socket.
+    for (const [deviceId, grace] of this.#rotationGrace.entries()) {
+      const device = this.#devices.get(deviceId);
+      if (
+        !device ||
+        nowWall >= grace.expires_at_wall_ms ||
+        nowMono >= grace.expires_at_monotonic_ms
+      ) {
+        this.#rotationGrace.delete(deviceId);
+        continue;
+      }
+      if (!allowGrace) continue;
+      const graceHash = Buffer.from(grace.token_hash, "hex");
+      if (
+        graceHash.length === candidateHash.length &&
+        timingSafeEqual(candidateHash, graceHash) &&
+        !matched
       ) {
         matched = device;
       }
@@ -584,13 +707,17 @@ export class PairingManager {
       ...existing,
       last_seen_at: new Date(this.#now()).toISOString(),
     });
-    this.#touchDirty = true;
+    this.#devicesPersistPending = true;
     if (!this.#touchTimer) {
       this.#touchTimer = setTimeout(() => {
         this.#touchTimer = undefined;
-        if (this.#touchDirty) {
-          this.#touchDirty = false;
-          this.#persistDevices();
+        if (this.#devicesPersistPending) {
+          try {
+            this.#persistDevices();
+            this.#devicesPersistPending = false;
+          } catch {
+            // Keep #devicesPersistPending set so a later flush or mutation retries.
+          }
         }
       }, this.#touchFlushMs);
       this.#touchTimer.unref();
@@ -601,17 +728,43 @@ export class PairingManager {
     deviceId: string,
   ): { readonly device_id: string; readonly token: string } | undefined {
     const existing = this.#devices.get(deviceId);
-    if (!existing) return undefined;
+    if (!existing) {
+      this.#rotationGrace.delete(deviceId);
+      return undefined;
+    }
+    const nowWall = this.#now();
+    const nowMono = this.#monotonicNow();
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const updated: PairedDeviceRecord = {
       ...existing,
       token_hash: hashToken(token),
-      last_seen_at: new Date(this.#now()).toISOString(),
+      last_seen_at: new Date(nowWall).toISOString(),
     };
+    // Persist the staged device list durably before publishing the new active
+    // hash and grace slot to memory so disk write failures leave memory aligned
+    // with the still-persisted active token.
+    const nextDevices = [...this.#devices.values()].map((device) =>
+      device.device_id === deviceId ? updated : device,
+    );
+    this.#persistDevices(nextDevices);
+
     this.#devices.set(deviceId, updated);
-    this.#touchDirty = false;
-    this.#persistDevices();
-    this.#options.log?.info("companion.token_rotated", { device_id: deviceId });
+    // Keep at most one previous token hash per device so a subsequent rotation
+    // immediately invalidates the T-2 token.
+    if (this.#rotationGraceMs > 0) {
+      this.#rotationGrace.set(deviceId, {
+        token_hash: existing.token_hash,
+        expires_at_wall_ms: nowWall + this.#rotationGraceMs,
+        expires_at_monotonic_ms: nowMono + this.#rotationGraceMs,
+      });
+    } else {
+      this.#rotationGrace.delete(deviceId);
+    }
+    this.#devicesPersistPending = false;
+    this.#options.log?.info("companion.token_rotated", {
+      device_id: deviceId,
+      grace_ttl_ms: this.#rotationGraceMs,
+    });
     this.#options.onChanged?.();
     return { device_id: deviceId, token };
   }
@@ -625,21 +778,44 @@ export class PairingManager {
       session_cookie: sessionCookie,
       updated_at: new Date(this.#now()).toISOString(),
     });
+    this.#sessionsPersistPending = true;
     this.#persistSessions();
+    this.#sessionsPersistPending = false;
     this.#options.log?.info("companion.session_refreshed", {
       device_id: deviceId,
     });
   }
 
   revokeDevice(deviceId: string): boolean {
+    this.#rotationGrace.delete(deviceId);
     const existed = this.#devices.delete(deviceId);
     const session = this.#sessions.get(deviceId);
     this.#sessions.delete(deviceId);
-    if (!existed && !session) return false;
+    if (!existed && !session) {
+      // Retry any previously failed snapshot writes even when the device is
+      // already absent from memory so callers can repair disk after transient I/O errors.
+      if (this.#devicesPersistPending || this.#sessionsPersistPending) {
+        this.#flushPendingSnapshots();
+      }
+      return false;
+    }
 
-    this.#touchDirty = false;
-    this.#persistDevices();
-    this.#persistSessions();
+    if (existed) {
+      this.#devicesPersistPending = true;
+    }
+    if (session) {
+      this.#sessionsPersistPending = true;
+    }
+
+    // Persist removal best-effort for both files, always run live teardown
+    // so active connections fail closed immediately, then rethrow any I/O
+    // failure while leaving pending flags set for retry or flush().
+    let persistError: Error | undefined;
+    try {
+      this.#flushPendingSnapshots();
+    } catch (error) {
+      persistError = error instanceof Error ? error : new Error(String(error));
+    }
 
     this.#options.onDeviceRevoked?.(deviceId);
 
@@ -658,19 +834,51 @@ export class PairingManager {
         });
     }
 
+    this.#options.onChanged?.();
+
+    if (persistError !== undefined) {
+      this.#options.log?.warn("companion.device_revoke_persist_failed", {
+        device_id: deviceId,
+        error_code: persistError.name,
+      });
+      throw persistError;
+    }
+
     this.#options.log?.info("companion.device_revoked", {
       device_id: deviceId,
     });
-    this.#options.onChanged?.();
     return true;
   }
 
   revokeAllDevices(): number {
-    const ids = [...this.#devices.keys()];
+    const ids = [
+      ...new Set([...this.#devices.keys(), ...this.#sessions.keys()]),
+    ];
+    let firstError: Error | undefined;
+    let revokedCount = 0;
     for (const id of ids) {
-      this.revokeDevice(id);
+      try {
+        if (this.revokeDevice(id)) {
+          revokedCount += 1;
+        }
+      } catch (error) {
+        firstError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
     }
-    return ids.length;
+    this.#rotationGrace.clear();
+    if (this.#devicesPersistPending || this.#sessionsPersistPending) {
+      try {
+        this.#flushPendingSnapshots();
+      } catch (error) {
+        firstError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (firstError !== undefined) {
+      throw firstError;
+    }
+    return revokedCount;
   }
 
   flush(): void {
@@ -678,9 +886,31 @@ export class PairingManager {
       clearTimeout(this.#touchTimer);
       this.#touchTimer = undefined;
     }
-    if (this.#touchDirty) {
-      this.#touchDirty = false;
-      this.#persistDevices();
+    this.#flushPendingSnapshots();
+  }
+
+  #flushPendingSnapshots(): void {
+    let persistError: Error | undefined;
+    if (this.#devicesPersistPending) {
+      try {
+        this.#persistDevices();
+        this.#devicesPersistPending = false;
+      } catch (error) {
+        persistError =
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (this.#sessionsPersistPending) {
+      try {
+        this.#persistSessions();
+        this.#sessionsPersistPending = false;
+      } catch (error) {
+        persistError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (persistError !== undefined) {
+      throw persistError;
     }
   }
 
@@ -746,15 +976,21 @@ export class PairingManager {
     }
   }
 
-  #persistDevices(): void {
+  #persistDevices(
+    devices: Iterable<PairedDeviceRecord> = this.#devices.values(),
+  ): void {
     writeAtomicPrivateJson(path.join(this.#directory, DEVICES_FILE), {
-      devices: [...this.#devices.values()],
+      devices: [...devices],
     });
   }
 
-  #persistSessions(): void {
+  #persistSessions(
+    sessions: Iterable<
+      readonly [string, DeviceSessionRecord]
+    > = this.#sessions.entries(),
+  ): void {
     const sessionsObj: Record<string, DeviceSessionRecord> = {};
-    for (const [id, session] of this.#sessions.entries()) {
+    for (const [id, session] of sessions) {
       sessionsObj[id] = session;
     }
     writeAtomicPrivateJson(path.join(this.#directory, SESSIONS_FILE), {

@@ -45,6 +45,7 @@ import type { Module, ModuleContext } from "../modules.js";
 import { sanitizeExternalHttpUrl } from "../navigation.js";
 import { openWithXdg } from "../open-url.js";
 import { currentShellColors } from "../shell-theme.js";
+import { markTransientOverlayWindow } from "../dock-visibility-lingerx.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import type { WindowManagerModule } from "../window-manager.js";
 import {
@@ -338,6 +339,7 @@ export function createPickingOverlayWindows(params: {
         nodeIntegration: false,
       },
     });
+    markTransientOverlayWindow(win);
     configurePointChatPanelLayer(win, params.platform, "screen-saver");
     hardenPointChatWebContents(win);
 
@@ -427,6 +429,7 @@ export function createPointChatCardWindow(params: {
       spellcheck: true,
     },
   });
+  markTransientOverlayWindow(win);
   configurePointChatPanelLayer(
     win,
     params.platform,

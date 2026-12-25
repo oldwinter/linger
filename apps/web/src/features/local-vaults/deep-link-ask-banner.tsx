@@ -7,11 +7,14 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 
+import { useEffect, useId, useRef } from "react";
+
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   dismissPendingDeepLinkAirgapConfirmation,
@@ -196,8 +199,70 @@ export function DeepLinkAirgapConfirmBanner({
   onOpenSettings,
 }: DeepLinkAirgapConfirmBannerProps) {
   const t = useT();
+  const titleId = useId();
+  const descId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const { pendingAirgapConfirmation } = useDeepLinkStore();
   const { available, enabled } = useAirgap();
+  const isOpen = Boolean(pendingAirgapConfirmation);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const dialog = dialogRef.current;
+    const active = document.activeElement;
+    openerRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      !dialog?.contains(active)
+        ? active
+        : null;
+    if (dialog) {
+      const safeCloseButton = dialog.querySelector<HTMLElement>(
+        "button[data-voice-close]:not([disabled])",
+      );
+      (safeCloseButton ?? dialog).focus();
+    }
+    return () => {
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (!opener) return;
+      queueMicrotask(() => {
+        if (dialog?.isConnected) return;
+        const activeAfter = document.activeElement;
+        if (
+          activeAfter !== null &&
+          activeAfter !== document.body &&
+          activeAfter !== document.documentElement
+        ) {
+          return;
+        }
+        if (opener.isConnected && !opener.closest("[inert]")) {
+          opener.focus();
+        }
+      });
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposition(event)
+      ) {
+        const doc = event.view?.document ?? document;
+        if (doc.querySelector('[aria-modal="true"], dialog[open]')) return;
+        event.preventDefault();
+        dismissPendingDeepLinkAirgapConfirmation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen]);
+
   if (!pendingAirgapConfirmation) return null;
 
   const alreadyOff =
@@ -210,17 +275,26 @@ export function DeepLinkAirgapConfirmBanner({
 
   return (
     <div
-      className="fixed right-4 bottom-4 z-50 max-w-md rounded-xl border border-border bg-card p-4 shadow-lg"
+      aria-describedby={descId}
+      aria-labelledby={titleId}
+      className="fixed right-4 bottom-4 z-50 max-w-md rounded-xl border border-border bg-card p-4 shadow-lg focus:outline-none"
       data-deep-link-airgap-confirm="true"
+      ref={dialogRef}
       role="alertdialog"
+      tabIndex={-1}
     >
       <div className="flex items-start gap-2.5">
         <span className="mt-0.5 shrink-0 text-primary">
           <Icon icon={Shield01Icon} size={18} />
         </span>
         <div className="min-w-0 flex-1 space-y-2">
-          <h3 className="text-sm font-semibold text-foreground">{t(title)}</h3>
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <h3 className="text-sm font-semibold text-foreground" id={titleId}>
+            {t(title)}
+          </h3>
+          <p
+            className="text-xs leading-relaxed text-muted-foreground"
+            id={descId}
+          >
             {t(alreadyOff ? m.airgapUnchanged : m.airgapConfirmBody)}
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">

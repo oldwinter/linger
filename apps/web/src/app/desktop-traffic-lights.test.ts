@@ -7,7 +7,17 @@ import { beforeEach, describe, expect, it } from "vitest";
 const appStyles = readFileSync(
   resolve(import.meta.dirname, "globals.css"),
   "utf8",
-).replace(/^@import .*;$/gm, "");
+)
+  .replace(/^@import .*;$/gm, "")
+  .replace(/^@custom-variant .*;$/gm, "");
+const authStyles = readFileSync(
+  resolve(import.meta.dirname, "auth-page.css"),
+  "utf8",
+);
+const wrappedStyles = readFileSync(
+  resolve(import.meta.dirname, "wrapped-lingerx.css"),
+  "utf8",
+);
 let stylesheet: HTMLStyleElement;
 
 // The shared test setup removes head nodes after each test.
@@ -186,6 +196,67 @@ describe("desktop macOS traffic-light clearance", () => {
           rule.style.minHeight === "var(--app-header-height)",
       ),
     ).toBe(true);
+  });
+
+  it("reserves desktop traffic-light, caption, and drag regions for SimpleSettingsReturnBar, ActionCenterDrawer, Login, Route Error, and Wrapped", () => {
+    const simpleReturnInset = matchingRules(
+      `${insetShell} .app-shell[data-interface="simple"] .olx-settings-return-bar`,
+    );
+    expect(
+      simpleReturnInset.some(
+        (rule) =>
+          rule.style.paddingLeft === "86px" &&
+          rule.style.minHeight === "var(--app-header-height)",
+      ),
+    ).toBe(true);
+
+    const simpleReturnOverlay = matchingRules(
+      ':root[data-desktop-shell][data-desktop-chrome="overlay"] .app-shell[data-interface="simple"] .olx-settings-return-bar',
+    );
+    expect(
+      simpleReturnOverlay.some(
+        (rule) =>
+          rule.style.paddingRight === "var(--caption-space)" &&
+          rule.style.minHeight === "var(--app-header-height)",
+      ),
+    ).toBe(true);
+
+    const actionCenterDesktop = matchingRules(
+      ":root[data-desktop-shell] .action-center-backdrop",
+    );
+    expect(
+      actionCenterDesktop.some(
+        (rule) => rule.style.paddingTop === "var(--app-header-height, 44px)",
+      ),
+    ).toBe(true);
+
+    expect(appStyles).toMatch(
+      /\.olx-settings-return-bar[\s\S]*?-webkit-app-region:\s*drag;/u,
+    );
+    expect(appStyles).toMatch(
+      /\.route-error-mobile-header[\s\S]*?-webkit-app-region:\s*drag;/u,
+    );
+
+    // Login desktop drag/clearance + unclipped mobile flex layout.
+    expect(authStyles).toMatch(
+      /:root\[data-desktop-chrome\]\s+\.auth-brand\s*\{[^}]*-webkit-app-region:\s*drag;/u,
+    );
+    expect(authStyles).toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.auth-page\s*\{[^}]*padding-top:\s*calc\(var\(--desktop-inset-top,\s*38px\)\s*\+\s*0\.5rem\);/u,
+    );
+    expect(authStyles).not.toContain("calc(100dvh - 6rem)");
+    expect(authStyles).toMatch(/\.auth-stage\s*\{[^}]*flex:\s*1 0 auto;/u);
+
+    // Wrapped desktop top drag & sample strip clearance.
+    expect(wrappedStyles).toMatch(
+      /:root\[data-desktop-chrome\]\s+\.lxw-sample-strip\s*\{[^}]*-webkit-app-region:\s*drag;/u,
+    );
+    expect(wrappedStyles).toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.lxw-sample-strip\s*\{[^}]*padding-left:\s*86px;/u,
+    );
+    expect(wrappedStyles).toMatch(
+      /:root\[data-desktop-chrome="overlay"\]\s+\.lxw-sample-strip\s*\{[^}]*padding-right:\s*var\(--caption-space,\s*154px\);/u,
+    );
   });
 });
 

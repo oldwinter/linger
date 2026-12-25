@@ -7,6 +7,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import { computerCommand } from "./computer-platform";
 import { computerSetupMessages } from "./computer-setup.messages";
@@ -145,8 +146,11 @@ export function ServerConnection({
                 {result.token}
               </code>
               <CopyValueButton
-                value={result.token}
+                copiedLabel={t(a11y.tokenCopied)}
+                copyLabel={t(a11y.copyToken)}
+                selectedLabel={t(a11y.tokenSelected)}
                 selectionTargetRef={tokenRef}
+                value={result.token}
               />
             </div>
             <div className="flex gap-2 rounded-lg border border-border bg-card p-3">

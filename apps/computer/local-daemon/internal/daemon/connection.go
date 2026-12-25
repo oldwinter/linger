@@ -592,6 +592,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.herdrCoreStream.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStream))
 	d.herdrCoreViewer.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreViewer))
 	d.herdrCoreStatusKind.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStatusKind))
+	d.herdrCorePhoneAlertGate.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCorePhoneAlertGate))
 	d.closeHerdrCoreStreams("connection_epoch_changed")
 	d.windowsGitBashFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureWindowsGitBash))
 	d.runtimeAvailableVersion.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeAvailableVersion))
@@ -599,6 +600,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
 	d.runtimeHealth.Store(runtimeHealth)
 	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
+	d.cliTools.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCLITools))
 	d.dshExtensions.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHExtensions))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
@@ -760,6 +762,10 @@ func (d *Daemon) updateRuntimeInventory(
 		nextAccountKeyHash = ""
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
+	if nextState.status == "ready" {
+		// The wire payload deliberately omits the locally reconciled login.
+		nextState.login = d.antigravityState.login
+	}
 	nextState.cached = !freshAntigravityObservation
 	reconcileAction := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
@@ -794,6 +800,9 @@ func (d *Daemon) updateRuntimeInventory(
 		WindowsGitBash: d.WindowsGitBashReport(),
 		Payload:        payload,
 	}
+	if d.cliTools.Load() {
+		ev.CLIToolsSupported = new(true)
+	}
 	if d.dshExtensions.Load() {
 		supported := true
 		ev.DshExtensionsSupported = &supported
@@ -811,7 +820,7 @@ func (d *Daemon) updateRuntimeInventory(
 // credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
-		tracker.ClearRuntime("antigravity")
+		tracker.InvalidateAntigravityOAuth()
 	})
 }
 
@@ -943,6 +952,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.herdrCoreV1.Store(false)
 		d.herdrCoreStream.Store(false)
 		d.herdrCoreStatusKind.Store(false)
+		d.herdrCorePhoneAlertGate.Store(false)
 		d.herdrCoreViewer.Store(false)
 		d.windowsGitBashFeature.Store(false)
 		d.byokConcurrency.Store(false)
@@ -953,6 +963,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.runtimeHealth.Store(false)
 		d.dshRuntime.Store(false)
 		d.dshExtensions.Store(false)
+		d.cliTools.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -1341,6 +1352,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 			unlockedByWelcome ||
 			dshSyncNeeded ||
 			reportWindowsGitBash != nil)) ||
+		d.cliTools.Load() ||
 		allowDSHExtensions ||
 		reportByokDisplayName != nil
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
@@ -1365,6 +1377,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
 		ev.AgentRunners = postWelcomeAgentRunners
+	}
+	if d.cliTools.Load() {
+		ev.CLIToolsSupported = new(true)
 	}
 	if allowDSHExtensions {
 		supported := true
@@ -1694,6 +1709,7 @@ const serviceFeatureRuntimeHealth = "runtime_health"
 // serviceFeatureDSHRuntime says the Agent Service recognizes the "dsh" runtime
 // type in diagnostics, registrations, and usage payloads.
 const serviceFeatureDSHRuntime = "dsh_runtime"
+const serviceFeatureCLITools = "cli_tools"
 const serviceFeatureDSHExtensions = "dsh_extensions"
 
 // serviceFeatureSystemTelemetryPinnedSource in runner.welcome's service_features

@@ -63,10 +63,7 @@ function Detail({
       onFocus={() => highlight(flowKey(e))}
       onBlur={() => highlight()}
     >
-      <summary
-        data-voice-risk={blocked ? "never" : undefined}
-        className="cursor-pointer rounded-lg hover:bg-muted/40"
-      >
+      <summary className="cursor-pointer rounded-lg hover:bg-muted/40">
         <span className="network-detail-line">
           <span className="flex min-w-0 items-center gap-2 font-medium">
             <span style={{ color }}>
@@ -138,6 +135,22 @@ function Detail({
   );
 }
 export default function NetworkActivityPanel({
+  client,
+  tenantId,
+}: {
+  client: TeamHubClient;
+  tenantId: string;
+}) {
+  return (
+    <NetworkActivityPanelBody
+      client={client}
+      key={tenantId}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function NetworkActivityPanelBody({
   client,
   tenantId,
 }: {

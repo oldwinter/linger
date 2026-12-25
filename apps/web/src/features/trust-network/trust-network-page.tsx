@@ -1,4 +1,9 @@
 import {
+  InviteStatus,
+  useInlineInvite,
+  type InviteState,
+} from "../rooms/privacy-hold-lingerx/inline-invite";
+import {
   AirplaneModeIcon,
   CheckmarkCircle02Icon,
   Copy01Icon,
@@ -164,8 +169,12 @@ function exchangeStatusMessage(status: string) {
  * `/t/:tenantId/settings/trust-network`.
  */
 export function TrustNetworkPage() {
-  const t = useT();
   const { tenantId = "" } = useParams();
+  return <TrustNetworkPageBody key={tenantId} tenantId={tenantId} />;
+}
+
+function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
+  const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const activeTab = parseTab(searchParams.get("tab"));
@@ -205,6 +214,8 @@ export function TrustNetworkPage() {
   );
   const [redeemInput, setRedeemInput] = useState("");
   const [redeemName, setRedeemName] = useState("");
+  const invite = useInlineInvite(client.api);
+  const [receipt, setReceipt] = useState<InviteState>();
 
   // A2A Collaboration composer state
   const defaults = defaultSlotRange();
@@ -303,7 +314,7 @@ export function TrustNetworkPage() {
     : [];
   const activePeers = peers.filter((p) => p.status === "active");
   const exchanges = Array.isArray(exchangesQuery.data?.items)
-    ? exchangesQuery.data.items.filter(Boolean)
+    ? exchangesQuery.data.items.filter((item) => item && !item.origin_room_id)
     : [];
   const pendingApprovals = exchanges.filter(
     (ex) => ex.status === "pending_owner_approval",
@@ -364,16 +375,26 @@ export function TrustNetworkPage() {
   async function handleRedeemInvite(e: FormEvent) {
     e.preventDefault();
     if (!redeemInput.trim()) return;
-    const res = await runLockedAction("redeemInvite", () =>
-      mutations.redeemInvite.mutateAsync({
-        invite_input: redeemInput.trim(),
-        display_name: redeemName.trim() || undefined,
-      }),
+    let confirmedName = redeemName.trim();
+    await invite.submit(
+      "redeem",
+      async () => {
+        const peer = await mutations.redeemInvite.mutateAsync({
+          invite_input: redeemInput.trim(),
+          display_name: redeemName.trim() || undefined,
+        });
+        confirmedName = peer.display_name || confirmedName;
+        if (peer.status === "active") return "joined";
+        if (peer.status === "pending_remote_consent") return "invited";
+        throw new Error();
+      },
+      (state) => {
+        setReceipt(state);
+        setRedeemInput("");
+        setRedeemName(confirmedName);
+        setFeedback({ tone: "success", text: t(m.redeemedNotice) });
+      },
     );
-    if (!res.ok) return;
-    setRedeemInput("");
-    setRedeemName("");
-    setFeedback({ tone: "success", text: t(m.redeemedNotice) });
   }
 
   async function handleRespondConsent(
@@ -553,17 +574,17 @@ export function TrustNetworkPage() {
       ) : null}
 
       <section className="grid gap-3 rounded-2xl border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="space-y-0.5">
+        <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
-          <p className="font-mono text-xs text-foreground">
+          <p className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
             {status.identity?.host_id || "—"}
           </p>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="min-w-0 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
             {t(m.fingerprintLabel)}:{" "}
             {status.identity?.safety_fingerprint || "—"}
           </p>
         </div>
-        <div className="space-y-0.5">
+        <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
           <p className="truncate font-mono text-xs text-foreground">
             {status.relay_url || t(m.relayLocalOnly)}
@@ -675,11 +696,12 @@ export function TrustNetworkPage() {
                   value={latestInvite.qr_uri}
                 />
                 {latestInvite.invite_code ? (
-                  <div className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                    <code className="truncate text-xs text-foreground">
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <code className="min-w-0 flex-1 truncate text-xs text-foreground">
                       {latestInvite.invite_code}
                     </code>
                     <Button
+                      className="shrink-0"
                       onClick={() => {
                         if (
                           latestInvite.invite_code &&
@@ -763,31 +785,57 @@ export function TrustNetworkPage() {
                   </span>
                   <input
                     className={fieldControlClassName}
-                    onChange={(e) => setRedeemInput(e.target.value)}
+                    disabled={Boolean(invite.busy)}
+                    onChange={(e) => {
+                      if (receipt) setRedeemName("");
+                      setReceipt(undefined);
+                      invite.reset();
+                      setRedeemInput(e.target.value);
+                    }}
                     placeholder={t(m.redeemInputPlaceholder)}
                     required
                     value={redeemInput}
                   />
                 </label>
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-foreground">
-                    {t(m.redeemDisplayNameLabel)}
-                  </span>
-                  <input
-                    className={fieldControlClassName}
-                    onChange={(e) => setRedeemName(e.target.value)}
-                    placeholder={t(m.redeemDisplayNamePlaceholder)}
-                    value={redeemName}
-                  />
-                </label>
-                <Button
-                  disabled={mutations.redeemInvite.isPending}
-                  size="compact"
-                  tone="primary"
-                  type="submit"
-                >
-                  {t(m.redeemAction)}
-                </Button>
+                <div className="flex min-w-0 items-end gap-2">
+                  <label className="min-w-0 flex-1 space-y-1">
+                    <span className="text-xs font-medium text-foreground">
+                      {t(m.redeemDisplayNameLabel)}
+                    </span>
+                    <input
+                      className={fieldControlClassName}
+                      disabled={Boolean(invite.busy || receipt)}
+                      onChange={(e) => setRedeemName(e.target.value)}
+                      placeholder={t(m.redeemDisplayNamePlaceholder)}
+                      value={redeemName}
+                    />
+                  </label>
+                  {receipt || invite.busy ? (
+                    <div className="flex min-h-9 items-center">
+                      <InviteStatus
+                        status={receipt}
+                        busy={Boolean(invite.busy)}
+                      />
+                    </div>
+                  ) : (
+                    <Button
+                      aria-label={t(m.redeemAction)}
+                      title={t(m.redeemAction)}
+                      data-voice-risk="never"
+                      disabled={!redeemInput.trim()}
+                      size="compact"
+                      tone="secondary"
+                      type="submit"
+                    >
+                      <InviteStatus />
+                    </Button>
+                  )}
+                </div>
+                {invite.error ? (
+                  <p role="alert" className="text-xs text-app-danger">
+                    {invite.error}
+                  </p>
+                ) : null}
               </form>
             </section>
 
@@ -816,11 +864,19 @@ export function TrustNetworkPage() {
                             {t(peerStatusMessage(peer.status))}
                           </StatusPill>
                         </div>
-                        <p className="font-mono text-[11px] text-muted-foreground">
+                        <p className="min-w-0 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                           {peer.peer_host_id} · {peer.safety_fingerprint}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        {peer.status === "active" ||
+                        peer.status === "pending_remote_consent" ? (
+                          <InviteStatus
+                            status={
+                              peer.status === "active" ? "joined" : "invited"
+                            }
+                          />
+                        ) : null}
                         {peer.status === "pending_local_consent" ? (
                           <>
                             <Button
@@ -1388,7 +1444,7 @@ export function TrustNetworkPage() {
                     </button>
                     {grp.status === "active" ? (
                       <Button
-                        data-voice-close="true"
+                        data-voice-risk="never"
                         disabled={mutations.closeGroup.isPending}
                         onClick={() => void handleCloseGroup(grp.id)}
                         size="compact"
@@ -1428,16 +1484,17 @@ export function TrustNetworkPage() {
                   </ul>
                 )}
                 <form
-                  className="flex gap-2"
+                  className="flex min-w-0 gap-2"
                   onSubmit={(e) => void handleSendGroupMessage(e)}
                 >
                   <input
-                    className={fieldControlClassName}
+                    className={`${fieldControlClassName} min-w-0 flex-1`}
                     onChange={(e) => setGroupMsgBody(e.target.value)}
                     placeholder={t(m.groupMessagePlaceholder)}
                     value={groupMsgBody}
                   />
                   <Button
+                    className="shrink-0"
                     disabled={mutations.postGroupMessage.isPending}
                     size="compact"
                     tone="primary"

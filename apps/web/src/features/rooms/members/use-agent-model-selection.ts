@@ -25,6 +25,7 @@ import { translate, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
+import { chatUxMessages } from "../chat/chat-ux-lingerx/chat-ux-lingerx.messages";
 import { composerMessages } from "../chat/composer.messages";
 import { agentRuntimeMessages } from "./agent-runtime.messages";
 import { runtimeModelLabel } from "./runtime-model-label";
@@ -63,6 +64,52 @@ export function reasoningEffortLabel(
   if (message) return t(message);
   const words = value.replace(/[_-]+/g, " ").trim();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : value;
+}
+
+const MAX_SHORT_EFFORT_CODE_POINTS = 20;
+
+/**
+ * Compact 1-word effort label for the Orca-style composer pill. Uses a
+ * single-pass O(n) normalizer (no nested regexes) and surrogate-safe
+ * code-point truncation for unknown custom effort tokens.
+ */
+export function reasoningEffortShortLabel(
+  value: TeamHubAgentReasoningEffort,
+  t: Translate = translate,
+): string {
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const normalized = trimmed.toLowerCase();
+  if (normalized === "xhigh") return t(chatUxMessages.effortShortExtraHigh);
+  if (normalized === "default") return t(chatUxMessages.effortShortDefault);
+  const message = Object.hasOwn(reasoningEffortMessages, normalized)
+    ? reasoningEffortMessages[normalized]
+    : undefined;
+  if (message) return t(message);
+
+  // Single-pass O(n) sanitization: map `_`/`-`/whitespace to single spaces and
+  // title-case the first code point of each word.
+  const formatted: string[] = [];
+  let atWordStart = true;
+  let pendingSpace = false;
+  for (const ch of Array.from(trimmed)) {
+    if (ch === "_" || ch === "-" || ch === " " || ch === "\t" || ch === "\n") {
+      if (formatted.length > 0) pendingSpace = true;
+      atWordStart = true;
+      continue;
+    }
+    if (pendingSpace) {
+      formatted.push(" ");
+      pendingSpace = false;
+    }
+    formatted.push(atWordStart ? ch.toUpperCase() : ch);
+    atWordStart = false;
+  }
+  if (formatted.length === 0) return value;
+  if (formatted.length > MAX_SHORT_EFFORT_CODE_POINTS) {
+    return `${formatted.slice(0, MAX_SHORT_EFFORT_CODE_POINTS).join("")}…`;
+  }
+  return formatted.join("");
 }
 
 export { normalizeLocalPiModel, sameLocalPiModel as isSameLocalPiModel };

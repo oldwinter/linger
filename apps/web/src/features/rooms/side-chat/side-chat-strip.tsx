@@ -1,3 +1,6 @@
+import { archiveSideChats } from "../safe-cleanup-lingerx/archive-side-chats";
+import { cleanupMessages } from "../safe-cleanup-lingerx/safe-cleanup.messages";
+import { IdleSideChatsDialog } from "../safe-cleanup-lingerx/idle-side-chats-dialog";
 import {
   Add01Icon,
   Archive02Icon,
@@ -26,6 +29,7 @@ import {
   useLayoutEffect,
   useReducer,
   useRef,
+  useState,
 } from "react";
 import { useLocation, useNavigate } from "react-router";
 
@@ -55,7 +59,6 @@ import { ActorAvatar } from "../members/actor-avatar";
 import {
   roomContextTelemetryQueryOptions,
   roomMessagesQueryKey,
-  roomQueryKey,
 } from "../room-queries";
 import { resolveSideChatDisplayTitle } from "./clarity-lingerx/side-chat-title-model";
 import {
@@ -315,6 +318,7 @@ export function SideChatStrip({
     currentRoom.archived_at || currentSideChat?.archived_at,
   );
 
+  const [cleanupParent, setCleanupParent] = useState<string>();
   const [ui, dispatch] = useReducer(stripUiReducer, INITIAL_STRIP_UI_STATE);
   const archivedMenuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
@@ -455,35 +459,12 @@ export function SideChatStrip({
   });
 
   const batchArchiveMutation = useMutation({
-    mutationFn: async (sideChatIds: readonly string[]) => {
-      const results = await Promise.allSettled(
-        sideChatIds.map((sideChatId) =>
-          updateRoomSideChat(client, directRoomId, sideChatId, {
-            archived: true,
-          }),
-        ),
-      );
-      const archivedIds: string[] = [];
-      let failedCount = 0;
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          archivedIds.push(result.value.id);
-        } else {
-          failedCount += 1;
-        }
-      }
-      return { archivedIds, failedCount };
-    },
-    onSuccess: ({ archivedIds, failedCount }) => {
+    mutationFn: (ids: readonly string[]) =>
+      archiveSideChats(client, queryClient, tenantId, directRoomId, ids),
+    onSuccess: (archivedIds) => {
       if (archivedIds.length > 0) {
         const archivedSet = new Set(archivedIds);
         dispatch({ kind: "clear-rename-if-archived", ids: archivedSet });
-        invalidateRoomSideChats(queryClient, tenantId, directRoomId);
-        for (const id of archivedIds) {
-          void queryClient.invalidateQueries({
-            queryKey: roomQueryKey(tenantId, id),
-          });
-        }
         const liveRoomId = resolveLiveRoomId();
         const nextRoomId = liveRoomId
           ? resolveNextRoomIdAfterClose(
@@ -496,24 +477,6 @@ export function SideChatStrip({
         if (nextRoomId) {
           void navigate(roomChatHref(tenantId, nextRoomId));
         }
-      }
-      if (failedCount > 0) {
-        showToast({
-          message: t(sideChatMessages.updateFailed),
-          tone: "danger",
-        });
-      } else if (archivedIds.length === 1) {
-        showToast({
-          message: t(sideChatMessages.archivedNotice),
-          tone: "neutral",
-        });
-      } else if (archivedIds.length > 1) {
-        showToast({
-          message: t(sideChatMessages.archivedMultipleNotice, {
-            count: archivedIds.length,
-          }),
-          tone: "neutral",
-        });
       }
     },
     onError: () => {
@@ -719,6 +682,15 @@ export function SideChatStrip({
   function buildContextMenuItems(
     state: SideChatContextMenuState,
   ): SideChatContextMenuItem[] {
+    const cleanup: SideChatContextMenuItem = {
+      disabled: mutating || Boolean(currentRoom.archived_at),
+      icon: Archive02Icon,
+      id: "cleanup-idle",
+      label: t(cleanupMessages.cleanup),
+      onSelect: () => setCleanupParent(directRoomId),
+      testId: "side-chat-context-cleanup",
+      voiceRisk: "never",
+    };
     if (state.kind === "main") {
       const items: SideChatContextMenuItem[] = [];
       if (canCreate) {
@@ -736,6 +708,7 @@ export function SideChatStrip({
         });
       }
       if (activeItems.length >= 1) {
+        items.push(cleanup);
         items.push({
           disabled: mutating,
           icon: Archive02Icon,
@@ -817,6 +790,7 @@ export function SideChatStrip({
         voiceClose: true,
         voiceRisk: "never",
       });
+      items.push(cleanup);
       if (activeItems.length >= 2) {
         const otherIds: string[] = [];
         for (const candidate of activeItems) {
@@ -865,6 +839,15 @@ export function SideChatStrip({
       data-testid="side-chat-strip"
       role="region"
     >
+      {cleanupParent === directRoomId && (
+        <IdleSideChatsDialog
+          activeRoomId={currentRoom.id}
+          tenantId={tenantId}
+          parentId={directRoomId}
+          runningRoomIds={runningRoomIds}
+          onClose={() => setCleanupParent(undefined)}
+        />
+      )}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
         <div
           className="sticky left-0 z-10 -my-0.5 flex shrink-0 items-center self-stretch bg-app-surface py-0.5 pr-1.5"

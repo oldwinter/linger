@@ -247,7 +247,7 @@ describe("usage-totals helpers", () => {
       throw new Error("teamhub unreachable");
     });
 
-    reportStandaloneUsageTotals({
+    void reportStandaloneUsageTotals({
       client: { recordUsageTotals },
       logger,
       failureEvent: "runtime.compaction_usage_report_failed",
@@ -300,6 +300,43 @@ describe("usage-totals helpers", () => {
     ).toBe(true);
   });
 
+  it("returns a promise for the committed notice and sends the actual trigger", async () => {
+    let complete!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      complete = resolve;
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(() => response);
+    const report = createTeamHubSessionCompactUsageReporter({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "service-token",
+      logger: { log: vi.fn() },
+      fetch,
+    });
+    let done = false;
+    const receipt = report({
+      runtimeType: "codex",
+      outcome: "compacted",
+      trigger: "manual",
+      tenantId: "tenant",
+      roomId: "room",
+      agentActorId: "actor",
+      compactId: "receipt",
+    }).finally(() => {
+      done = true;
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(done).toBe(false);
+    expect(JSON.parse(fetch.mock.calls[0]![1]?.body as string)).toMatchObject({
+      compaction_trigger: "manual",
+      workload_kind: "compaction",
+      room_id: "room",
+      compact_id: "receipt",
+    });
+    complete(Response.json({ success: true }));
+    await receipt;
+    expect(done).toBe(true);
+  });
+
   it("posts SessionCompacted usage through createTeamHubSessionCompactUsageReporter and skips empty non-compacted outcomes", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(
       async () =>
@@ -317,18 +354,17 @@ describe("usage-totals helpers", () => {
     });
 
     // Empty unsuccessful outcomes do not POST.
-    report({ runtimeType: "codex", outcome: "nothing_to_compact" });
-    await Promise.resolve();
+    await report({ runtimeType: "codex", outcome: "nothing_to_compact" });
     expect(fetch).not.toHaveBeenCalled();
 
     // Canceled compaction with spent tokens POSTs without compaction_count.
-    report({
+    await report({
       runtimeType: "claude",
       outcome: "canceled",
       model: "claude-sonnet-4-6",
       usage: { input: 20, cache_read: 100, cache_write: 0, output: 10 },
     });
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    expect(fetch).toHaveBeenCalledTimes(1);
     expect(JSON.parse(fetch.mock.calls[0]![1]?.body as string)).toEqual({
       runtime_type: "claude",
       usage: [
@@ -344,14 +380,14 @@ describe("usage-totals helpers", () => {
     });
 
     // When tenantId is provided, standalone compaction reports tenant scope for daily usage buckets.
-    report({
+    await report({
       runtimeType: "gemini",
       outcome: "compacted",
       model: "gemini-2.5-pro",
       tenantId: "tenant-acme",
       usage: { input: 50, cache_read: 10, cache_write: 0, output: 15 },
     });
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(JSON.parse(fetch.mock.calls[1]![1]?.body as string)).toEqual({
       runtime_type: "gemini",
       tenant_id: "tenant-acme",
@@ -370,7 +406,7 @@ describe("usage-totals helpers", () => {
     });
 
     // Compaction with observed before/after tokens and compactId forwards them to TeamHub.
-    report({
+    await report({
       runtimeType: "claude",
       outcome: "compacted",
       compactId: "cmp-99",
@@ -382,7 +418,7 @@ describe("usage-totals helpers", () => {
       roomId: "room-direct",
       usage: { input: 200, cache_read: 500, cache_write: 0, output: 120 },
     });
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(fetch).toHaveBeenCalledTimes(3);
     expect(JSON.parse(fetch.mock.calls[2]![1]?.body as string)).toEqual({
       runtime_type: "claude",
       tenant_id: "tenant-acme",

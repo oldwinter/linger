@@ -61,6 +61,9 @@ describe("ProfileReviewCardsPage", () => {
     renderPage();
 
     fireEvent.click(screen.getAllByRole("button", { name: "New card" })[0]!);
+    const editor = screen.getByTestId("review-card-editor");
+    expect(editor.innerHTML).not.toContain("tracking-[0.14em]");
+    expect(editor.innerHTML).not.toContain("uppercase");
     fillCard();
 
     expect(screen.getByText("What stays private?")).toBeVisible();
@@ -68,7 +71,14 @@ describe("ProfileReviewCardsPage", () => {
     expect(
       screen.getByText("The review cards stay in this browser."),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Good" }));
+    const goodButton = screen.getByRole("button", { name: "Good" });
+    expect(goodButton.parentElement).toHaveClass(
+      "grid-cols-2",
+      "sm:grid-cols-4",
+    );
+    const cardArticle = goodButton.closest("article")!;
+    expect(cardArticle.innerHTML).not.toContain("tracking-[0.12em]");
+    fireEvent.click(goodButton);
 
     expect(screen.getByRole("tab", { name: "Due now (0)" })).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "All cards (1)" }));

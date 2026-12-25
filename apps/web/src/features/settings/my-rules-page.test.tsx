@@ -163,13 +163,13 @@ describe("My Rules", () => {
     fireEvent.click(
       within(await row("Client replies → remind directly")).getByRole(
         "button",
-        { name: "Pin rule" },
+        { name: /^Pin rule: / },
       ),
     );
     const pinnedRow = await row("Client replies → remind directly");
     expect(await within(pinnedRow).findByText("Pinned")).toBeTruthy();
     expect(
-      within(pinnedRow).getByRole("button", { name: "Unpin rule" }),
+      within(pinnedRow).getByRole("button", { name: /^Unpin rule: / }),
     ).toBeTruthy();
 
     const edited = {
@@ -193,7 +193,7 @@ describe("My Rules", () => {
     fireEvent.click(
       within(await row("Vendor invoices → track for follow-up")).getByRole(
         "button",
-        { name: "Edit rule" },
+        { name: /^Edit rule: / },
       ),
     );
     fireEvent.change(screen.getByRole("textbox", { name: "Rule text" }), {
@@ -236,13 +236,13 @@ describe("My Rules", () => {
     fireEvent.click(
       within(await row("Client replies → remind directly")).getByRole(
         "button",
-        { name: "Delete rule" },
+        { name: /^Delete rule: / },
       ),
     );
     fireEvent.click(
       within(await row("Client replies → remind directly")).getByRole(
         "button",
-        { name: "Confirm delete rule" },
+        { name: /^Confirm delete rule: / },
       ),
     );
     expect(
@@ -269,7 +269,7 @@ describe("My Rules", () => {
 
     const active = await row("Client replies → remind directly");
     fireEvent.click(
-      within(active).getByRole("button", { name: "Delete rule" }),
+      within(active).getByRole("button", { name: /^Delete rule: / }),
     );
 
     expect(within(active).getByText("Delete rule?")).toBeTruthy();
@@ -277,22 +277,22 @@ describe("My Rules", () => {
       within(active).getByText("Client replies → remind directly"),
     ).toBeTruthy();
     expect(
-      within(active).getByRole("button", { name: "Confirm delete rule" }),
+      within(active).getByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeTruthy();
     expect(deletedRuleIds).toEqual([]);
 
     fireEvent.click(within(active).getByRole("button", { name: "Cancel" }));
 
     expect(
-      within(active).queryByRole("button", { name: "Confirm delete rule" }),
+      within(active).queryByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeNull();
     expect(deletedRuleIds).toEqual([]);
 
     fireEvent.click(
-      within(active).getByRole("button", { name: "Delete rule" }),
+      within(active).getByRole("button", { name: /^Delete rule: / }),
     );
     fireEvent.click(
-      within(active).getByRole("button", { name: "Confirm delete rule" }),
+      within(active).getByRole("button", { name: /^Confirm delete rule: / }),
     );
 
     await waitFor(() => expect(deletedRuleIds).toEqual([activeId]));
@@ -317,30 +317,30 @@ describe("My Rules", () => {
     const shadow = await row("Vendor invoices → track for follow-up");
 
     fireEvent.click(
-      within(active).getByRole("button", { name: "Delete rule" }),
+      within(active).getByRole("button", { name: /^Delete rule: / }),
     );
     expect(
-      within(active).getByRole("button", { name: "Confirm delete rule" }),
+      within(active).getByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeTruthy();
 
     fireEvent.click(
-      within(shadow).getByRole("button", { name: "Delete rule" }),
+      within(shadow).getByRole("button", { name: /^Delete rule: / }),
     );
     expect(
-      within(shadow).getByRole("button", { name: "Confirm delete rule" }),
+      within(shadow).getByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeTruthy();
     expect(
-      within(active).queryByRole("button", { name: "Confirm delete rule" }),
+      within(active).queryByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeNull();
 
     fireEvent.click(
-      within(active).getByRole("button", { name: "Delete rule" }),
+      within(active).getByRole("button", { name: /^Delete rule: / }),
     );
     expect(
-      within(active).getByRole("button", { name: "Confirm delete rule" }),
+      within(active).getByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeTruthy();
     expect(
-      within(shadow).queryByRole("button", { name: "Confirm delete rule" }),
+      within(shadow).queryByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeNull();
     expect(deletedRuleIds).toEqual([]);
   });
@@ -437,7 +437,7 @@ describe("My Rules", () => {
       runtime.server.on("PATCH", rulePath, () => pendingSave);
       const active = await row("Client replies → remind directly");
       fireEvent.click(
-        within(active).getByRole("button", { name: "Edit rule" }),
+        within(active).getByRole("button", { name: /^Edit rule: / }),
       );
       const field = screen.getByRole("textbox", { name: "Rule text" });
       fireEvent.change(field, { target: { value: text } });
@@ -489,7 +489,9 @@ describe("My Rules", () => {
     const runtime = renderPage();
     runtime.server.on("PATCH", rulePath, () => pendingSave);
     const active = await row("Client replies → remind directly");
-    fireEvent.click(within(active).getByRole("button", { name: "Edit rule" }));
+    fireEvent.click(
+      within(active).getByRole("button", { name: /^Edit rule: / }),
+    );
     const field = screen.getByRole("textbox", { name: "Rule text" });
     const cancel = screen.getByRole("button", { name: "Cancel" });
     const text = "Client replies → preserve this submitted draft";
@@ -540,7 +542,9 @@ describe("My Rules", () => {
     });
 
     const shadow = await row("Vendor invoices → track for follow-up");
-    fireEvent.click(within(shadow).getByRole("button", { name: "Edit rule" }));
+    fireEvent.click(
+      within(shadow).getByRole("button", { name: /^Edit rule: / }),
+    );
     const field = screen.getByRole("textbox", { name: "Rule text" });
     fireEvent.change(field, {
       target: { value: "Vendor invoices over 2000 → track" },
@@ -560,7 +564,9 @@ describe("My Rules", () => {
     expect(screen.queryByRole("textbox", { name: "Rule text" })).toBeNull();
 
     patchFail = false;
-    fireEvent.click(within(shadow).getByRole("button", { name: "Edit rule" }));
+    fireEvent.click(
+      within(shadow).getByRole("button", { name: /^Edit rule: / }),
+    );
     const reopened = screen.getByRole("textbox", { name: "Rule text" });
     fireEvent.change(reopened, {
       target: { value: "Vendor invoices over 2000 → track" },
@@ -590,16 +596,17 @@ describe("My Rules", () => {
       expect(section).toHaveClass(
         "rounded-2xl",
         "border",
-        "border-border",
-        "bg-background",
+        "border-border/70",
+        "bg-card",
         "p-6",
+        "shadow-outline",
       );
     }
 
     fireEvent.click(
       within(await row("Client replies → remind directly")).getByRole(
         "button",
-        { name: "Pin rule" },
+        { name: /^Pin rule: / },
       ),
     );
 
@@ -633,7 +640,7 @@ describe("My Rules", () => {
       name: /Promote/u,
     });
     const activePinButton = within(activeRow).getByRole("button", {
-      name: "Pin rule",
+      name: /^Pin rule: /,
     });
     fireEvent.click(promoteButton);
     await waitFor(() =>
@@ -661,7 +668,7 @@ describe("My Rules", () => {
 
     // Save only spins Save on the edited rule.
     fireEvent.click(
-      within(activeRow).getByRole("button", { name: "Edit rule" }),
+      within(activeRow).getByRole("button", { name: /^Edit rule: / }),
     );
     const saveButton = within(activeRow).getByRole("button", { name: "Save" });
     fireEvent.click(saveButton);
@@ -678,10 +685,10 @@ describe("My Rules", () => {
 
     // Delete confirmation only spins Confirm on the deleted rule.
     fireEvent.click(
-      within(activeRow).getByRole("button", { name: "Delete rule" }),
+      within(activeRow).getByRole("button", { name: /^Delete rule: / }),
     );
     const confirmButton = within(activeRow).getByRole("button", {
-      name: "Confirm delete rule",
+      name: /^Confirm delete rule: /,
     });
     fireEvent.click(confirmButton);
     await waitFor(() =>
@@ -694,7 +701,7 @@ describe("My Rules", () => {
     await waitFor(() =>
       expect(
         within(activeRow).queryByRole("button", {
-          name: "Confirm delete rule",
+          name: /^Confirm delete rule: /,
         }),
       ).toBeNull(),
     );
@@ -788,7 +795,7 @@ describe("My Rules", () => {
 
     const shadow = await row("Vendor invoices → track for follow-up");
     const promoteButton = within(shadow).getByRole("button", {
-      name: "Promote",
+      name: /^Promote rule: /,
     });
     fireEvent.click(promoteButton);
     fireEvent.click(promoteButton);
@@ -800,14 +807,14 @@ describe("My Rules", () => {
     });
     await waitFor(() =>
       expect(
-        within(shadow).queryByRole("button", { name: "Promote" }),
+        within(shadow).queryByRole("button", { name: /^Promote rule: / }),
       ).toBeNull(),
     );
     expect(promoteSpy).toHaveBeenCalledTimes(1);
 
     const active = await row("Client replies → remind directly");
     const pinButton = within(active).getByRole("button", {
-      name: "Pin rule",
+      name: /^Pin rule: /,
     });
     fireEvent.click(pinButton);
     fireEvent.click(pinButton);
@@ -819,23 +826,23 @@ describe("My Rules", () => {
     });
     await waitFor(() =>
       expect(
-        within(active).getByRole("button", { name: "Unpin rule" }),
+        within(active).getByRole("button", { name: /^Unpin rule: / }),
       ).toBeVisible(),
     );
     expect(pinSpy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(
-      within(active).getByRole("button", { name: "Delete rule" }),
+      within(active).getByRole("button", { name: /^Delete rule: / }),
     );
     const confirmDelete = within(active).getByRole("button", {
-      name: "Confirm delete rule",
+      name: /^Confirm delete rule: /,
     });
     fireEvent.click(confirmDelete);
     fireEvent.click(confirmDelete);
     await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
     // Double-clicking must not prematurely disarm while delete is still in flight.
     expect(
-      within(active).getByRole("button", { name: "Confirm delete rule" }),
+      within(active).getByRole("button", { name: /^Confirm delete rule: / }),
     ).toBeVisible();
 
     resolveDelete({ ...book, rules: [book.rules[1]!] });

@@ -631,6 +631,7 @@ export class RunnerConnections {
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
       dshExtensionsSupported: false,
+      cliToolsSupported: false,
       byokDisplayNameSupported: false,
       localModelsRevision: 0,
       localModelsKitRevision: 0,
@@ -834,6 +835,9 @@ export class RunnerConnections {
         connection.draining = envelope.draining;
         this.owners.operations().wakeCapacityWaiters();
       }
+      if (typeof envelope.cli_tools_supported === "boolean") {
+        connection.cliToolsSupported = envelope.cli_tools_supported;
+      }
       if (typeof envelope.dsh_extensions_supported === "boolean") {
         connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
       }
@@ -897,6 +901,9 @@ export class RunnerConnections {
             envelope.runtime_diagnostics,
           );
         connection.runtimeDiagnosticsRevision = envelope.revision;
+        if (typeof envelope.cli_tools_supported === "boolean") {
+          connection.cliToolsSupported = envelope.cli_tools_supported;
+        }
         if (typeof envelope.dsh_extensions_supported === "boolean") {
           connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
         }

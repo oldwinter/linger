@@ -669,4 +669,72 @@ describe("Unified single-QR phone pairing overlay", () => {
       /Pixel 9 Pro/,
     );
   });
+
+  it("supports Escape close, Tab focus trap, background inert isolation, focus restoration, and tablist arrow navigation", async () => {
+    const desktop = createDesktopMock();
+    const { container } = renderUnifiedShell({ desktop });
+
+    const trigger = screen.getByRole("button", { name: "Pair Phone" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const modal = await screen.findByTestId(
+      "onboarding-lx-phone-pairing-modal",
+    );
+    const dialog = modal.closest("dialog");
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute("open");
+    expect(container).toHaveAttribute("aria-hidden", "true");
+    expect(container.inert).toBe(true);
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // Wait for LAN pairing so all 3 tabs (LAN, Relay, PIN) are enabled.
+    await waitFor(() => {
+      expect(screen.getByTestId("quick-pair-mode-pin")).toBeEnabled();
+    });
+
+    const lanTab = screen.getByTestId("quick-pair-mode-lan");
+    const relayTab = screen.getByTestId("quick-pair-mode-relay");
+    const pinTab = screen.getByTestId("quick-pair-mode-pin");
+
+    // Roving tabIndex + ArrowRight / ArrowLeft / End / Home keyboard navigation.
+    expect(lanTab).toHaveAttribute("tabindex", "0");
+    expect(relayTab).toHaveAttribute("tabindex", "-1");
+    expect(pinTab).toHaveAttribute("tabindex", "-1");
+
+    lanTab.focus();
+    fireEvent.keyDown(lanTab, { key: "ArrowRight" });
+    expect(relayTab).toHaveAttribute("aria-selected", "true");
+    expect(relayTab).toHaveAttribute("tabindex", "0");
+    expect(relayTab).toHaveFocus();
+
+    fireEvent.keyDown(relayTab, { key: "End" });
+    expect(pinTab).toHaveAttribute("aria-selected", "true");
+    expect(pinTab).toHaveFocus();
+
+    fireEvent.keyDown(pinTab, { key: "Home" });
+    expect(lanTab).toHaveAttribute("aria-selected", "true");
+    expect(lanTab).toHaveFocus();
+
+    fireEvent.keyDown(lanTab, { key: "ArrowLeft" });
+    expect(pinTab).toHaveAttribute("aria-selected", "true");
+    expect(pinTab).toHaveFocus();
+
+    // Tab and Shift+Tab wrap inside the modal without escaping to background controls.
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(modal.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // Escape closes modal, clears inert isolation, and restores focus to trigger.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("onboarding-lx-phone-pairing-modal"),
+      ).toBeNull();
+    });
+    expect(container).not.toHaveAttribute("aria-hidden");
+    expect(container.inert).toBe(false);
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
 });

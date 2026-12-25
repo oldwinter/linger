@@ -72,7 +72,9 @@ const initialSnapshot: DocumentPersistenceSnapshot = {
 };
 
 function hasIndexedDbSupport(): boolean {
-  return typeof indexedDB !== "undefined";
+  // Do not invoke the getter while rendering. A restricted getter must fail
+  // the actual account check, not count as an empty set of copies.
+  return "indexedDB" in globalThis;
 }
 
 function matchesActors(actors: ReadonlySet<string>, ids: readonly string[]) {
@@ -277,30 +279,104 @@ export function roomDocumentLocalCopyName(input: {
   ].join(":");
 }
 
-/** A recreated database has the same name but cannot inherit a closed editor's edits. */
-export function readDocumentCopyMetadata(db: IDBDatabase | null): Promise<{
-  copyId: string;
-  confirmedStamp: unknown;
-}> {
-  return new Promise((resolve, reject) => {
-    if (!db) throw new Error("Local document copy is unavailable");
-    // Concurrent editors must agree on the first ID assigned to a copy.
-    const tx = db.transaction("custom", "readwrite");
-    const store = tx.objectStore("custom");
-    const stamp = store.get(ROOM_DOCUMENT_LOCAL_ACK_KEY);
-    const request = store.get(COPY_ID_KEY);
-    let copyId: string;
-    request.onsuccess = () => {
-      if (typeof request.result === "string") copyId = request.result;
-      else {
-        copyId = crypto.getRandomValues(new Uint32Array(4)).join("-");
-        store.put(copyId, COPY_ID_KEY);
+export class DocumentCopyError extends Error {
+  constructor(cause: unknown) {
+    super("Document local storage unavailable", { cause });
+  }
+}
+
+// A successful request can still be rolled back. Guard synchronous failures
+// inside request callbacks too, where throwing would escape the Promise.
+export function commitDocumentCopy(
+  tx: IDBTransaction,
+  start: (
+    read: <T>(request: IDBRequest<T>, use: (result: T) => void) => void,
+  ) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const abort = (error: unknown) => {
+      reject(error);
+      try {
+        tx.abort();
+      } catch {
+        // Already committing or aborted.
       }
     };
-    tx.oncomplete = () => resolve({ copyId, confirmedStamp: stamp.result });
+    const cancel = () => abort(signal?.reason);
+    const guard = (work: () => void) => {
+      try {
+        work();
+      } catch (error) {
+        abort(error);
+      }
+    };
+    tx.oncomplete = () => resolve();
     tx.onabort = () =>
-      reject(tx.error ?? new Error("Local document copy setup aborted"));
+      reject(tx.error ?? new Error("Local copy transaction aborted"));
+    tx.onerror = (event) =>
+      reject(
+        (event.target as IDBRequest).error ??
+          tx.error ??
+          new Error("Local copy request failed"),
+      );
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) cancel();
+    else
+      guard(() =>
+        start((request, use) => {
+          request.addEventListener("success", () =>
+            guard(() => use(request.result)),
+          );
+        }),
+      );
+    tx.addEventListener("complete", cleanup);
+    tx.addEventListener("abort", cleanup);
+    function cleanup() {
+      signal?.removeEventListener("abort", cancel);
+    }
   });
+}
+
+/** One committed view of the instance ID, checkpoint and log across editors. */
+export async function readDocumentCopyMetadata(
+  db: IDBDatabase | null,
+  initialUpdate?: Uint8Array,
+  signal?: AbortSignal,
+) {
+  if (!db) throw new Error("Local document copy is unavailable");
+  const tx = db.transaction(["custom", "updates"], "readwrite");
+  let copyId = "";
+  let confirmedStamp: unknown;
+  let updates: Uint8Array[] = [];
+  let lastKey = 0;
+  await commitDocumentCopy(
+    tx,
+    (read) => {
+      const store = tx.objectStore("custom");
+      read(store.get(ROOM_DOCUMENT_LOCAL_ACK_KEY), (value) => {
+        confirmedStamp = value;
+      });
+      read(store.get(COPY_ID_KEY), (value) => {
+        if (typeof value === "string") copyId = value;
+        else {
+          copyId = crypto.getRandomValues(new Uint32Array(4)).join("-");
+          store.put(copyId, COPY_ID_KEY);
+        }
+      });
+      if (initialUpdate) {
+        const log = tx.objectStore("updates");
+        read(log.getAll(), (values) => {
+          updates = values;
+        });
+        read(log.add(initialUpdate), (key) => {
+          lastKey = Number(key);
+        });
+      }
+    },
+    signal,
+  );
+  return { copyId, confirmedStamp, updates, lastKey };
 }
 
 /** Bind save reports and close to the same editor that owns the changes. */
@@ -343,18 +419,11 @@ export function registerOpenDocumentSession(session: OpenDocumentSession) {
         : {}),
     });
   }
-  function unregister({ deleting = false } = {}) {
+  function unregister() {
     if (!openSessions.delete(session)) return;
     if (session.readOnly) return;
-    if (deleting) {
-      deletePendingRecovery(documentId, actorId, session.copyName);
-    }
     const record = persistenceRecords.get(documentId);
     if (!record || record.snapshot.sessionActorId !== actorId) return;
-    if (deleting) {
-      resetDocumentPersistence(documentId);
-      return;
-    }
     const recovering = record.recoveringEditor === session;
     const dirty = session.hasUnsavedChanges();
     if (recovering || dirty) record.recoveringEditor = undefined;

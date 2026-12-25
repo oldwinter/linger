@@ -1,3 +1,5 @@
+import { PrivacyBanner } from "../../privacy-hold-lingerx/privacy-banner";
+import type { usePrivacyHold } from "../../privacy-hold-lingerx/use-privacy-hold";
 import {
   Cancel01Icon,
   Clock01Icon,
@@ -37,6 +39,11 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
+import {
+  type EditRecoveryScope,
+  editRecoveryScopeKey,
+} from "../edit-recovery-lingerx/edit-target-recovery-store";
+import { useEditTargetLossGuard } from "../edit-recovery-lingerx/use-edit-target-loss-guard";
 import type { MessageComposition } from "../message-composer";
 import {
   clearLocalQueueScope,
@@ -92,6 +99,7 @@ export interface LocalQueueSendOptions {
 }
 
 export interface LocalQueueBarProps {
+  readonly privacy?: ReturnType<typeof usePrivacyHold>;
   readonly agentWorking: boolean;
   readonly canCompose: boolean;
   readonly client?: TeamHubClient;
@@ -117,6 +125,7 @@ export interface LocalQueueBarProps {
   readonly sharedUpdateInFlightRef?: MutableRefObject<boolean>;
   readonly targetIsLocal?: boolean;
   readonly targetModelIdentity?: string;
+  readonly threadId?: string;
 }
 
 function summarizeQueueBody(body: string): string {
@@ -1109,6 +1118,7 @@ export function LocalQueueBar({
   eventsByRunStatusId,
   onHasItemsChange,
   onSendMessage,
+  privacy,
   outgoingInFlightKeys,
   roomId,
   roomStatus,
@@ -1118,6 +1128,7 @@ export function LocalQueueBar({
   sharedUpdateInFlightRef,
   targetIsLocal,
   targetModelIdentity = "",
+  threadId = "",
 }: LocalQueueBarProps) {
   const t = useT();
   const airgap = useAirgap();
@@ -1167,6 +1178,21 @@ export function LocalQueueBar({
   );
 
   const { items, pauseReason } = snapshot;
+  const [reviewed, setReviewed] = useState<{
+    item: LocalQueuedPromptItem;
+    roster: string;
+  } | null>(null);
+  const roster = JSON.stringify(privacy?.audience);
+  const needsReview = useCallback(
+    (item: LocalQueuedPromptItem) =>
+      Boolean(
+        privacy?.audience &&
+        (privacy.waiting ||
+          (item.reviewedRoster !== roster &&
+            !(reviewed?.item === item && reviewed.roster === roster))),
+      ),
+    [privacy, reviewed, roster],
+  );
 
   const [queueError, setQueueError] = useState<{
     readonly failedItemKey?: string;
@@ -1395,17 +1421,78 @@ export function LocalQueueBar({
     onHasItemsChange?.(items.length > 0);
   }, [items.length, onHasItemsChange]);
 
-  const editingItemId =
-    runtimeState.editingItemId &&
-    items.some((item) => item.id === runtimeState.editingItemId)
-      ? runtimeState.editingItemId
-      : null;
+  const editingItem = runtimeState.editingItemId
+    ? (items.find((item) => item.id === runtimeState.editingItemId) ?? null)
+    : null;
+  const editingItemId = editingItem ? editingItem.id : null;
+  const editingOriginalBody = editingItem ? editingItem.body : "";
   const editingDraft = editingItemId ? runtimeState.editingDraft : "";
   const isEditing = editingItemId !== null;
   const dispatchingItemId = runtimeState.inFlightItemId;
   const trackedTurn = runtimeState.trackedDispatchedTurn;
   const pendingCompletionCausalGuard =
     runtimeState.pendingCompletionCausalGuard;
+
+  const editRecoveryScope = useMemo<EditRecoveryScope>(
+    () => ({
+      accountId: scope.accountId,
+      roomId: effectiveRoomId,
+      tenantId: scope.tenantId,
+      threadId: threadId.trim(),
+    }),
+    [effectiveRoomId, scope.accountId, scope.tenantId, threadId],
+  );
+  const queueScopeByRecoveryKeyRef = useRef(new Map<string, LocalQueueScope>());
+  useLayoutEffect(() => {
+    queueScopeByRecoveryKeyRef.current.set(
+      editRecoveryScopeKey(editRecoveryScope),
+      scope,
+    );
+  }, [editRecoveryScope, scope]);
+
+  const exitEditingRuntime = useCallback(() => {
+    updateLocalQueueRuntimeState(scope, (current) =>
+      current.editingItemId === null && current.editingDraft === ""
+        ? current
+        : {
+            ...current,
+            editingDraft: "",
+            editingItemId: null,
+          },
+    );
+  }, [scope]);
+
+  const exitOriginScopeEditingRuntime = useCallback(
+    (originScope: EditRecoveryScope) => {
+      const originQueueScope = queueScopeByRecoveryKeyRef.current.get(
+        editRecoveryScopeKey(originScope),
+      );
+      if (!originQueueScope) return;
+      updateLocalQueueRuntimeState(originQueueScope, (current) =>
+        current.editingItemId === null && current.editingDraft === ""
+          ? current
+          : {
+              ...current,
+              editingDraft: "",
+              editingItemId: null,
+            },
+      );
+    },
+    [],
+  );
+
+  const { markIntentionalExit } = useEditTargetLossGuard({
+    canCompose,
+    editedText: editingDraft,
+    isEditing,
+    onExitOriginScope: exitOriginScopeEditingRuntime,
+    onForceExitEdit: exitEditingRuntime,
+    originalText: editingOriginalBody,
+    scope: editRecoveryScope,
+    targetAvailable: editingItem !== null,
+    targetId: editingItemId,
+    targetKind: "queued_message",
+  });
 
   useEffect(() => {
     if (editingItemId && editTextareaRef.current) {
@@ -1462,6 +1549,7 @@ export function LocalQueueBar({
           : null;
       const result = enqueueLocalQueueItem(scope, {
         body: composition.body,
+        expectedMembership: composition.expectedMembership,
         documentReferences: composition.documentReferences,
         initialTrackedTurn,
         mentionTokens: composition.mentionTokens,
@@ -2209,6 +2297,8 @@ export function LocalQueueBar({
       item: LocalQueuedPromptItem,
       mode: "normal" | "steer",
     ): Promise<boolean> => {
+      if (needsReview(item) || (privacy?.audience && !privacy.ready()))
+        return false;
       if (
         dispatchInFlightRef.current ||
         !canCompose ||
@@ -2490,7 +2580,9 @@ export function LocalQueueBar({
               : {}),
             messageIdempotencyKey: capturedIdempotencyKey,
             validateQueuedSend: () => {
-              rejectedBeforePost = !isItemVersionStillValid();
+              rejectedBeforePost =
+                !isItemVersionStillValid() ||
+                Boolean(privacy?.audience && !privacy.ready());
               return !rejectedBeforePost;
             },
             onCommitted: (messageId, createdAt) => {
@@ -2545,6 +2637,8 @@ export function LocalQueueBar({
       effectiveRoomId,
       modelSwitchLocked,
       onSendMessage,
+      privacy,
+      needsReview,
       reconcilePendingCompletionGuardNow,
       scope,
       scopeKey,
@@ -2655,6 +2749,7 @@ export function LocalQueueBar({
     pauseReason ?? (hasUnacknowledgedFailure ? "reply_failed" : null);
 
   function startEditing(item: LocalQueuedPromptItem) {
+    if (!canCompose) return;
     updateLocalQueueRuntimeState(scope, (current) => ({
       ...current,
       editingDraft: item.body,
@@ -2663,6 +2758,7 @@ export function LocalQueueBar({
   }
 
   function cancelEditing() {
+    markIntentionalExit();
     updateLocalQueueRuntimeState(scope, (current) => ({
       ...current,
       editingDraft: "",
@@ -2675,6 +2771,7 @@ export function LocalQueueBar({
     if (!editingDraft.trim()) return;
     const saved = updateLocalQueueItem(scope, editingItemId, editingDraft);
     if (saved.ok) {
+      markIntentionalExit();
       setQueueError(null);
       updateLocalQueueRuntimeState(scope, (current) => ({
         ...current,
@@ -2793,6 +2890,7 @@ export function LocalQueueBar({
   function handleClearAll() {
     if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchInFlightRef.current || dispatchingItemId !== null) return;
+    if (isEditing) markIntentionalExit();
     if (!clearLocalQueueScope(scope)) {
       setQueueError({ message: t(m.queueStorageError), scopeKey });
       return;
@@ -2803,6 +2901,7 @@ export function LocalQueueBar({
   function handleRemoveItem(itemId: string) {
     if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchingItemId === itemId) return;
+    if (editingItemId === itemId) markIntentionalExit();
     const removed = tryRemoveLocalQueueItem(scope, itemId);
     if (!removed.ok && removed.reason === "storage_error") {
       setQueueError({ message: t(m.queueStorageError), scopeKey });
@@ -2839,6 +2938,28 @@ export function LocalQueueBar({
       data-queue-paused={isPaused ? "true" : "false"}
       data-testid="local-queue-bar"
     >
+      {items[0] && needsReview(items[0]) && !isEditing ? (
+        <PrivacyBanner
+          name={privacy?.name}
+          preview={items[0].body}
+          disabled={privacy?.waiting || resumeDisabled}
+          onContinue={() => {
+            const item = items[0];
+            if (
+              item &&
+              privacy?.ready() &&
+              getLocalQueueSnapshot(scope) === snapshot
+            )
+              setReviewed({ item, roster });
+          }}
+          onEdit={() => {
+            if (items[0]) startEditing(items[0]);
+          }}
+          onCancel={() => {
+            if (items[0]) handleRemoveItem(items[0].id);
+          }}
+        />
+      ) : null}
       <div
         className={
           isPaused || isEditing
@@ -2902,7 +3023,7 @@ export function LocalQueueBar({
                     <Button
                       className="h-6 gap-1 px-2 text-[11px]"
                       data-testid="local-queue-edit-first"
-                      disabled={Boolean(dispatchingItemId)}
+                      disabled={Boolean(dispatchingItemId) || !canCompose}
                       onClick={() => {
                         if (items[0]) startEditing(items[0]);
                       }}
@@ -3023,7 +3144,7 @@ export function LocalQueueBar({
                     data-testid={`local-queue-item-${item.id}`}
                     key={item.id}
                   >
-                    <span className="shrink-0 font-mono text-[10px] text-app-muted">
+                    <span className="shrink-0 font-mono text-[10px] text-app-muted tabular-nums">
                       #{index + 1}
                     </span>
                     <span
@@ -3055,7 +3176,7 @@ export function LocalQueueBar({
                         aria-label={t(m.queueEditItemAria)}
                         className="size-6 text-app-muted hover:text-app-ink"
                         data-testid={`local-queue-edit-${item.id}`}
-                        disabled={isThisDispatching}
+                        disabled={isThisDispatching || !canCompose}
                         onClick={() => startEditing(item)}
                         size="compactIcon"
                         title={t(m.queueEditItemAction)}

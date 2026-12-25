@@ -20,7 +20,7 @@ export function RoomEmptyPage() {
   const t = useT();
 
   return (
-    <main className="flex flex-1 items-center justify-center bg-app-surface p-6 text-center">
+    <main className="flex flex-1 items-center justify-center bg-app-canvas p-6 text-center">
       <div className="max-w-sm">
         <span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-muted text-muted-foreground">
           <Icon icon={HashtagIcon} size={20} />

@@ -854,6 +854,7 @@ function CatalogAppCard({
                     danger: true,
                     label: t(m.disconnect),
                     onSelect: () => setDisconnecting(active[0] ?? null),
+                    voiceRisk: "never" as const,
                   },
                 ]
               : [{ label: t(m.manage), onSelect: onOpen }]

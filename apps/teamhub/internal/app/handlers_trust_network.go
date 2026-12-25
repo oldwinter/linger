@@ -135,6 +135,11 @@ func (a *App) redeemTrustInvite(c *gin.Context) {
 		LocalDisplayName: trustOwnerDisplayName(p),
 		PeerDisplayName:  peerLabel,
 	})
+	if errors.Is(err, trustnet.ErrInviteUsed) {
+		if receipt, ok := a.trustNet.ClaimedInviteReceipt(ctx, tenantID, p.Session.AccountID, req.InviteInput); ok {
+			peer, err = receipt, nil
+		}
+	}
 	if a.writeTrustNetworkError(c, "redeem trust invite", err) {
 		return
 	}
@@ -269,7 +274,7 @@ func (a *App) proposeTrustScheduleAvailability(c *gin.Context) {
 	if req.GroupContextId != nil {
 		groupID = *req.GroupContextId
 	}
-	ex, err := a.trustNet.ProposeScheduleAvailability(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, trustnet.ScheduleAvailabilityPayload{
+	ex, err := a.trustNet.FromRoom(req.OriginRoomId).ProposeScheduleAvailability(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, trustnet.ScheduleAvailabilityPayload{
 		RequestID:       requestID,
 		Timezone:        req.Timezone,
 		DurationMinutes: req.DurationMinutes,
@@ -301,7 +306,7 @@ func (a *App) proposeTrustFileTransfer(c *gin.Context) {
 	if req.Note != nil {
 		note = *req.Note
 	}
-	ex, err := a.trustNet.ProposeFileTransfer(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, req.FileName, req.MediaType, req.ContentBase64, note)
+	ex, err := a.trustNet.FromRoom(req.OriginRoomId).ProposeFileTransfer(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, req.FileName, req.MediaType, req.ContentBase64, note)
 	if a.writeTrustNetworkError(c, "propose trust file transfer", err) {
 		return
 	}
@@ -327,7 +332,7 @@ func (a *App) proposeTrustTaskSync(c *gin.Context) {
 	if req.CheckpointNote != nil {
 		note = *req.CheckpointNote
 	}
-	ex, err := a.trustNet.ProposeTaskSync(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, trustnet.TaskSyncPayload{
+	ex, err := a.trustNet.FromRoom(req.OriginRoomId).ProposeTaskSync(ctx, tenantID, p.Session.AccountID, req.PeerId, groupID, trustnet.TaskSyncPayload{
 		CollabItemID:   req.CollabItemId,
 		Title:          req.Title,
 		Status:         string(req.Status),
@@ -628,6 +633,7 @@ func toTrustExchangeRecord(e trustnet.ExchangeRecord) httpapi.TrustExchangeRecor
 		Id:                e.ID,
 		PeerId:            e.PeerID,
 		GroupContextId:    trustOptStr(e.GroupContextID),
+		OriginRoomId:      trustOptStr(e.OriginRoomID),
 		Direction:         httpapi.TrustExchangeDirection(e.Direction),
 		Protocol:          httpapi.TrustProtocolKind(e.Protocol),
 		Status:            httpapi.TrustExchangeStatus(e.Status),

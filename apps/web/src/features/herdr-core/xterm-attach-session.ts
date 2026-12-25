@@ -1,6 +1,7 @@
 import type { RefObject } from "react";
 
 import type { HerdrCoreClient } from "./api";
+import { markXtermEscapeHandled } from "./alma-ux-lingerx/escape-guard";
 import { ensureTerminalFontsLoaded } from "./terminal-fonts";
 import {
   isTerminalControl,
@@ -29,6 +30,7 @@ export interface XtermLike {
   clear?(): void;
   clearTextureAtlas?(): void;
   hasSelection?(): boolean;
+  clearSelection?(): void;
   getSelection?(): string;
   selectAll?(): void;
   paste?(data: string): void;
@@ -825,8 +827,22 @@ export function startXtermAttachSession(
         // WCAG 2.1.2 keyboard-trap escape: move focus out of xterm to pane toolbar.
         if ((event.shiftKey && event.key === "Escape") || event.key === "F6") {
           event.preventDefault();
+          event.stopPropagation();
           onEscapeFocusRef.current?.();
           return false;
+        }
+        // Keep bare Escape inside live xterm so \x1b reaches the PTY while
+        // preventing outer <dialog> / fullscreen Escape handlers from firing.
+        if (
+          event.key === "Escape" &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey
+        ) {
+          markXtermEscapeHandled();
+          event.stopPropagation();
+          return true;
         }
         // macOS Cmd+K clears the local xterm viewport without opening global search.
         if (
@@ -931,7 +947,7 @@ export function startXtermAttachSession(
         themeObserver = new MutationObserver(applyTheme);
         themeObserver.observe(document.documentElement, {
           attributes: true,
-          attributeFilter: ["data-theme"],
+          attributeFilter: ["data-theme", "data-theme-variant"],
         });
       }
       if (
@@ -990,6 +1006,17 @@ export function startXtermAttachSession(
             event.preventDefault();
             event.stopPropagation();
             onEscapeFocusRef.current?.();
+            return;
+          }
+          if (
+            event.key === "Escape" &&
+            !event.shiftKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            !event.metaKey
+          ) {
+            markXtermEscapeHandled();
+            event.stopPropagation();
           }
         };
         hostEl.addEventListener("click", hostClickHandler);

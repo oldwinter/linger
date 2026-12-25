@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
+import { firstUnicodeChar, sliceUnicodeCodePoints } from "@/lib/unicode-slice";
+
 import {
   formatHourLabel,
   formatTimelineLabel,
@@ -720,8 +722,13 @@ const AGENT_COLORS = [
 export function agentInitials(name: string): string {
   const parts = name.trim().split(/\s+/u).filter(Boolean);
   if (parts.length === 0) return "A";
-  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
-  return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
+  if (parts.length === 1) {
+    return sliceUnicodeCodePoints(parts[0]!, 2).toUpperCase() || "A";
+  }
+  return (
+    `${firstUnicodeChar(parts[0]!)}${firstUnicodeChar(parts[1]!)}`.toUpperCase() ||
+    "A"
+  );
 }
 
 export function AgentBokehOrbit({

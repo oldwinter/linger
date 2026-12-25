@@ -94,9 +94,11 @@ it("keeps removal and deletion out of voice commands while allowing manual confi
   fireEvent.click(source);
   fireEvent.click(view.getByRole("button", { name: "Add manually" }));
   fireEvent.click(view.getByRole("button", { name: "Ignore" }));
-  fireEvent.click(view.getByRole("button", { name: "Forget local copy" }));
+  fireEvent.click(
+    view.getByRole("button", { name: `Forget commitment: ${promise}` }),
+  );
   expect(readLedger(key)).toHaveLength(1);
-  fireEvent.click(manualOnly("Delete"));
+  fireEvent.click(manualOnly(`Confirm delete commitment: ${promise}`));
   expect(localStorage.getItem(key)).toBeNull();
 });
 
@@ -124,7 +126,7 @@ it("reviews selected text, edits, creates one self-assigned issue on explicit su
       { speaker: "Jenny Bin", day: expect.any(String), text: promise },
     ],
   });
-  expect(view.queryByRole("button", { name: "Create linked task" })).toBeNull();
+  expect(view.queryByRole("button", { name: /^Create task for / })).toBeNull();
   expect(view.getByRole("link")).toHaveAttribute(
     "href",
     "/t/tenant-northstar/rooms/room-all/chat?message=mine",
@@ -136,7 +138,9 @@ it("reviews selected text, edits, creates one self-assigned issue on explicit su
     lane: "mine",
     status: "active",
   });
-  fireEvent.click(view.getByRole("button", { name: "Create linked task" }));
+  fireEvent.click(
+    view.getByRole("button", { name: "Create task for Share final schedule" }),
+  );
   expect(create).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Create issue" }));
   expect(await view.findByRole("link", { name: "Open task" })).toHaveAttribute(
@@ -154,7 +158,7 @@ it("reviews selected text, edits, creates one self-assigned issue on explicit su
   const reopened = await open();
   expect(reopened.getByRole("link", { name: "Open task" })).toBeVisible();
   expect(
-    reopened.queryByRole("button", { name: "Create linked task" }),
+    reopened.queryByRole("button", { name: /^Create task for / }),
   ).toBeNull();
   expect(create).toHaveBeenCalledTimes(1);
   expect(runtime.server.requestsTo("POST", chat)).toHaveLength(0);
@@ -181,7 +185,9 @@ it("only offers later replies, then suggests settlement without closing automati
     target: { value: "2027-04-03" },
   });
   fireEvent.click(view.getByRole("button", { name: "Confirm" }));
-  fireEvent.click(view.getByRole("button", { name: "Link a reply" }));
+  fireEvent.click(
+    view.getByRole("button", { name: "Link evidence for reply" }),
+  );
   fireEvent.click(view.getByRole("button", { name: "all" }));
   fireEvent.click(
     await view.findByRole("radio", { name: /Schedule attached/ }),
@@ -195,10 +201,14 @@ it("only offers later replies, then suggests settlement without closing automati
     due: "2027-04-03",
     evidence: { text: "Schedule attached." },
   });
-  fireEvent.click(view.getByRole("button", { name: "Mark settled" }));
+  fireEvent.click(view.getByRole("button", { name: "Mark settled: reply" }));
   expect(readLedger(key)[0]?.status).toBe("done");
-  fireEvent.click(view.getByRole("button", { name: "Restore" }));
-  fireEvent.click(view.getByRole("button", { name: "Unlink reply" }));
+  fireEvent.click(
+    view.getByRole("button", { name: "Restore commitment: reply" }),
+  );
+  fireEvent.click(
+    view.getByRole("button", { name: "Unlink evidence for reply" }),
+  );
   expect(readLedger(key)[0]?.evidence).toBeUndefined();
   expect(runtime.server.requestsTo("POST", chat)).toHaveLength(0);
   expect(runtime.server.requestsTo("POST", tasks)).toHaveLength(0);

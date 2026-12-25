@@ -474,6 +474,7 @@ export function DesktopUpdateTimeMachinePanel({
             aria-describedby={canRollback ? undefined : reasonId}
             className="min-h-11 self-start sm:min-h-8"
             data-testid="desktop-updates-rollback-btn"
+            data-voice-risk="never"
             disabled={!canRollback || rollingBack}
             onClick={() => {
               setConfirmChecked(false);
@@ -612,6 +613,7 @@ export function DesktopUpdateTimeMachinePanel({
               <Button
                 className="min-h-11 sm:min-h-8"
                 data-testid="desktop-updates-rollback-confirm-submit"
+                data-voice-risk="never"
                 disabled={!confirmChecked || rollingBack}
                 onClick={() => void handleConfirmRollback()}
                 size="compact"

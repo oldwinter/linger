@@ -1,4 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { showToast } from "@/components/ui/toast-store";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 
 import type {
   TeamHubActorRef,
@@ -9,6 +12,7 @@ import {
   readRoomComposerDraft,
   writeRoomComposerDraft,
   type RoomDraftScope,
+  type RoomBlockQuote,
 } from "../room-drafts";
 import type { MessageComposerHandle } from "./message-composer";
 import type { StagedQuoteReply } from "./quote-reply";
@@ -136,6 +140,13 @@ export function useRoomMessageInteractions(input: {
 
     function replyToMessage(message: TeamHubMessage) {
       if (!canCompose || activeScope.current !== scopeKey) return;
+      if (draftScope && readRoomComposerDraft(draftScope).blockQuote) {
+        showToast({
+          message: translate(chatMessages.quoteConflict),
+          tone: "danger",
+        });
+        return;
+      }
       updateContextSelection(() => [message]);
       if (
         input.mentionOptions.some((actor) => actor.id === message.author.id) &&
@@ -166,6 +177,20 @@ export function useRoomMessageInteractions(input: {
           current.filter((message) => message.id !== messageId),
         ),
       replyToMessage,
+      stageBlockQuote:
+        canCompose && draftScope && !input.threadId
+          ? (quote: RoomBlockQuote) => {
+              if (activeScope.current !== scopeKey) return;
+              const stage = composerRef.current?.stageBlockQuote;
+              // Never queue an excerpt for a future composer or account.
+              if (stage) stage(quote);
+              else
+                showToast({
+                  message: translate(chatMessages.quoteNotReady),
+                  tone: "danger",
+                });
+            }
+          : undefined,
       stageQuoteReply: (reply: StagedQuoteReply) =>
         composerRef.current?.stageQuoteReply(reply),
     };
@@ -175,6 +200,7 @@ export function useRoomMessageInteractions(input: {
     scopeKey,
     input.currentActorId,
     input.mentionOptions,
+    input.threadId,
   ]);
   return { ...actions, attachComposer, selectedContextMessages };
 }

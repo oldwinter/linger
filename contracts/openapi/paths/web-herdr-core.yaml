@@ -78,6 +78,62 @@ status:
             schema:
               $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
 
+sessionRepair:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: repairHerdrCoreSession
+    summary: Explicitly repair a macOS Background herdr-core login session into Aqua and hand off retired SSH holders.
+    description: >-
+      Owner-triggered repair for macOS hosts where herdr-core was started inside
+      a non-GUI Background session. Refuses safely when the host itself is not
+      running inside an Aqua GUI login session and enforces singleflight plus a
+      60-second cooldown.
+    responses:
+      "200":
+        description: Repair outcome and refreshed login session status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreSessionRepairResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "429":
+        description: Session repair cooldown is active.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+      "501":
+        description: Session repair is only supported on macOS hosts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
 terminals:
   parameters:
     - name: computerId

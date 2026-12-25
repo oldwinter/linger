@@ -8,6 +8,7 @@ import {
 } from "@/features/local-models/local-models-static-metrics-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { chatMessages } from "./chat.messages";
 import type { LocalModelMetricsTarget } from "./local-model-message-metrics";
@@ -226,7 +227,15 @@ export function LocalModelRequestMetricsPopover({
       onClose();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposition(event)
+      ) {
+        event.preventDefault();
+        onClose();
+        if (anchor.isConnected) anchor.focus();
+      }
     };
     const handleViewportChange = () => onClose();
     document.addEventListener("pointerdown", handlePointerDown, true);
@@ -271,12 +280,13 @@ export function LocalModelRequestMetricsPopover({
   return createPortal(
     <div
       aria-label={t(chatMessages.requestMetrics)}
-      className="local-model-request-popover fixed z-[120] w-[min(304px,calc(100vw-24px))] overflow-hidden rounded-[var(--chat-card-radius)] border-0 bg-[var(--chat-card-bg)] font-(family-name:--app-room-font) tracking-normal text-foreground shadow-[var(--chat-card-shadow)]"
+      className="local-model-request-popover fixed z-[120] w-[min(304px,calc(100vw-24px))] overflow-hidden rounded-[var(--chat-card-radius)] border-0 bg-[var(--chat-card-bg)] font-(family-name:--app-room-font) tracking-normal text-foreground shadow-[var(--chat-card-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       data-local-model-request-popover=""
       data-placement={position.placement}
       ref={popoverRef}
       role="dialog"
       style={{ left: `${position.left}px`, top: `${position.top}px` }}
+      tabIndex={-1}
     >
       <div className="flex items-center gap-2.5 border-b border-[var(--chat-card-line)] px-4 py-3.5">
         <CompactModelBrandIcon modelId={modelId} modelName={modelName} />

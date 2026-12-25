@@ -695,6 +695,7 @@ export function ByokPanel({
                   )}
                   aria-pressed={apiKeyVisible}
                   className="absolute inset-y-0 right-1 my-auto grid size-7 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                  data-voice-risk="never"
                   disabled={disabled}
                   onClick={() => setApiKeyVisible((visible) => !visible)}
                   title={t(apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey)}
@@ -897,6 +898,7 @@ export function ByokPanel({
           ) : null}
           {dirty || !hasSavedConfig ? (
             <Button
+              data-voice-risk="never"
               disabled={disabled || !complete || aliasIntentBlocked}
               loading={switcher.pending?.mode === "byok"}
               size="compact"
@@ -907,6 +909,7 @@ export function ByokPanel({
             </Button>
           ) : !active ? (
             <Button
+              data-voice-risk="never"
               disabled={disabled || !complete || aliasIntentBlocked}
               loading={switcher.pending?.mode === "byok"}
               onClick={submitByok}

@@ -1,6 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   draftKeysByRoom,
+  isRoomComposerDraftKey,
   draftStorageEntries,
   subscribeRoomComposerDrafts,
 } from "./room-drafts";
@@ -17,7 +18,14 @@ export function useDraftRoomIds(
         draftKeysByRoom(draftStorageEntries(), accountId, tenantId);
       let keys = read();
       ids = new Set(keys.keys());
-      return subscribeRoomComposerDrafts((change) => {
+      const onStorage = (event: StorageEvent) => {
+        if (event.key !== null && !isRoomComposerDraftKey(event.key)) return;
+        keys = read();
+        ids = new Set(keys.keys());
+        notify();
+      };
+      window.addEventListener("storage", onStorage);
+      const unsubscribe = subscribeRoomComposerDrafts((change) => {
         if (!change) {
           keys = read();
         } else {
@@ -40,6 +48,10 @@ export function useDraftRoomIds(
         ids = new Set(keys.keys());
         notify();
       });
+      return () => {
+        window.removeEventListener("storage", onStorage);
+        unsubscribe();
+      };
     };
     return { subscribe, getSnapshot: () => ids };
   }, [accountId, tenantId]);

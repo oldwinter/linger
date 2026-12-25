@@ -23,6 +23,7 @@ type antigravityAppDataWatchSnapshot struct {
 	sourceDir     string
 	dirStat       antigravityWatchFileStat
 	tokenStat     antigravityWatchFileStat
+	unifiedStat   antigravityWatchFileStat
 	switchLock    antigravityWatchFileStat
 	keyringMarker antigravityWatchFileStat
 }
@@ -57,6 +58,7 @@ func snapshotAntigravityAppDataWatch(env map[string]string) antigravityAppDataWa
 		sourceDir:     sourceDir,
 		dirStat:       statAntigravityWatchPath(sourceDir),
 		tokenStat:     statAntigravityWatchPath(filepath.Join(sourceDir, "antigravity-oauth-token")),
+		unifiedStat:   statAntigravityWatchPath(filepath.Join(sourceDir, "antigravity-oauth-token-unified")),
 		switchLock:    statAntigravityWatchPath(filepath.Join(sourceDir, ".orca-credential-switch")),
 		keyringMarker: statAntigravityWatchPath(filepath.Join(sourceDir, "cache", keyringMarkerFile)),
 	}

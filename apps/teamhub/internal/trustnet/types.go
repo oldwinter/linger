@@ -186,6 +186,7 @@ type PeerRecord struct {
 
 // ExchangeRecord represents one outbound or inbound E2EE A2A protocol message.
 type ExchangeRecord struct {
+	OriginRoomID      string
 	ID                string
 	TenantID          string
 	AccountID         string

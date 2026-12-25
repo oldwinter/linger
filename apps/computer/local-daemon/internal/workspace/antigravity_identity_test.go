@@ -89,6 +89,39 @@ func TestReadAntigravityEffectivePublicIdentityPrefersRuntimeHomeOverHost(t *tes
 	}
 }
 
+func TestAntigravityProbeSeparatesLegacyCredentialRotationFromAccountChanges(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"HOME": t.TempDir()}
+	signal := AntigravityProbeIdentitySignal{CustomWrapper: true}
+	probe := func(payload []byte) AntigravityPublicIdentity {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, antigravityOAuthTokenFile), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		id, state := ResolveAntigravityProbePublicIdentityState(t.Context(), dir, signal, env)
+		if id.Email != "" || state == AntigravityIdentityInconclusive || (state == AntigravityIdentityKnown) != (id.AccountKeyHash != "") {
+			t.Fatal("unexpected account metadata for an email-less login")
+		}
+		return id
+	}
+	for _, raw := range []string{"initial-token", "rotated-token"} {
+		if probe([]byte(raw)).AccountKeyHash != "" {
+			t.Error("unparseable legacy seed became a diagnostic account")
+		}
+	}
+	first := probe(buildTestAntigravityTokenWithoutEmailJSON(t, "a", "one", "grant-a"))
+	rotated := probe(buildTestAntigravityTokenWithoutEmailJSON(t, "a", "two", "grant-a"))
+	switched := probe(buildTestAntigravityTokenWithoutEmailJSON(t, "b", "two", "grant-b"))
+	if first.AccountKeyHash == "" || first.AccountKeyHash != rotated.AccountKeyHash ||
+		switched.AccountKeyHash == "" || switched.AccountKeyHash == first.AccountKeyHash {
+		t.Fatal("expected only a subject switch to change the diagnostic account")
+	}
+	signal.TokenModified = true
+	if probe([]byte("wrapper-grant")).AccountKeyHash == "" {
+		t.Fatal("an isolated grant written by the wrapper lost its scope")
+	}
+}
+
 func TestReadAntigravityPublicIdentityInAppDataDirRejectsSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privilege on Windows")

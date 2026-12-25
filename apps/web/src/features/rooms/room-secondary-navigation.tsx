@@ -1,3 +1,5 @@
+import { usePinnedGlance } from "./glance-preview-lingerx";
+import { IdleSideChatsDialog } from "./safe-cleanup-lingerx/idle-side-chats-dialog";
 import { useRoomRenderTiming } from "./room-render-timing";
 /* oxlint-disable react-doctor/no-giant-component -- Navigation owns Room grouping, activity state, and the create-Agent flow so these controls share one sidebar lifecycle. */
 import {
@@ -204,6 +206,7 @@ import {
   assignRoomToCustomSection,
   buildSidebarSections,
   createCustomSection,
+  customSectionKey,
   deleteCustomSection,
   findRoomCustomSectionId,
   hasDuplicateSectionName,
@@ -214,6 +217,22 @@ import {
   toggleSidebarSectionCollapsed,
   type SidebarSection,
 } from "./sidebar-organization/sidebar-organization";
+import { resolveCollapsedRowSignal } from "./sidebar-stream-lingerx/collapsed-row-signal";
+import {
+  useSidebarStreamPreferences,
+  type BuiltinVisibilitySectionId,
+} from "./sidebar-stream-lingerx/sidebar-stream-storage";
+import {
+  ActiveHiddenSectionFallback,
+  HiddenSectionsNoticeBar,
+  StatusGroupedSidebarStream,
+  StatusViewModeChip,
+} from "./sidebar-stream-lingerx/status-grouped-stream";
+import {
+  applySidebarSectionVisibility,
+  partitionRoomsByStatus,
+  type StatusStreamBucketId,
+} from "./sidebar-stream-lingerx/status-stream-model";
 import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
 import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
 import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
@@ -247,6 +266,11 @@ const CustomSectionDialog = lazy(async () => ({
 }));
 const LazyRoomDeleteDialog = lazy(async () => ({
   default: (await import("./room-delete-dialog")).RoomDeleteDialog,
+}));
+const CustomizeSidebarSectionsPopover = lazy(async () => ({
+  default: (
+    await import("./sidebar-stream-lingerx/customize-sidebar-sections-popover")
+  ).CustomizeSidebarSectionsPopover,
 }));
 
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
@@ -669,6 +693,7 @@ export function RoomSecondaryNavigation({
         Date.parse(right.archived_at ?? right.updated_at) -
         Date.parse(left.archived_at ?? left.updated_at),
     );
+  const [cleanupParent, setCleanupParent] = useState<string>();
   const roomArchive = useRoomArchive(tenant.id, { showErrorToast: true });
   const sidebarHelpers = useSidebarHelpers({
     accountId,
@@ -887,6 +912,194 @@ export function RoomSecondaryNavigation({
       shownChats,
     ],
   );
+  const {
+    preferences: streamPreferences,
+    resetHiddenSections,
+    setViewMode,
+    toggleSectionVisibility,
+  } = useSidebarStreamPreferences(accountId, tenant.id);
+  const [customizePopoverState, setCustomizePopoverState] = useState<{
+    readonly anchorEl: HTMLElement | null;
+    readonly tenantId: string;
+  } | null>(null);
+  const customizeSectionsOpen = customizePopoverState?.tenantId === tenant.id;
+  const navRef = useRef<HTMLElement>(null);
+  const openCustomizeSections = useCallback(() => {
+    const anchorEl =
+      navRef.current?.querySelector<HTMLElement>(
+        '[data-testid="sidebar-filter-sort-trigger"]',
+      ) ?? null;
+    setCustomizePopoverState({ anchorEl, tenantId: tenant.id });
+  }, [tenant.id]);
+  const closeCustomizeSections = useCallback((restoreFocus = false) => {
+    setCustomizePopoverState(null);
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        navRef.current
+          ?.querySelector<HTMLElement>(
+            '[data-testid="sidebar-filter-sort-trigger"]',
+          )
+          ?.focus();
+      });
+    }
+  }, []);
+  const [statusBucketCollapsedState, setStatusBucketCollapsedState] = useState<{
+    readonly collapsed: Partial<Record<StatusStreamBucketId, boolean>>;
+    readonly tenantId: string;
+  }>(() => ({ collapsed: {}, tenantId: tenant.id }));
+  const statusCollapsedBuckets =
+    statusBucketCollapsedState.tenantId === tenant.id
+      ? statusBucketCollapsedState.collapsed
+      : {};
+  const toggleStatusBucket = useCallback(
+    (bucketId: StatusStreamBucketId) => {
+      setStatusBucketCollapsedState((current) => {
+        const base = current.tenantId === tenant.id ? current.collapsed : {};
+        return {
+          collapsed: { ...base, [bucketId]: !base[bucketId] },
+          tenantId: tenant.id,
+        };
+      });
+    },
+    [tenant.id],
+  );
+  const statusBuckets = useMemo(
+    () =>
+      streamPreferences.viewMode === "status"
+        ? partitionRoomsByStatus({
+            activeActivityRoomIds,
+            extraUnreadByRoomId,
+            failedRoomIds: failedRooms,
+            failedRoomsByRoomId,
+            latestActivityByRoomId,
+            rooms: shownChats,
+            runningRoomIds: runningRooms,
+            runningTasksByRoom: effectiveRunningTasksByRoom,
+            sideChatRollupByParentId,
+          })
+        : [],
+    [
+      activeActivityRoomIds,
+      effectiveRunningTasksByRoom,
+      extraUnreadByRoomId,
+      failedRooms,
+      failedRoomsByRoomId,
+      latestActivityByRoomId,
+      runningRooms,
+      shownChats,
+      sideChatRollupByParentId,
+      streamPreferences.viewMode,
+    ],
+  );
+  const customSectionVisibilityIds = useMemo(
+    () => organization.customSections.map((item) => customSectionKey(item.id)),
+    [organization.customSections],
+  );
+  const visibilityResult = useMemo(
+    () =>
+      applySidebarSectionVisibility({
+        activeRoomId,
+        archivedRooms: archivedChats,
+        customSectionIds: customSectionVisibilityIds,
+        effectiveActiveParentRoomId,
+        hiddenSectionIds: streamPreferences.hiddenSectionIds,
+        sections,
+      }),
+    [
+      activeRoomId,
+      archivedChats,
+      customSectionVisibilityIds,
+      effectiveActiveParentRoomId,
+      sections,
+      streamPreferences.hiddenSectionIds,
+    ],
+  );
+  const customizePopoverData = useMemo(() => {
+    const counts: Record<BuiltinVisibilitySectionId, number> = {
+      agents: 0,
+      archived: archivedChats.length,
+      groups: 0,
+      pinned: 0,
+      running: 0,
+      snoozed: snoozedChats.length,
+    };
+    const isActiveMatch = (roomId: string) =>
+      (Boolean(activeRoomId) && roomId === activeRoomId) ||
+      (Boolean(effectiveActiveParentRoomId) &&
+        roomId === effectiveActiveParentRoomId);
+    let activeBuiltinSectionId: BuiltinVisibilitySectionId | null = null;
+
+    for (const section of sections) {
+      if (section.kind === "running") {
+        counts.running += section.rooms.length;
+        if (section.rooms.some((room) => isActiveMatch(room.id))) {
+          activeBuiltinSectionId = "running";
+        }
+      } else if (section.kind === "pinned") {
+        counts.pinned += section.rooms.length;
+        if (section.rooms.some((room) => isActiveMatch(room.id))) {
+          activeBuiltinSectionId = "pinned";
+        }
+      } else if (section.kind === "groups") {
+        counts.groups += section.rooms.length;
+        if (section.rooms.some((room) => isActiveMatch(room.id))) {
+          activeBuiltinSectionId = "groups";
+        }
+      } else if (section.kind === "agents") {
+        counts.agents += section.rooms.length;
+        if (section.rooms.some((room) => isActiveMatch(room.id))) {
+          activeBuiltinSectionId = "agents";
+        }
+      } else if (section.kind === "all") {
+        for (const room of section.rooms) {
+          const target: BuiltinVisibilitySectionId =
+            room.kind === "direct" ? "agents" : "groups";
+          counts[target] += 1;
+          if (isActiveMatch(room.id)) {
+            activeBuiltinSectionId = target;
+          }
+        }
+      }
+    }
+
+    if (
+      !activeBuiltinSectionId &&
+      archivedChats.some((room) => isActiveMatch(room.id))
+    ) {
+      activeBuiltinSectionId = "archived";
+    }
+
+    const sectionByCustomId = new Map(
+      sections
+        .filter(
+          (section) => section.kind === "custom" && section.customSectionId,
+        )
+        .map((section) => [section.customSectionId!, section]),
+    );
+    const customOptions = organization.customSections.map((custom) => {
+      const matched = sectionByCustomId.get(custom.id);
+      const roomList = matched?.rooms ?? [];
+      return {
+        containsActive: roomList.some((room) => isActiveMatch(room.id)),
+        id: customSectionKey(custom.id),
+        name: custom.name,
+        roomCount: roomList.length,
+      };
+    });
+
+    return {
+      activeBuiltinSectionId,
+      builtinCounts: counts,
+      customSections: customOptions,
+    };
+  }, [
+    activeRoomId,
+    archivedChats,
+    effectiveActiveParentRoomId,
+    organization.customSections,
+    sections,
+    snoozedChats.length,
+  ]);
   const orderedShownChats = useMemo(
     () => sections.flatMap((section) => section.rooms),
     [sections],
@@ -1369,6 +1582,7 @@ export function RoomSecondaryNavigation({
       aria-label={t(roomListMessages.navigation)}
       data-voice-area="sidebar"
       className="app-secondary-navigation relative flex w-[var(--sidebar-width)] min-w-0 flex-col bg-card"
+      ref={navRef}
     >
       {onCollapse ? (
         // Shares the header height of the chat bar with an inert leading slot
@@ -1627,14 +1841,18 @@ export function RoomSecondaryNavigation({
                     counts={filterCounts}
                     filterMode={filterMode}
                     helperGrouping={sidebarHelpers.helperGrouping}
+                    hiddenSectionCount={visibilityResult.effectiveHiddenCount}
                     onChangeFilterMode={setFilterMode}
                     onChangeHelperGrouping={
                       sidebarHelpers.handleHelperGroupingChange
                     }
                     onChangeSortMode={handleSortModeChange}
+                    onChangeViewMode={setViewMode}
                     onOpenChange={setFilterSortMenuOpen}
+                    onOpenCustomizeSections={openCustomizeSections}
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
+                    viewMode={streamPreferences.viewMode}
                   />
                   {unreadRoomCount > 0 || markAllRead.running ? (
                     <Button
@@ -1651,6 +1869,12 @@ export function RoomSecondaryNavigation({
                     </Button>
                   ) : null}
                   <AgentCreateMenu
+                    onTemporaryChat={() => {
+                      onCloseMobile();
+                      void navigate(
+                        `/t/${encodeURIComponent(tenant.id)}/temporary-chat`,
+                      );
+                    }}
                     onCreateHelper={() => {
                       sidebarHelpers.setHelperDialogIntent({ mode: "create" });
                       onCloseMobile();
@@ -1690,6 +1914,17 @@ export function RoomSecondaryNavigation({
                     onReset={() => {
                       setFilterSortMenuOpen(false);
                       setFilterMode("all");
+                    }}
+                  />
+                ) : streamPreferences.viewMode === "status" ? (
+                  <StatusViewModeChip
+                    menuOpen={filterSortMenuOpen}
+                    onOpenMenu={() =>
+                      setFilterSortMenuOpen((current) => !current)
+                    }
+                    onSwitchToDefault={() => {
+                      setFilterSortMenuOpen(false);
+                      setViewMode("default");
                     }}
                   />
                 ) : undefined
@@ -1756,57 +1991,25 @@ export function RoomSecondaryNavigation({
                   onShowAll={() => setFilterMode("all")}
                 />
               ) : null}
-              {sections.map((section) => {
-                const sectionTitle =
-                  section.kind === "running"
-                    ? t(roomListMessages.sectionRunning)
-                    : section.kind === "pinned"
-                      ? t(roomListMessages.sectionPinned)
-                      : section.kind === "groups"
-                        ? t(roomListMessages.sectionGroupRooms)
-                        : section.kind === "agents"
-                          ? t(roomListMessages.sectionSpecialistAgents)
-                          : (section.name ?? "");
-                const customRecord = section.customSectionId
-                  ? organization.customSections.find(
-                      (item) => item.id === section.customSectionId,
-                    )
-                  : undefined;
-                const isSpecialistSection =
-                  section.kind === "agents" ||
-                  (section.kind === "all" &&
-                    section.rooms.every((item) => item.kind === "direct"));
-                const purposeGroups =
-                  sidebarHelpers.helperGrouping === "purpose" &&
-                  isSpecialistSection
-                    ? groupDirectRoomsByPurpose({
-                        purposeByActorId: sidebarHelpers.purposeByActorId,
-                        rooms: section.rooms,
-                      })
-                    : null;
-                const computerGroups =
-                  purposeGroups === null
-                    ? layout.groups(section, latestActivityByRoomId)
-                    : null;
-                const showSectionHeader = section.showHeader;
-                const sectionRooms = section.rooms;
-                const sectionRoomIds = sectionRooms.map((item) => item.id);
-                const sectionRoomIndexById = new Map(
-                  sectionRooms.map((item, index) => [item.id, index]),
-                );
-                const sectionDropActive =
-                  dragDrop.dropTarget?.kind === "section" &&
-                  dragDrop.dropTarget.sectionId === section.id;
-                const showGripAlways =
-                  organization.sortMode === "manual" ||
-                  section.kind === "pinned" ||
-                  section.kind === "custom";
-
-                const renderSectionRoom = (
-                  room: TeamHubRoomListItem,
-                  roomIndex: number,
-                  inComputerGroup: boolean,
-                ) => {
+              {(() => {
+                const renderRoomRow = ({
+                  inComputerGroup,
+                  room,
+                  roomIndex,
+                  section,
+                }: {
+                  inComputerGroup: boolean;
+                  room: TeamHubRoomListItem;
+                  roomIndex: number;
+                  section?: SidebarSection;
+                }) => {
+                  const sectionRooms = section?.rooms ?? [];
+                  const sectionRoomIds = sectionRooms.map((item) => item.id);
+                  const showGripAlways =
+                    section !== undefined &&
+                    (organization.sortMode === "manual" ||
+                      section.kind === "pinned" ||
+                      section.kind === "custom");
                   const isMenuOpen = openMenu?.roomId === room.id;
                   const menuAnchor = isMenuOpen ? openMenu.anchorPoint : null;
                   const isRenamingRow = renaming?.roomId === room.id;
@@ -1814,12 +2017,14 @@ export function RoomSecondaryNavigation({
                     effectiveRunningTasksByRoom.get(room.id) ??
                     EMPTY_RUNNING_TASKS;
                   const rowDropIndicator =
+                    section &&
                     dragDrop.dropTarget?.kind === "row" &&
                     dragDrop.dropTarget.roomId === room.id &&
                     dragDrop.dropTarget.sectionId === section.id
                       ? dragDrop.dropTarget.position
                       : null;
                   const shiftRow = (direction: "up" | "down") => {
+                    if (!section) return;
                     let switched = false;
                     updateOrganization((current) => {
                       const result = shiftRoomInSection(current, {
@@ -1839,9 +2044,13 @@ export function RoomSecondaryNavigation({
                   };
                   const organizationActions: RoomOrganizationMenuActions = {
                     canMoveDown:
+                      section !== undefined &&
                       section.kind !== "running" &&
                       roomIndex < sectionRooms.length - 1,
-                    canMoveUp: section.kind !== "running" && roomIndex > 0,
+                    canMoveUp:
+                      section !== undefined &&
+                      section.kind !== "running" &&
+                      roomIndex > 0,
                     currentCustomSectionId: findRoomCustomSectionId(
                       organization,
                       room.id,
@@ -1857,20 +2066,28 @@ export function RoomSecondaryNavigation({
                       handleMoveToSection(room, targetSectionId),
                     onMoveUp: () => shiftRow("up"),
                   };
-                  const rowDragProps = {
-                    draggable: true,
-                    dragging: dragDrop.draggingRoomId === room.id,
-                    dropIndicator: rowDropIndicator,
-                    onDragEnd: dragDrop.handleDragEnd,
-                    onDragOver: (event: DragEvent<HTMLDivElement>) =>
-                      dragDrop.handleRowDragOver(event, section, room.id),
-                    onDragStart: (event: DragEvent<HTMLDivElement>) =>
-                      dragDrop.handleRowDragStart(event, room.id),
-                    onDrop: (event: DragEvent<HTMLDivElement>) =>
-                      dragDrop.handleRowDrop(event, section, room.id),
-                    roomId: room.id,
-                    showGripAlways,
-                  };
+                  const rowDragProps = section
+                    ? {
+                        draggable: true,
+                        dragging: dragDrop.draggingRoomId === room.id,
+                        dropIndicator: rowDropIndicator,
+                        onDragEnd: dragDrop.handleDragEnd,
+                        onDragOver: (event: DragEvent<HTMLDivElement>) =>
+                          dragDrop.handleRowDragOver(event, section, room.id),
+                        onDragStart: (event: DragEvent<HTMLDivElement>) =>
+                          dragDrop.handleRowDragStart(event, room.id),
+                        onDrop: (event: DragEvent<HTMLDivElement>) =>
+                          dragDrop.handleRowDrop(event, section, room.id),
+                        roomId: room.id,
+                        showGripAlways,
+                      }
+                    : {
+                        draggable: false,
+                        dragging: false,
+                        dropIndicator: null,
+                        roomId: room.id,
+                        showGripAlways: false,
+                      };
 
                   if (room.kind === "room") {
                     if (isRenamingRow && renaming.kind === "room") {
@@ -1923,6 +2140,8 @@ export function RoomSecondaryNavigation({
                       hasGroupSideChats &&
                       (!collapsedSideChatParents.has(room.id) ||
                         Boolean(groupSideChatRollup?.hasActiveChild));
+                    const isGroupCollapsed =
+                      hasGroupSideChats && !isGroupSideChatsExpanded;
                     const groupActivityIso = resolveParentActivityIso({
                       collapsed: !isGroupSideChatsExpanded,
                       homeLatestMessageIso: room.latest_message?.created_at,
@@ -1947,19 +2166,61 @@ export function RoomSecondaryNavigation({
                     const groupFailedRun = !isGroupWorking
                       ? failedRoomsByRoomId?.get(room.id)
                       : undefined;
-                    const groupTrailingContent =
+                    const groupWaitingCount = roomTasks.filter(
+                      (task) => task.status === "waiting_for_approval",
+                    ).length;
+                    const groupTotalUnread =
+                      Math.max(
+                        room.unread_message_count,
+                        room.unread_mention_count,
+                      ) + (groupSideChatRollup?.unreadCount ?? 0);
+                    const groupHasAnyFailed =
+                      Boolean(groupFailedRun) ||
+                      failedRooms.has(room.id) ||
+                      Boolean(groupSideChatRollup?.hasFailedChild);
+                    const groupHasAnyRunning =
+                      isGroupWorking ||
                       roomTasks.length > 0 ||
-                      groupFailedRun ||
+                      Boolean(groupSideChatRollup?.hasRunningChild);
+                    const groupCollapsedSignal = isGroupCollapsed
+                      ? resolveCollapsedRowSignal({
+                          failedCount:
+                            (groupFailedRun || failedRooms.has(room.id)
+                              ? 1
+                              : 0) +
+                            (groupSideChatRollup?.hasFailedChild ? 1 : 0),
+                          hasFailed: groupHasAnyFailed,
+                          hasRunning: groupHasAnyRunning,
+                          runningCount:
+                            (roomTasks.length > 0
+                              ? roomTasks.length
+                              : isGroupWorking
+                                ? 1
+                                : 0) +
+                            (groupSideChatRollup?.hasRunningChild ? 1 : 0),
+                          unreadCount: groupTotalUnread,
+                          waitingApprovalCount: groupWaitingCount,
+                        })
+                      : null;
+                    const groupTrailingContent =
+                      (!isGroupCollapsed &&
+                        (roomTasks.length > 0 || groupFailedRun)) ||
                       (hasGroupSideChats && groupSideChatRollup) ? (
-                        <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
-                          {roomTasks.length > 0 ? (
+                        <div
+                          className={
+                            isGroupCollapsed
+                              ? "flex items-center justify-end gap-1"
+                              : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
+                          }
+                        >
+                          {!isGroupCollapsed && roomTasks.length > 0 ? (
                             <RoomRunningTasksBadge
                               now={workingClock.now}
                               roomName={room.name}
                               tasks={roomTasks}
                             />
                           ) : null}
-                          {groupFailedRun ? (
+                          {!isGroupCollapsed && groupFailedRun ? (
                             <RoomFailureBadge
                               accountId={accountId}
                               failedRun={groupFailedRun}
@@ -1970,6 +2231,21 @@ export function RoomSecondaryNavigation({
                           ) : null}
                           {hasGroupSideChats && groupSideChatRollup ? (
                             <SideChatTreeToggle
+                              collapsedSignal={
+                                isGroupCollapsed
+                                  ? groupCollapsedSignal
+                                  : undefined
+                              }
+                              collapsedSummary={
+                                isGroupCollapsed
+                                  ? {
+                                      hasFailed: groupHasAnyFailed,
+                                      hasRunning: groupHasAnyRunning,
+                                      unreadCount: groupTotalUnread,
+                                      waitingApprovalCount: groupWaitingCount,
+                                    }
+                                  : undefined
+                              }
                               expanded={isGroupSideChatsExpanded}
                               listId={groupSideChatListId}
                               name={room.name}
@@ -1984,6 +2260,9 @@ export function RoomSecondaryNavigation({
                       <div className="space-y-0.5" key={room.id}>
                         <NavRow
                           {...rowDragProps}
+                          pinnedTenantId={
+                            room.pinned_at ? tenant.id : undefined
+                          }
                           actions={
                             <>
                               {canCreateForGroup ? (
@@ -2018,12 +2297,12 @@ export function RoomSecondaryNavigation({
                                 muted={muted}
                                 onArchive={
                                   canArchiveOrRestoreRoom(room)
-                                    ? () =>
-                                        roomArchive.mutate({
-                                          archived: true,
-                                          roomId: room.id,
-                                          roomName: room.name,
-                                        })
+                                    ? () => roomArchive.request(room)
+                                    : undefined
+                                }
+                                onCleanupSideChats={
+                                  canCreateForGroup && hasGroupSideChats
+                                    ? () => setCleanupParent(room.id)
                                     : undefined
                                 }
                                 onCreateSideChat={
@@ -2110,15 +2389,17 @@ export function RoomSecondaryNavigation({
                                     )}
                                   </span>
                                 ) : null}
-                                <RoomRowStatus
-                                  duration={durationFor(room.id)}
-                                  failed={
-                                    failedRooms.has(room.id) &&
-                                    !failedRoomsByRoomId?.has(room.id)
-                                  }
-                                  room={room}
-                                  working={isGroupWorking}
-                                />
+                                {!isGroupCollapsed ? (
+                                  <RoomRowStatus
+                                    duration={durationFor(room.id)}
+                                    failed={
+                                      failedRooms.has(room.id) &&
+                                      !failedRoomsByRoomId?.has(room.id)
+                                    }
+                                    room={room}
+                                    working={isGroupWorking}
+                                  />
+                                ) : null}
                               </span>
                             </span>
                             {groupActivityLabel ? (
@@ -2205,6 +2486,8 @@ export function RoomSecondaryNavigation({
                     hasSideChats &&
                     (forceExpandForFilter ||
                       !collapsedSideChatParents.has(room.id));
+                  const isDirectCollapsed =
+                    hasSideChats && !isSideChatsExpanded;
                   const visibleSideChats = isSideChatsExpanded
                     ? filterVisibleSideChats({
                         activeRoomId,
@@ -2233,19 +2516,59 @@ export function RoomSecondaryNavigation({
                   const directFailedRun = !isWorking
                     ? failedRoomsByRoomId?.get(room.id)
                     : undefined;
-                  const trailingContent =
+                  const directWaitingCount = roomTasks.filter(
+                    (task) => task.status === "waiting_for_approval",
+                  ).length;
+                  const directTotalUnread =
+                    Math.max(
+                      room.unread_message_count,
+                      room.unread_mention_count,
+                    ) + (sideChatRollup?.unreadCount ?? 0);
+                  const directHasAnyFailed =
+                    Boolean(directFailedRun) ||
+                    failedRooms.has(room.id) ||
+                    Boolean(sideChatRollup?.hasFailedChild);
+                  const directHasAnyRunning =
+                    isWorking ||
                     roomTasks.length > 0 ||
-                    directFailedRun ||
+                    Boolean(sideChatRollup?.hasRunningChild);
+                  const directCollapsedSignal = isDirectCollapsed
+                    ? resolveCollapsedRowSignal({
+                        failedCount:
+                          (directFailedRun || failedRooms.has(room.id)
+                            ? 1
+                            : 0) + (sideChatRollup?.hasFailedChild ? 1 : 0),
+                        hasFailed: directHasAnyFailed,
+                        hasRunning: directHasAnyRunning,
+                        runningCount:
+                          (roomTasks.length > 0
+                            ? roomTasks.length
+                            : isWorking
+                              ? 1
+                              : 0) + (sideChatRollup?.hasRunningChild ? 1 : 0),
+                        unreadCount: directTotalUnread,
+                        waitingApprovalCount: directWaitingCount,
+                      })
+                    : null;
+                  const trailingContent =
+                    (!isDirectCollapsed &&
+                      (roomTasks.length > 0 || directFailedRun)) ||
                     (hasSideChats && sideChatRollup) ? (
-                      <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
-                        {roomTasks.length > 0 ? (
+                      <div
+                        className={
+                          isDirectCollapsed
+                            ? "flex items-center justify-end gap-1"
+                            : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
+                        }
+                      >
+                        {!isDirectCollapsed && roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
                             roomName={name}
                             tasks={roomTasks}
                           />
                         ) : null}
-                        {directFailedRun ? (
+                        {!isDirectCollapsed && directFailedRun ? (
                           <RoomFailureBadge
                             accountId={accountId}
                             failedRun={directFailedRun}
@@ -2256,6 +2579,21 @@ export function RoomSecondaryNavigation({
                         ) : null}
                         {hasSideChats && sideChatRollup ? (
                           <SideChatTreeToggle
+                            collapsedSignal={
+                              isDirectCollapsed
+                                ? directCollapsedSignal
+                                : undefined
+                            }
+                            collapsedSummary={
+                              isDirectCollapsed
+                                ? {
+                                    hasFailed: directHasAnyFailed,
+                                    hasRunning: directHasAnyRunning,
+                                    unreadCount: directTotalUnread,
+                                    waitingApprovalCount: directWaitingCount,
+                                  }
+                                : undefined
+                            }
                             expanded={isSideChatsExpanded}
                             listId={sideChatListId}
                             name={name}
@@ -2270,6 +2608,7 @@ export function RoomSecondaryNavigation({
                     <div className="space-y-0.5" key={room.id}>
                       <NavRow
                         {...rowDragProps}
+                        pinnedTenantId={room.pinned_at ? tenant.id : undefined}
                         actions={
                           <>
                             {canCreateForAgent ? (
@@ -2330,6 +2669,11 @@ export function RoomSecondaryNavigation({
                                   room,
                                 });
                               }}
+                              onCleanupSideChats={
+                                canCreateForAgent && hasSideChats
+                                  ? () => setCleanupParent(room.id)
+                                  : undefined
+                              }
                               onCreateSideChat={
                                 canCreateForAgent
                                   ? () => createSideChatMutation.mutate(room.id)
@@ -2380,7 +2724,6 @@ export function RoomSecondaryNavigation({
                           activityLabel={parentActivityLabel}
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
-                          showLocalName={Boolean(layout.variant)}
                           draftName={
                             draftRoomIds.has(room.id) ? name : undefined
                           }
@@ -2389,6 +2732,7 @@ export function RoomSecondaryNavigation({
                             failedRooms.has(room.id) &&
                             !failedRoomsByRoomId?.has(room.id)
                           }
+                          hideStatus={isDirectCollapsed}
                           onNavigate={(event) =>
                             completeNavigation(event, room.id)
                           }
@@ -2396,6 +2740,7 @@ export function RoomSecondaryNavigation({
                           showHostTag={
                             !inComputerGroup && layout.showHost(peer.id)
                           }
+                          showLocalName={Boolean(layout.variant)}
                           tenantId={tenant.id}
                           working={isWorking}
                         />
@@ -2422,150 +2767,255 @@ export function RoomSecondaryNavigation({
                   );
                 };
 
-                return (
-                  <div
-                    className={
-                      showSectionHeader
-                        ? "space-y-0.5 pt-1 first:pt-0"
-                        : "space-y-1"
-                    }
-                    data-sidebar-section={section.id}
-                    key={section.id}
-                  >
-                    {showSectionHeader ? (
-                      <SidebarSectionHeader
-                        dropActive={sectionDropActive}
-                        onDelete={
-                          customRecord
-                            ? () =>
-                                setSectionDialogIntent({
-                                  mode: "delete",
-                                  section: customRecord,
-                                })
-                            : undefined
-                        }
-                        onDragLeave={(event) =>
-                          dragDrop.handleSectionDragLeave(event, section.id)
-                        }
-                        onDragOver={(event) =>
-                          dragDrop.handleSectionDragOver(event, section)
-                        }
-                        onDrop={(event) =>
-                          dragDrop.handleSectionDrop(event, section)
-                        }
-                        onRename={
-                          customRecord
-                            ? () =>
-                                setSectionDialogIntent({
-                                  mode: "rename",
-                                  section: customRecord,
-                                })
-                            : undefined
-                        }
-                        onToggleCollapse={() =>
-                          updateOrganization((current) =>
-                            toggleSidebarSectionCollapsed(current, section.id),
-                          )
-                        }
-                        section={section}
-                        title={sectionTitle}
-                      />
-                    ) : null}
+                if (streamPreferences.viewMode === "status") {
+                  return (
+                    <StatusGroupedSidebarStream
+                      buckets={statusBuckets}
+                      collapsedBuckets={statusCollapsedBuckets}
+                      onToggleBucket={toggleStatusBucket}
+                      renderRoom={(room, index) =>
+                        renderRoomRow({
+                          inComputerGroup: false,
+                          room,
+                          roomIndex: index,
+                        })
+                      }
+                    />
+                  );
+                }
 
-                    {section.collapsed ? null : sectionRooms.length === 0 &&
-                      section.kind === "custom" ? (
-                      <div
-                        className={cn(
-                          "rounded-lg border border-dashed px-2.5 py-2 text-2xs text-app-muted transition-colors",
-                          sectionDropActive
-                            ? "border-ring bg-app-hover/80 text-app-ink"
-                            : "border-border/70",
+                return (
+                  <>
+                    {visibilityResult.activeFallbackRooms.length > 0 ? (
+                      <ActiveHiddenSectionFallback>
+                        {visibilityResult.activeFallbackRooms.map(
+                          (room, index) =>
+                            renderRoomRow({
+                              inComputerGroup: false,
+                              room,
+                              roomIndex: index,
+                            }),
                         )}
-                        data-testid={`custom-section-empty-${section.customSectionId}`}
-                        onDragLeave={(event) =>
-                          dragDrop.handleSectionDragLeave(event, section.id)
-                        }
-                        onDragOver={(event) =>
-                          dragDrop.handleSectionDragOver(event, section)
-                        }
-                        onDrop={(event) =>
-                          dragDrop.handleSectionDrop(event, section)
-                        }
-                      >
-                        {t(roomListMessages.sectionEmptyDropHint)}
-                      </div>
-                    ) : purposeGroups ? (
-                      <HelperPurposeSidebarGroups
-                        activeRoomId={activeRoomId}
-                        collapsedGroups={sidebarHelpers.collapsedPurposeGroups}
-                        effectiveActiveParentRoomId={
-                          effectiveActiveParentRoomId
-                        }
-                        filterAll={filterMode === "all"}
-                        groups={purposeGroups}
-                        onToggleGroup={sidebarHelpers.togglePurposeGroup}
-                        renderRoom={renderSectionRoom}
-                        roomIndexById={sectionRoomIndexById}
-                      />
-                    ) : computerGroups ? (
-                      <div className="space-y-1">
-                        {computerGroups.map((group) => {
-                          if (layout.variant === "B" && !group.computer) {
-                            return group.rooms.map((room) =>
-                              renderSectionRoom(
-                                room,
-                                sectionRoomIndexById.get(room.id) ?? 0,
-                                false,
-                              ),
-                            );
+                      </ActiveHiddenSectionFallback>
+                    ) : null}
+                    {visibilityResult.visibleSections.map((section) => {
+                      const sectionTitle =
+                        section.kind === "running"
+                          ? t(roomListMessages.sectionRunning)
+                          : section.kind === "pinned"
+                            ? t(roomListMessages.sectionPinned)
+                            : section.kind === "groups"
+                              ? t(roomListMessages.sectionGroupRooms)
+                              : section.kind === "agents"
+                                ? t(roomListMessages.sectionSpecialistAgents)
+                                : (section.name ?? "");
+                      const customRecord = section.customSectionId
+                        ? organization.customSections.find(
+                            (item) => item.id === section.customSectionId,
+                          )
+                        : undefined;
+                      const isSpecialistSection =
+                        section.kind === "agents" ||
+                        (section.kind === "all" &&
+                          section.rooms.every(
+                            (item) => item.kind === "direct",
+                          ));
+                      const purposeGroups =
+                        sidebarHelpers.helperGrouping === "purpose" &&
+                        isSpecialistSection
+                          ? groupDirectRoomsByPurpose({
+                              purposeByActorId: sidebarHelpers.purposeByActorId,
+                              rooms: section.rooms,
+                            })
+                          : null;
+                      const computerGroups =
+                        purposeGroups === null
+                          ? layout.groups(section, latestActivityByRoomId)
+                          : null;
+                      const showSectionHeader = section.showHeader;
+                      const sectionRooms = section.rooms;
+                      const sectionRoomIndexById = new Map(
+                        sectionRooms.map((item, index) => [item.id, index]),
+                      );
+                      const sectionDropActive =
+                        dragDrop.dropTarget?.kind === "section" &&
+                        dragDrop.dropTarget.sectionId === section.id;
+                      const renderSectionRoom = (
+                        room: TeamHubRoomListItem,
+                        roomIndex: number,
+                        inComputerGroup: boolean,
+                      ) =>
+                        renderRoomRow({
+                          inComputerGroup,
+                          room,
+                          roomIndex,
+                          section,
+                        });
+
+                      return (
+                        <div
+                          className={
+                            showSectionHeader
+                              ? "space-y-0.5 pt-1 first:pt-0"
+                              : "space-y-1"
                           }
-                          const containsActive = group.rooms.some(
-                            (room) =>
-                              room.id === activeRoomId ||
-                              room.id === effectiveActiveParentRoomId,
-                          );
-                          const isCollapsed =
-                            filterMode === "all" &&
-                            !containsActive &&
-                            layout.collapsed.has(group.id);
-                          return (
+                          data-sidebar-section={section.id}
+                          key={section.id}
+                        >
+                          {showSectionHeader ? (
+                            <SidebarSectionHeader
+                              dropActive={sectionDropActive}
+                              onDelete={
+                                customRecord
+                                  ? () =>
+                                      setSectionDialogIntent({
+                                        mode: "delete",
+                                        section: customRecord,
+                                      })
+                                  : undefined
+                              }
+                              onDragLeave={(event) =>
+                                dragDrop.handleSectionDragLeave(
+                                  event,
+                                  section.id,
+                                )
+                              }
+                              onDragOver={(event) =>
+                                dragDrop.handleSectionDragOver(event, section)
+                              }
+                              onDrop={(event) =>
+                                dragDrop.handleSectionDrop(event, section)
+                              }
+                              onRename={
+                                customRecord
+                                  ? () =>
+                                      setSectionDialogIntent({
+                                        mode: "rename",
+                                        section: customRecord,
+                                      })
+                                  : undefined
+                              }
+                              onToggleCollapse={() =>
+                                updateOrganization((current) =>
+                                  toggleSidebarSectionCollapsed(
+                                    current,
+                                    section.id,
+                                  ),
+                                )
+                              }
+                              section={section}
+                              title={sectionTitle}
+                            />
+                          ) : null}
+
+                          {section.collapsed ? null : sectionRooms.length ===
+                              0 && section.kind === "custom" ? (
                             <div
-                              className="space-y-0.5"
-                              data-computer-group={group.id}
-                              key={group.id}
+                              className={cn(
+                                "rounded-lg border border-dashed px-2.5 py-2 text-2xs text-app-muted transition-colors",
+                                sectionDropActive
+                                  ? "border-ring bg-app-hover/80 text-app-ink"
+                                  : "border-border/70",
+                              )}
+                              data-testid={`custom-section-empty-${section.customSectionId}`}
+                              onDragLeave={(event) =>
+                                dragDrop.handleSectionDragLeave(
+                                  event,
+                                  section.id,
+                                )
+                              }
+                              onDragOver={(event) =>
+                                dragDrop.handleSectionDragOver(event, section)
+                              }
+                              onDrop={(event) =>
+                                dragDrop.handleSectionDrop(event, section)
+                              }
                             >
-                              <SidebarComputerGroupHeader
-                                collapsed={isCollapsed}
-                                computer={group.computer}
-                                count={group.rooms.length}
-                                onToggle={() => layout.toggle(group.id)}
-                              />
-                              {isCollapsed ? null : (
-                                <div className="space-y-1">
-                                  {group.rooms.map((room) =>
+                              {t(roomListMessages.sectionEmptyDropHint)}
+                            </div>
+                          ) : purposeGroups ? (
+                            <HelperPurposeSidebarGroups
+                              activeRoomId={activeRoomId}
+                              collapsedGroups={
+                                sidebarHelpers.collapsedPurposeGroups
+                              }
+                              effectiveActiveParentRoomId={
+                                effectiveActiveParentRoomId
+                              }
+                              filterAll={filterMode === "all"}
+                              groups={purposeGroups}
+                              onToggleGroup={sidebarHelpers.togglePurposeGroup}
+                              renderRoom={renderSectionRoom}
+                              roomIndexById={sectionRoomIndexById}
+                            />
+                          ) : computerGroups ? (
+                            <div className="space-y-1">
+                              {computerGroups.map((group) => {
+                                if (layout.variant === "B" && !group.computer) {
+                                  return group.rooms.map((room) =>
                                     renderSectionRoom(
                                       room,
                                       sectionRoomIndexById.get(room.id) ?? 0,
-                                      true,
+                                      false,
                                     ),
-                                  )}
-                                </div>
+                                  );
+                                }
+                                const containsActive = group.rooms.some(
+                                  (room) =>
+                                    room.id === activeRoomId ||
+                                    room.id === effectiveActiveParentRoomId,
+                                );
+                                const isCollapsed =
+                                  filterMode === "all" &&
+                                  !containsActive &&
+                                  layout.collapsed.has(group.id);
+                                return (
+                                  <div
+                                    className="space-y-0.5"
+                                    data-computer-group={group.id}
+                                    key={group.id}
+                                  >
+                                    <SidebarComputerGroupHeader
+                                      collapsed={isCollapsed}
+                                      computer={group.computer}
+                                      count={group.rooms.length}
+                                      onToggle={() => layout.toggle(group.id)}
+                                    />
+                                    {isCollapsed ? null : (
+                                      <div className="space-y-1">
+                                        {group.rooms.map((room) =>
+                                          renderSectionRoom(
+                                            room,
+                                            sectionRoomIndexById.get(room.id) ??
+                                              0,
+                                            true,
+                                          ),
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {sectionRooms.map((room, roomIndex) =>
+                                renderSectionRoom(room, roomIndex, false),
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="space-y-1">
-                        {sectionRooms.map((room, roomIndex) =>
-                          renderSectionRoom(room, roomIndex, false),
-                        )}
-                      </div>
-                    )}
-                  </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    <HiddenSectionsNoticeBar
+                      hiddenCount={visibilityResult.effectiveHiddenCount}
+                      onOpenCustomize={openCustomizeSections}
+                    />
+                  </>
                 );
-              })}
-              {filterMode === "all" &&
+              })()}
+              {streamPreferences.viewMode === "default" &&
+              filterMode === "all" &&
               (shownChats.length > 0 ||
                 organization.customSections.length > 0) ? (
                 <button
@@ -2579,51 +3029,87 @@ export function RoomSecondaryNavigation({
                   </span>
                 </button>
               ) : null}
-              <SnoozedRoomsLine
-                onBringBack={(roomId) =>
-                  clearRoomSnooze(accountId, roomId, new Date())
-                }
-                onUnpin={unpinSnoozedRoom}
-                rooms={snoozedChats}
-                unpinFailed={unpinFailed}
-              />
-              {filterMode === "all" ? (
-                <ArchivedRoomsSection
-                  activeRoomId={activeRoomId}
-                  canRestore={canArchiveOrRestoreRoom}
-                  expandNonce={revealArchivedNonce}
-                  onNavigate={completeNavigation}
-                  onOpenArchivedHelpers={
-                    archivedChats.some((room) => room.kind === "direct")
-                      ? () => sidebarHelpers.setArchivedHelpersOpen(true)
-                      : undefined
+              {streamPreferences.viewMode === "status" ||
+              visibilityResult.showSnoozed ? (
+                <SnoozedRoomsLine
+                  onBringBack={(roomId) =>
+                    clearRoomSnooze(accountId, roomId, new Date())
                   }
-                  onRestore={(room, roomName) => {
-                    if (room.kind === "direct") {
-                      sidebarHelpers.restoreHelperMutation.reset();
-                      sidebarHelpers.setRestoreHelperTarget({
-                        actorId: room.direct_peer?.id,
-                        isArchivedAgent: Boolean(room.direct_peer_archived),
-                        name: roomName,
-                        room,
-                      });
-                      return;
-                    }
-                    roomArchive.mutate({
-                      archived: false,
-                      roomId: room.id,
-                      roomName,
-                    });
-                  }}
-                  restoring={roomArchive.isPending}
-                  rooms={archivedChats}
-                  tenantId={tenant.id}
+                  onUnpin={unpinSnoozedRoom}
+                  rooms={snoozedChats}
+                  unpinFailed={unpinFailed}
                 />
               ) : null}
+              {filterMode === "all"
+                ? (() => {
+                    const isStatusView =
+                      streamPreferences.viewMode === "status";
+                    const displayedArchivedRooms = isStatusView
+                      ? archivedChats
+                      : visibilityResult.visibleArchivedRooms;
+                    return (
+                      <ArchivedRoomsSection
+                        activeRoomId={activeRoomId}
+                        canRestore={canArchiveOrRestoreRoom}
+                        expandNonce={
+                          revealArchivedNonce +
+                          (!isStatusView &&
+                          streamPreferences.hiddenSectionIds.includes(
+                            "archived",
+                          ) &&
+                          displayedArchivedRooms.length > 0
+                            ? 1
+                            : 0)
+                        }
+                        onNavigate={completeNavigation}
+                        onOpenArchivedHelpers={
+                          displayedArchivedRooms.some(
+                            (room) => room.kind === "direct",
+                          )
+                            ? () => sidebarHelpers.setArchivedHelpersOpen(true)
+                            : undefined
+                        }
+                        onRestore={(room, roomName) => {
+                          if (room.kind === "direct") {
+                            sidebarHelpers.restoreHelperMutation.reset();
+                            sidebarHelpers.setRestoreHelperTarget({
+                              actorId: room.direct_peer?.id,
+                              isArchivedAgent: Boolean(
+                                room.direct_peer_archived,
+                              ),
+                              name: roomName,
+                              room,
+                            });
+                            return;
+                          }
+                          roomArchive.mutate({
+                            archived: false,
+                            roomId: room.id,
+                            roomName,
+                          });
+                        }}
+                        restoring={roomArchive.isPending}
+                        rooms={[...displayedArchivedRooms]}
+                        tenantId={tenant.id}
+                      />
+                    );
+                  })()
+                : null}
             </NavSection>
           </>
         )}
       </div>
+      {roomArchive.dialog}
+      {cleanupParent && (
+        <IdleSideChatsDialog
+          activeRoomId={activeRoomId}
+          onClose={() => setCleanupParent(undefined)}
+          parentId={cleanupParent}
+          tenantId={tenant.id}
+          runningRoomIds={runningRoomIds}
+          failedRoomIds={failedRoomIds}
+        />
+      )}
       <SidebarHelperDialogsHost
         accountId={accountId}
         actorId={actorId}
@@ -2633,6 +3119,22 @@ export function RoomSecondaryNavigation({
         state={sidebarHelpers}
         tenantId={tenant.id}
       />
+      {customizeSectionsOpen ? (
+        <Suspense fallback={null}>
+          <CustomizeSidebarSectionsPopover
+            activeBuiltinSectionId={customizePopoverData.activeBuiltinSectionId}
+            anchorEl={customizePopoverState?.anchorEl ?? null}
+            builtinCounts={customizePopoverData.builtinCounts}
+            customSections={customizePopoverData.customSections}
+            hiddenSectionIds={streamPreferences.hiddenSectionIds}
+            onClose={closeCustomizeSections}
+            onResetDefaults={resetHiddenSections}
+            onSwitchToDefaultView={() => setViewMode("default")}
+            onToggleSection={toggleSectionVisibility}
+            viewMode={streamPreferences.viewMode}
+          />
+        </Suspense>
+      ) : null}
       {deletingRoom
         ? createPortal(
             <Suspense fallback={null}>
@@ -2787,14 +3289,15 @@ function NavSection({
   return (
     <section className="space-y-1">
       <div
-        className={`flex h-7 min-w-0 items-center gap-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
+        className={`flex min-h-7 min-w-0 flex-wrap items-center gap-x-1 gap-y-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
+        data-nav-section-header=""
       >
-        <h2 className={cn("min-w-0", titleAccessory ? "shrink" : "flex-1")}>
+        <h2 className={cn("min-w-0", titleAccessory ? "shrink-0" : "flex-1")}>
           <button
             aria-expanded={!collapsed}
             className={cn(
               "flex h-7 min-w-0 items-center gap-1 rounded-md text-left text-sm leading-[18px] text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              titleAccessory ? "max-w-full" : "w-full",
+              titleAccessory ? "shrink-0 whitespace-nowrap" : "w-full",
             )}
             onClick={() =>
               setCollapseState({ collapsed: !collapsed, nonce: expandNonce })
@@ -2806,11 +3309,13 @@ function NavSection({
               icon={ArrowDown01Icon}
               size={14}
             />
-            <span className="truncate">{title}</span>
+            <span className={titleAccessory ? "whitespace-nowrap" : "truncate"}>
+              {title}
+            </span>
           </button>
         </h2>
         {titleAccessory ? (
-          <div className="flex min-w-0 shrink items-center pl-0.5">
+          <div className="flex min-w-0 shrink-0 items-center pl-0.5 max-md:order-last max-md:basis-full max-md:pb-0.5 max-md:pl-0">
             {titleAccessory}
           </div>
         ) : null}
@@ -2866,6 +3371,7 @@ function NavRow({
   onDragStart,
   onDrop,
   parentActive = false,
+  pinnedTenantId,
   roomId,
   showGripAlways = false,
 }: {
@@ -2883,11 +3389,17 @@ function NavRow({
   onDragStart?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
   parentActive?: boolean;
+  pinnedTenantId?: string;
   roomId?: string;
   showGripAlways?: boolean;
 }) {
+  const glance = usePinnedGlance(
+    menuOpen || dragging ? undefined : pinnedTenantId,
+    roomId,
+  );
   return (
     <div
+      {...glance.events}
       className={cn(
         "room-nav-item @container/room-item group group/room relative flex flex-wrap items-center rounded-lg",
         active
@@ -2910,6 +3422,7 @@ function NavRow({
       onDragStart={onDragStart}
       onDrop={onDrop}
     >
+      {glance.card}
       <div
         className={cn(
           // Two touch targets plus a four-digit date, padding and a small gap.
@@ -3085,6 +3598,7 @@ function DirectRoomLink({
   draftName,
   duration,
   failed,
+  hideStatus = false,
   showHostTag = false,
   showLocalName,
   working,
@@ -3099,6 +3613,7 @@ function DirectRoomLink({
   draftName?: string;
   duration?: WorkingDuration;
   failed?: boolean;
+  hideStatus?: boolean;
   showHostTag?: boolean;
   showLocalName?: boolean;
   working: boolean;
@@ -3177,12 +3692,14 @@ function DirectRoomLink({
                 : markdownPlainText(displayRoomLatestMessage(room, t))}
             </span>
           ) : null}
-          <RoomRowStatus
-            duration={duration}
-            failed={failed}
-            room={room}
-            working={working}
-          />
+          {!hideStatus ? (
+            <RoomRowStatus
+              duration={duration}
+              failed={failed}
+              room={room}
+              working={working}
+            />
+          ) : null}
         </span>
       </span>
       {activityLabel ? (
@@ -3541,31 +4058,53 @@ function AnotherMeCard({
   const subItemsListId = `another-me-subitems-${room.id}`;
   const showTreeToggle =
     filterMode === "all" ? totalSubItems > 0 : hasVisibleSubItems;
-  const collapsedSignalsWidth =
-    (treeModel.rollup.hasRunningChild ? 14 : 0) +
-    (treeModel.rollup.unreadCount > 0 ? 18 : 0) +
-    (treeModel.rollup.hasFailedChild ||
-    treeModel.rollup.hasDangerChild ||
-    treeModel.rollup.hasWarningChild
-      ? 16
-      : 0);
+  const isAnotherMeCollapsed = showTreeToggle && !subItemsExpanded;
+  const anotherMeCollapsedSignal = isAnotherMeCollapsed
+    ? resolveCollapsedRowSignal({
+        failedCount:
+          (failed || Boolean(failedRun) ? 1 : 0) +
+          treeModel.rollup.dangerCount +
+          (treeModel.rollup.hasFailedChild && treeModel.rollup.dangerCount === 0
+            ? 1
+            : 0),
+        hasFailed:
+          failed ||
+          Boolean(failedRun) ||
+          treeModel.rollup.hasFailedChild ||
+          treeModel.rollup.hasDangerChild,
+        hasRunning:
+          working ||
+          runningTasks.length > 0 ||
+          treeModel.rollup.hasRunningChild,
+        runningCount:
+          (runningTasks.length > 0 ? runningTasks.length : working ? 1 : 0) +
+          (treeModel.rollup.hasRunningChild ? 1 : 0),
+        unreadCount:
+          Math.max(room.unread_message_count, room.unread_mention_count) +
+          treeModel.rollup.unreadCount,
+        waitingApprovalCount: runningTasks.filter(
+          (task) => task.status === "waiting_for_approval",
+        ).length,
+        warningCount: treeModel.rollup.warningCount,
+      })
+    : null;
+  const collapsedSignalsWidth = anotherMeCollapsedSignal
+    ? anotherMeCollapsedSignal.count !== null
+      ? 24
+      : 12
+    : 0;
   const collapsedPillWidthPx = 40 + collapsedSignalsWidth;
-  // When collapsed without extra trailing badges or a shadow line, dock the
-  // rollup pill cleanly in the bottom-right corner alongside the subtitle row
-  // so the title row ("Linger · Host  1m") keeps full horizontal width.
-  const dockCollapsedToggleBottomRight =
-    showTreeToggle &&
-    !subItemsExpanded &&
-    runningTasks.length === 0 &&
-    !(!working && Boolean(failedRun)) &&
-    !shadowLine;
+  // When collapsed without a shadow line, dock the single-signal rollup pill
+  // cleanly in the bottom-right corner alongside the subtitle row so the title
+  // row keeps full horizontal width.
+  const dockCollapsedToggleBottomRight = isAnotherMeCollapsed && !shadowLine;
   const hasTrailingBadges =
-    runningTasks.length > 0 ||
-    (!working && Boolean(failedRun)) ||
+    (!isAnotherMeCollapsed &&
+      (runningTasks.length > 0 || (!working && Boolean(failedRun)))) ||
     showTreeToggle;
   const trailingReservePx =
-    (runningTasks.length > 0 ? 50 : 0) +
-    (!working && failedRun ? 24 : 0) +
+    (!isAnotherMeCollapsed && runningTasks.length > 0 ? 50 : 0) +
+    (!isAnotherMeCollapsed && !working && failedRun ? 24 : 0) +
     (showTreeToggle && !dockCollapsedToggleBottomRight
       ? subItemsExpanded
         ? 30
@@ -3670,12 +4209,14 @@ function AnotherMeCard({
                   : t(roomListMessages.personalAgent))}
             </span>
           </span>
-          <RoomRowStatus
-            duration={duration}
-            failed={failed && !failedRun}
-            room={room}
-            working={working}
-          />
+          {!isAnotherMeCollapsed ? (
+            <RoomRowStatus
+              duration={duration}
+              failed={failed && !failedRun}
+              room={room}
+              working={working}
+            />
+          ) : null}
         </Link>
         <div
           className="row-reveal-action z-20 flex items-center"
@@ -3703,7 +4244,7 @@ function AnotherMeCard({
                 : "relative z-10 flex shrink-0 items-center gap-1 pr-2"
             }
           >
-            {runningTasks.length > 0 ? (
+            {!isAnotherMeCollapsed && runningTasks.length > 0 ? (
               <RoomRunningTasksBadge
                 now={clockNow}
                 onSurfaceAccent={active}
@@ -3711,7 +4252,7 @@ function AnotherMeCard({
                 tasks={runningTasks}
               />
             ) : null}
-            {!working && failedRun ? (
+            {!isAnotherMeCollapsed && !working && failedRun ? (
               <RoomFailureBadge
                 accountId={accountId}
                 failedRun={failedRun}
@@ -3723,10 +4264,26 @@ function AnotherMeCard({
             {showTreeToggle ? (
               <AnotherMeTreeToggle
                 activeSurface={active}
+                collapsedSignal={anotherMeCollapsedSignal}
                 expanded={subItemsExpanded}
                 listId={subItemsListId}
                 name={name}
                 onToggle={toggleSubItems}
+                parentSummary={
+                  isAnotherMeCollapsed
+                    ? {
+                        failedCount: failed || Boolean(failedRun) ? 1 : 0,
+                        hasRunning: working || runningTasks.length > 0,
+                        unreadCount: Math.max(
+                          room.unread_message_count,
+                          room.unread_mention_count,
+                        ),
+                        waitingApprovalCount: runningTasks.filter(
+                          (task) => task.status === "waiting_for_approval",
+                        ).length,
+                      }
+                    : undefined
+                }
                 rollup={treeModel.rollup}
                 roomId={room.id}
               />

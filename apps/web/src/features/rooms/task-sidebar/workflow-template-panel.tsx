@@ -590,7 +590,7 @@ export function WorkflowTemplatesPanel({
         ) : null}
         {validationErrors.length > 0 ? (
           <div
-            className="rounded-lg border border-red-300/50 bg-red-50/60 p-3 text-xs text-red-800"
+            className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
             role="alert"
           >
             <p className="font-medium">{t(m.workflowInvalid)}</p>
@@ -656,7 +656,7 @@ export function WorkflowTemplatesPanel({
                         : t(m.workflowNoArtifacts)}
                     </span>
                     {row.blockedBy.length > 0 ? (
-                      <span className="text-red-700">
+                      <span className="text-app-danger">
                         {t(m.workflowBlocked, {
                           steps: row.blockedBy.join(", "),
                         })}
@@ -671,6 +671,7 @@ export function WorkflowTemplatesPanel({
             </p>
             <Button
               className="mt-3 w-full"
+              data-voice-risk="never"
               onClick={() => void beginRun()}
               size="compact"
               tone="primary"
@@ -925,12 +926,19 @@ function WorkflowRunView({
         </div>
         <div className="flex gap-1.5">
           {run.status === "running" ? (
-            <Button onClick={onPause} size="compact" tone="ghost" type="button">
+            <Button
+              data-voice-risk="never"
+              onClick={onPause}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
               {t(m.workflowPause)}
             </Button>
           ) : null}
           {run.status === "paused" ? (
             <Button
+              data-voice-risk="never"
               onClick={onResume}
               size="compact"
               tone="secondary"
@@ -941,6 +949,7 @@ function WorkflowRunView({
           ) : null}
           {run.status !== "completed" && run.status !== "canceled" ? (
             <Button
+              data-voice-risk="never"
               onClick={onCancel}
               size="compact"
               tone="ghost"
@@ -964,11 +973,12 @@ function WorkflowRunView({
               <span className="text-app-muted">{stepLabels[step.status]}</span>
             </div>
             {step.error ? (
-              <p className="mt-2 text-[11px] text-red-700">{step.error}</p>
+              <p className="mt-2 text-[11px] text-app-danger">{step.error}</p>
             ) : null}
             <div className="mt-2 flex flex-wrap gap-1.5">
               {step.status === "awaiting_confirmation" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onConfirmStep(step.id)}
                   size="compact"
                   tone="secondary"
@@ -979,6 +989,7 @@ function WorkflowRunView({
               ) : null}
               {step.status === "running" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onConfirmResult(step.id)}
                   size="compact"
                   tone="secondary"
@@ -989,6 +1000,7 @@ function WorkflowRunView({
               ) : null}
               {step.status === "failed" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onRetry(step.id)}
                   size="compact"
                   tone="secondary"

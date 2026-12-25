@@ -547,13 +547,47 @@ describe("Agent identity HTTP resolver", () => {
     });
   });
 
+  it.each([
+    ["background-context-card.md", 2_001],
+    ["background-context-card.md", 2_400],
+    ["style-profile.md", 3_600],
+  ] as const)("preserves %s at %i Unicode characters", async (label, count) => {
+    const excerpt = "📘".repeat(count);
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_brief",
+          agent_type: "general",
+          actor: { id: "actor_brief", kind: "agent", display_name: "Brief" },
+          sponsor,
+          knowledge_sources: [
+            {
+              id: "aks_brief",
+              source_kind: "note",
+              title: "Brief",
+              provenance_label: label,
+              excerpt,
+            },
+          ],
+        }),
+      ),
+    });
+    await expect(
+      resolver.resolveIdentity("agent_brief"),
+    ).resolves.toMatchObject({
+      knowledgeSources: [{ provenanceLabel: label, excerpt }],
+    });
+  });
+
   it("accepts valid non-BMP Unicode provenance labels, handoff labels, wiki keys, helper_rule, and excerpts up to their rune bounds", async () => {
     const emojiLabel120 = "🚀".repeat(120); // 120 runes, 240 UTF-16 code units
     const handoffLabel200 = `From ${"🚀".repeat(195)}`; // 200 runes, 395 UTF-16 code units
     const wikiKey265 = `wiki/${"📘".repeat(260)}`; // 265 runes, 525 UTF-16 code units
     const wikiKey512 = `wiki/${"📘".repeat(507)}`; // 512 runes, 1019 UTF-16 code units
     const helperRule2000 = "🚀".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
-    const excerpt2000 = "📘".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
+    const excerpt4000 = "📘".repeat(4_000); // 4000 runes, 8000 UTF-16 code units
     const vaultName200 = "📚".repeat(200); // 200 runes, 400 UTF-16 code units
     const writableSubpath240 = `inbox/${"📁".repeat(234)}`; // 240 runes, 474 UTF-16 code units
 
@@ -578,7 +612,7 @@ describe("Agent identity HTTP resolver", () => {
               source_kind: "note",
               title: "Emoji label note",
               provenance_label: emojiLabel120,
-              excerpt: excerpt2000,
+              excerpt: excerpt4000,
             },
             {
               id: "aks_u2",
@@ -625,7 +659,7 @@ describe("Agent identity HTTP resolver", () => {
         {
           id: "aks_u1",
           provenanceLabel: emojiLabel120,
-          excerpt: excerpt2000,
+          excerpt: excerpt4000,
         },
         {
           id: "aks_u2",
@@ -699,14 +733,14 @@ describe("Agent identity HTTP resolver", () => {
       },
     ],
     [
-      "non-BMP excerpt exceeding 2000 runes",
+      "non-BMP excerpt exceeding 4000 runes",
       {
         knowledge_sources: [
           {
             id: "aks_over_excerpt",
             source_kind: "note",
             title: "Overlong excerpt",
-            excerpt: "📘".repeat(2_001),
+            excerpt: "📘".repeat(4_001),
           },
         ],
       },

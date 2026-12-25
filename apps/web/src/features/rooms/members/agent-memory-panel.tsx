@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -234,6 +235,7 @@ export function AgentMemoryPanel({
   const [reviewOpen, setReviewOpen] = useState(false);
   const [subTab, setSubTab] = useState<MemorySubTab>("editor");
   const subTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const isMacDesktop = desktopPlatform() === "darwin";
   const [showDiffPreview, setShowDiffPreview] = useState(false);
   const [expandedRevisionId, setExpandedRevisionId] = useState<string | null>(
     null,
@@ -512,29 +514,33 @@ export function AgentMemoryPanel({
         <div
           aria-label={t(agentMemoryMessages.title)}
           className="flex items-center gap-1 rounded-full bg-sidebar-muted/80 p-0.5"
-          role="tablist"
+          role={isMacDesktop ? "group" : "tablist"}
         >
-          {MEMORY_SUBTABS.map(([id, label], index) => (
-            <button
-              aria-selected={subTab === id}
-              className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                subTab === id
-                  ? "bg-app-surface text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-              key={id}
-              onClick={() => setSubTab(id)}
-              onKeyDown={(event) => handleSubTabKeyDown(event, index)}
-              ref={(node) => {
-                subTabRefs.current[index] = node;
-              }}
-              role="tab"
-              tabIndex={subTab === id ? 0 : -1}
-              type="button"
-            >
-              {t(label)}
-            </button>
-          ))}
+          {MEMORY_SUBTABS.map(([id, label], index) => {
+            const selected = subTab === id;
+            return (
+              <button
+                aria-current={isMacDesktop && selected ? "page" : undefined}
+                aria-selected={isMacDesktop ? undefined : selected}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  selected
+                    ? "bg-app-surface text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+                key={id}
+                onClick={() => setSubTab(id)}
+                onKeyDown={(event) => handleSubTabKeyDown(event, index)}
+                ref={(node) => {
+                  subTabRefs.current[index] = node;
+                }}
+                role={isMacDesktop ? undefined : "tab"}
+                tabIndex={selected ? 0 : -1}
+                type="button"
+              >
+                {t(label)}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -640,6 +646,7 @@ export function AgentMemoryPanel({
                 {t(agentMemoryMessages.memoryLabel)}
               </label>
               <button
+                aria-expanded={showDiffPreview}
                 className="rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setShowDiffPreview((open) => !open)}
                 type="button"
@@ -802,6 +809,7 @@ export function AgentMemoryPanel({
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
+                          aria-expanded={expanded}
                           className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() =>
                             setExpandedRevisionId(expanded ? null : rev.id)
@@ -883,12 +891,12 @@ export function AgentMemoryPanel({
                   key={journal.month}
                 >
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-foreground">
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
                       {t(agentMemoryMessages.journalMonthLabel, {
                         month: journal.month,
                       })}
                     </span>
-                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground tabular-nums">
                       {t(agentMemoryMessages.journalEntryCount, {
                         count: journal.entry_count,
                       })}

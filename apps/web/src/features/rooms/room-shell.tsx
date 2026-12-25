@@ -12,6 +12,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -40,6 +41,7 @@ import {
 } from "@/features/desktop-update/desktop-update-entry";
 import { SetupTelemetryEntry } from "@/features/setup-telemetry/setup-telemetry-entry";
 import { authMessages } from "@/features/auth/auth.messages";
+import { setCleanupScope } from "./safe-cleanup-lingerx/cleanup-session";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
@@ -202,6 +204,10 @@ function RoomShellReady({
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const { data: identity } = useSuspenseQuery(
     teamHubIdentityQueryOptions(client),
+  );
+  useLayoutEffect(
+    () => setCleanupScope(queryClient, tenantId, identity.account.id),
+    [queryClient, tenantId, identity.account.id],
   );
   const spaceOwnerName = spaceOwnerNameFor(identity, tenantId);
   const anotherMeQuery = useQuery(anotherMeQueryOptions(client, tenantId));
@@ -453,7 +459,7 @@ function RoomShellReady({
 
   const rooms = roomsQuery.data;
   return (
-    <AirgapProvider>
+    <AirgapProvider key={tenantId} tenantId={tenantId}>
       <CoreModulesProvider accountId={identity.account.id}>
         <VoiceControlProvider
           key={`${identity.account.id}:${tenantId}`}

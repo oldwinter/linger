@@ -251,6 +251,7 @@ export function DeveloperModeSettingsSection() {
             checked={state.enabled}
             className="agent-connector-switch"
             data-testid="developer-mode-toggle"
+            data-voice-risk="never"
             disabled={saving || !desktopReady}
             onChange={(event) => {
               void setEnabled(event.target.checked);
@@ -282,6 +283,7 @@ export function DeveloperModeSettingsSection() {
                 {cdpRuntime.cliOverrideExitHint === "restart_clears_cli" &&
                 restartApp ? (
                   <Button
+                    data-voice-risk="never"
                     loading={restarting}
                     onClick={() => void handleRestart()}
                     size="compact"
@@ -301,6 +303,7 @@ export function DeveloperModeSettingsSection() {
                 <span>{t(m.cdpRestartNotice)}</span>
                 {restartApp ? (
                   <Button
+                    data-voice-risk="never"
                     loading={restarting}
                     onClick={() => void handleRestart()}
                     size="compact"
@@ -332,6 +335,7 @@ export function DeveloperModeSettingsSection() {
             checked={state.isDesktop ? state.cdpEnabled : false}
             className="agent-connector-switch"
             data-testid="developer-mode-cdp-toggle"
+            data-voice-risk="never"
             disabled={!state.isDesktop || !desktopReady || saving}
             onChange={(event) => {
               void setCdpEnabled(event.target.checked);

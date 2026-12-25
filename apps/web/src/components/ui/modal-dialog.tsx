@@ -74,6 +74,18 @@ function firstFocusable(root: Element | null): HTMLElement | null {
   return null;
 }
 
+function captureActiveOpener(): HTMLElement | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const active = document.activeElement;
+  return active instanceof HTMLElement &&
+    active !== document.body &&
+    active !== document.documentElement
+    ? active
+    : null;
+}
+
 export function ModalDialog({
   ariaLabel,
   children,
@@ -122,14 +134,23 @@ export function ModalDialog({
   const headingId = useId();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const standard = title !== undefined;
-  // Capture the opener before commit so a child `autoFocus` cannot overwrite it.
-  const [initialOpener] = useState<HTMLElement | null>(() =>
-    typeof document !== "undefined" &&
-    document.activeElement instanceof HTMLElement &&
-    document.activeElement !== document.body
-      ? document.activeElement
-      : null,
-  );
+  // Capture the opener on every false -> true transition before commit so a
+  // child `autoFocus` cannot overwrite it and keep-alive dialogs never retain
+  // a stale opener from an earlier open cycle.
+  const [openerSnapshot, setOpenerSnapshot] = useState<{
+    open: boolean;
+    opener: HTMLElement | null;
+  }>(() => ({
+    open,
+    opener: open ? captureActiveOpener() : null,
+  }));
+  if (openerSnapshot.open !== open) {
+    setOpenerSnapshot({
+      open,
+      opener: open ? captureActiveOpener() : null,
+    });
+  }
+  const activeOpener = openerSnapshot.opener;
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -148,10 +169,11 @@ export function ModalDialog({
     }
 
     const opener =
-      initialOpener && !dialog.contains(initialOpener)
-        ? initialOpener
+      activeOpener && !dialog.contains(activeOpener)
+        ? activeOpener
         : document.activeElement instanceof HTMLElement &&
             document.activeElement !== document.body &&
+            document.activeElement !== document.documentElement &&
             !dialog.contains(document.activeElement)
           ? document.activeElement
           : null;
@@ -209,7 +231,8 @@ export function ModalDialog({
           if (
             active !== null &&
             active !== document.body &&
-            active !== document.documentElement
+            active !== document.documentElement &&
+            !dialog.contains(active)
           ) {
             return;
           }
@@ -229,7 +252,7 @@ export function ModalDialog({
         });
       }
     };
-  }, [initialOpener, open]);
+  }, [activeOpener, open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;

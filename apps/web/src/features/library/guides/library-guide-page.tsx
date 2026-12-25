@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import { ArrowLeft02Icon } from "@hugeicons/core-free-icons";
 import { Link, Navigate, useParams } from "react-router";
 
@@ -20,12 +21,14 @@ export function LibraryGuidePage() {
   if (!guide) return <Navigate replace to={libraryPath} />;
   const title = t(guide.title);
   return (
-    <main className="workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
-      <img
-        alt=""
-        className="block h-48 w-full object-cover"
-        src={guide.cover}
-      />
+    <main className="workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]">
+      <div className="library-guide-artwork-frame">
+        <img
+          alt=""
+          className="library-guide-artwork block h-48 w-full object-cover"
+          src={guide.cover}
+        />
+      </div>
       <article className="mx-auto max-w-[720px] px-8 pt-8 pb-20">
         <Link
           className="inline-flex items-center gap-1.5 text-sm text-app-muted hover:text-app-ink"

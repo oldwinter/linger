@@ -12,6 +12,7 @@ import { afterEach, expect, it } from "vitest";
 import AutomationsWebhooksTab from "@/features/routines/automations-webhooks-tab";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -60,7 +61,14 @@ it("names the Connectors destination and distinguishes edit and create switches 
   expect(link).toHaveTextContent(zhCN.connectors.title);
   expect(link).toHaveAttribute("href", `/t/${tenantId}/apps?tab=webhooks`);
   const m = zhCN.webhooks;
-  fireEvent.click(await screen.findByRole("button", { name: m.editWebhook }));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: uxA11yW1ZhCN.uxA11yW1.editWebhookTarget.replace(
+        "{name}",
+        endpoint.name,
+      ),
+    }),
+  );
   const edit = within(
     await screen.findByRole("dialog", { name: m.editDialogTitle }),
   );

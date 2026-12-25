@@ -6,6 +6,7 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  useMemo,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
@@ -19,6 +20,7 @@ import { cn } from "@/lib/cn";
 import type { ResultKindOption } from "./global-search-kind-filter";
 import {
   emptyDetail,
+  MIN_BACKEND_QUERY_LENGTH,
   SCOPES,
   scopeText,
   type GlobalSearchTab,
@@ -27,6 +29,13 @@ import {
   type SearchResult,
   type TargetContext,
 } from "./global-search-model";
+import { commandPaletteLingerxMessages as cpm } from "./command-palette-lingerx/command-palette-lingerx.messages";
+import {
+  canonicalPinId,
+  toggleCommandPalettePin,
+  useCommandPalettePins,
+} from "./command-palette-lingerx/command-palette-pins-storage";
+import { meetsBackendQueryLength } from "./command-palette-lingerx/pinyin-matcher";
 import { searchMessages as m } from "./global-search.messages";
 import {
   EmptyState,
@@ -76,7 +85,10 @@ export function GlobalSearchField({
     : t(m.placeholderAll);
   return (
     <>
-      <div className="flex h-12 shrink-0 items-center gap-1.5 pl-3 pr-2.5 sm:gap-2 sm:pl-4 sm:pr-3">
+      <div
+        className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 py-1.5 pl-3 pr-2.5 sm:h-12 sm:flex-nowrap sm:gap-2 sm:py-0 sm:pl-4 sm:pr-3"
+        data-testid="global-search-field-row"
+      >
         <span
           aria-hidden
           className="global-search-lead relative size-4 shrink-0 text-app-subtle"
@@ -90,10 +102,17 @@ export function GlobalSearchField({
           <Spinner className="global-search-lead-busy" size={14} />
         </span>
         {roomScope ? (
-          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline sm:gap-2">
-            <Icon className="text-app-subtle" icon={HashtagIcon} size={16} />
+          <span
+            className="ml-1 inline-flex min-h-9 min-w-0 max-w-[calc(100%-2rem)] shrink items-center gap-1.5 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline sm:shrink-0 sm:max-w-none sm:gap-2"
+            data-testid="global-search-room-scope-chip"
+          >
+            <Icon
+              className="shrink-0 text-app-subtle"
+              icon={HashtagIcon}
+              size={16}
+            />
             <span
-              className="max-w-28 truncate sm:max-w-40"
+              className="min-w-0 max-w-40 truncate sm:max-w-40"
               title={roomScope.name}
             >
               {roomScope.label ?? t(m.thisRoom)}
@@ -111,9 +130,15 @@ export function GlobalSearchField({
             </button>
           </span>
         ) : scope && tab !== "all" ? (
-          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
-            <Icon className="text-app-subtle" icon={scope.icon} size={16} />
-            {scopeText(scope.label, t)}
+          <span className="ml-1 inline-flex min-h-9 min-w-0 max-w-[calc(100%-2rem)] shrink items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline sm:shrink-0 sm:max-w-none">
+            <Icon
+              className="shrink-0 text-app-subtle"
+              icon={scope.icon}
+              size={16}
+            />
+            <span className="min-w-0 truncate">
+              {scopeText(scope.label, t)}
+            </span>
             <button
               data-voice-risk="never"
               aria-label={t(m.removeScope, {
@@ -127,43 +152,45 @@ export function GlobalSearchField({
             </button>
           </span>
         ) : null}
-        <input
-          aria-activedescendant={
-            rowCount > 0 ? `global-search-result-${activeIndex}` : undefined
-          }
-          aria-controls="global-search-results"
-          aria-expanded={rowCount > 0}
-          aria-label={t(m.inputLabel)}
-          className="ml-1 h-full min-w-0 flex-1 bg-transparent text-sm text-app-ink outline-none placeholder:text-app-placeholder"
-          onChange={(event) => onQueryChange(event.target.value)}
-          onKeyDown={onInputKeyDown}
-          placeholder={placeholder}
-          ref={inputRef}
-          role="combobox"
-          value={query}
-        />
-        {query.length > 0 ? (
+        <div className="flex min-h-9 min-w-[200px] flex-1 items-center gap-1.5 sm:h-full sm:min-w-0 sm:gap-2">
+          <input
+            aria-activedescendant={
+              rowCount > 0 ? `global-search-result-${activeIndex}` : undefined
+            }
+            aria-controls="global-search-results"
+            aria-expanded={rowCount > 0}
+            aria-label={t(m.inputLabel)}
+            className="ml-1 h-full min-w-[140px] flex-1 bg-transparent text-sm text-app-ink outline-none placeholder:text-app-placeholder sm:min-w-0"
+            onChange={(event) => onQueryChange(event.target.value)}
+            onKeyDown={onInputKeyDown}
+            placeholder={placeholder}
+            ref={inputRef}
+            role="combobox"
+            value={query}
+          />
+          {query.length > 0 ? (
+            <button
+              aria-label={t(m.clearSearch)}
+              className="grid size-8 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              onClick={() => {
+                onQueryChange("");
+                inputRef.current?.focus();
+              }}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={14} />
+            </button>
+          ) : null}
           <button
-            aria-label={t(m.clearSearch)}
-            className="grid size-8 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            onClick={() => {
-              onQueryChange("");
-              inputRef.current?.focus();
-            }}
+            aria-label={t(m.closeSearch)}
+            className="global-search-escape inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            data-voice-close
+            onClick={onClose}
             type="button"
           >
-            <Icon icon={Cancel01Icon} size={14} />
+            Esc
           </button>
-        ) : null}
-        <button
-          aria-label={t(m.closeSearch)}
-          className="global-search-escape inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-          data-voice-close
-          onClick={onClose}
-          type="button"
-        >
-          Esc
-        </button>
+        </div>
       </div>
       <div
         aria-hidden
@@ -267,6 +294,11 @@ export function GlobalSearchResultList({
   targetContext: TargetContext;
 }) {
   const t = useT();
+  const pinnedIds = useCommandPalettePins(targetContext.tenantId);
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const handleTogglePin = (pinId: string) => {
+    toggleCommandPalettePin(targetContext.tenantId, pinId);
+  };
   let rowIndex = 0;
   return (
     <div
@@ -285,7 +317,7 @@ export function GlobalSearchResultList({
           className="global-search-indicator"
           ref={indicatorRef}
         />
-        {error ? (
+        {error && sections.length === 0 ? (
           <EmptyState
             detail={error.message || t(m.unavailable)}
             title={t(m.failed)}
@@ -306,7 +338,16 @@ export function GlobalSearchResultList({
                 ? debouncedQuery === ""
                   ? t(m.emptyMessageHint)
                   : t(m.emptyCheckSpelling)
-                : emptyDetail(tab, debouncedQuery, t)
+                : meetsBackendQueryLength(
+                      debouncedQuery,
+                      MIN_BACKEND_QUERY_LENGTH,
+                    ) && debouncedQuery.length < MIN_BACKEND_QUERY_LENGTH
+                  ? tab === "all"
+                    ? t(m.emptyCheckSpelling)
+                    : t(m.emptyNothingIn, {
+                        scope: scopeText(SCOPES[tab].label, t),
+                      })
+                  : emptyDetail(tab, debouncedQuery, t)
             }
             title={
               debouncedQuery === ""
@@ -317,93 +358,106 @@ export function GlobalSearchResultList({
             }
           />
         ) : (
-          sections.map((section) => (
-            <section
-              aria-label={section.label}
-              className="global-search-group"
-              key={section.key}
-            >
-              <SectionHeader
-                enterScope={enterScope}
-                inputRef={inputRef}
-                section={section}
-              />
-              {section.loading ? (
-                <SkeletonRows />
-              ) : section.layout === "scopes" ? (
-                <div className="grid grid-cols-1 gap-2 px-3 pb-1 pt-1 sm:grid-cols-2">
-                  {section.items.map((result) => {
+          <>
+            {error ? (
+              <p
+                className="mx-3 mb-2 rounded-md border border-app-border bg-(--app-field-surface) px-2.5 py-1.5 text-xs text-muted-foreground"
+                role="status"
+              >
+                {t(cpm.offlineLocalResultsNotice)}
+              </p>
+            ) : null}
+            {sections.map((section) => (
+              <section
+                aria-label={section.label}
+                className="global-search-group"
+                key={section.key}
+              >
+                <SectionHeader
+                  enterScope={enterScope}
+                  inputRef={inputRef}
+                  section={section}
+                />
+                {section.loading ? (
+                  <SkeletonRows />
+                ) : section.layout === "scopes" ? (
+                  <div className="grid grid-cols-1 gap-2 px-3 pb-1 pt-1 sm:grid-cols-2">
+                    {section.items.map((result) => {
+                      const index = rowIndex++;
+                      return result.kind === "scope" ? (
+                        <ScopeCard
+                          active={index === activeIndex}
+                          highlighted={highlightShown && index === activeIndex}
+                          index={index}
+                          key={result.id}
+                          onActivate={() => hoverRow(index)}
+                          onOpen={() => void openResult(result)}
+                          tab={result.tab}
+                        />
+                      ) : null;
+                    })}
+                  </div>
+                ) : section.layout === "chips" ? (
+                  <div className="grid grid-cols-2 gap-1.5 px-3 pb-1 pt-0.5 sm:grid-cols-3">
+                    {section.items.map((result) => {
+                      const index = rowIndex++;
+                      if (result.kind !== "command") return null;
+                      const active = index === activeIndex;
+                      const highlighted = highlightShown && active;
+                      return (
+                        <button
+                          aria-selected={active}
+                          className={cn(
+                            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border px-2.5 text-left text-xs font-medium text-app-ink transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            highlighted
+                              ? "border-app-border-strong bg-app-hover"
+                              : "border-app-border bg-app-surface hover:border-app-border-strong hover:bg-app-hover",
+                          )}
+                          id={`global-search-result-${index}`}
+                          key={result.id}
+                          onClick={() => void openResult(result)}
+                          onMouseMove={() => hoverRow(index)}
+                          role="option"
+                          type="button"
+                        >
+                          <Icon
+                            className="shrink-0 text-muted-foreground"
+                            icon={placeIcon(result.command.id)}
+                            size={14}
+                          />
+                          <span className="min-w-0 truncate">
+                            {result.command.title}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  section.items.map((result) => {
                     const index = rowIndex++;
-                    return result.kind === "scope" ? (
-                      <ScopeCard
+                    const pinId = canonicalPinId(result);
+                    return (
+                      <ResultRow
                         active={index === activeIndex}
                         highlighted={highlightShown && index === activeIndex}
+                        context={targetContext}
+                        enterIndex={index}
                         index={index}
                         key={result.id}
                         onActivate={() => hoverRow(index)}
                         onOpen={() => void openResult(result)}
-                        tab={result.tab}
+                        onRemoveRecent={onRemoveRecent}
+                        onTogglePin={pinId ? handleTogglePin : undefined}
+                        pinned={Boolean(pinId && pinnedSet.has(pinId))}
+                        query={debouncedQuery}
+                        result={result}
                       />
-                    ) : null;
-                  })}
-                </div>
-              ) : section.layout === "chips" ? (
-                <div className="grid grid-cols-2 gap-1.5 px-3 pb-1 pt-0.5 sm:grid-cols-3">
-                  {section.items.map((result) => {
-                    const index = rowIndex++;
-                    if (result.kind !== "command") return null;
-                    const active = index === activeIndex;
-                    const highlighted = highlightShown && active;
-                    return (
-                      <button
-                        aria-selected={active}
-                        className={cn(
-                          "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border px-2.5 text-left text-xs font-medium text-app-ink transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          highlighted
-                            ? "border-app-border-strong bg-app-hover"
-                            : "border-app-border bg-app-surface hover:border-app-border-strong hover:bg-app-hover",
-                        )}
-                        id={`global-search-result-${index}`}
-                        key={result.id}
-                        onClick={() => void openResult(result)}
-                        onMouseMove={() => hoverRow(index)}
-                        role="option"
-                        type="button"
-                      >
-                        <Icon
-                          className="shrink-0 text-muted-foreground"
-                          icon={placeIcon(result.command.id)}
-                          size={14}
-                        />
-                        <span className="min-w-0 truncate">
-                          {result.command.title}
-                        </span>
-                      </button>
                     );
-                  })}
-                </div>
-              ) : (
-                section.items.map((result) => {
-                  const index = rowIndex++;
-                  return (
-                    <ResultRow
-                      active={index === activeIndex}
-                      highlighted={highlightShown && index === activeIndex}
-                      context={targetContext}
-                      enterIndex={index}
-                      index={index}
-                      key={result.id}
-                      onActivate={() => hoverRow(index)}
-                      onOpen={() => void openResult(result)}
-                      onRemoveRecent={onRemoveRecent}
-                      query={debouncedQuery}
-                      result={result}
-                    />
-                  );
-                })
-              )}
-            </section>
-          ))
+                  })
+                )}
+              </section>
+            ))}
+          </>
         )}
       </div>
     </div>

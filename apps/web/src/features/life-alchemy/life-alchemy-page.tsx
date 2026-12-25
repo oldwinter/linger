@@ -3,7 +3,15 @@ import {
   ArrowRight01Icon,
   SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
-import { Suspense, lazy, useEffect, useId, useMemo, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useLocation, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -100,12 +108,30 @@ function writeMutedExperimentId(tenantId: string, experimentId: string | null) {
  * - Silent 14-day undercurrent observation (zero streaks, zero red dots)
  */
 export function LifeAlchemyPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <LifeAlchemyPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function LifeAlchemyPageContent({ tenantId }: { readonly tenantId: string }) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const location = useLocation();
   const workspaceTree = useWorkspaceTree();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const monthInputId = useId();
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+  const generateSeqRef = useRef(0);
+  const flashbackSeqRef = useRef(0);
+  const undercurrentSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+    };
+  }, [tenantId]);
 
   const selectableMonths = useMemo(() => recentSelectableMonthKeys(), []);
   const maxMonth = selectableMonths[0]!;
@@ -169,6 +195,13 @@ export function LifeAlchemyPage() {
   }
 
   async function handleGenerateMonth() {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++generateSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      generateSeqRef.current !== reqSeq;
     setNotice(null);
     try {
       await generateTicket.mutateAsync({
@@ -176,6 +209,7 @@ export function LifeAlchemyPage() {
         redact,
       });
     } catch {
+      if (isStale()) return;
       showNotice(t(m.generateFailed), true);
     }
   }
@@ -185,6 +219,10 @@ export function LifeAlchemyPage() {
     flippedNote?: string;
     stampKind: LifeTicketStampKind;
   }) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setSavingTicketId(input.ticketId);
     try {
       await updateTicket.mutateAsync({
@@ -194,15 +232,24 @@ export function LifeAlchemyPage() {
         ticketId: input.ticketId,
       });
     } finally {
-      setSavingTicketId((current) =>
-        current === input.ticketId ? null : current,
-      );
+      if (!isScopeStale()) {
+        setSavingTicketId((current) =>
+          current === input.ticketId ? null : current,
+        );
+      }
     }
   }
 
   async function handleFlashbackAction(action: "skip" | "save_note") {
     const fb = overview.data?.slow_flashback;
     if (!fb) return;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++flashbackSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      flashbackSeqRef.current !== reqSeq;
     setNotice(null);
     try {
       await flashbackAction.mutateAsync({
@@ -211,12 +258,14 @@ export function LifeAlchemyPage() {
         noteExcerpt: action === "save_note" ? fb.excerpt : undefined,
         sourceRef: fb.source_ref,
       });
+      if (isStale()) return;
       showNotice(
         action === "save_note"
           ? t(m.flashbackSavedToast)
           : t(m.flashbackSkippedToast),
       );
     } catch {
+      if (isStale()) return;
       showNotice(t(m.flashbackActionFailed), true);
     }
   }
@@ -225,13 +274,22 @@ export function LifeAlchemyPage() {
     experimentId: string,
     action: LifeUndercurrentActionKind,
   ) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++undercurrentSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      undercurrentSeqRef.current !== reqSeq;
     setNotice(null);
     try {
       await undercurrentAction.mutateAsync({ action, experimentId });
+      if (isStale()) return;
       const nextMutedId = action === "mute" ? experimentId : null;
-      writeMutedExperimentId(tenantId, nextMutedId);
-      setMutedExperiment({ experimentId: nextMutedId, tenantId });
+      writeMutedExperimentId(reqScope, nextMutedId);
+      setMutedExperiment({ experimentId: nextMutedId, tenantId: reqScope });
     } catch {
+      if (isStale()) return;
       showNotice(t(m.undercurrentActionFailed), true);
     }
   }
@@ -253,7 +311,7 @@ export function LifeAlchemyPage() {
   const canStepNewer = selectedMonthIndex > 0;
 
   return (
-    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas">
       <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
         <SubpageHeader
           backLabel={backLabel}
@@ -334,6 +392,7 @@ export function LifeAlchemyPage() {
               </div>
               <button
                 className="life-alchemy-btn life-alchemy-btn--primary"
+                data-voice-risk="never"
                 disabled={generateTicket.isPending}
                 onClick={() => void handleGenerateMonth()}
                 type="button"
@@ -349,6 +408,7 @@ export function LifeAlchemyPage() {
                 aria-pressed={redact}
                 className={`life-alchemy-btn ${redact ? "life-alchemy-btn--ghost" : "life-alchemy-btn--warn"}`}
                 data-testid="life-alchemy-redact-toggle"
+                data-voice-risk={redact ? "never" : undefined}
                 onClick={handleRedactionToggleClick}
                 type="button"
               >
@@ -382,6 +442,7 @@ export function LifeAlchemyPage() {
                 </button>
                 <button
                   className="life-alchemy-btn life-alchemy-btn--primary"
+                  data-voice-risk="never"
                   onClick={handleConfirmUnredact}
                   type="button"
                 >

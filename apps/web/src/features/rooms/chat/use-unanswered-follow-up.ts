@@ -106,6 +106,7 @@ export function useUnansweredFollowUp({
       const draft = readRoomComposerDraft(scope);
       if (
         draft.body.trim() ||
+        draft.blockQuote ||
         draft.voiceMaterials?.length ||
         draft.contextMessages?.length
       )

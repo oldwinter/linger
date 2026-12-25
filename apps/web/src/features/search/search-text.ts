@@ -2,6 +2,7 @@
 
 import { formatLocale, type Translate, translate } from "@/i18n/language";
 
+import { matchesMultiTokenQuery } from "./command-palette-lingerx/pinyin-matcher";
 import { searchMessages as m } from "./global-search.messages";
 
 export function normalizeSearchQuery(raw: string) {
@@ -12,10 +13,7 @@ export function matchesSearchQuery(
   query: string,
   values: ReadonlyArray<string | null | undefined>,
 ) {
-  if (!query) return false;
-  return values.some((value) =>
-    value ? value.toLocaleLowerCase().includes(query) : false,
-  );
+  return matchesMultiTokenQuery(query, values);
 }
 
 /**

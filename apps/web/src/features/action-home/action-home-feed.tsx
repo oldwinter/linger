@@ -8,7 +8,7 @@ import {
   Settings02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { useId, useState, useSyncExternalStore } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -17,12 +17,52 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SourceJumpLink } from "@/features/rooms/source-jump-link";
 import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { actionHomeMessages as m } from "./action-home.messages";
 import { ActionHomeCard } from "./action-home-card";
 import type { ActionHomeController } from "./action-home-queries";
 import type { ActionHomeVariant } from "./types";
+
+const NARROW_VIEWPORT_QUERY = "(max-width: 639.98px)";
+
+function readIsNarrowViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(NARROW_VIEWPORT_QUERY).matches
+  ) {
+    return true;
+  }
+  return (
+    typeof window.innerWidth === "number" &&
+    window.innerWidth > 0 &&
+    window.innerWidth < 640
+  );
+}
+
+function subscribeNarrowViewport(onChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const mediaQuery =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia(NARROW_VIEWPORT_QUERY)
+      : undefined;
+  mediaQuery?.addEventListener?.("change", onChange);
+  window.addEventListener("resize", onChange);
+  return () => {
+    mediaQuery?.removeEventListener?.("change", onChange);
+    window.removeEventListener("resize", onChange);
+  };
+}
+
+function useIsNarrowViewport(): boolean {
+  return useSyncExternalStore(
+    subscribeNarrowViewport,
+    readIsNarrowViewport,
+    () => false,
+  );
+}
 
 const DEFAULT_VISIBLE_LIMIT: Record<ActionHomeVariant, number> = {
   briefing: 4,
@@ -63,18 +103,15 @@ export function ActionHomeFeed({
   const inRouter = useInRouterContext();
   const [expanded, setExpanded] = useState(false);
   const [stripCollapsedPreference, setStripCollapsed] = useState<boolean>();
-  const collapseOnNarrowScreen =
-    variant === "chat-strip" &&
-    typeof window !== "undefined" &&
-    typeof window.innerWidth === "number" &&
-    window.innerWidth > 0 &&
-    window.innerWidth < 640;
+  const isNarrowViewport = useIsNarrowViewport();
+  const collapseOnNarrowScreen = variant === "chat-strip" && isNarrowViewport;
 
   const isCompact = variant === "live-center" || variant === "chat-strip";
   const visibleLimit = DEFAULT_VISIBLE_LIMIT[variant];
   const totalItems = controller.items.length;
-  // Conversation surfaces reserve the first view for decisions and alerts.
-  // Non-urgent suggestions remain in the existing expandable list.
+  // Conversation surfaces reserve the first view for decisions and alerts,
+  // falling back to all items when only non-urgent items exist so a non-zero
+  // badge never sits above an empty card grid.
   const urgent =
     variant === "home" || variant === "chat-strip"
       ? controller.items.filter(
@@ -87,7 +124,8 @@ export function ActionHomeFeed({
       : controller.items;
   const stripCollapsed =
     stripCollapsedPreference ?? (collapseOnNarrowScreen && !controller.error);
-  const preview = urgent.slice(0, visibleLimit);
+  const previewSource = urgent.length > 0 ? urgent : controller.items;
+  const preview = previewSource.slice(0, visibleLimit);
   const visibleItems = expanded ? controller.items : preview;
   const hiddenCount = Math.max(0, totalItems - visibleItems.length);
   const mutedCount = controller.mutedRules.length;
@@ -288,9 +326,11 @@ export function ActionHomeFeed({
               </SourceJumpLink>
             ) : null}
             <button
-              aria-label={t(m.collapseStrip)}
-              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label={t(a11y.dismissReceipt)}
+              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-close=""
               onClick={controller.dismissReceipt}
+              title={t(a11y.dismissReceipt)}
               type="button"
             >
               <Icon icon={Cancel01Icon} size={12} />

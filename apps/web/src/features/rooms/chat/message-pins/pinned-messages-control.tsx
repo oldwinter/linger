@@ -240,7 +240,7 @@ export function PinnedMessagesControl({
                   {filtering ? (
                     <span
                       aria-live="polite"
-                      className="text-2xs text-app-subtle"
+                      className="text-2xs text-app-subtle tabular-nums"
                     >
                       {t(m.pinnedCountOf, {
                         shown: search.count,
@@ -376,6 +376,7 @@ export function PinnedMessagesControl({
                                 {t(m.goToMessage)}
                               </Button>
                               <Button
+                                data-voice-risk="never"
                                 disabled={unpinning}
                                 onClick={() => {
                                   if (

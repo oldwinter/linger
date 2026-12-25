@@ -6,7 +6,15 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+type antigravityLogin struct {
+	source      localworkspace.AntigravityCredentialStorageMode
+	fileRetry   bool
+	fileWrapper bool
+	route       string
+}
 
 type antigravityIdentityState struct {
 	present            bool
@@ -16,8 +24,16 @@ type antigravityIdentityState struct {
 	accountEmail       string
 	accountKeyHash     string
 	executableOverride string
+	login              antigravityLogin
 	cached             bool
 	inconclusive       bool
+}
+
+func (s antigravityIdentityState) usesFileWrapper() bool {
+	if s.login.source != "" {
+		return s.login.fileWrapper
+	}
+	return provider.IsCustomAntigravityWrapperPath("", s.executableOverride)
 }
 
 func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash, executableOverride string) antigravityIdentityState {
@@ -49,6 +65,14 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash, diag.ExecutableOverride)
 			state.cached = diag.AccountObservationCached
 			state.inconclusive = diag.AccountIdentityInconclusive
+			if state.status == "ready" {
+				state.login = antigravityLogin{
+					source:      diag.AntigravityLoginSource,
+					fileRetry:   diag.AntigravityFileRetry,
+					route:       diag.AntigravityFileLogin.Route(),
+					fileWrapper: !diag.AntigravityFileLogin.FollowsHost && diag.AntigravityLoginSource.UsesFileWrapper(diag.ExecutablePath, diag.ExecutableOverride),
+				}
+			}
 			return state
 		}
 	}
@@ -57,6 +81,7 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 
 type antigravityTransition struct {
 	changed            bool
+	loginChanged       bool
 	readyToReady       bool
 	versionChanged     bool
 	accountChanged     bool
@@ -67,6 +92,7 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	if !prev.present && !next.present {
 		return antigravityTransition{}
 	}
+	loginChanged := prev.login.source != "" && next.login.source != "" && prev.login != next.login
 	if prev.status != next.status {
 		// A transient diagnostic error is not proof that the account or parked
 		// runtime became unusable. Invalidate only when the failed probe reports
@@ -79,7 +105,8 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 		// change that required invalidation. An error without a version leaves the
 		// last verified version authoritative until recovery reveals a replacement.
 		if prev.status == "error" && next.status == "ready" {
-			return antigravityTransition{changed: prev.version == "" && prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version}
+			replaced := prev.version == "" && prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version
+			return antigravityTransition{changed: replaced || loginChanged, loginChanged: loginChanged}
 		}
 		return antigravityTransition{changed: true}
 	}
@@ -93,7 +120,8 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	accountChanged := provider.AntigravityAccountIdentityChanged(prev.accountEmail, prev.accountKeyHash, next.accountEmail, next.accountKeyHash)
 	accountHashChanged := prev.accountKeyHash != next.accountKeyHash
 	return antigravityTransition{
-		changed:            versionChanged || accountChanged,
+		changed:            versionChanged || accountChanged || loginChanged,
+		loginChanged:       loginChanged,
 		readyToReady:       true,
 		versionChanged:     versionChanged,
 		accountChanged:     accountChanged,
@@ -104,14 +132,29 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 type antigravityReconcileAction struct {
 	reason              string
 	preserveAccountHash string
+	residentsOnly       bool
 }
 
 func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) antigravityReconcileAction {
-	if next.cached || next.inconclusive {
-		return antigravityReconcileAction{}
-	}
 	prev := d.antigravityState
 	tr := antigravityIdentityTransition(prev, next)
+	if (next.cached || next.inconclusive) && !(next.inconclusive && tr.loginChanged) {
+		// Startup JSON and a prior logout carry no store. Keep the locally
+		// verified route without confirming an account or settling a refresh.
+		if next.inconclusive && prev.login.source == "" && next.login.source != "" {
+			if prev.status != "ready" {
+				d.antigravityState = next
+			} else {
+				d.antigravityState.login = next.login
+			}
+		}
+		return antigravityReconcileAction{}
+	}
+	if next.status == "error" {
+		// Preserve the last verified store across transient errors. Recovery
+		// can reveal a replacement even at the same version and account.
+		next.login = prev.login
+	}
 	if prev.status == "ready" && prev.version != "" {
 		next.lastReadyVersion = prev.version
 	} else {
@@ -136,6 +179,20 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	pendingGen := d.antigravityPendingCredGen
 	d.hasAntigravityPendingCredGen = false
 	d.antigravityPendingCredGen = 0
+
+	// Even matching public subjects cannot make a resident switch stores.
+	// A credential notification may already have retired the old process.
+	if tr.loginChanged {
+		if pendingCred && (tracker == nil || tracker.Generation("antigravity") == pendingGen) {
+			// The credential switch retired only the previous fingerprint. A
+			// session on the new fingerprint can still have the old login route.
+			if prev.login.route != next.login.route {
+				return antigravityReconcileAction{reason: "credentials_changed", residentsOnly: true}
+			}
+			return antigravityReconcileAction{}
+		}
+		return antigravityReconcileAction{reason: "credentials_changed"}
+	}
 
 	pureVersionUpgrade := tr.readyToReady && tr.versionChanged && !tr.accountChanged && !tr.accountHashChanged
 	preserveHashForAccountSwitch := func() string {
@@ -285,6 +342,10 @@ func (d *Daemon) ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics []provid
 }
 
 func (d *Daemon) invalidateAntigravityForReconcile(action antigravityReconcileAction) {
+	if action.residentsOnly {
+		d.invalidateAntigravityResidentsWithQuotaClear(action.reason, nil)
+		return
+	}
 	if action.reason == "credentials_changed" && action.preserveAccountHash != "" {
 		d.InvalidateAntigravityResidentsForAccountSwitch(action.reason, action.preserveAccountHash)
 		return

@@ -93,6 +93,7 @@ func TestProviderInstallationLocalIdentityFieldsNeverSerializeToJSON(t *testing.
 		AccountEmail:             "",
 		AccountKeyHash:           localHash,
 		AccountIdentityKnown:     true,
+		AntigravityLoginSource:   "file_store",
 		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
 		ExecutableOverrideSource: "env",
 	}
@@ -107,6 +108,7 @@ func TestProviderInstallationLocalIdentityFieldsNeverSerializeToJSON(t *testing.
 		"account_key_hash",
 		"AccountIdentityKnown",
 		"account_identity_known",
+		"AntigravityLoginSource", "file_store",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("ProviderInstallation JSON leaked %q: %s", forbidden, text)

@@ -1810,7 +1810,7 @@ done
 		cleanup         func()
 	}
 
-	setupScenario := func(t *testing.T, contextKey, prepContextKey, prepID string) *scenarioFixture {
+	setupScenario := func(t *testing.T, contextKey, prepContextKey, prepID, readyAgy string) *scenarioFixture {
 		t.Helper()
 		root := t.TempDir()
 		home := filepath.Join(root, "home")
@@ -1825,7 +1825,7 @@ done
 			t.Fatal(err)
 		}
 		agyPath := filepath.Join(binDir, "agy")
-		if err := os.WriteFile(agyPath, []byte(readyAgyScript), 0o755); err != nil {
+		if err := os.WriteFile(agyPath, []byte(readyAgy), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		discoveryOpts := provider.DiscoveryOptions{
@@ -1974,7 +1974,7 @@ done
 	}
 
 	t.Run("in_place_upgrade_error_retires_resident_and_cancels_prepare_on_first_full_probe", func(t *testing.T) {
-		fx := setupScenario(t, "ctx-agy-inplace-upgrade", "ctx-agy-inplace-upgrade-prep", "prep-inplace-upgrade")
+		fx := setupScenario(t, "ctx-agy-inplace-upgrade", "ctx-agy-inplace-upgrade-prep", "prep-inplace-upgrade", readyAgyScript)
 		defer fx.cleanup()
 
 		replaceInPlace(t, fx.agyPath, failingAgyScript("1.5.17"))
@@ -2057,10 +2057,112 @@ done
 	})
 
 	t.Run("same_version_error_preserves_resident_and_prepare_across_transient_probes", func(t *testing.T) {
-		fx := setupScenario(t, "ctx-agy-inplace-samever", "ctx-agy-inplace-samever-prep", "prep-inplace-samever")
-		defer fx.cleanup()
+		// A script replacement invalidates the verified wrapper login. Exercise
+		// transient failures on two native builds of the same CLI version.
+		const source = `package main
 
-		replaceInPlace(t, fx.agyPath, failingAgyScript("1.5.16"))
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+var mode string
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		fmt.Println("1.5.16")
+		return
+	}
+	if path := os.Getenv("FAKE_PID_FILE"); path != "" {
+		if err := os.WriteFile(path, []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
+			panic(err)
+		}
+	}
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	for {
+		var req struct {
+			ID *int
+			Method string
+		}
+		if in.Decode(&req) != nil {
+			return
+		}
+		if req.ID == nil {
+			continue
+		}
+		result := map[string]any{}
+		switch req.Method {
+		case "initialize":
+			result["protocolVersion"] = 1
+			if mode == "ready" {
+				result["agentCapabilities"] = map[string]any{
+					"sessionCapabilities": map[string]any{"list": struct{}{}, "resume": struct{}{}},
+				}
+			}
+		case "session/list":
+			result["sessions"] = []string{}
+		case "session/resume":
+			result["sessionId"] = "agy-inplace"
+		case "session/new":
+			if mode == "failing" {
+				os.Exit(2)
+			}
+			result["sessionId"] = "agy-inplace"
+			result["models"] = map[string]any{
+				"availableModels": []map[string]string{{"modelId": "gemini-pro-low", "name": "Gemini Pro (Low)"}},
+				"currentModelId": "gemini-pro-low",
+			}
+			result["configOptions"] = []map[string]any{{
+				"id": "model", "category": "model", "currentValue": "gemini-pro",
+				"options": []map[string]string{{"value": "gemini-pro", "name": "Gemini Pro"}},
+			}}
+		case "session/prompt":
+			update := map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]string{"type": "text", "text": "done"},
+			}
+			if err := out.Encode(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{"sessionId": "agy-inplace", "update": update},
+			}); err != nil {
+				return
+			}
+			result["stopReason"] = "end_turn"
+			result["usage"] = map[string]int{"inputTokens": 1, "outputTokens": 1}
+		}
+		if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			return
+		}
+	}
+}
+`
+		dir := t.TempDir()
+		src := filepath.Join(dir, "main.go")
+		if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buildAgy := func(mode string) string {
+			t.Helper()
+			bin := filepath.Join(dir, mode)
+			cmd := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags", "-X main.mode="+mode, "-o", bin, src)
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("build native agy: %v\n%s", err, out)
+			}
+			data, err := os.ReadFile(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+		ready, failing := buildAgy("ready"), buildAgy("failing")
+		fx := setupScenario(t, "ctx-agy-inplace-samever", "ctx-agy-inplace-samever-prep", "prep-inplace-samever", ready)
+		defer fx.cleanup()
+		if fx.initial.Diagnostics[0].AntigravityFileLogin.Script != nil {
+			t.Fatal("expected a native agy installation")
+		}
+		replaceInPlace(t, fx.agyPath, failing)
 
 		monitorCtx, cancelMonitor := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancelMonitor()

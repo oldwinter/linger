@@ -12,6 +12,7 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
   statusBadgeAutoRetrying: "Auto-retrying",
   statusBadgeRetrying: "Restarting",
   statusBadgeTimeout: "Startup timed out",
+  statusBadgeDiskFull: "Local service paused",
   statusBadgeFailed: "Startup interrupted",
   statusBadgeInterrupted: "Recovery paused",
   statusBadgeManualRecovery: "Manual check needed",
@@ -22,6 +23,7 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
   titleAutoRetrying: "Automatically restarting local service",
   titleRetrying: "Restarting local service",
   titleTimeout: "Local service startup timed out",
+  titleDiskFull: "Your disk is full",
   titleFailed: "Local service could not start",
   titleInterrupted: "Automatic recovery was paused",
   titleManualRecovery: "Pre-start recovery did not finish",
@@ -30,6 +32,10 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
 
   descriptionStarting:
     "LingerX is starting its local service on this computer. Your conversations and local data are safely preserved.",
+  descriptionDiskFull:
+    "Free up some disk space on this computer, then choose Restart Local Service.",
+  diskFullNoticeLabel:
+    "You can move other files to another drive. Keep your LingerX data in place.",
   descriptionAutoRetrying:
     "Startup took longer than usual right after boot. LingerX is automatically retrying ({attempt}/{maxAutoAttempts}); your conversations and local data are safely preserved.",
   descriptionRetrying:

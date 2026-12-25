@@ -477,10 +477,13 @@ describe("Dashboard page", () => {
     });
     expect(detail.parentElement).toHaveClass("relative", "overflow-hidden");
     expect(detail).toHaveClass(
-      "absolute",
+      "fixed",
       "inset-0",
+      "z-40",
       "overflow-hidden",
       "lg:static",
+      "lg:inset-auto",
+      "lg:z-auto",
       "lg:w-[400px]",
       "lg:shrink-0",
     );

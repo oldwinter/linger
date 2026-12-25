@@ -12,6 +12,7 @@ import type {
   TeamHubRoutineRun,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -355,6 +356,62 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     ).toBeTruthy();
   });
 
+  it.each(["en", "zh-CN"] as const)(
+    "names event actions by automation while keeping button text compact (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const apply = zh
+        ? "\u4e00\u952e\u5207\u6362\u4e3a\u4e8b\u4ef6\u89e6\u53d1"
+        : "Switch to event trigger";
+      const dismiss = zh
+        ? "\u4fdd\u6301\u5b9a\u65f6\u3001\u4e0d\u518d\u63d0\u793a"
+        : "Keep schedule, don't ask again";
+      const rollback = zh
+        ? "\u4e00\u952e\u56de\u9000\u5230\u5b9a\u65f6"
+        : "Roll back to schedule";
+      const untitled = zh
+        ? "\u672a\u547d\u540d\u81ea\u52a8\u5316"
+        : "Untitled automation";
+      const runtime = createTestTeamHubRuntime();
+      const names = ["Release watch", "Build watch", ""];
+      const props = { client: runtime.client, tenantId: TENANT_ID };
+      for (const [index, name] of names.entries()) {
+        wrap(
+          runtime,
+          <>
+            <EventUpgradeAdvisorCard
+              {...props}
+              routine={makeScheduledRoutine({
+                id: `scheduled-${index}`,
+                name,
+                event_upgrade_suggestion: SAMPLE_SUGGESTION,
+              })}
+            />
+            <EventUpgradeRollbackStrip
+              {...props}
+              routine={makeScheduledRoutine({
+                id: `upgraded-${index}`,
+                name,
+                event_upgrade_rollback_available: true,
+              })}
+            />
+          </>,
+        );
+      }
+
+      for (const name of names) {
+        for (const action of [apply, dismiss, rollback]) {
+          const button = screen.getByRole("button", {
+            name: `${action} ${name || untitled}`,
+          });
+          expect(button.textContent).toBe(action);
+          expect(button).toHaveAttribute("data-voice-risk", "never");
+        }
+      }
+    },
+  );
+
   it("omits EventUpgradeAdvisorCard when a routine has no suggestion", () => {
     const runtime = createTestTeamHubRuntime();
     const routine = makeScheduledRoutine({
@@ -484,6 +541,9 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     dismissBtn.click();
     await waitFor(() => expect(applyCount).toBe(1));
     expect(dismissCount).toBe(0);
+    await waitFor(() =>
+      expect(applyBtn).toHaveAccessibleName("Switching… Poll GitHub PR #42"),
+    );
 
     resolveApply(upgradedRoutine);
     await waitFor(() => {
@@ -512,6 +572,9 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     dismissBtn2.click();
     dismissBtn2.click();
     await waitFor(() => expect(dismissCount).toBe(1));
+    await waitFor(() =>
+      expect(dismissBtn2).toHaveAccessibleName("Saving… Poll GitHub PR #42"),
+    );
     resolveDismiss(baseRoutine);
     view2.unmount();
 
@@ -529,6 +592,9 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     stripBtn.click();
     stripBtn.click();
     await waitFor(() => expect(rollbackCount).toBe(prevRollbackCount + 1));
+    await waitFor(() =>
+      expect(stripBtn).toHaveAccessibleName("Rolling back… Poll GitHub PR #42"),
+    );
     resolveRollback(baseRoutine);
     view3.unmount();
   });

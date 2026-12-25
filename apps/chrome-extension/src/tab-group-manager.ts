@@ -2,6 +2,7 @@ import type { ChromeListeners } from "./chrome-listeners.js";
 import type {
   ChromeApi,
   ChromeTab,
+  ChromeTabGroup,
   ChromeTabGroupColor,
 } from "./chrome-types.js";
 import { isDebuggableTab, type OwnedTabSession } from "./owned-tab.js";
@@ -18,7 +19,28 @@ const VALID_GROUP_COLORS: readonly ChromeTabGroupColor[] = [
   "red",
 ];
 const DEFAULT_GROUP_COLOR: ChromeTabGroupColor = "purple";
-const DEFAULT_GROUP_TITLE = "Linger";
+const GROUP_TITLE = "LingerX Assistant";
+const GROUP_TITLE_ZH = "LingerX \u52a9\u624b";
+const DEFAULT_TITLES = new Set(["Linger", GROUP_TITLE, GROUP_TITLE_ZH]);
+
+// The daemon has no Chrome locale. Resolve both generations of its default
+// here, including when a different language was used before a browser restart.
+export function assistantGroupTitle(): string {
+  return /^zh(?:-|$)/iu.test(navigator.language) ? GROUP_TITLE_ZH : GROUP_TITLE;
+}
+
+function matchesGroup(
+  group: ChromeTabGroup,
+  title: string,
+  color: ChromeTabGroupColor,
+): boolean {
+  const name = group.title?.trim() ?? "";
+  return (
+    (group.color === color || group.color === ORPHAN_COLOR) &&
+    (name === title || (DEFAULT_TITLES.has(title) && DEFAULT_TITLES.has(name)))
+  );
+}
+
 const TAKEOVER_GROUP_COLOR: ChromeTabGroupColor = "yellow";
 const TAKEOVER_GROUP_TITLE_SUFFIX = " \u00b7 You";
 const ORPHAN_COLOR: ChromeTabGroupColor = "grey";
@@ -43,7 +65,9 @@ function normalizeGroupOptions(options?: TabGroupOptions): {
     requested && VALID_GROUP_COLORS.includes(requested)
       ? requested
       : DEFAULT_GROUP_COLOR;
-  const title = options?.title?.trim() || DEFAULT_GROUP_TITLE;
+  const name = options?.title?.trim();
+  const title =
+    !name || DEFAULT_TITLES.has(name) ? assistantGroupTitle() : name;
   return { title, color };
 }
 
@@ -55,7 +79,7 @@ interface SessionGroupConfig {
 }
 
 /**
- * Organizes active Agent-controlled tabs into one clean purple `Linger` Chrome
+ * Organizes active Agent-controlled tabs into one shared Chrome
  * Tab Group per window while preserving strict per-session tab isolation inside
  * TabRegistry. When no active sessions remain in a group, it dims to grey.
  */
@@ -135,24 +159,22 @@ export class TabGroupManager {
     await this.#pendingGroupChanges;
     const { title, color } = normalizeGroupOptions(options);
     const knownBeforeQuery = new Set(this.#knownGroupIds);
-    const [queriedGroups, allWindows, lastFocused] = await Promise.all([
-      this.#api.tabGroups.query({}).catch(() => undefined),
+    const [allGroups, allWindows, lastFocused] = await Promise.all([
+      // An unavailable group list does not mean there are no groups.
+      retryBounded(() => this.#api.tabGroups.query({})),
       this.#api.windows.getAll().catch(() => []),
       this.#api.windows.getLastFocused().catch(() => undefined),
     ]);
-    const allGroups = queriedGroups ?? [];
-    if (queriedGroups !== undefined) {
-      const liveGroupIds = new Set(queriedGroups.map((group) => group.id));
-      let pruned = false;
-      for (const knownId of knownBeforeQuery) {
-        if (this.#knownGroupIds.has(knownId) && !liveGroupIds.has(knownId)) {
-          this.#forgetGroup(knownId);
-          pruned = true;
-        }
+    const liveGroupIds = new Set(allGroups.map((group) => group.id));
+    let pruned = false;
+    for (const knownId of knownBeforeQuery) {
+      if (this.#knownGroupIds.has(knownId) && !liveGroupIds.has(knownId)) {
+        this.#forgetGroup(knownId);
+        pruned = true;
       }
-      if (pruned) {
-        await this.#recordClientGroups();
-      }
+    }
+    if (pruned) {
+      await this.#recordClientGroups();
     }
     const normalWindowIds = new Set<number>();
     for (const win of allWindows) {
@@ -179,10 +201,8 @@ export class TabGroupManager {
     // 2. Fall back to an existing Linger-titled group (purple or dimmed grey)
     // in case Chrome restored a session whose session storage was cleared.
     if (!match) {
-      const named = candidates.filter(
-        (group) =>
-          (group.title ?? "").trim() === title &&
-          (group.color === color || group.color === ORPHAN_COLOR),
+      const named = candidates.filter((group) =>
+        matchesGroup(group, title, color),
       );
       match =
         named.find((group) => group.windowId === lastFocusedId) ?? named[0];
@@ -279,15 +299,12 @@ export class TabGroupManager {
       }
       let existingGroupId = this.#windowGroups.get(windowId);
       if (existingGroupId === undefined) {
-        const currentGroups = await this.#api.tabGroups
-          .query({ windowId })
-          .catch(() => []);
+        // Retry a failed lookup instead of treating it as an empty window.
+        const currentGroups = await this.#api.tabGroups.query({ windowId });
         const found =
           currentGroups.find((group) => this.#knownGroupIds.has(group.id)) ??
-          currentGroups.find(
-            (group) =>
-              (group.title ?? "").trim() === config.title &&
-              (group.color === config.color || group.color === ORPHAN_COLOR),
+          currentGroups.find((group) =>
+            matchesGroup(group, config.title, config.color),
           );
         if (found) {
           existingGroupId = found.id;
@@ -295,6 +312,8 @@ export class TabGroupManager {
           this.#knownGroupIds.add(found.id);
         }
       }
+      // The tab may have been released while the group lookup was pending.
+      if (this.#registry.ownerOf(tabId) !== session || session.closed) return;
       if (existingGroupId !== undefined && tab.groupId === existingGroupId) {
         assignedGroupId = existingGroupId;
         config.groupIds.add(existingGroupId);
@@ -319,9 +338,7 @@ export class TabGroupManager {
         } catch (groupError) {
           // Verify whether the group actually disappeared before forgetting it
           // so a transient tab-drag failure retries instead of creating a duplicate.
-          const currentGroups = await this.#api.tabGroups
-            .query({ windowId })
-            .catch(() => []);
+          const currentGroups = await this.#api.tabGroups.query({ windowId });
           const stillExists = currentGroups.some(
             (group) => group.id === existingGroupId,
           );
@@ -329,9 +346,21 @@ export class TabGroupManager {
             throw groupError;
           }
           this.#forgetGroup(existingGroupId);
+          // A restored window can already have a replacement group.
+          if (
+            currentGroups.some((group) =>
+              matchesGroup(group, config.title, config.color),
+            )
+          ) {
+            throw groupError;
+          }
         }
       }
-      if (session.closed || !this.#sessions.has(session)) {
+      if (
+        session.closed ||
+        !this.#sessions.has(session) ||
+        this.#registry.ownerOf(tabId) !== session
+      ) {
         return;
       }
       const created = await this.#api.tabs.group({ tabIds: [tabId] });
@@ -503,7 +532,7 @@ export class TabGroupManager {
       groupIds.map(async (id) => {
         const live = liveById.get(id);
         if (liveGroups.length > 0 && !live) return;
-        const alive = await this.#markOrphan(id, DEFAULT_GROUP_TITLE);
+        const alive = await this.#markOrphan(id, assistantGroupTitle());
         if (!alive) return;
         this.#knownGroupIds.add(id);
         if (live) {

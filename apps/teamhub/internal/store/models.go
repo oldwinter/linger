@@ -3509,6 +3509,7 @@ type TrustA2aExchange struct {
 	DecidedAt         pgtype.Timestamptz `json:"decided_at"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	OriginRoomID      string             `json:"origin_room_id"`
 }
 
 type TrustGroupContext struct {

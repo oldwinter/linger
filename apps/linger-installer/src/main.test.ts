@@ -944,6 +944,19 @@ it("supports --help and -h and names unrecognized options or subcommands", async
   }
 });
 
+it("reports disk exhaustion before the resume engine starts without echoing private paths", async () => {
+  const { buildResumeFailureOutcome } = await import("./main.js");
+  const error = Object.assign(new Error("write /private/instance"), {
+    code: "ENOSPC",
+  });
+  const result = buildResumeFailureOutcome(error);
+  expect(result.details).toEqual({
+    code: "LOCAL_DISK_FULL",
+    causeCode: "ENOSPC",
+  });
+  expect(result.message).not.toContain("/private/");
+});
+
 it("builds structured timeout failure JSON and sanitized resume.log outcome line for top-level CLI exceptions (#1993)", async () => {
   const { buildResumeFailureOutcome, formatResumeOutcomeLogLine } =
     await import("./main.js");

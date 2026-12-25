@@ -4344,6 +4344,7 @@ const (
 	Rm             HerdrCoreToolName = "rm"
 	Run            HerdrCoreToolName = "run"
 	Send           HerdrCoreToolName = "send"
+	SessionRepair  HerdrCoreToolName = "session_repair"
 	Status         HerdrCoreToolName = "status"
 	Templates      HerdrCoreToolName = "templates"
 	Wait           HerdrCoreToolName = "wait"
@@ -4398,6 +4399,8 @@ func (e HerdrCoreToolName) Valid() bool {
 	case Run:
 		return true
 	case Send:
+		return true
+	case SessionRepair:
 		return true
 	case Status:
 		return true

@@ -8,12 +8,17 @@ import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubMessage,
+  TeamHubRoom,
   TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { roomQueryKey, tenantRoomsQueryKey } from "../room-queries";
+import {
+  roomQueryKey,
+  tenantRoomsQueryKey,
+  withRoomCapabilities,
+} from "../room-queries";
 import { roomSurfaceMessages } from "../room-surface.messages";
 import { createRoomProjection } from "./room-projection";
 
@@ -84,7 +89,10 @@ export function RoomRealtimeSync({
       if (room.id !== roomId || room.tenant_id !== tenantId) {
         throw new Error(translate(roomSurfaceMessages.roomOutsideScope));
       }
-      queryClient.setQueryData(roomQueryKey(tenantId, roomId), room);
+      queryClient.setQueryData<TeamHubRoom>(
+        roomQueryKey(tenantId, roomId),
+        (current) => withRoomCapabilities(room, current),
+      );
       return true;
     } catch (error) {
       if (error instanceof TeamHubError && error.status === 404) {

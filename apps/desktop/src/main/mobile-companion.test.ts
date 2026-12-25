@@ -1123,4 +1123,49 @@ describe("MobileCompanionModule", () => {
 
     await host.stop("quit");
   });
+
+  it("invokes onBeforeShow before revealing both a newly opened and already-open Mobile Companion window", async () => {
+    const order: string[] = [];
+    const onBeforeShow = vi.fn(() => {
+      order.push("before-show");
+    });
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      onBeforeShow,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+      },
+    );
+    await host.start();
+
+    module.show();
+    const win = fake.windows.at(-1)!;
+    win.show.mockImplementation(() => {
+      order.push("window-show");
+    });
+    win.events.get("ready-to-show")?.();
+    expect(order).toEqual(["before-show", "before-show", "window-show"]);
+
+    order.length = 0;
+    module.show();
+    expect(order).toEqual(["before-show", "window-show"]);
+
+    await host.stop("quit");
+  });
 });

@@ -411,7 +411,7 @@ const readKnowledgeSources = (
     const excerpt = readOptionalString(
       entry.excerpt,
       "knowledge_sources[].excerpt",
-      2_000,
+      4_000,
       context,
     );
     items.push(

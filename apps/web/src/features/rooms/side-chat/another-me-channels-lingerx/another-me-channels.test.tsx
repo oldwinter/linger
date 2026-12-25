@@ -742,17 +742,17 @@ describe("RoomSecondaryNavigation unified Another Me channel tree", () => {
       "/t/tenant-a/settings/channels?open=wechat",
     );
 
-    // Collapsing Another Me card shows right-side rollup toggle with count, unread badge & danger indicator together
+    // Collapsing Another Me card shows right-side rollup toggle with single highest-priority calm signal (danger > unread > running)
     const toggle = screen.getByTestId("another-me-subitems-toggle");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveTextContent("5");
-    expect(
-      screen.getByTestId("another-me-collapsed-unread-dot"),
-    ).toHaveTextContent("3");
-    expect(
-      screen.getByTestId("another-me-collapsed-danger-indicator"),
-    ).toBeInTheDocument();
+    expect(screen.getByTestId("another-me-collapsed-signal")).toHaveAttribute(
+      "data-signal-tone",
+      "error",
+    );
+    expect(toggle.getAttribute("aria-label")).toContain("3 unread");
+    expect(toggle.getAttribute("aria-label")).toContain("1 needs attention");
 
     // Unread filter counts the unread channel and auto-expands only unread children
     fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
@@ -1662,15 +1662,12 @@ describe("Round 2 P1 & P2 regression coverage", () => {
     const toggle = await screen.findByTestId("another-me-subitems-toggle");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const collapsedSignal = screen.getByTestId("another-me-collapsed-signal");
+    expect(collapsedSignal).toHaveAttribute("data-signal-tone", "error");
     expect(
-      screen.getByTestId("another-me-collapsed-running-spinner"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByTestId("another-me-collapsed-unread-dot"),
-    ).toHaveTextContent("5");
-    expect(
-      screen.getByTestId("another-me-collapsed-danger-indicator"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("another-me-collapsed-running-spinner"),
+    ).toBeNull();
+    expect(screen.queryByTestId("another-me-collapsed-unread-dot")).toBeNull();
     const label = toggle.getAttribute("aria-label") ?? "";
     expect(label).toContain("2 items");
     expect(label).toContain("5 unread");
@@ -2509,9 +2506,9 @@ describe("Round 3 closure regression coverage", () => {
     const toggle = screen.getByTestId("another-me-subitems-toggle");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(
-      screen.getByTestId("another-me-collapsed-unread-dot"),
-    ).toHaveTextContent("1");
+    const signal = screen.getByTestId("another-me-collapsed-signal");
+    expect(signal).toHaveAttribute("data-signal-tone", "attention");
+    expect(signal).toHaveTextContent("1");
     expect(toggle.getAttribute("aria-label")).toContain("1 unread");
     expect(toggle.getAttribute("title")).toContain("1 unread");
   });

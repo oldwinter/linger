@@ -470,7 +470,7 @@
 "ios_w9_settings_probe_all_btn" = "检测全部电脑";
 "ios_w9_settings_probe_all_toast" = "已完成 %1$lld 台已保存电脑的连通性检测";
 "ios_w9_settings_relay_url_label" = "中继服务器地址";
-"ios_w9_settings_relay_url_ph" = "https://relay.heylinger.com";
+"ios_w9_settings_relay_url_ph" = "wss://relay.example.invalid";
 "ios_w9_settings_relay_saved_toast" = "中继地址已更新";
 "ios_w9_settings_dnd_title" = "免打扰时段";
 "ios_w9_settings_dnd_sub" = "在设定时段内静音前台提醒与推送通知";

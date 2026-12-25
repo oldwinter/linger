@@ -196,10 +196,7 @@ describe("Task budget", () => {
       sources: [{ ...source, paused: true }],
     });
     const title = await screen.findByText(zhCN.taskBudget.title);
-    expect(title.closest("summary")).toHaveAttribute(
-      "data-voice-risk",
-      "confirm",
-    );
+    expect(title.closest("summary")).not.toHaveAttribute("data-voice-risk");
     fireEvent.click(title);
     expect(
       screen.getByRole("button", { name: zhCN.taskBudget.resume }),

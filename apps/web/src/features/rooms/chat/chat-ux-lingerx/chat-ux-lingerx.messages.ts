@@ -19,6 +19,12 @@ export const chatUxMessages = defineMessages("chatUxLingerx", {
   thinkingWorkspaceGrantInvalidHint:
     "Workspace access expired or changed. Re-authorize in full settings before changing thinking depth.",
   thinkingOpenFullSettings: "All runtime settings…",
+  effortShortExtraHigh: "XHigh",
+  effortShortDefault: "Default",
+  readonlyRuntimeSummaryAria: "{runtime} · {model}",
+  readonlyRuntimeSummaryWithEffortAria:
+    "{runtime} · {model} · Thinking depth: {effort}",
+  readonlyRuntimeSummaryHint: "Managed by this Agent's creator",
 
   // Streaming scroll preference
   streamingScrollSettingLabel: "Streaming reply scroll",

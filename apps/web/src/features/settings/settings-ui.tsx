@@ -208,9 +208,11 @@ export function SettingRow({
             </span>
           ) : null}
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium text-foreground">{label}</p>
+            <p className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
+              {label}
+            </p>
             {description ? (
-              <p className="mt-0.5 text-xs text-muted-foreground">
+              <p className="mt-0.5 min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                 {description}
               </p>
             ) : null}

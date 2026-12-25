@@ -100,6 +100,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
 
   const markdownFallback = (
     <MessageMarkdown
+      streaming={streaming}
       authorKind={authorKind}
       body={body}
       documentTitles={documentTitles}

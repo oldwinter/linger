@@ -102,6 +102,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 	vaultEnv := d.antigravityVaultEnvironment()
 	preInspect := d.maybeRequestAntigravityRefreshBeforeInspect(callCtx, vaultEnv)
 
+	applyQuota := d.executor.QuotaCooldown.BeginAntigravityQuotaRefresh()
 	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, vaultEnv)
 	if execErr != nil {
 		code, message, retryable := classifyAntigravityInspectError(execErr)
@@ -112,6 +113,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 		)
 		return sendFailed(code, message, retryable)
 	}
+	applyQuota(snapshot)
 	if preInspect == antigravityPreInspectUnknown {
 		d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
 	}
@@ -218,10 +220,7 @@ func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(ctx context.Context
 	}
 	targetKey := antigravityHostTargetKey(subject, email, accountKeyHash)
 	if state.present && state.status == "ready" {
-		// An explicit custom wrapper (such as an account-locking wrapper)
-		// has its own identity source distinct from the host Orca/Keychain
-		// account; never fire urgent host-vs-wrapper probes in steady state.
-		if provider.IsCustomAntigravityWrapperPath("", state.executableOverride) {
+		if state.usesFileWrapper() {
 			return antigravityPreInspectMatched
 		}
 		if !provider.AntigravityAccountIdentityChanged(state.accountEmail, state.accountKeyHash, email, accountKeyHash) {
@@ -248,7 +247,7 @@ func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.An
 
 	targetKey := antigravityHostTargetKey(snapshot.CurrentAccount.Subject, snapshot.CurrentAccount.Email, "")
 	if state.present && state.status == "ready" {
-		if provider.IsCustomAntigravityWrapperPath("", state.executableOverride) {
+		if state.usesFileWrapper() {
 			return false
 		}
 		snapEmail := strings.TrimSpace(snapshot.CurrentAccount.Email)

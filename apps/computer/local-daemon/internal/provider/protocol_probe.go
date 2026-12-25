@@ -64,7 +64,10 @@ type runtimeProbeOutcome struct {
 	// accountKeyHash holds a strictly local-only one-way hash identifying the
 	// effective account observed during the probe (never serialized on the wire
 	// or logged).
-	accountKeyHash string
+	accountKeyHash         string
+	antigravityLoginSource localworkspace.AntigravityCredentialStorageMode
+	antigravityFileRetry   bool
+	antigravityFileLogin   localworkspace.AntigravityFileLogin
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList

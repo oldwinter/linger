@@ -187,7 +187,7 @@ export function UnreachableSurface({
         <div
           aria-live="polite"
           className={cn(
-            "pointer-events-none absolute top-5 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-xl bg-app-surface px-4 py-2.5 text-sm text-app-ink shadow-lg transition-[opacity,transform] duration-150 motion-reduce:transition-none",
+            "pointer-events-none absolute top-5 left-1/2 z-30 max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-xl bg-app-surface px-4 py-2.5 text-center text-sm text-app-ink [overflow-wrap:anywhere] shadow-lg transition-[opacity,transform] duration-150 motion-reduce:transition-none",
             toastMessage
               ? "translate-y-0 scale-100 opacity-100"
               : "-translate-y-1.5 scale-[0.96] opacity-0",
@@ -535,7 +535,7 @@ function renderMetaLine({
 
   return (
     <>
-      <span aria-live="off">
+      <span aria-live="off" className="tabular-nums">
         {paused
           ? t(unreachableSurfaceMessages.autoRetryPaused)
           : t(unreachableSurfaceMessages.retryingIn, {

@@ -14,6 +14,7 @@ import { roomQueryKey } from "../room-queries";
 import {
   createTestStorage,
   createTestTeamHubRuntime,
+  message,
   renderRoomChat,
   testQueryClient,
 } from "./room-chat.fixtures";
@@ -86,43 +87,116 @@ it("replays cold mentions in order under StrictMode and keeps the saved draft an
   expect(editor.selectionEnd).toBe(editor.selectionStart);
 });
 
+const checklist = message(
+  "message-checklist",
+  "Release checks\n\n```sh\npnpm test\n```\n\n- [ ] Review the results\n- [ ] Draft release notes",
+);
+
 it.each([
   ["archived", { archived_at: "2026-12-24T00:00:00Z" }],
   ["left", { participation: "left" }],
-  ["archived peer", { direct_peer_archived: true }],
-  ["deleted peer", { kind: "direct", direct_peer_active: false }],
+  ["channel", { channel: "slack" }],
+  [
+    "archived peer",
+    {
+      kind: "direct",
+      direct_peer: checklist.author,
+      direct_peer_archived: true,
+    },
+  ],
+  [
+    "deleted peer",
+    {
+      kind: "direct",
+      direct_peer: checklist.author,
+      direct_peer_active: false,
+    },
+  ],
   [
     "unavailable directory",
     {
       kind: "direct",
       direct_peer: {
-        kind: "agent",
+        ...checklist.author,
         id: "absent-agent",
         display_name: "Absent",
       },
     },
   ],
 ] as const)(
-  "does not replay mentions or replies after recovering a Room with %s state",
+  "hides composer actions in a Room with %s state and restores them without replay",
   async (_label, overrides) => {
     gate.resolve();
     const runtime = createTestTeamHubRuntime();
     const client = testQueryClient();
     const room = runtime.seed.rooms.find((r) => r.id === scope.roomId)!;
+    const [first] = runtime.seed.messagesByRoom.get(scope.roomId)!;
+    const author =
+      "direct_peer" in overrides ? overrides.direct_peer : checklist.author;
+    runtime.seed.messagesByRoom.set(scope.roomId, [
+      first!,
+      { ...checklist, author },
+    ]);
     runtime.server.on("GET", "/v0/rooms/{roomId}", () => ({
       ...room,
       ...overrides,
     }));
     await renderRoomChat(runtime, client);
-    const message = await screen.findByText(/I moved the launch notes/);
-    const row = within(message.closest("article")!);
+    const body = await screen.findByText("Release checks");
+    const row = within(body.closest("article")!);
     expect(screen.queryByLabelText("Message Room")).toBeNull();
-    fireEvent.click(row.getByRole("button", { name: "Maya Chen" }));
-    fireEvent.click(row.getByRole("button", { name: "Reply to message" }));
+    expect(row.getByRole("button", { name: "Copy message" })).toBeVisible();
+    expect(row.queryByRole("button", { name: "Reply to message" })).toBeNull();
+    const maya = screen.getByRole("button", { name: "Maya Chen" });
+    expect(maya).toBeDisabled();
+    fireEvent.click(maya);
+    expect(
+      row.queryByRole("button", { name: "Quote this code block" }),
+    ).toBeNull();
+    expect(
+      row.queryByRole("group", { name: "Suggested follow-up prompts" }),
+    ).toBeNull();
+    fireEvent.contextMenu(body);
+    const menu = await screen.findByRole("menu", {
+      name: "More message actions",
+    });
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Reply with quote" }),
+    ).toBeNull();
+    fireEvent.keyDown(menu, { key: "Escape" });
     act(() => {
       client.setQueryData(roomQueryKey(scope.tenantId, scope.roomId), room);
     });
     expect(await screen.findByLabelText("Message Room")).toHaveValue("");
     expect(screen.queryByLabelText("Selected reply context")).toBeNull();
+    expect(
+      await screen.findByRole("button", { name: "Review the results" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Quote this code block" }),
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Maya Chen" })).toBeEnabled();
+    const restored = screen.getByText("Release checks");
+    expect(
+      within(restored.closest("article")!).getByRole("button", {
+        name: "Reply to message",
+      }),
+    ).toBeEnabled();
   },
 );
+
+it("stages a follow-up and offers quoted replies in an active Room", async () => {
+  gate.resolve();
+  const runtime = createTestTeamHubRuntime();
+  runtime.seed.messagesByRoom.set(scope.roomId, [checklist]);
+  await renderRoomChat(runtime, testQueryClient());
+  const editor = await screen.findByLabelText("Message Room");
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Review the results" }),
+  );
+  expect(editor).toHaveValue("Review the results");
+  fireEvent.contextMenu(screen.getByText("Release checks"));
+  expect(
+    await screen.findByRole("menuitem", { name: "Reply with quote" }),
+  ).toBeEnabled();
+});

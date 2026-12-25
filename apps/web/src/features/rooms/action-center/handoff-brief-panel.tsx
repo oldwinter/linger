@@ -7,7 +7,7 @@ import {
   Note01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type {
@@ -221,17 +221,7 @@ function AttemptCard({
   );
 }
 
-export function HandoffBriefPanel({
-  failedRooms,
-  inbox,
-  onClose,
-  onOpenApproval,
-  onOpenConversation,
-  onOpenResult,
-  runningTasks,
-  tenantId,
-  workItems,
-}: {
+export interface HandoffBriefPanelProps {
   failedRooms: readonly TenantFailedRoomRun[];
   inbox: TeamHubNeedsYouInbox;
   onClose: () => void;
@@ -241,7 +231,23 @@ export function HandoffBriefPanel({
   runningTasks: readonly TenantRunningTask[];
   tenantId: string;
   workItems: readonly TeamHubWorkItem[];
-}) {
+}
+
+export function HandoffBriefPanel(props: HandoffBriefPanelProps) {
+  return <HandoffBriefPanelBody key={props.tenantId} {...props} />;
+}
+
+function HandoffBriefPanelBody({
+  failedRooms,
+  inbox,
+  onClose,
+  onOpenApproval,
+  onOpenConversation,
+  onOpenResult,
+  runningTasks,
+  tenantId,
+  workItems,
+}: HandoffBriefPanelProps) {
   const { t } = useTranslation();
   const [startValue, setStartValue] = useState(defaultStartValue);
   const [brief, setBrief] = useState<HandoffBrief | null>(null);
@@ -255,6 +261,15 @@ export function HandoffBriefPanel({
     () => new Map(Object.entries(readHandoffBriefState(tenantId).snoozedUntil)),
   );
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     writeHandoffBriefState(tenantId, {
@@ -320,10 +335,19 @@ export function HandoffBriefPanel({
 
   const copyDraft = () => {
     if (!draft || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(draft).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2_000);
-    });
+    void navigator.clipboard
+      .writeText(draft)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 2_000);
+      })
+      .catch(() => undefined);
   };
 
   return (
@@ -391,7 +415,7 @@ export function HandoffBriefPanel({
 
         {brief ? (
           <div className="mt-3 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
               <span>
                 {t(m.generatedFrom, {
                   time: formatDateTime(new Date(brief.sinceMs).toISOString()),
@@ -475,7 +499,7 @@ export function HandoffBriefPanel({
                   <h3 className="text-xs font-semibold text-foreground">
                     {t(m.goalsHeading)}
                   </h3>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
                     {brief.goals.length}
                   </span>
                 </div>
@@ -493,7 +517,7 @@ export function HandoffBriefPanel({
                         <h4 className="min-w-0 truncate text-xs font-semibold text-foreground">
                           {goal.title}
                         </h4>
-                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                        <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
                           {t(m.attempts, { count: goal.attempts.length })}
                         </span>
                       </div>

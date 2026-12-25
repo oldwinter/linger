@@ -116,6 +116,9 @@ class FakeElement {
 function createPopupDomFixture() {
   const elements = new Map<string, FakeElement>();
   for (const id of [
+    "group-info",
+    "group-title",
+    "group-privacy",
     "status-dot",
     "status-text",
     "status-sub",
@@ -471,6 +474,15 @@ describe("LingerExtensionController & popup", () => {
       const statusDot = elements.get("status-dot")!;
       const statusSub = elements.get("status-sub")!;
 
+      expect(elements.get("group-title")!.textContent).toBe(
+        "LingerX Assistant",
+      );
+      expect(elements.get("group-privacy")!.textContent).toContain(
+        "sign-ins, cookies and site permissions",
+      );
+      expect(elements.get("group-privacy")!.textContent).toContain(
+        "built-in isolated browser",
+      );
       expect(sessionsList.children).toHaveLength(2);
       const stopOneBtn = sessionsList.children[0]!.findByAction("stop")!;
       expect(stopOneBtn).toBeDefined();

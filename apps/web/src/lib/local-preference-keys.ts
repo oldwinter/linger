@@ -1,6 +1,7 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   batchRows: "linger:agent-batch-rows:v1:",
+  commandPalettePins: "lingerx.command-palette-pins.v1:",
   commitments: "linger.commitments.v1:",
   dayPlanner: "day-planner.v1:",
   desktopNotificationPause: "desktop-notification-pause.v1:",
@@ -19,6 +20,7 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   roomSidebarOrganization: "room-sidebar-organization.v1:",
   roomSnooze: "room-snooze.v1:",
   roomUnreadFilter: "room-unread-filter.v1:",
+  sidebarStreamPreferences: "lingerx:sidebar-stream:v1:",
 } as const;
 
 /** Removes all account-scoped browser preference keys without importing feature hooks. */

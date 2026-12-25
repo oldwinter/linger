@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -20,19 +20,44 @@ import { useMeetingToldPart } from "./meeting-told-part";
 
 /** One meeting retold as the lines you would actually say to someone. */
 export function MeetingStoryPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const entryId = useSearchParams()[0].get("entry") ?? "";
+  return (
+    <MeetingStoryPageContent
+      entryId={entryId}
+      key={`${tenantId}\0${entryId}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function MeetingStoryPageContent({
+  entryId,
+  tenantId,
+}: {
+  readonly entryId: string;
+  readonly tenantId: string;
+}) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const entryId = useSearchParams()[0].get("entry") ?? "";
+  const scopeKey = `${tenantId}\0${entryId}`;
+  const activeScopeRef = useRef(scopeKey);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    return () => {
+      activeScopeRef.current = "";
+    };
+  }, [scopeKey]);
   const meetings = useMeetings(tenantId);
   const listed = meetings.data?.find((entry) => entry.id === entryId);
   const selected = useQuery({
     enabled: listed !== undefined,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/memory/{entryId}", {
           params: { path: { tenantId, entryId: listed?.id ?? "" } },
+          signal,
         }),
       ),
     queryKey: ["teamhub", tenantId, "personal-memory", listed?.id, "story"],
@@ -47,16 +72,19 @@ export function MeetingStoryPage() {
           when: formatMeetingWhen(when.date, when.time, t, locale),
         })
       : (listed?.title ?? t(m.meetingFallback)));
+  const selectedEntry =
+    selected.data &&
+    (!listed?.id || !selected.data.id || selected.data.id === listed.id)
+      ? selected.data
+      : undefined;
   const beats = useMemo(
-    () => (selected.data ? meetingStoryBeats(selected.data.content) : []),
-    [selected.data],
+    () => (selectedEntry ? meetingStoryBeats(selectedEntry.content) : []),
+    [selectedEntry],
   );
   const sentences = beats.map((beat) => formatStorySentence(beat, t));
   const matched = toldPart.sentence ? sentences.indexOf(toldPart.sentence) : -1;
-  useEffect(() => {
-    if (matched >= 0) setTold(matched);
-  }, [matched]);
-  const featured = told === null ? undefined : sentences[told];
+  const selectedTold = told ?? (matched >= 0 ? matched : null);
+  const featured = selectedTold === null ? undefined : sentences[selectedTold];
 
   const backTo = listed
     ? meetingPath(tenantId, entryId)
@@ -122,14 +150,15 @@ export function MeetingStoryPage() {
               >
                 <p className="text-sm text-foreground">{sentence}</p>
                 <Button
-                  aria-pressed={told === index}
+                  aria-pressed={selectedTold === index}
                   className="mt-3"
                   onClick={() => {
+                    if (activeScopeRef.current !== scopeKey) return;
                     setTold(index);
                     toldPart.choose(sentence);
                   }}
                   size="compact"
-                  tone={told === index ? "primary" : "secondary"}
+                  tone={selectedTold === index ? "primary" : "secondary"}
                   type="button"
                 >
                   {t(m.thisIsPartIWouldTell)}

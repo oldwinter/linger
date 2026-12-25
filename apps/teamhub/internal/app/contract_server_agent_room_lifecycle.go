@@ -35,7 +35,7 @@ type agentRoomReadAuthorizer interface {
 type agentRoomLifecycleService interface {
 	agentRoomReadAuthorizer
 	UpdateRoom(ctx context.Context, accountID, roomID string, request httpapi.RoomUpdateRequest) (httpapi.Room, error)
-	SetRoomArchive(ctx context.Context, accountID, roomID string, archived bool) (httpapi.Room, error)
+	SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error)
 	PreflightDeleteRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	DeleteRoom(ctx context.Context, accountID, roomID string) error
 }
@@ -222,7 +222,7 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 	if _, err := verifyAgentRoomInTenant(c.Request.Context(), svc, auth.SponsorAccountID, auth.TenantID, roomID); a.writeAgentRoomLifecycleError(c, "verify agent room tenant", err) {
 		return
 	}
-	room, err := svc.SetRoomArchive(c.Request.Context(), auth.SponsorAccountID, roomID, *req.Archived)
+	room, err := svc.SetRoomArchive(c.Request.Context(), auth.SponsorAccountID, roomID, *req.Archived, false)
 	if a.writeAgentRoomLifecycleError(c, "update agent room archive", err) {
 		return
 	}

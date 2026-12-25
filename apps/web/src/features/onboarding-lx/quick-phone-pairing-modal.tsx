@@ -7,7 +7,14 @@ import {
   SmartPhone01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   desktopOnboardingLx,
@@ -16,6 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
   approvePairedPhone,
@@ -39,6 +47,14 @@ type QuickPairMode = "lan" | "relay" | "pin";
 
 const RELAY_POLL_INTERVAL_MS = 2_000;
 const QR_DISPLAY_PX = 224;
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
 
 function splitSixDigitCode(raw: string): string {
   const digits = raw.replace(/\s+/gu, "");
@@ -86,12 +102,23 @@ export function OnboardingLxQuickPhonePairingModal() {
   const [knownRelayIds, setKnownRelayIds] =
     useState<ReadonlySet<string> | null>(null);
 
+  const modalRef = useRef<HTMLElement>(null);
+  const tabRefs = useRef<
+    Partial<Record<QuickPairMode, HTMLButtonElement | null>>
+  >({});
   const milestoneMarkedRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
 
-  // Sync live Desktop quick-pairing push updates from OnboardingLxProvider.
+  // Sync live Desktop quick-pairing push updates from OnboardingLxProvider,
+  // avoiding a stale initial idle snapshot overwriting an active pairing result.
+  const pushedDesktopQuick = onboarding.desktopState?.quickPhonePairing;
   const liveDesktopQuick =
-    onboarding.desktopState?.quickPhonePairing ?? desktopQuickState;
+    pushedDesktopQuick &&
+    (pushedDesktopQuick.pairing ||
+      pushedDesktopQuick.status === "paired" ||
+      pushedDesktopQuick.status === "error")
+      ? pushedDesktopQuick
+      : (desktopQuickState ?? pushedDesktopQuick ?? null);
 
   // Start temporary Desktop pairing channel on mount; stop cleanly on unmount.
   useEffect(() => {
@@ -232,14 +259,146 @@ export function OnboardingLxQuickPhonePairingModal() {
     return () => window.clearInterval(timer);
   }, [hasCountdown]);
 
-  // Clean up copied feedback timer & bind Escape key.
-  useEffect(() => {
+  // Isolate background DOM outside the portaled <dialog> and focus inside modal.
+  useLayoutEffect(() => {
+    const modalEl = modalRef.current;
+    if (!modalEl) return;
+
+    const dialogEl = modalEl.closest("dialog");
+    const isolatedNodes: Array<{
+      readonly el: HTMLElement;
+      readonly prevAriaHidden: string | null;
+      readonly prevInertAttr: string | null;
+      readonly prevInertProp: boolean;
+    }> = [];
+    for (const child of Array.from(document.body.children)) {
+      if (
+        !(child instanceof HTMLElement) ||
+        child === dialogEl ||
+        child.contains(modalEl)
+      ) {
+        continue;
+      }
+      isolatedNodes.push({
+        el: child,
+        prevAriaHidden: child.getAttribute("aria-hidden"),
+        prevInertAttr: child.getAttribute("inert"),
+        prevInertProp: Boolean(child.inert),
+      });
+      child.setAttribute("aria-hidden", "true");
+      child.setAttribute("inert", "");
+      child.inert = true;
+    }
+
+    if (!modalEl.contains(document.activeElement)) {
+      const firstFocusable =
+        modalEl.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (firstFocusable ?? modalEl).focus({ preventScroll: true });
+    }
+
     return () => {
+      for (const record of isolatedNodes) {
+        if (record.prevAriaHidden === null) {
+          record.el.removeAttribute("aria-hidden");
+        } else {
+          record.el.setAttribute("aria-hidden", record.prevAriaHidden);
+        }
+        if (record.prevInertAttr === null) {
+          record.el.removeAttribute("inert");
+        } else {
+          record.el.setAttribute("inert", record.prevInertAttr);
+        }
+        record.el.inert = record.prevInertProp;
+      }
+    };
+  }, []);
+
+  // Clean up copied feedback timer and handle Tab focus trap & Escape close.
+  const { closePhonePairing } = onboarding;
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closePhonePairing();
+        return;
+      }
+      if (event.key === "Tab") {
+        const modalEl = modalRef.current;
+        if (!modalEl) return;
+        const focusables = Array.from(
+          modalEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter(
+          (el) =>
+            !el.closest("[inert]") && el.getAttribute("aria-hidden") !== "true",
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          modalEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !modalEl.contains(active) || active === modalEl) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
       }
     };
-  }, []);
+  }, [closePhonePairing]);
+
+  const enabledTabs = useMemo<QuickPairMode[]>(() => {
+    const tabs: QuickPairMode[] = [];
+    if (hasDesktopQuickPair) tabs.push("lan");
+    tabs.push("relay");
+    if (hasDesktopQuickPair && lanPairing) tabs.push("pin");
+    return tabs;
+  }, [hasDesktopQuickPair, lanPairing]);
+
+  function handleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    mode: QuickPairMode,
+  ) {
+    if (enabledTabs.length <= 1) return;
+    const currentIndex = enabledTabs.indexOf(mode);
+    if (currentIndex === -1) return;
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % enabledTabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + enabledTabs.length) % enabledTabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = enabledTabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    const nextMode = enabledTabs[nextIndex];
+    if (!nextMode) return;
+    event.preventDefault();
+    setManualMode(nextMode);
+    tabRefs.current[nextMode]?.focus();
+  }
 
   const approveMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
@@ -341,24 +500,18 @@ export function OnboardingLxQuickPhonePairingModal() {
         : undefined;
 
   return (
-    <div
-      className="olx-backdrop"
-      data-testid="onboarding-lx-phone-pairing-backdrop"
+    <ModalDialog
+      ariaLabel={t(m.quickPairTitle)}
+      className="olx-modal-dialog"
+      closeOnBackdrop
+      onClose={onboarding.closePhonePairing}
     >
-      <button
-        aria-label={t(m.quickPairClose)}
-        className="fixed inset-0 cursor-default bg-transparent"
-        data-voice-close=""
-        onClick={onboarding.closePhonePairing}
-        tabIndex={-1}
-        type="button"
-      />
       <section
         aria-labelledby="olx-quick-pair-title"
-        aria-modal="true"
-        className="olx-modal olx-pair-modal z-10"
+        className="olx-modal olx-pair-modal z-10 focus:outline-none"
         data-testid="onboarding-lx-phone-pairing-modal"
-        role="dialog"
+        ref={modalRef}
+        tabIndex={-1}
       >
         <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -637,7 +790,12 @@ export function OnboardingLxQuickPhonePairingModal() {
                     )}
                     data-testid="quick-pair-mode-lan"
                     onClick={() => setManualMode("lan")}
+                    onKeyDown={(event) => handleTabKeyDown(event, "lan")}
+                    ref={(node) => {
+                      tabRefs.current.lan = node;
+                    }}
                     role="tab"
+                    tabIndex={effectiveMode === "lan" ? 0 : -1}
                     type="button"
                   >
                     <span>{t(m.quickPairModeLan)}</span>
@@ -654,7 +812,12 @@ export function OnboardingLxQuickPhonePairingModal() {
                   )}
                   data-testid="quick-pair-mode-relay"
                   onClick={() => setManualMode("relay")}
+                  onKeyDown={(event) => handleTabKeyDown(event, "relay")}
+                  ref={(node) => {
+                    tabRefs.current.relay = node;
+                  }}
                   role="tab"
+                  tabIndex={effectiveMode === "relay" ? 0 : -1}
                   type="button"
                 >
                   <span>{t(m.quickPairModeRelay)}</span>
@@ -669,7 +832,12 @@ export function OnboardingLxQuickPhonePairingModal() {
                     data-testid="quick-pair-mode-pin"
                     disabled={!lanPairing}
                     onClick={() => setManualMode("pin")}
+                    onKeyDown={(event) => handleTabKeyDown(event, "pin")}
+                    ref={(node) => {
+                      tabRefs.current.pin = node;
+                    }}
                     role="tab"
+                    tabIndex={effectiveMode === "pin" ? 0 : -1}
                     type="button"
                   >
                     <span>{t(m.quickPairModePin)}</span>
@@ -709,7 +877,7 @@ export function OnboardingLxQuickPhonePairingModal() {
           </Button>
         </footer>
       </section>
-    </div>
+    </ModalDialog>
   );
 }
 

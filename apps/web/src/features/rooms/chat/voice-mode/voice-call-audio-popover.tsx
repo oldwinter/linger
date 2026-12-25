@@ -149,7 +149,6 @@ export function VoiceCallAudioPopover({
           buttonClassName,
         )}
         data-testid="voice-call-audio-settings-trigger"
-        data-voice-risk="never"
         onClick={(event) => {
           event.stopPropagation();
           setOpen((prev) => !prev);

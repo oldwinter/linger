@@ -68,14 +68,23 @@ describe(
       await expect(drawer.getByRole("heading", title)).toBeVisible();
 
       const commentText = `Real DB comment ${Date.now()}`;
-      await drawer.getByLabel("Add a comment").fill(commentText);
+      const commentInput = drawer.getByLabel("Add a comment");
+      const publishedComment = drawer
+        .getByRole("region", "Comments")
+        .getByRole("list")
+        .getByText(commentText, { exact: true });
+      await commentInput.fill(commentText);
       await drawer.getByRole("button", "Comment").tap();
-      await expect(drawer.getByText(commentText)).toBeVisible();
+      await expect(commentInput).toHaveValue("");
+      await expect(drawer.getByRole("alert")).toHaveCount(0);
+      await expect(publishedComment).toHaveCount(1);
+      await expect(publishedComment).toBeVisible();
 
       await browser.reload();
       await expect(drawer).toBeVisible();
       await expect(drawer.getByRole("heading", title)).toBeVisible();
-      await expect(drawer.getByText(commentText)).toBeVisible();
+      await expect(publishedComment).toHaveCount(1);
+      await expect(publishedComment).toBeVisible();
     });
 
     test("persists Pocket Notes to real TeamHub across reload", async ({

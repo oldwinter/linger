@@ -176,7 +176,7 @@ export function StorageOverviewHeader({
             <button
               aria-pressed={mode === "simple"}
               className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors",
+                "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 mode === "simple"
                   ? "bg-app-surface text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -190,7 +190,7 @@ export function StorageOverviewHeader({
             <button
               aria-pressed={mode === "expert"}
               className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors",
+                "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 mode === "expert"
                   ? "bg-app-surface text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -309,7 +309,7 @@ export function StorageOverviewHeader({
         aria-label={t(m.breakdownBarAria)}
         className="mt-3 flex h-[5px] w-full overflow-hidden rounded-full bg-muted/65"
         data-testid="storage-segmented-bar"
-        role="img"
+        role={nonZeroBarSegments.length > 0 ? "group" : "img"}
       >
         {nonZeroBarSegments.map((seg) => {
           const widthPct = Math.min(
@@ -324,8 +324,9 @@ export function StorageOverviewHeader({
                 size: formatStorageBytes(seg.bytes),
                 pct: sharePct,
               })}
+              aria-pressed={selectedSegmentId === seg.id}
               className={cn(
-                "h-full min-w-[4px] cursor-pointer transition-opacity first:rounded-l-full last:rounded-r-full",
+                "h-full min-w-[4px] cursor-pointer transition-opacity first:rounded-l-full last:rounded-r-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 seg.colorClass,
                 selectedSegmentId && selectedSegmentId !== seg.id
                   ? "opacity-45"
@@ -353,8 +354,9 @@ export function StorageOverviewHeader({
           return (
             <div className="min-w-0" key={seg.id}>
               <button
+                aria-pressed={isSelected}
                 className={cn(
-                  "group flex w-full flex-col items-start rounded-md px-1 py-0.5 text-left transition-colors hover:bg-muted/50",
+                  "group flex w-full flex-col items-start rounded-md px-1 py-0.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   isSelected && "bg-muted/70",
                 )}
                 data-testid={`storage-legend-${seg.id}`}

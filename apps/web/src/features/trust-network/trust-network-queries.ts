@@ -139,9 +139,11 @@ export function trustInvitesQueryOptions(
 export function trustPeersQueryOptions(
   client: TeamHubClient,
   tenantId: string,
+  accountId?: string,
 ) {
+  const key = trustNetworkQueryKeys.peers(tenantId);
   return queryOptions({
-    queryKey: trustNetworkQueryKeys.peers(tenantId),
+    queryKey: accountId ? ([...key, accountId] as const) : key,
     queryFn: async ({ signal }): Promise<TrustPeerListResponse> => {
       const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/peers", {
@@ -160,13 +162,18 @@ export function trustPeersQueryOptions(
 export function trustExchangesQueryOptions(
   client: TeamHubClient,
   tenantId: string,
+  accountId?: string,
 ) {
+  const key = trustNetworkQueryKeys.exchanges(tenantId);
   return queryOptions({
-    queryKey: trustNetworkQueryKeys.exchanges(tenantId),
+    queryKey: accountId ? ([...key, accountId] as const) : key,
     queryFn: async ({ signal }): Promise<TrustExchangeListResponse> => {
       const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/trust-network/exchanges", {
-          params: { path: { tenantId } },
+          params: {
+            path: { tenantId },
+            query: accountId ? { status: "pending_owner_approval" } : undefined,
+          },
           signal,
         }),
       );
@@ -263,6 +270,7 @@ export function useTrustNetworkMutations(
   });
 
   const redeemInvite = useMutation({
+    networkMode: "always",
     mutationFn: (body: RedeemTrustInviteRequest) =>
       teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/trust-network/invites/redeem", {

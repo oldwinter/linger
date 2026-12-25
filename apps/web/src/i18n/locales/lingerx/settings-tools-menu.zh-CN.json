@@ -26,6 +26,8 @@
     "toolUiWidgetsDescription": "管理活面板、置顶卡片、桌面灵动岛及预览阶段界面组件能力。",
     "toolConnectors": "连接器与 Webhook",
     "toolConnectorsDescription": "管理第三方 OAuth 应用集成、Google 直连 OAuth、服务商密钥与入站 Webhook。",
+    "toolCliTools": "通用命令行工具",
+    "toolCliToolsDescription": "在这台电脑安装一次，所有助手都能直接使用，无需逐个配置。",
     "toolCredentialVault": "凭据金库",
     "toolCredentialVaultDescription": "在本机系统钥匙串中加密保存登录凭据，供工具安全使用。",
     "toolDeepSeekExtensions": "DeepSeek 扩展能力",
@@ -195,6 +197,9 @@
     "connectorsModuleDisabledDescription": "开启「外部连接器」核心模块后，即可管理第三方 OAuth 应用、Google 直连 OAuth、API 密钥与入站 Webhook。",
     "connectorsModuleEnableAction": "开启外部连接器",
     "connectorsModuleManageAction": "打开核心模块",
+    "connectorsCliToolsCrossLinkTitle": "想让所有助手直接使用 GitHub / Linear 原生命令？",
+    "connectorsCliToolsCrossLinkDescription": "在这台电脑安装一次通用命令行工具，所有助手都能直接调用，无需逐个配置。",
+    "connectorsCliToolsCrossLinkAction": "通用命令行工具",
     "credentialVaultWebNoteTitle": "仅桌面端可用",
     "credentialVaultWebNoteDescription": "本地凭据金库依托 LingerX 桌面端将加密凭据保存在本机系统钥匙串中，请在桌面端内添加或管理凭据条目。"
   }

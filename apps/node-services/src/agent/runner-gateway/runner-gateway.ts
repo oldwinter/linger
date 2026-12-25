@@ -1167,6 +1167,18 @@ export class RunnerGateway
     );
   }
 
+  /** Whether the connected Computer supports streamed model deltas on model_invoke. */
+  supportsModelInvokeDelta(computerId: string): boolean {
+    const connection = this.#connections.getConnection(computerId);
+    return Boolean(
+      connection &&
+      this.#connections.supportsModelInvokeDelta(
+        computerId,
+        connection.connectionEpoch,
+      ),
+    );
+  }
+
   /**
    * Runs one model call on the Computer's signed-in Runtime once the model
    * queue admits it. It takes no Operation slot. Throws

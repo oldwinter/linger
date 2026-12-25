@@ -69,6 +69,7 @@ export type ServiceFeature =
   | "antigravity_history"
   | "antigravity_usage_provider"
   | "herdr_core_status_kind"
+  | "herdr_core_phone_alert_gate"
   | "herdr_core_viewer_v1"
   | "pi_usage_provider"
   | "byor_usage_provider"
@@ -115,6 +116,7 @@ export type ServiceFeature =
   | "compaction_token_details"
   | "dsh_runtime"
   | "model_response_telemetry"
+  | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
   | "system_telemetry_pinned_source";
@@ -437,6 +439,10 @@ export type LocalAiControlAction =
   | "hardware_accel_set"
   | "dsh_settings_get"
   | "dsh_settings_set"
+  | "cli_tools_status"
+  | "cli_tools_start_job"
+  | "cli_tools_get_job"
+  | "cli_tools_cancel_job"
   | "dsh_extensions_list"
   | "dsh_extensions_set_enabled"
   | "dsh_extensions_install"
@@ -453,6 +459,7 @@ export type LocalAiControlAction =
   | "local_health_run_checkup"
   | "local_health_prepare_apply"
   | "local_health_apply_daemon"
+  | "pi_compaction_threshold"
   | "local_health_finalize_snapshot"
   | "local_health_rollback_daemon"
   | "local_health_dismiss"
@@ -3021,6 +3028,10 @@ export interface RunnerHeartbeat {
   host_ram_available_bytes?: number;
   host_memory_pressure_policy?: HostMemoryPressurePolicy;
   /**
+   * Curated CLI tools control is available after runner.welcome advertises cli_tools.
+   */
+  cli_tools_supported?: boolean;
+  /**
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
@@ -3086,6 +3097,10 @@ export interface RunnerRuntimeDiagnostics {
    */
   agent_runners?: AgentRunnerSnapshot[];
   /**
+   * Curated CLI tools control is available after runner.welcome advertises cli_tools.
+   */
+  cli_tools_supported?: boolean;
+  /**
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
@@ -3149,6 +3164,10 @@ export interface HerdrCoreEvent {
    * The last lines of the terminal, with obvious secrets redacted.
    */
   tail?: string;
+  /**
+   * Optional flag set by the Local Computer's PhoneAlertGate when mobile push delivery should be suppressed while still syncing TeamHub state and Needs-You Inbox. Sent only when runner.welcome service_features names herdr_core_phone_alert_gate.
+   */
+  suppress_phone_push?: boolean;
 }
 export interface HerdrCoreTerminalStatus {
   state: "idle" | "working" | "done" | "blocked" | "error";

@@ -118,7 +118,7 @@ function SharedHistory({ token }: { token: string }) {
     return () => window.clearTimeout(timer);
   }, [current, nextMessage, query.hasNextPage, t, watching]);
   return (
-    <main className="min-h-dvh bg-app-surface text-app-body">
+    <main className="min-h-dvh bg-app-canvas text-app-body">
       <header className="px-6 py-5">
         <div className="mx-auto max-w-3xl">
           <h1 className="text-lg">

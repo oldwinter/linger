@@ -745,13 +745,13 @@ export function AboutSettingsPage() {
       <SettingsPageHeading description={t(m.description)} title={t(m.title)} />
 
       {/* Version & Live Update Hero */}
-      <section className="rounded-2xl border border-border bg-background p-6">
+      <section className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline">
         <div className="flex flex-col gap-4">
           <div className="flex min-w-0 items-start gap-3.5">
             <img
               alt=""
               aria-hidden="true"
-              className="size-11 shrink-0 rounded-xl border border-border/60 bg-card p-1.5"
+              className="size-11 shrink-0 rounded-xl border border-border/60 bg-app-surface-soft p-1.5"
               src="/favicon.svg"
             />
             <div className="min-w-0">
@@ -1265,7 +1265,7 @@ export function AboutSettingsPage() {
       {hasFullDesktopAbout && aboutInfo ? (
         <section
           aria-labelledby={updatesHeadingId}
-          className="rounded-2xl border border-border bg-background p-6"
+          className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
         >
           <h2
             className="text-sm font-medium text-foreground"
@@ -1593,7 +1593,7 @@ export function AboutSettingsPage() {
       {/* Diagnostics & Troubleshooting */}
       <section
         aria-labelledby={diagnosticsHeadingId}
-        className="rounded-2xl border border-border bg-background p-6"
+        className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
       >
         <div className="flex flex-col gap-1">
           <h2
@@ -1805,7 +1805,7 @@ export function AboutSettingsPage() {
       {/* Project & Links */}
       <section
         aria-labelledby={linksHeadingId}
-        className="rounded-2xl border border-border bg-background p-6"
+        className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
       >
         <h2 className="text-sm font-medium text-foreground" id={linksHeadingId}>
           {t(m.linksHeading)}

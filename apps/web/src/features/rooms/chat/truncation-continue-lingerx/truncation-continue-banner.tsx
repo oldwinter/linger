@@ -136,6 +136,7 @@ export function TruncationContinueBanner({
           }
           className="shrink-0"
           data-testid="truncation-continue-button"
+          data-voice-risk="never"
           disabled={buttonDisabled}
           loading={isSending}
           onClick={handleContinue}

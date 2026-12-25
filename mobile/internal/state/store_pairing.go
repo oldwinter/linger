@@ -101,7 +101,6 @@ func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTT
 		HostPublicKey:  payload.HostKey,
 		RelayHostID:    relayHostID,
 		PreferredRoute: config.RoutePreferenceAuto,
-		PushServiceURL: derivePushServiceURL(payload.RelayURL),
 		TLS:            payload.TLS,
 		TLSFingerprint: firstNonEmpty(payload.TLSFingerprint, pairResp.TLSFingerprint),
 		AllowPlainHTTP: !payload.TLS && allowPlainHTTP,
@@ -335,7 +334,14 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 		}
 		return s.cfg.SaveSecret(profile.ID, secret)
 	})
-	s.mu.Unlock()
+	// Retire the old session before publishing a new pairing for its ID.
+	// SavePairing can replace the profile even if the credential write fails.
+	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
+		s.disconnectLocked() // consumes s.mu
+	} else {
+		s.mu.Unlock()
+	}
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
@@ -392,15 +398,16 @@ func (s *AppStore) bestEffortRemoteUnpairInactive(ctx context.Context, host conf
 			return
 		}
 		client, err := api.NewClient(api.ClientConfig{
-			RelayURL:        host.RelayURL,
-			RelayURLs:       host.RelayURLs,
-			RelaySPKIPins:   host.RelaySPKIPins,
-			LANNoiseURLs:    host.LANNoiseURLs,
-			HostPublicKey:   host.HostPublicKey,
-			PhonePrivateKey: noisePriv,
-			PreferredRoute:  host.EffectivePreferredRoute(),
-			Mode:            api.AuthModeRelay,
-			Timeout:         3 * time.Second,
+			RelayURL:              host.ManualRelayURL,
+			RelayURLs:             host.EffectiveRelayURLs(),
+			RelaySPKIPins:         host.RelaySPKIPins,
+			RelayStaticPublicKeys: host.RelayStaticPublicKeys,
+			LANNoiseURLs:          host.LANNoiseURLs,
+			HostPublicKey:         host.HostPublicKey,
+			PhonePrivateKey:       noisePriv,
+			PreferredRoute:        host.EffectivePreferredRoute(),
+			Mode:                  api.AuthModeRelay,
+			Timeout:               3 * time.Second,
 		})
 		if err != nil {
 			return

@@ -1,3 +1,4 @@
+import { GlanceLink } from "../glance-preview-lingerx";
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -7,6 +8,7 @@ import {
   File01Icon,
   FileCodeIcon,
   Tick02Icon,
+  TextQuoteIcon,
 } from "@hugeicons/core-free-icons";
 import {
   createContext,
@@ -30,6 +32,8 @@ import ReactMarkdown, {
 import "./message-markdown.css";
 
 import { Icon } from "@/components/ui/icon";
+import type { RoomBlockQuote } from "../room-drafts";
+import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -37,6 +41,7 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
   TeamHubActorRef,
+  TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
@@ -63,6 +68,10 @@ import type { CodeToken } from "./code-block-highlight";
 import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
 import { LazyMathMarkdown } from "./chat-ux-lingerx/math-markdown-lazy";
 import { getBaseRemarkParsePlugins } from "./chat-ux-lingerx/math-markdown-parse-plugins";
+import { useCodeBlockWrap } from "./code-table-ux-lingerx/code-wrap-preference";
+import { CodeWrapToggle } from "./code-table-ux-lingerx/code-wrap-toggle";
+import { pickSafeTableCellStyle } from "./code-table-ux-lingerx/table-cell-align";
+import { TableCopyToolbar } from "./code-table-ux-lingerx/table-copy-toolbar";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),
@@ -130,6 +139,8 @@ export interface MessageSkillReference {
 }
 
 interface MessageMarkdownProps {
+  streaming?: boolean;
+  quoteSourceStart?: number;
   variant?: "activity-thought" | "activity-output";
   readOnlyReferences?: boolean;
   authorKind: "agent" | "human";
@@ -216,6 +227,8 @@ export function MessageMarkdown({
 }
 
 const MemoizedMarkdownContent = memo(function MarkdownContent({
+  streaming,
+  quoteSourceStart,
   authorKind,
   body,
   segments,
@@ -280,7 +293,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     });
   }
   // Link targets change with the content; a new value only re-renders links.
-  const links = { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl };
+  const source = useContext(BlockQuoteSource);
 
   const cites: string[] = [];
   const renderedMarkdown =
@@ -292,6 +305,16 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
         })
       : markdownBody;
   const vaultCites = cites.join("\n");
+  const links = {
+    authorKind,
+    mentionsByUrl,
+    documentsByUrl,
+    skillsByUrl,
+    quote:
+      source && authorKind === "agent" && !streaming
+        ? mapQuoteLines(source, body, renderedMarkdown, quoteSourceStart)
+        : undefined,
+  };
 
   const allowedElements =
     authorKind === "agent" ? agentElements : humanElements;
@@ -357,7 +380,17 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   );
 });
 
+interface QuoteSource {
+  sourceStart?: number;
+  body: string;
+  message: TeamHubMessage;
+  stage: (quote: RoomBlockQuote) => void;
+}
+
+export const BlockQuoteSource = createContext<QuoteSource | null>(null);
+
 const MarkdownLinksContext = createContext<{
+  quote?: ReturnType<typeof mapQuoteLines>;
   authorKind: "agent" | "human";
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
@@ -400,28 +433,135 @@ const markdownComponents: Components = {
   p({ children }) {
     return <p>{children}</p>;
   },
-  pre({ children }) {
-    return <MarkdownCodeBlock>{children}</MarkdownCodeBlock>;
-  },
-  table({ children }) {
+  pre({ children, node }) {
     return (
-      <div className="tiptap-table-scroll-wrapper">
-        <div className="tiptap-table-scroll-viewport">
-          <table>{children}</table>
-        </div>
-      </div>
+      <MarkdownCodeBlock position={node?.position}>
+        {children}
+      </MarkdownCodeBlock>
     );
   },
-  td({ children }) {
-    return <td>{children}</td>;
+  table({ children, node }) {
+    return <MarkdownTable position={node?.position}>{children}</MarkdownTable>;
   },
-  th({ children }) {
-    return <th>{children}</th>;
+  td({ children, style }) {
+    return <td style={pickSafeTableCellStyle(style)}>{children}</td>;
+  },
+  th({ children, style }) {
+    return <th style={pickSafeTableCellStyle(style)}>{children}</th>;
   },
   ul({ children }) {
     return <ul>{children}</ul>;
   },
 };
+
+interface QuotePosition {
+  start: { line: number };
+  end: { line: number };
+}
+
+// Inline tokens, heading spacing and Vault citations change columns but never
+// add lines. Map whole lines to their original offsets before those rewrites.
+// Concise cards normalize CRLF and may start partway through a text run.
+function mapQuoteLines(
+  source: QuoteSource,
+  body: string,
+  rendered: string,
+  relativeStart = 0,
+) {
+  const base = (source.sourceStart ?? 0) + relativeStart;
+  const starts = [base];
+  const lines = body.split(/\r\n?|\n/);
+  const original = source.body.slice(relativeStart);
+  for (const match of original.matchAll(/\r\n?|\n/g)) {
+    if (starts.length === lines.length) break;
+    starts.push(base + match.index + match[0].length);
+  }
+  // Structured segments may retain the trailing newline trimmed for display.
+  const aligned =
+    rendered.trimEnd().split(/\r\n?|\n/).length === lines.length &&
+    source.message.raw_message.startsWith(source.body, source.sourceStart ?? 0);
+  return {
+    stage: source.stage,
+    resolve(position: QuotePosition) {
+      const index = position.start.line - 1;
+      const start = starts[index];
+      if (start === undefined) return;
+      const block = sourceBlock(source.message, start);
+      if (!block) return;
+      const exact =
+        aligned &&
+        position.end.line <= lines.length &&
+        lines.slice(index, position.end.line).join("\n").trimEnd() ===
+          block.markdown.replace(/\r\n?/g, "\n").trimEnd();
+      return { block, exact };
+    },
+  };
+}
+
+function MarkdownTable({
+  children,
+  position,
+}: {
+  children?: ReactNode;
+  position?: QuotePosition;
+}) {
+  const tableRef = useRef<HTMLTableElement>(null);
+  const { quote } = useContext(MarkdownLinksContext);
+  const hasQuoteAction = Boolean(
+    quote && position && quote.resolve(position)?.block.kind === "table",
+  );
+  return (
+    <div className="tiptap-table-scroll-wrapper group/table relative">
+      <BlockQuoteButton kind="table" position={position} />
+      <TableCopyToolbar hasQuoteAction={hasQuoteAction} tableRef={tableRef} />
+      <div
+        className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
+      >
+        <table ref={tableRef}>{children}</table>
+      </div>
+    </div>
+  );
+}
+
+function BlockQuoteButton({
+  kind,
+  position,
+}: {
+  kind: RoomBlockQuote["kind"];
+  position?: QuotePosition;
+}) {
+  const { quote } = useContext(MarkdownLinksContext);
+  const t = useT();
+  if (!quote || !position) return null;
+  const resolved = quote.resolve(position);
+  if (!resolved || resolved.block.kind !== kind) return null;
+  const { block, exact } = resolved;
+  const quoteActionLabel = t(
+    kind === "table"
+      ? chatMessages.quoteTable
+      : kind === "diagram"
+        ? chatMessages.quoteDiagram
+        : chatMessages.quoteCode,
+  );
+  const quoteDisabledReason = t(chatMessages.quoteUnmapped);
+  return (
+    <button
+      type="button"
+      className="message-code-action-btn message-quote-block"
+      data-voice-risk="confirm"
+      aria-label={quoteActionLabel}
+      aria-disabled={!exact}
+      disabled={!exact}
+      aria-description={!exact ? quoteDisabledReason : undefined}
+      title={exact ? quoteActionLabel : quoteDisabledReason}
+      onClick={() => {
+        if (exact) quote.stage(block);
+      }}
+    >
+      <Icon icon={TextQuoteIcon} size={15} />
+    </button>
+  );
+}
 
 function MarkdownLink({
   children,
@@ -549,10 +689,18 @@ function MarkdownLink({
     }
   }
   if (authorKind === "agent" && isLocalFileReference(href)) {
-    return <span>{children}</span>;
+    return (
+      <GlanceLink local href={href}>
+        {children}
+      </GlanceLink>
+    );
   }
 
-  return <MarkdownExternalLink href={href}>{children}</MarkdownExternalLink>;
+  return (
+    <GlanceLink href={href} local={isLocalFileReference(href)}>
+      <MarkdownExternalLink href={href}>{children}</MarkdownExternalLink>
+    </GlanceLink>
+  );
 }
 
 interface ExternalLinkMenuState {
@@ -1022,7 +1170,13 @@ function CodeDownloadButton({
  * A fenced code block with language badge, line count, dynamic syntax
  * highlighting, long-block collapse (> 24 lines), and lazy inline Mermaid.
  */
-function MarkdownCodeBlock({ children }: { children: ReactNode }) {
+function MarkdownCodeBlock({
+  children,
+  position,
+}: {
+  children: ReactNode;
+  position?: QuotePosition;
+}) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
@@ -1030,6 +1184,7 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
   );
   const [expanded, setExpanded] = useState(false);
   const [tokens, setTokens] = useState<readonly CodeToken[] | null>(null);
+  const { isWrapped, toggleWrap } = useCodeBlockWrap();
   const t = useT();
   const copied = copyState === "copied";
   const copyFailed = copyState === "failed";
@@ -1059,6 +1214,12 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
     [collapsed, lines, normalizedCode],
   );
   const isMermaid = language === "mermaid";
+  const quoteAction = (
+    <BlockQuoteButton
+      kind={isMermaid ? "diagram" : "code"}
+      position={position}
+    />
+  );
   const canHighlight = Boolean(
     !isMermaid && language && HIGHLIGHT_LANGUAGE_PATTERN.test(language),
   );
@@ -1113,15 +1274,16 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
       data-language={language}
     >
       <div className="message-code-header">
-        <div className="message-code-meta">
-          <span className="message-code-lang">
+        <div className="message-code-meta overflow-hidden whitespace-nowrap">
+          <span className="message-code-lang truncate">
             {language ?? t(chatMessages.codeBlockDefaultLabel)}
           </span>
-          <span className="message-code-lines">
+          <span className="message-code-lines shrink-0">
             {t(chatMessages.codeLineCount, { count: lineCount })}
           </span>
         </div>
         <div className="message-code-actions">
+          {quoteAction}
           {collapsible ? (
             <button
               aria-expanded={expanded}
@@ -1143,6 +1305,13 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
             </button>
           ) : null}
           {!isMermaid && (
+            <CodeWrapToggle
+              collapsible={collapsible}
+              onToggle={toggleWrap}
+              wrapped={isWrapped}
+            />
+          )}
+          {!isMermaid && (
             <CodeDownloadButton code={normalizedCode} language={language} />
           )}
           {copyFailed ? (
@@ -1163,8 +1332,52 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
         </div>
       </div>
       <div className="message-code-body">
-        <pre ref={preRef}>
-          <code className={codeClassName}>
+        <pre
+          className={
+            isWrapped
+              ? "whitespace-pre-wrap break-words"
+              : "whitespace-pre break-normal overflow-x-auto"
+          }
+          data-code-wrap={isWrapped ? "true" : "false"}
+          ref={preRef}
+          style={
+            isWrapped
+              ? {
+                  overflowWrap: "anywhere",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }
+              : {
+                  overflowWrap: "normal",
+                  whiteSpace: "pre",
+                  wordBreak: "normal",
+                }
+          }
+        >
+          <code
+            className={[
+              codeClassName,
+              isWrapped
+                ? "whitespace-pre-wrap break-words"
+                : "whitespace-pre break-normal",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            data-code-wrap={isWrapped ? "true" : "false"}
+            style={
+              isWrapped
+                ? {
+                    overflowWrap: "anywhere",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                  }
+                : {
+                    overflowWrap: "normal",
+                    whiteSpace: "pre",
+                    wordBreak: "normal",
+                  }
+            }
+          >
             {tokens
               ? tokens.map((token, index) =>
                   token.kind === "plain" ? (
@@ -1198,6 +1411,7 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
     return (
       <Suspense fallback={codeBlockElement}>
         <InlineMermaidBlock
+          quoteAction={quoteAction}
           code={normalizedCode}
           copied={copied}
           copyLabel={copyLabel}

@@ -16,6 +16,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { searchMessages } from "@/features/search/global-search.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
@@ -123,7 +124,7 @@ export function LocalVaultSearchBox({
         </div>
         {result ? (
           <span
-            className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+            className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums"
             data-local-vault-search-latency="true"
           >
             {t(m.searchLatency, {
@@ -244,6 +245,9 @@ export function LocalVaultSearchBox({
                     <div className="flex shrink-0 flex-wrap items-center gap-1">
                       {desktop && hit.is_obsidian_vault ? (
                         <Button
+                          aria-label={t(a11y.openHitInObsidianTarget, {
+                            title: hit.title,
+                          })}
                           className="h-7 px-2 text-[11px]"
                           onClick={() => {
                             void desktop.openInObsidian({
@@ -268,6 +272,12 @@ export function LocalVaultSearchBox({
                       ) : null}
                       {desktop ? (
                         <Button
+                          aria-label={t(
+                            isMacPlatform()
+                              ? a11y.revealHitInFinderTarget
+                              : a11y.revealHitInFolderTarget,
+                            { title: hit.title },
+                          )}
                           className="h-7 px-2 text-[11px]"
                           onClick={() => {
                             void desktop.revealFile({
@@ -288,6 +298,9 @@ export function LocalVaultSearchBox({
                         </Button>
                       ) : (
                         <Button
+                          aria-label={t(a11y.copyHitCitationTarget, {
+                            title: hit.title,
+                          })}
                           className="h-7 px-2 text-[11px]"
                           onClick={() => {
                             void writeClipboardText(

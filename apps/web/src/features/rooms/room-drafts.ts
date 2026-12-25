@@ -39,6 +39,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
   documentContexts: RoomComposerDocumentContext[];
@@ -47,6 +48,14 @@ export interface RoomComposerDraft {
   mentions: TeamHubActorRef[];
   mentionTokens?: Record<string, string>;
   skillReferences: TeamHubMessageSkillReference[];
+}
+
+/** Local draft metadata. Only the quoted Markdown travels with the Message. */
+export interface RoomBlockQuote {
+  kind: "code" | "diagram" | "table";
+  messageId: string;
+  start: number;
+  markdown: string;
 }
 
 /** A sent message the composer can bring back: its text and the references
@@ -130,6 +139,7 @@ export function writeRoomComposerDraft(
       .map(sanitizeDraftContextMessage);
     if (
       !draft.body &&
+      !draft.blockQuote &&
       draft.documentContexts.length === 0 &&
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
@@ -181,9 +191,17 @@ export function hasRoomDrafts(): boolean {
   return draftStorageEntries().length > 0;
 }
 
+const authListeners = new Set<() => void>();
+export function subscribeQueueAuth(listener: () => void) {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
 export const getLocalQueueAuthEpoch = (): number => localQueueAuthEpoch;
 export const bumpLocalQueueAuthEpoch = (): number => {
   localQueueAuthEpoch += 1;
+  for (const listener of authListeners) listener();
   return localQueueAuthEpoch;
 };
 export const registerLocalQueueResetter = (resetter: () => void): void => {
@@ -196,7 +214,7 @@ export const registerLocalQueueResetter = (resetter: () => void): void => {
  * and recovery state when the lazy module is loaded.
  */
 export function clearLocalQueuedPromptsStorage(): void {
-  localQueueAuthEpoch += 1;
+  bumpLocalQueueAuthEpoch();
   removeStorageMatching(
     (key) =>
       key.startsWith(localQueuedPromptsPrefix) ||
@@ -310,7 +328,7 @@ export function draftStorageEntries(): [string, string][] {
     const entries: [string, string][] = [];
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);
-      if (!key?.startsWith(roomComposerDraftPrefix)) continue;
+      if (!key || !isRoomComposerDraftKey(key)) continue;
       const value = storage.getItem(key);
       if (value !== null) entries.push([key, value]);
     }
@@ -423,6 +441,10 @@ export function appendRoomComposerHistory(
   }
 }
 
+export function isRoomComposerDraftKey(key: string) {
+  return key.startsWith(roomComposerDraftPrefix);
+}
+
 function roomComposerDraftKey(scope: RoomDraftScope) {
   return roomScopeKey(roomComposerDraftPrefix, scope);
 }
@@ -449,6 +471,9 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
     }
     const mentionTokens = parseMentionTokens(candidate.mentionTokens);
     return {
+      ...(isBlockQuote(candidate.blockQuote)
+        ? { blockQuote: candidate.blockQuote }
+        : {}),
       ...(Array.isArray(candidate.contextMessages)
         ? {
             contextMessages: candidate.contextMessages
@@ -482,6 +507,22 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
   } catch {
     return emptyComposerDraft();
   }
+}
+
+function isBlockQuote(value: unknown): value is RoomBlockQuote {
+  return (
+    isRecord(value) &&
+    (value.kind === "table" ||
+      value.kind === "diagram" ||
+      value.kind === "code") &&
+    typeof value.messageId === "string" &&
+    !!value.messageId &&
+    typeof value.start === "number" &&
+    Number.isSafeInteger(value.start) &&
+    value.start >= 0 &&
+    typeof value.markdown === "string" &&
+    !!value.markdown
+  );
 }
 
 export function isVoiceDocumentSelection(

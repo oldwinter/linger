@@ -276,7 +276,9 @@ export default function SkillRehearsal({
           {t(m.candidate)}
           <span
             className={
-              draft.length > 8000 ? "text-destructive" : "text-muted-foreground"
+              draft.length > 8000
+                ? "text-destructive tabular-nums"
+                : "text-muted-foreground tabular-nums"
             }
           >
             {t(m.length, { count: draft.length, limit: 8000 })}
@@ -299,7 +301,9 @@ export default function SkillRehearsal({
         <p className="text-muted-foreground">{t(m.change)}</p>
       ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="font-medium">{t(m.cases, { count: cases.length })}</h4>
+        <h4 className="font-medium tabular-nums">
+          {t(m.cases, { count: cases.length })}
+        </h4>
         {editor === null && cases.length < maxCases ? (
           <Button
             size="compact"

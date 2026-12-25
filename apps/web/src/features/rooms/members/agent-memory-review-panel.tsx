@@ -164,6 +164,7 @@ function Comparison({
             </p>
           ) : null}
           <Button
+            data-voice-risk="never"
             size="compact"
             disabled={busy}
             onClick={() => {
@@ -220,6 +221,7 @@ function Comparison({
                   {t(m.cancel)}
                 </Button>
                 <Button
+                  data-voice-risk="never"
                   size="compact"
                   tone="primary"
                   disabled={!canApply || busy}

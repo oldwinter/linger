@@ -2605,6 +2605,9 @@ export interface components {
       /** Format: int64 */
       last_run_at_ms?: number;
       notice_pending: boolean;
+      threshold_percent?: number;
+      threshold_window?: number;
+      post_tokens?: number;
       notice_message_id?: string;
     };
     AgentExecutionContext: {
@@ -3113,6 +3116,11 @@ export interface components {
       room_id?: string;
       /** @description Optional workload classification (for example wiki, memory, compaction, or standalone). */
       workload_kind?: string;
+      /**
+       * @description Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
+       * @enum {string}
+       */
+      compaction_trigger?: "manual" | "auto" | "periodic";
       /** @description Optional compaction receipt identifier used to deduplicate context_compacted Room notices. */
       compact_id?: string;
     };
@@ -3583,6 +3591,8 @@ export interface components {
       };
       /** @description Last lines of the terminal with obvious secrets redacted on the Computer. */
       tail?: string;
+      /** @description Set by the Local Computer PhoneAlertGate to suppress mobile push delivery while preserving TeamHub state sync and Needs-You Inbox updates. */
+      suppress_phone_push?: boolean;
     };
     /**
      * @description Why a Computer reports no model library. TOOL_NOT_INSTALLED: its Computer config names no localmodels tool. TOOL_FAILED: the tool did not answer library status.

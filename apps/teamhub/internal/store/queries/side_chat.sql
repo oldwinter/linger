@@ -592,6 +592,41 @@ WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND deletion_started_at IS NULL
 ORDER BY id ASC;
 
+-- name: ListDetachableGroupSideChatIDs :many
+SELECT id FROM rooms
+WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND side_chat_kind = 'standard' AND NOT quick_ask_ephemeral
+  AND parent_room_id IS NULL AND root_message_id IS NULL
+  AND direct_human_actor_id IS NULL AND direct_agent_actor_id IS NULL
+  AND channel_kind IS NULL
+  AND archived_at IS NULL AND deleted_at IS NULL AND deletion_started_at IS NULL
+ORDER BY id ASC;
+
+-- name: DetachActiveGroupSideChats :many
+UPDATE rooms
+SET side_chat_of_room_id = NULL, owner_human_actor_id = NULL,
+    forked_from_message_id = NULL,
+    reasoning_effort_override = NULL, auto_title = false, updated_at = now()
+WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND side_chat_kind = 'standard' AND NOT quick_ask_ephemeral
+  AND parent_room_id IS NULL AND root_message_id IS NULL
+  AND direct_human_actor_id IS NULL AND direct_agent_actor_id IS NULL
+  AND channel_kind IS NULL
+  AND archived_at IS NULL AND deleted_at IS NULL AND deletion_started_at IS NULL
+  AND id = ANY(sqlc.arg(child_ids)::text[])
+RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,created_at,updated_at,
+          deletion_started_at,deletion_started_by_actor_id,
+          deleted_at,deleted_by_actor_id,
+          direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
+          team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
+          team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
+          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications,
+          channel_kind,channel_human_actor_id,channel_agent_actor_id;
+
 -- name: ListLiveChildSideChatIDsByParentRoom :many
 SELECT id
 FROM rooms

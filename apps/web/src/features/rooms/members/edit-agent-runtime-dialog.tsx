@@ -363,10 +363,11 @@ export function EditAgentRuntimeDialog({
       title={t(agentRuntimeMessages.title)}
       footer={
         <>
-          <Button onClick={onClose} type="button">
+          <Button data-voice-close onClick={onClose} type="button">
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={busy || isPending || loading || unavailable || !canSave}
             form={formId}
             loading={isPending}

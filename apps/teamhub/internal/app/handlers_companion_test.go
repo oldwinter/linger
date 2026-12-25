@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -185,8 +188,77 @@ func TestCompanionHandlersGardenSecret422LocalExportAndOfflineEntitlement(t *tes
 	}
 }
 
+type testMobileRelayStore struct {
+	*mobilerelay.Service
+	enabled bool
+	nodes   []mobilerelay.Node
+	listErr error
+}
+
+func (s *testMobileRelayStore) Enabled(context.Context) (bool, error) { return s.enabled, nil }
+func (s *testMobileRelayStore) SetAllEnabled(_ context.Context, enabled bool) (bool, error) {
+	s.enabled = enabled
+	return enabled, nil
+}
+func (s *testMobileRelayStore) List(context.Context) ([]mobilerelay.Node, error) {
+	return s.nodes, s.listErr
+}
+
+func TestMobileRelayGateWithoutCompanion(t *testing.T) {
+	t.Parallel()
+	a, _ := newTestCompanionApp(t, companionclient.Options{})
+	settings := &testMobileRelayStore{}
+	a.mobileRelays = settings
+	for _, enabled := range []bool{true, false} {
+		body, _ := json.Marshal(map[string]bool{"enabled": enabled})
+		c, rec := companionGinContext(http.MethodPatch, "/v0/mobile/relays", string(body))
+		a.updateMobileRelays(c)
+		var response httpapi.MobileRelayNodeList
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &response) != nil ||
+			response.Enabled == nil || *response.Enabled != enabled || response.LinksOff || response.Items == nil || len(response.Items) != 0 || len(a.mobileGateway.Relays()) != 0 {
+			t.Fatalf("empty deployment response: %d %s", rec.Code, rec.Body)
+		}
+	}
+	// Refuse the old built-in before DNS, store uniqueness or network activity.
+	c, rec := companionGinContext(http.MethodPost, "/v0/mobile/relays", `{"url":"wss://120.26.232.218:7787"}`)
+	a.createMobileRelayNode(c)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_RELAY_URL") {
+		t.Fatalf("retired node creation: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestMobileRelayGateAfterAirGap(t *testing.T) {
+	t.Parallel()
+	blocked := true
+	a, _ := newTestCompanionApp(t, companionclient.Options{ExternalAirGapChecker: func(context.Context, string, string) bool { return blocked }})
+	a.logger = slog.Default()
+	settings := &testMobileRelayStore{}
+	a.mobileRelays = settings
+	for _, name := range []string{"disabled", "list error"} {
+		t.Run(name, func(t *testing.T) {
+			settings.enabled = name == "list error"
+			settings.listErr = errors.New("unavailable")
+			blocked = true
+			a.syncMobileRelays(t.Context())
+			if !a.mobileGateway.IsAirGapped() {
+				t.Fatal("gateway did not enter flight mode")
+			}
+			blocked = false
+			a.syncMobileRelays(t.Context())
+			if a.mobileGateway.IsAirGapped() || len(a.mobileGateway.Relays()) != 0 {
+				t.Fatal("leaving flight mode must clear the global flag while keeping links off")
+			}
+		})
+	}
+}
+
 func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 	t.Parallel()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := base64.RawURLEncoding.EncodeToString(pub)
 	var cloudHits atomic.Int32
 	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cloudHits.Add(1)
@@ -196,7 +268,7 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 		case "/v1/relay/info":
 			_ = json.NewEncoder(w).Encode(companionclient.CloudRelayInfo{
 				RelayURL:        "wss://relay.selfhosted.example",
-				StaticPublicKey: "ed25519_static_pub_key_demo",
+				StaticPublicKey: identity,
 				SPKIPins:        []string{"pin_one", "pin_two"},
 			})
 		default:
@@ -206,6 +278,9 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 	defer cloudSrv.Close()
 
 	a, _ := newTestCompanionApp(t, companionclient.Options{AllowPrivateEndpointsForTest: true})
+
+	settings := &testMobileRelayStore{enabled: true}
+	a.mobileRelays = settings
 
 	// Configure Companion Cloud + enable Companion Relay.
 	cfgBody, _ := json.Marshal(map[string]any{
@@ -234,9 +309,35 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 	}
 	relays := a.mobileGateway.Relays()
 	if len(relays) != 1 || relays[0].URL != "wss://relay.selfhosted.example" ||
-		relays[0].StaticPublicKey != "ed25519_static_pub_key_demo" || len(relays[0].SPKIPins) != 2 {
+		relays[0].StaticPublicKey != identity || len(relays[0].SPKIPins) != 2 {
 		t.Fatalf("mobileGateway.Relays() = %+v, want injected Companion Relay with pins & static key", relays)
 	}
+
+	// The deployment switch must work without any custom nodes.
+	toggle := func(enabled bool, want int) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]bool{"enabled": enabled})
+		c, rec := companionGinContext(http.MethodPatch, "/v0/mobile/relays", string(body))
+		a.updateMobileRelays(c)
+		if rec.Code != http.StatusOK || settings.enabled != enabled || len(a.mobileGateway.Relays()) != want {
+			t.Fatalf("master %t, status %d, expected %d active routes", enabled, rec.Code, want)
+		}
+	}
+	toggle(false, 0)
+	toggle(true, 1)
+	settings.nodes = []mobilerelay.Node{{ID: "relay_mine", URL: "wss://Relay.SelfHosted.Example:443", Enabled: false}}
+	toggle(true, 0)
+	toggle(false, 0)
+	if settings.nodes[0].Enabled {
+		t.Fatal("changed disabled custom node")
+	}
+	settings.nodes[0].Enabled = true
+	toggle(true, 1)
+	if got := a.mobileGateway.Relays()[0]; got.StaticPublicKey != identity || !got.PublicOnly {
+		t.Fatal("custom duplicate replaced pinned Companion route")
+	}
+	settings.nodes = nil
+	toggle(true, 1)
 
 	// Enable Air-Gapped mode -> immediately disconnects all relays (SetRelays(nil)) and blocks subsequent sync with 403 + 0B egress.
 	hitsBeforeAirGap := cloudHits.Load()

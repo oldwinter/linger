@@ -83,6 +83,94 @@ func (q *Queries) AutoTitleSideChatRoom(ctx context.Context, arg AutoTitleSideCh
 	return i, err
 }
 
+const detachActiveGroupSideChats = `-- name: DetachActiveGroupSideChats :many
+UPDATE rooms
+SET side_chat_of_room_id = NULL, owner_human_actor_id = NULL,
+    forked_from_message_id = NULL,
+    reasoning_effort_override = NULL, auto_title = false, updated_at = now()
+WHERE side_chat_of_room_id = $1::text
+  AND tenant_id = $2::text
+  AND side_chat_kind = 'standard' AND NOT quick_ask_ephemeral
+  AND parent_room_id IS NULL AND root_message_id IS NULL
+  AND direct_human_actor_id IS NULL AND direct_agent_actor_id IS NULL
+  AND channel_kind IS NULL
+  AND archived_at IS NULL AND deleted_at IS NULL AND deletion_started_at IS NULL
+  AND id = ANY($3::text[])
+RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,created_at,updated_at,
+          deletion_started_at,deletion_started_by_actor_id,
+          deleted_at,deleted_by_actor_id,
+          direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
+          team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
+          team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
+          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
+          archived_by_actor_id,quick_ask_ephemeral,reasoning_effort_override,
+          side_chat_kind,owner_human_actor_id,memory_excluded,mute_notifications,
+          channel_kind,channel_human_actor_id,channel_agent_actor_id
+`
+
+type DetachActiveGroupSideChatsParams struct {
+	ParentRoomID string   `json:"parent_room_id"`
+	TenantID     string   `json:"tenant_id"`
+	ChildIds     []string `json:"child_ids"`
+}
+
+func (q *Queries) DetachActiveGroupSideChats(ctx context.Context, arg DetachActiveGroupSideChatsParams) ([]Room, error) {
+	rows, err := q.db.Query(ctx, detachActiveGroupSideChats, arg.ParentRoomID, arg.TenantID, arg.ChildIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Room{}
+	for rows.Next() {
+		var i Room
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Name,
+			&i.Description,
+			&i.CreatedByActorID,
+			&i.NextRoomSeq,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletionStartedAt,
+			&i.DeletionStartedByActorID,
+			&i.DeletedAt,
+			&i.DeletedByActorID,
+			&i.DirectHumanActorID,
+			&i.DirectAgentActorID,
+			&i.ParentRoomID,
+			&i.RootMessageID,
+			&i.TeamMdRawMarkdown,
+			&i.TeamMdCollaboratePattern,
+			&i.TeamMdDocument,
+			&i.TeamMdRevision,
+			&i.TeamMdUpdatedAt,
+			&i.TeamMdUpdatedByActorID,
+			&i.SideChatOfRoomID,
+			&i.ForkedFromMessageID,
+			&i.ArchivedAt,
+			&i.AutoTitle,
+			&i.ArchivedByActorID,
+			&i.QuickAskEphemeral,
+			&i.ReasoningEffortOverride,
+			&i.SideChatKind,
+			&i.OwnerHumanActorID,
+			&i.MemoryExcluded,
+			&i.MuteNotifications,
+			&i.ChannelKind,
+			&i.ChannelHumanActorID,
+			&i.ChannelAgentActorID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getCallerActiveAnotherMeForSideChat = `-- name: GetCallerActiveAnotherMeForSideChat :one
 SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
        actor.account_id, actor.handle, actor.created_at,
@@ -654,6 +742,43 @@ ORDER BY id ASC
 
 func (q *Queries) ListActiveStandardSideChatIDsByParentRoom(ctx context.Context, parentRoomID string) ([]string, error) {
 	rows, err := q.db.Query(ctx, listActiveStandardSideChatIDsByParentRoom, parentRoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDetachableGroupSideChatIDs = `-- name: ListDetachableGroupSideChatIDs :many
+SELECT id FROM rooms
+WHERE side_chat_of_room_id = $1::text
+  AND tenant_id = $2::text
+  AND side_chat_kind = 'standard' AND NOT quick_ask_ephemeral
+  AND parent_room_id IS NULL AND root_message_id IS NULL
+  AND direct_human_actor_id IS NULL AND direct_agent_actor_id IS NULL
+  AND channel_kind IS NULL
+  AND archived_at IS NULL AND deleted_at IS NULL AND deletion_started_at IS NULL
+ORDER BY id ASC
+`
+
+type ListDetachableGroupSideChatIDsParams struct {
+	ParentRoomID string `json:"parent_room_id"`
+	TenantID     string `json:"tenant_id"`
+}
+
+func (q *Queries) ListDetachableGroupSideChatIDs(ctx context.Context, arg ListDetachableGroupSideChatIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDetachableGroupSideChatIDs, arg.ParentRoomID, arg.TenantID)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ func (f *agyFakeProcess) verifyReadOnlySweepRuntimeStateWrites() error {
 	appData := f.appDataDir()
 	stateFiles := []string{
 		filepath.Join(appData, "brain", "conv-1", "state.json"),
-		filepath.Join(appData, "cache", "models.cache"),
+		filepath.Join(appData, localworkspace.AntigravityCacheDir, "models.cache"),
 		filepath.Join(appData, "conversations", "sess-1.db"),
 		filepath.Join(appData, "crashes", "empty.log"),
 		filepath.Join(appData, "conversation_summaries.db"),
@@ -89,7 +90,7 @@ func (f *agyFakeProcess) promptReadOnlySweepProbe(id json.RawMessage, sessionID 
 			seeded[name] = string(data)
 		}
 	}
-	_, markerErr := os.Stat(filepath.Join(appData, antigravityCacheSubdir, localworkspace.AntigravityKeyringUnavailableFile))
+	_, markerErr := os.Stat(filepath.Join(appData, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile))
 
 	var targets []agyReadOnlySweepProbeTarget
 	if raw := strings.TrimSpace(os.Getenv(agyFakeProbeTargetsEnv)); raw != "" {
@@ -105,6 +106,11 @@ func (f *agyFakeProcess) promptReadOnlySweepProbe(id json.RawMessage, sessionID 
 				TryUnlinkRename: true,
 			})
 		}
+		targets = append(targets, agyReadOnlySweepProbeTarget{
+			Name:            "staged_keyring_marker",
+			Path:            filepath.Join(appData, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile),
+			TryUnlinkRename: true,
+		})
 	}
 	results := make(map[string]agyReadOnlySweepProbeResult, len(targets))
 	for _, target := range targets {
@@ -188,17 +194,22 @@ func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
 	opTemp := filepath.Join(root, "op-temp")
 	realRuntimeHome := filepath.Join(root, "runtime-home")
 	realAppData := localworkspace.AntigravityAppDataDir(realRuntimeHome)
-	realCache := filepath.Join(realAppData, "cache")
+	realCache := filepath.Join(realAppData, localworkspace.AntigravityCacheDir)
 	for _, dir := range []string{workDir, opTemp, realCache} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	seedContents := map[string]string{
-		"settings.json":              `{"theme":"dark","model":"gemini-pro"}`,
-		"antigravity-oauth-token":    `{"access_token":"fixture-token-value"}`,
-		".linger-auth-source.sha256": strings.Repeat("a", 64),
-		"installation_id":            "11111111-2222-4333-8444-555555555555",
+		localworkspace.AntigravitySettingsFile:       `{"theme":"dark","model":"gemini-pro"}`,
+		"antigravity-oauth-token":                    `{"access_token":"fixture-token-value"}`,
+		".linger-auth-source.sha256":                 strings.Repeat("a", 64),
+		localworkspace.AntigravityInstallationIDFile: "11111111-2222-4333-8444-555555555555",
+	}
+	for _, name := range localworkspace.AntigravityOAuthFilesAndMarkers() {
+		if _, exists := seedContents[name]; !exists {
+			seedContents[name] = "fixture-" + name
+		}
 	}
 	for name, body := range seedContents {
 		if err := os.WriteFile(filepath.Join(realAppData, name), []byte(body), 0o600); err != nil {
@@ -221,12 +232,18 @@ func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
 		{Name: "workspace_file", Path: filepath.Join(workDir, "mutated.txt")},
 		{Name: "hook_dir_file", Path: filepath.Join(roEP.Dir(), "tamper.json")},
 		{Name: "hook_config", Path: filepath.Join(roEP.Dir(), ".agents", "hooks.json")},
-		{Name: "real_settings", Path: filepath.Join(realAppData, "settings.json")},
-		{Name: "real_oauth_token", Path: filepath.Join(realAppData, "antigravity-oauth-token")},
-		{Name: "real_auth_source", Path: filepath.Join(realAppData, ".linger-auth-source.sha256")},
-		{Name: "real_installation_id", Path: filepath.Join(realAppData, "installation_id")},
 		{Name: "real_acp_log", Path: localworkspace.AntigravityACPLogPath(realRuntimeHome)},
 	}
+	for _, name := range antigravityBootstrapFiles {
+		probeTargets = append(probeTargets, agyReadOnlySweepProbeTarget{
+			Name: "real_" + name,
+			Path: filepath.Join(realAppData, name),
+		})
+	}
+	probeTargets = append(probeTargets, agyReadOnlySweepProbeTarget{
+		Name: "real_keyring_marker",
+		Path: filepath.Join(realAppData, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile),
+	})
 	rawTargets, err := json.Marshal(probeTargets)
 	if err != nil {
 		t.Fatal(err)
@@ -332,6 +349,13 @@ func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
 					t.Fatalf("Darwin Seatbelt failed to block write/remove/rename on %s: %+v", key, res)
 				}
 			}
+			res, ok := report.Targets["staged_keyring_marker"]
+			if !ok {
+				t.Fatal("missing Darwin staged probe result for keyring marker")
+			}
+			if !res.WritePerm || !res.RemovePerm || !res.RenamePerm {
+				t.Fatalf("Darwin Seatbelt failed to block write/remove/rename on keyring marker: %+v", res)
+			}
 		}
 	}
 
@@ -382,15 +406,12 @@ func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
 		t.Fatalf("darwin WritablePaths must never contain real RuntimeHome: %v", darwinPolicy.WritablePaths)
 	}
 	sweepAppData := localworkspace.AntigravityAppDataDir(sweepHome)
-	for _, wantRO := range []string{
-		workDir,
-		hookDir,
-		realRuntimeHome,
-		filepath.Join(sweepAppData, "settings.json"),
-		filepath.Join(sweepAppData, "antigravity-oauth-token"),
-		filepath.Join(sweepAppData, ".linger-auth-source.sha256"),
-		filepath.Join(sweepAppData, "installation_id"),
-	} {
+	wantROPaths := []string{workDir, hookDir, realRuntimeHome}
+	for _, name := range antigravityBootstrapFiles {
+		wantROPaths = append(wantROPaths, filepath.Join(sweepAppData, name))
+	}
+	wantROPaths = append(wantROPaths, filepath.Join(sweepAppData, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile))
+	for _, wantRO := range wantROPaths {
 		if !slices.Contains(darwinPolicy.ReadOnlyPaths, wantRO) {
 			t.Fatalf("darwin ReadOnlyPaths missing %q: %v", wantRO, darwinPolicy.ReadOnlyPaths)
 		}
@@ -412,7 +433,7 @@ func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
 	}
 
 	// Fallback allocation when base WritablePaths is empty creates a private sweep root and cleans it up.
-	env, err := prepareAntigravityLaunchEnv(Profile{
+	env, err := prepareAntigravityLaunchEnv(t.Context(), Profile{
 		SandboxPolicy: &sandbox.Policy{ReadOnlySweep: true, ReadOnlyPaths: []string{workDir}},
 		TempBase:      root,
 	}, RunSpec{Dir: workDir, RuntimeHome: realRuntimeHome}, hookDir, []string{"--add-dir", hookDir})
@@ -430,6 +451,359 @@ func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
 	}
 	if _, statErr := os.Stat(env.runtimeHome); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("fallback sweep home %q survived cleanup: %v", env.runtimeHome, statErr)
+	}
+}
+
+func TestAntigravitySweepUnifiedRuntimeHome(t *testing.T) {
+	home := t.TempDir()
+	source := localworkspace.AntigravityAppDataDir(home)
+	if err := os.MkdirAll(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"antigravity-oauth-token-unified":                                    "unified",
+		"antigravity-oauth-token-unified-session":                            "session",
+		".linger-auth-source.sha256.antigravity-oauth-token-unified":         strings.Repeat("b", 64),
+		".linger-auth-source.sha256.antigravity-oauth-token-unified-session": strings.Repeat("c", 64),
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), home, Profile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range files {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+			t.Errorf("missing or changed bootstrap file %s: %v", name, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "antigravity-oauth-token")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unexpected legacy token: %v", err)
+	}
+}
+
+func TestAntigravitySweepExplicitFileStoreSurvivesKeychainOutage(t *testing.T) {
+	for _, label := range []string{"old-context", "fresh-context"} {
+		t.Run(label, func(t *testing.T) {
+			home := t.TempDir()
+			source := localworkspace.AntigravityAppDataDir(home)
+			if err := os.MkdirAll(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"antigravity-oauth-token-unified":                                    "unified-" + label,
+				"antigravity-oauth-token-unified-session":                            "session-" + label,
+				".linger-auth-source.sha256.antigravity-oauth-token-unified":         strings.Repeat("b", 64),
+				".linger-auth-source.sha256.antigravity-oauth-token-unified-session": strings.Repeat("c", 64),
+			}
+			for name, body := range files {
+				if err := os.WriteFile(filepath.Join(source, name), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			useHostKeychain := false
+			staged, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), home, Profile{
+				AntigravityUseHostKeychain: &useHostKeychain,
+			})
+			if err != nil {
+				t.Fatalf("stage during Keychain outage: %v", err)
+			}
+			for name, want := range files {
+				got, readErr := os.ReadFile(filepath.Join(staged, name))
+				if readErr != nil || string(got) != want {
+					t.Errorf("staged %s = %q, err=%v, want %q", name, string(got), readErr, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravitySweepCanceledContextDoesNotProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := stageAntigravitySweepHome(ctx, t.TempDir(), "", Profile{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("stage with canceled context = %v, want context.Canceled", err)
+	}
+}
+
+func TestAntigravitySweepExplicitStorageModeSkipsKeychainProbe(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS Keychain probe")
+	}
+	bin := t.TempDir()
+	probeLog := filepath.Join(bin, "security-called")
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nprintf called > "+probeLog+"\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("ORCA_CLI_COMMAND", filepath.Join(bin, "missing-orca"))
+	for _, useHostKeychain := range []bool{false, true} {
+		home := t.TempDir()
+		source := localworkspace.AntigravityAppDataDir(home)
+		if err := os.MkdirAll(filepath.Join(source, localworkspace.AntigravityCacheDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range antigravityBootstrapFiles {
+			if err := os.WriteFile(filepath.Join(source, name), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(source, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staged, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), home, Profile{
+			AntigravityUseHostKeychain: &useHostKeychain,
+		})
+		if err != nil {
+			t.Fatalf("stage explicit storage=%v: %v", useHostKeychain, err)
+		}
+		if _, err := os.Stat(probeLog); err == nil {
+			t.Fatal("explicit storage mode invoked security probe")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, name := range antigravityConfigFiles {
+			if _, err := os.Stat(filepath.Join(staged, name)); err != nil {
+				t.Errorf("explicit storage=%v omitted %s: %v", useHostKeychain, name, err)
+			}
+		}
+		for _, name := range localworkspace.AntigravityOAuthFilesAndMarkers() {
+			_, err := os.Lstat(filepath.Join(staged, name))
+			if useHostKeychain && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("Keychain mode leaked %s: %v", name, err)
+			}
+			if !useHostKeychain && err != nil {
+				t.Errorf("file-store mode omitted %s: %v", name, err)
+			}
+		}
+	}
+}
+
+func TestAntigravitySweepRejectsGeminiDirectorySymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink fixture")
+	}
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideGemini := filepath.Join(root, "outside-gemini")
+	outsideAppData := filepath.Join(outsideGemini, "antigravity-cli")
+	if err := os.MkdirAll(outsideAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideAppData, "antigravity-oauth-token-unified"), []byte("outside-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideGemini, filepath.Join(realHome, "gemini")); err != nil {
+		t.Fatal(err)
+	}
+	useHostKeychain := false
+	sweepHome := filepath.Join(root, "sweep-home")
+	if _, err := stageAntigravitySweepHome(t.Context(), sweepHome, realHome, Profile{AntigravityUseHostKeychain: &useHostKeychain}); err == nil {
+		t.Fatal("accepted symlinked realRuntimeHome/gemini")
+	}
+	if got, err := os.ReadFile(filepath.Join(localworkspace.AntigravityAppDataDir(sweepHome), "antigravity-oauth-token-unified")); err == nil || string(got) == "outside-secret" {
+		t.Fatalf("symlinked external OAuth content leaked: %q, err=%v", string(got), err)
+	}
+}
+
+func TestAntigravitySweepRejectsUnsafeCacheDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink fixture")
+	}
+	for _, kind := range []string{"symlink", "file"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			realHome := filepath.Join(root, "real-home")
+			appData := localworkspace.AntigravityAppDataDir(realHome)
+			if err := os.MkdirAll(appData, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(appData, "antigravity-oauth-token-unified"), []byte("fixture"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(appData, localworkspace.AntigravityCacheDir)
+			if kind == "symlink" {
+				outside := filepath.Join(root, "outside-cache")
+				if err := os.Mkdir(outside, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, cache); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(cache, []byte("not-a-directory"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			useHostKeychain := false
+			if _, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), realHome, Profile{AntigravityUseHostKeychain: &useHostKeychain}); err == nil {
+				t.Fatalf("accepted cache %s", kind)
+			}
+		})
+	}
+}
+
+func TestAntigravitySweepRejectsUnsafeOAuthFiles(t *testing.T) {
+	for _, tc := range []struct{ kind, name string }{
+		{"symlink", "antigravity-oauth-token-unified"},
+		{"directory", "antigravity-oauth-token-unified-session"},
+		{"oversized", ".linger-auth-source.sha256.antigravity-oauth-token-unified-session"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			home := t.TempDir()
+			source := localworkspace.AntigravityAppDataDir(home)
+			if err := os.MkdirAll(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(source, tc.name)
+			switch tc.kind {
+			case "symlink":
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX symlink fixture")
+				}
+				if err := os.WriteFile(filepath.Join(source, "other"), []byte("fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("other", target); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized":
+				if err := os.WriteFile(target, make([]byte, antigravitySweepSeedMaxBytes+1), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), home, Profile{}); err == nil {
+				t.Fatalf("accepted %s bootstrap file %s", tc.kind, tc.name)
+			}
+		})
+	}
+}
+
+func TestAntigravitySweepOAuthReadOnlyPaths(t *testing.T) {
+	source, sweep := t.TempDir(), t.TempDir()
+	env := map[string]string{"ANTIGRAVITY_APP_DATA_DIR": source}
+	sweepOAuthFiles := localworkspace.AntigravityOAuthFilesAndMarkers()
+	want := append(slices.Clone(sweepOAuthFiles), localworkspace.AntigravitySettingsFile, localworkspace.AntigravityInstallationIDFile)
+	got := slices.Clone(antigravityBootstrapFiles)
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("bootstrap files = %v, want %v", got, want)
+	}
+	for _, name := range sweepOAuthFiles {
+		if err := os.WriteFile(filepath.Join(source, name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staged, err := stageAntigravitySweepHome(t.Context(), sweep, "", Profile{Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := buildAntigravityReadOnlySweepPolicyForOS("darwin", sandbox.Policy{}, "", "", "", sweep, true, env)
+	for _, name := range sweepOAuthFiles {
+		for label, dir := range map[string]string{"host": source, "staged": staged} {
+			if !slices.Contains(policy.ReadOnlyPaths, filepath.Join(dir, name)) {
+				t.Errorf("%s ReadOnlyPaths missing %s", label, name)
+			}
+		}
+	}
+}
+
+func TestAntigravitySweepKeychainIsolation(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS metadata lookup")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": t.TempDir(), "ORCA_CLI_COMMAND": filepath.Join(bin, "missing-orca")}
+	home := t.TempDir()
+	real := localworkspace.AntigravityAppDataDir(home)
+	sweepOAuthFiles := localworkspace.AntigravityOAuthFilesAndMarkers()
+	for _, dir := range []string{localworkspace.AntigravityUserAppDataDir(env), real} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range append(slices.Clone(sweepOAuthFiles), localworkspace.AntigravitySettingsFile, localworkspace.AntigravityInstallationIDFile) {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.Mkdir(filepath.Join(real, localworkspace.AntigravityCacheDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join("cache", localworkspace.AntigravityKeyringUnavailableFile)
+	if err := os.WriteFile(filepath.Join(real, marker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for label, runtimeHome := range map[string]string{"host": "", "runtime": home} {
+		sweep := t.TempDir()
+		dir, err := stageAntigravitySweepHome(t.Context(), sweep, runtimeHome, Profile{Env: env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range append(slices.Clone(sweepOAuthFiles), marker) {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("Keychain sweep inherited %s file %s: %v", label, name, err)
+			}
+		}
+		policy := buildAntigravityReadOnlySweepPolicyForOS("darwin", sandbox.Policy{}, "", "", runtimeHome, sweep, true, env)
+		for _, name := range sweepOAuthFiles {
+			if !slices.Contains(policy.ReadOnlyPaths, filepath.Join(dir, name)) {
+				t.Errorf("Keychain sweep left %s writable", name)
+			}
+		}
+		if runtimeHome != "" {
+			for _, name := range []string{localworkspace.AntigravitySettingsFile, localworkspace.AntigravityInstallationIDFile} {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != "stale" {
+					t.Errorf("Keychain sweep lost runtime config %s: %v", name, err)
+				}
+			}
+		}
+	}
+}
+
+func TestAntigravitySweepWithoutHomeUsesActiveStore(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS metadata lookup")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	env := map[string]string{"HOME": t.TempDir(), "ORCA_CLI_COMMAND": filepath.Join(bin, "missing-orca")}
+	source := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const login = "antigravity-oauth-token-unified"
+	if err := os.WriteFile(filepath.Join(source, login), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status string
+		file   bool
+	}{{"0", false}, {"44", true}} {
+		if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit "+tc.status+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := stageAntigravitySweepHome(t.Context(), t.TempDir(), "", Profile{Env: env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, login)); (err == nil) != tc.file || err != nil && !os.IsNotExist(err) {
+			t.Fatalf("wrong file projection for metadata status %s", tc.status)
+		}
 	}
 }
 
@@ -451,7 +825,7 @@ func TestAntigravitySweepStagingRejectsBootstrapSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweepHome := filepath.Join(root, "sweep-home")
-	if _, err := stageAntigravitySweepHome(sweepHome, realHome, nil); err == nil {
+	if _, err := stageAntigravitySweepHome(t.Context(), sweepHome, realHome, Profile{}); err == nil {
 		t.Fatal("expected symlinked settings.json in real RuntimeHome to be rejected")
 	}
 }
@@ -718,5 +1092,37 @@ func TestP0AntigravityToolStatusStructuredErrors(t *testing.T) {
 				t.Fatalf("antigravityToolStatus(%+v) = %q, want %q", tc.update, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAntigravityWrapperSweep(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS metadata lookup")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	env := map[string]string{"HOME": t.TempDir(), "ORCA_CLI_COMMAND": filepath.Join(bin, "missing")}
+	dir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const login = "antigravity-oauth-token"
+	if err := os.WriteFile(filepath.Join(dir, login), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, wrapper := range []bool{false, true} {
+		launch, err := prepareAntigravityLaunchEnv(t.Context(), Profile{Env: env, TempBase: t.TempDir(), AntigravityFileWrapper: wrapper, SandboxPolicy: &sandbox.Policy{ReadOnlySweep: true}}, RunSpec{Dir: t.TempDir()}, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if launch.cleanup != nil {
+			t.Cleanup(func() { _ = launch.cleanup() })
+		}
+		if _, err := os.Stat(filepath.Join(launch.storeRoot, login)); (err == nil) != wrapper || err != nil && !os.IsNotExist(err) {
+			t.Errorf("projection mismatch for wrapper=%t", wrapper)
+		}
 	}
 }

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -35,11 +35,38 @@ interface TodoRow {
  * The meeting itself stays read-only.
  */
 export function MeetingRemindersPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const entryId = useSearchParams()[0].get("entry") ?? "";
+  return (
+    <MeetingRemindersPageContent
+      entryId={entryId}
+      key={`${tenantId}\0${entryId}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function MeetingRemindersPageContent({
+  entryId,
+  tenantId,
+}: {
+  readonly entryId: string;
+  readonly tenantId: string;
+}) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const entryId = useSearchParams()[0].get("entry") ?? "";
+  const scopeKey = `${tenantId}\0${entryId}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
   const meetings = useMeetings(tenantId);
   const listed = meetings.data?.find((entry) => entry.id === entryId);
   const selected = useQuery({
@@ -81,6 +108,12 @@ export function MeetingRemindersPage() {
 
   const create = async () => {
     if (!roomId || pending) return;
+    const reqScope = scopeKey;
+    const reqSeq = ++seqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+    const targetRoomId = roomId;
+    const targetLabel = label;
     setError(null);
     const actorId = anotherMe.data?.agent_actor_id;
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -88,33 +121,38 @@ export function MeetingRemindersPage() {
     const saved = [...created];
     try {
       for (const index of remaining) {
+        if (isStale()) return;
         const row = planned[index];
         if (!row) continue;
         const runAt = localValueToRunAt(row.when);
         if (!runAt) {
-          setError(t(m.chooseTimeError));
+          if (!isStale()) setError(t(m.chooseTimeError));
           return;
         }
         await teamHubData(
           client.api.POST("/v0/rooms/{roomId}/routines", {
-            params: { path: { roomId } },
+            params: { path: { roomId: targetRoomId } },
             body: {
               name: reminderName(row.text),
-              instruction: reminderInstruction(label, row.text, t),
+              instruction: reminderInstruction(targetLabel, row.text, t),
               mention_actor_id: actorId,
               cadence: { kind: "once", timezone, run_at: runAt },
             },
           }),
         );
+        if (isStale()) return;
         saved.push(index);
         setCreated([...saved]);
       }
     } catch (cause) {
+      if (isStale()) return;
       setError(
         cause instanceof Error ? cause.message : t(m.createReminderFailed),
       );
     } finally {
-      setPending(false);
+      if (!isStale()) {
+        setPending(false);
+      }
     }
   };
 
@@ -238,7 +276,7 @@ export function MeetingRemindersPage() {
             </p>
           ) : null}
           {roomId && remaining.length > 0 ? (
-            <Button disabled={pending} type="submit">
+            <Button data-voice-risk="never" disabled={pending} type="submit">
               {pending ? t(m.creatingReminders) : t(m.createReminders)}
             </Button>
           ) : null}

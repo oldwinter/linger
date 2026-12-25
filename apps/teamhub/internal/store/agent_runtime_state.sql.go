@@ -4089,8 +4089,14 @@ SELECT agent_actor.id AS agent_actor_id,
        (context.session IS NOT NULL)::boolean AS has_session,
        context.session_updated_at,
        context.compaction_state,
-       context.updated_at AS context_updated_at
+       context.updated_at AS context_updated_at,
+       (coalesce(registration.created_by_actor_id = caller.id, false)
+         AND registration.agent_management_id IS NOT NULL
+         AND room.archived_at IS NULL AND parent.archived_at IS NULL)::boolean AS can_manage_compaction
 FROM rooms room
+LEFT JOIN rooms parent
+  ON parent.id = coalesce(room.parent_room_id, room.side_chat_of_room_id)
+ AND parent.deleted_at IS NULL
 JOIN actors caller
   ON caller.tenant_id = room.tenant_id
  AND caller.account_id = $1::text
@@ -4134,17 +4140,18 @@ type ListRoomAgentContextTelemetryBaseForAccountParams struct {
 }
 
 type ListRoomAgentContextTelemetryBaseForAccountRow struct {
-	AgentActorID       string             `json:"agent_actor_id"`
-	AgentDisplayName   string             `json:"agent_display_name"`
-	RuntimeType        string             `json:"runtime_type"`
-	RuntimeModel       string             `json:"runtime_model"`
-	RuntimeDiagnostics []byte             `json:"runtime_diagnostics"`
-	LocalModelSnapshot []byte             `json:"local_model_snapshot"`
-	ContextKey         string             `json:"context_key"`
-	HasSession         bool               `json:"has_session"`
-	SessionUpdatedAt   pgtype.Timestamptz `json:"session_updated_at"`
-	CompactionState    []byte             `json:"compaction_state"`
-	ContextUpdatedAt   pgtype.Timestamptz `json:"context_updated_at"`
+	AgentActorID        string             `json:"agent_actor_id"`
+	AgentDisplayName    string             `json:"agent_display_name"`
+	RuntimeType         string             `json:"runtime_type"`
+	RuntimeModel        string             `json:"runtime_model"`
+	RuntimeDiagnostics  []byte             `json:"runtime_diagnostics"`
+	LocalModelSnapshot  []byte             `json:"local_model_snapshot"`
+	ContextKey          string             `json:"context_key"`
+	HasSession          bool               `json:"has_session"`
+	SessionUpdatedAt    pgtype.Timestamptz `json:"session_updated_at"`
+	CompactionState     []byte             `json:"compaction_state"`
+	ContextUpdatedAt    pgtype.Timestamptz `json:"context_updated_at"`
+	CanManageCompaction bool               `json:"can_manage_compaction"`
 }
 
 // Active Agent members of a Room or Side Chat visible to the signed-in Account,
@@ -4171,6 +4178,7 @@ func (q *Queries) ListRoomAgentContextTelemetryBaseForAccount(ctx context.Contex
 			&i.SessionUpdatedAt,
 			&i.CompactionState,
 			&i.ContextUpdatedAt,
+			&i.CanManageCompaction,
 		); err != nil {
 			return nil, err
 		}

@@ -40,6 +40,16 @@ const testState = vi.hoisted(() => ({
       ) => unknown)
     | null,
   shieldSynced: false,
+  privacyAllowed: true,
+}));
+
+vi.mock("@/features/rooms/privacy-hold-lingerx/use-privacy-hold", () => ({
+  usePrivacyHold: () => ({
+    allowed: () => testState.privacyAllowed,
+    audience: undefined,
+    banner: null,
+    held: false,
+  }),
 }));
 
 vi.mock("react-router", () => ({
@@ -247,6 +257,7 @@ describe("RoomChatComposerSection high-risk draft clearing invariant (R8 P1-2)",
     testState.onSendFromComposer = null;
     testState.onSendGuardedFromSlot = null;
     testState.shieldSynced = false;
+    testState.privacyAllowed = true;
   });
 
   it("preserves live Unsaved draft C on high-risk confirmation of queued item A and recovery resend A, while clearing draft on explicit live composer submit", async () => {
@@ -469,5 +480,136 @@ describe("RoomChatComposerSection high-risk draft clearing invariant (R8 P1-2)",
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(3));
     expect(clearDraft).toHaveBeenCalledTimes(1);
     expect(readRoomComposerDraft(draftScope).body).toBe("");
+  });
+
+  it("closes a high-risk confirmation when the privacy hold expires", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const sendMessage = vi.fn(async () => undefined);
+    const props = {
+      actions: {
+        actorDisplayNames: new Map<string, string>(),
+        directAgentRegistration: undefined,
+        directPeerState: { deleted: false, directoryUnavailable: false },
+        focusComposerOnEntry: false,
+        openActorProfile: vi.fn(),
+        sendMessage,
+      },
+      data: {
+        client: {
+          api: { GET: vi.fn(), PATCH: vi.fn(), POST: vi.fn() },
+          listTenantLocalComputers: vi.fn(async () => ({ items: [] })),
+        },
+        draftDocumentIssues: [],
+        members: { items: [] },
+        messages: { data: { pages: [{ items: [] }] } },
+        navigate: vi.fn(),
+        navigation: { openAgentInfo: vi.fn() },
+        onDocumentQueryChange: vi.fn(),
+        onLoadMoreDocuments: vi.fn(),
+        queryClient,
+        room: {
+          archived_at: null,
+          direct_peer: {
+            display_name: "Sol",
+            id: "actor-sol",
+            kind: "agent",
+          },
+          id: "room-1",
+          kind: "direct",
+          participation: "member",
+          side_chat_of_room_id: null,
+        },
+        roomDocuments: [],
+        roomId: "room-1",
+        shareableDocuments: [],
+        tenantId: "tenant-1",
+      },
+      onStarterAvailabilityChange: vi.fn(),
+      state: {
+        admittableAgentIds: new Set<string>(),
+        agentAvailability: { data: { items: [] } },
+        agentComputerByActorId: new Map(),
+        agentDirectory: { data: { items: [] } },
+        agentStreaming: {
+          runStatuses: [
+            {
+              agent: { display_name: "Sol", id: "actor-sol", kind: "agent" },
+              created_at: new Date().toISOString(),
+              id: "run-status-aborted",
+              replied: false,
+              revision: 1,
+              room_id: "room-1",
+              run_id: "run-aborted",
+              status: "aborted",
+              stop_reason: "error",
+              updated_at: new Date().toISOString(),
+            },
+          ],
+          synchronized: true,
+        },
+        backgroundTasks: [],
+        conversation: { pendingMessages: [] },
+        currentActorId: "actor-user",
+        delivery: { outgoing: [] },
+        dock: { runtimePresentationEventsByRunStatusId: {} },
+        dockVisible: false,
+        documentOptions: [],
+        draftScope: {
+          accountId: "acct-1",
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        },
+        initialDraft: {
+          body: "",
+          documentContexts: [],
+          documentReferences: [],
+          mentions: [],
+          skillReferences: [],
+        },
+        interactions: {
+          composerRef: { current: { focus: vi.fn(), replaceBody: vi.fn() } },
+          selectedContextMessages: [],
+        },
+        memberMentionOptions: [],
+        mentionOptions: [],
+        orderedMessages: [],
+        reserveDockSlot: false,
+        roomNamesById: new Map<string, string>(),
+        skillOptions: [],
+        updateVoiceLiveDraft: vi.fn(),
+      },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RoomChatComposerSection
+          {...(props as unknown as ComponentProps<
+            typeof RoomChatComposerSection
+          >)}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(testState.onSendGuardedFromSlot).not.toBeNull();
+      expect(testState.shieldSynced).toBe(true);
+    });
+    act(() => {
+      expect(
+        testState.onSendGuardedFromSlot!({
+          body: "Queued secret@example.com",
+          files: [],
+          mentions: [],
+        }),
+      ).toBe("blocked_high_risk");
+    });
+    await screen.findByTestId("mock-high-risk-dialog");
+    testState.privacyAllowed = false;
+    fireEvent.click(screen.getByTestId("confirm-send-original"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("mock-high-risk-dialog")).toBeNull(),
+    );
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 });

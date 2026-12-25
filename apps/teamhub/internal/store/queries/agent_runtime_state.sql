@@ -2346,8 +2346,14 @@ SELECT agent_actor.id AS agent_actor_id,
        (context.session IS NOT NULL)::boolean AS has_session,
        context.session_updated_at,
        context.compaction_state,
-       context.updated_at AS context_updated_at
+       context.updated_at AS context_updated_at,
+       (coalesce(registration.created_by_actor_id = caller.id, false)
+         AND registration.agent_management_id IS NOT NULL
+         AND room.archived_at IS NULL AND parent.archived_at IS NULL)::boolean AS can_manage_compaction
 FROM rooms room
+LEFT JOIN rooms parent
+  ON parent.id = coalesce(room.parent_room_id, room.side_chat_of_room_id)
+ AND parent.deleted_at IS NULL
 JOIN actors caller
   ON caller.tenant_id = room.tenant_id
  AND caller.account_id = sqlc.arg(account_id)::text

@@ -9,7 +9,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { ComputerBrowserConnection } from "@/features/local-computer/browser-connection/computer-browser-connection";
@@ -26,6 +26,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import { settingsToolsMessages as tm } from "../settings-tools.messages";
 import { ToolPanelShell } from "./tool-panel-shell";
@@ -163,10 +164,14 @@ export function ToolBrowserPanel() {
               <p className="text-sm text-muted-foreground">
                 {t(tm.noComputersConnected)}
               </p>
-              <Link to={computersHref}>
-                <Button size="compact" tone="secondary" type="button">
-                  {t(tm.goToComputers)}
-                </Button>
+              <Link
+                className={buttonClassName({
+                  size: "compact",
+                  tone: "secondary",
+                })}
+                to={computersHref}
+              >
+                {t(tm.goToComputers)}
               </Link>
             </div>
           </SettingsCard>
@@ -246,6 +251,10 @@ export function ToolBrowserPanel() {
                 }
               >
                 <Button
+                  aria-label={t(a11y.revokeSiteAuthorization, {
+                    agent: grant.agent_display_name,
+                    domain: grant.site_domain,
+                  })}
                   data-testid={`browser-site-auth-revoke-${grant.id}`}
                   data-voice-risk="confirm"
                   disabled={revokeMutation.isPending}

@@ -104,6 +104,7 @@ export function ConciseReplyCard({
     return (
       <>
         <MessageMarkdown
+          streaming={streaming}
           authorKind="agent"
           body={body}
           documentTitles={documentTitles}
@@ -125,6 +126,7 @@ export function ConciseReplyCard({
         data-testid="concise-reply-expanded"
       >
         <MessageMarkdown
+          streaming={streaming}
           authorKind="agent"
           body={body}
           documentTitles={documentTitles}
@@ -178,8 +180,10 @@ export function ConciseReplyCard({
       {structure.leadMarkdown ? (
         <div className="leading-relaxed" data-testid="concise-reply-lead">
           <MessageMarkdown
+            streaming={streaming}
             authorKind="agent"
             body={structure.leadMarkdown}
+            quoteSourceStart={structure.leadSourceStart}
             documentTitles={documentTitles}
             mentions={mentions}
             onOpenActor={onOpenActor}
@@ -241,8 +245,10 @@ export function ConciseReplyCard({
                 {isOpen ? (
                   <div className="min-w-0 border-t border-app-border px-3 py-2.5">
                     <MessageMarkdown
+                      streaming={streaming}
                       authorKind="agent"
                       body={card.markdown}
+                      quoteSourceStart={card.sourceStart}
                       documentTitles={documentTitles}
                       mentions={mentions}
                       onOpenActor={onOpenActor}

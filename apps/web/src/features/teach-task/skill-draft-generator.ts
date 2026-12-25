@@ -15,6 +15,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { createVaultMirrorClient } from "@/features/teamhub/teamhub-vault-mirror-client";
 import type { Translate } from "@/i18n/language";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import {
   redactInlineSecrets,
@@ -282,9 +283,12 @@ export function serializeDraftToSkillMarkdown(
   t: Translate,
 ): string {
   const safeSlug = deriveValidSkillSlug(draft.slug || draft.title);
-  const safeDescription = sanitizePromptMarkdownText(
-    draft.summary || draft.title || t(m.defaultSkillSummary),
-  ).slice(0, MAX_SKILL_DESCRIPTION_LENGTH);
+  const safeDescription = sliceUnicodeCodePoints(
+    sanitizePromptMarkdownText(
+      draft.summary || draft.title || t(m.defaultSkillSummary),
+    ),
+    MAX_SKILL_DESCRIPTION_LENGTH,
+  );
   const version = `1.0.${Math.max(0, Math.floor(draft.versionMinor))}`;
 
   const safeTitle = sanitizePromptMarkdownText(draft.title) || safeSlug;
@@ -516,7 +520,9 @@ export async function refineDraftWithAssistant(input: {
     return {
       refined: false,
       draft,
-      assistantNote: redactInlineSecrets(sideChat.replyText.slice(0, 400)),
+      assistantNote: redactInlineSecrets(
+        sliceUnicodeCodePoints(sideChat.replyText, 400),
+      ),
     };
   }
   return {
@@ -582,17 +588,18 @@ function tryParseRefinementJson(raw: string): {
         : undefined;
     return {
       ...(typeof parsed.title === "string" && parsed.title.trim()
-        ? { title: parsed.title.trim().slice(0, 120) }
+        ? { title: sliceUnicodeCodePoints(parsed.title.trim(), 120) }
         : {}),
       ...(typeof parsed.summary === "string" && parsed.summary.trim()
-        ? { summary: parsed.summary.trim().slice(0, 300) }
+        ? { summary: sliceUnicodeCodePoints(parsed.summary.trim(), 300) }
         : {}),
       ...(typeof parsed.scenarioAndTriggers === "string" &&
       parsed.scenarioAndTriggers.trim()
         ? {
-            scenarioAndTriggers: parsed.scenarioAndTriggers
-              .trim()
-              .slice(0, 500),
+            scenarioAndTriggers: sliceUnicodeCodePoints(
+              parsed.scenarioAndTriggers.trim(),
+              500,
+            ),
           }
         : {}),
       ...(toStringList(parsed.successCriteria)

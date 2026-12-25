@@ -32,6 +32,7 @@ import {
 } from "../members/agent-avatar-status-context";
 import {
   Fragment,
+  type ComponentProps,
   lazy,
   type ReactNode,
   type RefObject,
@@ -209,6 +210,7 @@ interface MessageTimelineProps {
   onReply?: (message: TeamHubMessage) => void;
   onQuickFollowUp?: (prompt: string) => void;
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
+  onQuoteBlock?: ComponentProps<typeof MessageRow>["onQuoteBlock"];
   onToggleReaction?: (
     message: TeamHubMessage,
     reactionId: TeamHubMessageReactionId,
@@ -297,6 +299,7 @@ export function MessageTimeline({
   onReply,
   onQuickFollowUp,
   onReplyWithQuote,
+  onQuoteBlock,
   onToggleReaction,
   onTogglePin,
   pinnedMessageIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
@@ -797,6 +800,7 @@ export function MessageTimeline({
         onReply={onReply}
         onQuickFollowUp={onQuickFollowUp}
         onReplyWithQuote={onReplyWithQuote}
+        onQuoteBlock={onQuoteBlock}
         onToggleReaction={onToggleReaction}
         onTogglePin={onTogglePin}
         isPinned={pinnedMessageIds.has(message.id)}

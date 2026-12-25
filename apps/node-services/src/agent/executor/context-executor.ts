@@ -280,6 +280,7 @@ export class ContextExecutor<TRuntimeSettings> {
   #steerRead: Promise<void> | null = null;
   #steerReadAgain = false;
   #inputEpoch = 0;
+  #manualMaintenance = false;
   readonly #sessionRecoveryCounts = new Map<string, number>();
   readonly #sessionRecoveryExhaustedRunIds = new Set<string>();
   readonly #partialWorkRecoveredRunIds = new Set<string>();
@@ -1153,6 +1154,8 @@ export class ContextExecutor<TRuntimeSettings> {
     features.onMaintenance({ phase: "started", trigger, action });
     try {
       const result = await this.compactSession({
+        trigger:
+          trigger.kind === "manual" ? "manual" : (action.trigger ?? "periodic"),
         ...(action.instructions ? { instructions: action.instructions } : {}),
         signal: AbortSignal.any([
           this.#featureScope.signal,
@@ -1161,7 +1164,10 @@ export class ContextExecutor<TRuntimeSettings> {
       });
       return finish(
         result.status === "compacted"
-          ? { status: "completed" }
+          ? {
+              status: "completed",
+              ...(result.postTokens ? { postTokens: result.postTokens } : {}),
+            }
           : {
               status: "skipped",
               reason:
@@ -1264,6 +1270,9 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   #attemptIdleSuspend(): Promise<void> {
+    // A manually requested save or compaction owns its whole transition,
+    // including the final checkpoint. Start a fresh window when it finishes.
+    if (this.#manualMaintenance) return Promise.resolve();
     return this.#appendTransition(async () => {
       const idleTimeoutMs = this.#idleTimeout();
       if (this.#isLazyRestoreIdle()) {
@@ -1611,6 +1620,69 @@ export class ContextExecutor<TRuntimeSettings> {
         : {}),
     });
     return result;
+  }
+
+  async requestCompaction(
+    runtimeType: string,
+    threshold?: { percent: number; window: number },
+  ): Promise<string> {
+    if (this.#manualMaintenance || this.isBusy()) return "busy";
+    if (this.#status !== "active") return "suspended";
+    this.#manualMaintenance = true;
+    this.renewIdleWindow();
+    const epoch = this.#inputEpoch;
+    try {
+      return await this.#host.runContext(this.ref, async () => {
+        let status = "unavailable";
+        await this.#appendTransition(async () => {
+          if (
+            this.#stopped ||
+            this.#host.isClosing() ||
+            !this.#host.owns(this) ||
+            configuredRuntimeName(this.runtime) !== runtimeType
+          )
+            return;
+          if (this.#status !== "active" || this.#targetResidency !== "active") {
+            status = "suspended";
+            return;
+          }
+          if (this.#inputEpoch !== epoch || !this.#isIdle()) {
+            status = "busy";
+            return;
+          }
+          status = await this.#performCompactionRequest(threshold);
+        });
+        return status;
+      });
+    } finally {
+      this.#manualMaintenance = false;
+      if (!this.isBusy()) {
+        this.clearIdleTimer();
+        this.scheduleIdleTimer();
+      }
+    }
+  }
+
+  async #performCompactionRequest(threshold?: {
+    percent: number;
+    window: number;
+  }): Promise<string> {
+    if (threshold) {
+      return (await this.features.configureCompaction?.(
+        threshold.percent,
+        threshold.window,
+      ))
+        ? "configured"
+        : "unavailable";
+    }
+    const trigger = { kind: "manual" } as const;
+    const action = this.features.decideMaintenance(trigger);
+    if (!action) return "unsupported";
+    const outcome = await this.#executeMaintenance(trigger, action);
+    if (outcome.status === "skipped") return outcome.reason;
+    if (outcome.status === "failed") return "unavailable";
+    await this.features.flush();
+    return "compacted";
   }
 
   async inspectRuntimeHistory(
@@ -2211,14 +2283,14 @@ export class ContextExecutor<TRuntimeSettings> {
         onActiveRunContextChanged: (context, budget) =>
           activeRuntime.setActiveRunContext(context, budget),
         onActivityChanged: () => this.#notifyActivityChanged(),
-        onRunTerminal: (runId, terminal) => {
+        onRunTerminal: (runId, terminal, contextTokens) => {
           if (retainedExecutionRunId === runId)
             retainedExecutionRunId = undefined;
           this.#sessionRecoveryCounts.delete(runId);
           this.#sessionRecoveryExhaustedRunIds.delete(runId);
           this.#partialWorkRecoveredRunIds.delete(runId);
           this.#recoveredSteerMessages.delete(runId);
-          this.#emitTurnTerminal(runId, terminal);
+          this.#emitTurnTerminal(runId, terminal, contextTokens);
         },
         // Feature-aware canonical rebuild plus ordered input contributions run
         // here — inside the loop's try/requeue/terminal boundary — so a
@@ -2841,13 +2913,18 @@ export class ContextExecutor<TRuntimeSettings> {
     }
   }
 
-  #emitTurnTerminal(runId: string, terminal: LocalTurnTerminal): void {
+  #emitTurnTerminal(
+    runId: string,
+    terminal: LocalTurnTerminal,
+    contextTokens?: number,
+  ): void {
     if (!this.#forwardTurnTerminals) return;
     try {
       if (this.#host.owns(this)) this.usePreparedContext();
       this.#features?.onRunTerminal({
         runId,
         terminal: snapshotTerminal(terminal),
+        ...(contextTokens ? { contextTokens } : {}),
       });
     } catch (error) {
       this.#log("warn", "trusted_turn.listener_failed", { runId, error });

@@ -77,6 +77,36 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /internal/v1/ephemeral-chat:
+    post:
+      summary: List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer
+      operationId: invokeEphemeralChat
+      security:
+        - agentManagementBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatInvocation"
+      responses:
+        "200":
+          description: Returns the catalog when chat is omitted, otherwise a stream of JSON lines.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatCatalog"
+            application/x-ndjson:
+              schema:
+                type: string
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
   /v1/model-calls:
     post:
       summary: Answer one stateless prompt on the owner's Agent Runtime
@@ -1176,6 +1206,46 @@ paths:
       responses:
         "204":
           description: The current registration was applied.
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+      security:
+        - agentManagementBearer: []
+  /v1/agents/{agentId}/context-compact:
+    parameters:
+      - $ref: "#/components/parameters/ManagedAgentId"
+    post:
+      operationId: compactAgentContext
+      summary: Request idle maintenance on an existing Room context
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [room_id, runtime_type]
+              properties:
+                room_id:
+                  type: string
+                runtime_type:
+                  type: string
+                threshold_percent:
+                  type: integer
+                  enum: [0, 60, 75, 85]
+                context_window:
+                  type: integer
+                  minimum: 1
+      responses:
+        "200":
+          description: Native maintenance outcome
+          content:
+            application/json:
+              schema:
+                $ref: ../components/room-run-control.yaml#/components/schemas/RoomContextCompactResult
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
         "401":
           $ref: ../components/common.yaml#/components/responses/Unauthenticated
         "503":

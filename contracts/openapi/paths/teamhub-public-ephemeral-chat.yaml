@@ -1,0 +1,48 @@
+models:
+  get:
+    tags: [Local Computers]
+    operationId: listEphemeralChatModels
+    summary: List eligible one-shot models on the signed-in Human's Computer.
+    responses:
+      "200":
+        description: Explicitly addressable models and their processing boundary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatCatalog"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+stream:
+  post:
+    tags: [Local Computers]
+    operationId: streamEphemeralChat
+    summary: Answer a temporary conversation without creating a Room, Context or saved transcript.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatRequest"
+    responses:
+      "200":
+        description: >-
+          UTF-8 JSON lines. Each delta holds incremental text. A final done holds the
+          authoritative answer, or error is true. EOF without done means interruption.
+        content:
+          application/x-ndjson:
+            schema:
+              type: string
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

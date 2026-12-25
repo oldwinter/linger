@@ -72,14 +72,14 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   briefingSubtitle:
     "A 3-5 minute offline briefing assembled from your away recap, calendar, meeting follow-ups, and pocket notes.",
   briefingScriptOnlyNotice:
-    "Local voice audio is not ready on your connected computer yet, so this briefing is shown as a transcript. Download a local TTS model in Voice settings to play audio.",
+    "Local voice audio is not ready on your connected computer yet, so this briefing is shown as a transcript. Download a local voice model in Voice settings to play audio.",
   openVoiceSettingsLink: "Open Voice settings",
   styleModeLabel: "Briefing host style",
   styleSolo: "Solo Host",
   styleDuo: "Duo Banter",
   generateBriefing: "Generate briefing",
   regenerateBriefing: "Regenerate",
-  generatingBriefing: "Generating...",
+  generatingBriefing: "Generating…",
   briefingEmptyTitle: "No commute briefing generated yet",
   briefingEmptyBody:
     "Pick Solo Host or Duo Banter and generate today's offline audio briefing.",
@@ -125,8 +125,7 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   interruptPanelTitle: "Handed off to Another Me",
   interruptPanelContext: 'Paused at {timestamp} during "{chapter}"',
   interruptInputLabel: "Ask Another Me",
-  interruptInputPlaceholder:
-    "Ask a follow-up question or draft a quick reply...",
+  interruptInputPlaceholder: "Ask a follow-up question or draft a quick reply…",
   interruptSendButton: "Send to Another Me",
   interruptSentNotice: 'Sent to Another Me: "{utterance}"',
   pushToTalkButton: "Hold or tap to speak",
