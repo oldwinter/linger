@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,6 @@ const (
 	rollupRetentionDays         = 35
 	maxRollupSamplesPerModelDay = 256
 	maxRollupSummaryModels      = 128
-	maxRollupQueryRows          = 256
 	// Physical/sanity ceilings so clock-quantization glitches or cumulative
 	// multi-step token totals never poison 7d/30d averages or percentiles.
 	maxRollupDecodeTokS  = 20_000.0
@@ -233,16 +233,16 @@ INSERT INTO model_perf_daily (
 	updated_at_ms
 ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(model_id, engine, day) DO UPDATE SET
-	request_count = request_count + 1,
-	prompt_tokens = prompt_tokens + excluded.prompt_tokens,
-	completion_tokens = completion_tokens + excluded.completion_tokens,
-	cached_tokens = cached_tokens + excluded.cached_tokens,
+	request_count = CASE WHEN request_count < 0 THEN 1 WHEN request_count >= 9223372036854775807 - 1 THEN 9223372036854775807 ELSE request_count + 1 END,
+	prompt_tokens = CASE WHEN prompt_tokens < 0 THEN excluded.prompt_tokens WHEN prompt_tokens >= 9223372036854775807 - excluded.prompt_tokens THEN 9223372036854775807 ELSE prompt_tokens + excluded.prompt_tokens END,
+	completion_tokens = CASE WHEN completion_tokens < 0 THEN excluded.completion_tokens WHEN completion_tokens >= 9223372036854775807 - excluded.completion_tokens THEN 9223372036854775807 ELSE completion_tokens + excluded.completion_tokens END,
+	cached_tokens = CASE WHEN cached_tokens < 0 THEN excluded.cached_tokens WHEN cached_tokens >= 9223372036854775807 - excluded.cached_tokens THEN 9223372036854775807 ELSE cached_tokens + excluded.cached_tokens END,
 	decode_tok_s_sum = decode_tok_s_sum + excluded.decode_tok_s_sum,
-	decode_tok_s_count = decode_tok_s_count + excluded.decode_tok_s_count,
+	decode_tok_s_count = CASE WHEN decode_tok_s_count < 0 THEN excluded.decode_tok_s_count WHEN decode_tok_s_count >= 9223372036854775807 - excluded.decode_tok_s_count THEN 9223372036854775807 ELSE decode_tok_s_count + excluded.decode_tok_s_count END,
 	prefill_tok_s_sum = prefill_tok_s_sum + excluded.prefill_tok_s_sum,
-	prefill_tok_s_count = prefill_tok_s_count + excluded.prefill_tok_s_count,
+	prefill_tok_s_count = CASE WHEN prefill_tok_s_count < 0 THEN excluded.prefill_tok_s_count WHEN prefill_tok_s_count >= 9223372036854775807 - excluded.prefill_tok_s_count THEN 9223372036854775807 ELSE prefill_tok_s_count + excluded.prefill_tok_s_count END,
 	ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
-	ttft_ms_count = ttft_ms_count + excluded.ttft_ms_count,
+	ttft_ms_count = CASE WHEN ttft_ms_count < 0 THEN excluded.ttft_ms_count WHEN ttft_ms_count >= 9223372036854775807 - excluded.ttft_ms_count THEN 9223372036854775807 ELSE ttft_ms_count + excluded.ttft_ms_count END,
 	updated_at_ms = excluded.updated_at_ms
 `,
 		modelID, engine, day,
@@ -318,7 +318,7 @@ func (s *PerfRollupStore) incrementCounter(modelID, engine string, at time.Time,
 INSERT INTO model_perf_daily (model_id, engine, day, error_count, updated_at_ms)
 VALUES (?, ?, ?, 1, ?)
 ON CONFLICT(model_id, engine, day) DO UPDATE SET
-	error_count = error_count + 1,
+	error_count = CASE WHEN error_count < 0 THEN 1 WHEN error_count >= 9223372036854775807 - 1 THEN 9223372036854775807 ELSE error_count + 1 END,
 	updated_at_ms = excluded.updated_at_ms
 `
 	case "eviction_count":
@@ -326,7 +326,7 @@ ON CONFLICT(model_id, engine, day) DO UPDATE SET
 INSERT INTO model_perf_daily (model_id, engine, day, eviction_count, updated_at_ms)
 VALUES (?, ?, ?, 1, ?)
 ON CONFLICT(model_id, engine, day) DO UPDATE SET
-	eviction_count = eviction_count + 1,
+	eviction_count = CASE WHEN eviction_count < 0 THEN 1 WHEN eviction_count >= 9223372036854775807 - 1 THEN 9223372036854775807 ELSE eviction_count + 1 END,
 	updated_at_ms = excluded.updated_at_ms
 `
 	default:
@@ -410,27 +410,27 @@ func (s *PerfRollupStore) SummaryWithEngineResolver(
 		evictionCount int64
 		lastDay       string
 	}
+	// Query per-day rows directly instead of SQLite SUM() so multi-day
+	// integer totals exceeding math.MaxInt64 never trigger SQLite's
+	// "integer overflow" error and legacy REAL columns scan cleanly.
 	rows, err := s.db.Query(`
 SELECT
 	model_id,
 	engine,
-	SUM(request_count),
-	SUM(prompt_tokens),
-	SUM(completion_tokens),
-	SUM(cached_tokens),
-	SUM(decode_tok_s_sum),
-	SUM(decode_tok_s_count),
-	SUM(CASE WHEN completion_tokens > 0 OR decode_tok_s_count > 0 THEN prefill_tok_s_sum ELSE 0 END),
-	SUM(CASE WHEN completion_tokens > 0 OR decode_tok_s_count > 0 THEN prefill_tok_s_count ELSE 0 END),
-	SUM(error_count),
-	SUM(eviction_count),
-	MAX(day)
+	request_count,
+	prompt_tokens,
+	completion_tokens,
+	cached_tokens,
+	decode_tok_s_sum,
+	decode_tok_s_count,
+	prefill_tok_s_sum,
+	prefill_tok_s_count,
+	error_count,
+	eviction_count,
+	day
 FROM model_perf_daily
 WHERE day >= ?
-GROUP BY model_id, engine
-ORDER BY SUM(request_count) DESC, model_id ASC
-LIMIT ?
-`, cutoffDay, maxRollupQueryRows)
+`, cutoffDay)
 	if err != nil {
 		return res, err
 	}
@@ -440,26 +440,36 @@ LIMIT ?
 	concreteEngines := make(map[string]map[string]struct{})
 	for rows.Next() {
 		var r rawDailyRow
+		var reqCnt, promptTok, compTok, cachedTok, decCnt, preCnt, errCnt, evictCnt saturatedInt64
 		if scanErr := rows.Scan(
 			&r.modelID, &r.storedEngine,
-			&r.reqCount, &r.promptTok, &r.compTok, &r.cachedTok,
-			&r.decSum, &r.decCnt,
-			&r.preSum, &r.preCnt,
-			&r.errCount, &r.evictionCount,
+			&reqCnt, &promptTok, &compTok, &cachedTok,
+			&r.decSum, &decCnt,
+			&r.preSum, &preCnt,
+			&errCnt, &evictCnt,
 			&r.lastDay,
 		); scanErr != nil {
 			return res, scanErr
 		}
-		if isLegacyUnresolvedEngine(r.storedEngine) {
-			if resolveEngine != nil {
-				r.resolved = normalizeRollupEngine(r.modelID, resolveEngine(r.modelID, r.storedEngine), "")
-			} else {
-				r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
-			}
-			r.legacyProxy = r.resolved == "proxy"
+		r.reqCount = int64(reqCnt)
+		r.promptTok = int64(promptTok)
+		r.compTok = int64(compTok)
+		r.cachedTok = int64(cachedTok)
+		r.decCnt = int64(decCnt)
+		r.preCnt = int64(preCnt)
+		r.errCount = int64(errCnt)
+		r.evictionCount = int64(evictCnt)
+		if r.compTok == 0 && r.decCnt == 0 {
+			r.preSum = 0
+			r.preCnt = 0
+		}
+
+		if resolveEngine != nil {
+			r.resolved = normalizeRollupEngine(r.modelID, resolveEngine(r.modelID, r.storedEngine), "")
 		} else {
 			r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
 		}
+		r.legacyProxy = !isConcreteRollupEngine(r.storedEngine) && r.resolved == "proxy"
 		if !r.legacyProxy && isConcreteRollupEngine(r.resolved) {
 			if concreteEngines[r.modelID] == nil {
 				concreteEngines[r.modelID] = make(map[string]struct{})
@@ -509,19 +519,19 @@ LIMIT ?
 			}
 			byKey[mergedKey] = agg
 		}
-		agg.item.RequestCount += r.reqCount
-		agg.item.PromptTokens += r.promptTok
-		agg.item.CompletionTokens += r.compTok
-		agg.item.CachedTokens += r.cachedTok
-		agg.item.ErrorCount += r.errCount
-		agg.item.EvictionCount += r.evictionCount
+		agg.item.RequestCount = saturatingAddInt64(agg.item.RequestCount, r.reqCount)
+		agg.item.PromptTokens = saturatingAddInt64(agg.item.PromptTokens, r.promptTok)
+		agg.item.CompletionTokens = saturatingAddInt64(agg.item.CompletionTokens, r.compTok)
+		agg.item.CachedTokens = saturatingAddInt64(agg.item.CachedTokens, r.cachedTok)
+		agg.item.ErrorCount = saturatingAddInt64(agg.item.ErrorCount, r.errCount)
+		agg.item.EvictionCount = saturatingAddInt64(agg.item.EvictionCount, r.evictionCount)
 		if r.lastDay > agg.item.LastSeenDay {
 			agg.item.LastSeenDay = r.lastDay
 		}
 		agg.decSum += r.decSum
-		agg.decCnt += r.decCnt
+		agg.decCnt = saturatingAddInt64(agg.decCnt, r.decCnt)
 		agg.preSum += r.preSum
-		agg.preCnt += r.preCnt
+		agg.preCnt = saturatingAddInt64(agg.preCnt, r.preCnt)
 	}
 
 	sampleRows, err := s.db.Query(`
@@ -676,6 +686,61 @@ func canonicalizeKnownLocalEngine(engine string) string {
 	}
 }
 
+// CanonicalConcreteEngine returns the canonical rollup engine token when
+// engine names a concrete local runtime or known cloud/agent provider, or ""
+// for generic, unresolved, or malformed tokens (such as "local", "cloud",
+// "api", "gateway", "proxy", "remote", "other", "pi", or arbitrary strings).
+func CanonicalConcreteEngine(engine string) string {
+	if localEng := canonicalizeKnownLocalEngine(engine); localEng != "" {
+		return localEng
+	}
+	return canonicalizeKnownProviderEngine(engine)
+}
+
+func canonicalizeKnownProviderEngine(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "codex":
+		return "codex"
+	case "antigravity", "agy":
+		return "antigravity"
+	case "claude", "claude-code", "claude_code":
+		return "claude"
+	case "byok":
+		return "byok"
+	case "byor":
+		return "byor"
+	case "cursor":
+		return "cursor"
+	case "opencode":
+		return "opencode"
+	case "hermes":
+		return "hermes"
+	case "dsh":
+		return "dsh"
+	case "openai":
+		return "openai"
+	case "anthropic":
+		return "anthropic"
+	case "google":
+		return "google"
+	case "gemini":
+		return "gemini"
+	case "deepseek":
+		return "deepseek"
+	case "openrouter":
+		return "openrouter"
+	case "magpie":
+		return "magpie"
+	case "kimi", "moonshot", "qwen", "qwen-code", "aider", "goose", "cline", "windsurf",
+		"xai", "grok", "mistral", "cohere", "groq", "together", "fireworks",
+		"bedrock", "vertex", "azure", "perplexity", "minimax", "zhipu", "glm",
+		"siliconflow", "volcengine", "doubao", "baichuan":
+		return strings.ToLower(strings.TrimSpace(engine))
+	default:
+		return ""
+	}
+}
+
 func isByokModelID(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	return lower == "localmodels-byok" ||
@@ -695,7 +760,7 @@ func isLocalLibraryModelID(modelID string) bool {
 	}
 	return strings.HasPrefix(lower, "localmodels-lib-") ||
 		strings.HasPrefix(lower, "localmodels-lib/") ||
-		strings.HasPrefix(lower, "localmodels-library/localmodels-lib-") ||
+		strings.HasPrefix(lower, "localmodels-library/") ||
 		strings.HasPrefix(lower, "localmodels/")
 }
 
@@ -737,37 +802,25 @@ func classifyRollupEngineFromClient(client string) string {
 	}
 }
 
-func isLegacyUnresolvedEngine(engine string) bool {
-	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "", "local", "other", "pi":
-		return true
-	default:
-		return false
-	}
-}
-
 func isConcreteRollupEngine(engine string) bool {
-	if canonicalizeKnownLocalEngine(engine) != "" {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "", "api", "cloud", "gateway", "local", "other", "pi", "proxy", "remote":
-		return false
-	default:
-		return true
-	}
+	return CanonicalConcreteEngine(engine) != ""
 }
 
 func normalizeRollupEngine(modelID, engine, client string) string {
 	if localEng := canonicalizeKnownLocalEngine(engine); localEng != "" {
 		return localEng
 	}
-	trimmed := strings.ToLower(strings.TrimSpace(engine))
-	if !isLegacyUnresolvedEngine(trimmed) {
-		if len(trimmed) > 64 {
-			return trimmed[:64]
-		}
-		return trimmed
+	if isByokModelID(modelID) {
+		return "byok"
+	}
+	if isExternalGatewayModelID(modelID) {
+		return "proxy"
+	}
+	if isLocalLibraryModelID(modelID) {
+		return "local"
+	}
+	if providerEng := canonicalizeKnownProviderEngine(engine); providerEng != "" {
+		return providerEng
 	}
 	if fromID := classifyRollupEngineFromModelID(modelID); fromID != "" {
 		return fromID
@@ -776,6 +829,77 @@ func normalizeRollupEngine(modelID, engine, client string) string {
 		return fromClient
 	}
 	return "proxy"
+}
+
+type saturatedInt64 int64
+
+func (s *saturatedInt64) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*s = 0
+		return nil
+	case int64:
+		if v < 0 {
+			*s = 0
+		} else {
+			*s = saturatedInt64(v)
+		}
+		return nil
+	case float64:
+		*s = saturateFloatToInt64(v)
+		return nil
+	case []byte:
+		return s.scanString(string(v))
+	case string:
+		return s.scanString(v)
+	default:
+		return fmt.Errorf("unsupported rollup integer type %T", src)
+	}
+}
+
+func (s *saturatedInt64) scanString(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		*s = 0
+		return nil
+	}
+	if iv, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if iv < 0 {
+			*s = 0
+		} else {
+			*s = saturatedInt64(iv)
+		}
+		return nil
+	}
+	fv, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return err
+	}
+	*s = saturateFloatToInt64(fv)
+	return nil
+}
+
+func saturateFloatToInt64(v float64) saturatedInt64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if math.IsInf(v, 1) || v >= float64(math.MaxInt64) {
+		return saturatedInt64(math.MaxInt64)
+	}
+	return saturatedInt64(v)
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b <= 0 {
+		return a
+	}
+	if a >= math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func validBoundedPositiveFloat(v *float64, maxVal float64) bool {

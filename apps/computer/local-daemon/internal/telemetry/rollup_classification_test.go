@@ -196,6 +196,105 @@ func TestRollupEngineClassificationLocalVsCloudAndProxy(t *testing.T) {
 			snap:    snap,
 			want:    "proxy",
 		},
+		{
+			name:     "generic cloud token never overrides codex model namespace",
+			modelID:  "codex/gpt-6.3-astra",
+			explicit: "cloud",
+			snap:     nil,
+			want:     "codex",
+		},
+		{
+			name:     "generic cloud token never overrides localmodels-lib prefix without snapshot",
+			modelID:  "localmodels-lib/foo",
+			explicit: "cloud",
+			snap:     nil,
+			want:     "local",
+		},
+		{
+			name:     "generic cloud token never overrides localmodels-library prefix without snapshot",
+			modelID:  "localmodels-library/foo",
+			explicit: "cloud",
+			snap:     nil,
+			want:     "local",
+		},
+		{
+			name:     "generic cloud token never overrides local catalog engine",
+			modelID:  "localmodels-lib-spark-x2-6-4b",
+			explicit: "cloud",
+			snap:     snap,
+			want:     "llama.cpp",
+		},
+		{
+			name:     "generic api token falls back to proxy for unknown model",
+			modelID:  "unknown-remote-70b",
+			explicit: "api",
+			snap:     nil,
+			want:     "proxy",
+		},
+		{
+			name:     "generic gateway token falls back to proxy for unknown model",
+			modelID:  "unknown-remote-70b",
+			explicit: "gateway",
+			snap:     nil,
+			want:     "proxy",
+		},
+		{
+			name:     "generic remote token falls back to proxy for unknown model",
+			modelID:  "unknown-remote-70b",
+			explicit: "remote",
+			snap:     nil,
+			want:     "proxy",
+		},
+		{
+			name:     "generic proxy token does not block client provider attribution",
+			modelID:  "gemini-4-neon",
+			explicit: "proxy",
+			client:   "Antigravity",
+			snap:     nil,
+			want:     "antigravity",
+		},
+		{
+			name:     "malformed engine string never leaks into rollup engine",
+			modelID:  "unknown-remote-70b",
+			explicit: "weird!!/bad",
+			snap:     nil,
+			want:     "proxy",
+		},
+		{
+			name:     "malformed engine string does not override codex prefix",
+			modelID:  "codex/gpt-6.3-astra",
+			explicit: "weird!!/bad",
+			snap:     nil,
+			want:     "codex",
+		},
+		{
+			name:     "malformed engine string does not override localmodels-lib prefix",
+			modelID:  "localmodels-lib/foo",
+			explicit: "weird!!/bad",
+			snap:     nil,
+			want:     "local",
+		},
+		{
+			name:     "valid explicit concrete local engine omlx preserved",
+			modelID:  "localmodels-lib/foo",
+			explicit: "omlx",
+			snap:     nil,
+			want:     "omlx",
+		},
+		{
+			name:     "valid explicit concrete local engine llama.cpp preserved",
+			modelID:  "localmodels-lib/foo",
+			explicit: "llama.cpp",
+			snap:     nil,
+			want:     "llama.cpp",
+		},
+		{
+			name:     "valid explicit concrete provider codex preserved",
+			modelID:  "gpt-6.3-astra",
+			explicit: "codex",
+			snap:     nil,
+			want:     "codex",
+		},
 	}
 
 	for _, tc := range cases {
@@ -733,5 +832,105 @@ func TestPerfRollupStoreConcurrentRecordAndSummaryRace(t *testing.T) {
 		if m.Engine == "local" {
 			t.Fatalf("unexpected engine='local' under concurrent writes: %+v", m)
 		}
+	}
+}
+
+func TestPerfRollupStoreTokenOverflowSaturationAndLegacyRealSumScan(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dbPath := filepath.Join(t.TempDir(), "telemetry", "perf-rollup.sqlite")
+
+	store, err := OpenPerfRollupStore(dbPath, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("OpenPerfRollupStore: %v", err)
+	}
+
+	// 1. Writing math.MaxInt64 tokens 3 times on the same day must saturate safely
+	// as SQLite INTEGER without promoting to REAL or breaking Summary(7).
+	for i := range 3 {
+		if err := store.RecordRequest(CompletedRequestMetric{
+			ModelID:          "codex/gpt-6.3-astra",
+			Engine:           "codex",
+			Timestamp:        now.Add(time.Duration(i) * time.Second),
+			PromptTokens:     uint64(math.MaxInt64),
+			CompletionTokens: uint64(math.MaxInt64),
+			CachedTokens:     uint64(math.MaxInt64),
+		}); err != nil {
+			t.Fatalf("RecordRequest(%d): %v", i, err)
+		}
+	}
+
+	sum1, err := store.Summary(7)
+	if err != nil {
+		t.Fatalf("Summary(7) after 3x MaxInt64 writes failed: %v", err)
+	}
+	if len(sum1.Models) != 1 {
+		t.Fatalf("expected 1 model, got %+v", sum1.Models)
+	}
+	m := sum1.Models[0]
+	if m.RequestCount != 3 {
+		t.Fatalf("RequestCount = %d, want 3", m.RequestCount)
+	}
+	if m.PromptTokens != math.MaxInt64 || m.CompletionTokens != math.MaxInt64 || m.CachedTokens != math.MaxInt64 {
+		t.Fatalf("expected saturated MaxInt64 totals, got prompt=%d comp=%d cached=%d",
+			m.PromptTokens, m.CompletionTokens, m.CachedTokens)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 2. Direct legacy SQLite fixture: multiple daily rows whose SUM(...) exceeds math.MaxInt64
+	// (causing SQLite SUM() to return float64 REAL) plus generic/malformed legacy engine strings.
+	rawDB, err := sdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sdb.Open: %v", err)
+	}
+	overflowSQL := `
+INSERT INTO model_perf_daily (
+	model_id, engine, day, request_count, prompt_tokens, completion_tokens, cached_tokens,
+	decode_tok_s_sum, decode_tok_s_count, prefill_tok_s_sum, prefill_tok_s_count,
+	ttft_ms_sum, ttft_ms_count, error_count, eviction_count, updated_at_ms
+) VALUES
+	('codex/gpt-6.3-astra', 'cloud', '2026-12-25', 5, 9223372036854775807, 9223372036854775807, 9223372036854775807, 0, 0, 0, 0, 0, 0, 0, 0, 1798161600000),
+	('codex/gpt-6.3-astra', 'codex', '2026-12-24', 2, 2.7670116110564327e+19, 2.7670116110564327e+19, 2.7670116110564327e+19, 0, 0, 0, 0, 0, 0, 0, 0, 1798075200000),
+	('localmodels-lib/foo', 'cloud', '2026-12-25', 4, 1000, 200, 100, 200.0, 4, 1600.0, 4, 400.0, 4, 0, 0, 1798161600000),
+	('unknown-legacy-model', 'weird!!/bad', '2026-12-25', 2, 500, 50, 0, 100.0, 2, 500.0, 2, 200.0, 2, 0, 0, 1798161600000);
+`
+	if _, err := rawDB.Exec(overflowSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed overflow rows: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	reopened, err := OpenPerfRollupStore(dbPath, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("reopen OpenPerfRollupStore: %v", err)
+	}
+	defer reopened.Close()
+
+	sum2, err := reopened.Summary(7)
+	if err != nil {
+		t.Fatalf("Summary(7) on multi-day REAL overflow fixture failed: %v", err)
+	}
+	byModel := make(map[string]ModelPerfRollup, len(sum2.Models))
+	for _, item := range sum2.Models {
+		byModel[item.ModelID] = item
+	}
+
+	codex := byModel["codex/gpt-6.3-astra"]
+	if codex.Engine != "codex" || codex.RequestCount != 10 {
+		t.Fatalf("merged overflow codex = %+v, want engine=codex req=10", codex)
+	}
+	if codex.PromptTokens != math.MaxInt64 || codex.CompletionTokens != math.MaxInt64 || codex.CachedTokens != math.MaxInt64 {
+		t.Fatalf("overflow codex totals = (%d,%d,%d), want saturated MaxInt64",
+			codex.PromptTokens, codex.CompletionTokens, codex.CachedTokens)
+	}
+	if foo := byModel["localmodels-lib/foo"]; foo.Engine != "local" {
+		t.Fatalf("legacy localmodels-lib/foo with engine='cloud' = %+v, want engine=local", foo)
+	}
+	if unk := byModel["unknown-legacy-model"]; unk.Engine != "proxy" {
+		t.Fatalf("legacy malformed engine row = %+v, want engine=proxy", unk)
 	}
 }

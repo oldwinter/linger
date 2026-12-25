@@ -390,18 +390,16 @@ func (d *Daemon) resolveTelemetryContextWindow(runtimeType, modelID string) uint
 }
 
 func (d *Daemon) resolveTelemetryRollupEngine(runtimeType, modelID, explicitEngine string) string {
-	if localEngine := strings.TrimSpace(d.resolveLocalPiEngine(runtimeType, modelID)); localEngine != "" {
+	if localEngine := telemetry.CanonicalConcreteEngine(d.resolveLocalPiEngine(runtimeType, modelID)); localEngine != "" {
 		return localEngine
 	}
-	if eng := strings.TrimSpace(explicitEngine); eng != "" && !strings.EqualFold(eng, "local") && !strings.EqualFold(eng, "pi") {
+	if eng := telemetry.CanonicalConcreteEngine(explicitEngine); eng != "" {
 		return eng
 	}
-	switch rt := strings.ToLower(strings.TrimSpace(runtimeType)); rt {
-	case "", "pi":
-		return ""
-	default:
+	if rt := telemetry.CanonicalConcreteEngine(runtimeType); rt != "" {
 		return rt
 	}
+	return ""
 }
 
 func telemetryClientLabel(runtimeType string) string {

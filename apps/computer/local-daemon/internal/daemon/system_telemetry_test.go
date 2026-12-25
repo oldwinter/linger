@@ -776,4 +776,16 @@ func TestObserveOperationTelemetryPropagatesStructuredEngineToPerfRollup(t *test
 	if spark := byModel["localmodels-library/localmodels-lib-spark-x2-6-4b/Spark-X2"]; spark.DecodeTokSAvg == nil || *spark.DecodeTokSAvg != 60.0 || spark.PrefillTokSAvg == nil || *spark.PrefillTokSAvg != 1600.0 {
 		t.Fatalf("local spark rates = (decode=%v, prefill=%v), want (60.0, 1600.0)", spark.DecodeTokSAvg, spark.PrefillTokSAvg)
 	}
+
+	// 8. Generic/malformed frame.Engine ("cloud", "weird!!/bad") must never shadow
+	// structured RuntimeType or local-library classification.
+	if got := d.resolveTelemetryRollupEngine("codex", "gpt-5.4", "cloud"); got != "codex" {
+		t.Fatalf("resolveTelemetryRollupEngine(codex, gpt-5.4, cloud) = %q, want codex", got)
+	}
+	if got := d.resolveTelemetryRollupEngine("pi", "localmodels-lib/foo", "cloud"); got != "" {
+		t.Fatalf("resolveTelemetryRollupEngine(pi, localmodels-lib/foo, cloud) = %q, want empty (defer to local catalog/prefix)", got)
+	}
+	if got := d.resolveTelemetryRollupEngine("antigravity", "gemini-4-neon", "weird!!/bad"); got != "antigravity" {
+		t.Fatalf("resolveTelemetryRollupEngine(antigravity, gemini-4-neon, weird!!/bad) = %q, want antigravity", got)
+	}
 }
