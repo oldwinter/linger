@@ -276,7 +276,10 @@ export function useConversationV2Stream({
   const resumeStreamRef = useRef<(() => void) | null>(null);
   const prevAutoRefreshRef = useRef(autoRefresh);
   const autoRefreshRef = useRef(autoRefresh);
-  autoRefreshRef.current = autoRefresh;
+
+  useEffect(() => {
+    autoRefreshRef.current = autoRefresh;
+  }, [autoRefresh]);
 
   const clearEmptyGraceTimer = useCallback(() => {
     if (emptyGraceTimerRef.current !== null) {
