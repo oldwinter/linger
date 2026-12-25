@@ -1,4 +1,5 @@
 import { createRuntimeModelCall } from "../../../src/runtime-model-call.js";
+import { modelCallPolicies } from "../../../src/model-tasks.js";
 import { runtimeModelGateway } from "../../../src/agent/runner-gateway/runtime-model-gateway.js";
 import { createLocalContextRuntimeBackend } from "../../../src/agent/executor/local-backend.js";
 import {
@@ -12,6 +13,7 @@ import {
   chmod,
   copyFile,
   cp,
+  glob,
   mkdir,
   mkdtemp,
   readdir,
@@ -147,6 +149,26 @@ const installTeamHubCli = async (directory: string): Promise<void> => {
 
 const processTest =
   process.env.LINGER_GO_LOCAL_DAEMON_TEST === "1" ? it : it.skip;
+
+// The sandbox already allows each Context to write its own CODEX_HOME.
+// Keep the evidence there across exits and restarts, scoped to this Daemon.
+const codexMarkers = (state: string, name: string) =>
+  glob(`*/${name}`, {
+    cwd: path.join(state, "runtime-homes", "codex"),
+    withFileTypes: true,
+  });
+
+const readCodexMarker = async (state: string, name: string) => {
+  let contents = "";
+  for await (const file of codexMarkers(state, name)) {
+    contents += await readFile(path.join(file.parentPath, file.name), "utf8");
+  }
+  // Only the Manager takes a PID baseline before any process has hung.
+  if (!contents && name !== "hang.pids" && name !== "codex.spawns") {
+    throw new Error(`Missing Codex fixture marker: ${name}`);
+  }
+  return contents;
+};
 
 // Issues from the TeamHub fixture, whose origin is known only after it listens.
 /**
@@ -314,6 +336,7 @@ processTest(
       agentActorId: "actor-pi-own-key",
     };
     const piModel = "localmodels-lib-fixture/model";
+    const standbyModel = "localmodels-lib-standby/model";
     const token = runnerToken(computerId, owner.tenantId, owner.ownerActorId);
     const gateway = createTestRunnerGateway({
       computerDaemonIdentityVerifier: createComputerDaemonIdentityVerifier(),
@@ -343,7 +366,13 @@ processTest(
     const inputs: string[] = [];
     const authHeaders: Array<string | undefined> = [];
     const sessionErrors: string[] = [];
+    let healthChecks = 0;
     const server = createServer((request, response) => {
+      if (request.method === "GET" && request.url === "/health") {
+        healthChecks++;
+        response.writeHead(200).end("ok");
+        return;
+      }
       if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
         response.writeHead(404).end();
         return;
@@ -400,18 +429,57 @@ processTest(
       );
       const binary = path.join(root, "bin", "linger-computer-daemon");
       const config = path.join(root, "computer.json");
-      const profile = path.join(
-        root,
-        "daemon-state",
-        "model-source",
-        "pi-home",
-        ".pi",
-        "agent",
-      );
+      const source = path.join(root, "daemon-state", "model-source");
+      const profile = path.join(source, "pi-home", ".pi", "agent");
+      const baseUrl = `http://127.0.0.1:${port}/v1`;
+      const tool = path.join(root, "localmodels-fixture");
+      const keyFile = path.join(source, "fixture-key");
+      // Only supply library status. The Daemon must acquire a real use lease
+      // and probe the loopback engine before dispatching a background call.
+      const row = {
+        name: "Fixture",
+        quant: "f16",
+        fit: "system",
+        pool: "system",
+        context_tokens: 128_000,
+        availability: { downloadable: true },
+      };
+      const library = {
+        schema: "localmodels.library-status/v1",
+        host: {
+          platform: process.platform,
+          arch: os.arch() === "x64" ? "x86_64" : os.arch(),
+        },
+        models: [
+          {
+            ...row,
+            id: "fixture",
+            pi_model: piModel,
+            state: "loaded",
+            endpoint: { base_url: baseUrl },
+            pi_spec: {
+              provider: "localmodels-lib-fixture",
+              model: "model",
+              pi_model: piModel,
+              base_url: baseUrl,
+              api_key_file: keyFile,
+              context_tokens: row.context_tokens,
+            },
+          },
+          { ...row, id: "standby", pi_model: standbyModel, state: "idle" },
+        ],
+      };
       const credential = path.join(root, "runner-token");
       await mkdir(profile, { recursive: true });
       await Promise.all([
         installDaemonBinary(binary),
+        writeFile(keyFile, "fixture", { mode: 0o600 }),
+        writeFile(`${tool}.json`, JSON.stringify(library)),
+        writeFile(
+          tool,
+          '#!/bin/sh\n[ "$5 $6" = "library status" ] || exit 1\nexec /bin/cat "$0.json"\n',
+          { mode: 0o700 },
+        ),
         writeFile(credential, token, { mode: 0o600 }),
         writeFile(
           path.join(profile, "settings.json"),
@@ -425,14 +493,14 @@ processTest(
           JSON.stringify({
             providers: {
               "localmodels-lib-fixture": {
-                baseUrl: `http://127.0.0.1:${port}/v1`,
+                baseUrl,
                 api: "openai-completions",
                 apiKey: "fixture",
                 models: [{ id: "model" }],
               },
               // Stands in for the person's own BYOK endpoint and API key.
               "localmodels-byok": {
-                baseUrl: `http://127.0.0.1:${port}/v1`,
+                baseUrl,
                 api: "openai-completions",
                 apiKey: "fixture-own-key",
                 models: [{ id: "hosted" }],
@@ -450,6 +518,12 @@ processTest(
               token_file: credential,
             },
             state_directory: path.join(root, "daemon-state"),
+            local_models: {
+              python: tool,
+              module_directory: root,
+              state_directory: source,
+              base_directory: source,
+            },
             enabled_runtimes: ["pi"],
             runtime_paths: { pi },
             workspace_grants: [
@@ -484,12 +558,49 @@ processTest(
           expect(gateway.supportsModelInvoke(computerId, "pi"), stderr).toBe(
             true,
           );
+          expect(
+            gateway.localModelsSnapshot(computerId)?.models,
+            stderr,
+          ).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ pi_model: piModel, state: "loaded" }),
+              expect.objectContaining({
+                pi_model: standbyModel,
+                state: "idle",
+              }),
+            ]),
+          );
         },
         { timeout: 15_000 },
       );
       expect(gateway.supportsModelInvoke(computerId, "codex")).toBe(false);
       expect(gateway.supportsModelInvoke(computerId, "claude")).toBe(false);
       const signal = AbortSignal.timeout(20_000);
+      // Address the idle row directly so fallback routing cannot substitute
+      // the loaded default. No inference may reach the engine.
+      await expect(
+        gateway.invokeModel(computerId, {
+          ...owner,
+          agentId: "agent-pi-background",
+          runtimeType: "pi",
+          model: standbyModel,
+          mode: "text",
+          reasoningEffort: "none",
+          input: "Standby fixture",
+          queue: {
+            kind: "wiki",
+            key: "fixture-standby",
+            priority: modelCallPolicies.wiki.priority,
+          },
+          timeoutMs: 20_000,
+          signal,
+        }),
+      ).resolves.toMatchObject({
+        outcome: "unavailable",
+        failure_code: "local_model_standby",
+      });
+      expect(inputs).toHaveLength(0);
+      const beforeInference = healthChecks;
       await expect(
         model.chain(
           { kind: "memory", key: "fixture-facts", owner, signal },
@@ -522,6 +633,7 @@ processTest(
         contextWindow: 128_000,
       });
       expect(inputs).toHaveLength(2);
+      expect(healthChecks - beforeInference).toBeGreaterThanOrEqual(2);
       expect(inputs[1]).toContain("Wiki fixture evidence");
       // Configured Another Me placements override Pi's default model and switch providers.
       await expect(
@@ -1385,7 +1497,7 @@ processTest(
       session: { threadId: "thread-go-canary" },
     });
     expect(
-      (await readFile(`${codex}.turn-starts`, "utf8")).trim().split("\n"),
+      (await readCodexMarker(state, "codex.turn-starts")).trim().split("\n"),
     ).toEqual(["turn-go-canary"]);
     if (steeredResult.type !== "run") {
       throw new Error("Expected Codex run result");
@@ -1579,13 +1691,12 @@ processTest(
     // #195: real Go process cleanup -> negotiated Gateway error -> same-home
     // retry. The native fixture is deterministic; the separate live acceptance
     // must also prove resident reuse and the TeamHub/PG terminal.
-    await writeFile(`${hangMarker}.pids`, "", { mode: 0o600 });
     const killed = await gateway.startOperation(cancellationTarget);
     const killedResult = killed.result.catch((error: unknown) => error);
     let killedPid = 0;
     await vi.waitFor(
       async () => {
-        const pids = (await readFile(`${hangMarker}.pids`, "utf8"))
+        const pids = (await readCodexMarker(state, "hang.pids"))
           .trim()
           .split("\n")
           .filter(Boolean)
@@ -1630,6 +1741,10 @@ processTest(
       await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
     }
 
+    // The SIGTERM case used this same Context. Wait for a fresh marker.
+    for await (const file of codexMarkers(state, "hang.started")) {
+      await rm(path.join(file.parentPath, file.name));
+    }
     let cancellable:
       | Awaited<ReturnType<RunnerGateway["startOperation"]>>
       | undefined;
@@ -1646,7 +1761,7 @@ processTest(
     if (!cancellable) throw new Error("Cancellable Operation was not admitted");
     await vi.waitFor(
       async () => {
-        await expect(readFile(`${hangMarker}.started`, "utf8")).resolves.toBe(
+        await expect(readCodexMarker(state, "hang.started")).resolves.toBe(
           "turn-go-canary\n",
         );
       },
@@ -1804,7 +1919,7 @@ processTest(
     let codexPids: number[] = [];
     await vi.waitFor(
       async () => {
-        codexPids = (await readFile(`${hangMarker}.pids`, "utf8"))
+        codexPids = (await readCodexMarker(state, "hang.pids"))
           .trim()
           .split("\n")
           .filter(Boolean)
@@ -2105,8 +2220,8 @@ case "$CODEX_HOME" in
     exit 0
     ;;
 esac
-echo spawn >> "$0.spawns"
-echo $$ >> "$0.pids"
+echo spawn >> "$CODEX_HOME/codex.spawns"
+echo $$ >> "$CODEX_HOME/codex.pids"
 exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persist-threads "$@"
 `,
         { mode: 0o700 },
@@ -2302,7 +2417,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
         status: "suspended",
       });
       const spawnCount = async () =>
-        (await readFile(`${codex}.spawns`, "utf8").catch(() => ""))
+        (await readCodexMarker(state, "codex.spawns"))
           .trim()
           .split("\n")
           .filter(Boolean).length;
@@ -3176,7 +3291,7 @@ const processCodexScript = (hang: string, mode: CodexMode): string => {
     );
   return script.replace(
     `if [ -f '${hang}' ]; then`,
-    `${message}\necho turn-go-canary > '${hang}.started'\nwhile [ -f '${hang}' ]; do sleep 0.05; done\nsteer_mode=0\nif false; then`,
+    `${message}\necho turn-go-canary > "$CODEX_HOME/hang.started"\nwhile [ -f '${hang}' ]; do sleep 0.05; done\nsteer_mode=0\nif false; then`,
   );
 };
 
@@ -3323,14 +3438,11 @@ const openProcessHarness = async (mode: CodexMode) => {
       await exited;
     }
   };
-  const turnStarts = (): Promise<string[]> =>
-    readFile(`${codex}.turn-starts`, "utf8").then(
-      (text) => text.trim().split("\n").filter(Boolean),
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return [];
-        throw error;
-      },
-    );
+  const turnStarts = async (): Promise<string[]> =>
+    (await readCodexMarker(state, "codex.turn-starts"))
+      .trim()
+      .split("\n")
+      .filter(Boolean);
 
   const admission = (
     fence: number,
@@ -3561,7 +3673,7 @@ processTest(
           threadId: "thread-go-canary",
         },
       });
-      const methods = (await readFile(`${h.codex}.methods`, "utf8"))
+      const methods = (await readCodexMarker(h.state, "codex.methods"))
         .trim()
         .split("\n");
       expect(methods).toEqual(
@@ -3614,7 +3726,7 @@ processTest(
       });
       await events.done;
       expect(await h.turnStarts()).toEqual(["turn-go-canary"]);
-      const pids = (await readFile(`${h.codex}.pids`, "utf8"))
+      const pids = (await readCodexMarker(h.state, "codex.pids"))
         .trim()
         .split("\n")
         .map(Number);
@@ -3750,7 +3862,6 @@ processTest(
       await Promise.all([mkdir(state), mkdir(workspace)]);
       await writeFile(credential, token, { mode: 0o600 });
       await writeFile(hangMarker, "wait");
-      await writeFile(`${hangMarker}.pids`, "");
       await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
       await new Promise<void>((resolve) =>
         server.listen(0, "127.0.0.1", resolve),
@@ -3811,7 +3922,7 @@ processTest(
         gateway,
         root,
         workspace,
-        hangMarker,
+        state,
         computerId,
         tenantId,
         ownerActorId,
@@ -3887,7 +3998,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
   gateway: RunnerGateway;
   root: string;
   workspace: string;
-  hangMarker: string;
+  state: string;
   computerId: string;
   tenantId: string;
   ownerActorId: string;
@@ -3896,7 +4007,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
     gateway,
     root,
     workspace,
-    hangMarker,
+    state,
     computerId,
     tenantId,
     ownerActorId,
@@ -3906,7 +4017,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
     placement: { runtimeType: "codex"; computerId: string };
   }
   const nativePids = async (): Promise<number[]> =>
-    (await readFile(`${hangMarker}.pids`, "utf8"))
+    (await readCodexMarker(state, "hang.pids"))
       .trim()
       .split("\n")
       .filter(Boolean)
@@ -4197,11 +4308,11 @@ case "$CODEX_HOME" in
     exit 0
     ;;
 esac
-echo spawn >> "$0.spawns"
-echo $$ >> "$0.pids"
+echo spawn >> "$CODEX_HOME/codex.spawns"
+echo $$ >> "$CODEX_HOME/codex.pids"
 record_method() {
   method=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"method":"\\([^"]*\\)".*/\\1/p')
-  if [ -n "$method" ]; then echo "$method" >> "$0.methods"; fi
+  if [ -n "$method" ]; then echo "$method" >> "$CODEX_HOME/codex.methods"; fi
 }
 read_request() {
   while IFS= read -r line; do
@@ -4252,11 +4363,11 @@ case "$line" in
 esac
 if ! read_request; then exit 0; fi
 reply '{}'
-echo 'turn-go-canary' >> "$0.turn-starts"
+echo 'turn-go-canary' >> "$CODEX_HOME/codex.turn-starts"
 echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thread-go-canary","turn":{"id":"turn-go-canary"}}}'
 if [ -f '${hangMarker}' ]; then
-  echo 'turn-go-canary' > '${hangMarker}.started'
-  echo "$$" >> '${hangMarker}.pids'
+  echo 'turn-go-canary' > "$CODEX_HOME/hang.started"
+  echo "$$" >> "$CODEX_HOME/hang.pids"
   if [ -f '${hangMarker}.cleanup-error' ]; then
     echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thread-go-canary","turnId":"turn-go-canary","item":{"type":"commandExecution","id":"command-cleanup-error","command":"sleep 90"}}}'
   fi
