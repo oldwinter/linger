@@ -81,6 +81,11 @@ type probeOptions struct {
 	skipAntigravityContextWindows bool
 	antigravityCustomWrapper      bool
 	attempt                       int
+	// defaultTimeout marks a probe whose caller left DiscoveryOptions.Timeout
+	// unset (<= 0), so the auth phase applies the runtime's own default cap
+	// (30s for Antigravity, 15s for other runtimes) instead of inheriting a
+	// shorter discovery stage budget (such as macOS 15s).
+	defaultTimeout bool
 }
 
 type probePreparationError struct {
@@ -103,10 +108,14 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 		return probePiRuntime(ctx, executable, environment, timeout, options)
 	}
 	policy := runtimeDetectionPolicies[runtimeType]
+	authTimeout := timeout
+	if options.defaultTimeout {
+		authTimeout = 0
+	}
 	authentication := runtimeProbeOutcome{Status: "ready"}
 	if policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
-		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, timeout, options)
+		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeoutForRuntime(runtimeType, authTimeout))
+		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, authTimeout, options)
 		authCancel()
 		if authentication.Status != "ready" {
 			return authentication
@@ -136,8 +145,8 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 		return runtimeProbeOutcome{Status: "incompatible", Code: "RUNTIME_INCOMPATIBLE", Message: "Runtime protocol handshake failed"}
 	}
 	if !policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
-		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, timeout, options)
+		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeoutForRuntime(runtimeType, authTimeout))
+		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, authTimeout, options)
 		authCancel()
 	}
 	authentication.protocolVerified = true
@@ -381,6 +390,13 @@ func boundedAntigravityAuthTimeout(timeout time.Duration) time.Duration {
 		return maximum
 	}
 	return timeout
+}
+
+func boundedAuthTimeoutForRuntime(runtimeType string, timeout time.Duration) time.Duration {
+	if runtimeType == "antigravity" {
+		return boundedAntigravityAuthTimeout(timeout)
+	}
+	return boundedAuthTimeout(timeout)
 }
 
 func runBoundedProbe(ctx context.Context, executable string, args []string, environment map[string]string, stdin string, timeout time.Duration) (string, string, error) {

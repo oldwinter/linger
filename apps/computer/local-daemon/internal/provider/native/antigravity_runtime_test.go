@@ -2393,6 +2393,61 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 }
 
+func TestAntigravityProbeCatalogRetryBudgetAndLateRecovery(t *testing.T) {
+	if antigravityProbeCatalogWait != 1200*time.Millisecond {
+		t.Fatalf("antigravityProbeCatalogWait = %v, want 1200ms", antigravityProbeCatalogWait)
+	}
+	if antigravityProbeCatalogRetryWait != 4800*time.Millisecond {
+		t.Fatalf("antigravityProbeCatalogRetryWait = %v, want 4800ms", antigravityProbeCatalogRetryWait)
+	}
+
+	t.Run("retry_budget_expands_only_with_ample_deadline_headroom", func(t *testing.T) {
+		if got := antigravityCatalogRetryWait(context.Background()); got != antigravityProbeCatalogWait {
+			t.Fatalf("no-deadline retry wait = %v, want %v", got, antigravityProbeCatalogWait)
+		}
+		tightCtx, tightCancel := context.WithTimeout(t.Context(), 3000*time.Millisecond)
+		defer tightCancel()
+		if got := antigravityCatalogRetryWait(tightCtx); got != antigravityProbeCatalogWait {
+			t.Fatalf("tight-deadline retry wait = %v, want %v", got, antigravityProbeCatalogWait)
+		}
+		wideCtx, wideCancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer wideCancel()
+		if got := antigravityCatalogRetryWait(wideCtx); got != antigravityProbeCatalogRetryWait {
+			t.Fatalf("30s-deadline retry wait = %v, want %v", got, antigravityProbeCatalogRetryWait)
+		}
+	})
+
+	t.Run("recovers_late_catalog_during_expanded_catalog_retry_window", func(t *testing.T) {
+		shortenForTest(t, &antigravityProbeCatalogWait, 100*time.Millisecond)
+		shortenForTest(t, &antigravityProbeCatalogRetryWait, 450*time.Millisecond)
+		shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
+		shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+
+		// First catalog wait is 100ms; expanded retry wait under a 5s budget is
+		// min(450ms, 4*100ms) = 400ms (total ~500ms). A config_option_update
+		// arriving at 220ms misses the old symmetric 100ms+100ms window yet
+		// recovers cleanly inside the expanded catalog_retry window.
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeEmptySessionsEnv:     "2",
+			agyFakeConfigUpdateDelayEnv: "220",
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		probe, err := ProbeAntigravityWithOptions(ctx, h.inv, AntigravityProbeOptions{
+			SkipContextWindows: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.AuthenticationRequired || len(probe.Models.Models) != 2 {
+			t.Fatalf("probe = %+v, want 2 models recovered during expanded catalog_retry window", probe)
+		}
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 (initial + single retry)", got)
+		}
+	})
+}
+
 func TestAntigravityCatalogDiscoversNoneEffort(t *testing.T) {
 	h := newAgyHarness(t, "turn", map[string]string{
 		agyFakeExtraModelsEnv: "gemini-lite",
