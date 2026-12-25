@@ -1557,7 +1557,6 @@ export function RoomChatComposerSection({
         {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
         {mode?.simple && (
           <>
-            <mode.Invitation busy={!allowOtherSuggestions} />
             <Suspense fallback={null}>
               <SimpleModeCheckupNotice
                 busy={suggestionBusy}

@@ -154,6 +154,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 export function SidebarFilterSortMenu({
   counts,
+  everyday = false,
   filterMode,
   helperGrouping = "default",
   hiddenSectionCount = 0,
@@ -168,6 +169,7 @@ export function SidebarFilterSortMenu({
   viewMode = "default",
 }: {
   counts: SidebarFilterCounts;
+  everyday?: boolean;
   filterMode: RoomFilterMode;
   helperGrouping?: HelperSidebarGrouping;
   hiddenSectionCount?: number;
@@ -261,7 +263,10 @@ export function SidebarFilterSortMenu({
   }
 
   const sections = useMemo<MenuSection[]>(() => {
-    const filterItems: ActionMenuItem[] = FILTER_OPTIONS.map((option) => {
+    const visibleFilterOptions = everyday
+      ? FILTER_OPTIONS.filter((option) => option.mode !== "mentions")
+      : FILTER_OPTIONS;
+    const filterItems: ActionMenuItem[] = visibleFilterOptions.map((option) => {
       const selected = option.mode === filterMode;
       const count = countForFilterMode(option.mode, counts);
       const showCount = option.mode !== "all" && count > 0;
@@ -332,7 +337,7 @@ export function SidebarFilterSortMenu({
 
     const result: MenuSection[] = [
       { items: filterItems, label: t(m.filterSectionLabel) },
-      { items: sortItems, label: t(m.sortSectionLabel) },
+      ...(everyday ? [] : [{ items: sortItems, label: t(m.sortSectionLabel) }]),
     ];
 
     if (onChangeViewMode || onOpenCustomizeSections) {
@@ -407,6 +412,7 @@ export function SidebarFilterSortMenu({
     return result;
   }, [
     counts,
+    everyday,
     filterMode,
     helperGrouping,
     hiddenSectionCount,

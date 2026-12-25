@@ -51,6 +51,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
 import { isLanguage, LANGUAGES, setLanguage } from "@/i18n/language";
+import { InterfaceLayoutSwitcher } from "@/features/rooms/interface-mode/interface-layout-switcher";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -175,31 +176,6 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
             </Select>
           </div>
         </SettingRow>
-        {mode && (
-          <SettingRow
-            label={t(modeMessages.mode)}
-            description={
-              mode.preview
-                ? t(modeMessages.previewing)
-                : t(modeMessages.deviceOnly)
-            }
-          >
-            <Select
-              align="right"
-              variant="pill"
-              aria-label={t(modeMessages.mode)}
-              placeholder={mode.preview ? t(modeMessages.preview) : undefined}
-              value={mode.preview ? "" : mode.simple ? "simple" : "expert"}
-              onValueChange={(value) => {
-                if (value === "simple" || value === "expert")
-                  mode.choose(value);
-              }}
-            >
-              <SelectItem value="simple">{t(modeMessages.simple)}</SelectItem>
-              <SelectItem value="expert">{t(modeMessages.expert)}</SelectItem>
-            </Select>
-          </SettingRow>
-        )}
         {mode?.simple && mode.setReplyRhythm ? (
           <SettingRow
             description={t(
@@ -287,6 +263,8 @@ export function AccountSettingsPage() {
 
   return (
     <SettingsPage title={t(settingsMessages.general)}>
+      <InterfaceLayoutSwitcher />
+
       {accountQuery.isPending ? (
         <div
           aria-busy="true"

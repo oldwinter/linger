@@ -63,23 +63,14 @@ export function RoomHeaderMenu({
       items: conversationItems,
       label: t(roomSurfaceMessages.conversationSection),
     },
-    ...(mode.simple
-      ? mode.items.length > 0
-        ? [
-            {
-              items: mode.items,
-              label: t(roomSurfaceMessages.modeAndSettingsSection),
-            },
-          ]
-        : []
-      : notificationAndViewActions.length > 0
-        ? [
-            {
-              items: notificationAndViewActions,
-              label: t(roomSurfaceMessages.notificationsAndViewSection),
-            },
-          ]
-        : []),
+    ...(notificationAndViewActions.length > 0
+      ? [
+          {
+            items: notificationAndViewActions,
+            label: t(roomSurfaceMessages.notificationsAndViewSection),
+          },
+        ]
+      : []),
     ...(effectiveLifecycleActions.length > 0
       ? [
           {

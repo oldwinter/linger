@@ -43,6 +43,9 @@ import { formatLocale, translate } from "@/i18n/language";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
+import { EverydayWorkingFolderInfoCard } from "../interface-mode/working-folder-entry";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { invalidateAgentProfileQueries } from "../room-nav-actions";
 import {
   teamHubIdentityQueryOptions,
@@ -379,11 +382,13 @@ export function AgentProfileContent({
     updateAgent.reset();
     setProfileDialogOpen("instructions");
   };
+  const t = useT();
   const resolvedModelLabel = useResolvedAgentModelLabel(
     client,
     tenantId,
     agentRegistration?.runtime,
   );
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
 
   return (
     <AgentInfoContent
@@ -402,6 +407,16 @@ export function AgentProfileContent({
       tenantId={tenantId}
       actor={actor}
       availability={agentAvailability}
+      workingFolderCard={
+        layoutPolicy.showWorkingFolderHeaderEntry &&
+        agentRegistration?.agent_management_id ? (
+          <EverydayWorkingFolderInfoCard
+            agentManagementId={agentRegistration.agent_management_id}
+            displayName={actorDisplayName(actor, t)}
+            tenantId={tenantId}
+          />
+        ) : undefined
+      }
       runtimeContextCard={
         <AgentRuntimeContextCard
           actorId={actor.id}

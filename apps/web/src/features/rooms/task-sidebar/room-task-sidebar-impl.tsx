@@ -10,6 +10,12 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
+import {
+  isRightPanelTabAllowed,
+  resolveLayoutPolicyFromContext,
+  resolveVisibleRightPanelTabs,
+} from "../interface-mode/layout-policy";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useRecordPanelDocumentOpen } from "../use-record-panel-document-open";
 import { useRoomMentionOptions } from "../chat/use-room-mention-options";
 import {
@@ -98,6 +104,7 @@ export function RoomTaskSidebarImpl({
   tenantId,
 }: RoomTaskSidebarImplProps) {
   const { client } = useTeamHubRuntime();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const recordPanelOpen = useRecordPanelDocumentOpen();
   const openMessage = useOpenRoomMessage(tenantId);
   const scope: PanelTabScope = useMemo(
@@ -219,6 +226,73 @@ export function RoomTaskSidebarImpl({
   const tabs = tabState.openTabIds
     .map((id) => tabState.tabs[id])
     .filter((tab): tab is NonNullable<typeof tab> => Boolean(tab));
+  const { effectiveActiveTabId, fellBackFromTabId, visibleTabs } = useMemo(
+    () =>
+      resolveVisibleRightPanelTabs(layoutPolicy, tabs, tabState.activeTabId),
+    [layoutPolicy, tabState.activeTabId, tabs],
+  );
+  const backgroundTabs = useMemo(
+    () =>
+      tabs.filter(
+        (tab) =>
+          tab.kind === "terminals" &&
+          !visibleTabs.some((candidate) => candidate.id === tab.id),
+      ),
+    [tabs, visibleTabs],
+  );
+  const rememberedEngineeringTabIdRef = useRef<string | null>(null);
+  const prevLayoutKindRef = useRef(layoutPolicy.layoutKind);
+  useEffect(() => {
+    if (layoutPolicy.layoutKind === "engineering") {
+      if (
+        prevLayoutKindRef.current === "everyday" &&
+        rememberedEngineeringTabIdRef.current &&
+        tabState.tabs[rememberedEngineeringTabIdRef.current] &&
+        tabState.activeTabId !== rememberedEngineeringTabIdRef.current
+      ) {
+        const restoredId = rememberedEngineeringTabIdRef.current;
+        prevLayoutKindRef.current = "engineering";
+        setTabState(setActivePanelTab(scope, restoredId));
+        return;
+      }
+      if (tabState.activeTabId) {
+        rememberedEngineeringTabIdRef.current = tabState.activeTabId;
+      }
+      prevLayoutKindRef.current = "engineering";
+      return;
+    }
+
+    // Switching from Engineering -> Everyday: remember the active Engineering tab
+    // and ensure a valid Everyday fallback tab exists when no allowed tab is open.
+    if (prevLayoutKindRef.current === "engineering" && tabState.activeTabId) {
+      rememberedEngineeringTabIdRef.current = tabState.activeTabId;
+    }
+    prevLayoutKindRef.current = "everyday";
+
+    if (panelVisible && fellBackFromTabId && !effectiveActiveTabId) {
+      const next =
+        directPeer?.kind === "agent"
+          ? openPanelTab(scope, {
+              kind: "agentInfo",
+              actorId: directPeer.id,
+              title: directPeer.display_name,
+            })
+          : openPanelTab(scope, {
+              kind: "file",
+              title: PANEL_COLLECTION_TAB_TITLES.file,
+            });
+      setTabState(next);
+    }
+  }, [
+    directPeer,
+    effectiveActiveTabId,
+    fellBackFromTabId,
+    layoutPolicy.layoutKind,
+    panelVisible,
+    scope,
+    tabState.activeTabId,
+    tabState.tabs,
+  ]);
   useEffect(() => {
     let next = readPanelTabState(scope);
     let changed = false;
@@ -246,6 +320,7 @@ export function RoomTaskSidebarImpl({
     if (changed) setTabState(next);
   }, [actors.items, directPeer, panelTabRevision, scope]);
   function createChoice(choice: PanelCreateChoice) {
+    if (!isRightPanelTabAllowed(layoutPolicy, choice)) return;
     const next = openPanelCreationChoice(
       scope,
       choice,
@@ -260,8 +335,9 @@ export function RoomTaskSidebarImpl({
     <TaskSidebar
       initiallyOpen={initiallyOpen}
       accountId={accountId}
-      activeTabId={tabState.activeTabId}
+      activeTabId={effectiveActiveTabId}
       actors={actors.items}
+      backgroundTabs={backgroundTabs}
       directPeer={directPeer}
       isDirectRoom={isDirectRoom}
       documents={documents.items}
@@ -396,7 +472,7 @@ export function RoomTaskSidebarImpl({
       roomMembers={members.items.map((member) => member.actor)}
       roomName={roomName}
       roomMessages={flatMessages}
-      tabs={tabs}
+      tabs={visibleTabs}
       taskResolutions={taskResolutions}
       tasksByMessageId={tasksByMessageId}
       tenantId={tenantId}

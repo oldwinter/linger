@@ -324,15 +324,21 @@ describe("Command Palette F4 enhancements", () => {
       "toggle-sidebar",
     ]);
 
-    // In Simple Mode on Web with work-dashboard disabled and Labs off, only Channels stays visible.
+    // In Everyday Mode on Web with work-dashboard disabled and Labs off,
+    // Channels and Toggle sidebar stay visible while Engineering/Desktop/Labs entries stay hidden.
     const simpleView = await renderPalette({
       disabledCoreModules: ["work-dashboard"],
       simple: true,
     });
     const pinnedRegion = await screen.findByRole("region", { name: "Pinned" });
     const simplePinned = within(pinnedRegion).getAllByRole("option");
-    expect(simplePinned).toHaveLength(1);
-    expect(simplePinned[0]).toHaveTextContent(/Channels/);
+    expect(simplePinned).toHaveLength(2);
+    expect(
+      within(pinnedRegion).getByRole("option", { name: /Channels/ }),
+    ).toBeVisible();
+    expect(
+      within(pinnedRegion).getByRole("option", { name: /Toggle sidebar/ }),
+    ).toBeVisible();
     simpleView.unmount();
 
     // Switching to Desktop + Expert + Labs ON restores the previously hidden pins automatically.
