@@ -223,7 +223,7 @@ export function createTeamHubModelCallUsageReporter(options: {
       report.usage,
     );
     if (!hasNonZeroUsageCounts(entry)) return;
-    reportStandaloneUsageTotals({
+    void reportStandaloneUsageTotals({
       client,
       logger: options.logger,
       failureEvent: "model_call.usage_report_failed",

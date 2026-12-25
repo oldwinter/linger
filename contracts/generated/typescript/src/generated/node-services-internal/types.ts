@@ -636,6 +636,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/agents/{agentId}/context-compact": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request idle maintenance on an existing Room context */
+    post: operations["compactAgentContext"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/agents/{agentId}/memory:tidy": {
     parameters: {
       query?: never;
@@ -3652,6 +3671,22 @@ export interface components {
       progress?: components["schemas"]["RuntimeSetupProgress"];
       error?: components["schemas"]["RuntimeSetupError"];
     };
+    RoomContextCompactResult: {
+      /** @enum {string} */
+      status:
+        | "compacted"
+        | "configured"
+        | "inspected"
+        | "busy"
+        | "unavailable"
+        | "suspended"
+        | "unsupported"
+        | "nothing_to_compact"
+        | "input_arrived";
+      threshold_percent?: number;
+      /** Format: int64 */
+      compaction_threshold_tokens?: number;
+    };
     /**
      * @description Client-generated key scoped to the authenticated principal and operation.
      * @example web-01JZTEAMHUB000000000000001
@@ -4114,6 +4149,7 @@ export interface components {
         | "local_health_run_checkup"
         | "local_health_prepare_apply"
         | "local_health_apply_daemon"
+        | "pi_compaction_threshold"
         | "local_health_finalize_snapshot"
         | "local_health_rollback_daemon"
         | "local_health_dismiss"
@@ -5592,6 +5628,41 @@ export interface operations {
         };
         content?: never;
       };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  compactAgentContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          room_id: string;
+          runtime_type: string;
+          /** @enum {integer} */
+          threshold_percent?: 0 | 60 | 75 | 85;
+          context_window?: number;
+        };
+      };
+    };
+    responses: {
+      /** @description Native maintenance outcome */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextCompactResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
     };

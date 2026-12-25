@@ -326,6 +326,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         },
         {
           runtimeType,
+          ...(options.trigger ? { trigger: options.trigger } : {}),
           ...(this.#runtime.model
             ? { fallbackModel: this.#runtime.model }
             : {}),
@@ -358,6 +359,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
           ...(compacted.pre_tokens === undefined
             ? {}
             : { preTokens: compacted.pre_tokens }),
+          ...(compacted.post_tokens
+            ? { postTokens: compacted.post_tokens }
+            : {}),
         };
       case "nothing_to_compact":
         return { status: "nothing_to_compact" };

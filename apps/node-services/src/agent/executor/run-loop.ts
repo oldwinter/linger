@@ -38,6 +38,7 @@ import {
   type AgentInput,
   type AgentProvider,
   type AgentRun,
+  type ProviderCompactOptions,
   type ProviderRunContext,
   type RunResult,
   type RuntimeExecutionFailure,
@@ -177,13 +178,14 @@ const formatMessageForRuntime = (message: Message): string =>
   message.rawMessage ||
   message.segments.map((segment) => segment.content).join("");
 
-export interface CompactSessionOptions {
-  readonly instructions?: string;
-  readonly signal: AbortSignal;
-}
+export type CompactSessionOptions = ProviderCompactOptions;
 
 export type CompactSessionResult =
-  | { readonly status: "compacted"; readonly preTokens?: number }
+  | {
+      readonly status: "compacted";
+      readonly preTokens?: number;
+      readonly postTokens?: number;
+    }
   | {
       readonly status:
         | "busy"
@@ -320,7 +322,11 @@ export class RunLoop {
   readonly #onActivityChanged: (() => void) | undefined;
   readonly #activationFinishedAtMs: (() => number | undefined) | undefined;
   readonly #onRunTerminal:
-    | ((runId: string, terminal: LocalTurnTerminal) => void)
+    | ((
+        runId: string,
+        terminal: LocalTurnTerminal,
+        contextTokens?: number,
+      ) => void)
     | undefined;
   readonly #provider: AgentProvider;
   readonly #runtimeType: RuntimeExecutionFailure["runtime_type"] | undefined;
@@ -429,6 +435,7 @@ export class RunLoop {
     readonly onRunTerminal?: (
       runId: string,
       terminal: LocalTurnTerminal,
+      contextTokens?: number,
     ) => void;
     /** Composed Context-feature input contributions. Required. */
     readonly prepareInput: (message: Message) => Message;
@@ -567,8 +574,11 @@ export class RunLoop {
       await this.#executionPromise?.catch(() => undefined);
       if (controller.signal.aborted) return { status: "input_arrived" };
       releaseCapacity = await this.#provider.acquireRunCapacity?.(signal);
+      // Capacity acquisition may have yielded to an arriving message.
+      if (controller.signal.aborted || this.#state.hasPendingWork())
+        return { status: "input_arrived" };
       const result = await this.#provider.compactSession(this.#runtimeSession, {
-        ...(options.instructions ? { instructions: options.instructions } : {}),
+        ...options,
         signal,
       });
       if (result.status !== "compacted") return result;
@@ -2188,7 +2198,11 @@ export class RunLoop {
       resultCode: terminal.type,
       providerCompletionToTerminalMs: terminalPersistedAt - providerCompletedAt,
     });
-    this.#reportTerminal(runId, terminal);
+    this.#reportTerminal(
+      runId,
+      terminal,
+      execution.runTimeline?.lastContextTokens(),
+    );
     execution.intent.resolveFinished();
     const finishedAtUnixMs = Date.now();
     this.#logger.log("info", "local_run.completed", {
@@ -3138,9 +3152,14 @@ export class RunLoop {
     return succeededRunResult(finalResponse, worktreeSummary);
   }
 
-  #reportTerminal(runId: string, terminal: LocalTurnTerminal): void {
+  #reportTerminal(
+    runId: string,
+    terminal: LocalTurnTerminal,
+    contextTokens?: number,
+  ): void {
     try {
-      this.#onRunTerminal?.(runId, terminal);
+      if (contextTokens === undefined) this.#onRunTerminal?.(runId, terminal);
+      else this.#onRunTerminal?.(runId, terminal, contextTokens);
     } catch (error) {
       this.#logger.log("warn", "local_run.terminal_callback_failed", {
         runId,

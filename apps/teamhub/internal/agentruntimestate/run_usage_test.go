@@ -363,3 +363,13 @@ func TestFilterLocalRunUsageCompactionTokenDetailsAndStatsExtraction(t *testing.
 		t.Fatalf("unexpected deterministic ids: %q %q %q", idA, idB, idC)
 	}
 }
+
+func TestStandaloneCompactionNoticeTrigger(t *testing.T) {
+	t.Parallel()
+	for sent, want := range map[string]string{"manual": "manual", "auto": "auto", "periodic": "periodic", "": "periodic"} {
+		input := RecordUsageTotalsInput{CompactionTrigger: sent}
+		if got := input.noticeTrigger(); got != want {
+			t.Errorf("trigger %q became %q, want %q", sent, got, want)
+		}
+	}
+}

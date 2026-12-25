@@ -92,13 +92,16 @@ export interface BuiltinFeatureServices {
    */
   readonly agentMemory?: AgentMemoryFeatureDeps;
   /**
-   * Context compaction settings; absent disables context-restart. The
-   * composition root supplies it only when Agent Memory maintenance runs,
-   * so compacted detail is still absorbed into memory.
+   * Context compaction settings; absent disables context-restart. Only deployments
+   * with Agent Memory extraction enable periodic background compaction.
    */
   readonly contextRestart?: Pick<
     ContextRestartFeatureDeps,
-    "periodMs" | "persistState" | "readSessionRevision"
+    | "periodMs"
+    | "persistState"
+    | "readSessionRevision"
+    | "disablePeriodic"
+    | "readContextWindow"
   >;
   /** Reads the represented Human's memory.md; absent disables user-memory. */
   readonly resolveUserMemory?: UserMemoryResolver;

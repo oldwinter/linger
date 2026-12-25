@@ -649,6 +649,15 @@ func validCompactionState(state *CompactionState) bool {
 	if state == nil {
 		return true
 	}
+	if (state.ThresholdPercent == nil) != (state.ThresholdWindow == nil) || state.PostTokens != nil && *state.PostTokens <= 0 {
+		return false
+	}
+	if state.ThresholdPercent != nil {
+		pct := *state.ThresholdPercent
+		if (pct != 60 && pct != 75 && pct != 85) || *state.ThresholdWindow <= 0 {
+			return false
+		}
+	}
 	if state.SucceededRuns < 0 {
 		return false
 	}

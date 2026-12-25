@@ -2883,6 +2883,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/context-compact": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compact a sponsored Agent's idle Room context or configure its threshold */
+    post: operations["compactRoomContext"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/context-telemetry": {
     parameters: {
       query?: never;
@@ -19514,6 +19531,34 @@ export interface components {
       status: "canceled" | "already_claimed" | "not_queued";
       canceled_count: number;
     };
+    RoomContextCompactRequest: {
+      agent_actor_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      action: "compact" | "configure" | "inspect";
+      /**
+       * @description Required only for configure. Zero restores the runtime default.
+       * @enum {integer}
+       */
+      threshold_percent?: 0 | 60 | 75 | 85;
+      /** @description Expected model when configuring a threshold. */
+      model?: string;
+    };
+    RoomContextCompactResult: {
+      /** @enum {string} */
+      status:
+        | "compacted"
+        | "configured"
+        | "inspected"
+        | "busy"
+        | "unavailable"
+        | "suspended"
+        | "unsupported"
+        | "nothing_to_compact"
+        | "input_arrived";
+      threshold_percent?: number;
+      /** Format: int64 */
+      compaction_threshold_tokens?: number;
+    };
     /**
      * @description Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
      * @enum {string}
@@ -19621,6 +19666,11 @@ export interface components {
        * @description Resolved effective context window size in tokens; omitted when unknown.
        */
       context_window?: number;
+      /** @description The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only. */
+      can_manage_compaction?: boolean;
+      /** @description The model threshold may be inspected on the owning Computer. */
+      pi_threshold_control?: boolean;
+      threshold_percent?: number;
       /**
        * Format: int64
        * @description Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
@@ -34886,6 +34936,38 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  compactRoomContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomContextCompactRequest"];
+      };
+    };
+    responses: {
+      /** @description Only compacted indicates a completed native compaction. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextCompactResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getRoomContextTelemetry: {

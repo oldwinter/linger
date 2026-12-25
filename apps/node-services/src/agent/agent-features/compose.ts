@@ -84,6 +84,7 @@ export const assertValidFeatureCatalog = (
       "onRunTerminal",
       "onRunEvent",
       "onRunBeforeStop",
+      "configureCompaction",
       "decideMaintenance",
       "onMaintenance",
       "onSessionCleared",
@@ -421,6 +422,8 @@ export interface ComposedContextFeatures {
     input: RunStopHookInput,
     signal: AbortSignal,
   ): Promise<RunStopHookEvaluation>;
+  /** Save an explicit per-session threshold while idle. */
+  configureCompaction?(percent: number, window: number): Promise<boolean>;
   /**
    * First non-null maintenance decision in declared order. A throwing
    * handler is isolated and counts as no decision.
@@ -682,6 +685,12 @@ export const composeContextFeatures = (input: {
       return replyConfirmed
         ? { decision: { action: "allow" }, replyConfirmed: true }
         : { decision: { action: "allow" } };
+    },
+    async configureCompaction(percent, window) {
+      for (const { handler } of orderedHandlers(bound, "configureCompaction")) {
+        return handler(boundContext, percent, window);
+      }
+      return false;
     },
     decideMaintenance(trigger) {
       for (const { feature, handler } of orderedHandlers(

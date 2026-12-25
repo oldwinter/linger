@@ -2605,6 +2605,9 @@ export interface components {
       /** Format: int64 */
       last_run_at_ms?: number;
       notice_pending: boolean;
+      threshold_percent?: number;
+      threshold_window?: number;
+      post_tokens?: number;
       notice_message_id?: string;
     };
     AgentExecutionContext: {
@@ -3113,6 +3116,11 @@ export interface components {
       room_id?: string;
       /** @description Optional workload classification (for example wiki, memory, compaction, or standalone). */
       workload_kind?: string;
+      /**
+       * @description Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
+       * @enum {string}
+       */
+      compaction_trigger?: "manual" | "auto" | "periodic";
       /** @description Optional compaction receipt identifier used to deduplicate context_compacted Room notices. */
       compact_id?: string;
     };

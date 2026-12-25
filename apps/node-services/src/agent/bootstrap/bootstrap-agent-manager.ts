@@ -255,6 +255,9 @@ export const bootstrapAgentManager = async (
     AgentDebugInspectionApi = {
     getGhost: (agentId) => agentManager.getGhost(agentId),
     refreshAgent: (agentId) => agentManager.refreshAgent(agentId),
+    requestCompaction: (ref, runtimeType, threshold) =>
+      agentManager.requestCompaction?.(ref, runtimeType, threshold) ??
+      Promise.resolve("unavailable"),
     cancelLocalRun: (ref, runId) => agentManager.cancelLocalRun(ref, runId),
     deleteAgent: (agentId, deletionOptions) =>
       agentManager.deleteAgent(agentId, deletionOptions),

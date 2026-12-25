@@ -1,11 +1,18 @@
 import type { JsonLogger } from "@linger/service-kit/node";
-import { createTeamHubAgentRuntimeStateClient } from "@linger/wire-contracts/teamhub-internal/client";
+import {
+  createTeamHubAgentRuntimeStateClient,
+  type RecordAgentRuntimeUsageTotalsRequest,
+} from "@linger/wire-contracts/teamhub-internal/client";
 import type {
   ModelInvoked,
   RunTokenCounts,
   SessionCompacted,
   SessionCompactedUsageEntry,
 } from "@linger/wire-contracts/runner-gateway/types";
+
+export type CompactionTrigger = NonNullable<
+  RecordAgentRuntimeUsageTotalsRequest["compaction_trigger"]
+>;
 
 export type UsageLocalRuntimeType =
   | "codex"
@@ -56,6 +63,7 @@ export interface StandaloneUsageTotalsRecorder {
       readonly room_id?: string;
       readonly workload_kind?: string;
       readonly compact_id?: string;
+      readonly compaction_trigger?: CompactionTrigger;
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
@@ -112,6 +120,7 @@ export interface CompactionUsageInput {
 export interface SessionCompactUsageReport extends CompactionUsageInput {
   readonly runtimeType: UsageLocalRuntimeType;
   readonly compactId?: string;
+  readonly trigger?: CompactionTrigger;
   readonly tenantId?: string;
   readonly agentActorId?: string;
   readonly roomId?: string;
@@ -319,10 +328,10 @@ export function normalizeCompactionResultToRunUsage(
 }
 
 /**
- * Fire-and-forget standalone usage reporter to TeamHub's usage-totals route.
- * Never throws or blocks the caller; failures are logged as warnings.
+ * Resolves after TeamHub commits usage and its optional Room notice. Other
+ * callers can still report without waiting. Failures only log a warning.
  */
-export function reportStandaloneUsageTotals(options: {
+export async function reportStandaloneUsageTotals(options: {
   readonly client: StandaloneUsageTotalsRecorder;
   readonly logger: Pick<JsonLogger, "log">;
   readonly failureEvent: string;
@@ -334,8 +343,9 @@ export function reportStandaloneUsageTotals(options: {
   readonly roomId?: string;
   readonly workloadKind?: string;
   readonly compactId?: string;
+  readonly trigger?: CompactionTrigger;
   readonly logFields?: Readonly<Record<string, unknown>>;
-}): void {
+}): Promise<void> {
   const usageEntries =
     options.entries && options.entries.length > 0
       ? options.entries
@@ -351,32 +361,27 @@ export function reportStandaloneUsageTotals(options: {
       ...fields,
     });
   try {
-    void options.client
-      .recordUsageTotals(
-        {
-          runtime_type: options.runtimeType,
-          usage: usageEntries.map((entry) => ({ ...entry })),
-          ...(options.tenantId ? { tenant_id: options.tenantId } : {}),
-          ...(options.agentActorId
-            ? { agent_actor_id: options.agentActorId }
-            : {}),
-          ...(options.roomId ? { room_id: options.roomId } : {}),
-          ...(options.workloadKind
-            ? { workload_kind: options.workloadKind }
-            : {}),
-          ...(options.compactId ? { compact_id: options.compactId } : {}),
-        },
-        AbortSignal.timeout(STANDALONE_USAGE_REPORT_TIMEOUT_MS),
-      )
-      .then(
-        (result) => {
-          if (result instanceof Response) {
-            void result.body?.cancel().catch(() => undefined);
-            if (!result.ok) fail({ status: result.status });
-          }
-        },
-        (error: unknown) => fail({ error }),
-      );
+    const result = await options.client.recordUsageTotals(
+      {
+        runtime_type: options.runtimeType,
+        usage: usageEntries.map((entry) => ({ ...entry })),
+        ...(options.tenantId ? { tenant_id: options.tenantId } : {}),
+        ...(options.agentActorId
+          ? { agent_actor_id: options.agentActorId }
+          : {}),
+        ...(options.roomId ? { room_id: options.roomId } : {}),
+        ...(options.workloadKind
+          ? { workload_kind: options.workloadKind }
+          : {}),
+        ...(options.compactId ? { compact_id: options.compactId } : {}),
+        ...(options.trigger ? { compaction_trigger: options.trigger } : {}),
+      },
+      AbortSignal.timeout(STANDALONE_USAGE_REPORT_TIMEOUT_MS),
+    );
+    if (result instanceof Response) {
+      void result.body?.cancel().catch(() => undefined);
+      if (!result.ok) fail({ status: result.status });
+    }
   } catch (error) {
     fail({ error });
   }
@@ -385,28 +390,28 @@ export function reportStandaloneUsageTotals(options: {
 /**
  * Reports matched SessionCompacted receipts (including canceled, failed, or
  * nothing_to_compact attempts that spent tokens) to TeamHub's standalone
- * agent_usage_totals endpoint. Nobody waits on a report; failures only log a
- * warning.
+ * agent_usage_totals endpoint. A completed native compaction can wait for
+ * the same transaction to publish its context_compacted notice.
  */
 export function createTeamHubSessionCompactUsageReporter(options: {
   readonly baseUrl: string;
   readonly serviceToken: string;
   readonly logger: Pick<JsonLogger, "log">;
   readonly fetch?: typeof fetch;
-}): (report: SessionCompactUsageReport) => void {
+}): (report: SessionCompactUsageReport) => Promise<void> {
   const client = createTeamHubAgentRuntimeStateClient({
     baseUrl: options.baseUrl,
     serviceToken: options.serviceToken,
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
-  return (report) => {
+  return async (report) => {
     const entries = normalizeCompactionResultToRunUsage(
       report.runtimeType,
       undefined,
       report,
     );
     if (entries.length === 0) return;
-    reportStandaloneUsageTotals({
+    await reportStandaloneUsageTotals({
       client,
       logger: options.logger,
       failureEvent: "runtime.compaction_usage_report_failed",
@@ -417,6 +422,7 @@ export function createTeamHubSessionCompactUsageReporter(options: {
       ...(report.roomId ? { roomId: report.roomId } : {}),
       ...(report.tenantId ? { workloadKind: "compaction" } : {}),
       ...(report.compactId ? { compactId: report.compactId } : {}),
+      ...(report.trigger ? { trigger: report.trigger } : {}),
       logFields: { outcome: report.outcome },
     });
   };

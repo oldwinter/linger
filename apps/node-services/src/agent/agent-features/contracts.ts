@@ -212,6 +212,7 @@ export interface AcceptedInboxFact {
 }
 
 export interface RunTerminalEvent {
+  readonly contextTokens?: number;
   readonly runId: string;
   readonly terminal: LocalTurnTerminal;
 }
@@ -242,6 +243,7 @@ export type RunStopHookDecision =
 
 /** One maintenance action the core may run on an idle Context. */
 export interface CompactMaintenanceAction {
+  readonly trigger?: "auto" | "periodic";
   readonly kind: "compact";
   /** Short reason for logs and feature bookkeeping. */
   readonly reason: string;
@@ -253,6 +255,7 @@ export type MaintenanceAction = CompactMaintenanceAction;
 
 /** Where the core asked for a maintenance decision. */
 export type MaintenanceTrigger =
+  | { readonly kind: "manual" }
   | { readonly kind: "idle_suspend" }
   | { readonly kind: "timer"; readonly name: string };
 
@@ -267,7 +270,7 @@ export type MaintenanceSkipReason =
   | "nothing_to_compact";
 
 export type MaintenanceOutcome =
-  | { readonly status: "completed" }
+  | { readonly status: "completed"; readonly postTokens?: number }
   | { readonly status: "skipped"; readonly reason: MaintenanceSkipReason }
   | { readonly status: "failed"; readonly error: unknown };
 
@@ -365,6 +368,12 @@ export interface ContextFeatureHandlers {
     input: RunStopHookInput,
     signal: AbortSignal,
   ): MaybePromise<RunStopHookDecision | null>;
+  /** Save an explicit per-session threshold while idle. */
+  configureCompaction?(
+    context: BoundFeatureContext,
+    percent: number,
+    window: number,
+  ): Promise<boolean>;
   /**
    * Pure, synchronous maintenance decision; the first non-null decision in
    * declared order wins. A feature answers a timer trigger only for timer
