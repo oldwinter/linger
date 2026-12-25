@@ -1435,11 +1435,11 @@ describe("herdr-core clipboard and reduced-motion hardening", () => {
     );
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
 
-    // Connecting phase dot uses motion-safe:animate-pulse rather than ungated animate-pulse.
+    // #2170: Connecting phase dot is calm and never pulses.
     const connectingDot = container.querySelector(
       '[data-pty-phase="connecting"] > span[aria-hidden="true"]',
     );
-    expect(connectingDot).toHaveClass("motion-safe:animate-pulse");
+    expect(connectingDot).not.toHaveClass("motion-safe:animate-pulse");
     expect(connectingDot).not.toHaveClass("animate-pulse");
 
     const ws = FakeWebSocket.instances[0]!;
@@ -1460,14 +1460,14 @@ describe("herdr-core clipboard and reduced-motion hardening", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
     expect(copyButton).toHaveTextContent("Copy path");
 
-    // Closing transitions to reconnecting phase whose dot is also motion-safe gated.
+    // #2170: Reconnecting phase dot is also calm and never pulses.
     act(() => {
       ws.close();
     });
     const reconnectingDot = container.querySelector(
       '[data-pty-phase="reconnecting"] > span[aria-hidden="true"]',
     );
-    expect(reconnectingDot).toHaveClass("motion-safe:animate-pulse");
+    expect(reconnectingDot).not.toHaveClass("motion-safe:animate-pulse");
     expect(reconnectingDot).not.toHaveClass("animate-pulse");
   });
 

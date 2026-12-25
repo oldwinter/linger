@@ -49,6 +49,12 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 
+import { useStableTerminal } from "./alma-ux-lingerx/conversation-stability";
+import {
+  isInsideProtectedTerminalSurface,
+  wasXtermEscapeRecent,
+} from "./alma-ux-lingerx/escape-guard";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import {
   createHerdrCoreClient,
   getDesktopHerdrCoreApi,
@@ -421,9 +427,8 @@ export function HerdrCoreWorkbench({
   const handleRegisterWorkspaceCancel = useCallback(
     (handler: (() => boolean) | null) => {
       workspaceCancelRef.current = handler;
-      onRegisterCancelHandler?.(handler);
     },
-    [onRegisterCancelHandler],
+    [],
   );
   useEffect(() => {
     if (!dialogOpen) {
@@ -604,7 +609,10 @@ export function HerdrCoreWorkbench({
       }
       if (event.key !== "Escape") return;
       if (
+        wasXtermEscapeRecent() ||
         isInsideXterm(event.target) ||
+        isInsideProtectedTerminalSurface(event.target) ||
+        isInsideProtectedTerminalSurface(document.activeElement) ||
         hasActiveOwnedFullscreenOverlay(portalHost, fullscreenOwnerId, {
           includeLoadingTriggers: true,
         })
@@ -864,9 +872,10 @@ export function HerdrCoreWorkbench({
         ? null
         : (orderedFlat[0]?.terminal.address ?? null);
 
-  const selectedTerminal = activeAddress
+  const rawSelectedTerminal = activeAddress
     ? (filteredTerminals.find((term) => term.address === activeAddress) ?? null)
     : null;
+  const selectedTerminal = useStableTerminal(rawSelectedTerminal);
 
   const coreId = statusQuery.data?.core_id;
   const selectedId = selectedTerminal
@@ -879,13 +888,67 @@ export function HerdrCoreWorkbench({
         selectedTerminal &&
         canResumeShell(selectedTerminal))),
   );
-  function changeWrite(enabled: boolean) {
-    setGranted(enabled ? selectedId : null);
-    if (!enabled && selectedId === owned) {
-      setOwned(null);
-      writePreference(projectKey && projectKey + ".owner", "");
+  const canWriteRef = useRef(canWrite);
+  const selectedIdRef = useRef(selectedId);
+  const ownedRef = useRef(owned);
+  useEffect(() => {
+    canWriteRef.current = canWrite;
+    selectedIdRef.current = selectedId;
+    ownedRef.current = owned;
+  }, [canWrite, selectedId, owned]);
+  const changeWrite = useCallback(
+    (enabled: boolean) => {
+      const currentSelectedId = selectedIdRef.current;
+      setGranted(enabled ? currentSelectedId : null);
+      if (!enabled && currentSelectedId === ownedRef.current) {
+        setOwned(null);
+        writePreference(projectKey && projectKey + ".owner", "");
+      }
+    },
+    [projectKey],
+  );
+  const handleToggleLightWrite = useCallback(() => {
+    changeWrite(!canWriteRef.current);
+  }, [changeWrite]);
+  const handleWorkbenchCancel = useCallback((): boolean => {
+    if (launchOpen) {
+      setLaunchOpen(false);
+      return true;
     }
-  }
+    if (workspaceCancelRef.current?.()) {
+      return true;
+    }
+    if (wasXtermEscapeRecent()) {
+      return true;
+    }
+    if (
+      typeof document !== "undefined" &&
+      (isInsideXterm(document.activeElement) ||
+        isInsideProtectedTerminalSurface(document.activeElement))
+    ) {
+      return true;
+    }
+    // Keep outer terminal modals open on Escape whenever an active terminal
+    // session is open; empty / unavailable states may still close cleanly.
+    if (
+      isAvailable &&
+      (directOpen ? allTerminals.length > 0 : Boolean(selectedTerminal))
+    ) {
+      return true;
+    }
+    return false;
+  }, [
+    allTerminals.length,
+    directOpen,
+    isAvailable,
+    launchOpen,
+    selectedTerminal,
+  ]);
+
+  useEffect(() => {
+    onRegisterCancelHandler?.(handleWorkbenchCancel);
+    return () => onRegisterCancelHandler?.(null);
+  }, [handleWorkbenchCancel, onRegisterCancelHandler]);
   useEffect(() => {
     setGranted(null);
   }, [selectedId, computerId, viewMode]);
@@ -1247,7 +1310,7 @@ export function HerdrCoreWorkbench({
           />
         ) : null}
         <div
-          aria-label={t(m.workbenchTitle)}
+          aria-label={simple ? t(ux.simpleWorkbenchTitle) : t(m.workbenchTitle)}
           aria-modal={effectiveInternalFullscreen ? "true" : undefined}
           className={cn(
             "text-foreground",
@@ -1275,6 +1338,18 @@ export function HerdrCoreWorkbench({
       </>
     );
   };
+  const reconnectingBanner =
+    eventsState === "reconnecting" ? (
+      <div
+        className="flex shrink-0 items-center justify-center gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-1 text-[11px] font-medium text-[var(--app-status-warning-text)]"
+        data-testid="herdr-reconnecting-banner"
+        role="status"
+      >
+        <Spinner size={11} />
+        <span>{t(ux.reconnectingBanner)}</span>
+      </div>
+    ) : null;
+
   if (directOpen && isAvailable) {
     if (
       !terminalsQuery.isFetchedAfterMount ||
@@ -1294,45 +1369,50 @@ export function HerdrCoreWorkbench({
         </div>,
       );
     return wrapFullscreen(
-      <TerminalWorkspace
-        key={JSON.stringify([projectKey, coreId])}
-        storageKey={projectKey}
-        onOpenWorkItem={onOpenWorkItem}
-        coreId={coreId}
-        client={client}
-        desktopApi={desktopApi}
-        dialogOpen={dialogOpen}
-        fullscreen={isFullscreen}
-        onToggleFullscreen={handleToggleFullscreen}
-        initialTarget={
-          initialAddress || defaultWorkItemId
-            ? {
-                address: initialAddress,
-                workItemId: defaultWorkItemId || undefined,
-              }
-            : undefined
-        }
-        isDesktopLocalComputer={isDesktopLocalComputer}
-        onRegisterCancelHandler={handleRegisterWorkspaceCancel}
-        onSendToRoomChat={onSendToRoomChat}
-        onShowAllRooms={() =>
-          setFilters((prev) => ({ ...prev, roomOnly: false }))
-        }
-        roomFiltered={filters.roomOnly}
-        roomId={roomId}
-        terminals={allTerminals}
-        visible={filteredTerminals}
-        error={terminalsQuery.isError}
-        eventsConnected={isEventsConnected}
-        refresh={refreshAll}
-        renderList={renderList}
-        renderLaunch={renderLaunch}
-        launchOpen={launchOpen}
-        onLaunchOpen={(value) => {
-          setLaunchError(null);
-          setLaunchOpen(value);
-        }}
-      />,
+      <div className="flex h-full min-h-0 flex-1 flex-col">
+        {reconnectingBanner}
+        <div className="min-h-0 flex-1">
+          <TerminalWorkspace
+            key={JSON.stringify([projectKey, coreId])}
+            storageKey={projectKey}
+            onOpenWorkItem={onOpenWorkItem}
+            coreId={coreId}
+            client={client}
+            desktopApi={desktopApi}
+            dialogOpen={dialogOpen}
+            fullscreen={isFullscreen}
+            onToggleFullscreen={handleToggleFullscreen}
+            initialTarget={
+              initialAddress || defaultWorkItemId
+                ? {
+                    address: initialAddress,
+                    workItemId: defaultWorkItemId || undefined,
+                  }
+                : undefined
+            }
+            isDesktopLocalComputer={isDesktopLocalComputer}
+            onRegisterCancelHandler={handleRegisterWorkspaceCancel}
+            onSendToRoomChat={onSendToRoomChat}
+            onShowAllRooms={() =>
+              setFilters((prev) => ({ ...prev, roomOnly: false }))
+            }
+            roomFiltered={filters.roomOnly}
+            roomId={roomId}
+            terminals={allTerminals}
+            visible={filteredTerminals}
+            error={terminalsQuery.isError}
+            eventsConnected={isEventsConnected}
+            refresh={refreshAll}
+            renderList={renderList}
+            renderLaunch={renderLaunch}
+            launchOpen={launchOpen}
+            onLaunchOpen={(value) => {
+              setLaunchError(null);
+              setLaunchOpen(value);
+            }}
+          />
+        </div>
+      </div>,
     );
   }
   const workbenchContent = (
@@ -1361,10 +1441,10 @@ export function HerdrCoreWorkbench({
             <div className="flex flex-wrap items-center gap-1.5">
               {!embedded ? (
                 <h2 className="truncate text-sm font-semibold text-foreground">
-                  {t(m.workbenchTitle)}
+                  {t(simple ? ux.simpleWorkbenchTitle : m.workbenchTitle)}
                 </h2>
               ) : null}
-              {statusQuery.data?.version ? (
+              {!simple && statusQuery.data?.version ? (
                 <span className="truncate font-mono text-[11px] text-muted-foreground">
                   herdr-core {statusQuery.data.version}
                   {statusQuery.data.core_name
@@ -1441,6 +1521,8 @@ export function HerdrCoreWorkbench({
         </div>
       </header>
 
+      {reconnectingBanner}
+
       {actionError ? (
         <div
           className="flex items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
@@ -1493,8 +1575,14 @@ export function HerdrCoreWorkbench({
                 : statusError?.kind === "offline"
                   ? t(m.offlineTitle)
                   : isNotInstalled
-                    ? t(m.notInstalledTitle)
-                    : t(m.unavailableTitle)}
+                    ? t(
+                        simple
+                          ? ux.simpleNotInstalledTitle
+                          : m.notInstalledTitle,
+                      )
+                    : t(
+                        simple ? ux.simpleUnavailableTitle : m.unavailableTitle,
+                      )}
             </h3>
             <p className="mt-1 text-xs text-muted-foreground">
               {statusError?.kind === "not_implemented"
@@ -1502,8 +1590,8 @@ export function HerdrCoreWorkbench({
                 : statusError?.kind === "offline"
                   ? t(m.offlineBody)
                   : isNotInstalled
-                    ? t(m.notInstalledBody)
-                    : t(m.unavailableBody)}
+                    ? t(simple ? ux.simpleNotInstalledBody : m.notInstalledBody)
+                    : t(simple ? ux.simpleUnavailableBody : m.unavailableBody)}
             </p>
           </div>
           {isNotInstalled ? (
@@ -1529,34 +1617,44 @@ export function HerdrCoreWorkbench({
                   <span>
                     {startingLocalCore
                       ? t(m.startingLocalCore)
-                      : t(m.startLocalCore)}
+                      : t(
+                          simple
+                            ? ux.simpleStartLocalService
+                            : m.startLocalCore,
+                        )}
                   </span>
                 </Button>
               ) : null}
-              <p className="text-[11px] text-muted-foreground">
-                {t(m.startCommandHint)}
-              </p>
-              <div className="flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5">
-                <code className="font-mono text-xs text-foreground">
-                  {START_COMMAND}
-                </code>
-                <Button
-                  aria-label={t(m.copyCommand)}
-                  onClick={copyStartCommand}
-                  size="compact"
-                  tone="secondary"
-                >
-                  <Icon
-                    icon={copiedStartCmd ? Tick02Icon : ClipboardCopyIcon}
-                    size={12}
-                  />
-                  <span>{copiedStartCmd ? t(m.copied) : t(m.copyCommand)}</span>
-                </Button>
-              </div>
-              {startCmdCopyFailed ? (
-                <p className="text-xs text-app-danger" role="alert">
-                  {t(commonMessages.copyFailed)}
-                </p>
+              {!simple ? (
+                <>
+                  <p className="text-[11px] text-muted-foreground">
+                    {t(m.startCommandHint)}
+                  </p>
+                  <div className="flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5">
+                    <code className="font-mono text-xs text-foreground">
+                      {START_COMMAND}
+                    </code>
+                    <Button
+                      aria-label={t(m.copyCommand)}
+                      onClick={copyStartCommand}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon
+                        icon={copiedStartCmd ? Tick02Icon : ClipboardCopyIcon}
+                        size={12}
+                      />
+                      <span>
+                        {copiedStartCmd ? t(m.copied) : t(m.copyCommand)}
+                      </span>
+                    </Button>
+                  </div>
+                  {startCmdCopyFailed ? (
+                    <p className="text-xs text-app-danger" role="alert">
+                      {t(commonMessages.copyFailed)}
+                    </p>
+                  ) : null}
+                </>
               ) : null}
             </div>
           ) : null}
@@ -1674,7 +1772,9 @@ export function HerdrCoreWorkbench({
                           {t(
                             supportsConversationView(selectedTerminal)
                               ? m.paneViewTerminal
-                              : m.interactiveMode,
+                              : simple
+                                ? ux.simpleInteractiveMode
+                                : m.interactiveMode,
                           )}
                         </button>
                       ) : null}
@@ -1757,7 +1857,7 @@ export function HerdrCoreWorkbench({
                     client={client}
                     desktopApi={desktopApi}
                     isDesktopLocalComputer={isDesktopLocalComputer}
-                    key={selectedTerminal.address}
+                    key={`${selectedTerminal.address}:${selectedTerminal.created_ms ?? ""}`}
                     onRefreshWorkbench={refreshAll}
                     onSendToRoomChat={onSendToRoomChat}
                     onTakeOver={
@@ -1772,7 +1872,7 @@ export function HerdrCoreWorkbench({
                   <Suspense
                     fallback={
                       <div className="grid flex-1 place-items-center text-xs text-muted-foreground">
-                        {t(m.connectingPty)}
+                        {t(ux.simpleConnectingTerminal)}
                       </div>
                     }
                   >
@@ -1785,6 +1885,7 @@ export function HerdrCoreWorkbench({
                       identity={selectedId ?? undefined}
                       interactive={canWrite}
                       onModeChange={changeWrite}
+                      onRefreshList={refreshAll}
                       onStatusMessage={(msg) => {
                         if (
                           !isEventsConnected &&
@@ -1793,6 +1894,7 @@ export function HerdrCoreWorkbench({
                           refreshAll();
                         }
                       }}
+                      terminal={selectedTerminal}
                     />
                   </Suspense>
                 ) : (
@@ -1800,7 +1902,7 @@ export function HerdrCoreWorkbench({
                     client={client}
                     key={selectedId}
                     canWrite={canWrite}
-                    onToggleWrite={() => changeWrite(!canWrite)}
+                    onToggleWrite={handleToggleLightWrite}
                     onRefreshList={refreshAll}
                     terminal={selectedTerminal}
                   />

@@ -16,6 +16,11 @@ import { useT } from "@/i18n/use-translation";
 import { isInsideXterm } from "@/lib/modal-presence";
 import { cn } from "@/lib/cn";
 
+import {
+  isInsideProtectedTerminalSurface,
+  wasXtermEscapeRecent,
+} from "./alma-ux-lingerx/escape-guard";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { EXPANDED_TERMINAL_MODAL_CLASS } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
@@ -24,6 +29,7 @@ import {
   writePreference,
 } from "./terminal-project";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
 export interface HerdrCoreRoomPanelProps {
   readonly tenantId: string;
@@ -194,6 +200,7 @@ export function ProjectTerminalDialog({
   readonly open?: boolean;
 }) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const [fullscreen, setFullscreen] = useState(false);
   const cancelHandlerRef = useRef<(() => boolean) | null>(null);
   useEffect(() => {
@@ -208,9 +215,11 @@ export function ProjectTerminalDialog({
 
   const handleCancel = useCallback(() => {
     if (cancelHandlerRef.current?.()) return;
+    if (wasXtermEscapeRecent()) return;
     if (
       typeof document !== "undefined" &&
-      isInsideXterm(document.activeElement)
+      (isInsideXterm(document.activeElement) ||
+        isInsideProtectedTerminalSurface(document.activeElement))
     ) {
       return;
     }
@@ -219,7 +228,7 @@ export function ProjectTerminalDialog({
 
   return (
     <ModalDialog
-      title={t(m.workbenchTitle)}
+      title={t(simple ? ux.simpleWorkbenchTitle : m.workbenchTitle)}
       onCancel={handleCancel}
       onClose={onClose}
       open={open}

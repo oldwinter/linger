@@ -222,6 +222,7 @@ export function LaunchTerminalDialog({
   const [workItemId, setWorkItemId] = useState(defaultWorkItemId);
   const [workItemQuery, setWorkItemQuery] = useState(defaultWorkItemId);
   const [workItemDropdownOpen, setWorkItemDropdownOpen] = useState(false);
+  const [activeWorkItemIndex, setActiveWorkItemIndex] = useState(-1);
   const [spaceName, setSpaceName] = useState("");
   const [createWorktree, setCreateWorktree] = useState(false);
   const [worktreeBaseRef, setWorktreeBaseRef] = useState("");
@@ -229,6 +230,29 @@ export function LaunchTerminalDialog({
   const [advancedOpen, setAdvancedOpen] = useState(!inline && isExpert);
   const [customFolderOpen, setCustomFolderOpen] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
+
+  const prevRoomDefaultsRef = useRef({
+    defaultRoomId,
+    defaultWorkItemId,
+    defaultCwd,
+  });
+  useEffect(() => {
+    const prev = prevRoomDefaultsRef.current;
+    if (prev.defaultRoomId === defaultRoomId) return;
+    prevRoomDefaultsRef.current = {
+      defaultRoomId,
+      defaultWorkItemId,
+      defaultCwd,
+    };
+    setBindRoom(Boolean(defaultRoomId));
+    setWorkItemId(defaultWorkItemId);
+    setWorkItemQuery(defaultWorkItemId);
+    setWorkItemDropdownOpen(false);
+    setActiveWorkItemIndex(-1);
+    if (inline) {
+      setCwd(defaultCwd);
+    }
+  }, [defaultCwd, defaultRoomId, defaultWorkItemId, inline]);
 
   const isLocalMachine = machine === "local";
   const desktopWorkspace =
@@ -1059,6 +1083,13 @@ export function LaunchTerminalDialog({
           </label>
           <div className="relative flex items-center">
             <input
+              aria-activedescendant={
+                workItemDropdownOpen &&
+                activeWorkItemIndex >= 0 &&
+                filteredWorkItems[activeWorkItemIndex]
+                  ? `${workItemListboxId}-opt-${filteredWorkItems[activeWorkItemIndex].id}`
+                  : undefined
+              }
               aria-autocomplete={allWorkItems.length > 0 ? "list" : "none"}
               aria-controls={
                 workItemDropdownOpen && allWorkItems.length > 0
@@ -1075,6 +1106,7 @@ export function LaunchTerminalDialog({
                 const nextVal = event.target.value;
                 setWorkItemQuery(nextVal);
                 setWorkItemId(nextVal);
+                setActiveWorkItemIndex(-1);
                 if (allWorkItems.length > 0) {
                   setWorkItemDropdownOpen(true);
                 }
@@ -1088,10 +1120,58 @@ export function LaunchTerminalDialog({
                 if (event.nativeEvent.isComposing || event.keyCode === 229) {
                   return;
                 }
+                if (event.key === "ArrowDown" && allWorkItems.length > 0) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (!workItemDropdownOpen) {
+                    setWorkItemDropdownOpen(true);
+                    setActiveWorkItemIndex(
+                      filteredWorkItems.length > 0 ? 0 : -1,
+                    );
+                  } else if (filteredWorkItems.length > 0) {
+                    setActiveWorkItemIndex((prev) =>
+                      prev < 0 ? 0 : (prev + 1) % filteredWorkItems.length,
+                    );
+                  }
+                  return;
+                }
+                if (event.key === "ArrowUp" && allWorkItems.length > 0) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (!workItemDropdownOpen) {
+                    setWorkItemDropdownOpen(true);
+                    setActiveWorkItemIndex(
+                      filteredWorkItems.length > 0
+                        ? filteredWorkItems.length - 1
+                        : -1,
+                    );
+                  } else if (filteredWorkItems.length > 0) {
+                    setActiveWorkItemIndex((prev) =>
+                      prev <= 0 ? filteredWorkItems.length - 1 : prev - 1,
+                    );
+                  }
+                  return;
+                }
+                if (
+                  event.key === "Enter" &&
+                  workItemDropdownOpen &&
+                  activeWorkItemIndex >= 0 &&
+                  filteredWorkItems[activeWorkItemIndex]
+                ) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const chosen = filteredWorkItems[activeWorkItemIndex];
+                  setWorkItemId(chosen.id);
+                  setWorkItemQuery(`#${chosen.number} ${chosen.title}`);
+                  setWorkItemDropdownOpen(false);
+                  setActiveWorkItemIndex(-1);
+                  return;
+                }
                 if (event.key === "Escape" && workItemDropdownOpen) {
                   event.preventDefault();
                   event.stopPropagation();
                   setWorkItemDropdownOpen(false);
+                  setActiveWorkItemIndex(-1);
                 }
               }}
               placeholder={t(m.launchWorkItemPlaceholder)}
@@ -1107,6 +1187,7 @@ export function LaunchTerminalDialog({
                   setWorkItemId("");
                   setWorkItemQuery("");
                   setWorkItemDropdownOpen(false);
+                  setActiveWorkItemIndex(-1);
                 }}
                 type="button"
               >
@@ -1138,24 +1219,31 @@ export function LaunchTerminalDialog({
                   {t(m.launchWorkItemEmpty)}
                 </p>
               ) : (
-                filteredWorkItems.map((item) => {
+                filteredWorkItems.map((item, idx) => {
                   const isSelected = workItemId === item.id;
+                  const isHighlighted = activeWorkItemIndex === idx;
                   return (
                     <button
-                      aria-selected={isSelected}
+                      aria-selected={isSelected || isHighlighted}
                       className={cn(
                         "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
-                        isSelected
-                          ? "bg-muted font-medium text-foreground"
-                          : "text-foreground hover:bg-muted/60",
+                        isHighlighted
+                          ? "bg-accent font-medium text-foreground ring-1 ring-ring"
+                          : isSelected
+                            ? "bg-muted font-medium text-foreground"
+                            : "text-foreground hover:bg-muted/60",
                       )}
+                      data-active-option={isHighlighted ? "true" : undefined}
                       data-testid={`launch-work-item-option-${item.id}`}
+                      id={`${workItemListboxId}-opt-${item.id}`}
                       key={item.id}
                       onClick={() => {
                         setWorkItemId(item.id);
                         setWorkItemQuery(`#${item.number} ${item.title}`);
                         setWorkItemDropdownOpen(false);
+                        setActiveWorkItemIndex(-1);
                       }}
+                      onMouseEnter={() => setActiveWorkItemIndex(idx)}
                       role="option"
                       type="button"
                     >
