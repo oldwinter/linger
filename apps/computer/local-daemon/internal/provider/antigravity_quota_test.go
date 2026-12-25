@@ -209,11 +209,11 @@ func TestAntigravityQuotaProbeCoalescingAndBackoff(t *testing.T) {
 	<-started
 	close(release)
 	wg.Wait()
-	for i, delay := range []time.Duration{15, 30, 60, 120, 240, 300, 300} {
-		now = now.Add(delay*time.Second - time.Millisecond)
+	for i, delay := range []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		now = now.Add(delay - time.Millisecond)
 		probe()
 		if calls.Load() != int32(i+1) {
-			t.Fatalf("unexpected read count before %v second delay: %d", delay, calls.Load())
+			t.Fatalf("unexpected read count before %v delay: %d", delay, calls.Load())
 		}
 		now = now.Add(time.Millisecond)
 		probe()
