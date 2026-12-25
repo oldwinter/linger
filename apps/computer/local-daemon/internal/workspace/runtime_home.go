@@ -631,12 +631,13 @@ type RuntimeHomePruneReport struct {
 }
 
 type runtimeHomeCandidate struct {
-	name     string
-	path     string
-	dirInfo  fs.FileInfo
-	lastUsed time.Time
-	bytes    int64
-	active   bool
+	name               string
+	path               string
+	dirInfo            fs.FileInfo
+	lastUsed           time.Time
+	bytes              int64
+	active             bool
+	hadDisposableBloat bool
 }
 
 // InspectRuntimeHomes measures directory counts, active locks, and byte totals
@@ -859,6 +860,29 @@ func randomRuntimeHomeSuffix() string {
 	return hex.EncodeToString(raw[:])
 }
 
+// makeDirsOwnerWritable restores owner rwx permission strictly on verified
+// non-symlink directories (never on file leaves) so Unix whole-home eviction
+// never mutates permissions on hard-linked files outside the runtime home.
+func makeDirsOwnerWritable(root string) {
+	info, err := os.Lstat(root)
+	if err != nil || isSymlinkOrIrregular(info) || !info.IsDir() {
+		return
+	}
+	_ = os.Chmod(root, 0o700) //nolint:gosec // owner-only directory mode before removal
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if entry.IsDir() {
+			makeDirsOwnerWritable(filepath.Join(root, entry.Name()))
+		}
+	}
+}
+
 func removeDirTree(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -873,7 +897,7 @@ func removeDirTree(dir string) error {
 			if runtime.GOOS == "windows" {
 				return err
 			}
-			makeOwnerWritable(child)
+			makeDirsOwnerWritable(child)
 			if retryErr := os.RemoveAll(child); retryErr != nil {
 				return retryErr
 			}
@@ -889,6 +913,22 @@ func removeDirTree(dir string) error {
 		}
 	}
 	return nil
+}
+
+type evictPlanEntry struct {
+	candidate    runtimeHomeCandidate
+	evictByAge   bool
+	evictByCount bool
+	evictByBytes bool
+}
+
+type evictHomeResult struct {
+	removed         bool
+	active          bool
+	aborted         bool
+	hasMeasuredSize bool
+	measuredBytes   int64
+	freedBytes      int64
 }
 
 func pruneProviderRuntimeHomes(
@@ -928,12 +968,13 @@ func pruneProviderRuntimeHomes(
 			continue
 		}
 		candidate := runtimeHomeCandidate{
-			name:     entry.Name(),
-			path:     homePath,
-			dirInfo:  scan.dirInfo,
-			lastUsed: scan.lastUsed,
-			bytes:    scan.bytes,
-			active:   isRuntimeHomeActive(homePath),
+			name:               entry.Name(),
+			path:               homePath,
+			dirInfo:            scan.dirInfo,
+			lastUsed:           scan.lastUsed,
+			bytes:              scan.bytes,
+			active:             isRuntimeHomeActive(homePath),
+			hadDisposableBloat: scan.hasDisposableBloat,
 		}
 		stats.BeforeDirs++
 		stats.BeforeBytes += candidate.bytes
@@ -959,6 +1000,15 @@ func pruneProviderRuntimeHomes(
 
 	if inspectOnly {
 		return stats
+	}
+
+	reconcileCandidateBytes := func(c *runtimeHomeCandidate, measuredBytes int64) {
+		delta := measuredBytes - c.bytes
+		c.bytes = measuredBytes
+		stats.AfterBytes += delta
+		if stats.AfterBytes < 0 {
+			stats.AfterBytes = 0
+		}
 	}
 
 	// Phase 1: trim strictly allowlisted disposable bloat (Codex tracing log
@@ -988,18 +1038,22 @@ func pruneProviderRuntimeHomes(
 						stats.AfterBytes -= trimmed
 					}
 				} else {
-					res, trimErr := trimIdleRuntimeHome(provider, c.path, c.dirInfo, c.lastUsed, now, opts)
+					res, trimErr := trimIdleRuntimeHome(provider, c.path, c.dirInfo, c.lastUsed, c.hadDisposableBloat, now, opts)
+					if res.hasMeasuredSize {
+						reconcileCandidateBytes(&c, res.measuredBytes)
+					}
 					if res.active {
 						stats.ActiveDirs++
 						active = append(active, c)
 						continue
 					}
+					if res.removed && !res.refreshed {
+						stats.AfterDirs--
+						continue
+					}
 					if res.refreshed {
 						if !res.freshUsed.IsZero() {
 							c.lastUsed = res.freshUsed
-						}
-						if res.freshBytes > 0 {
-							c.bytes = res.freshBytes
 						}
 						// Do not evict a home that received fresh activity after
 						// the sweep's initial snapshot.
@@ -1010,22 +1064,9 @@ func pruneProviderRuntimeHomes(
 						logger.Warn("runtime_homes.trim_failed", "provider", provider, "path", c.path, "error", trimErr)
 					}
 					if res.freedBytes > 0 {
-						if res.freedBytes > c.bytes {
-							// Account only confirmed removals within pre-sweep
-							// bytes when a concurrent un-locked write grew the
-							// home without updating activity markers.
-							c.bytes = 0
-						} else {
-							c.bytes -= res.freedBytes
-						}
 						stats.TrimmedDirs++
 						stats.TrimmedBytes += res.freedBytes
 						stats.FreedBytes += res.freedBytes
-						if res.freedBytes > stats.AfterBytes {
-							stats.AfterBytes = 0
-						} else {
-							stats.AfterBytes -= res.freedBytes
-						}
 					}
 				}
 			}
@@ -1041,7 +1082,7 @@ func pruneProviderRuntimeHomes(
 	for _, c := range protectedRefreshed {
 		keptBytes += c.bytes
 	}
-	var evict []runtimeHomeCandidate
+	var evict []evictPlanEntry
 	for _, c := range stillIdle {
 		age := now.Sub(c.lastUsed)
 		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
@@ -1053,22 +1094,35 @@ func pruneProviderRuntimeHomes(
 				keptDirs++
 				keptBytes += c.bytes
 			} else {
-				evict = append(evict, c)
+				evict = append(evict, evictPlanEntry{
+					candidate:    c,
+					evictByAge:   idleExpired,
+					evictByCount: !recentProtected,
+					evictByBytes: overByteBudget,
+				})
 			}
 		case opts.MinKeepPerProvider > 0 && keptDirs < opts.MinKeepPerProvider:
 			keptDirs++
 			keptBytes += c.bytes
 		case idleExpired:
-			evict = append(evict, c)
+			evict = append(evict, evictPlanEntry{
+				candidate:    c,
+				evictByAge:   true,
+				evictByBytes: overByteBudget,
+			})
 		case overByteBudget:
-			evict = append(evict, c)
+			evict = append(evict, evictPlanEntry{
+				candidate:    c,
+				evictByBytes: true,
+			})
 		default:
 			keptDirs++
 			keptBytes += c.bytes
 		}
 	}
 
-	for _, c := range evict {
+	for _, entry := range evict {
+		c := entry.candidate
 		if opts.DryRun {
 			stats.RemovedDirs++
 			stats.FreedBytes += c.bytes
@@ -1080,9 +1134,19 @@ func pruneProviderRuntimeHomes(
 			}
 			continue
 		}
-		removed, activeNow, removeErr := evictRuntimeHomeDir(provider, c.path, c.dirInfo, c.lastUsed, opts.BeforeRemove)
-		if activeNow {
+		evictRes, removeErr := evictRuntimeHomeDir(provider, entry, keptBytes, opts)
+		if evictRes.hasMeasuredSize && !evictRes.removed {
+			reconcileCandidateBytes(&c, evictRes.measuredBytes)
+		}
+		if evictRes.active {
 			stats.ActiveDirs++
+			keptDirs++
+			keptBytes += c.bytes
+			continue
+		}
+		if evictRes.aborted {
+			keptDirs++
+			keptBytes += c.bytes
 			continue
 		}
 		if removeErr != nil {
@@ -1092,14 +1156,20 @@ func pruneProviderRuntimeHomes(
 			}
 			continue
 		}
-		if removed {
+		if evictRes.removed {
+			// Reconcile any concurrent size drift before subtracting the bytes
+			// confirmed removed by this invocation so FreedBytes never
+			// double-credits bytes removed by another sweep.
+			if evictRes.hasMeasuredSize {
+				reconcileCandidateBytes(&c, evictRes.measuredBytes)
+			}
 			stats.RemovedDirs++
-			stats.FreedBytes += c.bytes
+			stats.FreedBytes += evictRes.freedBytes
 			stats.AfterDirs--
-			if c.bytes >= stats.AfterBytes {
+			if evictRes.freedBytes >= stats.AfterBytes {
 				stats.AfterBytes = 0
 			} else {
-				stats.AfterBytes -= c.bytes
+				stats.AfterBytes -= evictRes.freedBytes
 			}
 		}
 	}
@@ -1107,23 +1177,25 @@ func pruneProviderRuntimeHomes(
 }
 
 func evictRuntimeHomeDir(
-	provider, homePath string,
-	sampledDirInfo fs.FileInfo,
-	sampledLastUsed time.Time,
-	beforeRemove func(provider, homePath string) error,
-) (removed bool, active bool, err error) {
-	homePath = filepath.Clean(homePath)
+	provider string,
+	entry evictPlanEntry,
+	keptBytes int64,
+	opts RuntimeHomePruneOptions,
+) (evictHomeResult, error) {
+	c := entry.candidate
+	homePath := filepath.Clean(c.path)
 	done := make(chan struct{})
 	runtimeHomeMu.Lock()
 	if _, claimed := runtimeHomeStates[homePath]; claimed {
 		runtimeHomeMu.Unlock()
-		return false, true, nil
+		return evictHomeResult{active: true}, nil
 	}
 	if lease := residentRuntimeHomes[homePath]; lease != nil && lease.refs > 0 {
 		runtimeHomeMu.Unlock()
-		return false, true, nil
+		return evictHomeResult{active: true}, nil
 	}
 	runtimeHomeStates[homePath] = &runtimeHomeState{evicting: true, done: done}
+	detachHook := testHookAfterEvictDetachBeforeR
 	runtimeHomeMu.Unlock()
 	defer func() {
 		runtimeHomeMu.Lock()
@@ -1134,48 +1206,80 @@ func evictRuntimeHomeDir(
 
 	locks, activeNow, lockErr := acquireMaintenanceHomeLocks(homePath)
 	if activeNow {
-		return false, true, nil
+		return evictHomeResult{active: true}, nil
 	}
 	if lockErr != nil || locks == nil {
-		return false, false, lockErr
+		return evictHomeResult{}, lockErr
 	}
 	abortLocks := true
 	defer func() {
 		if abortLocks {
-			locks.release()
+			_ = locks.release()
 		}
 	}()
 
-	// Re-verify directory identity and freshness under lock BEFORE removing
-	// the home so any interleaved claim that ran between snapshot/Phase 1 and
-	// Phase 2 aborts eviction cleanly without losing new session state.
-	if sampledDirInfo != nil && !os.SameFile(sampledDirInfo, locks.origHomeInfo) {
-		return false, false, nil
-	}
-	if !sampledLastUsed.IsZero() {
+	revalidateLocked := func() (freshBytes int64, shouldAbort bool, abortRes evictHomeResult) {
+		if c.dirInfo != nil && !os.SameFile(c.dirInfo, locks.origHomeInfo) {
+			return 0, true, evictHomeResult{aborted: true}
+		}
+		liveInfo, liveErr := os.Lstat(homePath)
+		if liveErr != nil || !liveInfo.IsDir() || isSymlinkOrIrregular(liveInfo) || !os.SameFile(locks.origHomeInfo, liveInfo) {
+			return 0, true, evictHomeResult{aborted: true}
+		}
+		effectiveRootMod := locks.observeExternalHomeTouch()
 		freshScan := scanRuntimeHomeInRoot(
 			locks.homeRoot,
-			locks.origHomeModTime,
+			effectiveRootMod,
 			locks.runtimeLock.created,
 			locks.residentLock.created,
 		)
-		if freshScan.lastUsed.After(sampledLastUsed) {
-			return false, false, nil
+		if !c.lastUsed.IsZero() && freshScan.lastUsed.After(c.lastUsed) {
+			return freshScan.bytes, true, evictHomeResult{
+				aborted:         true,
+				hasMeasuredSize: true,
+				measuredBytes:   freshScan.bytes,
+			}
+		}
+		// If eviction was triggered ONLY by byte budget and concurrent trims
+		// brought keptBytes + freshBytes back within MaxBytesPerProvider,
+		// abort eviction and preserve this healthy home.
+		if entry.evictByBytes && !entry.evictByAge && !entry.evictByCount &&
+			opts.MaxBytesPerProvider > 0 && keptBytes+freshScan.bytes <= opts.MaxBytesPerProvider {
+			return freshScan.bytes, true, evictHomeResult{
+				aborted:         true,
+				hasMeasuredSize: true,
+				measuredBytes:   freshScan.bytes,
+			}
+		}
+		return freshScan.bytes, false, evictHomeResult{}
+	}
+
+	evictedBytes, shouldAbort, abortRes := revalidateLocked()
+	if shouldAbort {
+		return abortRes, nil
+	}
+
+	if opts.BeforeRemove != nil {
+		if err := opts.BeforeRemove(provider, homePath); err != nil {
+			return evictHomeResult{
+				active:          true,
+				hasMeasuredSize: true,
+				measuredBytes:   evictedBytes,
+			}, nil
+		}
+		// Re-verify live path identity, freshness, and byte budget AFTER
+		// BeforeRemove returns because BeforeRemove may block arbitrarily long.
+		evictedBytes, shouldAbort, abortRes = revalidateLocked()
+		if shouldAbort {
+			return abortRes, nil
 		}
 	}
 
-	if beforeRemove != nil {
-		if err := beforeRemove(provider, homePath); err != nil {
-			return false, true, nil
-		}
-	}
-
-	// Eviction is committed; take ownership of lock handles and close homeRoot
-	// so directory rename/delete succeeds on both Unix and Windows.
+	// Eviction is committed; take ownership of lock handles.
 	abortLocks = false
+	origHomeInfo := locks.origHomeInfo
 	lock := locks.runtimeLock.file
 	resLock := locks.residentLock.file
-	_ = locks.homeRoot.Close()
 
 	lockReleased := false
 	releaseLock := func() {
@@ -1196,6 +1300,7 @@ func evictRuntimeHomeDir(
 	defer releaseResLock()
 
 	if runtime.GOOS != "windows" {
+		_ = locks.homeRoot.Close()
 		// Atomically detach homePath from its live path while holding BOTH
 		// .runtime_lock and .resident_lock. Any concurrent Daemon claiming
 		// homePath after rename creates a brand-new directory + lock inode that
@@ -1206,53 +1311,77 @@ func evictRuntimeHomeDir(
 		)
 		if err := os.Rename(homePath, stagingPath); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				return false, false, nil
+				return evictHomeResult{}, nil
 			}
-			return false, false, err
+			return evictHomeResult{}, err
+		}
+		if detachHook != nil {
+			detachHook(homePath, stagingPath)
+		}
+		// Verify the detached directory still matches the locked inode before
+		// recursively deleting it.
+		stagedInfo, sErr := os.Lstat(stagingPath)
+		if sErr != nil || !stagedInfo.IsDir() || isSymlinkOrIrregular(stagedInfo) || !os.SameFile(origHomeInfo, stagedInfo) {
+			if _, liveErr := os.Lstat(homePath); errors.Is(liveErr, fs.ErrNotExist) {
+				_ = os.Rename(stagingPath, homePath)
+			}
+			return evictHomeResult{aborted: true}, nil
 		}
 		if err := removeDirTree(stagingPath); err != nil {
-			return false, false, err
+			return evictHomeResult{}, err
 		}
-		return true, false, nil
+		return evictHomeResult{
+			removed:         true,
+			hasMeasuredSize: true,
+			measuredBytes:   evictedBytes,
+			freedBytes:      evictedBytes,
+		}, nil
 	}
 
 	// Windows cannot rename a directory while open file handles exist inside it.
-	// Remove all non-lock children first, then mark BOTH lock files
-	// delete-pending via os.Remove WHILE still holding their exclusive handles
-	// (preventing any concurrent process from opening them while delete-pending),
-	// close the handles so NTFS finishes unlinking them, and remove homePath
-	// only if it remains empty.
-	entries, err := os.ReadDir(homePath)
+	// Remove all non-lock children via the pinned homeRoot first, then mark BOTH
+	// lock files delete-pending via homeRoot.Remove WHILE still holding their
+	// exclusive handles (preventing any concurrent process from opening them
+	// while delete-pending), close the handles and homeRoot so NTFS finishes
+	// unlinking them, and remove homePath only if it remains empty.
+	childNames, err := readRootEntryNames(locks.homeRoot)
 	if err != nil {
+		_ = locks.homeRoot.Close()
 		if errors.Is(err, fs.ErrNotExist) {
-			return false, false, nil
+			return evictHomeResult{}, nil
 		}
-		return false, false, err
+		return evictHomeResult{}, err
 	}
-	for _, entry := range entries {
-		if entry.Name() == runtimeHomeLockFile || entry.Name() == runtimeHomeResidentLockFile {
+	for _, name := range childNames {
+		if name == runtimeHomeLockFile || name == runtimeHomeResidentLockFile || !isSingleSegment(name) {
 			continue
 		}
-		child := filepath.Join(homePath, entry.Name())
-		if err := os.RemoveAll(child); err != nil {
-			return false, false, err
+		if rmErr := locks.homeRoot.RemoveAll(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			_ = locks.homeRoot.Close()
+			return evictHomeResult{}, rmErr
 		}
 	}
-	resLockPath := filepath.Join(homePath, runtimeHomeResidentLockFile)
-	if err := os.Remove(resLockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, false, err
+	if err := locks.homeRoot.Remove(runtimeHomeResidentLockFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		_ = locks.homeRoot.Close()
+		return evictHomeResult{}, err
 	}
-	lockPath := filepath.Join(homePath, runtimeHomeLockFile)
-	if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, false, err
+	if err := locks.homeRoot.Remove(runtimeHomeLockFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		_ = locks.homeRoot.Close()
+		return evictHomeResult{}, err
 	}
+	_ = locks.homeRoot.Close()
 	releaseResLock()
 	releaseLock()
 	if err := os.Remove(homePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if isRuntimeHomeActive(homePath) {
-			return false, true, nil
+			return evictHomeResult{active: true}, nil
 		}
-		return false, false, err
+		return evictHomeResult{}, err
 	}
-	return true, false, nil
+	return evictHomeResult{
+		removed:         true,
+		hasMeasuredSize: true,
+		measuredBytes:   evictedBytes,
+		freedBytes:      evictedBytes,
+	}, nil
 }

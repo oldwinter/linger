@@ -27,13 +27,18 @@ const (
 	antigravityACPLogFile         = "acp.log"
 	antigravityBrainDirName       = "brain"
 	antigravityScratchDirName     = "scratch"
+
+	unixChmodModeMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 )
 
-// testHookAfterTrimLockAcquired is an unexported test-only hook invoked while
-// trimIdleRuntimeHome holds a home's maintenance locks, enabling deterministic
-// interleaved-claim tests without sleep-based timing assumptions. Guarded by
-// runtimeHomeMu.
-var testHookAfterTrimLockAcquired func(homePath string)
+// Unexported test-only hooks guarded by runtimeHomeMu for deterministic
+// interleaved-claim, overlapping-sweep, and concurrent-touch tests.
+var (
+	testHookAfterTrimLockAcquired   func(homePath string)
+	testHookAfterTrimMutations      func(homePath string)
+	testHookBeforeScratchDirUnlink  func(homePath, convName string)
+	testHookAfterEvictDetachBeforeR func(homePath, stagingPath string)
+)
 
 // isCodexDisposableLogDBFile reports whether name is a Codex CLI internal
 // tracing log SQLite database or sidecar (`logs_<digits>.sqlite`,
@@ -165,17 +170,19 @@ func readRootEntryNames(dirRoot *os.Root) ([]string, error) {
 }
 
 type runtimeHomeScan struct {
-	dirInfo  fs.FileInfo
-	bytes    int64
-	lastUsed time.Time
+	dirInfo               fs.FileInfo
+	bytes                 int64
+	lastUsed              time.Time
+	incompleteMeasurement bool
+	hasDisposableBloat    bool
 }
 
 // scanRuntimeHome performs one single os.Root-confined walk of homePath,
 // computing regular-file bytes and effective last-used time without following
 // symlinks or Windows junctions. It samples verified top-level activity markers
 // and protected session/state files (including in-place updates inside
-// conversations/, brain/, and sessions/) while excluding disposable bloat files
-// so bloat writes never mask real idle age.
+// conversations/, brain/, and sessions/) while excluding in-place writes to
+// disposable bloat files so bloat updates never mask real idle age.
 func scanRuntimeHome(homePath string) (runtimeHomeScan, error) {
 	homeRoot, dirInfo, err := openVerifiedDirRoot(homePath)
 	if err != nil {
@@ -196,6 +203,7 @@ const (
 	scanZoneAppData
 	scanZoneBrain
 	scanZoneBrainConv
+	scanZoneDSH
 	scanZoneDisposable
 	scanZoneOther
 )
@@ -209,6 +217,9 @@ func scanRuntimeHomeInRoot(homeRoot *os.Root, effectiveRootModTime time.Time, ig
 func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, ignoreResidentLock bool, scan *runtimeHomeScan) {
 	names, err := readRootEntryNames(dirRoot)
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			scan.incompleteMeasurement = true
+		}
 		return
 	}
 	recordUsed := func(t time.Time) {
@@ -221,7 +232,13 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 			continue
 		}
 		info, statErr := dirRoot.Lstat(name)
-		if statErr != nil || isSymlinkOrIrregular(info) {
+		if statErr != nil {
+			if !errors.Is(statErr, fs.ErrNotExist) {
+				scan.incompleteMeasurement = true
+			}
+			continue
+		}
+		if isSymlinkOrIrregular(info) {
 			continue
 		}
 		if info.IsDir() {
@@ -234,6 +251,8 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 					nextZone = scanZoneProtected
 				case "gemini":
 					nextZone = scanZoneGemini
+				case "dsh":
+					nextZone = scanZoneDSH
 				}
 			case scanZoneGemini:
 				if name == "antigravity-cli" {
@@ -253,6 +272,7 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 				nextZone = scanZoneBrainConv
 			case scanZoneBrainConv:
 				if name == antigravityScratchDirName {
+					scan.hasDisposableBloat = true
 					nextZone = scanZoneDisposable
 				} else {
 					nextZone = scanZoneProtected
@@ -264,7 +284,13 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 			}
 
 			sub, _, ok, openErr := openVerifiedSubroot(dirRoot, name)
-			if openErr == nil && ok && sub != nil {
+			if openErr != nil {
+				if !errors.Is(openErr, fs.ErrNotExist) {
+					scan.incompleteMeasurement = true
+				}
+				continue
+			}
+			if ok && sub != nil {
 				walkRuntimeHomeInRoot(sub, nextZone, ignoreRuntimeLock, ignoreResidentLock, scan)
 				_ = sub.Close()
 			}
@@ -286,7 +312,10 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 					recordUsed(info.ModTime())
 				}
 			case name == runtimeHomeDiagnosticsLogFile || name == antigravityACPLogFile:
+				scan.hasDisposableBloat = true
 				recordUsed(info.ModTime())
+			case isCodexDisposableLogDBFile(name):
+				scan.hasDisposableBloat = true
 			case isCodexProtectedStateFile(name):
 				recordUsed(info.ModTime())
 			}
@@ -297,6 +326,10 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 				antigravityUnifiedOAuthSessionFile,
 				antigravityAuthSourceFile:
 				recordUsed(info.ModTime())
+			}
+		case scanZoneDSH:
+			if name == DSHOverlayPatchFileName {
+				scan.hasDisposableBloat = true
 			}
 		case scanZoneProtected, scanZoneBrainConv:
 			recordUsed(info.ModTime())
@@ -354,6 +387,12 @@ func measureRootTreeBytes(dirRoot *os.Root) (int64, bool) {
 	return total, hasWork
 }
 
+type removeSubtreeResult struct {
+	freedBytes              int64
+	parentTouchedExternally bool
+	postParentModTime       time.Time
+}
+
 // removeSubtreeInRootCounted removes a verified real disposable child directory
 // strictly within parentRoot bottom-up without following symlinks or junctions,
 // crediting freedBytes only for regular files whose Remove returns nil.
@@ -362,9 +401,15 @@ func measureRootTreeBytes(dirRoot *os.Root) (int64, bool) {
 // hard-linked files outside the runtime home); only verified disposable
 // directories inside the subtree are chmodded when needed. When
 // parentIsRetained is true and parentRoot itself is read-only on Unix, its
-// exact mode is temporarily widened via a pinned fd (fchmod) and restored in a
-// defer on every exit path.
-func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetained bool) (int64, error) {
+// exact mode (including sticky/setuid/setgid bits) is temporarily widened via a
+// pinned fd (fchmod) and restored in a defer on every exit path.
+func removeSubtreeInRootCounted(
+	parentRoot *os.Root,
+	name string,
+	parentIsRetained bool,
+	origParentMod time.Time,
+	beforeParentUnlink func(),
+) (removeSubtreeResult, error) {
 	childRoot, _, ok, err := openVerifiedSubroot(parentRoot, name)
 	if err != nil && runtime.GOOS != "windows" && errors.Is(err, fs.ErrPermission) {
 		// Unsearchable (e.g. 0444) disposable directory: widen only this
@@ -375,7 +420,7 @@ func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetain
 		}
 	}
 	if err != nil || !ok || childRoot == nil {
-		return 0, err
+		return removeSubtreeResult{}, err
 	}
 	names, readErr := readRootEntryNames(childRoot)
 	if readErr != nil && runtime.GOOS != "windows" {
@@ -385,12 +430,12 @@ func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetain
 	if readErr != nil {
 		_ = childRoot.Close()
 		if errors.Is(readErr, fs.ErrNotExist) {
-			return 0, nil
+			return removeSubtreeResult{}, nil
 		}
-		return 0, readErr
+		return removeSubtreeResult{}, readErr
 	}
 
-	var freed int64
+	var res removeSubtreeResult
 	var firstErr error
 	for _, childName := range names {
 		if !isSingleSegment(childName) {
@@ -407,8 +452,8 @@ func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetain
 			continue
 		}
 		if info.IsDir() && !isSymlinkOrIrregular(info) {
-			subFreed, subErr := removeSubtreeInRootCounted(childRoot, childName, false)
-			freed += subFreed
+			subRes, subErr := removeSubtreeInRootCounted(childRoot, childName, false, time.Time{}, nil)
+			res.freedBytes += subRes.freedBytes
 			if subErr != nil && firstErr == nil {
 				firstErr = subErr
 			}
@@ -426,7 +471,7 @@ func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetain
 			rmErr = childRoot.Remove(childName)
 		}
 		if rmErr == nil {
-			freed += size
+			res.freedBytes += size
 		} else if !errors.Is(rmErr, fs.ErrNotExist) && firstErr == nil {
 			firstErr = rmErr
 		}
@@ -435,30 +480,48 @@ func removeSubtreeInRootCounted(parentRoot *os.Root, name string, parentIsRetain
 	// Close childRoot before removing the directory so Windows RemoveDirectoryW succeeds.
 	_ = childRoot.Close()
 	if firstErr != nil {
-		return freed, firstErr
+		return res, firstErr
 	}
+
+	if parentIsRetained && beforeParentUnlink != nil {
+		beforeParentUnlink()
+	}
+	if parentIsRetained && !origParentMod.IsZero() {
+		if preUnlinkInfo, sErr := parentRoot.Stat("."); sErr == nil && preUnlinkInfo.ModTime().After(origParentMod) {
+			res.parentTouchedExternally = true
+		}
+	}
+
 	if rmErr := parentRoot.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 		if runtime.GOOS != "windows" {
 			if parentIsRetained {
 				retryErr := removeChildWithRestoredParentMode(parentRoot, name)
 				if retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
-					return freed, retryErr
+					return res, retryErr
 				}
-				return freed, nil
+				if postInfo, sErr := parentRoot.Stat("."); sErr == nil {
+					res.postParentModTime = postInfo.ModTime()
+				}
+				return res, nil
 			}
 			_ = parentRoot.Chmod(".", 0o700)
 			_ = parentRoot.Chmod(name, 0o700)
 			if retryErr := parentRoot.Remove(name); retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
-				return freed, retryErr
+				return res, retryErr
 			}
-			return freed, nil
+			return res, nil
 		}
-		return freed, rmErr
+		return res, rmErr
 	}
-	return freed, nil
+	if parentIsRetained {
+		if postInfo, sErr := parentRoot.Stat("."); sErr == nil {
+			res.postParentModTime = postInfo.ModTime()
+		}
+	}
+	return res, nil
 }
 
-func removeChildWithRestoredParentMode(parentRoot *os.Root, name string) error {
+func removeChildWithRestoredParentMode(parentRoot *os.Root, name string) (retErr error) {
 	parentFile, err := parentRoot.Open(".")
 	if err != nil {
 		return err
@@ -468,10 +531,19 @@ func removeChildWithRestoredParentMode(parentRoot *os.Root, name string) error {
 		_ = parentFile.Close()
 		return statErr
 	}
-	origMode := origInfo.Mode().Perm()
+	origMode := origInfo.Mode() & unixChmodModeMask
 	defer func() {
-		_ = parentFile.Chmod(origMode)
-		_ = parentFile.Close()
+		restoreErr := parentFile.Chmod(origMode)
+		closeErr := parentFile.Close()
+		if retErr == nil {
+			if restoreErr != nil {
+				retErr = restoreErr
+			} else if closeErr != nil {
+				retErr = closeErr
+			}
+		} else if restoreErr != nil {
+			retErr = errors.Join(retErr, restoreErr)
+		}
 	}()
 	if err := parentFile.Chmod(origMode | 0o700); err != nil {
 		return err
@@ -647,15 +719,17 @@ type maintenanceLockHandle struct {
 }
 
 type maintenanceHomeLocks struct {
-	homePath           string
-	homeRoot           *os.Root
-	origHomeInfo       fs.FileInfo
-	origHomeModTime    time.Time
-	runtimeLock        maintenanceLockHandle
-	residentLock       maintenanceLockHandle
-	homeDirModified    bool
-	deletedMarkerMtime time.Time
-	released           bool
+	homePath            string
+	homeRoot            *os.Root
+	origHomeInfo        fs.FileInfo
+	origHomeModTime     time.Time
+	expectedHomeModTime time.Time
+	runtimeLock         maintenanceLockHandle
+	residentLock        maintenanceLockHandle
+	homeDirModified     bool
+	externalHomeTouched bool
+	deletedMarkerMtime  time.Time
+	released            bool
 }
 
 // acquireHomeLockTracked acquires lockName inside homeRoot without clobbering
@@ -756,10 +830,11 @@ func acquireMaintenanceHomeLocks(homePath string) (*maintenanceHomeLocks, bool, 
 		return nil, false, openErr
 	}
 	locks := &maintenanceHomeLocks{
-		homePath:        homePath,
-		homeRoot:        homeRoot,
-		origHomeInfo:    origHomeInfo,
-		origHomeModTime: origHomeInfo.ModTime(),
+		homePath:            homePath,
+		homeRoot:            homeRoot,
+		origHomeInfo:        origHomeInfo,
+		origHomeModTime:     origHomeInfo.ModTime(),
+		expectedHomeModTime: origHomeInfo.ModTime(),
 	}
 
 	rtHandle, rtBeforeMod, rtActive, rtErr := acquireHomeLockTracked(homeRoot, homePath, runtimeHomeLockFile)
@@ -777,13 +852,16 @@ func acquireMaintenanceHomeLocks(homePath string) (*maintenanceHomeLocks, bool, 
 	locks.runtimeLock = rtHandle
 	if rtHandle.created {
 		locks.origHomeModTime = rtBeforeMod
+		if postInfo, sErr := homeRoot.Stat("."); sErr == nil {
+			locks.expectedHomeModTime = postInfo.ModTime()
+		}
 	}
 
 	resHandle, resBeforeMod, resActive, resErr := acquireHomeLockTracked(homeRoot, homePath, runtimeHomeResidentLockFile)
 	if resActive || resErr != nil {
 		// Roll back step 1 cleanly so a busy resident never sees a stray
 		// .runtime_lock or bumped homePath mtime.
-		locks.release()
+		_ = locks.release()
 		if resActive {
 			return nil, true, nil
 		}
@@ -793,10 +871,43 @@ func acquireMaintenanceHomeLocks(homePath string) (*maintenanceHomeLocks, bool, 
 		return nil, false, resErr
 	}
 	locks.residentLock = resHandle
-	if resHandle.created && !rtHandle.created {
-		locks.origHomeModTime = resBeforeMod
+	if resHandle.created {
+		if !rtHandle.created {
+			locks.origHomeModTime = resBeforeMod
+		}
+		if postInfo, sErr := homeRoot.Stat("."); sErr == nil {
+			locks.expectedHomeModTime = postInfo.ModTime()
+		}
 	}
 	return locks, false, nil
+}
+
+// observeExternalHomeTouch checks whether homeRoot's mtime advanced beyond
+// expectedHomeModTime due to an external writer and, if so, records it so
+// release() will never backdate the external writer's timestamp.
+func (l *maintenanceHomeLocks) observeExternalHomeTouch() time.Time {
+	if l == nil || l.homeRoot == nil {
+		return time.Time{}
+	}
+	curInfo, err := l.homeRoot.Stat(".")
+	if err != nil {
+		return l.origHomeModTime
+	}
+	if curInfo.ModTime().After(l.expectedHomeModTime) {
+		l.externalHomeTouched = true
+		return curInfo.ModTime()
+	}
+	if l.externalHomeTouched {
+		return curInfo.ModTime()
+	}
+	return l.origHomeModTime
+}
+
+func (l *maintenanceHomeLocks) noteOwnHomeMutation() {
+	l.homeDirModified = true
+	if curInfo, err := l.homeRoot.Stat("."); err == nil {
+		l.expectedHomeModTime = curInfo.ModTime()
+	}
 }
 
 func (l *maintenanceHomeLocks) recordDeletedActivityMarker(mtime time.Time) {
@@ -807,32 +918,44 @@ func (l *maintenanceHomeLocks) recordDeletedActivityMarker(mtime time.Time) {
 
 // release unlinks any lock files exclusively created by maintenance, restores
 // homePath's mtime ONLY when homePath itself was modified (or when preserving a
-// deleted activity marker's timestamp) without clobbering concurrent newer
-// activity, and releases all handles.
-func (l *maintenanceHomeLocks) release() {
+// deleted activity marker's timestamp) and no external concurrent touch advanced
+// homePath's mtime beyond maintenance's own expected post-operation mtime, and
+// releases all handles.
+func (l *maintenanceHomeLocks) release() error {
 	if l == nil || l.released {
-		return
+		return nil
 	}
 	l.released = true
 
-	shouldRestoreHomeMtime := l.homeDirModified || l.runtimeLock.created || l.residentLock.created || !l.deletedMarkerMtime.IsZero()
+	l.observeExternalHomeTouch()
+	shouldRestoreHomeMtime := !l.externalHomeTouched &&
+		(l.homeDirModified || l.runtimeLock.created || l.residentLock.created || !l.deletedMarkerMtime.IsZero())
 	restoreTime := l.origHomeModTime
 	if l.deletedMarkerMtime.After(restoreTime) {
 		restoreTime = l.deletedMarkerMtime
 	}
 
+	var restoreErr error
 	if runtime.GOOS != "windows" {
 		if l.residentLock.created && l.residentLock.file != nil {
 			_ = l.homeRoot.Remove(l.residentLock.name)
+			if curInfo, sErr := l.homeRoot.Stat("."); sErr == nil {
+				l.expectedHomeModTime = curInfo.ModTime()
+			}
 		}
 		if l.runtimeLock.created && l.runtimeLock.file != nil {
 			_ = l.homeRoot.Remove(l.runtimeLock.name)
+			if curInfo, sErr := l.homeRoot.Stat("."); sErr == nil {
+				l.expectedHomeModTime = curInfo.ModTime()
+			}
 		}
 		if shouldRestoreHomeMtime {
 			// Still holding both OS locks and homeRoot on Unix: verify identity
-			// via pinned root before restoring mtime.
-			if curInfo, statErr := l.homeRoot.Stat("."); statErr == nil && os.SameFile(l.origHomeInfo, curInfo) {
-				_ = l.homeRoot.Chtimes(".", restoreTime, restoreTime)
+			// and confirm no external writer bumped mtime after our last op.
+			if curInfo, statErr := l.homeRoot.Stat("."); statErr == nil &&
+				os.SameFile(l.origHomeInfo, curInfo) &&
+				!curInfo.ModTime().After(l.expectedHomeModTime) {
+				restoreErr = l.homeRoot.Chtimes(".", restoreTime, restoreTime)
 			}
 		}
 		if l.homeRoot != nil {
@@ -844,12 +967,12 @@ func (l *maintenanceHomeLocks) release() {
 		if l.runtimeLock.file != nil {
 			ReleaseRuntimeHomeLock(l.runtimeLock.file)
 		}
-		return
+		return restoreErr
 	}
 
 	// Windows: mark created locks delete-pending while holding handles with
 	// FILE_SHARE_DELETE, close handles so NTFS finishes unlinking them, then
-	// restore homePath mtime via pinned homeRoot.
+	// restore homePath mtime via pinned homeRoot if no external touch occurred.
 	if l.residentLock.created && l.residentLock.file != nil {
 		_ = l.homeRoot.Remove(l.residentLock.name)
 	}
@@ -864,21 +987,23 @@ func (l *maintenanceHomeLocks) release() {
 	}
 	if shouldRestoreHomeMtime && l.homeRoot != nil {
 		if curInfo, statErr := l.homeRoot.Stat("."); statErr == nil && os.SameFile(l.origHomeInfo, curInfo) {
-			_ = l.homeRoot.Chtimes(".", restoreTime, restoreTime)
+			restoreErr = l.homeRoot.Chtimes(".", restoreTime, restoreTime)
 		}
 	}
 	if l.homeRoot != nil {
 		_ = l.homeRoot.Close()
 	}
+	return restoreErr
 }
 
 type trimHomeResult struct {
-	freedBytes int64
-	active     bool
-	refreshed  bool
-	removed    bool
-	freshUsed  time.Time
-	freshBytes int64
+	freedBytes      int64
+	active          bool
+	refreshed       bool
+	removed         bool
+	hasMeasuredSize bool
+	measuredBytes   int64
+	freshUsed       time.Time
 }
 
 // trimIdleRuntimeHome removes strictly allowlisted disposable bloat (Codex
@@ -887,17 +1012,47 @@ type trimHomeResult struct {
 // patches) from an unlocked idle runtime home while holding both `.runtime_lock`
 // and `.resident_lock` inside a pinned `*os.Root`. Under lock it re-verifies
 // directory identity (`os.SameFile`) and effective activity time so interleaved
-// claims are never trimmed or misclassified, preserves deleted activity-marker
-// timestamps on the home directory, and never touches untouched ancestor dirs.
+// claims are never trimmed or misclassified, always reports freshly measured
+// remaining size when inspected, preserves deleted activity-marker timestamps
+// on the home directory, and never backdates external concurrent touches.
 func trimIdleRuntimeHome(
 	provider, homePath string,
 	sampledDirInfo fs.FileInfo,
 	sampledLastUsed time.Time,
+	hadDisposableBloat bool,
 	now time.Time,
 	opts RuntimeHomePruneOptions,
-) (trimHomeResult, error) {
+) (res trimHomeResult, retErr error) {
 	initialAge := now.Sub(sampledLastUsed)
 	if _, hasWork := measureIdleRuntimeHomeBloat(provider, homePath, initialAge, opts); !hasWork {
+		if hadDisposableBloat {
+			// Another overlapping sweep already removed the bloat observed at
+			// snapshot time; re-measure current size so Phase 2 budgets never
+			// use stale pre-trim bytes.
+			if fresh, scanErr := scanRuntimeHome(homePath); scanErr == nil {
+				if sampledDirInfo != nil && !os.SameFile(sampledDirInfo, fresh.dirInfo) {
+					return trimHomeResult{
+						removed:         true,
+						refreshed:       true,
+						hasMeasuredSize: true,
+						measuredBytes:   fresh.bytes,
+						freshUsed:       fresh.lastUsed,
+					}, nil
+				}
+				return trimHomeResult{
+					refreshed:       fresh.lastUsed.After(sampledLastUsed),
+					hasMeasuredSize: true,
+					measuredBytes:   fresh.bytes,
+					freshUsed:       fresh.lastUsed,
+				}, nil
+			} else if errors.Is(scanErr, fs.ErrNotExist) {
+				return trimHomeResult{
+					removed:         true,
+					hasMeasuredSize: true,
+					measuredBytes:   0,
+				}, nil
+			}
+		}
 		return trimHomeResult{}, nil
 	}
 
@@ -913,7 +1068,9 @@ func trimIdleRuntimeHome(
 		return trimHomeResult{active: true}, nil
 	}
 	runtimeHomeStates[homePath] = &runtimeHomeState{evicting: true, done: done}
-	hook := testHookAfterTrimLockAcquired
+	afterLockHook := testHookAfterTrimLockAcquired
+	afterMutHook := testHookAfterTrimMutations
+	beforeScratchUnlinkHook := testHookBeforeScratchDirUnlink
 	runtimeHomeMu.Unlock()
 	defer func() {
 		runtimeHomeMu.Lock()
@@ -929,10 +1086,14 @@ func trimIdleRuntimeHome(
 	if lockErr != nil || locks == nil {
 		return trimHomeResult{}, lockErr
 	}
-	defer locks.release()
+	defer func() {
+		if relErr := locks.release(); relErr != nil && retErr == nil {
+			retErr = relErr
+		}
+	}()
 
-	if hook != nil {
-		hook(homePath)
+	if afterLockHook != nil {
+		afterLockHook(homePath)
 	}
 
 	// Re-verify directory identity under lock before touching any file.
@@ -941,25 +1102,32 @@ func trimIdleRuntimeHome(
 	}
 
 	// Re-scan freshness under lock, excluding only lock files created by this
-	// maintenance acquisition itself.
+	// maintenance acquisition itself while observing any external direct touch
+	// on homePath.
+	effectiveRootMod := locks.observeExternalHomeTouch()
 	freshScan := scanRuntimeHomeInRoot(
 		locks.homeRoot,
-		locks.origHomeModTime,
+		effectiveRootMod,
 		locks.runtimeLock.created,
 		locks.residentLock.created,
 	)
 	if freshScan.lastUsed.After(sampledLastUsed) {
 		return trimHomeResult{
-			refreshed:  true,
-			freshUsed:  freshScan.lastUsed,
-			freshBytes: freshScan.bytes,
+			refreshed:       true,
+			hasMeasuredSize: true,
+			measuredBytes:   freshScan.bytes,
+			freshUsed:       freshScan.lastUsed,
 		}, nil
 	}
 
 	freshAge := now.Sub(freshScan.lastUsed)
 	plan := buildIdleTrimPlan(provider, freshAge, opts)
 	if !plan.any() {
-		return trimHomeResult{}, nil
+		return trimHomeResult{
+			hasMeasuredSize: true,
+			measuredBytes:   freshScan.bytes,
+			freshUsed:       freshScan.lastUsed,
+		}, nil
 	}
 
 	var freedBytes int64
@@ -969,6 +1137,8 @@ func trimIdleRuntimeHome(
 		if lErr != nil || !info.Mode().IsRegular() || isSymlinkOrIrregular(info) {
 			return 0
 		}
+		// Check for any external touch on homePath immediately before our unlink.
+		locks.observeExternalHomeTouch()
 		size := info.Size()
 		mtime := info.ModTime()
 		if rmErr := locks.homeRoot.Remove(name); rmErr != nil {
@@ -977,7 +1147,7 @@ func trimIdleRuntimeHome(
 			}
 			return 0
 		}
-		locks.homeDirModified = true
+		locks.noteOwnHomeMutation()
 		if isActivityMarker {
 			locks.recordDeletedActivityMarker(mtime)
 		}
@@ -1005,7 +1175,7 @@ func trimIdleRuntimeHome(
 				freedBytes += removeRootRegular(antigravityACPLogFile, true)
 			}
 		}
-		scratchFreed, scratchErr := trimAntigravityBrainScratch(locks.homeRoot)
+		scratchFreed, scratchErr := trimAntigravityBrainScratch(locks.homeRoot, homePath, beforeScratchUnlinkHook)
 		freedBytes += scratchFreed
 		if scratchErr != nil && firstErr == nil {
 			firstErr = scratchErr
@@ -1015,10 +1185,17 @@ func trimIdleRuntimeHome(
 		dshRoot, dshInfo, ok, dshErr := openVerifiedSubroot(locks.homeRoot, "dsh")
 		if dshErr == nil && ok && dshRoot != nil {
 			if patchInfo, lErr := dshRoot.Lstat(DSHOverlayPatchFileName); lErr == nil && patchInfo.Mode().IsRegular() && !isSymlinkOrIrregular(patchInfo) {
+				preMod := dshInfo.ModTime()
 				size := patchInfo.Size()
 				if rmErr := dshRoot.Remove(DSHOverlayPatchFileName); rmErr == nil {
 					freedBytes += size
-					_ = locks.homeRoot.Chtimes("dsh", dshInfo.ModTime(), dshInfo.ModTime())
+					if postInfo, sErr := dshRoot.Stat("."); sErr == nil && os.SameFile(dshInfo, postInfo) {
+						if curInfo, cErr := dshRoot.Stat("."); cErr == nil && !curInfo.ModTime().After(postInfo.ModTime()) {
+							if chErr := dshRoot.Chtimes(".", preMod, preMod); chErr != nil && firstErr == nil {
+								firstErr = chErr
+							}
+						}
+					}
 				} else if !errors.Is(rmErr, fs.ErrNotExist) && firstErr == nil {
 					firstErr = rmErr
 				}
@@ -1027,18 +1204,37 @@ func trimIdleRuntimeHome(
 		}
 	}
 
+	if afterMutHook != nil {
+		afterMutHook(homePath)
+	}
+
+	// Re-measure true remaining bytes under lock whenever initial scan had
+	// unreadable entries (e.g. 0444 scratch dirs) or freedBytes exceeded the
+	// pre-trim scan so remaining provider bytes never undercount or go negative.
+	measuredBytes := freshScan.bytes - freedBytes
+	if freshScan.incompleteMeasurement || measuredBytes < 0 {
+		postScan := scanRuntimeHomeInRoot(
+			locks.homeRoot,
+			locks.origHomeModTime,
+			locks.runtimeLock.created,
+			locks.residentLock.created,
+		)
+		measuredBytes = postScan.bytes
+	}
+
 	return trimHomeResult{
-		freedBytes: freedBytes,
-		freshUsed:  freshScan.lastUsed,
-		freshBytes: max(int64(0), freshScan.bytes-freedBytes),
+		freedBytes:      freedBytes,
+		hasMeasuredSize: true,
+		measuredBytes:   measuredBytes,
+		freshUsed:       freshScan.lastUsed,
 	}, firstErr
 }
 
 // trimAntigravityBrainScratch removes verified real `brain/<conv-id>/scratch`
 // directories via pinned *os.Root handles and restores mtime strictly on each
-// modified `brain/<conv-id>` directory (never touching untouched ancestors such
-// as `gemini`, `antigravity-cli`, or `brain`).
-func trimAntigravityBrainScratch(homeRoot *os.Root) (int64, error) {
+// modified `brain/<conv-id>` directory via its own pinned handle (never
+// touching untouched ancestors and never backdating external concurrent touches).
+func trimAntigravityBrainScratch(homeRoot *os.Root, homePath string, beforeUnlinkHook func(homePath, convName string)) (int64, error) {
 	geminiRoot, _, ok, err := openVerifiedSubroot(homeRoot, "gemini")
 	if err != nil || !ok || geminiRoot == nil {
 		return 0, err
@@ -1080,15 +1276,27 @@ func trimAntigravityBrainScratch(homeRoot *os.Root) (int64, error) {
 		}
 		scratchInfo, lErr := convRoot.Lstat(antigravityScratchDirName)
 		if lErr == nil && scratchInfo.IsDir() && !isSymlinkOrIrregular(scratchInfo) {
-			subFreed, rmErr := removeSubtreeInRootCounted(convRoot, antigravityScratchDirName, true)
-			freed += subFreed
+			var hookFn func()
+			if beforeUnlinkHook != nil {
+				nameCopy := convName
+				hookFn = func() { beforeUnlinkHook(homePath, nameCopy) }
+			}
+			subRes, rmErr := removeSubtreeInRootCounted(convRoot, antigravityScratchDirName, true, convInfo.ModTime(), hookFn)
+			freed += subRes.freedBytes
 			if rmErr != nil && firstErr == nil {
 				firstErr = rmErr
 			}
 			// Restore mtime ONLY on the directly modified conversation dir via
-			// the pinned brainRoot while still holding the home's locks.
-			if afterInfo, sErr := convRoot.Stat("."); sErr == nil && os.SameFile(convInfo, afterInfo) {
-				_ = brainRoot.Chtimes(convName, convInfo.ModTime(), convInfo.ModTime())
+			// its own pinned convRoot handle, and ONLY when no external writer
+			// touched conv-1 before or after our scratch unlink.
+			if !subRes.parentTouchedExternally && !subRes.postParentModTime.IsZero() {
+				if curInfo, sErr := convRoot.Stat("."); sErr == nil &&
+					os.SameFile(convInfo, curInfo) &&
+					!curInfo.ModTime().After(subRes.postParentModTime) {
+					if chErr := convRoot.Chtimes(".", convInfo.ModTime(), convInfo.ModTime()); chErr != nil && firstErr == nil {
+						firstErr = chErr
+					}
+				}
 			}
 		}
 		_ = convRoot.Close()

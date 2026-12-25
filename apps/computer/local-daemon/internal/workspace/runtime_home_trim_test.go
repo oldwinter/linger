@@ -646,6 +646,34 @@ func TestIsLockFileHeldDoesNotResurrectDeletedLockFile(t *testing.T) {
 	}
 }
 
+func actualRegularBytesOnDisk(t *testing.T, root string) int64 {
+	t.Helper()
+	var total int64
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("actualRegularBytesOnDisk(%s): %v", root, err)
+	}
+	return total
+}
+
 func setTestTrimLockHook(t *testing.T, fn func(homePath string)) {
 	t.Helper()
 	runtimeHomeMu.Lock()
@@ -654,6 +682,42 @@ func setTestTrimLockHook(t *testing.T, fn func(homePath string)) {
 	t.Cleanup(func() {
 		runtimeHomeMu.Lock()
 		testHookAfterTrimLockAcquired = nil
+		runtimeHomeMu.Unlock()
+	})
+}
+
+func setTestAfterTrimMutationsHook(t *testing.T, fn func(homePath string)) {
+	t.Helper()
+	runtimeHomeMu.Lock()
+	testHookAfterTrimMutations = fn
+	runtimeHomeMu.Unlock()
+	t.Cleanup(func() {
+		runtimeHomeMu.Lock()
+		testHookAfterTrimMutations = nil
+		runtimeHomeMu.Unlock()
+	})
+}
+
+func setTestBeforeScratchUnlinkHook(t *testing.T, fn func(homePath, convName string)) {
+	t.Helper()
+	runtimeHomeMu.Lock()
+	testHookBeforeScratchDirUnlink = fn
+	runtimeHomeMu.Unlock()
+	t.Cleanup(func() {
+		runtimeHomeMu.Lock()
+		testHookBeforeScratchDirUnlink = nil
+		runtimeHomeMu.Unlock()
+	})
+}
+
+func setTestAfterEvictDetachHook(t *testing.T, fn func(homePath, stagingPath string)) {
+	t.Helper()
+	runtimeHomeMu.Lock()
+	testHookAfterEvictDetachBeforeR = fn
+	runtimeHomeMu.Unlock()
+	t.Cleanup(func() {
+		runtimeHomeMu.Lock()
+		testHookAfterEvictDetachBeforeR = nil
 		runtimeHomeMu.Unlock()
 	})
 }
@@ -752,6 +816,9 @@ func TestPruneInterleavedClaimsPreserveFreshDatabases(t *testing.T) {
 	if report.TotalRemovedDirs != 1 {
 		t.Fatalf("TotalRemovedDirs = %d, want 1 (middleHome only); report=%+v", report.TotalRemovedDirs, report)
 	}
+	if diskBytes := actualRegularBytesOnDisk(t, root); report.TotalAfterBytes != diskBytes {
+		t.Fatalf("TotalAfterBytes = %d, want actual disk bytes %d", report.TotalAfterBytes, diskBytes)
+	}
 }
 
 func TestPruneInterleavedFreshScratchNotDeletedBeforeMinIdleAge(t *testing.T) {
@@ -792,9 +859,8 @@ func TestPruneInterleavedFreshScratchNotDeletedBeforeMinIdleAge(t *testing.T) {
 	if report.TotalTrimmedDirs != 1 || report.TotalTrimmedBytes != 16*1024 || report.TotalFreedBytes != 16*1024 {
 		t.Fatalf("unexpected trim accounting: %+v", report)
 	}
-	if report.TotalBeforeBytes-report.TotalFreedBytes != report.TotalAfterBytes {
-		t.Fatalf("byte accounting inconsistent: before=%d freed=%d after=%d",
-			report.TotalBeforeBytes, report.TotalFreedBytes, report.TotalAfterBytes)
+	if diskBytes := actualRegularBytesOnDisk(t, root); report.TotalAfterBytes != diskBytes {
+		t.Fatalf("TotalAfterBytes = %d, want actual disk bytes %d (including fresh 100 KiB scratch)", report.TotalAfterBytes, diskBytes)
 	}
 }
 
@@ -1348,4 +1414,509 @@ func TestPruneUnsearchable0444ScratchDirCleanedAndCounted(t *testing.T) {
 			t.Fatalf("0444 scratch root was not removed: err=%v", err)
 		}
 	})
+}
+
+func makeMinimalAntigravityHome(t *testing.T, root, hexTag string, dbBytes, scratchBytes int, mt time.Time) string {
+	t.Helper()
+	dir := filepath.Join(root, "antigravity", strings.Repeat(hexTag, 64/len(hexTag)))
+	convDir := filepath.Join(dir, "gemini", "antigravity-cli", "conversations")
+	brainConv := filepath.Join(dir, "gemini", "antigravity-cli", "brain", "conv-1")
+	if err := os.MkdirAll(convDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(brainConv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if dbBytes > 0 {
+		writeTimedFile(t, filepath.Join(convDir, "c.db"), bytes.Repeat([]byte("D"), dbBytes), 0o600, mt)
+	}
+	if scratchBytes > 0 {
+		writeTimedFile(t, filepath.Join(brainConv, "scratch", "tmp.bin"), bytes.Repeat([]byte("S"), scratchBytes), 0o600, mt)
+	}
+	for _, p := range []string{
+		filepath.Join(brainConv, "scratch"),
+		brainConv,
+		filepath.Join(dir, "gemini", "antigravity-cli", "brain"),
+		convDir,
+		filepath.Join(dir, "gemini", "antigravity-cli"),
+		filepath.Join(dir, "gemini"),
+		dir,
+	} {
+		_ = os.Chtimes(p, mt, mt)
+	}
+	return dir
+}
+
+func TestPruneOverlappingSweepsPreserveHealthySessionsAndAccounting(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	t.Run("overlap_during_phase1_trim", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		// 5 homes: 3 fresh (10+10+12 = 32 B) + 40h (18 B DB + 512 B scratch) + 50h (18 B DB + 2 MiB scratch).
+		// Remaining total after both trims == 32 + 18 + 18 == 68 B (<< 2 MiB cap).
+		const bigScratch = 2 << 20
+		makeMinimalAntigravityHome(t, root, "9001", 10, 0, now.Add(-10*time.Minute))
+		makeMinimalAntigravityHome(t, root, "9002", 10, 0, now.Add(-15*time.Minute))
+		makeMinimalAntigravityHome(t, root, "9003", 12, 0, now.Add(-20*time.Minute))
+		home40h := makeMinimalAntigravityHome(t, root, "9004", 18, 512, now.Add(-40*time.Hour))
+		home50h := makeMinimalAntigravityHome(t, root, "9005", 18, bigScratch, now.Add(-50*time.Hour))
+
+		baseOpts := DefaultRuntimeHomePruneOptions()
+		baseOpts.Providers = []string{"antigravity"}
+		baseOpts.MaxBytesPerProvider = bigScratch
+		baseOpts.MinKeepPerProvider = 4
+		baseOpts.Now = func() time.Time { return now }
+
+		var sweepBReport RuntimeHomePruneReport
+		var sweepBErr error
+		var ranSweepB atomic.Bool
+		setTestTrimLockHook(t, func(homePath string) {
+			if filepath.Clean(homePath) != filepath.Clean(home40h) || !ranSweepB.CompareAndSwap(false, true) {
+				return
+			}
+			// Sweep B runs while Sweep A holds home40h's locks: Sweep B skips
+			// locked home40h and trims the 2 MiB scratch from home50h.
+			sweepBReport, sweepBErr = PruneRuntimeHomes(root, baseOpts, nil)
+		})
+
+		sweepAReport, err := PruneRuntimeHomes(root, baseOpts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ranSweepB.Load() || sweepBErr != nil {
+			t.Fatalf("Sweep B failed: ran=%v err=%v", ranSweepB.Load(), sweepBErr)
+		}
+		if sweepBReport.TotalTrimmedBytes != bigScratch || sweepBReport.TotalFreedBytes != bigScratch || sweepBReport.TotalRemovedDirs != 0 {
+			t.Fatalf("Sweep B report = %+v, want TrimmedBytes=%d FreedBytes=%d RemovedDirs=0", sweepBReport, bigScratch, bigScratch)
+		}
+
+		// Sweep A must preserve ALL 5 homes & both DBs, credit ONLY its own 512 B,
+		// and report exact remaining disk bytes == 68 B.
+		if sweepAReport.TotalAfterDirs != 5 || sweepAReport.TotalRemovedDirs != 0 {
+			t.Fatalf("Sweep A evicted healthy homes: %+v", sweepAReport)
+		}
+		if sweepAReport.TotalTrimmedBytes != 512 || sweepAReport.TotalFreedBytes != 512 {
+			t.Fatalf("Sweep A double-credited or miscounted freed bytes: %+v (want 512)", sweepAReport)
+		}
+		diskBytes := actualRegularBytesOnDisk(t, root)
+		if diskBytes != 68 || sweepAReport.TotalAfterBytes != 68 {
+			t.Fatalf("final bytes mismatch: disk=%d report.AfterBytes=%d, want 68", diskBytes, sweepAReport.TotalAfterBytes)
+		}
+		for _, db := range []string{
+			filepath.Join(home40h, "gemini", "antigravity-cli", "conversations", "c.db"),
+			filepath.Join(home50h, "gemini", "antigravity-cli", "conversations", "c.db"),
+		} {
+			if data, readErr := os.ReadFile(db); readErr != nil || len(data) != 18 {
+				t.Fatalf("conversation DB damaged: %s len=%d err=%v", db, len(data), readErr)
+			}
+		}
+	})
+
+	t.Run("overlap_between_phase1_and_phase2_aborts_byte_eviction", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		// Sweep A has BloatTrimIdleAge=0 (no Phase 1 trim), sees home50h over cap,
+		// and enters Phase 2; BeforeRemove simulates Sweep B trimming home50h's
+		// 2 MiB scratch before commit, bringing kept+home50h down to 68 B <= cap.
+		const bigScratch = 2 << 20
+		makeMinimalAntigravityHome(t, root, "9101", 10, 0, now.Add(-10*time.Minute))
+		makeMinimalAntigravityHome(t, root, "9102", 10, 0, now.Add(-15*time.Minute))
+		makeMinimalAntigravityHome(t, root, "9103", 12, 0, now.Add(-20*time.Minute))
+		makeMinimalAntigravityHome(t, root, "9104", 18, 0, now.Add(-40*time.Hour))
+		home50h := makeMinimalAntigravityHome(t, root, "9105", 18, bigScratch, now.Add(-50*time.Hour))
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MaxBytesPerProvider = bigScratch
+		opts.MinKeepPerProvider = 4
+		opts.BloatTrimIdleAge = 0
+		opts.Now = func() time.Time { return now }
+		opts.BeforeRemove = func(provider, homePath string) error {
+			if filepath.Clean(homePath) == filepath.Clean(home50h) {
+				// Simulate concurrent trim removing the 2 MiB scratch file.
+				_ = os.RemoveAll(filepath.Join(home50h, "gemini", "antigravity-cli", "brain", "conv-1", "scratch"))
+				_ = os.Chtimes(filepath.Join(home50h, "gemini", "antigravity-cli", "brain", "conv-1"), now.Add(-50*time.Hour), now.Add(-50*time.Hour))
+			}
+			return nil
+		}
+
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalRemovedDirs != 0 || report.TotalAfterDirs != 5 || report.TotalFreedBytes != 0 {
+			t.Fatalf("Phase 2 should abort byte-cap eviction after size shrunk: %+v", report)
+		}
+		diskBytes := actualRegularBytesOnDisk(t, root)
+		if diskBytes != 68 || report.TotalAfterBytes != 68 {
+			t.Fatalf("final bytes mismatch: disk=%d report.AfterBytes=%d, want 68", diskBytes, report.TotalAfterBytes)
+		}
+	})
+}
+
+func TestPruneEvictBeforeRemoveReplacementAndInPlaceUpdatePreserved(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	expired := now.Add(-10 * 24 * time.Hour)
+
+	t.Run("directory_replaced_during_before_remove_is_preserved", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("renaming a directory with open handles inside is Unix-specific")
+		}
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeMinimalAntigravityHome(t, root, "9201", 32, 0, expired)
+		movedAside := filepath.Join(t.TempDir(), "old-home")
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MinKeepPerProvider = 0
+		opts.Now = func() time.Time { return now }
+		opts.BeforeRemove = func(provider, homePath string) error {
+			// Replace live path with a brand-new directory and fresh DB.
+			if err := os.Rename(homePath, movedAside); err != nil {
+				return err
+			}
+			freshDB := filepath.Join(homePath, "gemini", "antigravity-cli", "conversations", "c.db")
+			if err := os.MkdirAll(filepath.Dir(freshDB), 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(freshDB, []byte("replacement-fresh-db"), 0o600)
+		}
+
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalRemovedDirs != 0 {
+			t.Fatalf("replacement directory was evicted: %+v", report)
+		}
+		data, err := os.ReadFile(filepath.Join(home, "gemini", "antigravity-cli", "conversations", "c.db"))
+		if err != nil || string(data) != "replacement-fresh-db" {
+			t.Fatalf("replacement DB lost: data=%q err=%v", data, err)
+		}
+	})
+
+	t.Run("in_place_db_update_during_before_remove_aborts_eviction", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeMinimalAntigravityHome(t, root, "9202", 32, 0, expired)
+		dbPath := filepath.Join(home, "gemini", "antigravity-cli", "conversations", "c.db")
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MinKeepPerProvider = 0
+		opts.Now = func() time.Time { return now }
+		opts.BeforeRemove = func(provider, homePath string) error {
+			writeTimedFile(t, dbPath, []byte("in-place-updated-db-payload"), 0o600, now.Add(-time.Minute))
+			_ = os.Chtimes(filepath.Dir(dbPath), expired, expired)
+			return nil
+		}
+
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalRemovedDirs != 0 {
+			t.Fatalf("updated home was evicted: %+v", report)
+		}
+		data, err := os.ReadFile(dbPath)
+		if err != nil || string(data) != "in-place-updated-db-payload" {
+			t.Fatalf("updated DB lost: data=%q err=%v", data, err)
+		}
+		if diskBytes := actualRegularBytesOnDisk(t, root); report.TotalAfterBytes != diskBytes {
+			t.Fatalf("TotalAfterBytes = %d, want diskBytes %d", report.TotalAfterBytes, diskBytes)
+		}
+	})
+
+	t.Run("unix_mismatched_detached_staging_inode_not_deleted", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix rename staging check")
+		}
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeMinimalAntigravityHome(t, root, "9203", 32, 0, expired)
+		decoyAside := filepath.Join(t.TempDir(), "real-detached")
+
+		setTestAfterEvictDetachHook(t, func(homePath, stagingPath string) {
+			// Swap stagingPath with a different directory inode before delete.
+			if err := os.Rename(stagingPath, decoyAside); err != nil {
+				return
+			}
+			_ = os.MkdirAll(filepath.Join(stagingPath, "keep"), 0o700)
+			_ = os.WriteFile(filepath.Join(stagingPath, "keep", "precious.txt"), []byte("must-survive"), 0o600)
+		})
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MinKeepPerProvider = 0
+		opts.Now = func() time.Time { return now }
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalRemovedDirs != 0 {
+			t.Fatalf("mismatched staging inode should abort removal: %+v", report)
+		}
+		data, err := os.ReadFile(filepath.Join(home, "keep", "precious.txt"))
+		if err != nil || string(data) != "must-survive" {
+			t.Fatalf("mismatched directory was deleted instead of restored/preserved: data=%q err=%v", data, err)
+		}
+	})
+}
+
+func TestPruneExpiredHomeHardlinkModePreserved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX hard-link permission preservation is Unix-specific")
+	}
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	outside := t.TempDir()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	nineDaysAgo := now.Add(-9 * 24 * time.Hour)
+
+	externalPack := filepath.Join(outside, "git-pack.pack")
+	if err := os.WriteFile(externalPack, bytes.Repeat([]byte("G"), 4096), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(externalPack, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	expiredHome := makeMinimalAntigravityHome(t, root, "9301", 64, 0, nineDaysAgo)
+	packDir := filepath.Join(expiredHome, "gemini", "antigravity-cli", "brain", "conv-1", "scratch", "pack")
+	if err := os.MkdirAll(packDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(externalPack, filepath.Join(packDir, "pack-hardlink.pack")); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(expiredHome, "gemini", "antigravity-cli", "brain", "conv-1", "scratch"), nineDaysAgo, nineDaysAgo)
+	_ = os.Chtimes(filepath.Join(expiredHome, "gemini", "antigravity-cli", "brain", "conv-1"), nineDaysAgo, nineDaysAgo)
+	_ = os.Chtimes(expiredHome, nineDaysAgo, nineDaysAgo)
+	if err := os.Chmod(packDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(packDir, 0o700) })
+
+	opts := DefaultRuntimeHomePruneOptions()
+	opts.Providers = []string{"antigravity"}
+	opts.MinKeepPerProvider = 0
+	opts.Now = func() time.Time { return now }
+	report, err := PruneRuntimeHomes(root, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalRemovedDirs != 1 || report.TotalAfterDirs != 0 {
+		t.Fatalf("expected expired home evicted: %+v", report)
+	}
+	if _, err := os.Lstat(expiredHome); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expiredHome still exists: err=%v", err)
+	}
+	extInfo, err := os.Stat(externalPack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("external hard-linked file mode mutated to %04o during whole-home eviction, want 0444", extInfo.Mode().Perm())
+	}
+}
+
+func TestPruneTrimPreservesConcurrentExternalDirectTouches(t *testing.T) {
+	now := time.Now()
+	threeDaysAgo := now.Add(-72 * time.Hour)
+	twentySixHoursAgo := now.Add(-26 * time.Hour)
+
+	t.Run("external_home_touch_without_preexisting_locks", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeRealisticAntigravityHome(t, root, "9401", 1024, 512, 4096, 0, 0, threeDaysAgo)
+		externalTime := now.Add(5 * time.Second).Truncate(time.Second)
+
+		setTestAfterTrimMutationsHook(t, func(homePath string) {
+			if filepath.Clean(homePath) == filepath.Clean(home) {
+				_ = os.Chtimes(home, externalTime, externalTime)
+			}
+		})
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.Now = func() time.Time { return now }
+		if _, err := PruneRuntimeHomes(root, opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ModTime().Before(now.Add(-2 * time.Second)) {
+			t.Fatalf("external home touch backdated to %v, want recent (>= %v)", info.ModTime(), now.Add(-2*time.Second))
+		}
+	})
+
+	t.Run("external_home_touch_with_preexisting_locks_and_26h_diag_log", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeRealisticCodexHome(t, root, "9402", 4096, 0, 1024, 1024, 1024, 0, threeDaysAgo)
+		writeTimedFile(t, filepath.Join(home, runtimeHomeDiagnosticsLogFile), bytes.Repeat([]byte("D"), 2048), 0o600, twentySixHoursAgo)
+		writeTimedFile(t, filepath.Join(home, runtimeHomeLockFile), nil, 0o600, threeDaysAgo)
+		writeTimedFile(t, filepath.Join(home, runtimeHomeResidentLockFile), nil, 0o600, threeDaysAgo)
+		_ = os.Chtimes(home, threeDaysAgo, threeDaysAgo)
+		externalTime := now.Add(5 * time.Second).Truncate(time.Second)
+
+		setTestAfterTrimMutationsHook(t, func(homePath string) {
+			if filepath.Clean(homePath) == filepath.Clean(home) {
+				_ = os.Chtimes(home, externalTime, externalTime)
+			}
+		})
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"codex"}
+		opts.Now = func() time.Time { return now }
+		if _, err := PruneRuntimeHomes(root, opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ModTime().Before(externalTime.Add(-time.Second)) {
+			t.Fatalf("external home touch with 26h diag log backdated to %v, want >= %v", info.ModTime(), externalTime)
+		}
+	})
+
+	t.Run("external_brain_conv_touch_during_scratch_trim", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeRealisticAntigravityHome(t, root, "9403", 1024, 512, 4096, 0, 0, threeDaysAgo)
+		convDir := filepath.Join(home, "gemini", "antigravity-cli", "brain", "conv-1")
+		externalTime := now.Add(5 * time.Second).Truncate(time.Second)
+
+		setTestBeforeScratchUnlinkHook(t, func(homePath, convName string) {
+			if filepath.Clean(homePath) == filepath.Clean(home) && convName == "conv-1" {
+				_ = os.Chtimes(convDir, externalTime, externalTime)
+			}
+		})
+
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.Now = func() time.Time { return now }
+		if _, err := PruneRuntimeHomes(root, opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(convDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ModTime().Before(now.Add(-2 * time.Second)) {
+			t.Fatalf("external brain/conv-1 touch backdated to %v, want recent (>= %v)", info.ModTime(), now.Add(-2*time.Second))
+		}
+	})
+}
+
+func TestPruneUnsearchable0444ScratchBytesReconciledAgainstByteCap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("0444 unsearchable directory semantics are Unix-specific")
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-3 * time.Hour)
+
+	build43ByteTree := func(t *testing.T) (string, string) {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		home := makeMinimalAntigravityHome(t, root, "9501", 32, 0, old)
+		convDir := filepath.Join(home, "gemini", "antigravity-cli", "brain", "conv-1")
+		sealedSub := filepath.Join(convDir, "scratch", "sealed")
+		if err := os.MkdirAll(sealedSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTimedFile(t, filepath.Join(sealedSub, "pack.idx"), []byte("12345678901"), 0o444, old)
+		_ = os.Chtimes(sealedSub, old, old)
+		_ = os.Chtimes(filepath.Join(convDir, "scratch"), old, old)
+		_ = os.Chtimes(convDir, old, old)
+		_ = os.Chtimes(home, old, old)
+		if err := os.Chmod(sealedSub, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sealedSub, 0o700) })
+		return root, home
+	}
+
+	t.Run("retained_reports_exact_32_remaining_not_21", func(t *testing.T) {
+		root, _ := build43ByteTree(t)
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MaxBytesPerProvider = 50
+		opts.MinKeepPerProvider = 0
+		opts.Now = func() time.Time { return now }
+		report, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalTrimmedDirs != 1 || report.TotalTrimmedBytes != 11 || report.TotalFreedBytes != 11 {
+			t.Fatalf("unexpected trim stats: %+v", report)
+		}
+		if report.TotalAfterBytes != 32 || actualRegularBytesOnDisk(t, root) != 32 {
+			t.Fatalf("AfterBytes = %d disk=%d, want exact 32 (not 21)", report.TotalAfterBytes, actualRegularBytesOnDisk(t, root))
+		}
+	})
+
+	t.Run("28_byte_cap_evicts_32_byte_remainder_matching_dry_run", func(t *testing.T) {
+		root, home := build43ByteTree(t)
+		opts := DefaultRuntimeHomePruneOptions()
+		opts.Providers = []string{"antigravity"}
+		opts.MaxBytesPerProvider = 28
+		opts.MinKeepPerProvider = 0
+		opts.DryRun = true
+		opts.Now = func() time.Time { return now }
+		dry, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dry.TotalRemovedDirs != 1 || dry.TotalAfterDirs != 0 {
+			t.Fatalf("dry run at 28 B cap = %+v, want RemovedDirs=1 AfterDirs=0", dry)
+		}
+
+		opts.DryRun = false
+		live, err := PruneRuntimeHomes(root, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if live.TotalRemovedDirs != 1 || live.TotalAfterDirs != 0 || live.TotalAfterBytes != 0 {
+			t.Fatalf("live at 28 B cap = %+v, want RemovedDirs=1 AfterDirs=0 AfterBytes=0", live)
+		}
+		if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("home exceeding 28 B cap should have been evicted: err=%v", err)
+		}
+	})
+}
+
+func TestPruneRetainedParentPreservesStickyMode01555(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sticky bit is Unix-specific")
+	}
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-3 * time.Hour)
+
+	home := makeRealisticAntigravityHome(t, root, "9601", 1024, 512, 2048, 0, 0, old)
+	convDir := filepath.Join(home, "gemini", "antigravity-cli", "brain", "conv-1")
+	wantMode := os.ModeSticky | 0o555
+	if err := os.Chmod(convDir, wantMode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(convDir, 0o700) })
+
+	opts := DefaultRuntimeHomePruneOptions()
+	opts.Providers = []string{"antigravity"}
+	opts.Now = func() time.Time { return now }
+	report, err := PruneRuntimeHomes(root, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalTrimmedDirs != 1 || report.TotalTrimmedBytes != 2048 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if _, err := os.Lstat(filepath.Join(convDir, "scratch")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scratch under sticky 01555 parent was not removed: err=%v", err)
+	}
+	info, err := os.Stat(convDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMode := info.Mode() & unixChmodModeMask
+	if gotMode != wantMode {
+		t.Fatalf("sticky parent mode = %v (%#o), want %v (%#o)", gotMode, gotMode, wantMode, wantMode)
+	}
 }
