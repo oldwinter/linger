@@ -1638,6 +1638,37 @@ describe("Runner Gateway WebSocket", () => {
     expect(status).toBe(503);
   });
 
+  it("admits the same Runner after a database outage without re-enrollment", async () => {
+    const store = createRunnerCredentialTestFixture();
+    const credential = store.enroll("runner-local");
+    const fixture = await startFixture({
+      credentialAuthenticators: [store.authority],
+    });
+    const headers = { Authorization: `Bearer ${credential.gatewayToken}` };
+    for (let i = 0; i < 3; i++) {
+      store.credentialGeneration.mockRejectedValueOnce(
+        new Error("DATABASE_UNAVAILABLE"),
+      );
+      expect(await unexpectedStatus(fixture.url, headers)).toBe(503);
+      expect(
+        fixture.gateway.isLocalComputerExecutionReady("runner-local"),
+      ).toBe(false);
+    }
+    const socket = new WebSocket(fixture.url, { headers });
+    const closed = onceClosed(socket);
+    try {
+      const incoming = messages(socket);
+      await opened(socket);
+      await waitForAcceptedConnection(fixture, socket, incoming);
+      expect(
+        fixture.gateway.isLocalComputerExecutionReady("runner-local"),
+      ).toBe(true);
+    } finally {
+      socket.terminate();
+      await closed;
+    }
+  });
+
   it("accepts a dynamically issued signed Runner credential", async () => {
     const credentialFixture = createRunnerCredentialTestFixture();
     const credential = credentialFixture.enroll("computer_alice_mac");

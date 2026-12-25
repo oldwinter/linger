@@ -46,6 +46,8 @@ func (a *App) writeAgentAuthError(c *gin.Context, action string, err error) bool
 		a.writeAgentAPIError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeAgentCredentialInvalid, "Agent credential is invalid or expired")
 	case errors.Is(err, agentauth.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, agentForbiddenMessage(err, "Agent operation is not allowed"))
+	case databaseFailureCode(err) != "":
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Agent dependency is unavailable")
 	default:
 		if a.logger != nil {
 			a.logger.Error(action, "request_id", c.GetString("request_id"), "error_type", fmt.Sprintf("%T", err))

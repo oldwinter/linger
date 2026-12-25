@@ -16,6 +16,10 @@ import {
   probeNativeSourceServices,
 } from "@linger/local-installation/native-source";
 import { nativeSupervisorsStale } from "@linger/local-installation/native-process";
+import {
+  diskFullOutcome,
+  postgresSpaceBlocked,
+} from "@linger/local-installation/postgres-space";
 import { retireDesktopManager } from "./launch.js";
 
 export interface ResumeTimings {
@@ -228,7 +232,19 @@ export async function resumeSourceInstance(
         Math.round(performance.now() - coldStartedAt),
       );
     }
-    if (outcome.code !== 0) return outcome;
+    if (outcome.code !== 0) {
+      // Even opening the instance lock can fail before PostgreSQL is probed.
+      // Preserve explicit failures (including cancellation and setup choices).
+      if (
+        !options.signal.aborted &&
+        outcome.state === "failed" &&
+        (outcome.details as { code?: unknown } | undefined)?.code ===
+          "NATIVE_SOURCE_INSTALLATION_FAILED" &&
+        (await postgresSpaceBlocked(instance.root))
+      )
+        return diskFullOutcome();
+      return outcome;
+    }
     // The instance names a checkout only once its services serve from it, and
     // the origin they serve at: the run moves the web port off one another
     // program took.

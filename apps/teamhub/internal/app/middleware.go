@@ -450,6 +450,13 @@ func (a *App) log() *slog.Logger {
 }
 
 func (a *App) writeError(c *gin.Context, status int, code, message string) {
+	// Both the health probe and DB-dependent handlers use this envelope.
+	// Only consult the local supervisor after an actual database failure.
+	if status == http.StatusServiceUnavailable && (code == "DATABASE_DISK_FULL" ||
+		(code == "DATABASE_UNAVAILABLE" && a.postgresDiskFull())) {
+		code = "DATABASE_DISK_FULL"
+		message = "The disk is full. Free up disk space on the computer running LingerX, then restart the local service."
+	}
 	a.writeErrorWithDetails(c, status, code, message, nil)
 }
 
