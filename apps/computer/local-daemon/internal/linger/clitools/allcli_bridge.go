@@ -12,6 +12,7 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
+// Enricher adds optional, non-secret context to a native scan.
 type Enricher interface {
 	Enrich(ctx context.Context, path, binary string, installed []string, offline bool) map[string]map[string]string
 }

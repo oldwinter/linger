@@ -77,6 +77,7 @@ func TestCredentialPresenceAndReachability(t *testing.T) {
 	home := t.TempDir()
 	for _, tc := range []struct{ id, path, plain string }{
 		{"gh", ".config/gh/hosts.yml", "github.com:\n  oauth_token: placeholder"},
+		{"gh", ".config/gh/hosts.yml", "github.com:\n    oauth_token: placeholder"},
 		{"linear", ".config/linear/credentials.toml", "access_token = \"placeholder\""},
 		{"glab", ".config/glab-cli/config.yml", "  token: placeholder"},
 	} {
@@ -90,6 +91,7 @@ func TestCredentialPresenceAndReachability(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, tc2 := range []struct{ content, want string }{
+			{"github.com:\n  users:\n    other:\n      oauth_token: placeholder", "host_only_keychain"},
 			{"user: example\noauth_token: ''\n# token: ignored\n", "host_only_keychain"},
 			{tc.plain, "ready_for_agents"},
 		} {

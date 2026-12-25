@@ -63,6 +63,7 @@ func (r recipe) installers() []string {
 	return list
 }
 
+// Prerequisite reports a detected package manager or companion executable.
 type Prerequisite struct {
 	Installed     bool   `json:"installed"`
 	Version       string `json:"version,omitempty"`
@@ -72,11 +73,14 @@ type Prerequisite struct {
 	Active        *bool  `json:"active,omitempty"`
 }
 
+// Prerequisites collects the three optional executables checked on each scan.
 type Prerequisites struct {
 	Brew   Prerequisite `json:"brew"`
 	NPM    Prerequisite `json:"npm"`
 	AllCLI Prerequisite `json:"all_cli"`
 }
+
+// Entry describes one catalog tool and its availability to agents.
 type Entry struct {
 	keyring              bool
 	ID                   string            `json:"id"`

@@ -19,7 +19,9 @@ import (
 // Presence-only scans. Never unmarshal a credential file into a config
 // object, log a line, or project credential values into a status snapshot.
 var (
-	ghCredential     = regexp.MustCompile(`^ {0,2}oauth_token:\s*['"]?[^\s#'"]`)
+	// gh writes host fields with two or four spaces. Deeper entries under
+	// users can belong to an inactive account.
+	ghCredential     = regexp.MustCompile(`^ {0,4}oauth_token:\s*['"]?[^\s#'"]`)
 	glabCredential   = regexp.MustCompile(`^\s*token:\s*['"]?[^\s#'"]`)
 	linearCredential = regexp.MustCompile(`^\s*(?:api_key|access_token|token|apiKey)\s*=\s*['"][^'"]`)
 	cloudCredential  = regexp.MustCompile(`(?:^|[,{])\s*["']?(?:token|access_token|oauth_token|authToken|accessToken|api_token)["']?\s*[:=]\s*["'][^"']`)

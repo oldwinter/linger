@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
+// Status is the catalog snapshot for a Computer at the last scan.
 type Status struct {
 	CheckedAt     time.Time     `json:"checked_at"`
 	OS            string        `json:"os"`
@@ -22,8 +23,8 @@ type Status struct {
 	Tools         []Entry       `json:"tools"`
 }
 
-// One scan at a time per Computer. Never share online results across an
-// Airgap change or let a pre-install scan overwrite a successful refresh.
+// Status serializes scans per Computer and invalidates cached results when
+// Airgap changes or a tool installation completes during a scan.
 func (m *Manager) Status(ctx context.Context, refresh bool) (Status, error) {
 	select {
 	case m.scan <- struct{}{}:

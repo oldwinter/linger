@@ -23,6 +23,7 @@ const (
 	maxBytes     = 64 << 10
 )
 
+// Error carries a stable control error code and a safe public message.
 type Error struct{ Code, Message string }
 
 func (e *Error) Error() string { return e.Message }
@@ -34,11 +35,14 @@ var (
 	notFound = &Error{"CLI_TOOL_JOB_NOT_FOUND", "CLI tool job not found."}
 )
 
+// Request identifies a catalog mutation and an optional installer preference.
 type Request struct {
 	ToolID    string `json:"tool_id"`
 	Action    string `json:"action"`
 	Installer string `json:"installer,omitempty"`
 }
+
+// Started is the immediate receipt for an asynchronous package job.
 type Started struct {
 	JobID string `json:"job_id"`
 	Request
@@ -46,6 +50,8 @@ type Started struct {
 	Status         string    `json:"status"`
 	StartedAt      time.Time `json:"started_at"`
 }
+
+// Job contains a job snapshot and the retained log lines since the requested cursor.
 type Job struct {
 	Started
 	ExitCode     *int       `json:"exit_code,omitempty"`
@@ -62,6 +68,8 @@ type runningJob struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// Options connects host probes and successful jobs to the terminal environment cache.
 type Options struct {
 	// Path reads the most recently resolved terminal PATH without a shell probe.
 	Path        func() string
@@ -69,6 +77,8 @@ type Options struct {
 	CacheNPMBin func(string)
 	Refresh     func(context.Context, string)
 }
+
+// Manager owns the bounded scan cache and job history for one Computer.
 type Manager struct {
 	opts       Options
 	ctx        context.Context
@@ -83,10 +93,13 @@ type Manager struct {
 	probe      func(context.Context, command) (string, error)
 }
 
+// New binds the job lifetime to the parent daemon context.
 func New(parent context.Context, opts Options) *Manager {
 	ctx, cancel := context.WithCancel(parent)
 	return &Manager{opts: opts, scan: make(chan struct{}, 1), ctx: ctx, stop: cancel, jobs: make(map[string]*runningJob), active: make(map[string]string), probe: probeCommand}
 }
+
+// Close cancels active jobs and waits for process cleanup.
 func (m *Manager) Close() {
 	m.stop()
 	m.mu.Lock()
@@ -99,6 +112,8 @@ func (m *Manager) Close() {
 		<-done
 	}
 }
+
+// Start validates a catalog mutation and reserves the tool before launching the job.
 func (m *Manager) Start(req Request) (Started, error) {
 	r, ok := lookup(req.ToolID)
 	if !ok || (req.Action != "install" && req.Action != "upgrade" && req.Action != "uninstall") {
@@ -218,6 +233,8 @@ func (j *runningJob) appendLog(line string) {
 		j.LogLines = j.LogLines[1:]
 	}
 }
+
+// Get returns a snapshot using an absolute log cursor, even after older lines expire.
 func (m *Manager) Get(id string, cursor int) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -234,6 +251,8 @@ func (m *Manager) Get(id string, cursor int) (Job, error) {
 	result.LogLines = append([]string{}, j.LogLines[max(cursor-first, 0):]...)
 	return result, nil
 }
+
+// Cancel requests termination and waits for the final job state.
 func (m *Manager) Cancel(ctx context.Context, id string) (Job, error) {
 	m.mu.Lock()
 	j := m.jobs[id]
