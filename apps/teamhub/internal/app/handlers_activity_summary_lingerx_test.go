@@ -47,7 +47,6 @@ func runActivitySummaryHandler(
 	svc activitySummaryService,
 ) *httptest.ResponseRecorder {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "roomId", Value: roomID}}
