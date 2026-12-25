@@ -404,6 +404,7 @@ function ThreadPanelContent({
         rootMessage.id,
         focusActivityId,
       ),
+    membershipRoomId: parentRoomId,
     outboxScope: { accountId, roomId: threadRoomId ?? "", tenantId },
     roomId: threadRoomId ?? "",
     tenantId,

@@ -21,6 +21,7 @@ import { needsYouInboxQueryKey } from "./action-center/needs-you-query-key";
 import {
   invalidateRoutineQueries,
   roomQueryKey,
+  withRoomCapabilities,
   tenantRoomsQueryKey,
 } from "./room-queries";
 import { invalidateRoomSideChats } from "./side-chat/side-chat-queries";
@@ -58,7 +59,7 @@ export async function applyRoomArchiveResult(
   queryClient.setQueryData<TeamHubRoom>(
     roomQueryKey(tenantId, updated.id),
     (current) => ({
-      ...updated,
+      ...withRoomCapabilities(updated, current),
       archived_at: updated.archived_at,
       participation: current?.participation ?? updated.participation,
     }),

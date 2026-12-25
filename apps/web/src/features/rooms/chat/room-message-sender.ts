@@ -39,7 +39,7 @@ export interface RoomMessageSender {
   }): Promise<void>;
   createMessage(input: {
     expectedMembership?: Audience;
-    legacyTenantId?: string;
+    legacyMembership?: { tenantId: string; roomId: string };
     attachments: TeamHubCompositionAttachmentInput[];
     uploadAttempts?: number[];
     saveUploadAttempts?: (attempts: number[]) => Promise<void>;
@@ -293,11 +293,11 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
       // Upload settlement yields even for a text-only message.
       // Older servers reject unknown JSON fields. Re-read their roster as
       // late as possible instead of retrying a rejected guarded POST unguarded.
-      if (input.expectedMembership && input.legacyTenantId) {
+      if (input.expectedMembership && input.legacyMembership) {
         const members = await loadRoomMembers(
           client,
-          input.legacyTenantId,
-          input.roomId,
+          input.legacyMembership.tenantId,
+          input.legacyMembership.roomId,
           { cache: "no-store", signal: input.signal },
         );
         if (
@@ -321,7 +321,7 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           header: idempotencyHeader(input.idempotencyKey),
         },
         body:
-          input.expectedMembership && !input.legacyTenantId
+          input.expectedMembership && !input.legacyMembership
             ? { ...messageInput, expected_membership: input.expectedMembership }
             : messageInput,
       });

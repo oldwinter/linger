@@ -64,6 +64,12 @@ const reviewRoomSQL = `SELECT 1 FROM public.rooms r
  JOIN public.rooms parent ON parent.id=coalesce(r.parent_room_id,r.side_chat_of_room_id,r.id) AND parent.tenant_id=r.tenant_id
  WHERE r.tenant_id=$2 AND r.archived_at IS NULL AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
  AND parent.archived_at IS NULL AND parent.deleted_at IS NULL AND parent.deletion_started_at IS NULL
+ AND public.room_actor_participating(r.id, a.id)
+ AND NOT EXISTS (
+   SELECT 1 FROM public.agent_registrations peer
+   WHERE peer.tenant_id=r.tenant_id AND peer.status='archived'
+   AND peer.actor_id IN (r.direct_agent_actor_id, parent.direct_agent_actor_id)
+ )
  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id=a.id) AND r.id=`
 
 // CanReviewRoom requires active membership and an available original Room.

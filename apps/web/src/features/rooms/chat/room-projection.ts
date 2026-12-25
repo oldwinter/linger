@@ -34,6 +34,7 @@ import {
   roomMessageQueryKey,
   roomMessagesQueryKey,
   roomQueryKey,
+  withRoomCapabilities,
   roomRoutinesQueryKey,
   roomTeamMdQueryKey,
   routineRunsQueryKey,
@@ -336,7 +337,7 @@ async function projectEvent(
       queryClient.setQueryData<TeamHubRoom>(
         roomQueryKey(tenantId, roomId),
         (current) => ({
-          ...payload.room,
+          ...withRoomCapabilities(payload.room, current),
           archived_at: payload.room.archived_at,
           participation: current?.participation,
         }),

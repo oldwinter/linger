@@ -48,7 +48,6 @@ interface OutboxFailure {
 }
 
 type RoomMessageComposition = MessageComposition & {
-  validateQueuedSend?: () => boolean;
   wireBody?: string;
   contextMessages?: TeamHubMessage[];
 };
@@ -68,6 +67,7 @@ export function useRoomMessageDelivery({
   outbox = browserRoomMessageOutbox,
   outboxScope,
   roomId,
+  membershipRoomId = roomId,
 }: {
   composition: RoomMessageSender;
   documentsQueryKey?: QueryKey;
@@ -86,6 +86,8 @@ export function useRoomMessageDelivery({
   outbox?: RoomMessageOutbox;
   /** An empty `roomId` restores nothing until the Room exists. */
   outboxScope: RoomMessageOutboxScope;
+  /** Threads inherit capabilities and their audience from the parent Room. */
+  membershipRoomId?: string;
   roomId: string;
 }) {
   const queryClient = useQueryClient();
@@ -536,12 +538,12 @@ export function useRoomMessageDelivery({
       });
       if (!validateQueuedSend) networkStartedRef.current.add(current.clientId);
       const detail = queryClient.getQueryData<TeamHubRoom>(
-        roomQueryKey(sending.scope.tenantId, roomId),
+        roomQueryKey(sending.scope.tenantId, membershipRoomId),
       );
       const result = await composition.createMessage({
-        legacyTenantId:
+        legacyMembership:
           detail && !detail.supports_membership_review
-            ? sending.scope.tenantId
+            ? { tenantId: sending.scope.tenantId, roomId: membershipRoomId }
             : undefined,
         attachments: sending.attachmentInputs,
         // An omitted suffix means attempt zero on replay. A failed re-upload
@@ -692,7 +694,7 @@ export function useRoomMessageDelivery({
           void queryClient.invalidateQueries({
             queryKey: roomMembersQueryKey(
               current.scope.tenantId,
-              current.scope.roomId,
+              membershipRoomId,
             ),
           });
         }

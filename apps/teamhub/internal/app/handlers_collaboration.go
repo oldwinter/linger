@@ -80,9 +80,6 @@ func (a *App) getRoom(c *gin.Context) {
 	if a.notFoundOrError(c, "get room", err) {
 		return
 	}
-	review, sharing := true, a.trustNet != nil
-	room.SupportsMembershipReview = &review
-	room.SupportsChatSharing = &sharing
 	c.JSON(http.StatusOK, room)
 }
 

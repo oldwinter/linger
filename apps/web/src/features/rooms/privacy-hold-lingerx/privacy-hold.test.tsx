@@ -92,6 +92,7 @@ describe("Group privacy review", () => {
       });
       return (
         <>
+          <output data-testid="review-name">{hold.name}</output>
           {hold.banner}
           <button
             disabled={hold.held}
@@ -145,6 +146,25 @@ describe("Group privacy review", () => {
     join("Mia");
     expect(screen.getByRole("alert")).toHaveTextContent("Mia");
     expect(submitDraft).toHaveBeenCalledTimes(1);
+  });
+  it("clears the last name when a participant leaves or the review finishes", () => {
+    const { join, client } = mount();
+    join("Sam");
+    act(() =>
+      notifyMembershipChange({
+        client,
+        actorId: "me",
+        tenantId: "space",
+        roomId: "room",
+        member: member("Sam"),
+        removed: true,
+      }),
+    );
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Sam");
+    join("Mia");
+    expect(screen.getByTestId("review-name")).toHaveTextContent("Mia");
+    fireEvent.click(screen.getByText("Continue sending"));
+    expect(screen.getByTestId("review-name")).toBeEmptyDOMElement();
   });
   it("invalidates an earlier confirmation synchronously before the new roster arrives", () => {
     const { join, client, submitDraft } = mount();

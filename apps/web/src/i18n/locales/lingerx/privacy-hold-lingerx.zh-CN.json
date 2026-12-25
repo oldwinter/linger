@@ -23,7 +23,6 @@
     "noContacts": "请先添加联系人。",
     "invited": "已发送邀请",
     "member": "已加入",
-    "invite": "邀请 {name}",
     "inviting": "正在邀请…",
     "offline": "当前网络已断开，请联网后再发送邀请。",
     "flight": "已开启飞行模式，请关闭后再发送邀请。",

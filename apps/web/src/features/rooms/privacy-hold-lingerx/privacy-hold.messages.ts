@@ -26,7 +26,6 @@ export const privacyMessages = defineMessages("privacyHoldLingerx", {
   noContacts: "Connect with a contact first.",
   invited: "Invitation sent",
   member: "Joined",
-  invite: "Invite {name}",
   inviting: "Inviting…",
   offline: "You’re offline. Reconnect to send this invitation.",
   flight: "Airplane mode is on. Turn it off to send this invitation.",

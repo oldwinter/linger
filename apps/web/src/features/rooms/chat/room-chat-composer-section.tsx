@@ -812,7 +812,8 @@ export function RoomChatComposerSection({
       liveDraftBody.trim() ||
       hasFiles ||
       hasDocuments ||
-      pendingHighRiskSend ||
+      (pendingHighRiskSend &&
+        !pendingHighRiskSend.composition.validateQueuedSend) ||
       interactions.selectedContextMessages.length,
     ),
     composer: interactions.composerRef,
@@ -932,7 +933,7 @@ export function RoomChatComposerSection({
         readonly targetRuntimeLabel?: string;
       },
     ) => {
-      if (!privacy.allowed()) return false;
+      if (!privacy.allowed(composition.validateQueuedSend)) return false;
       if (privacy.audience)
         composition = { ...composition, expectedMembership: privacy.audience };
       const overview = airlockOverviewRef.current;
@@ -976,7 +977,8 @@ export function RoomChatComposerSection({
 
   const confirmHighRiskSend = async (masked: boolean) => {
     const pending = pendingHighRiskSend;
-    if (!pending || !privacy.allowed()) return;
+    if (!pending || !privacy.allowed(pending.composition.validateQueuedSend))
+      return;
     setPendingHighRiskSend(null);
     if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
@@ -1328,7 +1330,8 @@ export function RoomChatComposerSection({
           />
         </Suspense>
       ) : null}
-      {pendingHighRiskSend && !privacy.held ? (
+      {pendingHighRiskSend &&
+      (!privacy.held || pendingHighRiskSend.composition.validateQueuedSend) ? (
         <Suspense fallback={null}>
           <ComposerHighRiskSendGuard
             channel={pendingHighRiskSend.channel}

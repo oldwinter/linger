@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/trustnet"
@@ -105,9 +106,13 @@ func TestPrivacyHoldOriginalRoomApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload := trustnet.TaskSyncPayload{CollabItemID: "travel", Title: "Check tickets", Status: "todo", OwnerSide: "shared", Revision: 1}
+	propose := func() (trustnet.ExchangeRecord, error) {
+		return svc.FromRoom(&room).ProposeTaskSync(ctx, acmeTenant, owner, p.ID, "", payload)
+	}
 	stage := func() trustnet.ExchangeRecord {
 		t.Helper()
-		ex, err := svc.FromRoom(&room).ProposeTaskSync(ctx, acmeTenant, owner, p.ID, "", trustnet.TaskSyncPayload{CollabItemID: "travel", Title: "Check tickets", Status: "todo", OwnerSide: "shared", Revision: 1})
+		ex, err := propose()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,6 +160,68 @@ func TestPrivacyHoldOriginalRoomApproval(t *testing.T) {
 		t.Fatalf("changed payload approved: %v", err)
 	}
 	checkPrivate(tampered)
+	checkBlocked := func(pending trustnet.ExchangeRecord) {
+		t.Helper()
+		if proposed, err := propose(); !errors.Is(err, trustnet.ErrNotFound) || proposed.ID != "" {
+			t.Fatalf("proposal in unavailable Room: %v", err)
+		}
+		if approved, err := svc.ApproveExchange(ctx, acmeTenant, owner, pending.ID, pending.PayloadSHA256); !errors.Is(err, trustnet.ErrNotFound) || approved.WireEnvelopeB64 != "" {
+			t.Fatalf("approval in unavailable Room: %v", err)
+		}
+		// Also simulate losing access between the service check and the write.
+		now := time.Now().UTC()
+		claimed, err := repo.ClaimExchangeTransition(ctx, trustnet.ExchangeTransitionInput{
+			Reviewed: &pending, ExchangeID: pending.ID, TenantID: acmeTenant, AccountID: owner,
+			ExpectedStatus: pending.Status, NextStatus: trustnet.ExchangeStatusApprovedAndSent,
+			SetApproved: true, WireEnvelopeB64: "forbidden", Now: now, DecidedAt: now,
+		})
+		if !errors.Is(err, trustnet.ErrConflict) || claimed.WireEnvelopeB64 != "" {
+			t.Fatalf("claim after losing access: %v", err)
+		}
+		checkPrivate(pending)
+	}
+	left := stage()
+	for _, participation := range []string{"left", "joined"} {
+		status, _, body := env.request(alice, http.MethodPut, "/v0/rooms/"+room+"/participation", map[string]any{"status": participation}, "")
+		if status != http.StatusOK {
+			t.Fatalf("participation %s: %d %s", participation, status, body)
+		}
+		if participation == "left" {
+			checkBlocked(left)
+		}
+	}
+	ordinary := room
+	const agent = "actor_acme_official"
+	direct := requestDirectRoom(alice, env.server.URL, agent)
+	if direct.err != nil || direct.roomID == "" {
+		t.Fatalf("open Direct Room: %v status=%d", direct.err, direct.status)
+	}
+	room = direct.roomID
+	directPending := stage()
+	tag, err := env.pool.Exec(ctx, "UPDATE agent_registrations SET status='archived', archived_at=now(), archived_by_actor_id='actor_acme_alice' WHERE actor_id=$1", agent)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("archive direct peer: %v", err)
+	}
+	checkBlocked(directPending)
+	room = ordinary
+
+	// This context has expired on the database clock, but the reviewer's
+	// clock is inside its validity window throughout the approval.
+	reviewTime := time.Now().UTC().Add(-48 * time.Hour)
+	clocked := trustnet.NewService(repo, box, trustnet.Options{Clock: func() time.Time { return reviewTime }})
+	group, err := clocked.CreateGroupContext(ctx, acmeTenant, owner, trustnet.CreateGroupInput{
+		Title: "Tickets", Purpose: "Plan travel", MemberPeerIDs: []string{p.ID}, TTLHours: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timed, err := clocked.FromRoom(&room).ProposeTaskSync(ctx, acmeTenant, owner, p.ID, group.ID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := clocked.ApproveExchange(ctx, acmeTenant, owner, timed.ID, timed.PayloadSHA256); err != nil || sent.WireEnvelopeB64 == "" {
+		t.Fatalf("claim with injected time: %v", err)
+	}
 	revoked := stage()
 	archived := stage()
 	if status, _, _ := env.request(alice, http.MethodPut, "/v0/rooms/"+room+"/archive", map[string]any{"archived": true}, ""); status != http.StatusOK {
@@ -172,4 +239,33 @@ func TestPrivacyHoldOriginalRoomApproval(t *testing.T) {
 		t.Fatal("revocation did not withdraw approval")
 	}
 	checkPrivate(revoked)
+}
+
+func TestPrivacyHoldRoomCapabilities(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+	room := createPrivateRoom(t, env, alice, "Trip", "privacy-capabilities")
+	path := "/v0/rooms/" + room
+	for _, op := range []struct {
+		method, path string
+		input        map[string]any
+	}{
+		{http.MethodGet, path, nil},
+		{http.MethodPatch, path, map[string]any{"name": "Travel"}},
+		{http.MethodPut, path + "/archive", map[string]any{"archived": true}},
+		{http.MethodPut, path + "/archive", map[string]any{"archived": false}},
+		{http.MethodPut, path + "/archive", map[string]any{"archived": false}},
+	} {
+		status, _, body := env.request(alice, op.method, op.path, op.input, "")
+		var detail httpapi.Room
+		decode(t, body, &detail)
+		if status != http.StatusOK || detail.SupportsMembershipReview == nil || !*detail.SupportsMembershipReview || detail.SupportsChatSharing == nil || !*detail.SupportsChatSharing {
+			t.Fatalf("%s %s: %d %s", op.method, op.path, status, body)
+		}
+	}
+	if got := countRows(t, env, `SELECT count(*) FROM room_events WHERE room_id=$1 AND event_type='room.updated'
+	  AND payload->'room' @> '{"supports_chat_sharing":true,"supports_membership_review":true}'::jsonb`, room); got != 3 {
+		t.Fatalf("updated Room events with capabilities: %d, want 3", got)
+	}
 }

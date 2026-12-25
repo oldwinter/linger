@@ -152,6 +152,8 @@ import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize
 
 export interface MessageComposition {
   expectedMembership?: Audience;
+  /** Only LocalQueueBar supplies this per-item, per-audience check. */
+  validateQueuedSend?: () => boolean;
   clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;

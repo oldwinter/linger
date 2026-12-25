@@ -587,7 +587,7 @@ func (r *PostgresRepository) ClaimExchangeTransition(ctx context.Context, in Exc
     AND (origin_room_id='' OR EXISTS (`+reviewRoomSQL+`$12))
     AND EXISTS (SELECT 1 FROM public.trust_peers p WHERE p.id=$13 AND p.tenant_id=$2 AND p.account_id=$3 AND p.status='active')
     AND ($14='' OR EXISTS (SELECT 1 FROM public.trust_group_contexts g WHERE g.id=$14 AND g.tenant_id=$2 AND g.account_id=$3
-     AND g.status='active' AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp()) AND $13=ANY(g.member_peer_ids)
+     AND g.status='active' AND (g.expires_at IS NULL OR g.expires_at > $9) AND $13=ANY(g.member_peer_ids)
      AND g.isolation_mode='strict_ephemeral' AND NOT (g.allow_personal_memory OR g.allow_local_vault OR g.allow_personal_connectors)))
   ))
    RETURNING id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,

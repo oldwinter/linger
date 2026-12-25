@@ -87,6 +87,7 @@ export function usePrivacyHold({
       const { actor, joined_at } = event.member;
       if (event.removed) {
         gate.awaiting.delete(actor.id);
+        gate.name = "";
         gate.generation++;
         refresh();
         return;
@@ -135,7 +136,10 @@ export function usePrivacyHold({
     auth === getLocalQueueAuthEpoch() &&
     generation === gate.generation &&
     !gate.awaiting.size;
-  const allowed = () => !enabled || (ready() && !gate.held);
+  // A queued send has its own reviewed item and version. A retry of the
+  // composer may bypass queue routing too, but has no queue validator.
+  const allowed = (queued?: () => boolean) =>
+    !enabled || (ready() && (queued ? queued() : !gate.held));
   function finish(action: "send" | "edit" | "cancel") {
     if (
       !gate.held ||
@@ -146,6 +150,7 @@ export function usePrivacyHold({
     )
       return;
     gate.held = false;
+    gate.name = "";
     refresh();
     if (action === "send") void composer.current?.submitDraft?.();
     else {
