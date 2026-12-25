@@ -1,10 +1,9 @@
-# Linger #2294 visual evidence
+# Linger #2294 real visual evidence
 
-These screenshots were rendered locally with Vite and Playwright using fully synthetic, de-identified example data. The left column is the pre-change baseline (`HEAD~1`) and the right column is the changed behavior (`HEAD`).
+These screenshots are real renders of `WrappedLingerxPage` and `wrapped-lingerx.css` from the two source revisions. They use local Vite dev servers, Playwright route mocks for `/v0/tenants/ten_1/wrapped` and the surrounding bootstrap endpoints, and fully synthetic de-identified Wrapped JSON. No hand-written mockup cards are used.
 
-- `out/act3-before-after.png` shows macOS desktop traffic-light safe-area spacing, the 24/24 local purity meter, and active-channel localization.
-- `out/act2-act5-before-after.png` shows `New Agent` to `新 Agent` and `5707` to `5,707`.
-- `out/a11y-assertions.png` records the optional accessibility assertions for the intro heading, period controls, inactive-stage isolation, and export number parity.
-- `out/wrapped-before-after.png` is the full-page combined capture.
+- `out/act3-real-before-after.png` is a Playwright capture of the real Act 3 `.lxw-grid-local`. It shows 24 `.lxw-purity-dot` nodes, real `.lxw-channel-chip` elements, and the macOS coordinate marker at y=13–25px. The old revision reports computed stage top `0px` and the changed revision reports `38px`.
+- `out/act2-act5-real-before-after.png` is a 2x2 montage of real Act 2 and Act 5 screenshots. It shows the real high-light session `New Agent` → `新 Agent` and the real night-watch value `5707` → `5,707`.
+- `out/before-sample-real.png` and `out/after-sample-real.png` are real Sample Preview renders. The CSS regression keeps the sample strip and stage from accumulating an extra inset.
 
-Capture checks passed for the English baseline strings, Chinese changed strings, safe-area annotation, and synthetic-data annotation. The capture script used Playwright and always called `browser.close()` in a `finally` block.
+The before server ran from `HEAD~1` at `http://127.0.0.1:4174`. The after server ran from the new HEAD at `http://127.0.0.1:4173`. Each capture used Playwright with `document.documentElement.dataset.desktopChrome = "inset"`, injected only a coordinate marker for visual comparison, and explicitly called `browser.close()` in a `finally` block. Raw image links were checked with `curl -sI` and must return HTTP 200.
