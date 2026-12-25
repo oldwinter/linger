@@ -46,6 +46,8 @@ const PROTECTED_TERMINAL_SURFACE_SELECTOR = [
   ".xterm",
   '[data-testid="herdr-xterm-view"]',
   '[data-testid="herdr-light-view"]',
+  '[data-testid="herdr-image-lightbox"]',
+  '[data-testid="herdr-subagent-drawer"]',
   '[data-testid="worktree-diff-stepin"]',
   "[data-pane-toolbar]",
 ].join(", ");
