@@ -19,6 +19,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreStatusPill } from "./status-pill";
 import {
@@ -69,6 +70,46 @@ interface TerminalSidebarListProps {
   ) => Promise<void> | void;
 }
 
+type SidebarGroupMode = "tree" | "status" | "time" | "space";
+
+interface SidebarBucket {
+  readonly id: string;
+  readonly label: string;
+  readonly nodes: readonly TerminalTreeNode[];
+}
+
+function classifyStatusBucket(
+  terminal: HerdrCoreTerminal,
+): "needs_you" | "working" | "done" {
+  if (terminal.state !== "live") return "done";
+  const word = terminalStatusWord(terminal);
+  if (word === "blocked") return "needs_you";
+  if (word === "working" || word === "running") return "working";
+  return "done";
+}
+
+function classifyTimeBucket(
+  terminal: HerdrCoreTerminal,
+  nowMs: number,
+): "today" | "yesterday" | "previous_7_days" | "earlier" {
+  const ts =
+    typeof terminal.status_ms === "number" && terminal.status_ms > 0
+      ? terminal.status_ms
+      : terminal.created_ms;
+  const now = new Date(nowMs);
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+  const startOf7Days = startOfToday - 7 * 86_400_000;
+  if (ts >= startOfToday) return "today";
+  if (ts >= startOfYesterday) return "yesterday";
+  if (ts >= startOf7Days) return "previous_7_days";
+  return "earlier";
+}
+
 function resolveSpaceDisplay(
   terminal: HerdrCoreTerminal,
   doc: HerdrAppParsedDoc,
@@ -114,6 +155,14 @@ export function TerminalSidebarList({
   const [showExtraFilters, setShowExtraFilters] = useState(
     Boolean(filters.workItemId.trim()),
   );
+  const [viewMode, setViewMode] = useState<SidebarGroupMode>(() =>
+    groupBySpace ? "space" : "tree",
+  );
+  const effectiveViewMode: SidebarGroupMode = groupBySpace
+    ? "space"
+    : viewMode === "space"
+      ? "tree"
+      : viewMode;
   const addressCopy = useHerdrClipboard();
 
   const sourceList = allTerminals ?? terminals;
@@ -145,9 +194,107 @@ export function TerminalSidebarList({
   const treeNodes = useMemo(() => buildTerminalTree(terminals), [terminals]);
   const flatNodes = useMemo(() => flattenTerminalTree(treeNodes), [treeNodes]);
   const spaceGroups = useMemo(
-    () => (groupBySpace ? groupTerminalsBySpace(terminals, herdrAppDoc) : null),
-    [groupBySpace, herdrAppDoc, terminals],
+    () =>
+      effectiveViewMode === "space"
+        ? groupTerminalsBySpace(terminals, herdrAppDoc)
+        : null,
+    [effectiveViewMode, herdrAppDoc, terminals],
   );
+  const statusBuckets = useMemo<readonly SidebarBucket[] | null>(() => {
+    if (effectiveViewMode !== "status") return null;
+    const needsYou: TerminalTreeNode[] = [];
+    const working: TerminalTreeNode[] = [];
+    const done: TerminalTreeNode[] = [];
+    for (const node of flatNodes) {
+      const bucket = classifyStatusBucket(node.terminal);
+      if (bucket === "needs_you") needsYou.push(node);
+      else if (bucket === "working") working.push(node);
+      else done.push(node);
+    }
+    const ordered: SidebarBucket[] = [];
+    if (needsYou.length > 0) {
+      ordered.push({
+        id: "needs_you",
+        label: t(ux.sidebarStatusNeedsYou),
+        nodes: needsYou,
+      });
+    }
+    if (working.length > 0) {
+      ordered.push({
+        id: "working",
+        label: t(ux.sidebarStatusWorking),
+        nodes: working,
+      });
+    }
+    if (done.length > 0) {
+      ordered.push({
+        id: "done",
+        label: t(ux.sidebarStatusDone),
+        nodes: done,
+      });
+    }
+    return ordered;
+  }, [effectiveViewMode, flatNodes, t]);
+
+  const timeBuckets = useMemo<readonly SidebarBucket[] | null>(() => {
+    if (effectiveViewMode !== "time") return null;
+    const nowMs = Date.now();
+    const sorted = [...flatNodes].sort((a, b) => {
+      const tsA = a.terminal.status_ms ?? a.terminal.created_ms;
+      const tsB = b.terminal.status_ms ?? b.terminal.created_ms;
+      return tsB - tsA;
+    });
+    const today: TerminalTreeNode[] = [];
+    const yesterday: TerminalTreeNode[] = [];
+    const prev7: TerminalTreeNode[] = [];
+    const earlier: TerminalTreeNode[] = [];
+    for (const node of sorted) {
+      const bucket = classifyTimeBucket(node.terminal, nowMs);
+      if (bucket === "today") today.push(node);
+      else if (bucket === "yesterday") yesterday.push(node);
+      else if (bucket === "previous_7_days") prev7.push(node);
+      else earlier.push(node);
+    }
+    const ordered: SidebarBucket[] = [];
+    if (today.length > 0) {
+      ordered.push({
+        id: "today",
+        label: t(ux.sidebarTimeToday),
+        nodes: today,
+      });
+    }
+    if (yesterday.length > 0) {
+      ordered.push({
+        id: "yesterday",
+        label: t(ux.sidebarTimeYesterday),
+        nodes: yesterday,
+      });
+    }
+    if (prev7.length > 0) {
+      ordered.push({
+        id: "previous_7_days",
+        label: t(ux.sidebarTimePrevious7Days),
+        nodes: prev7,
+      });
+    }
+    if (earlier.length > 0) {
+      ordered.push({
+        id: "earlier",
+        label: t(ux.sidebarTimeEarlier),
+        nodes: earlier,
+      });
+    }
+    return ordered;
+  }, [effectiveViewMode, flatNodes, t]);
+
+  function selectGroupMode(next: SidebarGroupMode) {
+    setViewMode(next);
+    if (next === "space") {
+      if (!groupBySpace) onGroupBySpaceChange(true);
+    } else if (groupBySpace) {
+      onGroupBySpaceChange(false);
+    }
+  }
 
   function openAdopt(terminal: HerdrCoreTerminal) {
     setAdoptingAddress(terminal.address);
@@ -340,15 +487,48 @@ export function TerminalSidebarList({
             </button>
           ) : null}
 
+          <div
+            aria-label={t(ux.sidebarGroupModeLabel)}
+            className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+            data-testid="herdr-sidebar-group-switcher"
+            role="group"
+          >
+            {(
+              [
+                { id: "tree", label: t(ux.sidebarGroupFlat) },
+                { id: "status", label: t(ux.sidebarGroupStatus) },
+                { id: "time", label: t(ux.sidebarGroupTime) },
+              ] as const
+            ).map((option) => (
+              <button
+                aria-pressed={effectiveViewMode === option.id}
+                className={cn(
+                  "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  effectiveViewMode === option.id
+                    ? "bg-card text-foreground shadow-outline"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-testid={`herdr-sidebar-group-${option.id}`}
+                key={option.id}
+                onClick={() => selectGroupMode(option.id)}
+                type="button"
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
           <button
-            aria-pressed={groupBySpace}
+            aria-pressed={effectiveViewMode === "space"}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              groupBySpace
+              effectiveViewMode === "space"
                 ? "border-foreground bg-foreground text-background"
                 : "border-border bg-card text-muted-foreground hover:text-foreground",
             )}
-            onClick={() => onGroupBySpaceChange(!groupBySpace)}
+            onClick={() =>
+              selectGroupMode(effectiveViewMode === "space" ? "tree" : "space")
+            }
             type="button"
           >
             <Icon icon={Layers01Icon} size={11} />
@@ -424,7 +604,7 @@ export function TerminalSidebarList({
                     <div className="flex flex-wrap items-center gap-1 pt-0.5">
                       <Button
                         aria-label={`${t(m.approveYes)} — ${terminalDisplayName(term)}`}
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         disabled={busy}
                         onClick={() => void onQuickKeys(term, ["y", "enter"])}
                         size="compact"
@@ -434,7 +614,7 @@ export function TerminalSidebarList({
                       </Button>
                       <Button
                         aria-label={`Enter — ${terminalDisplayName(term)}`}
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         disabled={busy}
                         onClick={() => void onQuickKeys(term, ["enter"])}
                         size="compact"
@@ -444,7 +624,7 @@ export function TerminalSidebarList({
                       </Button>
                       <Button
                         aria-label={`Esc — ${terminalDisplayName(term)}`}
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         disabled={busy}
                         onClick={() => void onQuickKeys(term, ["esc"])}
                         size="compact"
@@ -492,6 +672,71 @@ export function TerminalSidebarList({
                 {t(hasRoomHiddenLive ? m.showAllTerminals : m.clearFilters)}
               </Button>
             ) : null}
+          </div>
+        ) : statusBuckets || timeBuckets ? (
+          <div
+            className="flex flex-col gap-3"
+            data-testid={
+              statusBuckets
+                ? "herdr-sidebar-status-groups"
+                : "herdr-sidebar-time-groups"
+            }
+          >
+            {(statusBuckets ?? timeBuckets ?? []).map((bucket) => (
+              <section
+                aria-label={bucket.label}
+                className="flex flex-col gap-1"
+                data-group-bucket={bucket.id}
+                key={bucket.id}
+              >
+                <div className="flex items-center justify-between gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  <span
+                    className={cn(
+                      "truncate",
+                      bucket.id === "needs_you" &&
+                        "text-[var(--app-status-warning-text)]",
+                    )}
+                  >
+                    {bucket.label}
+                  </span>
+                  <span className="tabular-nums opacity-75">
+                    {bucket.nodes.length}
+                  </span>
+                </div>
+                <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                  {bucket.nodes.map((node) => (
+                    <TerminalRowItem
+                      adopting={adoptingAddress === node.terminal.address}
+                      copied={
+                        addressCopy.state.status === "copied" &&
+                        addressCopy.state.target === node.terminal.address
+                      }
+                      copyFailed={
+                        addressCopy.state.status === "failed" &&
+                        addressCopy.state.target === node.terminal.address
+                      }
+                      herdrAppDoc={herdrAppDoc}
+                      key={node.terminal.address}
+                      node={node}
+                      onCancelAdopt={() => setAdoptingAddress(null)}
+                      onCopyAddress={() =>
+                        handleCopyAddress(node.terminal.address)
+                      }
+                      onOpenAdopt={() => openAdopt(node.terminal)}
+                      onSelect={() => onSelect(node.terminal.address)}
+                      onSpaceInputChange={setSpaceInput}
+                      onSubmitAdopt={(event) =>
+                        submitAdopt(event, node.terminal)
+                      }
+                      roomId={roomId}
+                      selected={selectedAddress === node.terminal.address}
+                      spaceInput={spaceInput}
+                      syncing={syncingAddress === node.terminal.address}
+                    />
+                  ))}
+                </ul>
+              </section>
+            ))}
           </div>
         ) : spaceGroups ? (
           <div className="flex flex-col gap-3">

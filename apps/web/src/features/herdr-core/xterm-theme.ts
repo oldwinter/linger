@@ -2,7 +2,7 @@ import type { ITheme } from "@xterm/xterm";
 
 import { readStoredThemePreference } from "@/app/theme";
 
-export type XtermResolvedTheme = "light" | "dark";
+export type XtermResolvedTheme = "light" | "dark" | "black";
 
 const TOWN_LIGHT_XTERM_THEME: ITheme = {
   background: "#fcfcfa",
@@ -56,15 +56,24 @@ const TOWN_DARK_XTERM_THEME: ITheme = {
   brightWhite: "#f5f5f7",
 };
 
+const TOWN_BLACK_XTERM_THEME: ITheme = {
+  ...TOWN_DARK_XTERM_THEME,
+  background: "#000000",
+  cursorAccent: "#000000",
+};
+
 export function detectDocumentTheme(): XtermResolvedTheme {
   if (typeof document !== "undefined") {
+    const variant = document.documentElement.dataset.themeVariant;
     const attr = document.documentElement.dataset.theme;
+    if (variant === "black" && attr !== "light") return "black";
     if (attr === "dark") return "dark";
     if (attr === "light") return "light";
   }
   const stored = readStoredThemePreference();
   if (stored === "light") return "light";
-  if (stored === "dark" || stored === "black") return "dark";
+  if (stored === "black") return "black";
+  if (stored === "dark") return "dark";
   if (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
@@ -76,13 +85,17 @@ export function detectDocumentTheme(): XtermResolvedTheme {
 }
 
 /**
- * Builds a complete 16-color Town Light or Town Dark theme for `@xterm/xterm`
- * so ANSI output remains crisp and WCAG-readable in both themes.
+ * Builds a complete 16-color Town Light, Town Dark, or Pure Black OLED theme
+ * for `@xterm/xterm` so ANSI output remains crisp and WCAG-readable.
  */
 export function resolveXtermTheme(mode?: XtermResolvedTheme): ITheme {
   const resolved = mode ?? detectDocumentTheme();
   const base =
-    resolved === "dark" ? TOWN_DARK_XTERM_THEME : TOWN_LIGHT_XTERM_THEME;
+    resolved === "black"
+      ? TOWN_BLACK_XTERM_THEME
+      : resolved === "dark"
+        ? TOWN_DARK_XTERM_THEME
+        : TOWN_LIGHT_XTERM_THEME;
   return { ...base };
 }
 
@@ -94,7 +107,7 @@ export const XTERM_FONT_FAMILY =
  */
 export function resolveXtermSearchDecorations(mode?: XtermResolvedTheme) {
   const resolved = mode ?? detectDocumentTheme();
-  if (resolved === "dark") {
+  if (resolved === "dark" || resolved === "black") {
     return {
       matchBackground: "#3b3522",
       matchBorder: "#6b5a2b",

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -7,10 +7,16 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 
+import {
+  isInsideProtectedTerminalSurface,
+  wasXtermEscapeRecent,
+} from "./alma-ux-lingerx/escape-guard";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import type { HerdrCoreClient } from "./api";
 import { EXPANDED_TERMINAL_MODAL_CLASS } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
 export interface HerdrCoreComputerDialogProps {
   readonly computerId: string;
@@ -40,29 +46,43 @@ export function HerdrCoreComputerDialog({
   onClose,
 }: HerdrCoreComputerDialogProps) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const [fullscreen, setFullscreen] = useState(false);
+  const cancelHandlerRef = useRef<(() => boolean) | null>(null);
+
+  const registerCancelHandler = useCallback(
+    (handler: (() => boolean) | null) => {
+      cancelHandlerRef.current = handler;
+    },
+    [],
+  );
+
+  const handleCancel = useCallback(() => {
+    if (cancelHandlerRef.current?.()) return;
+    if (wasXtermEscapeRecent()) return;
+    if (
+      typeof document !== "undefined" &&
+      (isInsideXterm(document.activeElement) ||
+        isInsideProtectedTerminalSurface(document.activeElement))
+    ) {
+      return;
+    }
+    onClose();
+  }, [onClose]);
 
   return (
     <ModalDialog
       className={fullscreen ? EXPANDED_TERMINAL_MODAL_CLASS : undefined}
       description={computerName}
       footer={
-        <Button data-voice-close onClick={onClose} tone="secondary">
+        <Button data-voice-close="" onClick={onClose} tone="secondary">
           {t(m.closePanel)}
         </Button>
       }
-      onCancel={() => {
-        if (
-          typeof document !== "undefined" &&
-          isInsideXterm(document.activeElement)
-        ) {
-          return;
-        }
-        onClose();
-      }}
+      onCancel={handleCancel}
       onClose={onClose}
       size={fullscreen ? undefined : "xl"}
-      title={t(m.workbenchTitle)}
+      title={t(simple ? ux.simpleWorkbenchTitle : m.workbenchTitle)}
     >
       <div
         className={cn(
@@ -81,6 +101,7 @@ export function HerdrCoreComputerDialog({
           initialAddress={initialAddress}
           isDesktopLocalComputer={isDesktopLocalComputer}
           key={computerId}
+          onRegisterCancelHandler={registerCancelHandler}
           onToggleFullscreen={() => setFullscreen((prev) => !prev)}
           teamHubApi={teamHubApi}
           tenantId={tenantId}

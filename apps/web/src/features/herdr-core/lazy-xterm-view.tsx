@@ -36,6 +36,8 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { fileToBase64, type HerdrCoreClient } from "./api";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   TerminalContextMenu,
@@ -48,11 +50,14 @@ import {
   XTERM_FONT_SIZE_EVENT,
   XTERM_FONT_SIZE_STORAGE_KEY,
 } from "./terminal-fonts";
+import { terminalStatusWord } from "./tree";
 import type {
   HerdrCoreAttachClientMessage,
   HerdrCoreAttachServerMessage,
+  HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import {
   isApplePlatform,
   preferredGrid,
@@ -91,6 +96,8 @@ export interface LazyXtermViewProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
   readonly identity?: string;
+  readonly terminal?: HerdrCoreTerminal;
+  readonly onRefreshList?: () => void;
   readonly toolbar?: (
     writable: boolean,
     controls: LazyXtermPaneControls,
@@ -126,6 +133,8 @@ export function LazyXtermView({
   client,
   address,
   identity,
+  terminal,
+  onRefreshList,
   compact = false,
   compactHeader = false,
   toolbar,
@@ -148,6 +157,7 @@ export function LazyXtermView({
   onStatusMessage,
 }: LazyXtermViewProps) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasBoxRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -857,6 +867,79 @@ export function LazyXtermView({
     ],
   );
 
+  const isObserveBlocked = Boolean(
+    observe &&
+    terminal &&
+    terminal.state === "live" &&
+    terminalStatusWord(terminal) === "blocked",
+  );
+  const [observePromptText, setObservePromptText] = useState<string | null>(
+    null,
+  );
+  const [observePromptPollNonce, setObservePromptPollNonce] = useState(0);
+
+  useEffect(() => {
+    if (!isObserveBlocked || !visible) {
+      setObservePromptText(null);
+      return;
+    }
+    let active = true;
+    let controller: AbortController | null = null;
+    const poll = () => {
+      controller?.abort();
+      controller = new AbortController();
+      void client
+        .readTerminal(address, 60, controller.signal)
+        .then((res) => {
+          if (active) setObservePromptText(res.text ?? null);
+        })
+        .catch(() => {
+          // Ignore transient abort or network read failures in observe footer.
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      controller?.abort();
+    };
+  }, [
+    address,
+    client,
+    isObserveBlocked,
+    observePromptPollNonce,
+    terminal?.created_ms,
+    terminal?.status_ms,
+    visible,
+  ]);
+
+  useEffect(() => {
+    const box = canvasBoxRef.current;
+    if (!box) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Escape") return;
+      if (searchOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSearch();
+        return;
+      }
+      if (observeRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (termRef.current?.hasSelection?.()) {
+          window.getSelection?.()?.removeAllRanges();
+          return;
+        }
+        onEscapeFocusRef.current?.();
+      }
+    };
+    box.addEventListener("keydown", onKeyDown);
+    return () => box.removeEventListener("keydown", onKeyDown);
+  }, [closeSearch, searchOpen]);
+
   const phasePresentation = (() => {
     switch (phase) {
       case "connected":
@@ -868,14 +951,13 @@ export function LazyXtermView({
       case "connecting":
         return {
           label: t(m.connectingPty),
-          dotClass: "bg-muted-foreground motion-safe:animate-pulse",
+          dotClass: "bg-muted-foreground",
           textClass: "text-muted-foreground",
         };
       case "reconnecting":
         return {
           label: t(m.reconnectingPty),
-          dotClass:
-            "bg-[var(--app-status-warning-text)] motion-safe:animate-pulse",
+          dotClass: "bg-[var(--app-status-warning-text)]",
           textClass: "text-[var(--app-status-warning-text)]",
         };
       case "error":
@@ -1288,11 +1370,26 @@ export function LazyXtermView({
               {t(m.dropFileTitle)}
             </span>
             <span className="text-[11px] text-muted-foreground">
-              {t(m.dropFileHint)}
+              {t(simple ? ux.simpleDropFileHint : m.dropFileHint)}
             </span>
           </div>
         ) : null}
       </div>
+
+      {isObserveBlocked && terminal && observePromptText ? (
+        <InteractivePromptCard
+          canWrite={false}
+          client={client}
+          compact
+          onRefresh={() => {
+            setObservePromptPollNonce((n) => n + 1);
+            onRefreshList?.();
+          }}
+          onTakeOver={toggleMode}
+          screenText={observePromptText}
+          terminal={terminal}
+        />
+      ) : null}
 
       <TerminalContextMenu
         anchorEl={canvasBoxRef.current}

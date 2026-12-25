@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { useT } from "@/i18n/use-translation";
 
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreStatusPill } from "./status-pill";
 import { terminalIdentity } from "./terminal-project";
@@ -27,31 +28,38 @@ export function RunningTerminalsPreview({
   if (!terminals.length) return null;
   return (
     <section className="w-full max-w-xl rounded-xl border border-border bg-card p-4 shadow-xs">
-      <h3 className="text-xs font-semibold text-foreground">
+      <h3 className="text-xs font-semibold text-foreground tabular-nums">
         {t(m.launchRunningTerminalsHeading)} ({terminals.length})
       </h3>
       <ul className="mt-2.5 flex flex-col gap-1.5">
-        {terminals.slice(0, PREVIEW_LIMIT).map((term) => (
-          <li
-            className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-app-surface px-2.5 py-2"
-            key={terminalIdentity(coreId, term)}
-          >
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="truncate font-mono text-xs text-foreground">
-                {terminalDisplayName(term)}
-              </span>
-              <HerdrCoreStatusPill terminal={term} compact />
-            </div>
-            <Button
-              onClick={() => onAttach(term)}
-              size="compact"
-              tone="secondary"
-              type="button"
+        {terminals.slice(0, PREVIEW_LIMIT).map((term) => {
+          const displayName = terminalDisplayName(term);
+          return (
+            <li
+              className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-app-surface px-2.5 py-2"
+              key={terminalIdentity(coreId, term)}
             >
-              {attachLabel}
-            </Button>
-          </li>
-        ))}
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="truncate font-mono text-xs text-foreground">
+                  {displayName}
+                </span>
+                <HerdrCoreStatusPill terminal={term} compact />
+              </div>
+              <Button
+                aria-label={t(ux.attachTerminalTarget, {
+                  action: attachLabel,
+                  target: displayName,
+                })}
+                onClick={() => onAttach(term)}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {attachLabel}
+              </Button>
+            </li>
+          );
+        })}
       </ul>
       {terminals.length > PREVIEW_LIMIT ? (
         <Button

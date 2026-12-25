@@ -44,6 +44,12 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
+import { useStableTerminalLookup } from "./alma-ux-lingerx/conversation-stability";
+import {
+  isInsideProtectedTerminalSurface,
+  wasXtermEscapeRecent,
+} from "./alma-ux-lingerx/escape-guard";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import type { HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -241,8 +247,31 @@ export function TerminalWorkspace({
       ? window.innerWidth
       : 1000,
   );
-  const terminalsById = new Map(
-    terminals.map((term) => [terminalIdentity(coreId, term), term]),
+  const terminalsById = useStableTerminalLookup(terminals, (term) =>
+    terminalIdentity(coreId, term),
+  );
+  const stableToggleWriteRef = useRef(
+    new Map<string, (stayInConversation: boolean) => void>(),
+  );
+  const getPaneToggleWrite = useCallback(
+    (paneId: string, isLive: boolean, paneCanWrite: boolean) => {
+      const key = `${paneId}:${String(isLive)}:${String(paneCanWrite)}`;
+      const cached = stableToggleWriteRef.current.get(key);
+      if (cached) return cached;
+      const fn = (stayInConversation: boolean) => {
+        const nextWrite = !paneCanWrite;
+        setPaneWriteGrants((prev) =>
+          prev[paneId] === nextWrite ? prev : { ...prev, [paneId]: nextWrite },
+        );
+        setLayout((prev) => setPaneOwned(prev, paneId, nextWrite));
+        if (nextWrite && isLive && !stayInConversation) {
+          setPaneViews((prev) => ({ ...prev, [paneId]: "terminal" }));
+        }
+      };
+      stableToggleWriteRef.current.set(key, fn);
+      return fn;
+    },
+    [],
   );
   const visibleIds = new Set(
     visible.map((term) => terminalIdentity(coreId, term)),
@@ -400,9 +429,13 @@ export function TerminalWorkspace({
       setHelp(false);
       return true;
     }
+    if (wasXtermEscapeRecent()) {
+      return true;
+    }
     if (
       typeof document !== "undefined" &&
-      isInsideXterm(document.activeElement)
+      (isInsideXterm(document.activeElement) ||
+        isInsideProtectedTerminalSurface(document.activeElement))
     ) {
       return true;
     }
@@ -1241,6 +1274,9 @@ export function TerminalWorkspace({
                   ) : null}
                 </div>
               );
+              const paneTargetName = term
+                ? terminalDisplayName(term)
+                : pane.address;
               const toolbarTrailing = (
                 writable: boolean,
                 controls?: LazyXtermPaneControls,
@@ -1272,11 +1308,14 @@ export function TerminalWorkspace({
                       tone={confirm === pane.id ? "danger" : "ghost"}
                       size="compact"
                       data-voice-risk="never"
-                      aria-label={t(
-                        confirm === pane.id
-                          ? m.confirmKillAction
-                          : m.killAction,
-                      )}
+                      aria-label={t(ux.killTerminalTarget, {
+                        action: t(
+                          confirm === pane.id
+                            ? m.confirmKillAction
+                            : m.killAction,
+                        ),
+                        target: paneTargetName,
+                      })}
                       title={t(m.killAction)}
                       onClick={() => terminate(pane)}
                     >
@@ -1289,7 +1328,10 @@ export function TerminalWorkspace({
                   ) : null}
                   {tool(
                     Cancel01Icon,
-                    t(isFinished ? m.closeExitedPane : m.detach),
+                    t(ux.closePaneTarget, {
+                      action: t(isFinished ? m.closeExitedPane : m.detach),
+                      target: paneTargetName,
+                    }),
                     () => detachPaneWithCleanup(pane.id),
                   )}
                 </div>
@@ -1352,6 +1394,8 @@ export function TerminalWorkspace({
                               onModeChange={(writable) =>
                                 setPaneWrite(pane.id, writable)
                               }
+                              onRefreshList={refresh}
+                              terminal={term}
                               toolbar={toolbarLeading}
                               toolbarTrailing={
                                 isActiveTab && paneMode === "terminal"
@@ -1402,7 +1446,7 @@ export function TerminalWorkspace({
                               client={client}
                               desktopApi={desktopApi ?? undefined}
                               isDesktopLocalComputer={isDesktopLocalComputer}
-                              key={term.address}
+                              key={`${term.address}:${term.created_ms ?? ""}`}
                               onRefreshWorkbench={refresh}
                               onSendToRoomChat={onSendToRoomChat}
                               onTakeOver={
@@ -1421,17 +1465,11 @@ export function TerminalWorkspace({
                               client={client}
                               key={pane.id}
                               onRefreshList={refresh}
-                              onToggleWrite={(stayInConversation) => {
-                                const nextWrite = !paneCanWrite;
-                                setPaneWrite(pane.id, nextWrite);
-                                if (
-                                  nextWrite &&
-                                  isLive &&
-                                  !stayInConversation
-                                ) {
-                                  setPaneMode("terminal");
-                                }
-                              }}
+                              onToggleWrite={getPaneToggleWrite(
+                                pane.id,
+                                isLive,
+                                paneCanWrite,
+                              )}
                               terminal={term}
                             />
                           )}

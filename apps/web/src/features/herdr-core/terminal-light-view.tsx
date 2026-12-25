@@ -13,8 +13,10 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -26,10 +28,21 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  createOptimisticBubble,
+  OPTIMISTIC_BUBBLE_EXPIRY_MS,
+  reconcileOptimisticBubbles,
+  useConversationEmptyGrace,
+  type OptimisticSentBubble,
+} from "./alma-ux-lingerx/conversation-stability";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card";
+import { parsePrompt } from "./alma-ux-lingerx/prompt-parser";
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -116,7 +129,7 @@ interface ActionFeedback {
   readonly text: string;
 }
 
-export function TerminalLightView({
+export const TerminalLightView = memo(function TerminalLightView({
   client,
   terminal,
   onRefreshList,
@@ -130,6 +143,7 @@ export function TerminalLightView({
     if (!portalActive) setActionsMenuOpen(false);
   }, [portalActive]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const isPinnedToBottomRef = useRef(true);
   const hasInitialScrollRef = useRef(false);
@@ -152,9 +166,15 @@ export function TerminalLightView({
   const pathCopy = useHerdrClipboard();
   const [confirmingKill, setConfirmingKill] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [optimisticBubbles, setOptimisticBubbles] = useState<
+    readonly OptimisticSentBubble[]
+  >([]);
 
   const isLive = terminal.state === "live";
-  const isBlocked = isLive && terminalStatusWord(terminal) === "blocked";
+  const statusWord = isLive ? terminalStatusWord(terminal) : null;
+  const isBlocked = isLive && statusWord === "blocked";
+  const isWorking = isLive && statusWord === "working";
+  const sessionKey = `${terminal.address}:${terminal.created_ms ?? ""}`;
   const displayName = terminalDisplayName(terminal);
   const blockedIdentity = JSON.stringify([
     terminal.created_ms,
@@ -265,6 +285,10 @@ export function TerminalLightView({
   ]);
 
   useEffect(() => {
+    setOptimisticBubbles([]);
+  }, [sessionKey]);
+
+  useEffect(() => {
     return () => {
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
@@ -275,11 +299,54 @@ export function TerminalLightView({
   // Preserve scroll position during live refresh: auto-follow only when pinned
   // to the bottom, and never pull the user down while reading earlier output
   // or expanded tool cards.
-  const conversation =
+  const incomingConversation =
     Array.isArray(readQuery.data?.conversation?.entries) &&
     readQuery.data.conversation.entries.length > 0
       ? readQuery.data.conversation
       : null;
+  const hasExplicitPlainTranscript = Boolean(
+    readQuery.data &&
+    readQuery.data.conversation === undefined &&
+    typeof readQuery.data.text === "string" &&
+    readQuery.data.text.trim().length > 0,
+  );
+  const { conversation, isRetainingEmptyGrace } = useConversationEmptyGrace({
+    sessionKey,
+    incomingConversation,
+    hasExplicitPlainTranscript,
+    isTransientError: readQuery.isError,
+  });
+  const conversationEntries = conversation?.entries;
+
+  useEffect(() => {
+    if (!conversationEntries || conversationEntries.length === 0) return;
+    setOptimisticBubbles((prev) => {
+      if (prev.length === 0) return prev;
+      const next = reconcileOptimisticBubbles(prev, conversationEntries);
+      return next.length === prev.length ? prev : next;
+    });
+  }, [conversationEntries]);
+
+  useEffect(() => {
+    if (optimisticBubbles.length === 0) return;
+    const earliest = optimisticBubbles[0]!.createdAtMs;
+    const remaining = Math.max(
+      0,
+      OPTIMISTIC_BUBBLE_EXPIRY_MS - (Date.now() - earliest),
+    );
+    const timer = window.setTimeout(() => {
+      setOptimisticBubbles((prev) =>
+        reconcileOptimisticBubbles(prev, conversationEntries ?? []),
+      );
+    }, remaining + 25);
+    return () => window.clearTimeout(timer);
+  }, [conversationEntries, optimisticBubbles]);
+
+  const parsedScreenPrompt = useMemo(
+    () => (readQuery.data?.text ? parsePrompt(readQuery.data.text) : null),
+    [readQuery.data?.text],
+  );
+  const hasStructuredPrompt = Boolean(parsedScreenPrompt && isLive);
   const hasConversation = Boolean(conversation);
   const assistantPrompt =
     isBlocked &&
@@ -535,26 +602,42 @@ export function TerminalLightView({
     ) {
       return;
     }
+    const optimistic =
+      conversation || assistant
+        ? createOptimisticBubble(text, conversation?.entries ?? [])
+        : null;
+    if (optimistic) {
+      setOptimisticBubbles((prev) => [...prev, optimistic]);
+    }
     void runAction(
       "send",
       async () => {
-        if (isBlocked) {
-          if (!conversation && !assistantPrompt && bypassTurnCheck) {
+        try {
+          if (isBlocked) {
+            if (!conversation && !assistantPrompt && bypassTurnCheck) {
+              await client.sendPrompt({
+                address: terminal.address,
+                text,
+                force: true,
+              });
+            } else {
+              await answerBlocked(text);
+            }
+          } else {
             await client.sendPrompt({
               address: terminal.address,
               text,
-              force: true,
             });
-          } else {
-            await answerBlocked(text);
           }
-        } else {
-          await client.sendPrompt({
-            address: terminal.address,
-            text,
-          });
+          setPrompt("");
+        } catch (error) {
+          if (optimistic) {
+            setOptimisticBubbles((prev) =>
+              prev.filter((item) => item.id !== optimistic.id),
+            );
+          }
+          throw error;
         }
-        setPrompt("");
       },
       { successText: t(m.sentFeedback, { target: displayName }) },
     );
@@ -623,10 +706,42 @@ export function TerminalLightView({
     }
   })();
 
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    if (!rootEl) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Escape") return;
+      if (
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (confirmingKill) {
+        setConfirmingKill(false);
+        return;
+      }
+      if (actionsMenuOpen) {
+        setActionsMenuOpen(false);
+        return;
+      }
+      const selection = window.getSelection?.();
+      if (selection && !selection.isCollapsed) {
+        selection.removeAllRanges();
+      }
+    };
+    rootEl.addEventListener("keydown", onKeyDown);
+    return () => rootEl.removeEventListener("keydown", onKeyDown);
+  }, [actionsMenuOpen, confirmingKill]);
+
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col gap-2"
       data-testid="herdr-light-view"
+      ref={rootRef}
     >
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -855,7 +970,7 @@ export function TerminalLightView({
           conversation ? "bg-background" : "bg-muted/35",
         )}
       >
-        {readQuery.isPending ? (
+        {readQuery.isPending && !conversation ? (
           <div
             aria-busy="true"
             aria-label={t(m.loadingTranscript)}
@@ -867,7 +982,7 @@ export function TerminalLightView({
             <Skeleton className="h-3.5 w-5/6 rounded" />
             <Skeleton className="h-3.5 w-2/3 rounded" />
           </div>
-        ) : readQuery.isError ? (
+        ) : readQuery.isError && !isRetainingEmptyGrace ? (
           <div
             className="m-2.5 flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-center text-xs text-[var(--app-status-danger-text)]"
             data-testid="herdr-transcript-error"
@@ -907,12 +1022,27 @@ export function TerminalLightView({
             ref={transcriptRef}
           >
             {conversation ? (
-              <TerminalConversation conversation={conversation} />
+              <TerminalConversation
+                conversation={conversation}
+                fallbackTimestampMs={terminal.status_ms ?? terminal.created_ms}
+                optimisticBubbles={optimisticBubbles}
+              />
+            ) : readQuery.data?.text?.trim() ? (
+              <pre className="m-0 whitespace-pre-wrap break-words">
+                {readQuery.data.text}
+              </pre>
+            ) : isWorking ? (
+              <div
+                className="flex h-full min-h-24 items-center justify-center gap-2 text-xs text-muted-foreground"
+                data-testid="herdr-conversation-working-empty"
+                role="status"
+              >
+                <Spinner size={13} />
+                <span>{t(ux.conversationWorkingQuiet)}</span>
+              </div>
             ) : (
               <pre className="m-0 whitespace-pre-wrap break-words">
-                {readQuery.data?.text?.trim()
-                  ? readQuery.data.text
-                  : t(m.transcriptEmpty)}
+                {t(m.transcriptEmpty)}
               </pre>
             )}
           </div>
@@ -932,8 +1062,30 @@ export function TerminalLightView({
         ) : null}
       </div>
 
-      {/* Prominent Blocked Attention Banner */}
-      {isBlocked ? (
+      {/* Structured Interactive Prompt / Approval Card (A1.2) or fallback Blocked Attention Banner */}
+      {hasStructuredPrompt ? (
+        <InteractivePromptCard
+          canWrite={canWrite}
+          client={client}
+          onRefresh={() => {
+            void readQuery.refetch();
+            onRefreshList();
+          }}
+          onSent={(text) => {
+            showTransientFeedback({ tone: "success", text }, 3_000);
+          }}
+          onTakeOver={
+            !canWrite
+              ? () =>
+                  onToggleWrite(
+                    Boolean(conversation || assistantPrompt || assistant),
+                  )
+              : undefined
+          }
+          screenText={readQuery.data?.text}
+          terminal={terminal}
+        />
+      ) : isBlocked ? (
         <div
           className="flex max-h-36 shrink flex-col gap-1 overflow-y-auto rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs sm:max-h-[40%]"
           data-testid="herdr-blocked-banner"
@@ -1099,7 +1251,7 @@ export function TerminalLightView({
       {/* Quick approval key bar + prompt/reply sender */}
       {canWrite && isLive ? (
         <div className="flex shrink-0 flex-col gap-2">
-          {!conversation && !assistantPrompt ? (
+          {!conversation && !assistantPrompt && !hasStructuredPrompt ? (
             <div
               aria-label={t(m.quickKeysLabel)}
               className="flex flex-wrap items-center gap-1"
@@ -1107,7 +1259,7 @@ export function TerminalLightView({
             >
               {QUICK_KEYS.map((item) => (
                 <Button
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   disabled={busyAction !== null}
                   key={item.label}
                   loading={busyAction === `key:${item.label}`}
@@ -1180,4 +1332,4 @@ export function TerminalLightView({
       ) : null}
     </div>
   );
-}
+});
