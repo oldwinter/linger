@@ -92,35 +92,47 @@ function rollbackReasonCopy(
   t: ReturnType<typeof useTranslation>["t"],
   targetVersion?: string,
 ): string | undefined {
-  const blocked = (message: string) =>
-    targetVersion
-      ? t(r.blocked, { version: targetVersion, reason: message })
-      : message;
   switch (reason) {
     case "no_previous_release":
       return t(r.noCandidate);
     case "rollback_unsafe":
-      return blocked(t(m.rollbackReasonUnsafe));
+      return targetVersion
+        ? t(r.unsafeVersion, { version: targetVersion })
+        : t(m.rollbackReasonUnsafe);
     case "schema_incompatible":
-      return t(r.schema, { version: targetVersion ?? t(r.thisVersion) });
+      return targetVersion
+        ? t(r.schemaVersion, { version: targetVersion })
+        : t(r.schema);
     case "shell_incompatible":
-      return blocked(t(r.shell));
+      return targetVersion
+        ? t(r.shellVersion, { version: targetVersion })
+        : t(r.shell);
     case "bundle_integrity_failed":
-      return blocked(t(r.integrity));
+      return targetVersion
+        ? t(r.integrityVersion, { version: targetVersion })
+        : t(r.integrity);
     case "previous_denylisted":
-      return blocked(t(r.denylisted));
+      return targetVersion
+        ? t(r.denylistedVersion, { version: targetVersion })
+        : t(r.denylisted);
     case "update_in_progress":
-      return blocked(t(m.rollbackReasonUpdateBusy));
+      return targetVersion
+        ? t(r.updateBusyVersion, { version: targetVersion })
+        : t(m.rollbackReasonUpdateBusy);
     case "active_operations":
-      return blocked(t(m.rollbackReasonActiveOps));
+      return targetVersion
+        ? t(r.activeOpsVersion, { version: targetVersion })
+        : t(m.rollbackReasonActiveOps);
     case "invalid_request":
       return t(r.invalidRequest);
     case "rollback_failed":
-      return t(r.failed);
-    case "not_available":
-      return blocked(t(m.rollbackReasonUnavailable));
+      return t(r.restoreFailed);
     default:
-      return undefined;
+      if (targetVersion)
+        return t(r.unavailableVersion, { version: targetVersion });
+      return reason === "not_available"
+        ? t(m.rollbackReasonUnavailable)
+        : undefined;
   }
 }
 
@@ -155,8 +167,7 @@ function stageLabel(
 
 /**
  * Lazy-loaded Time-Machine & Guard Report sub-panel for Settings -> Updates.
- * Renders replay What's New Highlight, 1-click verified Version Rollback with
- * double confirmation, and the redacted update health & rollback timeline.
+ * Shows release highlights, the local rollback candidate, and update history.
  */
 export function DesktopUpdateTimeMachinePanel({
   updateApi,
@@ -313,22 +324,14 @@ export function DesktopUpdateTimeMachinePanel({
         });
         refreshReport();
       } else {
+        // The action rechecks eligibility and does not return a target on failure.
         setFeedback({
           tone: "danger",
-          text: t(m.rollbackFailed, {
-            error:
-              rollbackReasonCopy(result?.code, t) ??
-              (result?.message?.trim() || t(r.failed)),
-          }),
+          text: rollbackReasonCopy(result?.code, t) ?? t(r.unknownFailure),
         });
       }
-    } catch (error) {
-      setFeedback({
-        tone: "danger",
-        text: t(m.rollbackFailed, {
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      });
+    } catch {
+      setFeedback({ tone: "danger", text: t(r.unknownFailure) });
     } finally {
       setRollingBack(false);
     }
@@ -339,18 +342,16 @@ export function DesktopUpdateTimeMachinePanel({
   }
 
   const rollback = report.rollback;
+  const targetVersion =
+    typeof rollback?.targetVersion === "string"
+      ? rollback.targetVersion.trim() || undefined
+      : undefined;
   const canRollback = Boolean(
     rollback?.available === true &&
     rollback?.rollbackSafe === true &&
-    typeof rollback?.targetVersion === "string" &&
-    rollback.targetVersion.trim().length > 0 &&
+    targetVersion &&
     typeof updateApi.rollbackToPreviousVersion === "function",
   );
-  const targetVersion =
-    typeof rollback?.targetVersion === "string" &&
-    rollback.targetVersion.trim().length > 0
-      ? rollback.targetVersion
-      : undefined;
   // Desktop can also infer upgradedFrom from a local pointer or a viewed changelog.
   const from =
     typeof report.upgradedFrom === "string"
@@ -417,7 +418,7 @@ export function DesktopUpdateTimeMachinePanel({
         </div>
       ) : null}
 
-      {/* 1-Click Verified Version Rollback */}
+      {/* Local rollback candidate and eligibility */}
       <div
         className="rounded-xl border border-border bg-muted/35 p-4"
         data-testid="desktop-updates-rollback-card"
