@@ -230,6 +230,7 @@ export function WatchPipPreferencesCard({
         <div className="flex shrink-0 items-center gap-2">
           <Button
             data-testid="watch-pip-reset-position"
+            data-voice-risk="confirm"
             disabled={saving}
             onClick={() => void handleReset()}
             size="compact"
