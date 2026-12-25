@@ -460,16 +460,20 @@ describe("SystemModelsPage", () => {
       ),
     ).toBe(true);
     const runtimeDefaultRoutes = routesForPlan(allLocalPlan).map((item) =>
-      item.mode === "custom"
+      item.mode === "custom" && item.configured && item.effective
         ? {
             ...item,
             configured: {
-              ...item.configured,
+              computer_id: item.configured.computer_id,
+              local_runtime_type: item.configured.local_runtime_type,
               runtime_model: undefined,
             },
             effective: {
-              ...item.effective,
+              computer_id: item.effective.computer_id,
+              computer_name: item.effective.computer_name,
+              local_runtime_type: item.effective.local_runtime_type,
               runtime_model: undefined,
+              source: item.effective.source,
             },
           }
         : item,
