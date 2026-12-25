@@ -8,7 +8,8 @@ import (
 )
 
 func probeOSLoopbackSystemProxy(ctx context.Context) (systemProxyConfig, error) {
-	out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--proxy").Output()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/scutil", "--proxy")
+	out, err := readBoundedCommandOutput(cmd, maxSystemProxyOutputBytes)
 	if err != nil {
 		return systemProxyConfig{}, err
 	}

@@ -99,6 +99,7 @@ type testConnectProxy struct {
 	lastTarget    string
 	customStatus  string
 	customHeaders string
+	beforeConnect func(host string)
 }
 
 func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConnectProxy {
@@ -134,8 +135,12 @@ func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConne
 				p.lastTarget = req.Host
 				customStatus := p.customStatus
 				customHeaders := p.customHeaders
+				beforeConnect := p.beforeConnect
 				p.mu.Unlock()
 
+				if beforeConnect != nil {
+					beforeConnect(req.Host)
+				}
 				if customStatus != "" {
 					_, _ = io.WriteString(c, "HTTP/1.1 "+customStatus+"\r\n"+customHeaders+"\r\n")
 					return
@@ -641,9 +646,9 @@ func TestRelayProxyBlocksSSRFBadTLSWrongSNIAndRedirects(t *testing.T) {
 	})
 }
 
-// Scenario D: Air-Gapped mode blocks all outbound proxy connections (0 TCP
-// accepts, 0 CONNECT requests, 0 system proxy probes) even when HTTPS_PROXY or
-// a loopback system proxy is configured.
+// Scenario D: Air-Gapped mode blocks all outbound proxy connections across
+// pre-dial, post-construction/pre-DialContext, and genuine in-flight CONNECT
+// toggles (both global airgap.SetEnabled and per-Gateway SetAirGapped).
 func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 	_, _ = airgap.SetEnabled(false, "test", false)
 	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test", false) })
@@ -661,7 +666,7 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 
 	t.Setenv("HTTPS_PROXY", "http://"+proxy.addr)
 
-	// 1. Per-Gateway Air-Gapped mode.
+	// 1. Pre-dial per-Gateway Air-Gapped mode.
 	ledger := &networkactivity.Ledger{}
 	key, err := NewStaticKey(make([]byte, 32))
 	if err != nil {
@@ -685,7 +690,7 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 		t.Fatalf("gateway airgap relayControl err = %v, want networkactivity.ErrBlocked", err)
 	}
 
-	// 2. Global airgap.SetEnabled(true) with direct dialer construction.
+	// 2. Pre-dial global airgap.SetEnabled(true) with direct dialer construction.
 	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +711,8 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 		t.Fatalf("global airgap DialContext err = %v, want airgap.ErrBlocked", dialErr)
 	}
 
-	// 3. Mid-dial toggle: dialer built before airgap enabled, then airgap turns ON before DialContext.
+	// 3. Post-construction / pre-DialContext toggle: dialer constructed with
+	// Air-Gapped OFF, then enabled before DialContext starts.
 	if _, err := airgap.SetEnabled(false, "test", false); err != nil {
 		t.Fatal(err)
 	}
@@ -728,16 +734,137 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 		_ = resp2.Body.Close()
 	}
 	if !errors.Is(dialErr2, airgap.ErrBlocked) {
-		t.Fatalf("mid-dial airgap err = %v, want airgap.ErrBlocked", dialErr2)
+		t.Fatalf("post-construction/pre-DialContext airgap err = %v, want airgap.ErrBlocked", dialErr2)
 	}
 
 	if proxy.acceptHits.Load() != 0 || proxy.connectHits.Load() != 0 {
-		t.Fatalf("loopback proxy received accept=%d connect=%d under Air-Gapped mode, want 0/0",
+		t.Fatalf("loopback proxy received accept=%d connect=%d before in-flight tests, want 0/0",
 			proxy.acceptHits.Load(), proxy.connectHits.Load())
 	}
 	if sysProbes.Load() != 0 {
-		t.Fatalf("system proxy probed %d times under Air-Gapped mode, want 0", sysProbes.Load())
+		t.Fatalf("fixture system proxy probed %d times under Air-Gapped mode, want 0", sysProbes.Load())
 	}
+	if gotBlocked := countBlockedRelayEvents(ledger); gotBlocked < 3 {
+		t.Fatalf("expected >= 3 blocked relay events in ledger, got %d", gotBlocked)
+	}
+
+	// 4. Genuine in-flight / mid-dial toggle during active CONNECT handshake
+	// (global airgap.SetEnabled(true) AND per-Gateway gw.SetAirGapped(true)).
+	for _, tc := range []struct {
+		name      string
+		useGlobal bool
+	}{
+		{name: "in_flight_mid_dial_global_airgap", useGlobal: true},
+		{name: "in_flight_mid_dial_gateway_airgap", useGlobal: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := airgap.SetEnabled(false, "test", false); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test", false) })
+
+			var backendHits atomic.Int32
+			cert, pool, _ := generateTestRelayCert(t, []string{"relay.test.example"})
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+				backendHits.Add(1)
+				u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+				if c, upErr := u.Upgrade(w, r, nil); upErr == nil {
+					_ = c.Close()
+				}
+			})
+			backendAddr := startTestTLSRelayServer(t, cert, mux)
+
+			connectEntered := make(chan struct{}, 1)
+			releaseProxy := make(chan struct{})
+			defer close(releaseProxy)
+
+			inFlightProxy := startTestConnectProxy(t, map[string]string{
+				"relay.test.example:443": backendAddr,
+			})
+			inFlightProxy.mu.Lock()
+			inFlightProxy.beforeConnect = func(string) {
+				select {
+				case connectEntered <- struct{}{}:
+				default:
+				}
+				<-releaseProxy
+			}
+			inFlightProxy.mu.Unlock()
+
+			subLedger := &networkactivity.Ledger{}
+			subKey, keyErr := NewStaticKey(make([]byte, 32))
+			if keyErr != nil {
+				t.Fatal(keyErr)
+			}
+			subGW := New(Config{
+				Key:            subKey,
+				ComputerName:   "MidDialAirgapHost",
+				ActivityLedger: subLedger,
+			}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			subGW.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+				opts.rootCAs = pool
+				opts.getenv = envMap(map[string]string{"HTTPS_PROXY": "http://" + inFlightProxy.addr})
+				opts.sysProxy = emptySystemProxyResolver()
+				return opts
+			}
+
+			dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer dialCancel()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- subGW.relayControl(dialCtx, &relayLink{
+					url:        "wss://relay.test.example",
+					publicOnly: true,
+				})
+			}()
+
+			// Wait until CONNECT has genuinely reached the loopback proxy and is paused in flight.
+			select {
+			case <-connectEntered:
+			case dialErr := <-errCh:
+				t.Fatalf("dial returned before reaching CONNECT barrier: %v", dialErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for in-flight CONNECT to reach proxy barrier")
+			}
+
+			// Flip Air-Gapped ON while CONNECT is genuinely in flight.
+			if tc.useGlobal {
+				if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				subGW.SetAirGapped(true)
+			}
+
+			// Dial must abort promptly BEFORE releaseProxy is closed.
+			select {
+			case gotErr := <-errCh:
+				if !errors.Is(gotErr, airgap.ErrBlocked) {
+					t.Fatalf("%s err = %v, want airgap.ErrBlocked", tc.name, gotErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s: in-flight CONNECT did not abort promptly on Air-Gapped toggle", tc.name)
+			}
+
+			if backendHits.Load() != 0 {
+				t.Fatalf("%s: relay backend received %d hit(s) after mid-dial Air-Gapped toggle, want 0", tc.name, backendHits.Load())
+			}
+			if gotBlocked := countBlockedRelayEvents(subLedger); gotBlocked < 1 {
+				t.Fatalf("%s: expected >= 1 blocked relay ledger event, got %d", tc.name, gotBlocked)
+			}
+		})
+	}
+}
+
+func countBlockedRelayEvents(ledger *networkactivity.Ledger) int {
+	n := 0
+	for _, ev := range ledger.Snapshot("") {
+		if ev.Source == networkactivity.SourceRelay && ev.State == "blocked" && ev.Boundary == "blocked" && ev.Sent == 0 && ev.Received == 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // Scenario E: Credentialed HTTPS_PROXY=http://user:secret@127.0.0.1:<port>
@@ -1036,6 +1163,248 @@ func TestDarwinScutilAndWindowsSystemProxyParsingCacheAndTimeout(t *testing.T) {
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("timed-out probe took %v, expected bounded timeout near 40ms", elapsed)
+		}
+	})
+
+	t.Run("bounded_stdout_pipe_cap_rejects_oversized_output", func(t *testing.T) {
+		t.Parallel()
+		exact, err := readBoundedReader(strings.NewReader(strings.Repeat("a", maxSystemProxyOutputBytes)), maxSystemProxyOutputBytes)
+		if err != nil || len(exact) != maxSystemProxyOutputBytes {
+			t.Fatalf("exact cap read = (%d, %v), want (%d, nil)", len(exact), err, maxSystemProxyOutputBytes)
+		}
+		var bytesRead atomic.Int64
+		infinite := &countingReader{read: &bytesRead}
+		_, overErr := readBoundedReader(infinite, maxSystemProxyOutputBytes)
+		if !errors.Is(overErr, errSystemProxyOutputTooLarge) {
+			t.Fatalf("oversized read err = %v, want errSystemProxyOutputTooLarge", overErr)
+		}
+		if got := bytesRead.Load(); got > maxSystemProxyOutputBytes+1 {
+			t.Fatalf("bounded reader consumed %d bytes from unbounded stream, want <= %d", got, maxSystemProxyOutputBytes+1)
+		}
+	})
+}
+
+type countingReader struct {
+	read *atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	r.read.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// Regression test for RFC 6555 dual-stack Happy Eyeballs fallback on direct
+// connections through production relayDialerForLinkWithOptions.
+func TestRelayDirectDualStackHappyEyeballsFallback(t *testing.T) {
+	t.Parallel()
+
+	cert, pool, _ := generateTestRelayCert(t, []string{"relay.test.example"})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+		u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := u.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		kind, msg, readErr := conn.ReadMessage()
+		if readErr != nil {
+			return
+		}
+		_ = conn.WriteMessage(kind, append([]byte("direct:"), msg...))
+	})
+	backendAddr := startTestTLSRelayServer(t, cert, mux)
+
+	const (
+		publicIPv4 = "93.184.216.34"
+		publicIPv6 = "2606:2800:220:1:248:1893:25c8:1946"
+	)
+
+	cases := []struct {
+		name          string
+		resolved      []netip.Addr
+		stalledTarget string
+		healthyTarget string
+		wantFirstHost string
+	}{
+		{
+			name:          "ipv4_slow_falls_back_to_ipv6_within_budget",
+			resolved:      []netip.Addr{netip.MustParseAddr(publicIPv4), netip.MustParseAddr(publicIPv6)},
+			stalledTarget: net.JoinHostPort(publicIPv4, "443"),
+			healthyTarget: net.JoinHostPort(publicIPv6, "443"),
+			wantFirstHost: net.JoinHostPort(publicIPv4, "443"),
+		},
+		{
+			name:          "preserves_ipv6_first_resolver_preference_and_falls_back_to_ipv4",
+			resolved:      []netip.Addr{netip.MustParseAddr(publicIPv6), netip.MustParseAddr(publicIPv4)},
+			stalledTarget: net.JoinHostPort(publicIPv6, "443"),
+			healthyTarget: net.JoinHostPort(publicIPv4, "443"),
+			wantFirstHost: net.JoinHostPort(publicIPv6, "443"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				orderMu       sync.Mutex
+				dialOrder     []string
+				stalledCancel atomic.Bool
+				inFlight      atomic.Int32
+			)
+			dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+				publicOnly: true,
+				endpoint:   "wss://relay.test.example/v1/host",
+				getenv:     emptyEnv,
+				sysProxy:   emptySystemProxyResolver(),
+				rootCAs:    pool,
+				directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+					return tc.resolved, nil
+				},
+				directDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					inFlight.Add(1)
+					defer inFlight.Add(-1)
+					orderMu.Lock()
+					dialOrder = append(dialOrder, addr)
+					orderMu.Unlock()
+
+					if addr == tc.stalledTarget {
+						timer := time.NewTimer(850 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							stalledCancel.Store(true)
+							return nil, ctx.Err()
+						case <-timer.C:
+							return nil, context.DeadlineExceeded
+						}
+					}
+					if addr == tc.healthyTarget {
+						return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", backendAddr)
+					}
+					return nil, errors.New("unexpected target: " + addr)
+				},
+			})
+			if err != nil {
+				t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+			}
+
+			// Total budget (650ms) is strictly shorter than the stalled primary
+			// family (850ms) and comfortably above production 300ms FallbackDelay.
+			ctx, cancel := context.WithTimeout(context.Background(), 650*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			conn, resp, dialErr := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+			elapsed := time.Since(start)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if dialErr != nil {
+				t.Fatalf("dual-stack fallback dial failed after %v: %v", elapsed, dialErr)
+			}
+			defer conn.Close()
+
+			if err := conn.WriteMessage(websocket.BinaryMessage, []byte("hello")); err != nil {
+				t.Fatalf("WriteMessage: %v", err)
+			}
+			_, got, err := conn.ReadMessage()
+			if err != nil {
+				t.Fatalf("ReadMessage: %v", err)
+			}
+			if string(got) != "direct:hello" {
+				t.Fatalf("echo = %q, want %q", string(got), "direct:hello")
+			}
+
+			orderMu.Lock()
+			firstDialed := ""
+			if len(dialOrder) > 0 {
+				firstDialed = dialOrder[0]
+			}
+			orderMu.Unlock()
+
+			if firstDialed != tc.wantFirstHost {
+				t.Fatalf("first dialed target = %q, want %q (preserve resolver order)", firstDialed, tc.wantFirstHost)
+			}
+			if !stalledCancel.Load() {
+				t.Fatal("stalled primary family dial was not cancelled after fallback won")
+			}
+			if active := inFlight.Load(); active != 0 {
+				t.Fatalf("leaked %d in-flight dial goroutine(s) after dial returned", active)
+			}
+		})
+	}
+
+	t.Run("primary_fast_failure_wakes_fallback_immediately", func(t *testing.T) {
+		t.Parallel()
+		dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+			publicOnly: true,
+			endpoint:   "wss://relay.test.example/v1/host",
+			getenv:     emptyEnv,
+			sysProxy:   emptySystemProxyResolver(),
+			rootCAs:    pool,
+			directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(publicIPv4), netip.MustParseAddr(publicIPv6)}, nil
+			},
+			directDial: func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+				if addr == net.JoinHostPort(publicIPv4, "443") {
+					return nil, errors.New("connection refused")
+				}
+				return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", backendAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		conn, resp, dialErr := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+		elapsed := time.Since(start)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if dialErr != nil {
+			t.Fatalf("fast fallback dial failed: %v", dialErr)
+		}
+		_ = conn.Close()
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("fast primary failure waited %v for fallback, expected immediate wake (<250ms)", elapsed)
+		}
+	})
+
+	t.Run("mixed_public_and_fakeip_still_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		var dialAttempts atomic.Int32
+		dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+			publicOnly: true,
+			endpoint:   "wss://relay.test.example/v1/host",
+			getenv:     emptyEnv,
+			sysProxy:   emptySystemProxyResolver(),
+			directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(publicIPv4), netip.MustParseAddr("198.18.0.53")}, nil
+			},
+			directDial: func(context.Context, string, string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				return nil, errors.New("should not dial")
+			},
+		})
+		if err != nil {
+			t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, resp, dialErr := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(dialErr, errRelayAddress) || !errors.Is(dialErr, errRelayTUNFakeIP) {
+			t.Fatalf("mixed public+Fake-IP err = %v, want errRelayAddress + errRelayTUNFakeIP", dialErr)
+		}
+		if dialAttempts.Load() != 0 {
+			t.Fatalf("mixed public+Fake-IP attempted %d dial(s), want 0", dialAttempts.Load())
 		}
 	})
 }

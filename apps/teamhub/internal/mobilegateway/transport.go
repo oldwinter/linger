@@ -1005,6 +1005,7 @@ func (g *Gateway) dialRelayEndpoint(ctx context.Context, link *relayLink, endpoi
 		ledger:      g.activityLedger,
 		kind:        kind,
 		isAirGapped: g.IsAirGapped,
+		onAirGapped: g.onAirGapped,
 	}
 	if g.relayDialOpts != nil {
 		opts = g.relayDialOpts(opts)
@@ -1019,7 +1020,15 @@ func (g *Gateway) dialRelayEndpoint(ctx context.Context, link *relayLink, endpoi
 		_ = response.Body.Close()
 	}
 	if err != nil {
+		if g.IsAirGapped() && !errors.Is(err, airgap.ErrBlocked) {
+			return nil, airgap.ErrBlocked
+		}
 		return nil, redactSecretsFromError(err, secrets)
+	}
+	if g.IsAirGapped() {
+		_ = conn.Close()
+		g.recordRelayBlocked(kind, hostFromURL(endpoint))
+		return nil, airgap.ErrBlocked
 	}
 	return conn, nil
 }

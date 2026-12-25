@@ -7,15 +7,18 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,10 +30,11 @@ import (
 )
 
 const (
-	defaultSystemProxyCacheTTL  = 15 * time.Second
-	defaultSystemProxyTimeout   = 1500 * time.Millisecond
-	maxSystemProxyOutputBytes   = 64 << 10
-	maxSystemProxyExceptionsLen = 256
+	defaultSystemProxyCacheTTL    = 15 * time.Second
+	defaultSystemProxyTimeout     = 1500 * time.Millisecond
+	defaultDualStackFallbackDelay = 300 * time.Millisecond
+	maxSystemProxyOutputBytes     = 64 << 10
+	maxSystemProxyExceptionsLen   = 256
 )
 
 var (
@@ -48,7 +52,53 @@ var (
 	// errRelayProxyTarget reports a relay URL that is not eligible for proxy
 	// tunneling (non-wss, IP literal, or local/internal hostname).
 	errRelayProxyTarget = errors.New("relay target is not eligible for proxy routing")
+
+	// errSystemProxyOutputTooLarge reports an OS proxy probe output that
+	// exceeded maxSystemProxyOutputBytes at the pipe level.
+	errSystemProxyOutputTooLarge = errors.New("system proxy output exceeded maximum allowed size")
 )
+
+func readBoundedReader(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, errSystemProxyOutputTooLarge
+	}
+	out, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if int64(len(out)) > maxBytes {
+		return nil, errSystemProxyOutputTooLarge
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func readBoundedCommandOutput(cmd *exec.Cmd, maxBytes int64) ([]byte, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	out, readErr := readBoundedReader(stdout, maxBytes)
+	if errors.Is(readErr, errSystemProxyOutputTooLarge) {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, errSystemProxyOutputTooLarge
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	return out, nil
+}
 
 type systemProxyConfig struct {
 	proxyURL       *url.URL
@@ -548,16 +598,295 @@ func resolveRelayProxy(ctx context.Context, targetURL *url.URL, getenv func(stri
 }
 
 type relayDialOptions struct {
-	publicOnly   bool
-	spkiPins     []string
-	endpoint     string
-	ledger       *networkactivity.Ledger
-	kind         string
-	isAirGapped  func() bool
-	getenv       func(string) string
-	sysProxy     *systemProxyResolver
-	rootCAs      *x509.CertPool
-	directLookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	publicOnly    bool
+	spkiPins      []string
+	endpoint      string
+	ledger        *networkactivity.Ledger
+	kind          string
+	isAirGapped   func() bool
+	onAirGapped   func(func()) func()
+	getenv        func(string) string
+	sysProxy      *systemProxyResolver
+	rootCAs       *x509.CertPool
+	directLookup  func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	directDial    func(ctx context.Context, network, address string) (net.Conn, error)
+	fallbackDelay time.Duration
+}
+
+type airgapGuardedConn struct {
+	net.Conn
+	isAirGapped func() bool
+	ledger      *networkactivity.Ledger
+	kind        string
+	targetHost  string
+
+	tripped      atomic.Bool
+	closeOnce    sync.Once
+	unsubGlobal  func()
+	unsubGateway func()
+}
+
+func wrapConnWithAirgapGuard(
+	conn net.Conn,
+	isAirGapped func() bool,
+	onAirGapped func(func()) func(),
+	ledger *networkactivity.Ledger,
+	kind, targetHost string,
+) net.Conn {
+	g := &airgapGuardedConn{
+		Conn:        conn,
+		isAirGapped: isAirGapped,
+		ledger:      ledger,
+		kind:        kind,
+		targetHost:  targetHost,
+	}
+	g.unsubGlobal = airgap.OnChange(func(enabled bool) {
+		if enabled {
+			g.trip()
+		}
+	})
+	if onAirGapped != nil {
+		g.unsubGateway = onAirGapped(func() {
+			g.trip()
+		})
+	}
+	if g.isAirGapped() {
+		g.trip()
+	}
+	return g
+}
+
+func (g *airgapGuardedConn) NetConn() net.Conn { return g.Conn }
+
+func (g *airgapGuardedConn) trip() {
+	if g.tripped.CompareAndSwap(false, true) {
+		airgap.RecordBlocked(g.ledger, networkactivity.Scope{}, networkactivity.SourceRelay, g.kind, g.targetHost)
+		_ = g.Conn.SetDeadline(time.Now())
+		_ = g.Conn.Close()
+	}
+}
+
+func (g *airgapGuardedConn) Read(p []byte) (int, error) {
+	if g.tripped.Load() || g.isAirGapped() {
+		g.trip()
+		return 0, airgap.ErrBlocked
+	}
+	n, err := g.Conn.Read(p)
+	if err != nil && (g.tripped.Load() || g.isAirGapped()) {
+		g.trip()
+		return 0, airgap.ErrBlocked
+	}
+	return n, err
+}
+
+func (g *airgapGuardedConn) Write(p []byte) (int, error) {
+	if g.tripped.Load() || g.isAirGapped() {
+		g.trip()
+		return 0, airgap.ErrBlocked
+	}
+	n, err := g.Conn.Write(p)
+	if err != nil && (g.tripped.Load() || g.isAirGapped()) {
+		g.trip()
+		return 0, airgap.ErrBlocked
+	}
+	return n, err
+}
+
+func (g *airgapGuardedConn) Close() error {
+	var err error
+	g.closeOnce.Do(func() {
+		if g.unsubGlobal != nil {
+			g.unsubGlobal()
+		}
+		if g.unsubGateway != nil {
+			g.unsubGateway()
+		}
+		err = g.Conn.Close()
+	})
+	return err
+}
+
+// partitionAddressFamilies splits addrs into primaries (matching addrs[0]'s IP
+// family) and fallbacks (the opposite family), preserving the resolver's
+// address order within each family for RFC 6555 dual-stack fallback.
+func partitionAddressFamilies(addrs []netip.Addr) (primaries, fallbacks []netip.Addr) {
+	if len(addrs) == 0 {
+		return nil, nil
+	}
+	primaryIs4 := addrs[0].Is4()
+	for _, ip := range addrs {
+		if ip.Is4() == primaryIs4 {
+			primaries = append(primaries, ip)
+		} else {
+			fallbacks = append(fallbacks, ip)
+		}
+	}
+	return primaries, fallbacks
+}
+
+func partialDialDeadline(now, deadline time.Time, addrsRemaining int) time.Time {
+	if deadline.IsZero() || addrsRemaining <= 1 {
+		return deadline
+	}
+	remaining := deadline.Sub(now)
+	if remaining <= 0 {
+		return deadline
+	}
+	timeout := remaining / time.Duration(addrsRemaining)
+	const saneMinimum = 2 * time.Second
+	if timeout < saneMinimum {
+		if remaining < saneMinimum {
+			timeout = remaining
+		} else {
+			timeout = saneMinimum
+		}
+	}
+	return now.Add(timeout)
+}
+
+func dialSerialAddrs(
+	ctx context.Context,
+	network, port string,
+	addrs []netip.Addr,
+	dialSingle func(ctx context.Context, network, addr string) (net.Conn, error),
+) (net.Conn, error) {
+	var firstErr error
+	deadline, hasDeadline := ctx.Deadline()
+	for i, ip := range addrs {
+		if ctx.Err() != nil {
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, ctx.Err()
+		}
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if hasDeadline && len(addrs)-i > 1 {
+			partial := partialDialDeadline(time.Now(), deadline, len(addrs)-i)
+			if partial.Before(deadline) {
+				dialCtx, cancel = context.WithDeadline(ctx, partial)
+			}
+		}
+		conn, err := dialSingle(dialCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, errRelayAddress
+}
+
+// dialParallelHappyEyeballs implements RFC 6555 dual-stack fallback between
+// primaries and fallbacks: primaries start immediately, fallbacks start after
+// fallbackDelay (or immediately when primaries fail), the first healthy
+// connection wins, and losing attempts are cancelled and closed before return
+// so no goroutines or file descriptors leak.
+func dialParallelHappyEyeballs(
+	ctx context.Context,
+	network, port string,
+	primaries, fallbacks []netip.Addr,
+	fallbackDelay time.Duration,
+	dialSingle func(ctx context.Context, network, addr string) (net.Conn, error),
+) (net.Conn, error) {
+	if len(fallbacks) == 0 {
+		return dialSerialAddrs(ctx, network, port, primaries, dialSingle)
+	}
+	if fallbackDelay <= 0 {
+		fallbackDelay = defaultDualStackFallbackDelay
+	}
+
+	type dialResult struct {
+		conn    net.Conn
+		err     error
+		primary bool
+	}
+
+	primaryCtx, cancelPrimary := context.WithCancel(ctx)
+	fallbackCtx, cancelFallback := context.WithCancel(ctx)
+	primaryFailed := make(chan struct{})
+	var closePrimaryFailed sync.Once
+	results := make(chan dialResult, 2)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		conn, err := dialSerialAddrs(primaryCtx, network, port, primaries, dialSingle)
+		if err != nil {
+			closePrimaryFailed.Do(func() { close(primaryFailed) })
+		}
+		results <- dialResult{conn: conn, err: err, primary: true}
+	}()
+	go func() {
+		defer wg.Done()
+		timer := time.NewTimer(fallbackDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-primaryFailed:
+		case <-fallbackCtx.Done():
+			results <- dialResult{err: fallbackCtx.Err(), primary: false}
+			return
+		}
+		if fallbackCtx.Err() != nil {
+			results <- dialResult{err: fallbackCtx.Err(), primary: false}
+			return
+		}
+		conn, err := dialSerialAddrs(fallbackCtx, network, port, fallbacks, dialSingle)
+		results <- dialResult{conn: conn, err: err, primary: false}
+	}()
+
+	var (
+		primaryErr  error
+		fallbackErr error
+		winner      net.Conn
+	)
+	for received := 0; received < 2; received++ {
+		res := <-results
+		if res.err == nil && winner == nil {
+			winner = res.conn
+			if res.primary {
+				cancelFallback()
+			} else {
+				cancelPrimary()
+			}
+			break
+		}
+		if res.conn != nil {
+			_ = res.conn.Close()
+		}
+		if res.primary {
+			primaryErr = res.err
+		} else {
+			fallbackErr = res.err
+		}
+	}
+
+	cancelPrimary()
+	cancelFallback()
+	wg.Wait()
+	close(results)
+	for rem := range results {
+		if rem.conn != nil {
+			_ = rem.conn.Close()
+		}
+	}
+
+	if winner != nil {
+		return winner, nil
+	}
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return nil, fallbackErr
 }
 
 func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool) func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -569,8 +898,13 @@ func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool)
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupNetIP
 	}
+	fallbackDelay := opts.fallbackDelay
+	if fallbackDelay <= 0 {
+		fallbackDelay = defaultDualStackFallbackDelay
+	}
 	baseDialer := &net.Dialer{
-		Timeout: handshakeTimeout,
+		Timeout:       handshakeTimeout,
+		FallbackDelay: fallbackDelay,
 		Control: func(_, address string, _ syscall.RawConn) error {
 			if airgapBlocked() {
 				return airgap.ErrBlocked
@@ -578,6 +912,32 @@ func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool)
 			return checkRelayDialAddress(address, opts.publicOnly)
 		},
 	}
+	rawDial := baseDialer.DialContext
+	if opts.directDial != nil {
+		rawDial = opts.directDial
+	}
+	dialSingle := func(targetHost string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if airgapBlocked() {
+				airgap.RecordBlocked(opts.ledger, networkactivity.Scope{}, networkactivity.SourceRelay, kind, targetHost)
+				return nil, airgap.ErrBlocked
+			}
+			if checkErr := checkRelayDialAddress(addr, opts.publicOnly); checkErr != nil {
+				return nil, fmt.Errorf("dial %s %s: %w", network, addr, checkErr)
+			}
+			conn, err := rawDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			guarded := wrapConnWithAirgapGuard(conn, airgapBlocked, opts.onAirGapped, opts.ledger, kind, targetHost)
+			if airgapBlocked() {
+				_ = guarded.Close()
+				return nil, airgap.ErrBlocked
+			}
+			return guarded, nil
+		}
+	}
+
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -591,11 +951,13 @@ func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool)
 			return nil, errRelayAddress
 		}
 		normalized := netaddr.NormalizeHost(host)
+		single := dialSingle(normalized)
 		if ip, parseErr := netip.ParseAddr(normalized); parseErr == nil {
-			if checkErr := checkRelayDialAddress(net.JoinHostPort(ip.Unmap().String(), port), opts.publicOnly); checkErr != nil {
-				return nil, fmt.Errorf("dial %s %s: %w", network, net.JoinHostPort(ip.Unmap().String(), port), checkErr)
+			targetAddr := net.JoinHostPort(ip.Unmap().String(), port)
+			if checkErr := checkRelayDialAddress(targetAddr, opts.publicOnly); checkErr != nil {
+				return nil, fmt.Errorf("dial %s %s: %w", network, targetAddr, checkErr)
 			}
-			return baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return single(ctx, network, targetAddr)
 		}
 		if opts.publicOnly {
 			if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
@@ -636,15 +998,8 @@ func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool)
 			}
 			return nil, errRelayAddress
 		}
-		var lastErr error
-		for _, ip := range netaddr.PreferIPv4(allowed) {
-			conn, dialErr := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
+		primaries, fallbacks := partitionAddressFamilies(allowed)
+		return dialParallelHappyEyeballs(ctx, network, port, primaries, fallbacks, fallbackDelay, single)
 	}
 }
 
@@ -675,7 +1030,12 @@ func newProxiedRelayDialer(
 		if err != nil {
 			return nil, redactSecretsFromError(err, secrets)
 		}
-		return conn, nil
+		guarded := wrapConnWithAirgapGuard(conn, airgapBlocked, opts.onAirGapped, opts.ledger, kind, targetHost)
+		if airgapBlocked() {
+			_ = guarded.Close()
+			return nil, airgap.ErrBlocked
+		}
+		return guarded, nil
 	}
 
 	dialer := &websocket.Dialer{
