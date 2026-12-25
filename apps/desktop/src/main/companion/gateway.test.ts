@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { lingerHome } from "@linger/local-installation/home";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
+import type { Logger } from "../log.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
   buildUpstreamHeaders,
@@ -171,13 +172,18 @@ describe("CompanionGateway end-to-end", () => {
       }[];
       readonly dir?: string;
       readonly now?: () => number;
+      readonly monotonicNow?: () => number;
       readonly rotationGraceMs?: number;
+      readonly log?: Logger;
+      readonly documentRuntimeUrlOverride?: string;
+      readonly getLiveKitUpstreamUrl?: () => string | undefined;
     } = {},
   ) {
     const useTls = options.tls ?? true;
     const dir = options.dir ?? path.join(tempDirectory(), "companion");
     const hostId = ensureHostId(dir);
     const tlsMaterial = useTls ? ensureTlsMaterial(dir) : undefined;
+    const logger = options.log ?? silentLog;
 
     const teamhub = await startUpstreamServer(
       options.teamhubHandler ??
@@ -213,8 +219,9 @@ describe("CompanionGateway end-to-end", () => {
         tenantId: "tenant_1",
       }),
       onDeviceRevoked: (id) => gatewayRef.current?.revokeDeviceConnections(id),
-      log: silentLog,
+      log: logger,
       ...(options.now ? { now: options.now } : {}),
+      ...(options.monotonicNow ? { monotonicNow: options.monotonicNow } : {}),
       ...(options.rotationGraceMs !== undefined
         ? { rotationGraceMs: options.rotationGraceMs }
         : {}),
@@ -237,7 +244,11 @@ describe("CompanionGateway end-to-end", () => {
         allIps: ["127.0.0.1", "::1", "192.168.1.25", "100.64.0.9"],
       }),
       getTeamHubBaseUrl: () => teamhub.url,
-      getDocumentRuntimeUrl: () => docRuntime.url,
+      getDocumentRuntimeUrl: () =>
+        options.documentRuntimeUrlOverride ?? docRuntime.url,
+      ...(options.getLiveKitUpstreamUrl
+        ? { getLiveKitUpstreamUrl: options.getLiveKitUpstreamUrl }
+        : {}),
       getStatusSnapshot: () => ({
         computer_id: "comp_1",
         daemon_connection: "online",
@@ -278,7 +289,7 @@ describe("CompanionGateway end-to-end", () => {
       ...(options.workspaceRoots
         ? { getWorkspaceRoots: () => options.workspaceRoots! }
         : {}),
-      log: silentLog,
+      log: logger,
     });
     gatewayRef.current = gateway;
     const port = await gateway.start();
@@ -2568,10 +2579,13 @@ describe("CompanionGateway end-to-end", () => {
 
   it("prevents spurious 401s on concurrent in-flight SSE and HTTP requests across 40 token rotations", async () => {
     const sseResponses = new Set<ServerResponse>();
-    const openSse = (port: number, token: string) =>
+    let persistentUpstreamRes: ServerResponse | undefined;
+    const openSse = (port: number, token: string, query = "") =>
       new Promise<{
         readonly status: number;
         readonly firstChunk: string;
+        readonly nextChunk: () => Promise<string>;
+        readonly closed: Promise<void>;
         readonly close: () => void;
       }>((resolve, reject) => {
         const req = http.request(
@@ -2579,7 +2593,7 @@ describe("CompanionGateway end-to-end", () => {
             hostname: "127.0.0.1",
             port,
             method: "GET",
-            path: "/v0/events",
+            path: `/v0/events${query}`,
             headers: {
               accept: "text/event-stream",
               authorization: `Bearer ${token}`,
@@ -2588,6 +2602,11 @@ describe("CompanionGateway end-to-end", () => {
           },
           (res) => {
             const status = res.statusCode ?? 0;
+            const closed = new Promise<void>((resolveClose) => {
+              res.once("end", resolveClose);
+              res.once("close", resolveClose);
+              res.once("error", () => resolveClose());
+            });
             if (status !== 200) {
               const chunks: Buffer[] = [];
               res.on("data", (c: Buffer) => chunks.push(c));
@@ -2595,6 +2614,8 @@ describe("CompanionGateway end-to-end", () => {
                 resolve({
                   status,
                   firstChunk: Buffer.concat(chunks).toString("utf8"),
+                  nextChunk: () => Promise.resolve(""),
+                  closed,
                   close: () => req.destroy(),
                 }),
               );
@@ -2604,6 +2625,28 @@ describe("CompanionGateway end-to-end", () => {
               resolve({
                 status,
                 firstChunk: chunk.toString("utf8"),
+                nextChunk: () =>
+                  new Promise<string>((resolveNext, rejectNext) => {
+                    const onData = (c: Buffer) => {
+                      res.off("close", onClose);
+                      res.off("error", onErr);
+                      resolveNext(c.toString("utf8"));
+                    };
+                    const onClose = () => {
+                      res.off("data", onData);
+                      res.off("error", onErr);
+                      resolveNext("");
+                    };
+                    const onErr = (err: Error) => {
+                      res.off("data", onData);
+                      res.off("close", onClose);
+                      rejectNext(err);
+                    };
+                    res.once("data", onData);
+                    res.once("close", onClose);
+                    res.once("error", onErr);
+                  }),
+                closed,
                 close: () => {
                   res.destroy();
                   req.destroy();
@@ -2619,12 +2662,15 @@ describe("CompanionGateway end-to-end", () => {
     const h = await createHarness({
       tls: false,
       teamhubHandler: (req, res) => {
-        if (req.url === "/v0/events") {
+        if (req.url?.startsWith("/v0/events")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
             "cache-control": "no-cache",
           });
           res.write("event: ready\ndata: {}\n\n");
+          if (req.url === "/v0/events?stream=persistent") {
+            persistentUpstreamRes = res;
+          }
           sseResponses.add(res);
           res.on("close", () => sseResponses.delete(res));
           return;
@@ -2641,10 +2687,16 @@ describe("CompanionGateway end-to-end", () => {
     const paired = await pairOne(h);
     let currentToken = paired.token;
 
-    // An already-open SSE stream must stay alive across token rotation.
-    const persistentSse = await openSse(h.port, currentToken);
+    // An already-open SSE stream must stay alive and deliver events across all
+    // token rotations, then disconnect immediately when the device is revoked.
+    const persistentSse = await openSse(
+      h.port,
+      currentToken,
+      "?stream=persistent",
+    );
     expect(persistentSse.status).toBe(200);
     expect(persistentSse.firstChunk).toContain("event: ready");
+    expect(persistentUpstreamRes).toBeDefined();
 
     const iterations = 40;
     let spurious401Count = 0;
@@ -2714,6 +2766,28 @@ describe("CompanionGateway end-to-end", () => {
           1,
         );
       });
+
+      // Deliver a marked event on the original pre-rotation socket after all 40
+      // rotations to prove the original stream stayed open and functional.
+      const nextEventPromise = persistentSse.nextChunk();
+      persistentUpstreamRes!.write(
+        'event: ping\ndata: {"marker":"post-40-rotations-alive"}\n\n',
+      );
+      expect(await nextEventPromise).toContain("post-40-rotations-alive");
+
+      // Revoking the device disconnects that original pre-rotation SSE socket immediately.
+      const unpairRes = await requestRaw({
+        tls: false,
+        port: h.port,
+        method: "POST",
+        path: "/companion/v1/unpair",
+        headers: { authorization: `Bearer ${currentToken}` },
+      });
+      expect(unpairRes.status).toBe(200);
+      await persistentSse.closed;
+      expect(h.gateway.activeConnectionsForDevice(paired.device_id).sse).toBe(
+        0,
+      );
     } finally {
       persistentSse.close();
     }
@@ -2945,5 +3019,473 @@ describe("CompanionGateway end-to-end", () => {
     expect(await sseStatus(restarted.port, tokenA4)).toBe(401);
     expect(await sseStatus(restarted.port, devB.token)).toBe(401);
     expect(await sseStatus(restarted.port, tokenB2)).toBe(200);
+  });
+
+  it("rejects rotated-out tokens with 401 on control-plane routes, privileged writes, /v1/*, Herdr, LiveKit, and WS upgrades without reaching upstream delegates", async () => {
+    let teamhubMutatingHits = 0;
+    let herdrHttpHits = 0;
+    let herdrUpgradeHits = 0;
+    let docUpgradeHits = 0;
+    let livekitHttpHits = 0;
+    let livekitUpgradeHits = 0;
+
+    const livekitUpstream = await startUpstreamServer(
+      (_req, res) => {
+        livekitHttpHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+      (_req, socket) => {
+        livekitUpgradeHits += 1;
+        socket.end("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      },
+    );
+    cleanups.push(livekitUpstream.close);
+
+    const fakeHerdrBridge = {
+      running: () => true,
+      handleDelegatedHttpRequest: async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+      ) => {
+        herdrHttpHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+      handleDelegatedUpgrade: (_req: IncomingMessage, socket: net.Socket) => {
+        herdrUpgradeHits += 1;
+        socket.end("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      },
+    } as unknown as HerdrCoreLocalBridge;
+
+    const h = await createHarness({
+      tls: false,
+      getHerdrCoreBridge: () => fakeHerdrBridge,
+      getLiveKitUpstreamUrl: () => livekitUpstream.url,
+      workspaceRoots: [{ path: tempDirectory(), name: "repo" }],
+      teamhubHandler: (req, res) => {
+        if (req.method !== "GET" || req.url?.startsWith("/v1/")) {
+          teamhubMutatingHits += 1;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+      docUpgrade: (_req, socket) => {
+        docUpgradeHits += 1;
+        socket.end("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      },
+    });
+
+    const devA = await pairOne(h);
+    const devB = await pairOne(h);
+    const rot = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${devA.token}` },
+    });
+    expect(rot.status).toBe(200);
+    const oldToken = devA.token;
+    const newToken = (JSON.parse(rot.body) as { token: string }).token;
+
+    const rawUpgradeStatus = (upgradePath: string, token: string) =>
+      new Promise<number>((resolve, reject) => {
+        const socket = net.connect(h.port, "127.0.0.1", () => {
+          socket.write(
+            [
+              `GET ${upgradePath} HTTP/1.1`,
+              `Host: 127.0.0.1:${h.port}`,
+              "Connection: Upgrade",
+              "Upgrade: websocket",
+              "Sec-WebSocket-Version: 13",
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+              `Authorization: Bearer ${token}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        let buf = "";
+        socket.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const firstLine = buf.split("\r\n", 1)[0] ?? "";
+          const match = /^HTTP\/1\.1\s+(\d{3})/u.exec(firstLine);
+          if (match) {
+            socket.destroy();
+            resolve(Number(match[1]));
+          }
+        });
+        socket.on("error", reject);
+      });
+
+    const assertAllDisallowedRejected = async (): Promise<void> => {
+      const disallowedHttp: readonly {
+        readonly method: string;
+        readonly path: string;
+        readonly body?: string;
+      }[] = [
+        { method: "GET", path: "/companion/v1/status" },
+        { method: "GET", path: "/companion/v1/health" },
+        { method: "GET", path: "/companion/v1/devices" },
+        { method: "GET", path: "/companion/v1/workspaces" },
+        { method: "POST", path: "/companion/v1/token/rotate" },
+        { method: "POST", path: "/companion/v1/unpair" },
+        {
+          method: "POST",
+          path: `/companion/v1/devices/${devB.device_id}/revoke`,
+        },
+        { method: "POST", path: "/v0/rooms/room_1/messages", body: "{}" },
+        { method: "DELETE", path: "/v0/rooms/room_1" },
+        { method: "POST", path: "/v0/session" },
+        {
+          method: "POST",
+          path: "/v0/voice-sessions/vs_1/connection-credentials",
+          body: "{}",
+        },
+        {
+          method: "PUT",
+          path: "/v1/tenants/ten_1/restart-resume-settings",
+          body: "{}",
+        },
+        {
+          method: "GET",
+          path: "/v1/tenants/ten_1/restart-resume-settings",
+        },
+        { method: "GET", path: "/companion/v1/herdr-core/status" },
+        {
+          method: "POST",
+          path: "/companion/v1/herdr-core/actions",
+          body: "{}",
+        },
+        { method: "GET", path: "/companion/v1/livekit-rtc/rtc/validate" },
+      ];
+
+      for (const reqSpec of disallowedHttp) {
+        const res = await requestRaw({
+          tls: false,
+          port: h.port,
+          method: reqSpec.method,
+          path: reqSpec.path,
+          headers: {
+            authorization: `Bearer ${oldToken}`,
+            ...(reqSpec.body ? { "content-type": "application/json" } : {}),
+          },
+          ...(reqSpec.body ? { body: reqSpec.body } : {}),
+        });
+        expect(res.status, `${reqSpec.method} ${reqSpec.path}`).toBe(401);
+      }
+
+      expect(
+        await rawUpgradeStatus("/companion/v1/herdr-core/attach", oldToken),
+      ).toBe(401);
+      expect(
+        await rawUpgradeStatus("/companion/v1/livekit-rtc/rtc", oldToken),
+      ).toBe(401);
+      expect(
+        await rawUpgradeStatus("/document-collaboration/doc-1", oldToken),
+      ).toBe(401);
+    };
+
+    // Phase 1: immediately after rotation (before newToken has ever been used).
+    await assertAllDisallowedRejected();
+
+    // Read-only /v0/* GET still works during grace, and newToken works everywhere.
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/v0/me",
+          headers: { authorization: `Bearer ${oldToken}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/companion/v1/devices",
+          headers: { authorization: `Bearer ${newToken}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Phase 2: after newToken has been used, disallowed old-token operations remain 401.
+    await assertAllDisallowedRejected();
+
+    expect(teamhubMutatingHits).toBe(0);
+    expect(herdrHttpHits).toBe(0);
+    expect(herdrUpgradeHits).toBe(0);
+    expect(docUpgradeHits).toBe(0);
+    expect(livekitHttpHits).toBe(0);
+    expect(livekitUpgradeHits).toBe(0);
+  });
+
+  it("tracks delegated Herdr HTTP/SSE streams and terminates them immediately on unpair, single revoke, and revokeAll while isolating peer devices", async () => {
+    const activeStreams = new Map<string, ServerResponse>();
+    const fakeHerdrBridge = {
+      running: () => true,
+      handleDelegatedHttpRequest: async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        _subPath: string,
+        search: string,
+      ) => {
+        const streamKey = new URLSearchParams(search).get("id") ?? "default";
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        res.write(`event: ready\ndata: ${streamKey}\n\n`);
+        activeStreams.set(streamKey, res);
+        await new Promise<void>((resolve) => {
+          res.once("close", () => {
+            activeStreams.delete(streamKey);
+            resolve();
+          });
+          res.once("error", () => {
+            activeStreams.delete(streamKey);
+            resolve();
+          });
+        });
+      },
+      handleDelegatedUpgrade: vi.fn(),
+    } as unknown as HerdrCoreLocalBridge;
+
+    const openHerdrSse = (port: number, token: string, streamKey: string) =>
+      new Promise<{
+        readonly status: number;
+        readonly received: string[];
+        readonly closed: Promise<void>;
+        readonly close: () => void;
+      }>((resolve, reject) => {
+        const received: string[] = [];
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method: "GET",
+            path: `/companion/v1/herdr-core/events?id=${encodeURIComponent(streamKey)}`,
+            headers: {
+              accept: "text/event-stream",
+              authorization: `Bearer ${token}`,
+            },
+            agent: false,
+          },
+          (res) => {
+            const status = res.statusCode ?? 0;
+            const closed = new Promise<void>((resolveClose) => {
+              res.once("end", resolveClose);
+              res.once("close", resolveClose);
+              res.once("error", () => resolveClose());
+            });
+            let resolved = false;
+            res.on("data", (chunk: Buffer) => {
+              received.push(chunk.toString("utf8"));
+              if (!resolved) {
+                resolved = true;
+                resolve({
+                  status,
+                  received,
+                  closed,
+                  close: () => {
+                    res.destroy();
+                    req.destroy();
+                  },
+                });
+              }
+            });
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    const h = await createHarness({
+      tls: false,
+      getHerdrCoreBridge: () => fakeHerdrBridge,
+    });
+    cleanups.push(async () => {
+      for (const stream of activeStreams.values()) {
+        if (!stream.destroyed) stream.destroy();
+      }
+      activeStreams.clear();
+    });
+
+    // Path 1: self-unpair closes Device A's Herdr SSE stream immediately while Device B stays alive.
+    const devA = await pairOne(h);
+    const devB = await pairOne(h);
+    const streamA = await openHerdrSse(h.port, devA.token, "stream-a");
+    const streamB = await openHerdrSse(h.port, devB.token, "stream-b");
+    expect(streamA.status).toBe(200);
+    expect(streamB.status).toBe(200);
+    expect(h.gateway.activeConnectionsForDevice(devA.device_id).sse).toBe(1);
+    expect(h.gateway.activeConnectionsForDevice(devB.device_id).sse).toBe(1);
+
+    const unpairA = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/unpair",
+      headers: { authorization: `Bearer ${devA.token}` },
+    });
+    expect(unpairA.status).toBe(200);
+    await streamA.closed;
+    expect(h.gateway.activeConnectionsForDevice(devA.device_id).total).toBe(0);
+
+    // Emit post-removal events; Device A must never receive it while Device B does.
+    activeStreams.get("stream-a")?.write("event: leak\ndata: after-unpair\n\n");
+    activeStreams
+      .get("stream-b")
+      ?.write("event: ok\ndata: peer-still-alive\n\n");
+    await vi.waitFor(() => {
+      expect(streamB.received.join("")).toContain("peer-still-alive");
+    });
+    expect(streamA.received.join("")).not.toContain("after-unpair");
+
+    // Path 2: single peer revoke closes Device C's Herdr SSE stream immediately while Device B stays alive.
+    const devC = await pairOne(h);
+    const streamC = await openHerdrSse(h.port, devC.token, "stream-c");
+    expect(streamC.status).toBe(200);
+
+    const revokeC = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: `/companion/v1/devices/${devC.device_id}/revoke`,
+      headers: { authorization: `Bearer ${devB.token}` },
+    });
+    expect(revokeC.status).toBe(200);
+    await streamC.closed;
+    expect(h.gateway.activeConnectionsForDevice(devC.device_id).total).toBe(0);
+
+    activeStreams.get("stream-c")?.write("event: leak\ndata: after-revoke\n\n");
+    activeStreams
+      .get("stream-b")
+      ?.write("event: ok\ndata: peer-still-alive-2\n\n");
+    await vi.waitFor(() => {
+      expect(streamB.received.join("")).toContain("peer-still-alive-2");
+    });
+    expect(streamC.received.join("")).not.toContain("after-revoke");
+
+    // Path 3: revokeAllDevices closes BOTH remaining devices' Herdr SSE streams immediately.
+    const devD = await pairOne(h);
+    const streamD = await openHerdrSse(h.port, devD.token, "stream-d");
+    expect(streamD.status).toBe(200);
+
+    expect(h.pairing.revokeAllDevices()).toBe(2);
+    await Promise.all([streamB.closed, streamD.closed]);
+    expect(h.gateway.activeConnectionsCount()).toBe(0);
+
+    activeStreams
+      .get("stream-b")
+      ?.write("event: leak\ndata: after-revoke-all\n\n");
+    activeStreams
+      .get("stream-d")
+      ?.write("event: leak\ndata: after-revoke-all\n\n");
+    expect(streamB.received.join("")).not.toContain("after-revoke-all");
+    expect(streamD.received.join("")).not.toContain("after-revoke-all");
+
+    streamA.close();
+    streamB.close();
+    streamC.close();
+    streamD.close();
+  });
+
+  it("sanitizes query secrets and error details in WebSocket upgrade exception logs", async () => {
+    const capturedLogs: {
+      readonly level: string;
+      readonly event: string;
+      readonly fields: Record<string, unknown>;
+    }[] = [];
+    const capturingLog: Logger = {
+      info: (event, fields = {}) =>
+        capturedLogs.push({ level: "info", event, fields }),
+      warn: (event, fields = {}) =>
+        capturedLogs.push({ level: "warn", event, fields }),
+      error: (event, fields = {}) =>
+        capturedLogs.push({ level: "error", event, fields }),
+    };
+
+    // 1. Trigger #handleUpgrade catch path via an invalid documentRuntimeUrl.
+    const hBadUrl = await createHarness({
+      tls: false,
+      log: capturingLog,
+      documentRuntimeUrlOverride:
+        "://invalid-doc-runtime?token=dummy-secret-tok",
+    });
+    const paired1 = await pairOne(hBadUrl);
+
+    const sendUpgrade = (port: number, upgradeUrl: string, token: string) =>
+      new Promise<string>((resolve, reject) => {
+        const socket = net.connect(port, "127.0.0.1", () => {
+          socket.write(
+            [
+              `GET ${upgradeUrl} HTTP/1.1`,
+              `Host: 127.0.0.1:${port}`,
+              "Connection: Upgrade",
+              "Upgrade: websocket",
+              "Sec-WebSocket-Version: 13",
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+              `Authorization: Bearer ${token}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        let raw = "";
+        socket.on("data", (chunk: Buffer) => {
+          raw += chunk.toString("utf8");
+        });
+        socket.once("close", () => resolve(raw));
+        socket.once("error", reject);
+      });
+
+    const badUrlResp = await sendUpgrade(
+      hBadUrl.port,
+      "/document-collaboration/doc-1?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+      paired1.token,
+    );
+    expect(badUrlResp).toContain("400 Bad Request");
+
+    // 2. Trigger upstream WS proxy error log path against a closed port.
+    const closedServer = net.createServer();
+    const closedPort = await new Promise<number>((resolve) => {
+      closedServer.listen(0, "127.0.0.1", () => {
+        const port = (closedServer.address() as AddressInfo).port;
+        closedServer.close(() => resolve(port));
+      });
+    });
+    const hProxyErr = await createHarness({
+      tls: false,
+      log: capturingLog,
+      documentRuntimeUrlOverride: `http://127.0.0.1:${closedPort}`,
+    });
+    const paired2 = await pairOne(hProxyErr);
+    const proxyErrResp = await sendUpgrade(
+      hProxyErr.port,
+      "/document-collaboration/doc-2?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+      paired2.token,
+    );
+    expect(proxyErrResp).toContain("502 Bad Gateway");
+
+    const upgradeErrEntry = capturedLogs.find(
+      (entry) => entry.event === "companion.ws_upgrade_error",
+    );
+    const proxyErrEntry = capturedLogs.find(
+      (entry) => entry.event === "companion.ws_proxy_error",
+    );
+    expect(upgradeErrEntry).toBeDefined();
+    expect(upgradeErrEntry?.fields.path).toBe("/document-collaboration/doc-1");
+    expect(typeof upgradeErrEntry?.fields.error_code).toBe("string");
+    expect(proxyErrEntry).toBeDefined();
+    expect(proxyErrEntry?.fields.path).toBe("/document-collaboration/doc-2");
+    expect(typeof proxyErrEntry?.fields.error_code).toBe("string");
+
+    const serializedLogs = JSON.stringify(capturedLogs);
+    expect(serializedLogs).not.toContain("dummy-secret-tok");
+    expect(serializedLogs).not.toContain("dummy-rtc-tok");
   });
 });

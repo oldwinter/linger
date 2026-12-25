@@ -101,7 +101,8 @@ export interface AuthenticateTokenOptions {
 
 interface RotationGraceEntry {
   readonly token_hash: string;
-  readonly expires_at: number;
+  readonly expires_at_wall_ms: number;
+  readonly expires_at_monotonic_ms: number;
 }
 
 export interface PairingManagerOptions {
@@ -116,6 +117,7 @@ export interface PairingManagerOptions {
   readonly onChanged?: () => void;
   readonly log?: Logger;
   readonly now?: () => number;
+  readonly monotonicNow?: () => number;
   readonly pairingTtlMs?: number;
   readonly maxAttempts?: number;
   readonly touchFlushMs?: number;
@@ -287,6 +289,7 @@ export class PairingManager {
   readonly #hostId: string;
   readonly #options: PairingManagerOptions;
   readonly #now: () => number;
+  readonly #monotonicNow: () => number;
   readonly #pairingTtlMs: number;
   readonly #maxAttempts: number;
   readonly #touchFlushMs: number;
@@ -308,12 +311,17 @@ export class PairingManager {
     this.#directory = options.directory;
     this.#hostId = options.hostId;
     this.#now = options.now ?? (() => Date.now());
+    this.#monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.#pairingTtlMs = options.pairingTtlMs ?? PAIRING_TTL_MS;
     this.#maxAttempts = options.maxAttempts ?? MAX_PAIRING_ATTEMPTS;
     this.#touchFlushMs = options.touchFlushMs ?? DEFAULT_TOUCH_FLUSH_MS;
     const rawGraceMs = options.rotationGraceMs ?? TOKEN_ROTATION_GRACE_MS;
+    // Cap grace TTL at TOKEN_ROTATION_GRACE_MS so misconfigured options cannot
+    // extend previous-token acceptance beyond the security ceiling.
     this.#rotationGraceMs =
-      Number.isFinite(rawGraceMs) && rawGraceMs > 0 ? rawGraceMs : 0;
+      Number.isFinite(rawGraceMs) && rawGraceMs > 0
+        ? Math.min(rawGraceMs, TOKEN_ROTATION_GRACE_MS)
+        : 0;
     this.#loadFromDisk();
   }
 
@@ -582,7 +590,9 @@ export class PairingManager {
     if (!rawToken.startsWith(TOKEN_PREFIX) || rawToken.length < 20) {
       return undefined;
     }
-    const allowGrace = options?.allowGrace ?? true;
+    // Fail-closed default: require the current active token unless the caller
+    // explicitly opts in for safe read-only rotation handoff.
+    const allowGrace = options?.allowGrace ?? false;
     const candidateHash = createHash("sha256")
       .update(rawToken, "utf8")
       .digest();
@@ -596,14 +606,21 @@ export class PairingManager {
         matched = device;
       }
     }
-    const now = this.#now();
+    const nowWall = this.#now();
+    const nowMono = this.#monotonicNow();
+    // Enforce both wall-clock and monotonic deadlines so backward clock steps
+    // cannot extend grace and forward wall jumps (suspend/wake) expire it.
     // Grace entries intentionally remain valid for their bounded TTL even
     // after the new token is used, because a request carrying the new token on
     // a warm keep-alive socket can arrive ahead of an already-dispatched SSE
-    // or HTTP request carrying the previous token on a separate socket.
+    // or HTTP read carrying the previous token on a separate socket.
     for (const [deviceId, grace] of this.#rotationGrace.entries()) {
       const device = this.#devices.get(deviceId);
-      if (!device || now >= grace.expires_at) {
+      if (
+        !device ||
+        nowWall >= grace.expires_at_wall_ms ||
+        nowMono >= grace.expires_at_monotonic_ms
+      ) {
         this.#rotationGrace.delete(deviceId);
         continue;
       }
@@ -648,26 +665,35 @@ export class PairingManager {
       this.#rotationGrace.delete(deviceId);
       return undefined;
     }
-    const now = this.#now();
+    const nowWall = this.#now();
+    const nowMono = this.#monotonicNow();
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const updated: PairedDeviceRecord = {
       ...existing,
       token_hash: hashToken(token),
-      last_seen_at: new Date(now).toISOString(),
+      last_seen_at: new Date(nowWall).toISOString(),
     };
+    // Persist the staged device list durably before publishing the new active
+    // hash and grace slot to memory so disk write failures leave memory aligned
+    // with the still-persisted active token.
+    const nextDevices = [...this.#devices.values()].map((device) =>
+      device.device_id === deviceId ? updated : device,
+    );
+    this.#persistDevices(nextDevices);
+
     this.#devices.set(deviceId, updated);
     // Keep at most one previous token hash per device so a subsequent rotation
     // immediately invalidates the T-2 token.
     if (this.#rotationGraceMs > 0) {
       this.#rotationGrace.set(deviceId, {
         token_hash: existing.token_hash,
-        expires_at: now + this.#rotationGraceMs,
+        expires_at_wall_ms: nowWall + this.#rotationGraceMs,
+        expires_at_monotonic_ms: nowMono + this.#rotationGraceMs,
       });
     } else {
       this.#rotationGrace.delete(deviceId);
     }
     this.#touchDirty = false;
-    this.#persistDevices();
     this.#options.log?.info("companion.token_rotated", {
       device_id: deviceId,
       grace_ttl_ms: this.#rotationGraceMs,
@@ -698,9 +724,22 @@ export class PairingManager {
     this.#sessions.delete(deviceId);
     if (!existed && !session) return false;
 
-    this.#touchDirty = false;
-    this.#persistDevices();
-    this.#persistSessions();
+    // Persist removal best-effort for both files, always run live teardown
+    // so active connections fail closed immediately, then rethrow any I/O
+    // failure so callers never report durable revocation success on stale disk.
+    let persistError: Error | undefined;
+    try {
+      this.#touchDirty = false;
+      this.#persistDevices();
+    } catch (error) {
+      persistError = error instanceof Error ? error : new Error(String(error));
+    }
+    try {
+      this.#persistSessions();
+    } catch (error) {
+      persistError ??=
+        error instanceof Error ? error : new Error(String(error));
+    }
 
     this.#options.onDeviceRevoked?.(deviceId);
 
@@ -719,20 +758,41 @@ export class PairingManager {
         });
     }
 
+    this.#options.onChanged?.();
+
+    if (persistError !== undefined) {
+      this.#options.log?.warn("companion.device_revoke_persist_failed", {
+        device_id: deviceId,
+        error_code: persistError.name,
+      });
+      throw persistError;
+    }
+
     this.#options.log?.info("companion.device_revoked", {
       device_id: deviceId,
     });
-    this.#options.onChanged?.();
     return true;
   }
 
   revokeAllDevices(): number {
     const ids = [...this.#devices.keys()];
+    let firstError: Error | undefined;
+    let revokedCount = 0;
     for (const id of ids) {
-      this.revokeDevice(id);
+      try {
+        if (this.revokeDevice(id)) {
+          revokedCount += 1;
+        }
+      } catch (error) {
+        firstError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
     }
     this.#rotationGrace.clear();
-    return ids.length;
+    if (firstError !== undefined) {
+      throw firstError;
+    }
+    return revokedCount;
   }
 
   flush(): void {
@@ -808,9 +868,11 @@ export class PairingManager {
     }
   }
 
-  #persistDevices(): void {
+  #persistDevices(
+    devices: Iterable<PairedDeviceRecord> = this.#devices.values(),
+  ): void {
     writeAtomicPrivateJson(path.join(this.#directory, DEVICES_FILE), {
-      devices: [...this.#devices.values()],
+      devices: [...devices],
     });
   }
 
