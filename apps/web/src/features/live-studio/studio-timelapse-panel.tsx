@@ -446,8 +446,9 @@ export function StudioTimelapsePanel({
   };
 
   const runExport = async (kind: ExportKind) => {
-    if (!effectiveData || exportingKind) return;
-    exportAbortRef.current?.abort();
+    if (!effectiveData || exportingKind || exportAbortRef.current !== null) {
+      return;
+    }
     const controller = new AbortController();
     exportAbortRef.current = controller;
 
@@ -463,10 +464,16 @@ export function StudioTimelapsePanel({
         avatarImages: avatarImages.size > 0 ? avatarImages : undefined,
         data: effectiveData,
         labels: canvasLabels,
-        onProgress: (percent: number) => setExportPercent(percent),
+        onProgress: (percent: number) => {
+          if (exportAbortRef.current === controller) {
+            setExportPercent(percent);
+          }
+        },
         onStageProgress: (stage: TimelapseExportStage, percent: number) => {
-          setExportStage(stage);
-          setExportPercent(percent);
+          if (exportAbortRef.current === controller) {
+            setExportStage(stage);
+            setExportPercent(percent);
+          }
         },
         palette,
         redact,
@@ -475,14 +482,29 @@ export function StudioTimelapsePanel({
 
       if (kind === "gif") {
         const blob = await exporter.exportTimelapseGif(exportOptions);
+        if (
+          exportAbortRef.current !== controller ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         exporter.triggerBlobDownload(blob, "lingerx-overnight-timelapse.gif");
         setExportMessage({ text: t(m.exportSuccessGif), tone: "success" });
       } else {
         const blob = await exporter.exportTimelapseWebm(exportOptions);
+        if (
+          exportAbortRef.current !== controller ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         exporter.triggerBlobDownload(blob, "lingerx-overnight-timelapse.webm");
         setExportMessage({ text: t(m.exportSuccessVideo), tone: "success" });
       }
     } catch (error) {
+      if (exportAbortRef.current !== controller) {
+        return;
+      }
       if (error instanceof DOMException && error.name === "AbortError") {
         setExportMessage(null);
       } else if (
@@ -499,10 +521,10 @@ export function StudioTimelapsePanel({
     } finally {
       if (exportAbortRef.current === controller) {
         exportAbortRef.current = null;
+        setExportingKind(null);
+        setExportPercent(0);
+        setExportStage("frames");
       }
-      setExportingKind(null);
-      setExportPercent(0);
-      setExportStage("frames");
     }
   };
 

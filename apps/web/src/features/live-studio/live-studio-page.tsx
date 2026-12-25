@@ -292,7 +292,11 @@ export function LiveStudioPage() {
             {selectedAgent ? (
               <StudioApprovalDrawer
                 agent={selectedAgent}
-                onClose={() => setSelectedActorId(null)}
+                onClose={() =>
+                  setSelectedActorId((current) =>
+                    current === selectedAgent.actor_id ? null : current,
+                  )
+                }
                 onDecisionResolved={(agentName) =>
                   setResolvedNotice(
                     t(m.drawerDecisionResolved, { name: agentName }),

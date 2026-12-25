@@ -77,10 +77,28 @@ function clampPercent(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function truncateMicroLabel(text: string, maxChars = 10): string {
+/**
+ * Unicode code-point-safe O(n) truncation so non-BMP Emoji surrogate pairs
+ * are never split into lone surrogates.
+ */
+export function truncateMicroLabel(text: string, maxChars = 10): string {
   const trimmed = text.trim();
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, maxChars - 1)}…`;
+  if (maxChars <= 0 || !trimmed) return "";
+  const keep = Math.max(1, maxChars - 1);
+  let out = "";
+  let keptPrefix = "";
+  let count = 0;
+  for (const ch of trimmed) {
+    if (count < keep) {
+      keptPrefix += ch;
+    }
+    count += 1;
+    if (count > maxChars) {
+      return `${keptPrefix}…`;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function resolvePerimeterEndpoints(
@@ -535,7 +553,9 @@ export function StudioHandoffOverlay({
         })}
       </svg>
 
-      {/* Accessible native <button> midpoint hotspots (>= 36x36px) & X-Ray micro-tags */}
+      {/* Accessible native <button> midpoint hotspots (>= 36x36px) & X-Ray micro-tags,
+          each paired with its Living Flight Pill inside a shared focus container so
+          Tabbing or clicking into "Open Room" keeps the pill mounted on every lane. */}
       {resolvedLanes.map((lane) => {
         const isLive = lane.edge.kind === "recent_handoff";
         const isPinned = activeLaneIndex === lane.edgeIndex;
@@ -546,6 +566,7 @@ export function StudioHandoffOverlay({
           (effectiveLaneIndex !== null && !isSelected);
         const isLowKeyProtocol =
           !isLive && laneMode === "smart" && !isConnected && !isSelected;
+        const showFlightPill = activeLane?.edgeIndex === lane.edgeIndex;
 
         const leftPct = clampPercent(
           (lane.handlePoint.x / safeWidth) * 100,
@@ -563,16 +584,12 @@ export function StudioHandoffOverlay({
         });
 
         return (
-          <button
-            aria-expanded={isSelected}
-            aria-label={ariaLabel}
-            className="live-studio-lane-midpoint-btn"
-            data-dimmed={isDimmed ? "true" : "false"}
-            data-testid={`handoff-lane-btn-${lane.edgeIndex}`}
+          <div
+            data-handoff-lane-group={lane.edgeIndex}
             key={`mid-${lane.edgeIndex}`}
             onBlur={(event) => {
-              const next = event.relatedTarget as HTMLElement | null;
-              if (next?.closest(`[data-flight-pill-for="${lane.edgeIndex}"]`)) {
+              const next = event.relatedTarget as Node | null;
+              if (next && event.currentTarget.contains(next)) {
                 return;
               }
               setHoveredLaneIndex((prev) =>
@@ -582,125 +599,136 @@ export function StudioHandoffOverlay({
                 onActiveLaneChange(null);
               }
             }}
-            onClick={(event) => {
-              event.stopPropagation();
-              setHoveredLaneIndex(null);
-              onActiveLaneChange(isPinned ? null : lane.edgeIndex);
-            }}
-            onFocus={() => setHoveredLaneIndex(lane.edgeIndex)}
-            onMouseEnter={() => setHoveredLaneIndex(lane.edgeIndex)}
-            onMouseLeave={() =>
-              setHoveredLaneIndex((prev) =>
-                prev === lane.edgeIndex ? null : prev,
-              )
-            }
-            style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-            type="button"
           >
-            {laneMode === "xray" && !isSelected ? (
-              <span
-                className="live-studio-xray-tag"
-                data-testid={`handoff-xray-tag-${lane.edgeIndex}`}
-              >
-                {truncateMicroLabel(lane.fromName, 5)} →{" "}
-                {truncateMicroLabel(lane.toName, 5)}
-              </span>
-            ) : (
-              <>
+            <button
+              aria-expanded={isSelected}
+              aria-label={ariaLabel}
+              className="live-studio-lane-midpoint-btn"
+              data-dimmed={isDimmed ? "true" : "false"}
+              data-testid={`handoff-lane-btn-${lane.edgeIndex}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setHoveredLaneIndex(null);
+                onActiveLaneChange(isPinned ? null : lane.edgeIndex);
+              }}
+              onFocus={() => setHoveredLaneIndex(lane.edgeIndex)}
+              onMouseEnter={() => setHoveredLaneIndex(lane.edgeIndex)}
+              onMouseLeave={() =>
+                setHoveredLaneIndex((prev) =>
+                  prev === lane.edgeIndex ? null : prev,
+                )
+              }
+              style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+              type="button"
+            >
+              {laneMode === "xray" && !isSelected ? (
                 <span
-                  aria-hidden="true"
-                  className="live-studio-lane-midpoint-dot"
-                  data-active={isSelected || isConnected ? "true" : "false"}
-                  data-kind={lane.edge.kind}
-                  data-quiet={isLowKeyProtocol || isDimmed ? "true" : "false"}
-                />
-                <span aria-hidden="true" className="sr-only">
-                  {ariaLabel}
-                </span>
-              </>
-            )}
-          </button>
-        );
-      })}
-
-      {/* Native-themed Living Flight Pill: expands for the active hovered/focused/pinned lane */}
-      {activeLane ? (
-        <div
-          aria-label={t(m.handoffFlightPillRoute, {
-            from: activeLane.fromName,
-            to: activeLane.toName,
-          })}
-          className="live-studio-flight-pill"
-          data-flight-pill-for={activeLane.edgeIndex}
-          data-placement={
-            activeLane.handlePoint.y < Math.min(165, safeHeight * 0.34)
-              ? "below"
-              : "above"
-          }
-          data-testid="handoff-flight-pill"
-          onMouseEnter={() => setHoveredLaneIndex(activeLane.edgeIndex)}
-          onMouseLeave={() => {
-            setHoveredLaneIndex(null);
-          }}
-          role="dialog"
-          style={{
-            left: `${clampPercent((activeLane.handlePoint.x / safeWidth) * 100, 16, 84)}%`,
-            top: `${clampPercent((activeLane.handlePoint.y / safeHeight) * 100, 4, 90)}%`,
-          }}
-        >
-          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-app-ink">
-            <span className="truncate">
-              {t(m.handoffFlightPillRoute, {
-                from: activeLane.fromName,
-                to: activeLane.toName,
-              })}
-            </span>
-            <span className="live-studio-flight-pill-badge shrink-0 text-2xs font-medium">
-              {redact
-                ? t(m.canvasRedactedBadge)
-                : activeLane.edge.kind === "recent_handoff"
-                  ? t(m.handoffKindLive)
-                  : t(m.handoffKindProtocol)}
-            </span>
-          </div>
-          <p className="live-studio-flight-pill-sub mt-1 text-xs leading-snug">
-            {formatPrivacySafeHandoffLabel(activeLane.edge, {
-              liveFallback: t(m.handoffKindLive),
-              protocolFallback: t(m.handoffKindProtocol),
-              redact,
-            })}
-          </p>
-          <div className="mt-1.5 flex items-center justify-between gap-2">
-            {(() => {
-              const rel = formatHandoffRelativeTime(
-                activeLane.edge.occurred_at,
-                nowMs,
-                {
-                  hoursAgo: (count) => t(m.handoffHoursAgo, { count }),
-                  justNow: t(m.handoffJustNow),
-                  minutesAgo: (count) => t(m.handoffMinutesAgo, { count }),
-                },
-              );
-              return rel ? (
-                <span className="live-studio-flight-pill-sub text-2xs tabular-nums">
-                  {rel}
+                  className="live-studio-xray-tag"
+                  data-testid={`handoff-xray-tag-${lane.edgeIndex}`}
+                >
+                  {truncateMicroLabel(lane.fromName, 5)} →{" "}
+                  {truncateMicroLabel(lane.toName, 5)}
                 </span>
               ) : (
-                <span />
-              );
-            })()}
-            {activeLane.edge.room_id && tenantId ? (
-              <Link
-                className="live-studio-flight-pill-link"
-                data-testid="handoff-flight-pill-room-link"
-                to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(activeLane.edge.room_id)}/chat`}
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="live-studio-lane-midpoint-dot"
+                    data-active={isSelected || isConnected ? "true" : "false"}
+                    data-kind={lane.edge.kind}
+                    data-quiet={isLowKeyProtocol || isDimmed ? "true" : "false"}
+                  />
+                  <span aria-hidden="true" className="sr-only">
+                    {ariaLabel}
+                  </span>
+                </>
+              )}
+            </button>
+
+            {showFlightPill ? (
+              <div
+                aria-label={t(m.handoffFlightPillRoute, {
+                  from: lane.fromName,
+                  to: lane.toName,
+                })}
+                className="live-studio-flight-pill"
+                data-flight-pill-for={lane.edgeIndex}
+                data-placement={
+                  lane.handlePoint.y < Math.min(165, safeHeight * 0.34)
+                    ? "below"
+                    : "above"
+                }
+                data-testid="handoff-flight-pill"
+                onMouseEnter={() => setHoveredLaneIndex(lane.edgeIndex)}
+                onMouseLeave={() => {
+                  setHoveredLaneIndex((prev) =>
+                    prev === lane.edgeIndex ? null : prev,
+                  );
+                }}
+                role="dialog"
+                style={{
+                  left: `${clampPercent((lane.handlePoint.x / safeWidth) * 100, 16, 84)}%`,
+                  top: `${clampPercent((lane.handlePoint.y / safeHeight) * 100, 4, 90)}%`,
+                }}
+                tabIndex={-1}
               >
-                {t(m.handoffFlightOpenRoom)}
-              </Link>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-app-ink">
+                  <span className="truncate">
+                    {t(m.handoffFlightPillRoute, {
+                      from: lane.fromName,
+                      to: lane.toName,
+                    })}
+                  </span>
+                  <span className="live-studio-flight-pill-badge shrink-0 text-2xs font-medium">
+                    {redact
+                      ? t(m.canvasRedactedBadge)
+                      : lane.edge.kind === "recent_handoff"
+                        ? t(m.handoffKindLive)
+                        : t(m.handoffKindProtocol)}
+                  </span>
+                </div>
+                <p className="live-studio-flight-pill-sub mt-1 text-xs leading-snug">
+                  {formatPrivacySafeHandoffLabel(lane.edge, {
+                    liveFallback: t(m.handoffKindLive),
+                    protocolFallback: t(m.handoffKindProtocol),
+                    redact,
+                  })}
+                </p>
+                <div className="mt-1.5 flex items-center justify-between gap-2">
+                  {(() => {
+                    const rel = formatHandoffRelativeTime(
+                      lane.edge.occurred_at,
+                      nowMs,
+                      {
+                        hoursAgo: (count) => t(m.handoffHoursAgo, { count }),
+                        justNow: t(m.handoffJustNow),
+                        minutesAgo: (count) =>
+                          t(m.handoffMinutesAgo, { count }),
+                      },
+                    );
+                    return rel ? (
+                      <span className="live-studio-flight-pill-sub text-2xs tabular-nums">
+                        {rel}
+                      </span>
+                    ) : (
+                      <span />
+                    );
+                  })()}
+                  {lane.edge.room_id && tenantId ? (
+                    <Link
+                      className="live-studio-flight-pill-link"
+                      data-testid="handoff-flight-pill-room-link"
+                      to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(lane.edge.room_id)}/chat`}
+                    >
+                      {t(m.handoffFlightOpenRoom)}
+                    </Link>
+                  ) : null}
+                </div>
+              </div>
             ) : null}
           </div>
-        </div>
-      ) : null}
+        );
+      })}
     </>
   );
 }

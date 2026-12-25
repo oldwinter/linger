@@ -526,6 +526,23 @@ export function selectOpenKitchenSession(
   return null;
 }
 
+/**
+ * Returns true when an Open Kitchen session belongs to a different Room than
+ * the Room currently rendering the dock (i.e. a borrowed cross-room urgent
+ * session surfaced for takeover visibility).
+ */
+export function isBorrowedCrossRoomSession(
+  session: Pick<OpenKitchenSessionView, "roomId"> | null | undefined,
+  currentRoomId?: string,
+): boolean {
+  return Boolean(
+    session &&
+    currentRoomId &&
+    session.roomId &&
+    session.roomId !== currentRoomId,
+  );
+}
+
 async function runSessionMutation(
   fn: (bridge: OpenKitchenBridgeApi) => Promise<OpenKitchenActionResult>,
 ): Promise<OpenKitchenActionResult> {

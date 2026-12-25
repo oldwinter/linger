@@ -297,6 +297,7 @@ export async function exportTimelapseWebm(
   };
 
   const recorderState: { error: Error | null } = { error: null };
+  let abortListener: (() => void) | null = null;
   const stopped = new Promise<Blob>((resolve, reject) => {
     recorder.onerror = () => {
       const error = new Error("MediaRecorder failed while recording WebM.");
@@ -304,12 +305,23 @@ export async function exportTimelapseWebm(
       reject(error);
     };
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+    if (signal) {
+      abortListener = () => {
+        reject(new DOMException("Export canceled", "AbortError"));
+      };
+      if (signal.aborted) {
+        abortListener();
+      } else {
+        signal.addEventListener("abort", abortListener, { once: true });
+      }
+    }
   });
   stopped.catch(() => {});
 
   recorder.start(250);
   const startedAtMs = now();
 
+  let blob: Blob;
   try {
     for (let index = 0; index < WEBM_FRAME_COUNT; index += 1) {
       throwIfAborted(signal);
@@ -338,18 +350,35 @@ export async function exportTimelapseWebm(
       const waitMs = Math.max(0, targetElapsedMs - (now() - startedAtMs));
       await wait(waitMs);
     }
-  } catch (error) {
+
+    throwIfAborted(signal);
     if (recorder.state !== "inactive") {
       recorder.stop();
     }
+    blob = await stopped;
+    throwIfAborted(signal);
+  } catch (error) {
+    try {
+      if (recorder.state !== "inactive") {
+        recorder.stop();
+      }
+    } catch {
+      // Ignore cleanup stop errors so AbortError is never masked.
+    }
     for (const track of stream.getTracks()) track.stop();
+    if (signal?.aborted) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      throw new DOMException("Export canceled", "AbortError");
+    }
     throw error;
+  } finally {
+    if (signal && abortListener) {
+      signal.removeEventListener("abort", abortListener);
+    }
   }
 
-  if (recorder.state !== "inactive") {
-    recorder.stop();
-  }
-  const blob = await stopped;
   for (const track of stream.getTracks()) track.stop();
   onProgress?.(100);
   onStageProgress?.("frames", 100);
