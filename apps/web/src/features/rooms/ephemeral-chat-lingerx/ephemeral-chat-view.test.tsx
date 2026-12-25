@@ -116,9 +116,8 @@ it.each([true, false])(
     server.on("POST", path, post);
     open();
     await screen.findByText(/using a local model/);
-    fireEvent.change(screen.getByRole("combobox"), {
-      target: { value: "remote" },
-    });
+    fireEvent.click(screen.getByRole("combobox"));
+    fireEvent.click(await screen.findByRole("option", { name: /Remote/ }));
     expect(
       screen.getByText(
         offline ? /blocks cloud models/ : /selected cloud model provider/,

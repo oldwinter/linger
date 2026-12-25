@@ -11,6 +11,7 @@ import remarkGfm from "remark-gfm";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { isLocalClient } from "@/features/teamhub/network-observation";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -199,7 +200,12 @@ function TemporaryChat({
           <Icon icon={Shield01Icon} size={18} />
           {t(m.title)}
         </h1>
-        <Button tone="ghost" size="compact" onClick={onClear}>
+        <Button
+          tone="ghost"
+          size="compact"
+          onClick={onClear}
+          data-voice-risk="never"
+        >
           <Icon icon={Delete02Icon} size={15} />
           {t(m.clear)}
         </Button>
@@ -290,7 +296,7 @@ function TemporaryChat({
         <div className="rounded-2xl border border-app-border bg-card p-3 shadow-sm focus-within:border-app-border-strong">
           <textarea
             ref={input}
-            className="block w-full resize-none bg-transparent px-1 text-[15px] leading-6 outline-none placeholder:text-app-subtle"
+            className="block w-full resize-none bg-transparent px-1 text-[15px] leading-6 outline-none placeholder:text-app-placeholder"
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
@@ -315,25 +321,26 @@ function TemporaryChat({
             }}
           />
           <div className="mt-2 flex items-center justify-between gap-3">
-            <select
+            <Select
               aria-label={t(m.model)}
               value={model?.id ?? ""}
               disabled={locked || !model}
-              onChange={(event) => setSelected(event.target.value)}
-              className="min-w-0 max-w-[75%] truncate rounded-lg border border-app-border bg-card px-2 py-2 text-xs text-app-ink"
+              onValueChange={setSelected}
+              className="max-w-[75%] text-xs"
             >
               {models?.map((option) => (
-                <option key={option.id} value={option.id}>
+                <SelectItem key={option.id} value={option.id}>
                   {t(option.local ? m.localModel : m.cloudModel, {
                     name: option.label,
                   })}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
             <Button
               size="icon"
               tone="primary"
               disabled={!canSend}
+              data-voice-risk="never"
               onClick={() => void send()}
               aria-label={t(m.send)}
             >
