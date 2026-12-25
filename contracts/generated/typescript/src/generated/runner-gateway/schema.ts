@@ -392,6 +392,7 @@ export const runnerGatewayEnvelopeSchema = {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "herdr_core_phone_alert_gate",
         "herdr_core_viewer_v1",
         "pi_usage_provider",
         "byor_usage_provider",
@@ -9508,6 +9509,11 @@ export const runnerGatewayEnvelopeSchema = {
             "The last lines of the terminal, with obvious secrets redacted.",
           type: "string",
           maxLength: 8000,
+        },
+        suppress_phone_push: {
+          description:
+            "Optional flag set by the Local Computer's PhoneAlertGate when mobile push delivery should be suppressed while still syncing TeamHub state and Needs-You Inbox. Sent only when runner.welcome service_features names herdr_core_phone_alert_gate.",
+          type: "boolean",
         },
       },
     },

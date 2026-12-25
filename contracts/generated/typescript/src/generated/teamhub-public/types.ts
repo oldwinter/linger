@@ -7866,6 +7866,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/computers/{computerId}/herdr-core/session/repair": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Explicitly repair a macOS Background herdr-core login session into Aqua and hand off retired SSH holders.
+     * @description Owner-triggered repair for macOS hosts where herdr-core was started inside a non-GUI Background session. Refuses safely when the host itself is not running inside an Aqua GUI login session and enforces singleflight plus a 60-second cooldown.
+     */
+    post: operations["repairHerdrCoreSession"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/computers/{computerId}/herdr-core/terminals": {
     parameters: {
       query?: never;
@@ -24737,6 +24759,18 @@ export interface components {
     } & {
       [key: string]: unknown;
     };
+    /** @description macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count. */
+    HerdrCoreLoginSession: {
+      gui: boolean;
+      manager_name: string;
+      retired_ssh_holders: number;
+    };
+    /** @description Host PTY allocation telemetry and safety reserve margin. */
+    HerdrCorePtyUsage: {
+      used: number;
+      max: number;
+      reserve: number;
+    };
     HerdrCoreStatusResponse: {
       available: boolean;
       version: string;
@@ -24751,6 +24785,20 @@ export interface components {
       blocked_count: number;
       working_count: number;
       machines: components["schemas"]["HerdrCoreMachine"][];
+      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1). */
+      features?: string[];
+      login_session?: components["schemas"]["HerdrCoreLoginSession"];
+      pty_usage?: components["schemas"]["HerdrCorePtyUsage"];
+    };
+    /** @description Result of an explicit owner-triggered macOS login session repair. */
+    HerdrCoreSessionRepairResponse: {
+      repaired: boolean;
+      already_healthy?: boolean;
+      handed_off_holders?: number;
+      reason?: string;
+      message?: string;
+      /** @description Present when herdr-core confirmed its macOS login session state; omitted when session verification could not be confirmed. */
+      login_session?: components["schemas"]["HerdrCoreLoginSession"];
     };
     /**
      * @description OSC 7501 agent status state reported by a herdr-core terminal.
@@ -24772,6 +24820,22 @@ export interface components {
       msg?: string;
       progress?: number | null;
       title?: string;
+    };
+    /** @description Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection). */
+    HerdrCoreTerminalHealth: {
+      /** @enum {string} */
+      kind: "ok" | "disconnected" | "usage_limit";
+      /** @description Optional ISO-8601 or normalized reset timestamp when usage_limit is detected. */
+      reset_at?: string;
+      /**
+       * @description Optional provider quota window classification.
+       * @enum {string}
+       */
+      window_kind?: "session" | "5h" | "daily" | "weekly" | "monthly";
+      /** @description Optional command to resume a disconnected or rate-limited session. */
+      resume_cmd?: string;
+      /** @description Human-readable health summary. */
+      message?: string;
     };
     /** @description Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab. */
     HerdrCoreTerminal: {
@@ -24805,6 +24869,7 @@ export interface components {
       /** Format: int64 */
       finished_ms: number | null;
       exit_code: number | null;
+      health?: components["schemas"]["HerdrCoreTerminalHealth"];
     };
     HerdrCoreTerminalsResponse: {
       terminals: components["schemas"]["HerdrCoreTerminal"][];
@@ -44009,6 +44074,62 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  repairHerdrCoreSession: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Repair outcome and refreshed login session status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreSessionRepairResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Session repair cooldown is active. */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Session repair is only supported on macOS hosts. */
+      501: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
       /** @description The Computer did not answer within the request deadline. */

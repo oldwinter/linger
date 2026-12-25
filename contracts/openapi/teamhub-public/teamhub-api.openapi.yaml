@@ -8999,6 +8999,8 @@ paths:
     $ref: '../paths/web-herdr-core.yaml#/events'
   /api/v1/computers/{computerId}/herdr-core/status:
     $ref: '../paths/web-herdr-core.yaml#/status'
+  /api/v1/computers/{computerId}/herdr-core/session/repair:
+    $ref: '../paths/web-herdr-core.yaml#/sessionRepair'
   /api/v1/computers/{computerId}/herdr-core/terminals:
     $ref: '../paths/web-herdr-core.yaml#/terminals'
   /api/v1/computers/{computerId}/herdr-core/terminal:

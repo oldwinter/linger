@@ -129,6 +129,94 @@ components:
         exit_code:
           type: integer
           nullable: true
+        health:
+          $ref: "#/components/schemas/HerdrCoreTerminalHealth"
+    HerdrCoreTerminalHealth:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection).
+      properties:
+        kind:
+          type: string
+          enum: [ok, disconnected, usage_limit]
+          x-enum-varnames:
+            - HerdrCoreTerminalHealthKindOk
+            - HerdrCoreTerminalHealthKindDisconnected
+            - HerdrCoreTerminalHealthKindUsageLimit
+        reset_at:
+          type: string
+          maxLength: 128
+          description: Optional ISO-8601 or normalized reset timestamp when usage_limit is detected.
+        window_kind:
+          type: string
+          enum: [session, 5h, daily, weekly, monthly]
+          x-enum-varnames:
+            - HerdrCoreTerminalHealthWindowSession
+            - HerdrCoreTerminalHealthWindow5H
+            - HerdrCoreTerminalHealthWindowDaily
+            - HerdrCoreTerminalHealthWindowWeekly
+            - HerdrCoreTerminalHealthWindowMonthly
+          description: Optional provider quota window classification.
+        resume_cmd:
+          type: string
+          maxLength: 512
+          description: Optional command to resume a disconnected or rate-limited session.
+        message:
+          type: string
+          maxLength: 1000
+          description: Human-readable health summary.
+    HerdrCoreLoginSession:
+      type: object
+      additionalProperties: false
+      required: [gui, manager_name, retired_ssh_holders]
+      description: macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+      properties:
+        gui:
+          type: boolean
+        manager_name:
+          type: string
+          maxLength: 64
+        retired_ssh_holders:
+          type: integer
+          minimum: 0
+    HerdrCorePtyUsage:
+      type: object
+      additionalProperties: false
+      required: [used, max, reserve]
+      description: Host PTY allocation telemetry and safety reserve margin.
+      properties:
+        used:
+          type: integer
+          minimum: 0
+        max:
+          type: integer
+          minimum: 0
+        reserve:
+          type: integer
+          minimum: 0
+    HerdrCoreSessionRepairResponse:
+      type: object
+      additionalProperties: false
+      required: [repaired]
+      description: Result of an explicit owner-triggered macOS login session repair.
+      properties:
+        repaired:
+          type: boolean
+        already_healthy:
+          type: boolean
+        handed_off_holders:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+          maxLength: 256
+        message:
+          type: string
+          maxLength: 1000
+        login_session:
+          $ref: "#/components/schemas/HerdrCoreLoginSession"
+          description: Present when herdr-core confirmed its macOS login session state; omitted when session verification could not be confirmed.
     HerdrCoreMachine:
       type: object
       additionalProperties: true
@@ -232,6 +320,17 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/HerdrCoreMachine"
+        features:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 128
+          description: Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+        login_session:
+          $ref: "#/components/schemas/HerdrCoreLoginSession"
+        pty_usage:
+          $ref: "#/components/schemas/HerdrCorePtyUsage"
     HerdrCoreTerminalsResponse:
       type: object
       additionalProperties: false
@@ -624,6 +723,7 @@ components:
         - doc_get
         - doc_set
         - answer
+        - session_repair
         - worktree_create
         - worktree_list
         - worktree_status
@@ -780,6 +880,9 @@ components:
           type: string
           maxLength: 8000
           description: Last lines of the terminal with obvious secrets redacted on the Computer.
+        suppress_phone_push:
+          type: boolean
+          description: Set by the Local Computer PhoneAlertGate to suppress mobile push delivery while preserving TeamHub state sync and Needs-You Inbox updates.
     LocalComputerHerdrCoreCallRequest:
       type: object
       additionalProperties: false

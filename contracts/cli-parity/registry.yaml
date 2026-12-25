@@ -114,6 +114,13 @@ operations:
       - hc
       - status
     server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/session/repair
+    operation_id: repairHerdrCoreSession
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit owner-triggered macOS Aqua login session repair from status diagnostics.
   - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/templates
     operation_id: listHerdrCoreTemplates

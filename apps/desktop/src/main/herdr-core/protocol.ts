@@ -555,22 +555,51 @@ export class HerdrCoreFramedSession {
     target: HerdrCoreDialTarget,
     handlers: FramedSessionHandlers = {},
     timeoutMs = 10_000,
+    signal?: AbortSignal,
   ): Promise<{
     readonly session: HerdrCoreFramedSession;
     readonly hello: Record<string, unknown>;
   }> {
+    if (signal?.aborted) {
+      throw new Error("herdr-core framed connect aborted");
+    }
     const transport = await openHerdrCoreTransport(target);
+    if (signal?.aborted) {
+      transport.close();
+      throw new Error("herdr-core framed connect aborted");
+    }
     const session = new HerdrCoreFramedSession(transport, handlers);
-    const hello = await session.#handshake(timeoutMs);
+    const hello = await session.#handshake(timeoutMs, signal);
     return { session, hello };
   }
 
-  #handshake(timeoutMs: number): Promise<Record<string, unknown>> {
+  #handshake(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.close();
+        reject(new Error("herdr-core framed hello handshake aborted"));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const cleanupAbort = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        cleanupAbort();
         this.close();
         reject(new Error("herdr-core framed hello handshake timed out"));
       }, timeoutMs);
@@ -585,6 +614,7 @@ export class HerdrCoreFramedSession {
           ) {
             settled = true;
             clearTimeout(timer);
+            cleanupAbort();
             this.#handshakeBuffer = Buffer.alloc(0);
             this.close();
             reject(new Error("herdr-core framed hello reply exceeded limit"));
@@ -600,6 +630,7 @@ export class HerdrCoreFramedSession {
           const trailing = Buffer.from(this.#handshakeBuffer.subarray(nl + 1));
           this.#handshakeBuffer = Buffer.alloc(0);
           clearTimeout(timer);
+          cleanupAbort();
 
           let reply: JsonRpcReply;
           try {
@@ -642,6 +673,7 @@ export class HerdrCoreFramedSession {
 
       const onEnd = (err?: Error): void => {
         clearTimeout(timer);
+        cleanupAbort();
         this.#handshakeBuffer = Buffer.alloc(0);
         if (!settled) {
           settled = true;

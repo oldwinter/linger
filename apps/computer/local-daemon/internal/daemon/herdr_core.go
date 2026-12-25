@@ -13,12 +13,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/lifecycle"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -37,20 +39,33 @@ const serviceFeatureHerdrCoreStream = "herdr_core_stream"
 // the Agent Service decodes status.kind on runner.herdr_core_event frames.
 const serviceFeatureHerdrCoreStatusKind = "herdr_core_status_kind"
 
+// serviceFeatureHerdrCorePhoneAlertGate in runner.welcome's service_features
+// says the Agent Service decodes suppress_phone_push on runner.herdr_core_event.
+const serviceFeatureHerdrCorePhoneAlertGate = "herdr_core_phone_alert_gate"
+
 // ownerHerdrCoreAgentID is the wire sentinel Agent ID Node Services sends for
 // owner-scoped herdr_core REST and attach calls that do not require an Agent
 // placement on this Computer.
 const ownerHerdrCoreAgentID = "herdr-core"
 
 const (
-	herdrCoreMaxPutBytes       = 8 << 20
-	herdrCoreMaxPutBase64Bytes = ((herdrCoreMaxPutBytes + 2) / 3) * 4
-	herdrCoreMaxReadLines      = 5000
-	herdrCoreMaxKeys           = 128
-	herdrCoreMaxLabels         = 32
-	herdrCoreMaxCols           = 500
-	herdrCoreMaxRows           = 200
+	herdrCoreMaxPutBytes          = 8 << 20
+	herdrCoreMaxPutBase64Bytes    = ((herdrCoreMaxPutBytes + 2) / 3) * 4
+	herdrCoreMaxReadLines         = 5000
+	herdrCoreMaxKeys              = 128
+	herdrCoreMaxLabels            = 32
+	herdrCoreMaxCols              = 500
+	herdrCoreMaxRows              = 200
+	herdrCoreProbeInterval        = 30 * time.Second
+	herdrCoreSnapshotHealthBudget = 2 * time.Second
+	herdrCoreListHealthBudget     = 3 * time.Second
+	herdrCoreHealthConcurrency    = 4
 )
+
+type herdrCoreProbeFlight struct {
+	done   chan struct{}
+	client HerdrCoreClient
+}
 
 // HerdrCoreClient is the subset of *herdrcore.Client the Local Computer Daemon
 // uses for control-plane RPCs, answer delivery, and binary PTY attach streams.
@@ -116,6 +131,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	stream := d.diagnosticsStream
 	enabled := d.herdrCoreV1.Load()
 	includeStatusKind := d.herdrCoreStatusKind.Load()
+	includePhoneAlertGate := d.herdrCorePhoneAlertGate.Load()
 	d.connectionMu.Unlock()
 	if stream == nil {
 		return errors.New("Runner Gateway is not connected")
@@ -123,7 +139,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	if !enabled {
 		return nil
 	}
-	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind)
+	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind, includePhoneAlertGate)
 	if !ok {
 		return errors.New("invalid herdr-core event")
 	}
@@ -149,7 +165,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	})
 }
 
-func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind bool) (wire.HerdrCoreEvent, bool) {
+func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind, includePhoneAlertGate bool) (wire.HerdrCoreEvent, bool) {
 	switch event.Kind {
 	case herdrcore.EventBlocked, herdrcore.EventFinished, herdrcore.EventError, herdrcore.EventTerminalChanged:
 	default:
@@ -167,20 +183,26 @@ func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind bool) (wire.H
 	if tail != "" {
 		tail = clipRunes(herdrcore.Redact(tail), 8000)
 	}
+	var suppressPhonePush *bool
+	if includePhoneAlertGate && event.SuppressPhonePush {
+		v := true
+		suppressPhonePush = &v
+	}
 	return wire.HerdrCoreEvent{
-		Kind:     event.Kind,
-		Address:  address,
-		Machine:  clipRunes(machineFromAddress(address), 128),
-		Turn:     event.Turn,
-		StatusMs: statusMS,
-		Status:   toWireHerdrCoreStatus(event.Status, includeStatusKind),
-		Name:     clipRunes(event.Name, 256),
-		Cwd:      clipRunes(event.Cwd, 4096),
-		Title:    clipRunes(event.Title, 500),
-		Template: clipRunes(event.Template, 120),
-		Parent:   clipRunes(event.Parent, 256),
-		Labels:   encodeWireHerdrCoreLabels(event.Labels),
-		Tail:     tail,
+		Kind:              event.Kind,
+		Address:           address,
+		Machine:           clipRunes(machineFromAddress(address), 128),
+		Turn:              event.Turn,
+		StatusMs:          statusMS,
+		Status:            toWireHerdrCoreStatus(event.Status, includeStatusKind),
+		Name:              clipRunes(event.Name, 256),
+		Cwd:               clipRunes(event.Cwd, 4096),
+		Title:             clipRunes(event.Title, 500),
+		Template:          clipRunes(event.Template, 120),
+		Parent:            clipRunes(event.Parent, 256),
+		Labels:            encodeWireHerdrCoreLabels(event.Labels),
+		Tail:              tail,
+		SuppressPhonePush: suppressPhonePush,
 	}, true
 }
 
@@ -257,7 +279,7 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 		if !d.herdrCoreStream.Load() {
 			return map[string]any{"status": "unavailable", "detail": "herdr_core_stream is not enabled on this Runner Gateway connection"}, nil
 		}
-		if d.herdrCore == nil {
+		if d.resolveHerdrCoreClient(false) == nil {
 			return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
 		}
 		return d.attachHerdrCoreStream(connectionCtx, callCtx, connectionEpoch, arguments), nil
@@ -280,13 +302,18 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 		return d.herdrCoreWorktreeRemove(callCtx, agentID, arguments), nil
 	case "worktree_prune":
 		return d.herdrCoreWorktreePrune(callCtx, agentID, arguments), nil
+	case "status":
+		return d.herdrCoreStatus(callCtx), nil
+	case "session_repair":
+		if agentID != ownerHerdrCoreAgentID {
+			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can repair the herdr-core login session"}, nil
+		}
+		return d.herdrCoreSessionRepair(callCtx), nil
 	}
-	if d.herdrCore == nil {
+	if d.resolveHerdrCoreClient(false) == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
 	}
 	switch name {
-	case "status":
-		return d.herdrCoreStatus(callCtx), nil
 	case "list":
 		return d.herdrCoreList(callCtx, arguments), nil
 	case "get":
@@ -336,21 +363,189 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	}
 }
 
+func (d *Daemon) daemonClock() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+// resolveHerdrCoreClient returns the active HerdrCoreClient, performing
+// singleflight-deduplicated hot re-discovery without holding any mutex during
+// I/O when previously unavailable or explicitly forced (for example on
+// GET .../herdr-core/status). Non-forced probes are throttled to once per
+// herdrCoreProbeInterval (30s).
+func (d *Daemon) resolveHerdrCoreClient(forceProbe bool) HerdrCoreClient {
+	d.herdrCoreMu.Lock()
+	current := d.herdrCore
+	discover := d.herdrCoreDiscover
+	if current != nil && !forceProbe {
+		d.herdrCoreMu.Unlock()
+		return current
+	}
+	if discover == nil {
+		d.herdrCoreMu.Unlock()
+		return current
+	}
+	if flight := d.herdrCoreProbeFlight; flight != nil {
+		d.herdrCoreMu.Unlock()
+		<-flight.done
+		return flight.client
+	}
+	now := d.daemonClock()
+	if !forceProbe && !d.herdrCoreLastProbe.IsZero() && now.Sub(d.herdrCoreLastProbe) < herdrCoreProbeInterval {
+		d.herdrCoreMu.Unlock()
+		return current
+	}
+	flight := &herdrCoreProbeFlight{done: make(chan struct{})}
+	d.herdrCoreProbeFlight = flight
+	d.herdrCoreMu.Unlock()
+
+	discovered, ok := discover()
+
+	d.herdrCoreMu.Lock()
+	d.herdrCoreLastProbe = d.daemonClock()
+	if ok && discovered != nil {
+		d.herdrCore = discovered
+		current = discovered
+	} else {
+		current = d.herdrCore
+	}
+	flight.client = current
+	if d.herdrCoreProbeFlight == flight {
+		d.herdrCoreProbeFlight = nil
+	}
+	close(flight.done)
+	d.herdrCoreMu.Unlock()
+	return current
+}
+
+// ResolveHerdrCoreWatchClient returns the current *herdrcore.Client for the
+// background watcher, allowing reconnect loops to pick up newly discovered
+// sockets instead of staying pinned to a stale socket.
+func (d *Daemon) ResolveHerdrCoreWatchClient() *herdrcore.Client {
+	client := d.resolveHerdrCoreClient(false)
+	if concrete, ok := client.(*herdrcore.Client); ok {
+		return concrete
+	}
+	return nil
+}
+
+// InvalidateHerdrCoreWatchClient safely evicts failed from the cached daemon
+// client slot when a watcher dial/stream failure occurs, resetting the probe
+// throttle so the watcher's next reconnect can rediscover a replacement socket
+// via the shared singleflight discovery path without waiting on /status.
+func (d *Daemon) InvalidateHerdrCoreWatchClient(failed *herdrcore.Client, err error) {
+	if failed == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	var hcErr *herdrcore.Error
+	if errors.As(err, &hcErr) {
+		// Server responded with a JSON-RPC error; the socket itself is alive.
+		return
+	}
+	d.herdrCoreMu.Lock()
+	if d.herdrCoreDiscover != nil && d.herdrCore == failed {
+		d.herdrCore = nil
+		d.herdrCoreLastProbe = time.Time{}
+	}
+	d.herdrCoreMu.Unlock()
+}
+
+func (d *Daemon) currentHerdrCoreClient() HerdrCoreClient {
+	d.herdrCoreMu.Lock()
+	defer d.herdrCoreMu.Unlock()
+	return d.herdrCore
+}
+
+func (d *Daemon) invalidateHerdrCoreClient(failed HerdrCoreClient) {
+	d.herdrCoreMu.Lock()
+	if d.herdrCoreDiscover != nil && d.herdrCore == failed {
+		d.herdrCore = nil
+	}
+	d.herdrCoreMu.Unlock()
+}
+
+func (d *Daemon) getHerdrCoreSessionRepairer() *herdrcore.SessionRepairer {
+	d.herdrCoreMu.Lock()
+	defer d.herdrCoreMu.Unlock()
+	if d.herdrCoreRepairer == nil {
+		d.herdrCoreRepairer = herdrcore.NewSessionRepairer(d.now, 0, herdrcore.SessionRepairOps{})
+	}
+	return d.herdrCoreRepairer
+}
+
+func (d *Daemon) getHerdrCorePaneHealth() *herdrcore.PaneHealthEvaluator {
+	d.herdrCoreMu.Lock()
+	defer d.herdrCoreMu.Unlock()
+	if d.herdrCorePaneHealth == nil {
+		d.herdrCorePaneHealth = herdrcore.NewPaneHealthEvaluator(herdrcore.PaneHealthOptions{Now: d.now})
+	}
+	return d.herdrCorePaneHealth
+}
+
+func (d *Daemon) readHerdrCorePTYUsage() *lifecycle.PTYUsage {
+	d.herdrCoreMu.Lock()
+	reader := d.herdrCorePTYUsage
+	d.herdrCoreMu.Unlock()
+	if reader == nil {
+		reader = lifecycle.ReadPTYUsage
+	}
+	usage, err := reader()
+	if err != nil {
+		return nil
+	}
+	return usage
+}
+
+func herdrCoreStatusFeatures() []string {
+	return []string{
+		serviceFeatureHerdrCoreV1,
+		serviceFeatureHerdrCoreViewer,
+		herdrcore.FeatureHerdrCorePaneHealthV1,
+	}
+}
+
 func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
-	status, err := d.herdrCore.ServerStatus(ctx)
+	client := d.currentHerdrCoreClient()
+	if client == nil {
+		client = d.resolveHerdrCoreClient(true)
+	}
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
+	status, err := client.ServerStatus(ctx)
+	if err != nil && isHerdrCoreDialFailure(err) {
+		d.invalidateHerdrCoreClient(client)
+		if fresh := d.resolveHerdrCoreClient(true); fresh != nil {
+			client = fresh
+			status, err = client.ServerStatus(ctx)
+		}
+	}
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
 	blockedCount := 0
 	workingCount := 0
 	machines := []map[string]any{}
-	if listed, listErr := d.herdrCore.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
-		counts := countHerdrCoreMachineTerminals(listed.Terminals)
+	if listed, listErr := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
+		evaluator := d.getHerdrCorePaneHealth()
+		liveSet := make(map[string]struct{}, len(listed.Terminals))
+		applied := make([]herdrcore.Terminal, len(listed.Terminals))
+		for i, term := range listed.Terminals {
+			if term.State == herdrcore.TerminalStateLive {
+				liveSet[term.Address] = struct{}{}
+				term = evaluator.ApplyCached(term)
+			}
+			applied[i] = term
+		}
+		evaluator.Prune(liveSet)
+		counts := countHerdrCoreMachineTerminals(applied)
 		blockedCount = counts.totalBlocked
 		workingCount = counts.totalWorking
 		machines = serializeHerdrCoreMachines(listed.Machines, counts)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"available":      true,
 		"version":        status.Version,
 		"core_id":        status.Core.ID,
@@ -362,10 +557,168 @@ func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
 		"blocked_count":  blockedCount,
 		"working_count":  workingCount,
 		"machines":       machines,
+		"features":       herdrCoreStatusFeatures(),
 	}
+	var sessionClient herdrcore.SessionClient
+	if sc, ok := client.(herdrcore.SessionClient); ok {
+		sessionClient = sc
+	}
+	if loginSession, detectErr := d.getHerdrCoreSessionRepairer().Detect(ctx, sessionClient); detectErr == nil && loginSession != nil {
+		out["login_session"] = loginSession
+	}
+	if ptyUsage := d.readHerdrCorePTYUsage(); ptyUsage != nil {
+		out["pty_usage"] = ptyUsage
+	}
+	return out
+}
+
+func (d *Daemon) herdrCoreSessionRepair(ctx context.Context) map[string]any {
+	client := d.resolveHerdrCoreClient(true)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
+	var sessionClient herdrcore.SessionClient
+	if sc, ok := client.(herdrcore.SessionClient); ok {
+		sessionClient = sc
+	}
+	res, err := d.getHerdrCoreSessionRepairer().Repair(ctx, sessionClient)
+	if err != nil {
+		switch {
+		case errors.Is(err, herdrcore.ErrSessionRepairUnsupported):
+			return map[string]any{
+				"status": "unsupported_platform",
+				"detail": res.Message,
+			}
+		case errors.Is(err, herdrcore.ErrNonGUISession):
+			out := map[string]any{
+				"status": "non_gui_session",
+				"detail": res.Message,
+			}
+			if res.LoginSession != nil {
+				out["login_session"] = res.LoginSession
+			}
+			return out
+		case errors.Is(err, herdrcore.ErrSessionRepairCooldown):
+			return map[string]any{
+				"status": "cooldown",
+				"detail": res.Message,
+			}
+		default:
+			if res.Message != "" {
+				return map[string]any{"status": "error", "detail": res.Message}
+			}
+			return herdrCoreErrorResult(err, true)
+		}
+	}
+	out := map[string]any{
+		"repaired": res.Repaired,
+	}
+	if res.LoginSession != nil {
+		out["login_session"] = res.LoginSession
+	}
+	if res.AlreadyHealthy {
+		out["already_healthy"] = true
+	}
+	if res.HandedOffHolders > 0 {
+		out["handed_off_holders"] = res.HandedOffHolders
+	}
+	if res.Reason != "" {
+		out["reason"] = res.Reason
+	}
+	if res.Message != "" {
+		out["message"] = res.Message
+	}
+	return out
+}
+
+func (d *Daemon) evaluateHerdrCoreTerminalHealth(
+	ctx context.Context,
+	client HerdrCoreClient,
+	term herdrcore.Terminal,
+) (herdrcore.Terminal, herdrcore.PaneHealth) {
+	evaluator := d.getHerdrCorePaneHealth()
+	eval := evaluator.Evaluate(ctx, term, func(readCtx context.Context, address string, lines uint) (string, error) {
+		res, err := client.TerminalRead(readCtx, herdrcore.TerminalReadParams{
+			Terminal: address,
+			Lines:    lines,
+		})
+		if err != nil {
+			return "", err
+		}
+		return res.Text, nil
+	})
+	if eval.ClearedBlocked && term.Status != nil && term.Status.State == herdrcore.StatusBlocked {
+		cleared := *term.Status
+		cleared.State = herdrcore.StatusIdle
+		cleared.Kind = nil
+		cleared.Msg = ""
+		term.Status = &cleared
+	}
+	health := eval.Health
+	term.Health = &health
+	return term, health
+}
+
+// evaluateHerdrCoreTerminalsBatch evaluates pane health across terminals with
+// bounded concurrency and a strict total wall-clock budget so initial SSE
+// snapshots and list calls never stall behind serial per-pane read timeouts.
+func (d *Daemon) evaluateHerdrCoreTerminalsBatch(
+	ctx context.Context,
+	client HerdrCoreClient,
+	terminals []herdrcore.Terminal,
+	totalBudget time.Duration,
+) []herdrcore.Terminal {
+	out := make([]herdrcore.Terminal, len(terminals))
+	copy(out, terminals)
+	if len(terminals) == 0 || client == nil {
+		return out
+	}
+	budgetCtx := ctx
+	var cancel context.CancelFunc
+	if totalBudget > 0 {
+		budgetCtx, cancel = context.WithTimeout(ctx, totalBudget)
+		defer cancel()
+	}
+	evaluator := d.getHerdrCorePaneHealth()
+	var liveIndices []int
+	for i, term := range terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			liveIndices = append(liveIndices, i)
+		}
+	}
+	if len(liveIndices) == 0 {
+		return out
+	}
+	workers := min(herdrCoreHealthConcurrency, len(liveIndices))
+	jobs := make(chan int, len(liveIndices))
+	for _, idx := range liveIndices {
+		jobs <- idx
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if budgetCtx.Err() != nil {
+					out[idx] = evaluator.ApplyCached(terminals[idx])
+					continue
+				}
+				evaluated, _ := d.evaluateHerdrCoreTerminalHealth(budgetCtx, client, terminals[idx])
+				out[idx] = evaluated
+			}
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		All        bool              `json:"all"`
 		Machine    string            `json:"machine"`
@@ -393,18 +746,33 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 	if len(labels) > 0 {
 		labelFilter = labels
 	}
-	listed, err := d.herdrCore.TerminalList(ctx, herdrcore.TerminalListParams{
+	listed, err := client.TerminalList(ctx, herdrcore.TerminalListParams{
 		All:    req.All,
 		Labels: labelFilter,
 	})
 	if err != nil {
+		if isHerdrCoreDialFailure(err) {
+			d.invalidateHerdrCoreClient(client)
+		}
 		return herdrCoreErrorResult(err, false)
 	}
+	// Only prune the global pane health cache when the TerminalList response is
+	// an authoritative unfiltered view of all live terminals (including empty).
+	if len(labelFilter) == 0 {
+		liveAddresses := make(map[string]struct{}, len(listed.Terminals))
+		for _, t := range listed.Terminals {
+			if t.State == herdrcore.TerminalStateLive {
+				liveAddresses[t.Address] = struct{}{}
+			}
+		}
+		d.getHerdrCorePaneHealth().Prune(liveAddresses)
+	}
+	evaluated := d.evaluateHerdrCoreTerminalsBatch(ctx, client, listed.Terminals, herdrCoreListHealthBudget)
 	machineFilter := strings.TrimSpace(req.Machine)
 	statusFilter := strings.TrimSpace(req.Status)
-	counts := countHerdrCoreMachineTerminals(listed.Terminals)
-	terminals := make([]map[string]any, 0, len(listed.Terminals))
-	for _, t := range listed.Terminals {
+	counts := countHerdrCoreMachineTerminals(evaluated)
+	terminals := make([]map[string]any, 0, len(evaluated))
+	for _, t := range evaluated {
 		machine := machineFromAddress(t.Address)
 		if machineFilter != "" {
 			if strings.EqualFold(machineFilter, "local") {
@@ -433,6 +801,10 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreGet(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string `json:"address"`
 		Terminal string `json:"terminal"`
@@ -444,14 +816,19 @@ func (d *Daemon) herdrCoreGet(ctx context.Context, arguments json.RawMessage) ma
 	if address == "" {
 		return map[string]any{"status": "invalid_arguments", "detail": "address is required"}
 	}
-	term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+	term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
+	term, _ = d.evaluateHerdrCoreTerminalHealth(ctx, client, term)
 	return map[string]any{"terminal": serializeHerdrCoreTerminal(term)}
 }
 
 func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address         string `json:"address"`
 		Terminal        string `json:"terminal"`
@@ -468,7 +845,7 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments js
 	if req.Lines > herdrCoreMaxReadLines {
 		return map[string]any{"status": "invalid_arguments", "detail": "lines must be at most 5000"}
 	}
-	res, err := d.herdrCore.TerminalRead(ctx, herdrcore.TerminalReadParams{
+	res, err := client.TerminalRead(ctx, herdrcore.TerminalReadParams{
 		Terminal: address,
 		Lines:    req.Lines,
 	})
@@ -492,12 +869,13 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments js
 // TerminalConversation serves the owner-only control socket and owner-scoped terminal reads.
 // Never resolve a remote core's PID, a recycled address or a caller-provided path on this host.
 func (d *Daemon) TerminalConversation(ctx context.Context, address string, createdMS uint64) *herdrcore.Conversation {
-	if d.herdrCore == nil || address == "" || strings.Contains(address, "/") || createdMS == 0 {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil || address == "" || strings.Contains(address, "/") || createdMS == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
-	term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+	term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 	if err != nil || term.Address != address || term.CreatedMS != createdMS {
 		return nil
 	}
@@ -509,6 +887,10 @@ func (d *Daemon) TerminalConversation(ctx context.Context, address string, creat
 }
 
 func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Argv          []string              `json:"argv"`
 		Line          string                `json:"line"`
@@ -606,10 +988,16 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 		params.Cwd = &wtPath
 		params.Labels = wtRes.labels
 	}
-	res, err := d.herdrCore.TerminalRun(ctx, params)
+	res, err := client.TerminalRun(ctx, params)
 	if err != nil {
 		if createdWorktree != nil {
 			d.rollbackCreatedWorktree(createdWorktree.info)
+		}
+		if lifecycle.IsPTYExhaustedError(err) {
+			return map[string]any{
+				"status": lifecycle.PTYExhaustedCode,
+				"detail": lifecycle.FormatPTYExhaustedMessage(d.readHerdrCorePTYUsage()),
+			}
 		}
 		return herdrCoreErrorResult(err, true)
 	}
@@ -628,6 +1016,10 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 }
 
 func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Blocked  *herdrcore.BlockedPrompt `json:"blocked"`
 		Address  string                   `json:"address"`
@@ -665,7 +1057,7 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		// herdr-core v0.1.21 rejects if="blocked" with invalid_params.
 		// Check liveness, turn and any supplied prompt identity first, then
 		// dispatch terminal.send with force=true and no "if" field.
-		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+		term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 		if err != nil {
 			return herdrCoreBlockedCASReadError(err)
 		}
@@ -682,7 +1074,7 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 	default:
 		return map[string]any{"status": "invalid_arguments", "detail": "if must be one of idle, working, or blocked"}
 	}
-	res, err := d.herdrCore.TerminalSend(ctx, params)
+	res, err := client.TerminalSend(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
@@ -698,6 +1090,10 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string                   `json:"address"`
 		Terminal string                   `json:"terminal"`
@@ -723,7 +1119,7 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 		cleaned[i] = trimmed
 	}
 	if guard := req.Blocked; guard != nil {
-		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+		term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 		if err != nil {
 			return herdrCoreBlockedCASReadError(err)
 		}
@@ -731,7 +1127,7 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
 		}
 	}
-	res, err := d.herdrCore.TerminalKeys(ctx, herdrcore.TerminalKeysParams{
+	res, err := client.TerminalKeys(ctx, herdrcore.TerminalKeysParams{
 		Terminal: address,
 		Keys:     cleaned,
 	})
@@ -745,6 +1141,10 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreInterrupt(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string   `json:"address"`
 		Terminal string   `json:"terminal"`
@@ -757,7 +1157,7 @@ func (d *Daemon) herdrCoreInterrupt(ctx context.Context, arguments json.RawMessa
 	if address == "" {
 		return map[string]any{"status": "invalid_arguments", "detail": "address is required"}
 	}
-	res, err := d.herdrCore.TerminalInterrupt(ctx, herdrcore.TerminalInterruptParams{
+	res, err := client.TerminalInterrupt(ctx, herdrcore.TerminalInterruptParams{
 		Terminal: address,
 		Timeout:  normalizeHerdrCoreTimeoutSeconds(req.Timeout),
 	})
@@ -771,6 +1171,10 @@ func (d *Daemon) herdrCoreInterrupt(ctx context.Context, arguments json.RawMessa
 }
 
 func (d *Daemon) herdrCoreWait(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string   `json:"address"`
 		Terminal string   `json:"terminal"`
@@ -803,7 +1207,7 @@ func (d *Daemon) herdrCoreWait(ctx context.Context, arguments json.RawMessage) m
 	if params.Terminal == nil && params.Children == nil {
 		return map[string]any{"status": "invalid_arguments", "detail": "address or children is required"}
 	}
-	res, err := d.herdrCore.TerminalWait(ctx, params)
+	res, err := client.TerminalWait(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
@@ -834,6 +1238,10 @@ func (d *Daemon) herdrCoreWait(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreKill(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string `json:"address"`
 		Terminal string `json:"terminal"`
@@ -845,13 +1253,17 @@ func (d *Daemon) herdrCoreKill(ctx context.Context, arguments json.RawMessage) m
 	if address == "" {
 		return map[string]any{"status": "invalid_arguments", "detail": "address is required"}
 	}
-	if _, err := d.herdrCore.TerminalKill(ctx, herdrcore.TerminalKillParams{Terminal: address}); err != nil {
+	if _, err := client.TerminalKill(ctx, herdrcore.TerminalKillParams{Terminal: address}); err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
 	return map[string]any{"ok": true}
 }
 
 func (d *Daemon) herdrCoreRemove(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string `json:"address"`
 		Terminal string `json:"terminal"`
@@ -863,13 +1275,17 @@ func (d *Daemon) herdrCoreRemove(ctx context.Context, arguments json.RawMessage)
 	if address == "" {
 		return map[string]any{"status": "invalid_arguments", "detail": "address is required"}
 	}
-	if _, err := d.herdrCore.TerminalRemove(ctx, herdrcore.TerminalRemoveParams{Terminal: address}); err != nil {
+	if _, err := client.TerminalRemove(ctx, herdrcore.TerminalRemoveParams{Terminal: address}); err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
 	return map[string]any{"removed": true}
 }
 
 func (d *Daemon) herdrCoreKeep(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string `json:"address"`
 		Terminal string `json:"terminal"`
@@ -882,7 +1298,7 @@ func (d *Daemon) herdrCoreKeep(ctx context.Context, arguments json.RawMessage) m
 	if address == "" || req.Keep == nil {
 		return map[string]any{"status": "invalid_arguments", "detail": "address and boolean keep are required"}
 	}
-	term, err := d.herdrCore.TerminalKeep(ctx, herdrcore.TerminalKeepParams{
+	term, err := client.TerminalKeep(ctx, herdrcore.TerminalKeepParams{
 		Terminal: address,
 		Keep:     *req.Keep,
 	})
@@ -893,6 +1309,10 @@ func (d *Daemon) herdrCoreKeep(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreLabel(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address  string            `json:"address"`
 		Terminal string            `json:"terminal"`
@@ -910,7 +1330,7 @@ func (d *Daemon) herdrCoreLabel(ctx context.Context, arguments json.RawMessage) 
 			return map[string]any{"status": "invalid_arguments", "detail": "label keys must not be empty"}
 		}
 	}
-	term, err := d.herdrCore.TerminalLabel(ctx, herdrcore.TerminalLabelParams{
+	term, err := client.TerminalLabel(ctx, herdrcore.TerminalLabelParams{
 		Terminal: address,
 		Labels:   req.Labels,
 	})
@@ -921,6 +1341,10 @@ func (d *Daemon) herdrCoreLabel(ctx context.Context, arguments json.RawMessage) 
 }
 
 func (d *Daemon) herdrCorePut(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Address    string `json:"address"`
 		Terminal   string `json:"terminal"`
@@ -950,7 +1374,7 @@ func (d *Daemon) herdrCorePut(ctx context.Context, arguments json.RawMessage) ma
 	if len(raw) > herdrCoreMaxPutBytes {
 		return map[string]any{"status": "invalid_arguments", "detail": "upload exceeds 8 MiB limit"}
 	}
-	res, err := d.herdrCore.TerminalPut(ctx, herdrcore.TerminalPutParams{
+	res, err := client.TerminalPut(ctx, herdrcore.TerminalPutParams{
 		Terminal: address,
 		Name:     name,
 		Data:     encoded,
@@ -965,7 +1389,11 @@ func (d *Daemon) herdrCorePut(ctx context.Context, arguments json.RawMessage) ma
 }
 
 func (d *Daemon) herdrCoreTemplates(ctx context.Context) map[string]any {
-	res, err := d.herdrCore.TemplatesList(ctx)
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
+	res, err := client.TemplatesList(ctx)
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
@@ -986,18 +1414,37 @@ func (d *Daemon) herdrCoreTemplates(ctx context.Context) map[string]any {
 }
 
 func (d *Daemon) herdrCoreMachines(ctx context.Context) map[string]any {
-	res, err := d.herdrCore.MachineList(ctx)
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
+	res, err := client.MachineList(ctx)
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
 	var counts herdrCoreMachineCounts
-	if listed, listErr := d.herdrCore.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
-		counts = countHerdrCoreMachineTerminals(listed.Terminals)
+	if listed, listErr := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
+		evaluator := d.getHerdrCorePaneHealth()
+		liveSet := make(map[string]struct{}, len(listed.Terminals))
+		applied := make([]herdrcore.Terminal, len(listed.Terminals))
+		for i, term := range listed.Terminals {
+			if term.State == herdrcore.TerminalStateLive {
+				liveSet[term.Address] = struct{}{}
+				term = evaluator.ApplyCached(term)
+			}
+			applied[i] = term
+		}
+		evaluator.Prune(liveSet)
+		counts = countHerdrCoreMachineTerminals(applied)
 	}
 	return map[string]any{"machines": serializeHerdrCoreMachines(res.Machines, counts)}
 }
 
 func (d *Daemon) herdrCoreExec(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Argv        []string          `json:"argv"`
 		Line        string            `json:"line"`
@@ -1036,7 +1483,7 @@ func (d *Daemon) herdrCoreExec(ctx context.Context, arguments json.RawMessage) m
 	} else if req.Input != nil {
 		params.Input = req.Input
 	}
-	res, err := d.herdrCore.MachineExec(ctx, params)
+	res, err := client.MachineExec(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
@@ -1054,6 +1501,10 @@ func (d *Daemon) herdrCoreExec(ctx context.Context, arguments json.RawMessage) m
 }
 
 func (d *Daemon) herdrCoreFileRead(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Path   string `json:"path"`
 		Cwd    string `json:"cwd"`
@@ -1084,7 +1535,7 @@ func (d *Daemon) herdrCoreFileRead(ctx context.Context, arguments json.RawMessag
 	if on := strings.TrimSpace(req.On); on != "" {
 		params.On = &on
 	}
-	res, err := d.herdrCore.FileRead(ctx, params)
+	res, err := client.FileRead(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
@@ -1097,6 +1548,10 @@ func (d *Daemon) herdrCoreFileRead(ctx context.Context, arguments json.RawMessag
 }
 
 func (d *Daemon) herdrCoreFileWrite(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Path       string  `json:"path"`
 		Cwd        string  `json:"cwd"`
@@ -1156,7 +1611,7 @@ func (d *Daemon) herdrCoreFileWrite(ctx context.Context, arguments json.RawMessa
 	if on := strings.TrimSpace(req.On); on != "" {
 		params.On = &on
 	}
-	res, err := d.herdrCore.FileWrite(ctx, params)
+	res, err := client.FileWrite(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
@@ -1167,6 +1622,10 @@ func (d *Daemon) herdrCoreFileWrite(ctx context.Context, arguments json.RawMessa
 }
 
 func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Path       string           `json:"path"`
 		Cwd        string           `json:"cwd"`
@@ -1191,7 +1650,7 @@ func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessag
 		onPtr = &on
 	}
 	if len(req.Edits) == 0 && req.ReplaceAll && req.Old != nil && *req.Old != "" && req.New != nil {
-		readRes, err := d.herdrCore.FileRead(ctx, herdrcore.FileReadParams{
+		readRes, err := client.FileRead(ctx, herdrcore.FileReadParams{
 			Path: path,
 			Cwd:  cwdPtr,
 			On:   onPtr,
@@ -1209,7 +1668,7 @@ func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessag
 		if len(updated) > herdrCoreMaxPutBytes {
 			return map[string]any{"status": "invalid_arguments", "detail": "edited file exceeds 8 MiB limit"}
 		}
-		res, err := d.herdrCore.FileWrite(ctx, herdrcore.FileWriteParams{
+		res, err := client.FileWrite(ctx, herdrcore.FileWriteParams{
 			Path: path,
 			Cwd:  cwdPtr,
 			On:   onPtr,
@@ -1227,7 +1686,7 @@ func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessag
 		}
 		edits = []herdrcore.Edit{{Old: *req.Old, New: *req.New}}
 	}
-	res, err := d.herdrCore.FileEdit(ctx, herdrcore.FileEditParams{
+	res, err := client.FileEdit(ctx, herdrcore.FileEditParams{
 		Path:  path,
 		Cwd:   cwdPtr,
 		On:    onPtr,
@@ -1243,6 +1702,10 @@ func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessag
 }
 
 func (d *Daemon) herdrCoreDocGet(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Name string `json:"name"`
 		On   string `json:"on"`
@@ -1258,7 +1721,7 @@ func (d *Daemon) herdrCoreDocGet(ctx context.Context, arguments json.RawMessage)
 	if on := strings.TrimSpace(req.On); on != "" {
 		params.On = &on
 	}
-	res, err := d.herdrCore.DocGet(ctx, params)
+	res, err := client.DocGet(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
@@ -1273,6 +1736,10 @@ func (d *Daemon) herdrCoreDocGet(ctx context.Context, arguments json.RawMessage)
 }
 
 func (d *Daemon) herdrCoreDocSet(ctx context.Context, arguments json.RawMessage) map[string]any {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var req struct {
 		Name    string          `json:"name"`
 		On      string          `json:"on"`
@@ -1298,7 +1765,7 @@ func (d *Daemon) herdrCoreDocSet(ctx context.Context, arguments json.RawMessage)
 	if on := strings.TrimSpace(req.On); on != "" {
 		params.On = &on
 	}
-	res, err := d.herdrCore.DocSet(ctx, params)
+	res, err := client.DocSet(ctx, params)
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
@@ -1310,6 +1777,10 @@ func (d *Daemon) herdrCoreDocSet(ctx context.Context, arguments json.RawMessage)
 // strict at-most-once semantics. A post-check transport error propagates so
 // handleComputerTool reports outcome_unknown and TeamHub never retries.
 func (d *Daemon) herdrCoreAnswer(ctx context.Context, arguments json.RawMessage) (map[string]any, error) {
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
+	}
 	var req struct {
 		Address  string   `json:"address"`
 		Terminal string   `json:"terminal"`
@@ -1332,9 +1803,9 @@ func (d *Daemon) herdrCoreAnswer(ctx context.Context, arguments json.RawMessage)
 		err    error
 	)
 	if hasKeys {
-		status, err = d.herdrCore.AnswerKeys(ctx, address, req.Turn, req.Keys)
+		status, err = client.AnswerKeys(ctx, address, req.Turn, req.Keys)
 	} else {
-		status, err = d.herdrCore.AnswerText(ctx, address, req.Turn, req.Text)
+		status, err = client.AnswerText(ctx, address, req.Turn, req.Text)
 	}
 	if err != nil {
 		return nil, err
@@ -1353,7 +1824,7 @@ func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 	if t.StatusMS != nil {
 		statusMS = *t.StatusMS
 	}
-	return map[string]any{
+	out := map[string]any{
 		"address":          t.Address,
 		"machine":          machineFromAddress(t.Address),
 		"name":             derefString(t.Name),
@@ -1377,6 +1848,10 @@ func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 		"finished_ms":      t.FinishedMS,
 		"exit_code":        t.ExitCode,
 	}
+	if t.Health != nil {
+		out["health"] = t.Health
+	}
+	return out
 }
 
 func serializeHerdrCoreStatus(status *herdrcore.Status) any {

@@ -47,3 +47,21 @@ it("limits credit to parsed bytes outstanding in the active epoch", () => {
   expect(credit.acknowledge({ epoch: 2, bytes: 4 })).toBe(4);
   expect(credit.acknowledge({ epoch: 2, bytes: 4 })).toBe(0);
 });
+
+it("tracks >512 KiB multi-chunk credit accounting without underflow or overflow", () => {
+  const credit = new HerdrViewerCredit();
+  credit.reset(1);
+  const chunkBytes = 16 * 1024;
+  const chunks = 40; // 640 KiB > 512 KiB
+  let totalAcked = 0;
+  for (let i = 0; i < chunks; i += 1) {
+    credit.outstanding += chunkBytes;
+    const acked = credit.acknowledge({ epoch: 1, bytes: chunkBytes });
+    expect(acked).toBe(chunkBytes);
+    totalAcked += acked;
+  }
+  expect(totalAcked).toBe(640 * 1024);
+  expect(credit.outstanding).toBe(0);
+  // Stale extra ACK is rejected cleanly.
+  expect(credit.acknowledge({ epoch: 1, bytes: 1 })).toBe(0);
+});

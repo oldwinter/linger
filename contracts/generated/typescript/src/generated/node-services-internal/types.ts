@@ -3628,6 +3628,7 @@ export interface components {
       | "doc_get"
       | "doc_set"
       | "answer"
+      | "session_repair"
       | "worktree_create"
       | "worktree_list"
       | "worktree_status"

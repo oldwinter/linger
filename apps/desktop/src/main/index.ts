@@ -798,6 +798,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const herdrCoreBridge = new HerdrCoreBridgeModule({
     daemonStateDirectory: path.join(daemonDirectory, "state"),
     stateDir: path.join(userData, "worktrees"),
+    detectorDeps: { loginShellEnv: loginShell },
+    powerMonitor,
     openPath: (directoryPath) => shell.openPath(directoryPath),
     ...(process.platform === "linux" ? { openWithXdg } : {}),
   });

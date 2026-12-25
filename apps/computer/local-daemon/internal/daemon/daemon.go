@@ -16,6 +16,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/lifecycle"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
@@ -108,6 +110,16 @@ type Options struct {
 	// HerdrCore talks to the user's herdr-core (hc) runtime; nil when
 	// herdr-core is not installed, and herdr_core tools report herdr_core_unavailable.
 	HerdrCore HerdrCoreClient
+	// HerdrCoreDiscover re-probes herdr-core installation on demand or after
+	// socket loss without spawning interactive login shells.
+	HerdrCoreDiscover func() (HerdrCoreClient, bool)
+	// HerdrCoreSessionRepairer overrides the macOS login session detector and
+	// explicit user-triggered repair coordinator in tests.
+	HerdrCoreSessionRepairer *herdrcore.SessionRepairer
+	// HerdrCorePaneHealth overrides the dual-channel pane health evaluator.
+	HerdrCorePaneHealth *herdrcore.PaneHealthEvaluator
+	// HerdrCorePTYUsage overrides host PTY telemetry sampling in tests.
+	HerdrCorePTYUsage func() (*lifecycle.PTYUsage, error)
 	// HerdrCoreStream overrides the outbound PTY attach WebSocket target; when
 	// zero, Daemon derives it from transport.GatewayControlPlane.
 	HerdrCoreStream HerdrCoreStreamTarget
@@ -269,7 +281,14 @@ type Daemon struct {
 	localTools            LocalToolBinder
 	localVaults           *localVaultService
 	herdrPanes            HerdrPanes
+	herdrCoreMu           sync.Mutex
+	herdrCoreProbeFlight  *herdrCoreProbeFlight
+	herdrCoreLastProbe    time.Time
 	herdrCore             HerdrCoreClient
+	herdrCoreDiscover     func() (HerdrCoreClient, bool)
+	herdrCoreRepairer     *herdrcore.SessionRepairer
+	herdrCorePaneHealth   *herdrcore.PaneHealthEvaluator
+	herdrCorePTYUsage     func() (*lifecycle.PTYUsage, error)
 	herdrCoreStreamTarget HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
 	// Runner Gateway URL, used to rescue loopback URLs from older Hubs.
@@ -426,7 +445,10 @@ type Daemon struct {
 	// herdrCoreStatusKind holds whether the current Agent Service declared
 	// serviceFeatureHerdrCoreStatusKind in its welcome.
 	herdrCoreStatusKind atomic.Bool
-	herdrCoreViewer     atomic.Bool
+	// herdrCorePhoneAlertGate holds whether the current Agent Service declared
+	// serviceFeatureHerdrCorePhoneAlertGate in its welcome.
+	herdrCorePhoneAlertGate atomic.Bool
+	herdrCoreViewer         atomic.Bool
 	// windowsGitBashFeature holds whether the current Agent Service declared
 	// serviceFeatureWindowsGitBash in its welcome.
 	windowsGitBashFeature atomic.Bool
@@ -847,6 +869,10 @@ func New(options Options) (*Daemon, error) {
 		onRuntimeAuthFailure:           options.OnRuntimeAuthFailure,
 		herdrPanes:                     options.HerdrPanes,
 		herdrCore:                      options.HerdrCore,
+		herdrCoreDiscover:              options.HerdrCoreDiscover,
+		herdrCoreRepairer:              options.HerdrCoreSessionRepairer,
+		herdrCorePaneHealth:            options.HerdrCorePaneHealth,
+		herdrCorePTYUsage:              options.HerdrCorePTYUsage,
 		herdrCoreStreamTarget:          resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
 		gatewayOrigin:                  gatewayHTTPOrigin(options.ControlPlane),
 		worktrees:                      resolveWorktreeManager(options.Worktrees, options.StateDirectory),

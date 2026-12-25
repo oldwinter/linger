@@ -5875,6 +5875,9 @@ type HerdrCoreEventReport struct {
 	Status     *HerdrCoreTerminalStatus `json:"status,omitempty"`
 	StatusMs   int64                    `json:"status_ms"`
 
+	// SuppressPhonePush Set by the Local Computer PhoneAlertGate to suppress mobile push delivery while preserving TeamHub state sync and Needs-You Inbox updates.
+	SuppressPhonePush *bool `json:"suppress_phone_push,omitempty"`
+
 	// Tail Last lines of the terminal with obvious secrets redacted on the Computer.
 	Tail     *string `json:"tail,omitempty"`
 	Template *string `json:"template,omitempty"`
