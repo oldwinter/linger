@@ -147,7 +147,7 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 
-  it("renders a single Onboarding Guide entry in Simple Mode Settings whose 4/6 click opens the 6-item checklist drawer", async () => {
+  it("renders the unified 3-group Everyday Mode Settings without the legacy top return bar", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -186,48 +186,20 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
       </QueryClientProvider>,
     );
 
-    // Duplicate pill in top return bar is removed; only the essentials nav entry exists.
+    // Legacy top return bar and duplicate guide pills are removed in Everyday Mode.
+    expect(
+      screen.queryByTestId("simple-settings-return-bar"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("simple-settings-open-guide"),
     ).not.toBeInTheDocument();
-    const navGuideBtn = screen.getByTestId("simple-settings-nav-guide");
-    expect(navGuideBtn).toBeVisible();
     expect(
-      screen.getAllByRole("button", { name: /Onboarding Guide/i }),
-    ).toHaveLength(1);
-
-    // Clicking the progress-badged entry opens the 6-item checklist drawer (not the 2-step modal).
-    const bar = screen.getByTestId("simple-settings-return-bar");
-    expect(bar).toContainElement(
-      screen.getByTestId("simple-settings-quick-pair-phone"),
-    );
-    expect(screen.getByTestId("simple-settings-back-btn")).toHaveAttribute(
-      "data-desktop-no-drag",
-      "",
-    );
+      screen.queryByTestId("simple-settings-nav-guide"),
+    ).not.toBeInTheDocument();
     expect(
-      screen.getByTestId("simple-settings-quick-pair-phone"),
-    ).toHaveAttribute("data-desktop-no-drag", "");
-    const bounds = vi
-      .spyOn(bar, "getBoundingClientRect")
-      .mockReturnValue(new DOMRect(0, 44, 1573, 43));
-    fireEvent.click(navGuideBtn);
-    const drawer = await screen.findByTestId("onboarding-lx-checklist-drawer");
-    expect(drawer).toBeVisible();
-    const backdrop = screen.getByTestId("onboarding-lx-checklist-backdrop");
-    expect(backdrop.style.getPropertyValue("--olx-settings-bar-bottom")).toBe(
-      "87px",
-    );
-    expect(
-      document.getElementById("lingerx-onboarding-lx-styles")?.textContent,
-    ).toContain("var(--olx-settings-bar-bottom, 0px)");
-    expect(getComputedStyle(drawer).maxHeight).toBe("100%");
-    bounds.mockReturnValue(new DOMRect(0, 56, 320, 75));
-    fireEvent.resize(window);
-    expect(backdrop.style.getPropertyValue("--olx-settings-bar-bottom")).toBe(
-      "131px",
-    );
-    expect(screen.queryByTestId("onboarding-lx-modal")).not.toBeInTheDocument();
+      screen.getByTestId("everyday-settings-switch-engineering"),
+    ).toBeVisible();
+    expect(screen.getByText("Models view")).toBeVisible();
   });
 
   it("hides Left navigation customization in General Settings under Simple Mode and shows it in Expert Mode", async () => {

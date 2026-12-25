@@ -6,6 +6,7 @@ import type {
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
 
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { MessageMarkdown } from "./message-markdown";
 
@@ -78,6 +79,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   readonly streaming?: boolean;
 }) {
   const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const setReplyRhythm = interfaceMode?.setReplyRhythm;
   const onOpenDocument = useCallback(
     (document: TeamHubMessageDocumentSegment) =>
@@ -114,12 +116,11 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   );
 
   const agentPlain = authorKind === "agent" && !hasCard;
+  const effectiveRhythm =
+    interfaceMode?.replyRhythm ??
+    (layoutPolicy.defaultNaturalReading ? "detailed" : "concise");
 
-  if (
-    interfaceMode?.simple &&
-    (interfaceMode.replyRhythm ?? "concise") === "concise" &&
-    agentPlain
-  ) {
+  if (interfaceMode?.simple && effectiveRhythm === "concise" && agentPlain) {
     return (
       <Suspense fallback={markdownFallback}>
         <LazyConciseReplyCard

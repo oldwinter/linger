@@ -291,8 +291,10 @@ describe("TelegramChannelCard on ChannelsSettingsPage", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId("simple-settings-essentials-nav")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Channels" })).toBeVisible();
+    expect(screen.getByTestId("everyday-settings-nav")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Phone & Channels" }),
+    ).toBeVisible();
     expect(screen.getByText("Channels route ready")).toBeVisible();
   });
 

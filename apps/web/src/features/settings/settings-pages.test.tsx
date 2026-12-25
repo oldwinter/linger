@@ -1285,42 +1285,36 @@ describe("Account API keys", () => {
 
     expect(await screen.findByText("Labs page")).toBeVisible();
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
-    const toggle = screen.getByTestId("simple-settings-toggle-expert");
 
-    // Non-essential route starts expanded with zero duplicate essential hrefs.
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    const expandedLinks = within(nav).getAllByRole("link");
-    const expandedHrefs = expandedLinks.map((link) =>
+    // Everyday Settings keeps its flat 3-group 8-item sidebar without jitter or duplicates
+    // and surfaces a restrained Engineering route banner with 1-click hot-switch.
+    const everydayLinks = within(nav).getAllByRole("link");
+    expect(everydayLinks).toHaveLength(8);
+    const everydayHrefs = everydayLinks.map((link) =>
       link.getAttribute("href"),
     );
-    expect(new Set(expandedHrefs).size).toBe(expandedHrefs.length);
-    for (const seg of ["models", "shortcuts", "phones", "general"]) {
+    expect(new Set(everydayHrefs).size).toBe(everydayHrefs.length);
+    for (const seg of [
+      "general",
+      "shortcuts",
+      "models",
+      "voice",
+      "my-rules",
+      "channels",
+      "system",
+      "about",
+    ]) {
       expect(
-        expandedHrefs.filter(
+        everydayHrefs.filter(
           (href) => href === `/t/tenant-northstar/settings/${seg}`,
         ),
       ).toHaveLength(1);
     }
 
-    // Clicking the collapse toggle on /settings/labs actually collapses the nav
-    // instead of staying a no-op, while keeping the active Labs link visible.
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    const collapsedLinks = within(nav).getAllByRole("link");
-    expect(collapsedLinks.length).toBeLessThan(expandedLinks.length);
-    expect(
-      within(nav).getByRole("link", { name: "Experimental features" }),
-    ).toBeVisible();
-    expect(within(nav).queryByRole("link", { name: "About" })).toBeNull();
-
-    // Clicking again re-expands all non-essential expert links without duplicates.
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(within(nav).getByRole("link", { name: "About" })).toBeVisible();
-    const reExpandedHrefs = within(nav)
-      .getAllByRole("link")
-      .map((link) => link.getAttribute("href"));
-    expect(new Set(reExpandedHrefs).size).toBe(reExpandedHrefs.length);
+    const banner = screen.getByTestId("everyday-settings-engineering-banner");
+    expect(banner).toBeVisible();
+    fireEvent.click(screen.getByTestId("everyday-settings-banner-switch-btn"));
+    expect(simpleModeValue.choose).toHaveBeenCalledWith("expert");
   });
 
   it("blocks same-tick double-clicks on DisconnectAccountDialog (#1468)", async () => {

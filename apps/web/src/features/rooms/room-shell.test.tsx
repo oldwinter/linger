@@ -1787,7 +1787,7 @@ describe("Room shell Tenant transition", () => {
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
   });
 
-  it("keeps the topbar resource health capsule without rendering a full-width memory pressure banner under critical pressure", async () => {
+  it("keeps the topbar resource health capsule in Engineering mode without rendering a full-width memory pressure banner under critical pressure", async () => {
     const desktop = window as { lingerDesktop?: Record<string, unknown> };
     const GIB = 1024 ** 3;
     const MIB = 1024 ** 2;
@@ -1826,6 +1826,12 @@ describe("Room shell Tenant transition", () => {
     markDesktopShell();
     try {
       await renderAccountShell({
+        configureRuntime: (runtime) => {
+          localStorage.setItem(
+            `linger.interface.v1:${runtime.seed.identity.account.id}`,
+            '{"mode":"expert"}',
+          );
+        },
         initialEntry: "/t/tenant-northstar/rooms",
       });
 

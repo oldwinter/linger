@@ -1,3 +1,14 @@
+import {
+  AiChipIcon,
+  BubbleChatIcon,
+  Idea01Icon,
+  InformationCircleIcon,
+  KeyboardIcon,
+  LayoutTwoColumnIcon,
+  Mic01Icon,
+  Shield01Icon,
+  UserIcon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -18,6 +29,7 @@ import {
 } from "react-router";
 
 import { isDesktopShell } from "@/app/desktop-shell";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useMobileViewport } from "@/components/ui/navigation-drawer";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -33,11 +45,11 @@ import {
 import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
 import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import {
-  SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS,
-  SimpleSettingsEssentialsNav,
-  SimpleSettingsReturnBar,
-} from "@/features/onboarding-lx/simple-settings-guard";
+  isEngineeringOnlySettingsSegment,
+  resolveLayoutPolicyFromContext,
+} from "@/features/rooms/interface-mode/layout-policy";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -249,19 +261,10 @@ export function SettingsLayout() {
   });
 
   const mode = useWorkspaceMode();
-  const isSimpleMode = Boolean(mode?.simple);
-  const onNonEssentialSegment =
-    sectionSegment !== undefined &&
-    !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(sectionSegment);
-  const [expertSettingsPreference, setExpertSettingsPreference] = useState<
-    boolean | null
-  >(null);
-  const expertSettingsExpanded =
-    expertSettingsPreference ?? onNonEssentialSegment;
-  useEffect(() => {
-    setExpertSettingsPreference(null);
-  }, [sectionSegment]);
-  const showCompactSimpleNav = isSimpleMode && !expertSettingsExpanded;
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
+  const isEverydaySettings = layoutPolicy.settingsLayout === "everyday";
+  const onEngineeringOnlySettingsRoute =
+    isEverydaySettings && isEngineeringOnlySettingsSegment(sectionSegment);
 
   const enterpriseStatus = useQuery({
     ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
@@ -286,6 +289,169 @@ export function SettingsLayout() {
     to: schema.to,
   });
 
+  const everydayGroups: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly items: readonly SettingsNavItem[];
+  }> = [
+    {
+      id: "everyday-appearance",
+      label: t(lm.settingsGroupAppearanceAndHabits),
+      items: [
+        {
+          icon: <Icon icon={UserIcon} size={14} />,
+          keywords: [
+            "general",
+            "profile",
+            "account",
+            "appearance",
+            "theme",
+            "language",
+            "layout",
+            "\u901a\u7528",
+            "\u5916\u89c2",
+            "\u4e3b\u9898",
+            "\u8bed\u8a00",
+            "\u754c\u9762\u5e03\u5c40",
+          ],
+          label: t(settingsMessages.general),
+          to: "general",
+        },
+        {
+          icon: <Icon icon={KeyboardIcon} size={14} />,
+          keywords: [
+            "shortcuts",
+            "hotkeys",
+            "keyboard",
+            "\u5feb\u6377\u952e",
+            "\u70ed\u952e",
+            "\u952e\u76d8",
+          ],
+          label: t(settingsMessages.shortcuts),
+          to: "shortcuts",
+        },
+      ],
+    },
+    {
+      id: "everyday-ai-voice",
+      label: t(lm.settingsGroupAiAndVoice),
+      items: [
+        {
+          icon: <Icon icon={AiChipIcon} size={14} />,
+          keywords: [
+            "models",
+            "local models",
+            "byok",
+            "subscription",
+            "ai",
+            "\u6a21\u578b",
+            "\u672c\u5730\u6a21\u578b",
+          ],
+          label: t(settingsMessages.models),
+          statusDot: modelsStatusDot,
+          to: "models",
+        },
+        {
+          icon: <Icon icon={Mic01Icon} size={14} />,
+          keywords: [
+            "voice",
+            "speech",
+            "read aloud",
+            "dictation",
+            "microphone",
+            "tts",
+            "asr",
+            "\u8bed\u97f3",
+            "\u6717\u8bfb",
+            "\u542c\u5199",
+            "\u9ea6\u514b\u98ce",
+          ],
+          label: t(lm.settingsItemVoiceAndSpeech),
+          to: "voice",
+        },
+        {
+          icon: <Icon icon={Idea01Icon} size={14} />,
+          keywords: [
+            "rules",
+            "my rules",
+            "proactive",
+            "quiet",
+            "\u89c4\u5219",
+            "\u6211\u7684\u89c4\u5219",
+          ],
+          label: t(settingsMessages.myRules),
+          to: "my-rules",
+        },
+      ],
+    },
+    {
+      id: "everyday-devices-privacy",
+      label: t(lm.settingsGroupDevicesFilesPrivacy),
+      items: [
+        {
+          count: phoneCount,
+          icon: <Icon icon={BubbleChatIcon} size={14} />,
+          keywords: [
+            "phone",
+            "phones",
+            "mobile",
+            "pairing",
+            "channels",
+            "wechat",
+            "feishu",
+            "lark",
+            "slack",
+            "telegram",
+            "discord",
+            "\u624b\u673a",
+            "\u914d\u5bf9",
+            "\u6d88\u606f\u6e20\u9053",
+            "\u6e20\u9053",
+            "\u5fae\u4fe1",
+            "\u98de\u4e66",
+          ],
+          label: t(lm.settingsItemPhoneAndChannels),
+          to: "channels",
+        },
+        {
+          icon: <Icon icon={Shield01Icon} size={14} />,
+          keywords: [
+            "privacy",
+            "storage",
+            "cleanup",
+            "folders",
+            "working folder",
+            "airlock",
+            "local",
+            "\u9690\u79c1",
+            "\u5b58\u50a8",
+            "\u6e05\u7406",
+            "\u5de5\u4f5c\u6587\u4ef6\u5939",
+            "\u8131\u654f",
+            "\u7eaf\u672c\u5730",
+          ],
+          label: t(lm.settingsItemPrivacyAndStorage),
+          to: "system",
+        },
+        {
+          icon: <Icon icon={InformationCircleIcon} size={14} />,
+          keywords: [
+            "about",
+            "updates",
+            "update",
+            "version",
+            "changelog",
+            "\u5173\u4e8e",
+            "\u66f4\u65b0",
+            "\u7248\u672c",
+          ],
+          label: t(lm.settingsItemAboutAndUpdates),
+          to: "about",
+        },
+      ],
+    },
+  ];
+
   const resolvedGroups = SETTINGS_NAV_GROUPS.map((group) => ({
     id: group.id,
     items: group.items
@@ -298,27 +464,16 @@ export function SettingsLayout() {
     : [];
 
   const visible = (item: SettingsNavItem) => isJumpPlaceVisible(item.to);
-  const items = [
+  const engineeringItems = [
     ...resolvedGroups.flatMap((group) => group.items),
     ...enterpriseItems,
   ].filter(visible);
-  const additional = (item: SettingsNavItem) =>
-    visible(item) &&
-    !(isSimpleMode && SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to));
-  const activeNonEssentialItem = onNonEssentialSegment
-    ? items.find(
-        (item) =>
-          item.to === sectionSegment ||
-          (item.to === "system" && sectionSegment === "resources"),
-      )
-    : undefined;
-  // In collapsed Simple Mode, keep search strictly restricted to curated Simple
-  // essentials so expert destinations (MCP, Skills, Tools) never leak into search
-  // even when collapsed from a deep-linked expert page.
-  const searchableItems = showCompactSimpleNav
-    ? items.filter((item) => SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to))
-    : items;
+  const everydayItems = everydayGroups
+    .flatMap((group) => group.items)
+    .filter(visible);
+  const searchableItems = isEverydaySettings ? everydayItems : engineeringItems;
   const results = searchSettings(searchableItems, term, t, {
+    includeNestedSystemRoutes: !isEverydaySettings,
     isToolVisible: (tool) =>
       !tool.requiredCoreModule ||
       coreModules.isEnabled(tool.requiredCoreModule),
@@ -342,8 +497,14 @@ export function SettingsLayout() {
     }
   };
 
-  const isSystemSectionActive =
-    sectionSegment === "system" || sectionSegment === "resources";
+  const isSystemSectionActive = isEverydaySettings
+    ? sectionSegment === "system" ||
+      sectionSegment === "resources" ||
+      sectionSegment === "privacy-router"
+    : sectionSegment === "system" || sectionSegment === "resources";
+  const isPhoneChannelsActive =
+    isEverydaySettings &&
+    (sectionSegment === "channels" || sectionSegment === "phones");
 
   const link = (
     item: SettingsNavItem,
@@ -354,7 +515,10 @@ export function SettingsLayout() {
     },
   ) => (
     <SettingsLink
-      forceActive={item.to === "system" && isSystemSectionActive}
+      forceActive={
+        (item.to === "system" && isSystemSectionActive) ||
+        (item.to === "channels" && isPhoneChannelsActive)
+      }
       highlighted={options?.highlighted}
       key={item.to}
       onKeyDown={onNavKeyDown}
@@ -366,7 +530,6 @@ export function SettingsLayout() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <SimpleSettingsReturnBar tenantId={tenantId} />
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <aside
           aria-label={t(settingsMessages.navigation)}
@@ -447,58 +610,79 @@ export function SettingsLayout() {
                   {t(settingsMessages.noResults)}
                 </span>
               )
+            ) : isEverydaySettings ? (
+              <div
+                className="contents md:flex md:min-h-0 md:flex-1 md:flex-col md:justify-between md:gap-4"
+                data-testid="everyday-settings-nav"
+              >
+                <div className="contents md:flex md:flex-col md:gap-0.5">
+                  {everydayGroups.map((group) => {
+                    const children = group.items.filter(visible);
+                    if (!children.length) return null;
+                    return (
+                      <div
+                        className="contents md:flex md:flex-col md:gap-0.5"
+                        data-settings-group={group.id}
+                        key={group.id}
+                      >
+                        <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted first:pt-1 md:block">
+                          {group.label}
+                        </p>
+                        {children.map((item) => link(item))}
+                      </div>
+                    );
+                  })}
+                </div>
+                {mode ? (
+                  <div
+                    className="hidden border-t border-border/70 px-2 pt-3 md:block"
+                    data-testid="everyday-settings-engineering-cue"
+                  >
+                    <p className="text-[11px] leading-relaxed text-app-muted">
+                      {t(lm.settingsEngineeringCuePrompt)}
+                    </p>
+                    <button
+                      className="mt-1.5 inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-testid="everyday-settings-switch-engineering"
+                      onClick={() => mode.choose("expert")}
+                      type="button"
+                    >
+                      <Icon icon={LayoutTwoColumnIcon} size={13} />
+                      <span>{t(lm.settingsEngineeringCueAction)}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             ) : (
               <>
-                {isSimpleMode && (
-                  <SimpleSettingsEssentialsNav
-                    expanded={expertSettingsExpanded}
-                    onToggleExpanded={() =>
-                      setExpertSettingsPreference(!expertSettingsExpanded)
-                    }
-                    phoneCount={phoneCount}
-                  />
-                )}
-                {showCompactSimpleNav ? (
-                  activeNonEssentialItem && (
+                {resolvedGroups.map((group) => {
+                  const children = group.items.filter(visible);
+                  if (!children.length) return null;
+                  return (
                     <div
-                      className="contents"
-                      data-testid="simple-settings-active-expert-item"
+                      className="contents md:flex md:flex-col md:gap-0.5"
+                      data-settings-group={group.id}
+                      key={group.id}
                     >
-                      {link(activeNonEssentialItem)}
-                    </div>
-                  )
-                ) : (
-                  <>
-                    {resolvedGroups.map((group) => {
-                      const children = group.items.filter(additional);
-                      if (!children.length) return null;
-                      return (
-                        <div
-                          className="contents md:flex md:flex-col md:gap-0.5"
-                          data-settings-group={group.id}
-                          key={group.id}
-                        >
-                          {group.label ? (
-                            <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted md:block">
-                              {group.label}
-                            </p>
-                          ) : null}
-                          {children.map((item) => link(item))}
-                        </div>
-                      );
-                    })}
-                    {enterpriseItems.length > 0 && (
-                      <div
-                        data-settings-enterprise-group="true"
-                        className="contents md:flex md:flex-col md:gap-0.5"
-                      >
+                      {group.label ? (
                         <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted md:block">
-                          {t(settingsMessages.groupEnterprise)}
+                          {group.label}
                         </p>
-                        {enterpriseItems.map((item) => link(item))}
-                      </div>
-                    )}
-                  </>
+                      ) : null}
+                      {children.map((item) => link(item))}
+                    </div>
+                  );
+                })}
+                {enterpriseItems.length > 0 && (
+                  <div
+                    data-settings-enterprise-group="true"
+                    className="contents md:flex md:flex-col md:gap-0.5"
+                  >
+                    <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted md:block">
+                      {t(settingsMessages.groupEnterprise)}
+                    </p>
+                    {enterpriseItems.map((item) => link(item))}
+                  </div>
                 )}
               </>
             )}
@@ -524,7 +708,14 @@ export function SettingsLayout() {
               </div>
             }
           >
-            <Outlet />
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {onEngineeringOnlySettingsRoute && mode ? (
+                <EngineeringSettingsRouteBanner
+                  onSwitch={() => mode.choose("expert")}
+                />
+              ) : null}
+              <Outlet />
+            </div>
           </Suspense>
         ) : (
           /* Positioned so absolute descendants (screen-reader text) clip here instead of
@@ -534,6 +725,48 @@ export function SettingsLayout() {
             data-testid="settings-content-viewport"
             ref={setViewportEl}
           >
+            {onEngineeringOnlySettingsRoute && mode ? (
+              <EngineeringSettingsRouteBanner
+                className="mx-auto mb-5 max-w-(--app-settings-width) rounded-xl border border-border/80"
+                onSwitch={() => mode.choose("expert")}
+              />
+            ) : null}
+            {isPhoneChannelsActive && companionMeshEnabled ? (
+              <div
+                aria-label={t(lm.phoneAndChannelsTitle)}
+                className="mx-auto mb-5 flex w-full max-w-(--app-settings-width) items-center gap-1"
+                data-testid="everyday-phone-channels-tabs"
+              >
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/50 p-0.5">
+                  <NavLink
+                    className={({ isActive }) =>
+                      cn(
+                        "rounded-md px-3 py-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        isActive
+                          ? "bg-card text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )
+                    }
+                    to="channels"
+                  >
+                    {t(lm.phoneAndChannelsChannelsTab)}
+                  </NavLink>
+                  <NavLink
+                    className={({ isActive }) =>
+                      cn(
+                        "rounded-md px-3 py-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        isActive
+                          ? "bg-card text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )
+                    }
+                    to="phones"
+                  >
+                    {t(lm.phoneAndChannelsPhoneTab)}
+                  </NavLink>
+                </div>
+              </div>
+            ) : null}
             <Suspense
               fallback={
                 <SettingsSectionLoading
@@ -546,6 +779,42 @@ export function SettingsLayout() {
           </ViewportTag>
         )}
       </div>
+    </div>
+  );
+}
+
+function EngineeringSettingsRouteBanner({
+  className,
+  onSwitch,
+}: {
+  readonly className?: string;
+  readonly onSwitch: () => void;
+}) {
+  const t = useT();
+  return (
+    <div
+      className={cn(
+        "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-app-surface-soft px-4 py-2 text-xs text-foreground",
+        className,
+      )}
+      data-testid="everyday-settings-engineering-banner"
+      role="status"
+    >
+      <div className="flex min-w-0 items-center gap-2 text-app-muted">
+        <Icon className="shrink-0" icon={LayoutTwoColumnIcon} size={14} />
+        <span className="truncate font-medium text-foreground">
+          {t(lm.settingsEngineeringRouteNotice)}
+        </span>
+      </div>
+      <Button
+        data-testid="everyday-settings-banner-switch-btn"
+        onClick={onSwitch}
+        size="compact"
+        tone="secondary"
+        type="button"
+      >
+        {t(lm.settingsEngineeringCueAction)}
+      </Button>
     </div>
   );
 }
