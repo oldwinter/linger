@@ -8,6 +8,15 @@ import {
 import type {
   DesktopHerdrCoreApi,
   DesktopHerdrCoreBridgeInfo,
+  HerdrCoreArchiveConversationQuery,
+  HerdrCoreArchiveCreateRequest,
+  HerdrCoreArchiveCreateResponse,
+  HerdrCoreArchiveDeleteResponse,
+  HerdrCoreArchiveListResponse,
+  HerdrCoreArchiveReopenRequest,
+  HerdrCoreArchiveReopenResponse,
+  HerdrCoreBranchRequest,
+  HerdrCoreBranchResponse,
   HerdrCoreConversationAgentV2,
   HerdrCoreConversationItem,
   HerdrCoreConversationPageResponse,
@@ -28,13 +37,26 @@ import type {
   HerdrCoreLoginSession,
   HerdrCoreMachine,
   HerdrCoreMachinesResponse,
+  HerdrCoreMutesPinsResponse,
+  HerdrCoreMutesUpdateRequest,
+  HerdrCorePinsUpdateRequest,
   HerdrCorePtyUsage,
   HerdrCorePutRequest,
   HerdrCorePutResponse,
   HerdrCoreReadResponse,
+  HerdrCoreRewindPointsQuery,
+  HerdrCoreRewindPointsResponse,
+  HerdrCoreRewindPreviewQuery,
+  HerdrCoreRewindPreviewResponse,
+  HerdrCoreRewindRequest,
+  HerdrCoreRewindResponse,
+  HerdrCoreSearchQuery,
+  HerdrCoreSearchResponse,
   HerdrCoreSendRequest,
   HerdrCoreSendResponse,
   HerdrCoreSessionRepairResponse,
+  HerdrCoreSleepSettings,
+  HerdrCoreSleepSettingsUpdateRequest,
   HerdrCoreStatusResponse,
   HerdrCoreSubagentConversationQuery,
   HerdrCoreTemplate,
@@ -62,6 +84,8 @@ export const VALID_HERDR_IMAGE_NAME_RE =
   /^[0-9a-f]{32}\.(png|jpg|jpeg|webp|gif)$/u;
 
 export const VALID_HERDR_TOOL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+
+export const VALID_HERDR_ARCHIVE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 
 export type HerdrCoreApiErrorKind =
   | "not_implemented"
@@ -204,6 +228,56 @@ export interface HerdrCoreClient {
     signal?: AbortSignal,
   ): Promise<void>;
   fetchConversationImage?(name: string, signal?: AbortSignal): Promise<Blob>;
+  getSleepSettings?(signal?: AbortSignal): Promise<HerdrCoreSleepSettings>;
+  updateSleepSettings?(
+    input: HerdrCoreSleepSettingsUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreSleepSettings>;
+  listArchive?(signal?: AbortSignal): Promise<HerdrCoreArchiveListResponse>;
+  createArchive?(
+    input: HerdrCoreArchiveCreateRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreArchiveCreateResponse>;
+  getArchiveConversation?(
+    query: HerdrCoreArchiveConversationQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreConversationPageResponse>;
+  reopenArchive?(
+    input: HerdrCoreArchiveReopenRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreArchiveReopenResponse>;
+  deleteArchive?(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreArchiveDeleteResponse>;
+  listRewindPoints?(
+    query: HerdrCoreRewindPointsQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRewindPointsResponse>;
+  previewRewind?(
+    query: HerdrCoreRewindPreviewQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRewindPreviewResponse>;
+  executeRewind?(
+    input: HerdrCoreRewindRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRewindResponse>;
+  branchSession?(
+    input: HerdrCoreBranchRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreBranchResponse>;
+  searchSessions?(
+    query: HerdrCoreSearchQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreSearchResponse>;
+  updateMutes?(
+    input: HerdrCoreMutesUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreMutesPinsResponse>;
+  updatePins?(
+    input: HerdrCorePinsUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreMutesPinsResponse>;
 }
 
 export function getDesktopHerdrCoreApi(): DesktopHerdrCoreApi | undefined {
@@ -1599,6 +1673,344 @@ export function createHerdrCoreClient(
         reader.releaseLock();
       }
     },
+    getSleepSettings: async (signal) =>
+      normalizeSleepSettings(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreSleepSettings>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/sleep-settings",
+                {
+                  params: { path: { computerId } },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreSleepSettings>("/sleep-settings", { signal })),
+      ),
+    updateSleepSettings: async (input, signal) =>
+      normalizeSleepSettings(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreSleepSettings>(() =>
+              teamHubApi.PUT(
+                "/api/v1/computers/{computerId}/herdr-core/sleep-settings",
+                {
+                  params: { path: { computerId } },
+                  body: input,
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreSleepSettings>("/sleep-settings", {
+              method: "PUT",
+              body: input,
+              signal,
+            })),
+      ),
+    listArchive: async (signal) => {
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreArchiveListResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/archive",
+              {
+                params: { path: { computerId } },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreArchiveListResponse>("/archive", { signal }));
+      return {
+        entries: Array.isArray(raw?.entries) ? raw.entries : [],
+      };
+    },
+    createArchive: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreArchiveCreateResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/archive",
+              {
+                params: { path: { computerId } },
+                body: {
+                  ...input,
+                  labels: input.labels ? { ...input.labels } : undefined,
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreArchiveCreateResponse>("/archive", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    getArchiveConversation: async (query, signal) => {
+      const id = query.id.trim();
+      if (!VALID_HERDR_ARCHIVE_ID_RE.test(id) || id.includes("..")) {
+        throw new HerdrCoreApiError({
+          status: 400,
+          kind: "error",
+          code: "INVALID_REQUEST",
+          message: "Invalid archive identifier.",
+        });
+      }
+      return normalizeConversationPageResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreConversationPageResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/archive/conversation",
+                {
+                  params: {
+                    path: { computerId },
+                    query: {
+                      id,
+                      before: query.before,
+                      limit: query.limit ?? 60,
+                    },
+                  },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreConversationPageResponse>(
+              "/archive/conversation",
+              {
+                query: {
+                  id,
+                  before: query.before,
+                  limit: query.limit ?? 60,
+                },
+                signal,
+              },
+            )),
+      );
+    },
+    reopenArchive: (input, signal) => {
+      const id = input.id.trim();
+      if (!VALID_HERDR_ARCHIVE_ID_RE.test(id) || id.includes("..")) {
+        return Promise.reject(
+          new HerdrCoreApiError({
+            status: 400,
+            kind: "error",
+            code: "INVALID_REQUEST",
+            message: "Invalid archive identifier.",
+          }),
+        );
+      }
+      const payload: HerdrCoreArchiveReopenRequest = {
+        id,
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+      };
+      return teamHubApi
+        ? runTeamHub<HerdrCoreArchiveReopenResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/archive/reopen",
+              {
+                params: { path: { computerId } },
+                body: payload,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreArchiveReopenResponse>("/archive/reopen", {
+            method: "POST",
+            body: payload,
+            signal,
+          });
+    },
+    deleteArchive: (id, signal) => {
+      const trimmed = id.trim();
+      if (!VALID_HERDR_ARCHIVE_ID_RE.test(trimmed) || trimmed.includes("..")) {
+        return Promise.reject(
+          new HerdrCoreApiError({
+            status: 400,
+            kind: "error",
+            code: "INVALID_REQUEST",
+            message: "Invalid archive identifier.",
+          }),
+        );
+      }
+      return teamHubApi
+        ? runTeamHub<HerdrCoreArchiveDeleteResponse>(() =>
+            teamHubApi.DELETE(
+              "/api/v1/computers/{computerId}/herdr-core/archive/{id}",
+              {
+                params: { path: { computerId, id: trimmed } },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreArchiveDeleteResponse>(
+            `/archive/${encodeURIComponent(trimmed)}`,
+            {
+              method: "DELETE",
+              signal,
+            },
+          );
+    },
+    listRewindPoints: async (query, signal) => {
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreRewindPointsResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/rewind/points",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    address: query.address,
+                    cwd: query.cwd || undefined,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreRewindPointsResponse>("/rewind/points", {
+            query: {
+              address: query.address,
+              cwd: query.cwd,
+            },
+            signal,
+          }));
+      return {
+        address: raw?.address ?? query.address,
+        points: Array.isArray(raw?.points) ? raw.points : [],
+      };
+    },
+    previewRewind: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreRewindPreviewResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/rewind/preview",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    address: query.address,
+                    message_id: query.message_id,
+                    cwd: query.cwd || undefined,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreRewindPreviewResponse>("/rewind/preview", {
+            query: {
+              address: query.address,
+              message_id: query.message_id,
+              cwd: query.cwd,
+            },
+            signal,
+          }),
+    executeRewind: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreRewindResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/rewind",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreRewindResponse>("/rewind", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    branchSession: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreBranchResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/branch",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreBranchResponse>("/branch", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    searchSessions: async (query, signal) => {
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreSearchResponse>(() =>
+            teamHubApi.GET("/api/v1/computers/{computerId}/herdr-core/search", {
+              params: {
+                path: { computerId },
+                query: {
+                  q: query.q,
+                  limit: query.limit,
+                },
+              },
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreSearchResponse>("/search", {
+            query: {
+              q: query.q,
+              limit: query.limit,
+            },
+            signal,
+          }));
+      return {
+        query: raw?.query ?? query.q,
+        hits: Array.isArray(raw?.hits) ? raw.hits : [],
+      };
+    },
+    updateMutes: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreMutesPinsResponse>(() =>
+            teamHubApi.PUT("/api/v1/computers/{computerId}/herdr-core/mutes", {
+              params: { path: { computerId } },
+              body: input,
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreMutesPinsResponse>("/mutes", {
+            method: "PUT",
+            body: input,
+            signal,
+          }),
+    updatePins: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreMutesPinsResponse>(() =>
+            teamHubApi.PUT("/api/v1/computers/{computerId}/herdr-core/pins", {
+              params: { path: { computerId } },
+              body: input,
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreMutesPinsResponse>("/pins", {
+            method: "PUT",
+            body: input,
+            signal,
+          }),
+  };
+}
+
+function normalizeSleepSettings(
+  raw: HerdrCoreSleepSettings | null | undefined,
+): HerdrCoreSleepSettings {
+  return {
+    auto_sleep_enabled: Boolean(raw?.auto_sleep_enabled),
+    pty_emergency_archive_enabled: Boolean(raw?.pty_emergency_archive_enabled),
+    idle_timeout_seconds:
+      typeof raw?.idle_timeout_seconds === "number" &&
+      Number.isFinite(raw.idle_timeout_seconds)
+        ? Math.max(60, Math.min(86_400, Math.floor(raw.idle_timeout_seconds)))
+        : 1_800,
+    rest_shell_timeout_seconds:
+      typeof raw?.rest_shell_timeout_seconds === "number" &&
+      Number.isFinite(raw.rest_shell_timeout_seconds)
+        ? Math.max(
+            60,
+            Math.min(86_400, Math.floor(raw.rest_shell_timeout_seconds)),
+          )
+        : 7_200,
   };
 }
 
