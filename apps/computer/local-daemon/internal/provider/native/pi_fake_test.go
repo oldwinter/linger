@@ -3,6 +3,7 @@ package native
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -60,6 +61,7 @@ type piFakeProcess struct {
 	out         sync.Mutex
 	cleared     bool
 	promptCount int
+	reviewDue   map[string]bool
 }
 
 func (f *piFakeProcess) send(value any) {
@@ -634,6 +636,7 @@ func (f *piFakeProcess) act() int {
 		f.tool("call_ls", "bash", false)
 		f.finish()
 	case "review":
+		f.reviewDue = map[string]bool{"ui-other": true, "ui-review": true}
 		// Another extension's dialog first: the Daemon cancels it.
 		f.send(map[string]any{"type": "extension_ui_request", "id": "ui-other", "method": "confirm", "title": "Clear session?", "message": "x"})
 		f.send(map[string]any{"type": "extension_ui_request", "id": "ui-notify", "method": "notify", "message": "x"})
@@ -678,20 +681,33 @@ func (f *piFakeProcess) act() int {
 	return -1
 }
 
-// dialogAnswered records one extension UI response and finishes the turn
-// once the review is answered. It returns an exit code, or -1.
+// dialogAnswered records every response, including unexpected and duplicate IDs.
+// A review turn finishes only after both dialogs are on disk, in either order.
 func (f *piFakeProcess) dialogAnswered(line []byte) int {
-	if path := os.Getenv(piFakeDialogEnv); path != "" {
-		if log, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
-			_, _ = log.Write(line)
-			_ = log.Close()
+	if path := os.Getenv(piFakeDialogEnv); path != "" || f.mode == "review" {
+		log, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err == nil {
+			_, writeErr := log.Write(line)
+			err = errors.Join(writeErr, log.Close())
+		}
+		if err != nil && f.mode == "review" {
+			fmt.Fprintln(os.Stderr, "record Pi review response:", err)
+			return 27
 		}
 	}
 	var answer struct{ ID string }
 	if json.Unmarshal(line, &answer) != nil {
 		return 22
 	}
-	if answer.ID == "ui-review" {
+	if f.mode == "review" {
+		if !f.reviewDue[answer.ID] {
+			return -1
+		}
+		delete(f.reviewDue, answer.ID)
+		if len(f.reviewDue) == 0 {
+			f.finish()
+		}
+	} else if answer.ID == "ui-review" {
 		f.finish()
 	}
 	return -1
