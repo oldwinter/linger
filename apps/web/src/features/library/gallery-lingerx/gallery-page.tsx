@@ -335,7 +335,7 @@ export function LibraryGalleryView({
             />
             <input
               aria-label={t(m.searchLabel)}
-              className="h-8 w-full rounded-lg border border-border bg-card pr-7 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+              className="h-8 w-full rounded-lg border border-border bg-card pr-7 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
               data-testid="gallery-search-input"
               onChange={(event) => setSearchDraft(event.target.value)}
               placeholder={t(m.searchPlaceholder)}
@@ -437,6 +437,7 @@ export function LibraryGalleryView({
           </div>
           {hasActiveFilters ? (
             <Button
+              data-voice-risk="confirm"
               onClick={() => {
                 setRoomId("");
                 setSearchDraft("");

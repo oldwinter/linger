@@ -2417,6 +2417,27 @@ operations:
       - inbox
       - unsnooze
     server_action: inbox_needs_you_unsnooze
+  - method: GET
+    path: /v0/tenants/{tenantId}/library/gallery
+    operation_id: listLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Library masonry image gallery browse and filter surface.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/clear
+    operation_id: clearLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
+    operation_id: hideLibraryGalleryImage
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction

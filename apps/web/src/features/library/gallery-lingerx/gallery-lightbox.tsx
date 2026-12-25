@@ -362,6 +362,7 @@ export function GalleryLightbox({
           <button
             aria-label={t(commonMessages.close)}
             className="absolute inset-0 z-0 cursor-default"
+            data-voice-close
             onClick={onClose}
             tabIndex={-1}
             type="button"
@@ -489,6 +490,7 @@ export function GalleryLightbox({
             <Button
               className="!border-red-400/30 !bg-red-500/20 !text-red-100 hover:!bg-red-500/35"
               data-testid="gallery-lightbox-hide"
+              data-voice-risk="never"
               onClick={() => onHideItem(item)}
               size="compact"
               title={t(m.removeFromGalleryHint)}

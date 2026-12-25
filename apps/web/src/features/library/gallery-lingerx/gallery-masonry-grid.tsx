@@ -394,6 +394,7 @@ const GalleryMasonryCard = memo(function GalleryMasonryCard({
             aria-label={t(m.removeFromGallery)}
             className="inline-flex size-7 items-center justify-center rounded-lg bg-black/50 text-white backdrop-blur-xs transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             data-testid="gallery-card-hide"
+            data-voice-risk="never"
             onClick={(event) => {
               event.stopPropagation();
               onHide(item);
