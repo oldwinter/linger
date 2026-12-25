@@ -4,10 +4,11 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
-import { type ContextType, type ReactNode } from "react";
+import { useMemo, type ContextType, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
@@ -16,6 +17,7 @@ import zhCatalog from "@/i18n/locales/lingerx/herdr-core-ux.zh-CN.json";
 
 import {
   createHerdrCoreClient,
+  HerdrCoreApiError,
   parseHerdrCoreConversationSseEvent,
   VALID_HERDR_IMAGE_NAME_RE,
 } from "../api";
@@ -32,6 +34,7 @@ import type {
   HerdrCoreStatusResponse,
 } from "../types";
 import { EMPTY_PAGE_GRACE_MS } from "./conversation-stability";
+import { SettledItemsList } from "./conversation-v2-items";
 import {
   formatContextTokensCompact,
   hasConversationV2Feature,
@@ -39,6 +42,7 @@ import {
   mergeConversationItemsAppend,
   mergeConversationItemsPrepend,
   splitSettledAndLiveItems,
+  useConversationV2Stream,
 } from "./conversation-v2-state";
 import { herdrCoreUxMessages } from "./herdr-core-ux.messages";
 import { computeTurnSummaries } from "./turn-changes-summary";
@@ -511,10 +515,10 @@ describe("Wave 2B: Upward Pagination, 7 SSE Events, Disconnect Recovery & Lifecy
     const loadEarlierBtn = await screen.findByTestId("herdr-v2-load-earlier");
     const transcriptEl = screen.getByTestId("herdr-transcript");
 
-    let mockScrollHeight = 400;
     Object.defineProperty(transcriptEl, "scrollHeight", {
       configurable: true,
-      get: () => mockScrollHeight,
+      get: () =>
+        transcriptEl.textContent?.includes("Earlier prompt") ? 760 : 400,
     });
     transcriptEl.scrollTop = 20;
 
@@ -525,7 +529,6 @@ describe("Wave 2B: Upward Pagination, 7 SSE Events, Disconnect Recovery & Lifecy
       getConversation.mock.calls.filter((c) => c[0]?.before === 100),
     ).toHaveLength(1);
 
-    mockScrollHeight = 760;
     await act(async () => {
       earlierDeferred.resolve(
         sampleV2Page({
@@ -1482,6 +1485,812 @@ describe("Wave 2B: Todos, Subagent Drawer, Queued Send Now & Everyday vs Enginee
     expect(screen.getByTestId("herdr-v2-context-effort").textContent).toContain(
       "high",
     );
+  });
+});
+
+describe("Wave 2B: Gate Round 2 Regressions (P1-1..P1-5, P2-1..P2-5, Nits)", () => {
+  it("P1-1: passes tool.id (never tool.subagent_id) for Antigravity subagents and hides inspect button on ordinary background Bash", async () => {
+    const getSubagentConversation = vi.fn(async () =>
+      sampleV2Page({
+        items: [{ id: "child-1", kind: "assistant", text: "Child result" }],
+      }),
+    );
+
+    const client = createMockClient({
+      getConversation: vi.fn(async () =>
+        sampleV2Page({
+          agent: "agy",
+          items: [
+            {
+              id: "item-bg-bash",
+              kind: "tool",
+              text: "npm run dev",
+              tool: {
+                id: "call_bash_bg_1",
+                name: "Bash",
+                summary: "npm run dev",
+                background: true,
+                done: false,
+              },
+            },
+            {
+              id: "item-agy-sub",
+              kind: "tool",
+              text: "Codebase researcher",
+              tool: {
+                id: "call_sub_tool_id_42",
+                name: "invoke_subagent",
+                summary: "Codebase researcher",
+                subagent_id: "uuid-child-conv-9999",
+                done: true,
+              },
+            },
+          ],
+        }),
+      ),
+      getSubagentConversation,
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    renderWithProviders(
+      <TerminalLightView
+        canWrite={false}
+        client={client}
+        onRefreshList={vi.fn()}
+        onToggleWrite={vi.fn()}
+        status={v2Status()}
+        terminal={sampleTerminal({ address: "t-p1-1" })}
+      />,
+      { simple: false },
+    );
+
+    const inspectButtons = await screen.findAllByTestId(
+      "herdr-v2-tool-inspect-subagent",
+    );
+    // Only invoke_subagent gets the inspect trigger; background Bash does NOT
+    expect(inspectButtons).toHaveLength(1);
+
+    fireEvent.click(inspectButtons[0]!);
+    await waitFor(() => {
+      expect(getSubagentConversation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          address: "t-p1-1",
+          tool_id: "call_sub_tool_id_42",
+        }),
+        expect.any(AbortSignal),
+      );
+    });
+    expect(getSubagentConversation).not.toHaveBeenCalledWith(
+      expect.objectContaining({ tool_id: "uuid-child-conv-9999" }),
+      expect.anything(),
+    );
+  });
+
+  it("P1-2: invokes onBeforePrepend synchronously before setState commits during upward loadEarlier", async () => {
+    const order: string[] = [];
+    const getConversation = vi.fn(async (query: { before?: number }) => {
+      if (query.before === 100) {
+        return sampleV2Page({
+          start: 0,
+          end: 100,
+          has_more: false,
+          items: [{ id: "u0", kind: "user", text: "Older item" }],
+        });
+      }
+      return sampleV2Page({ start: 100, end: 500, has_more: true });
+    });
+
+    const client = createMockClient({
+      getConversation,
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    let lastItemCount = 0;
+    const { result } = renderHook(() => {
+      const hook = useConversationV2Stream({
+        client,
+        address: "t-p1-2",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: true,
+      });
+      if (hook.items.length !== lastItemCount) {
+        lastItemCount = hook.items.length;
+        order.push(`render:${hook.items.length}`);
+      }
+      return hook;
+    });
+
+    await waitFor(() => {
+      expect(result.current.isV2Active).toBe(true);
+      expect(result.current.items).toHaveLength(2);
+    });
+
+    order.length = 0;
+    await act(async () => {
+      const added = await result.current.loadEarlier(() => {
+        order.push("onBeforePrepend");
+      });
+      order.push(`resolved:${added}`);
+    });
+
+    expect(order[0]).toBe("onBeforePrepend");
+    expect(order).toContain("render:3");
+    expect(order.indexOf("onBeforePrepend")).toBeLessThan(
+      order.indexOf("render:3"),
+    );
+  });
+
+  it("P1-3: refresh() reloads from offset 0 & restarts SSE on truncation, aborts on unmount, and reloadAfterSessionChange aborts in-flight before= pagination", async () => {
+    const refreshSignals: AbortSignal[] = [];
+    const earlierSignals: AbortSignal[] = [];
+    let streamCount = 0;
+    let streamHandlers: HerdrCoreConversationStreamHandlers | null = null;
+    const earlierDeferred = deferred<HerdrCoreConversationPageResponse>();
+    const hangingRefreshDeferred =
+      deferred<HerdrCoreConversationPageResponse>();
+    let refreshMode: "truncate" | "hang" = "truncate";
+
+    const getConversation = vi.fn(
+      async (
+        query: { before?: number; since?: number; limit?: number },
+        signal?: AbortSignal,
+      ) => {
+        if (query.before !== undefined) {
+          if (signal) earlierSignals.push(signal);
+          return earlierDeferred.promise;
+        }
+        if (query.since !== undefined) {
+          if (signal) refreshSignals.push(signal);
+          if (refreshMode === "hang") {
+            return hangingRefreshDeferred.promise;
+          }
+          // Truncated: backend returns empty items and end < since
+          return sampleV2Page({
+            session_id: "sess-1",
+            start: 0,
+            end: 80,
+            has_more: false,
+            items: [],
+          });
+        }
+        // Full reload from offset 0 (no before/since)
+        if (streamCount > 0) {
+          return sampleV2Page({
+            session_id: "sess-1",
+            start: 0,
+            end: 80,
+            has_more: false,
+            items: [
+              { id: "fresh-0", kind: "assistant", text: "Reloaded from 0" },
+            ],
+          });
+        }
+        return sampleV2Page({
+          session_id: "sess-1",
+          start: 100,
+          end: 500,
+          has_more: true,
+        });
+      },
+    );
+
+    const subscribeConversationStream = vi.fn(
+      async (
+        _p: { readonly address: string; readonly from?: number },
+        handlers: HerdrCoreConversationStreamHandlers,
+        signal?: AbortSignal,
+      ) => {
+        streamCount += 1;
+        streamHandlers = handlers;
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    );
+
+    const client = createMockClient({
+      getConversation,
+      subscribeConversationStream,
+    });
+
+    const { result, unmount } = renderHook(() =>
+      useConversationV2Stream({
+        client,
+        address: "t-p1-3",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: true,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.isV2Active).toBe(true);
+      expect(streamHandlers).not.toBeNull();
+    });
+
+    // Start an in-flight before=100 pagination request
+    act(() => {
+      void result.current.loadEarlier();
+    });
+    expect(earlierSignals).toHaveLength(1);
+    expect(earlierSignals[0]!.aborted).toBe(false);
+
+    // Call refresh() while backend is truncated (end=80 < since=500) ->
+    // MUST abort in-flight before= request, reload from offset 0 (NOT wipe!), and restart SSE
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    expect(earlierSignals[0]!.aborted).toBe(true);
+    expect(result.current.items.map((i) => i.text)).toEqual([
+      "Reloaded from 0",
+    ]);
+    expect(subscribeConversationStream).toHaveBeenCalledTimes(2);
+
+    // Start an in-flight refresh and unmount -> refresh AbortSignal MUST abort
+    refreshMode = "hang";
+    act(() => {
+      void result.current.refresh();
+    });
+    const lastRefreshSignal = refreshSignals[refreshSignals.length - 1]!;
+    expect(lastRefreshSignal.aborted).toBe(false);
+    unmount();
+    expect(lastRefreshSignal.aborted).toBe(true);
+  });
+
+  it("P1-4: keeps settledItems referentially identical and causes 0 SettledItemsList re-renders during live-tail SSE appends", async () => {
+    let streamHandlers: HerdrCoreConversationStreamHandlers | null = null;
+    const client = createMockClient({
+      getConversation: vi.fn(async () =>
+        sampleV2Page({
+          start: 0,
+          end: 200,
+          items: [
+            { id: "u1", kind: "user", text: "Turn 1 prompt" },
+            { id: "a1", kind: "assistant", text: "Turn 1 reply" },
+            { id: "u2", kind: "user", text: "Turn 2 prompt" },
+            { id: "a2", kind: "assistant", text: "Turn 2 partial" },
+          ],
+        }),
+      ),
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        streamHandlers = handlers;
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    let settledSummaryComputations = 0;
+    let latestSettledRef: readonly HerdrCoreConversationItem[] = [];
+    let summaryLookupCount = 0;
+    const noop = () => undefined;
+
+    function TestHarness() {
+      const v2 = useConversationV2Stream({
+        client,
+        address: "t-p1-4",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: true,
+      });
+      latestSettledRef = v2.settledItems;
+      const summaries = useMemo(() => {
+        settledSummaryComputations += 1;
+        const map = computeTurnSummaries(v2.settledItems, null);
+        const origGet = map.get.bind(map);
+        map.get = (key: number) => {
+          summaryLookupCount += 1;
+          return origGet(key);
+        };
+        return map;
+      }, [v2.settledItems]);
+      return (
+        <div>
+          <SettledItemsList
+            assistantLabel="Claude Code"
+            baseIndex={0}
+            client={client}
+            items={v2.settledItems}
+            onOpenLightbox={noop}
+            simple={false}
+            turnSummaries={summaries}
+          />
+          <span data-testid="live-tail-text">
+            {v2.liveItems.map((i) => i.text).join("|")}
+          </span>
+        </div>
+      );
+    }
+
+    renderWithProviders(<TestHarness />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("live-tail-text").textContent).toContain(
+        "Turn 2 partial",
+      );
+      expect(streamHandlers).not.toBeNull();
+    });
+
+    const settledRefBefore = latestSettledRef;
+    expect(settledRefBefore).toHaveLength(2);
+    const summaryComputationsBefore = settledSummaryComputations;
+    // Initial mount called turnSummaries.get once per settled item (2 items)
+    expect(summaryLookupCount).toBe(2);
+    summaryLookupCount = 0;
+
+    // Emit 3 consecutive live-tail SSE updates -> settledItems reference MUST NOT change,
+    // settled turn summaries MUST NOT recompute, and SettledItemsList MUST have 0 re-renders!
+    for (let step = 1; step <= 3; step += 1) {
+      act(() => {
+        streamHandlers!.onMessage({
+          kind: "items",
+          data: {
+            agent: "claude",
+            session_id: "sess-1",
+            start: 200,
+            end: 200 + step * 30,
+            has_more: false,
+            items: [
+              { id: "a2", kind: "assistant", text: `Turn 2 stream #${step}` },
+            ],
+          },
+        });
+      });
+      expect(screen.getByTestId("live-tail-text").textContent).toContain(
+        `Turn 2 stream #${step}`,
+      );
+      expect(latestSettledRef).toBe(settledRefBefore);
+    }
+
+    expect(summaryLookupCount).toBe(0);
+    expect(settledSummaryComputations).toBe(summaryComputationsBefore);
+  });
+
+  it("P1-5: stops auto-reconnect on HTTP 401/403/400 and honors Retry-After or pauses on HTTP 429", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      for (const status of [400, 401, 403] as const) {
+        const subscribeConversationStream = vi.fn(async () => {
+          throw new HerdrCoreApiError({
+            status,
+            kind: "error",
+            message: `HTTP ${status}`,
+          });
+        });
+        const getConversation = vi.fn(async () => sampleV2Page());
+        const client = createMockClient({
+          getConversation,
+          subscribeConversationStream,
+        });
+
+        const { result, unmount } = renderHook(() =>
+          useConversationV2Stream({
+            client,
+            address: `t-err-${status}`,
+            createdMs: 1_000,
+            enabled: true,
+            autoRefresh: true,
+          }),
+        );
+
+        await waitFor(() => {
+          expect(subscribeConversationStream).toHaveBeenCalledTimes(1);
+          expect(result.current.streamStatus).toBe("idle");
+        });
+
+        await act(async () => {
+          vi.advanceTimersByTime(30_000);
+        });
+        // Zero reconnect attempts after 30s!
+        expect(subscribeConversationStream).toHaveBeenCalledTimes(1);
+        expect(getConversation).toHaveBeenCalledTimes(1);
+        unmount();
+      }
+
+      // HTTP 429 WITH retryAfterSeconds schedules reconnect at retryAfterSeconds
+      let attempt429 = 0;
+      const subscribe429 = vi.fn(async (_p, handlers, signal) => {
+        attempt429 += 1;
+        if (attempt429 === 1) {
+          throw new HerdrCoreApiError({
+            status: 429,
+            kind: "rate_limited",
+            message: "Too many requests",
+            retryAfterSeconds: 3,
+          });
+        }
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      });
+      const client429 = createMockClient({
+        getConversation: vi.fn(async () => sampleV2Page()),
+        subscribeConversationStream: subscribe429,
+      });
+      const { result: res429, unmount: unmount429 } = renderHook(() =>
+        useConversationV2Stream({
+          client: client429,
+          address: "t-429-retry",
+          createdMs: 1_000,
+          enabled: true,
+          autoRefresh: true,
+        }),
+      );
+      await waitFor(() => {
+        expect(res429.current.streamStatus).toBe("reconnecting");
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2_500);
+      });
+      expect(subscribe429).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      await waitFor(() => {
+        expect(subscribe429).toHaveBeenCalledTimes(2);
+      });
+      unmount429();
+
+      // HTTP 429 WITHOUT retryAfterSeconds pauses automatic retry
+      const subscribe429Pause = vi.fn(async () => {
+        throw new HerdrCoreApiError({
+          status: 429,
+          kind: "rate_limited",
+          message: "Rate limited",
+        });
+      });
+      const client429Pause = createMockClient({
+        getConversation: vi.fn(async () => sampleV2Page()),
+        subscribeConversationStream: subscribe429Pause,
+      });
+      const { result: res429Pause, unmount: unmount429Pause } = renderHook(() =>
+        useConversationV2Stream({
+          client: client429Pause,
+          address: "t-429-pause",
+          createdMs: 1_000,
+          enabled: true,
+          autoRefresh: true,
+        }),
+      );
+      await waitFor(() => {
+        expect(subscribe429Pause).toHaveBeenCalledTimes(1);
+        expect(res429Pause.current.streamStatus).toBe("idle");
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(subscribe429Pause).toHaveBeenCalledTimes(1);
+      unmount429Pause();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P2-1: aborts SubagentDrillDownDrawer loadEarlier on unmount, guards Escape for IME/external menus, and restores lightbox focus", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:focus-test-img");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+    const subSignals: AbortSignal[] = [];
+    const subLoadMoreDeferred = deferred<HerdrCoreConversationPageResponse>();
+    const getSubagentConversation = vi.fn(
+      async (query: { before?: number }, signal?: AbortSignal) => {
+        if (query.before !== undefined) {
+          if (signal) subSignals.push(signal);
+          return subLoadMoreDeferred.promise;
+        }
+        return sampleV2Page({
+          start: 50,
+          end: 200,
+          has_more: true,
+          items: [{ id: "s1", kind: "assistant", text: "Subagent work" }],
+        });
+      },
+    );
+
+    const client = createMockClient({
+      getConversation: vi.fn(async () =>
+        sampleV2Page({
+          items: [
+            {
+              id: "img-dup",
+              kind: "assistant",
+              text: "Two identical images",
+              images: [
+                {
+                  name: VALID_IMG_NAME,
+                  url: `/herdr-core/image/${VALID_IMG_NAME}`,
+                  mime: "image/png",
+                },
+                {
+                  name: VALID_IMG_NAME,
+                  url: `/herdr-core/image/${VALID_IMG_NAME}`,
+                  mime: "image/png",
+                },
+              ],
+            },
+          ],
+          pending_subagents: [
+            { tool_id: "sub_abort_1", role: "Worker", running: true },
+          ],
+        }),
+      ),
+      getSubagentConversation,
+      fetchConversationImage: vi.fn(
+        async () => new Blob(["png"], { type: "image/png" }),
+      ),
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    const { unmount } = renderWithProviders(
+      <div>
+        <div data-testid="external-menu" role="menu" />
+        <TerminalLightView
+          canWrite={false}
+          client={client}
+          onRefreshList={vi.fn()}
+          onToggleWrite={vi.fn()}
+          status={v2Status()}
+          terminal={sampleTerminal({ address: "t-p2-1" })}
+        />
+      </div>,
+      { simple: false },
+    );
+
+    // Duplicate image names render two thumbs cleanly (Nit 3)
+    const thumbs = await screen.findAllByTestId("herdr-v2-image-thumb");
+    expect(thumbs).toHaveLength(2);
+
+    // Open lightbox from first thumb -> IME Escape does NOT close -> real Escape closes & restores focus!
+    thumbs[0]!.focus();
+    fireEvent.click(thumbs[0]!);
+    expect(screen.getByTestId("herdr-image-lightbox")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(screen.getByTestId("herdr-image-lightbox")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("herdr-image-lightbox")).toBeNull();
+    });
+    expect(document.activeElement).toBe(thumbs[0]);
+
+    // Open subagent drawer: external [role="menu"] open -> Escape must NOT close drawer
+    fireEvent.click(screen.getByTestId("herdr-v2-subagent-pill-sub_abort_1"));
+    const loadMoreBtn = await screen.findByTestId(
+      "herdr-subagent-load-earlier",
+    );
+
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(screen.getByTestId("herdr-subagent-drawer")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    // External role="menu" is present -> drawer stays open
+    expect(screen.getByTestId("herdr-subagent-drawer")).toBeInTheDocument();
+
+    // Start loadEarlier in subagent drawer, then unmount -> AbortSignal MUST abort
+    fireEvent.click(loadMoreBtn);
+    expect(subSignals).toHaveLength(1);
+    expect(subSignals[0]!.aborted).toBe(false);
+
+    unmount();
+    expect(subSignals[0]!.aborted).toBe(true);
+  });
+
+  it("P2-2: scrubs raw Send now errors in Everyday Mode with zero developer jargon", async () => {
+    const client = createMockClient({
+      sendKeys: vi.fn(async () => {
+        throw new Error("herdr-core daemon 503 PTY socket closed unexpectedly");
+      }),
+      getConversation: vi.fn(async () =>
+        sampleV2Page({
+          agent: "claude",
+          queued: [{ id: "q1", text: "Ship it" }],
+        }),
+      ),
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    renderWithProviders(
+      <TerminalLightView
+        canWrite={true}
+        client={client}
+        onRefreshList={vi.fn()}
+        onToggleWrite={vi.fn()}
+        status={v2Status()}
+        terminal={sampleTerminal({ address: "t-p2-2" })}
+      />,
+      { simple: true },
+    );
+
+    const sendNowBtn = await screen.findByTestId("herdr-v2-queued-send-now");
+    fireEvent.click(sendNowBtn);
+
+    const feedback = await screen.findByTestId("herdr-action-feedback");
+    expect(feedback.textContent).toContain(
+      "Could not send the queued message right now",
+    );
+    expect(feedback.textContent).not.toMatch(/herdr-core|daemon|PTY|503/i);
+  });
+
+  it("P2-3, P2-4, P2-5 & Nits: aggregates Antigravity edit_file/Path/Content diffs, ignores forward SSE has_more, runs single non-polling snapshot when blocked, and defers tool input JSON formatting", async () => {
+    // P2-3: Antigravity PascalCase edit_file & write_file
+    const agyItems: HerdrCoreConversationItem[] = [
+      { id: "u1", kind: "user", text: "Update files" },
+      {
+        id: "t-edit",
+        kind: "tool",
+        text: "edit_file",
+        tool: {
+          id: "call_agy_1",
+          name: "edit_file",
+          input: {
+            Path: "/repo/src/widget.ts",
+            Target: "const a = 1;",
+            Replacement: "const a = 2;\nconst b = 3;",
+          },
+          done: true,
+        },
+      },
+      {
+        id: "t-write",
+        kind: "tool",
+        text: "write_file",
+        tool: {
+          id: "call_agy_2",
+          name: "write_file",
+          input: {
+            Path: "/repo/src/new-file.ts",
+            Content: "export const x = 1;\nexport const y = 2;",
+          },
+          done: true,
+        },
+      },
+      { id: "a1", kind: "assistant", text: "Done." },
+    ];
+
+    const agySummaries = computeTurnSummaries(agyItems);
+    const turn = agySummaries.get(3);
+    expect(turn).toBeDefined();
+    expect(turn?.files.map((f) => f.filePath)).toEqual([
+      "/repo/src/widget.ts",
+      "/repo/src/new-file.ts",
+    ]);
+    expect(turn?.totalAdded).toBe(4);
+    expect(turn?.totalRemoved).toBe(1);
+
+    // P2-4 + P2-5 + Nits (lazy JSON.stringify + i18n default Tool label)
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let streamHandlers: HerdrCoreConversationStreamHandlers | null = null;
+      const stringifySpy = vi.spyOn(JSON, "stringify");
+      const readTerminal = vi.fn(async () => ({
+        text: "Allow shell command?\n> 1. Yes\n  2. No",
+        complete: true,
+        how: "screen",
+        why: "blocked",
+      }));
+
+      const client = createMockClient({
+        readTerminal,
+        getConversation: vi.fn(async () =>
+          sampleV2Page({
+            start: 0,
+            end: 200,
+            has_more: false,
+            items: [
+              {
+                id: "t-unnamed",
+                kind: "tool",
+                text: "run step",
+                tool: {
+                  id: "call_lazy_1",
+                  name: "",
+                  input: { secret_marker_lazy: "only_when_expanded" },
+                  result: "ok",
+                  done: true,
+                },
+              },
+            ],
+          }),
+        ),
+        subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+          streamHandlers = handlers;
+          handlers.onOpen?.();
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }),
+      });
+
+      renderWithProviders(
+        <TerminalLightView
+          canWrite={true}
+          client={client}
+          onRefreshList={vi.fn()}
+          onToggleWrite={vi.fn()}
+          status={v2Status()}
+          terminal={sampleTerminal({
+            address: "t-p2-45",
+            status: { status: "blocked", kind: "permission", msg: "Approve?" },
+          })}
+        />,
+        { simple: false },
+      );
+
+      // P2-5: Single on-demand snapshot fetched when v2.isV2Active && isBlocked
+      await waitFor(() => {
+        expect(readTerminal).toHaveBeenCalledTimes(1);
+        expect(streamHandlers).not.toBeNull();
+      });
+      // Zero 2.5s/5s background polling!
+      await act(async () => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(readTerminal).toHaveBeenCalledTimes(1);
+
+      // Nit 1: unnamed tool uses i18n default label ("Tool")
+      expect(screen.getByTestId("herdr-v2-tool-toggle").textContent).toContain(
+        "Tool",
+      );
+
+      // Nit 2: tool input JSON.stringify was NOT called while collapsed
+      const stringifiedBeforeExpand = stringifySpy.mock.calls.some(
+        (call) =>
+          call[0] &&
+          typeof call[0] === "object" &&
+          "secret_marker_lazy" in (call[0] as Record<string, unknown>),
+      );
+      expect(stringifiedBeforeExpand).toBe(false);
+
+      fireEvent.click(screen.getByTestId("herdr-v2-tool-toggle"));
+      expect(screen.getByTestId("herdr-v2-tool-details").textContent).toContain(
+        "only_when_expanded",
+      );
+
+      // P2-4: Forward SSE items with has_more: true must NOT flip top Load earlier on!
+      act(() => {
+        streamHandlers!.onMessage({
+          kind: "items",
+          data: {
+            agent: "claude",
+            session_id: "sess-1",
+            start: 200,
+            end: 300,
+            has_more: true,
+            items: [{ id: "a-fwd", kind: "assistant", text: "Forward chunk" }],
+          },
+        });
+      });
+      expect(screen.getByText("Forward chunk")).toBeInTheDocument();
+      expect(screen.queryByTestId("herdr-v2-load-earlier")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

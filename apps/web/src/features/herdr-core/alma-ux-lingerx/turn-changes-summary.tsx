@@ -26,6 +26,7 @@ const MAX_COLLAPSED_DIFF_LINES = 400;
 
 const FILE_EDIT_TOOL_NAMES = new Set([
   "edit",
+  "edit_file",
   "multiedit",
   "write",
   "write_file",
@@ -165,7 +166,13 @@ function readLegacyField(
 function inferToolFilePath(entry: HerdrCoreConversationEntry): string {
   const v2Tool = readV2Tool(entry);
   if (v2Tool?.input && typeof v2Tool.input === "object") {
-    for (const key of ["file_path", "path", "filePath", "target_file"]) {
+    for (const key of [
+      "file_path",
+      "path",
+      "Path",
+      "filePath",
+      "target_file",
+    ]) {
       const candidate = v2Tool.input[key];
       if (typeof candidate === "string" && candidate.trim().length > 0) {
         return candidate.trim();
@@ -207,13 +214,21 @@ function synthesizeEditInputDiff(
       ? input.old_string
       : typeof input.old_str === "string"
         ? input.old_str
-        : null;
+        : typeof input.oldText === "string"
+          ? input.oldText
+          : typeof input.Target === "string"
+            ? input.Target
+            : null;
   const newStr =
     typeof input.new_string === "string"
       ? input.new_string
       : typeof input.new_str === "string"
         ? input.new_str
-        : null;
+        : typeof input.newText === "string"
+          ? input.newText
+          : typeof input.Replacement === "string"
+            ? input.Replacement
+            : null;
   if (oldStr === null && newStr === null) return null;
   const lines: UnifiedDiffLine[] = [];
   let removed = 0;
@@ -323,7 +338,11 @@ function extractEntryChanges(
       (text || v2Tool?.input)
     ) {
       const inputContent =
-        typeof v2Tool?.input?.content === "string" ? v2Tool.input.content : "";
+        typeof v2Tool?.input?.content === "string"
+          ? v2Tool.input.content
+          : typeof v2Tool?.input?.Content === "string"
+            ? v2Tool.input.Content
+            : "";
       const body = inputContent || result;
       const contentLines = body ? body.split(/\r?\n/u) : [];
       if (contentLines.length > 0 && contentLines.some((l) => l.length > 0)) {

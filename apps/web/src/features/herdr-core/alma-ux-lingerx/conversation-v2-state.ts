@@ -158,6 +158,28 @@ export function splitSettledAndLiveItems(
   };
 }
 
+const EMPTY_ITEMS: readonly HerdrCoreConversationItem[] = [];
+const MAX_RETRY_AFTER_MS = 60_000;
+
+function deriveStableSettledAndLive(
+  prevSettled: readonly HerdrCoreConversationItem[],
+  nextItems: readonly HerdrCoreConversationItem[],
+): {
+  readonly settledItems: readonly HerdrCoreConversationItem[];
+  readonly liveItems: readonly HerdrCoreConversationItem[];
+  readonly liveStartIndex: number;
+} {
+  const split = splitSettledAndLiveItems(nextItems);
+  const settledUnchanged =
+    prevSettled.length === split.settled.length &&
+    prevSettled.every((item, idx) => item === split.settled[idx]);
+  return {
+    settledItems: settledUnchanged ? prevSettled : split.settled,
+    liveItems: split.live,
+    liveStartIndex: split.liveStartIndex,
+  };
+}
+
 export type ConversationV2Mode =
   | "disabled"
   | "loading"
@@ -180,6 +202,9 @@ export interface ConversationV2State {
   readonly end: number;
   readonly hasMore: boolean;
   readonly items: readonly HerdrCoreConversationItem[];
+  readonly settledItems: readonly HerdrCoreConversationItem[];
+  readonly liveItems: readonly HerdrCoreConversationItem[];
+  readonly liveStartIndex: number;
   readonly todos: readonly HerdrCoreConversationTodo[];
   readonly queued: readonly HerdrCoreConversationQueuedMessage[];
   readonly settings?: HerdrCoreConversationSettings;
@@ -197,7 +222,10 @@ const EMPTY_STATE: ConversationV2State = {
   start: 0,
   end: 0,
   hasMore: false,
-  items: [],
+  items: EMPTY_ITEMS,
+  settledItems: EMPTY_ITEMS,
+  liveItems: EMPTY_ITEMS,
+  liveStartIndex: 0,
   todos: [],
   queued: [],
   pendingSubagents: [],
@@ -220,12 +248,46 @@ export interface UseConversationV2StreamResult extends ConversationV2State {
   readonly isV2Active: boolean;
   /** True when legacy fallback polling should run instead of v2. */
   readonly shouldUseLegacyFallback: boolean;
-  readonly loadEarlier: () => Promise<number>;
+  readonly loadEarlier: (onBeforePrepend?: () => void) => Promise<number>;
   readonly refresh: () => Promise<void>;
 }
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+function readApiErrorStatus(error: unknown): number | undefined {
+  if (error instanceof HerdrCoreApiError) return error.status;
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status?: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+function readApiRetryAfterMs(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "retryAfterSeconds" in error &&
+    typeof (error as { retryAfterSeconds?: unknown }).retryAfterSeconds ===
+      "number"
+  ) {
+    const secs = (error as { retryAfterSeconds: number }).retryAfterSeconds;
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(secs * 1_000, MAX_RETRY_AFTER_MS);
+    }
+  }
+  return undefined;
+}
+
+function isNonRetryableStreamError(error: unknown): boolean {
+  const status = readApiErrorStatus(error);
+  return status === 400 || status === 401 || status === 403;
 }
 
 function isUnsupportedApiError(error: unknown): boolean {
@@ -264,7 +326,6 @@ export function useConversationV2Stream({
   const requestEpochRef = useRef(0);
   const startRef = useRef(0);
   const endRef = useRef(0);
-  const hasLoadedEarlierRef = useRef(false);
   const sessionIdRef = useRef<string | undefined>(undefined);
   const itemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
   const retainedItemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
@@ -272,8 +333,12 @@ export function useConversationV2Stream({
   const loadingEarlierLockRef = useRef(false);
   const activeAbortRef = useRef<AbortController | null>(null);
   const earlierAbortRef = useRef<AbortController | null>(null);
+  const refreshAbortRef = useRef<AbortController | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const resumeStreamRef = useRef<(() => void) | null>(null);
+  const reloadAfterSessionChangeRef = useRef<(() => Promise<void>) | null>(
+    null,
+  );
   const prevAutoRefreshRef = useRef(autoRefresh);
   const autoRefreshRef = useRef(autoRefresh);
 
@@ -324,7 +389,6 @@ export function useConversationV2Stream({
         return false;
       }
 
-      hasLoadedEarlierRef.current = false;
       startRef.current = page.start;
       endRef.current = page.end;
       sessionIdRef.current = page.session_id;
@@ -346,7 +410,10 @@ export function useConversationV2Stream({
             itemsRef.current = [];
             setState((prev) => ({
               ...prev,
-              items: [],
+              items: EMPTY_ITEMS,
+              settledItems: EMPTY_ITEMS,
+              liveItems: EMPTY_ITEMS,
+              liveStartIndex: 0,
               isRetainingEmptyGrace: false,
             }));
           }, EMPTY_PAGE_GRACE_MS);
@@ -357,27 +424,36 @@ export function useConversationV2Stream({
         clearEmptyGraceTimer();
       }
 
-      setState((prev) => ({
-        mode: "active",
-        streamStatus: prev.streamStatus,
-        agent: page.agent,
-        sessionId: page.session_id,
-        sessionGeneration: bumpGeneration
-          ? prev.sessionGeneration + 1
-          : prev.sessionGeneration,
-        start: page.start,
-        end: page.end,
-        hasMore: page.has_more,
-        items: displayedItems,
-        todos: page.todos ?? [],
-        queued: page.queued ?? [],
-        settings: page.settings,
-        pendingSubagents: page.pending_subagents ?? [],
-        isLoadingEarlier: false,
-        isRefreshing: false,
-        isRetainingEmptyGrace: retainingGrace,
-        error: null,
-      }));
+      setState((prev) => {
+        const split = deriveStableSettledAndLive(
+          prev.settledItems,
+          displayedItems,
+        );
+        return {
+          mode: "active",
+          streamStatus: prev.streamStatus,
+          agent: page.agent,
+          sessionId: page.session_id,
+          sessionGeneration: bumpGeneration
+            ? prev.sessionGeneration + 1
+            : prev.sessionGeneration,
+          start: page.start,
+          end: page.end,
+          hasMore: page.has_more,
+          items: displayedItems,
+          settledItems: split.settledItems,
+          liveItems: split.liveItems,
+          liveStartIndex: split.liveStartIndex,
+          todos: page.todos ?? [],
+          queued: page.queued ?? [],
+          settings: page.settings,
+          pendingSubagents: page.pending_subagents ?? [],
+          isLoadingEarlier: false,
+          isRefreshing: false,
+          isRetainingEmptyGrace: retainingGrace,
+          error: null,
+        };
+      });
       return true;
     },
     [clearEmptyGraceTimer, commitNonEmptyItems],
@@ -392,12 +468,13 @@ export function useConversationV2Stream({
     activeAbortRef.current = null;
     earlierAbortRef.current?.abort();
     earlierAbortRef.current = null;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
     loadingEarlierLockRef.current = false;
     clearReconnectTimer();
     clearEmptyGraceTimer();
     startRef.current = 0;
     endRef.current = 0;
-    hasLoadedEarlierRef.current = false;
     sessionIdRef.current = undefined;
     itemsRef.current = [];
     retainedItemsRef.current = [];
@@ -410,14 +487,19 @@ export function useConversationV2Stream({
     setState({ ...EMPTY_STATE, mode: "loading" });
     let retryAttempt = 0;
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (overrideDelayMs?: number) => {
       if (requestEpochRef.current !== epoch || !autoRefreshRef.current) return;
       clearReconnectTimer();
-      const delay = Math.min(
-        MAX_RECONNECT_DELAY_MS,
-        INITIAL_RECONNECT_DELAY_MS * 2 ** retryAttempt,
-      );
-      retryAttempt = Math.min(retryAttempt + 1, 6);
+      const delay =
+        overrideDelayMs !== undefined
+          ? overrideDelayMs
+          : Math.min(
+              MAX_RECONNECT_DELAY_MS,
+              INITIAL_RECONNECT_DELAY_MS * 2 ** retryAttempt,
+            );
+      if (overrideDelayMs === undefined) {
+        retryAttempt = Math.min(retryAttempt + 1, 6);
+      }
       setState((prev) =>
         prev.mode === "active"
           ? { ...prev, streamStatus: "reconnecting" }
@@ -431,16 +513,60 @@ export function useConversationV2Stream({
       }, delay);
     };
 
+    const handleStreamError = (error: unknown) => {
+      if (isUnsupportedApiError(error)) {
+        retainedItemsRef.current = [];
+        itemsRef.current = [];
+        clearEmptyGraceTimer();
+        clearReconnectTimer();
+        setState({ ...EMPTY_STATE, mode: "unsupported" });
+        return;
+      }
+      if (isNonRetryableStreamError(error)) {
+        clearReconnectTimer();
+        setState((prev) =>
+          prev.mode === "active"
+            ? {
+                ...prev,
+                streamStatus: "idle",
+                isRefreshing: false,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            : prev,
+        );
+        return;
+      }
+      if (readApiErrorStatus(error) === 429) {
+        const retryAfterMs = readApiRetryAfterMs(error);
+        if (retryAfterMs !== undefined) {
+          scheduleReconnect(retryAfterMs);
+        } else {
+          clearReconnectTimer();
+          setState((prev) =>
+            prev.mode === "active"
+              ? { ...prev, streamStatus: "idle", isRefreshing: false }
+              : prev,
+          );
+        }
+        return;
+      }
+      scheduleReconnect();
+    };
+
     const reloadAfterSessionChange = async () => {
       if (requestEpochRef.current !== epoch || !client.getConversation) return;
       activeAbortRef.current?.abort();
+      earlierAbortRef.current?.abort();
+      earlierAbortRef.current = null;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      loadingEarlierLockRef.current = false;
       clearReconnectTimer();
       clearEmptyGraceTimer();
       retainedItemsRef.current = [];
       itemsRef.current = [];
       startRef.current = 0;
       endRef.current = 0;
-      hasLoadedEarlierRef.current = false;
 
       const controller = new AbortController();
       activeAbortRef.current = controller;
@@ -459,11 +585,7 @@ export function useConversationV2Stream({
         }
       } catch (error) {
         if (isAbortError(error) || requestEpochRef.current !== epoch) return;
-        if (isUnsupportedApiError(error)) {
-          setState({ ...EMPTY_STATE, mode: "unsupported" });
-          return;
-        }
-        scheduleReconnect();
+        handleStreamError(error);
       }
     };
 
@@ -519,32 +641,38 @@ export function useConversationV2Stream({
         if (merged.length > 0) {
           commitNonEmptyItems(merged);
         }
-        setState((prev) => ({
-          ...prev,
-          mode: "active",
-          agent: page.agent ?? prev.agent,
-          sessionId: page.session_id ?? prev.sessionId,
-          end: Math.max(prev.end, page.end),
-          items: merged.length > 0 ? merged : prev.items,
-          todos: page.todos ?? prev.todos,
-          queued: page.queued ?? prev.queued,
-          settings: page.settings ?? prev.settings,
-          pendingSubagents: page.pending_subagents ?? prev.pendingSubagents,
-          isRetainingEmptyGrace:
-            merged.length > 0 ? false : prev.isRetainingEmptyGrace,
-          error: null,
-        }));
+        setState((prev) => {
+          const nextItems = merged.length > 0 ? merged : prev.items;
+          const split = deriveStableSettledAndLive(
+            prev.settledItems,
+            nextItems,
+          );
+          return {
+            ...prev,
+            mode: "active",
+            agent: page.agent ?? prev.agent,
+            sessionId: page.session_id ?? prev.sessionId,
+            end: Math.max(prev.end, page.end),
+            items: nextItems,
+            settledItems: split.settledItems,
+            liveItems: split.liveItems,
+            liveStartIndex: split.liveStartIndex,
+            todos: page.todos ?? prev.todos,
+            queued: page.queued ?? prev.queued,
+            settings: page.settings ?? prev.settings,
+            pendingSubagents: page.pending_subagents ?? prev.pendingSubagents,
+            isRetainingEmptyGrace:
+              merged.length > 0 ? false : prev.isRetainingEmptyGrace,
+            error: null,
+          };
+        });
 
         if (autoRefreshRef.current) {
           void openStream();
         }
       } catch (error) {
         if (isAbortError(error) || requestEpochRef.current !== epoch) return;
-        if (isUnsupportedApiError(error)) {
-          setState({ ...EMPTY_STATE, mode: "unsupported" });
-          return;
-        }
-        scheduleReconnect();
+        handleStreamError(error);
       }
     };
 
@@ -611,21 +739,32 @@ export function useConversationV2Stream({
                   if (nextItems.length > 0) {
                     commitNonEmptyItems(nextItems);
                   }
-                  setState((prev) => ({
-                    ...prev,
-                    mode: "active",
-                    streamStatus: "connected",
-                    agent: data.agent ?? prev.agent,
-                    sessionId: data.session_id ?? prev.sessionId,
-                    end: Math.max(prev.end, data.end),
-                    hasMore: hasLoadedEarlierRef.current
-                      ? prev.hasMore
-                      : prev.hasMore || data.has_more,
-                    items: nextItems.length > 0 ? nextItems : prev.items,
-                    isRetainingEmptyGrace:
-                      nextItems.length > 0 ? false : prev.isRetainingEmptyGrace,
-                    error: null,
-                  }));
+                  setState((prev) => {
+                    const displayed =
+                      nextItems.length > 0 ? nextItems : prev.items;
+                    const split = deriveStableSettledAndLive(
+                      prev.settledItems,
+                      displayed,
+                    );
+                    return {
+                      ...prev,
+                      mode: "active",
+                      streamStatus: "connected",
+                      agent: data.agent ?? prev.agent,
+                      sessionId: data.session_id ?? prev.sessionId,
+                      end: Math.max(prev.end, data.end),
+                      hasMore: prev.hasMore,
+                      items: displayed,
+                      settledItems: split.settledItems,
+                      liveItems: split.liveItems,
+                      liveStartIndex: split.liveStartIndex,
+                      isRetainingEmptyGrace:
+                        nextItems.length > 0
+                          ? false
+                          : prev.isRetainingEmptyGrace,
+                      error: null,
+                    };
+                  });
                   break;
                 }
                 case "todos":
@@ -710,14 +849,7 @@ export function useConversationV2Stream({
         ) {
           return;
         }
-        if (isUnsupportedApiError(error)) {
-          retainedItemsRef.current = [];
-          itemsRef.current = [];
-          clearEmptyGraceTimer();
-          setState({ ...EMPTY_STATE, mode: "unsupported" });
-          return;
-        }
-        scheduleReconnect();
+        handleStreamError(error);
       }
     };
 
@@ -755,16 +887,20 @@ export function useConversationV2Stream({
       retryAttempt = 0;
       void catchUpAndStream();
     };
+    reloadAfterSessionChangeRef.current = reloadAfterSessionChange;
 
     void startInitialLoad();
 
     return () => {
       requestEpochRef.current += 1;
       resumeStreamRef.current = null;
+      reloadAfterSessionChangeRef.current = null;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
       earlierAbortRef.current?.abort();
       earlierAbortRef.current = null;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       loadingEarlierLockRef.current = false;
       clearReconnectTimer();
       clearEmptyGraceTimer();
@@ -799,73 +935,90 @@ export function useConversationV2Stream({
     resumeStreamRef.current?.();
   }, [autoRefresh, clearReconnectTimer, state.mode]);
 
-  const loadEarlier = useCallback(async (): Promise<number> => {
-    if (
-      loadingEarlierLockRef.current ||
-      state.mode !== "active" ||
-      !state.hasMore ||
-      typeof client.getConversation !== "function"
-    ) {
-      return 0;
-    }
-    const epoch = requestEpochRef.current;
-    const prevStart = startRef.current;
-    const expectedSessionId = sessionIdRef.current;
-    loadingEarlierLockRef.current = true;
-    earlierAbortRef.current?.abort();
-    const controller = new AbortController();
-    earlierAbortRef.current = controller;
-    setState((prev) => ({ ...prev, isLoadingEarlier: true }));
-
-    try {
-      const page = await client.getConversation(
-        {
-          address,
-          before: prevStart,
-          limit: CONVERSATION_V2_PAGE_LIMIT,
-        },
-        controller.signal,
-      );
+  const loadEarlier = useCallback(
+    async (onBeforePrepend?: () => void): Promise<number> => {
       if (
-        requestEpochRef.current !== epoch ||
-        controller.signal.aborted ||
-        (expectedSessionId &&
-          page.session_id &&
-          page.session_id !== expectedSessionId)
+        loadingEarlierLockRef.current ||
+        state.mode !== "active" ||
+        !state.hasMore ||
+        typeof client.getConversation !== "function"
       ) {
         return 0;
       }
-      hasLoadedEarlierRef.current = true;
-      const merged = mergeConversationItemsPrepend(
-        page.items ?? [],
-        itemsRef.current,
-      );
-      const nextStart = Math.min(prevStart, page.start);
-      const nextHasMore =
-        page.has_more && (page.start < prevStart || merged.addedCount > 0);
-      startRef.current = nextStart;
-      if (merged.items.length > 0) {
-        commitNonEmptyItems(merged.items);
+      const epoch = requestEpochRef.current;
+      const prevStart = startRef.current;
+      const expectedSessionId = sessionIdRef.current;
+      loadingEarlierLockRef.current = true;
+      earlierAbortRef.current?.abort();
+      const controller = new AbortController();
+      earlierAbortRef.current = controller;
+      setState((prev) => ({ ...prev, isLoadingEarlier: true }));
+
+      try {
+        const page = await client.getConversation(
+          {
+            address,
+            before: prevStart,
+            limit: CONVERSATION_V2_PAGE_LIMIT,
+          },
+          controller.signal,
+        );
+        if (
+          requestEpochRef.current !== epoch ||
+          controller.signal.aborted ||
+          (expectedSessionId &&
+            page.session_id &&
+            page.session_id !== expectedSessionId)
+        ) {
+          return 0;
+        }
+        const merged = mergeConversationItemsPrepend(
+          page.items ?? [],
+          itemsRef.current,
+        );
+        const nextStart = Math.min(prevStart, page.start);
+        const nextHasMore =
+          page.has_more && (page.start < prevStart || merged.addedCount > 0);
+        startRef.current = nextStart;
+        if (merged.items.length > 0) {
+          commitNonEmptyItems(merged.items);
+        }
+        // Capture current scroll geometry synchronously immediately before
+        // committing the prepended items so useLayoutEffect restores scrollTop
+        // on the exact commit without microtask race.
+        if (merged.addedCount > 0) {
+          onBeforePrepend?.();
+        }
+        setState((prev) => {
+          const split = deriveStableSettledAndLive(
+            prev.settledItems,
+            merged.items,
+          );
+          return {
+            ...prev,
+            start: nextStart,
+            hasMore: nextHasMore,
+            items: merged.items,
+            settledItems: split.settledItems,
+            liveItems: split.liveItems,
+            liveStartIndex: split.liveStartIndex,
+            isLoadingEarlier: false,
+          };
+        });
+        return merged.addedCount;
+      } catch (error) {
+        if (!isAbortError(error) && requestEpochRef.current === epoch) {
+          setState((prev) => ({ ...prev, isLoadingEarlier: false }));
+        }
+        return 0;
+      } finally {
+        if (requestEpochRef.current === epoch) {
+          loadingEarlierLockRef.current = false;
+        }
       }
-      setState((prev) => ({
-        ...prev,
-        start: nextStart,
-        hasMore: nextHasMore,
-        items: merged.items,
-        isLoadingEarlier: false,
-      }));
-      return merged.addedCount;
-    } catch (error) {
-      if (!isAbortError(error) && requestEpochRef.current === epoch) {
-        setState((prev) => ({ ...prev, isLoadingEarlier: false }));
-      }
-      return 0;
-    } finally {
-      if (requestEpochRef.current === epoch) {
-        loadingEarlierLockRef.current = false;
-      }
-    }
-  }, [address, client, commitNonEmptyItems, state.hasMore, state.mode]);
+    },
+    [address, client, commitNonEmptyItems, state.hasMore, state.mode],
+  );
 
   const refresh = useCallback(async (): Promise<void> => {
     if (typeof client.getConversation !== "function" || !canUseV2) return;
@@ -873,7 +1026,9 @@ export function useConversationV2Stream({
     const requestedSince = endRef.current;
     const requestedSessionId = sessionIdRef.current;
     setState((prev) => ({ ...prev, isRefreshing: true }));
+    refreshAbortRef.current?.abort();
     const controller = new AbortController();
+    refreshAbortRef.current = controller;
     try {
       const page = await client.getConversation(
         requestedSince > 0
@@ -881,7 +1036,9 @@ export function useConversationV2Stream({
           : { address, limit: CONVERSATION_V2_PAGE_LIMIT },
         controller.signal,
       );
-      if (requestEpochRef.current !== epoch) return;
+      if (requestEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
+      }
       if (!page.supported) {
         retainedItemsRef.current = [];
         itemsRef.current = [];
@@ -894,8 +1051,14 @@ export function useConversationV2Stream({
         Boolean(page.session_id) &&
         page.session_id !== requestedSessionId;
       const truncated = requestedSince > 0 && page.end < requestedSince;
-      if (requestedSince === 0 || truncated || sessionSwitched) {
-        applyInitialPage(page, epoch, truncated || sessionSwitched);
+      if (truncated || sessionSwitched) {
+        if (reloadAfterSessionChangeRef.current) {
+          await reloadAfterSessionChangeRef.current();
+        }
+        return;
+      }
+      if (requestedSince === 0) {
+        applyInitialPage(page, epoch, false);
         return;
       }
       if (page.end > endRef.current) {
@@ -906,29 +1069,41 @@ export function useConversationV2Stream({
         page.items ?? [],
       );
       if (merged.length > 0) commitNonEmptyItems(merged);
-      setState((prev) => ({
-        ...prev,
-        mode: "active",
-        agent: page.agent ?? prev.agent,
-        sessionId: page.session_id ?? prev.sessionId,
-        end: Math.max(prev.end, page.end),
-        items: merged.length > 0 ? merged : prev.items,
-        todos: page.todos ?? prev.todos,
-        queued: page.queued ?? prev.queued,
-        settings: page.settings ?? prev.settings,
-        pendingSubagents: page.pending_subagents ?? prev.pendingSubagents,
-        isRefreshing: false,
-        isRetainingEmptyGrace:
-          merged.length > 0 ? false : prev.isRetainingEmptyGrace,
-        error: null,
-      }));
+      setState((prev) => {
+        const nextItems = merged.length > 0 ? merged : prev.items;
+        const split = deriveStableSettledAndLive(prev.settledItems, nextItems);
+        return {
+          ...prev,
+          mode: "active",
+          agent: page.agent ?? prev.agent,
+          sessionId: page.session_id ?? prev.sessionId,
+          end: Math.max(prev.end, page.end),
+          items: nextItems,
+          settledItems: split.settledItems,
+          liveItems: split.liveItems,
+          liveStartIndex: split.liveStartIndex,
+          todos: page.todos ?? prev.todos,
+          queued: page.queued ?? prev.queued,
+          settings: page.settings ?? prev.settings,
+          pendingSubagents: page.pending_subagents ?? prev.pendingSubagents,
+          isRefreshing: false,
+          isRetainingEmptyGrace:
+            merged.length > 0 ? false : prev.isRetainingEmptyGrace,
+          error: null,
+        };
+      });
     } catch (error) {
+      if (isAbortError(error)) return;
       if (requestEpochRef.current === epoch) {
         if (isUnsupportedApiError(error)) {
           setState({ ...EMPTY_STATE, mode: "unsupported" });
         } else {
           setState((prev) => ({ ...prev, isRefreshing: false }));
         }
+      }
+    } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
       }
     }
   }, [

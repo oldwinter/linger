@@ -324,6 +324,17 @@ export const TerminalLightView = memo(function TerminalLightView({
     v2.sessionGeneration,
   ]);
 
+  const pendingSubagentIdsKey = v2.pendingSubagents
+    .map((s) => s.tool_id)
+    .join("\0");
+  const pendingSubagentIds = useMemo(
+    () =>
+      pendingSubagentIdsKey
+        ? new Set(pendingSubagentIdsKey.split("\0"))
+        : undefined,
+    [pendingSubagentIdsKey],
+  );
+
   const assistant = reportsCodingAssistant(terminal);
   // Older relays omit the foreground hint. Keep discovery available for them.
   const conversationFor =
@@ -335,6 +346,10 @@ export const TerminalLightView = memo(function TerminalLightView({
         )))
       ? undefined
       : terminal.created_ms;
+  // When v2 is active and the terminal becomes blocked, issue a single
+  // on-demand screen read (no 2.5s/5s polling) so Wave 1's structured
+  // InteractivePromptCard remains available without losing v2 SSE streaming.
+  const needsOnDemandBlockedSnapshot = v2.isV2Active && isBlocked;
   const readQuery = useQuery({
     queryKey: [
       "herdr-core",
@@ -346,15 +361,16 @@ export const TerminalLightView = memo(function TerminalLightView({
       terminal.pid,
       conversationFor,
       lines,
+      needsOnDemandBlockedSnapshot ? blockedIdentity : "normal",
     ],
-    enabled: v2.shouldUseLegacyFallback,
+    enabled: v2.shouldUseLegacyFallback || needsOnDemandBlockedSnapshot,
     queryFn: async ({ signal }) => {
       try {
         const res = await client.readTerminal(
           terminal.address,
           lines,
           signal,
-          conversationFor,
+          needsOnDemandBlockedSnapshot ? undefined : conversationFor,
         );
         consecutiveReadErrorsRef.current = 0;
         return res;
@@ -469,10 +485,15 @@ export const TerminalLightView = memo(function TerminalLightView({
 
   const parsedScreenPrompt = useMemo(
     () =>
-      !v2.isV2Active && readQuery.data?.text
+      readQuery.data?.text &&
+      (v2.shouldUseLegacyFallback || needsOnDemandBlockedSnapshot)
         ? parsePrompt(readQuery.data.text)
         : null,
-    [readQuery.data?.text, v2.isV2Active],
+    [
+      needsOnDemandBlockedSnapshot,
+      readQuery.data?.text,
+      v2.shouldUseLegacyFallback,
+    ],
   );
   const hasStructuredPrompt = Boolean(parsedScreenPrompt && isLive);
   const hasConversation = v2.isV2Active || Boolean(conversation);
@@ -528,13 +549,14 @@ export const TerminalLightView = memo(function TerminalLightView({
   }, [transcriptSignature, canWrite, isBlocked]);
 
   async function handleLoadEarlier() {
-    const el = transcriptRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
-    const prevTop = el?.scrollTop ?? 0;
-    const added = await v2.loadEarlier();
-    if (added > 0 && el) {
-      pendingPrependScrollRef.current = { prevHeight, prevTop };
-    }
+    await v2.loadEarlier(() => {
+      const el = transcriptRef.current;
+      if (!el) return;
+      pendingPrependScrollRef.current = {
+        prevHeight: el.scrollHeight,
+        prevTop: el.scrollTop,
+      };
+    });
   }
 
   function handleTranscriptScroll() {
@@ -627,6 +649,9 @@ export const TerminalLightView = memo(function TerminalLightView({
       }
       if (v2.isV2Active) {
         await v2.refresh();
+        if (isBlocked) {
+          await readQuery.refetch();
+        }
       } else {
         await readQuery.refetch();
       }
@@ -1290,9 +1315,13 @@ export const TerminalLightView = memo(function TerminalLightView({
                       terminal.status_ms ?? terminal.created_ms
                     }
                     items={v2.items}
+                    liveItems={v2.liveItems}
+                    liveStartIndex={v2.liveStartIndex}
                     onInspectSubagent={handleInspectSubagent}
                     onOpenLightbox={handleOpenLightbox}
                     optimisticBubbles={optimisticBubbles}
+                    pendingSubagentIds={pendingSubagentIds}
+                    settledItems={v2.settledItems}
                     simple={simple}
                   />
                 ) : isWorking ? (
@@ -1405,6 +1434,7 @@ export const TerminalLightView = memo(function TerminalLightView({
             onRefreshList();
           }}
           queued={v2.queued}
+          simple={simple}
         />
       ) : null}
 
@@ -1414,6 +1444,9 @@ export const TerminalLightView = memo(function TerminalLightView({
           canWrite={canWrite}
           client={client}
           onRefresh={() => {
+            if (v2.isV2Active) {
+              void v2.refresh();
+            }
             void readQuery.refetch();
             onRefreshList();
           }}

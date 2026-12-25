@@ -202,9 +202,17 @@ function SafeMessageBody({ text }: { readonly text: string }) {
   );
 }
 
+export const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "invoke_subagent",
+  "agent",
+  "task",
+  "subagent",
+]);
+
 export interface LightboxImageState {
   readonly name: string;
   readonly objectUrl: string;
+  readonly triggerEl?: HTMLElement | null;
 }
 
 interface AuthenticatedTranscriptImageProps {
@@ -304,7 +312,13 @@ export const AuthenticatedTranscriptImage = memo(
         aria-label={t(ux.convV2ImageOpenPreview)}
         className="group inline-flex overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-foreground/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid="herdr-v2-image-thumb"
-        onClick={() => onOpenLightbox({ name: image.name, objectUrl })}
+        onClick={(event) =>
+          onOpenLightbox({
+            name: image.name,
+            objectUrl,
+            triggerEl: event.currentTarget,
+          })
+        }
         type="button"
       >
         <img
@@ -333,12 +347,27 @@ export function ConversationImageLightbox({
 }: ConversationImageLightboxProps) {
   const t = useT();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusElRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!image) return;
+    if (!image) {
+      const target = returnFocusElRef.current;
+      returnFocusElRef.current = null;
+      if (target && target.isConnected) {
+        target.focus();
+      }
+      return;
+    }
+
+    returnFocusElRef.current =
+      image.triggerEl ??
+      (document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
     closeButtonRef.current?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
@@ -462,27 +491,40 @@ const ThinkingItemRow = memo(function ThinkingItemRow({
 interface ToolItemCardProps {
   readonly item: HerdrCoreConversationItem;
   readonly simple: boolean;
+  readonly pendingSubagentIds?: ReadonlySet<string>;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
 }
 
 const ToolItemCard = memo(function ToolItemCard({
   item,
   simple,
+  pendingSubagentIds,
   onInspectSubagent,
 }: ToolItemCardProps) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
   const tool = item.tool;
-  const toolName = tool?.name || "Tool";
+  const toolName = tool?.name || t(ux.convV2ToolDefaultName);
   const summary = tool?.summary || item.text;
   const isError = Boolean(tool?.is_error);
   const isDone = tool ? tool.done : true;
   const formattedInput = useMemo(
-    () => formatSafeToolInput(tool?.input),
-    [tool?.input],
+    () => (expanded ? formatSafeToolInput(tool?.input) : ""),
+    [expanded, tool?.input],
   );
   const resultText = typeof tool?.result === "string" ? tool.result : "";
-  const subagentToolId = tool?.subagent_id || (tool?.background ? tool.id : "");
+  const toolId = typeof tool?.id === "string" ? tool.id.trim() : "";
+  const lowerToolName =
+    typeof tool?.name === "string" ? tool.name.trim().toLowerCase() : "";
+  // Backend indexes subagent transcripts strictly by `tool.id` (never
+  // `tool.subagent_id`, which on Antigravity is the child conversation UUID).
+  // Ordinary background tools (e.g. background Bash) are not subagents.
+  const isSubagentTool = Boolean(
+    toolId &&
+    (Boolean(tool?.subagent_id) ||
+      SUBAGENT_TOOL_NAMES.has(lowerToolName) ||
+      pendingSubagentIds?.has(toolId)),
+  );
 
   const statusToneClass = isError
     ? "border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]"
@@ -552,11 +594,11 @@ const ToolItemCard = memo(function ToolItemCard({
           />
         </button>
 
-        {subagentToolId && onInspectSubagent ? (
+        {isSubagentTool && onInspectSubagent ? (
           <button
             className="shrink-0 rounded-md border border-border bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="herdr-v2-tool-inspect-subagent"
-            onClick={() => onInspectSubagent(subagentToolId, tool?.summary)}
+            onClick={() => onInspectSubagent(toolId, tool?.summary)}
             type="button"
           >
             {t(
@@ -602,6 +644,7 @@ interface ConversationV2ItemRowProps {
   readonly assistantLabel: string;
   readonly client: HerdrCoreClient;
   readonly simple: boolean;
+  readonly pendingSubagentIds?: ReadonlySet<string>;
   readonly turnSummary?: AssistantTurnSummary;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
@@ -612,6 +655,7 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
   assistantLabel,
   client,
   simple,
+  pendingSubagentIds,
   turnSummary,
   onOpenLightbox,
   onInspectSubagent,
@@ -636,6 +680,7 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
           <ToolItemCard
             item={item}
             onInspectSubagent={onInspectSubagent}
+            pendingSubagentIds={pendingSubagentIds}
             simple={simple}
           />
           {turnFooter}
@@ -670,11 +715,11 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
           ) : null}
           {images.length > 0 ? (
             <div className="mt-1 flex flex-wrap gap-2">
-              {images.map((img) => (
+              {images.map((img, idx) => (
                 <AuthenticatedTranscriptImage
                   client={client}
                   image={img}
-                  key={img.name}
+                  key={`${img.name}-${idx}`}
                   onOpenLightbox={onOpenLightbox}
                 />
               ))}
@@ -716,11 +761,11 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
           <SafeMessageBody text={item.text} />
           {images.length > 0 ? (
             <div className="flex flex-wrap gap-2">
-              {images.map((img) => (
+              {images.map((img, idx) => (
                 <AuthenticatedTranscriptImage
                   client={client}
                   image={img}
-                  key={img.name}
+                  key={`${img.name}-${idx}`}
                   onOpenLightbox={onOpenLightbox}
                 />
               ))}
@@ -739,17 +784,19 @@ interface ItemsSegmentListProps {
   readonly assistantLabel: string;
   readonly client: HerdrCoreClient;
   readonly simple: boolean;
+  readonly pendingSubagentIds?: ReadonlySet<string>;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
 }
 
-const SettledItemsList = memo(function SettledItemsList({
+export const SettledItemsList = memo(function SettledItemsList({
   items,
   baseIndex,
   turnSummaries,
   assistantLabel,
   client,
   simple,
+  pendingSubagentIds,
   onOpenLightbox,
   onInspectSubagent,
 }: ItemsSegmentListProps) {
@@ -763,6 +810,7 @@ const SettledItemsList = memo(function SettledItemsList({
           key={item.id}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          pendingSubagentIds={pendingSubagentIds}
           simple={simple}
           turnSummary={turnSummaries.get(baseIndex + offset)}
         />
@@ -773,9 +821,13 @@ const SettledItemsList = memo(function SettledItemsList({
 
 export interface ConversationV2TimelineProps {
   readonly items: readonly HerdrCoreConversationItem[];
+  readonly settledItems?: readonly HerdrCoreConversationItem[];
+  readonly liveItems?: readonly HerdrCoreConversationItem[];
+  readonly liveStartIndex?: number;
   readonly agent?: HerdrCoreConversationAgentV2;
   readonly client: HerdrCoreClient;
   readonly simple: boolean;
+  readonly pendingSubagentIds?: ReadonlySet<string>;
   readonly optimisticBubbles?: readonly OptimisticSentBubble[];
   readonly fallbackTimestampMs?: number | null;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
@@ -789,9 +841,13 @@ export interface ConversationV2TimelineProps {
  */
 export const ConversationV2Timeline = memo(function ConversationV2Timeline({
   items,
+  settledItems,
+  liveItems,
+  liveStartIndex: explicitLiveStartIndex,
   agent,
   client,
   simple,
+  pendingSubagentIds,
   optimisticBubbles,
   fallbackTimestampMs,
   onOpenLightbox,
@@ -800,10 +856,14 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
   const t = useT();
   const assistantLabel = formatV2AgentName(agent, t(m.conversationAssistant));
 
-  const { settled, live, liveStartIndex } = useMemo(
-    () => splitSettledAndLiveItems(items),
-    [items],
+  const fallbackSplit = useMemo(
+    () => (settledItems && liveItems ? null : splitSettledAndLiveItems(items)),
+    [items, liveItems, settledItems],
   );
+  const settled = settledItems ?? fallbackSplit!.settled;
+  const live = liveItems ?? fallbackSplit!.live;
+  const liveStartIndex =
+    explicitLiveStartIndex ?? fallbackSplit?.liveStartIndex ?? settled.length;
 
   // Compute settled turn summaries separately so streaming updates to the live
   // tail never force the memoized settled history list to re-render.
@@ -830,6 +890,7 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
           items={settled}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          pendingSubagentIds={pendingSubagentIds}
           simple={simple}
           turnSummaries={settledTurnSummaries}
         />
@@ -843,6 +904,7 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
           key={item.id || `live-${liveStartIndex + offset}`}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          pendingSubagentIds={pendingSubagentIds}
           simple={simple}
           turnSummary={liveTurnSummaries.get(offset)}
         />

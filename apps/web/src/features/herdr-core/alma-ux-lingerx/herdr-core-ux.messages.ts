@@ -162,6 +162,7 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   convV2ToolStatusDone: "Done",
   convV2ToolStatusRunning: "Running",
   convV2ToolStatusFailed: "Failed",
+  convV2ToolDefaultName: "Tool",
   convV2ToolInputLabel: "Input",
   convV2ToolResultLabel: "Output",
   convV2ToolNoOutput: "No output recorded.",
@@ -194,6 +195,8 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   convV2QueuedToggleAria: "Toggle queued messages ({count})",
   convV2QueuedSendNow: "Send now",
   convV2QueuedSendingNow: "Sending…",
+  convV2QueuedSendNowErrorSimple:
+    "Could not send the queued message right now. Please try again.",
   convV2QueuedReadOnlyHint: "Take over to send queued messages right away.",
   convV2ContextUsageSimple: "Context {tokens}",
   convV2ContextUsageExpert: "Ctx {tokens}",

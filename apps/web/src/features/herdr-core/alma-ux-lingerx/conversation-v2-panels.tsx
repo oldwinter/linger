@@ -314,6 +314,8 @@ export function SubagentDrillDownDrawer({
   const startRef = useRef(0);
   const itemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
   const loadingEarlierLockRef = useRef(false);
+  const earlierAbortRef = useRef<AbortController | null>(null);
+  const asideRef = useRef<HTMLElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pendingScrollRestoreRef = useRef<{
     readonly prevHeight: number;
@@ -325,10 +327,47 @@ export function SubagentDrillDownDrawer({
     closeButtonRef.current?.focus();
   }, [toolId]);
 
-  // Escape closes ONLY this drawer (when no inner image lightbox is open).
+  // Guarded Escape: closes ONLY this drawer when no inner image lightbox,
+  // IME composition, open popover/menu, or sibling split pane owns Escape.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape" || lightboxOpen) return;
+
+      const asideEl = asideRef.current;
+      const activeEl = document.activeElement;
+
+      // Do not steal Escape from an open external menu/popover/listbox.
+      const openOverlay = document.querySelector(
+        '[role="menu"], [role="listbox"]',
+      );
+      if (openOverlay && (!asideEl || !asideEl.contains(openOverlay))) {
+        return;
+      }
+
+      if (
+        activeEl &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement
+      ) {
+        const ownerLightView = asideEl?.closest(
+          '[data-testid="herdr-light-view"]',
+        );
+        const insideDrawer = Boolean(asideEl?.contains(activeEl));
+        const insideOwnerView = Boolean(ownerLightView?.contains(activeEl));
+        if (!insideDrawer && !insideOwnerView) {
+          return;
+        }
+        if (
+          !insideDrawer &&
+          (activeEl instanceof HTMLInputElement ||
+            activeEl instanceof HTMLTextAreaElement ||
+            (activeEl instanceof HTMLElement && activeEl.isContentEditable))
+        ) {
+          return;
+        }
+      }
+
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation?.();
@@ -342,6 +381,8 @@ export function SubagentDrillDownDrawer({
     epochRef.current += 1;
     const epoch = epochRef.current;
     loadingEarlierLockRef.current = false;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
     startRef.current = 0;
     itemsRef.current = [];
 
@@ -394,6 +435,8 @@ export function SubagentDrillDownDrawer({
     return () => {
       epochRef.current += 1;
       controller.abort();
+      earlierAbortRef.current?.abort();
+      earlierAbortRef.current = null;
       loadingEarlierLockRef.current = false;
     };
   }, [
@@ -428,26 +471,34 @@ export function SubagentDrillDownDrawer({
     const epoch = epochRef.current;
     const prevStart = startRef.current;
     loadingEarlierLockRef.current = true;
+    earlierAbortRef.current?.abort();
+    const controller = new AbortController();
+    earlierAbortRef.current = controller;
     setLoadingEarlier(true);
 
-    const el = scrollContainerRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
-    const prevTop = el?.scrollTop ?? 0;
-
     try {
-      const page = await client.getSubagentConversation({
-        address,
-        tool_id: toolId,
-        before: prevStart,
-        limit: CONVERSATION_V2_PAGE_LIMIT,
-      });
-      if (epochRef.current !== epoch) return;
+      const page = await client.getSubagentConversation(
+        {
+          address,
+          tool_id: toolId,
+          before: prevStart,
+          limit: CONVERSATION_V2_PAGE_LIMIT,
+        },
+        controller.signal,
+      );
+      if (epochRef.current !== epoch || controller.signal.aborted) return;
       const merged = mergeConversationItemsPrepend(
         page.items ?? [],
         itemsRef.current,
       );
       if (merged.addedCount > 0) {
-        pendingScrollRestoreRef.current = { prevHeight, prevTop };
+        const el = scrollContainerRef.current;
+        if (el) {
+          pendingScrollRestoreRef.current = {
+            prevHeight: el.scrollHeight,
+            prevTop: el.scrollTop,
+          };
+        }
       }
       const nextStart = Math.min(prevStart, page.start);
       startRef.current = nextStart;
@@ -457,9 +508,13 @@ export function SubagentDrillDownDrawer({
         page.has_more && (page.start < prevStart || merged.addedCount > 0),
       );
       setItems(merged.items);
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       // Preserve current items on transient pagination error.
     } finally {
+      if (earlierAbortRef.current === controller) {
+        earlierAbortRef.current = null;
+      }
       if (epochRef.current === epoch) {
         loadingEarlierLockRef.current = false;
         setLoadingEarlier(false);
@@ -481,6 +536,7 @@ export function SubagentDrillDownDrawer({
       className="absolute inset-0 z-20 flex flex-col overflow-hidden rounded-xl border border-border bg-background shadow-md"
       data-start-offset={start}
       data-testid="herdr-subagent-drawer"
+      ref={asideRef}
     >
       <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -568,6 +624,7 @@ export function SubagentDrillDownDrawer({
 export interface QueuedMessagesStripProps {
   readonly queued: readonly HerdrCoreConversationQueuedMessage[];
   readonly agent?: HerdrCoreConversationAgentV2;
+  readonly simple: boolean;
   readonly canWrite: boolean;
   readonly isLive: boolean;
   readonly client: HerdrCoreClient;
@@ -584,6 +641,7 @@ export interface QueuedMessagesStripProps {
 export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
   queued,
   agent,
+  simple,
   canWrite,
   isLive,
   client,
@@ -612,7 +670,13 @@ export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
       });
       onSentNow?.();
     } catch (error) {
-      onError?.(error instanceof Error ? error.message : String(error));
+      onError?.(
+        simple
+          ? t(ux.convV2QueuedSendNowErrorSimple)
+          : error instanceof Error
+            ? error.message
+            : String(error),
+      );
     } finally {
       busyRef.current = false;
       setSending(false);

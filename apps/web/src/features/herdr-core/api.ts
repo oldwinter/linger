@@ -1465,15 +1465,35 @@ export function createHerdrCoreClient(
       if (!response.ok) {
         let code: string | undefined;
         let message = `Conversation stream failed (${response.status})`;
+        let retryAfterSeconds: number | undefined;
+        const retryAfterHeader = response.headers.get("Retry-After");
+        if (retryAfterHeader && /^\d+$/u.test(retryAfterHeader.trim())) {
+          const parsedSeconds = Number(retryAfterHeader.trim());
+          if (Number.isSafeInteger(parsedSeconds) && parsedSeconds > 0) {
+            retryAfterSeconds = parsedSeconds;
+          }
+        }
         try {
           const parsed = (await response.json()) as {
+            readonly retry_after_seconds?: number;
             readonly error?: {
               readonly code?: string;
               readonly message?: string;
+              readonly retry_after_seconds?: number;
             };
           };
           if (parsed.error?.code) code = parsed.error.code;
           if (parsed.error?.message) message = parsed.error.message;
+          const bodyRetry =
+            parsed.error?.retry_after_seconds ?? parsed.retry_after_seconds;
+          if (
+            retryAfterSeconds === undefined &&
+            typeof bodyRetry === "number" &&
+            Number.isFinite(bodyRetry) &&
+            bodyRetry > 0
+          ) {
+            retryAfterSeconds = Math.ceil(bodyRetry);
+          }
         } catch {
           // Non-JSON error body.
         }
@@ -1485,6 +1505,7 @@ export function createHerdrCoreClient(
               : classifyHttpError(response.status, code, message),
           code,
           message,
+          retryAfterSeconds,
         });
       }
 
