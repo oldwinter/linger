@@ -1,4 +1,5 @@
 import { createRuntimeModelCall } from "../../../src/runtime-model-call.js";
+import { modelCallPolicies } from "../../../src/model-tasks.js";
 import { runtimeModelGateway } from "../../../src/agent/runner-gateway/runtime-model-gateway.js";
 import { createLocalContextRuntimeBackend } from "../../../src/agent/executor/local-backend.js";
 import {
@@ -12,10 +13,12 @@ import {
   chmod,
   copyFile,
   cp,
+  glob,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   symlink,
@@ -147,6 +150,47 @@ const installTeamHubCli = async (directory: string): Promise<void> => {
 
 const processTest =
   process.env.LINGER_GO_LOCAL_DAEMON_TEST === "1" ? it : it.skip;
+
+type CodexMarker =
+  | "codex.spawns"
+  | "codex.pids"
+  | "codex.methods"
+  | "codex.turn-starts"
+  | "hang.started"
+  | "hang.pids"
+  | "cli-subprocess-failure.json";
+
+// Keep every Context's evidence across restarts. Never follow a marker or
+// parent symlink out of this Daemon's disposable runtime homes.
+const markerPaths = async (
+  state: string,
+  runtime: "codex" | "claude" | "pi",
+  name: CodexMarker | "sessions/presence.spawns",
+) => {
+  const cwd = path.join(await realpath(state), "runtime-homes", runtime);
+  const paths: string[] = [];
+  for await (const file of glob(`*/${name}`, { cwd, withFileTypes: true })) {
+    const marker = path.join(file.parentPath, file.name);
+    if (!file.isFile() || (await realpath(marker)) !== marker) {
+      throw new Error(`Unexpected ${runtime} fixture marker: ${name}`);
+    }
+    paths.push(marker);
+  }
+  return paths.sort();
+};
+
+const readCodexMarker = async (state: string, name: CodexMarker) => {
+  let contents = "";
+  for (const marker of await markerPaths(state, "codex", name)) {
+    if (contents && !contents.endsWith("\n")) contents += "\n";
+    contents += await readFile(marker, "utf8");
+  }
+  // Only the Manager takes a PID baseline before any process has hung.
+  if (!contents && name !== "hang.pids") {
+    throw new Error(`Missing Codex fixture marker: ${name}`);
+  }
+  return contents;
+};
 
 // Issues from the TeamHub fixture, whose origin is known only after it listens.
 /**
@@ -314,6 +358,7 @@ processTest(
       agentActorId: "actor-pi-own-key",
     };
     const piModel = "localmodels-lib-fixture/model";
+    const standbyModel = "localmodels-lib-standby/model";
     const token = runnerToken(computerId, owner.tenantId, owner.ownerActorId);
     const gateway = createTestRunnerGateway({
       computerDaemonIdentityVerifier: createComputerDaemonIdentityVerifier(),
@@ -343,7 +388,13 @@ processTest(
     const inputs: string[] = [];
     const authHeaders: Array<string | undefined> = [];
     const sessionErrors: string[] = [];
+    let healthChecks = 0;
     const server = createServer((request, response) => {
+      if (request.method === "GET" && request.url === "/health") {
+        healthChecks++;
+        response.writeHead(200).end("ok");
+        return;
+      }
       if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
         response.writeHead(404).end();
         return;
@@ -400,18 +451,57 @@ processTest(
       );
       const binary = path.join(root, "bin", "linger-computer-daemon");
       const config = path.join(root, "computer.json");
-      const profile = path.join(
-        root,
-        "daemon-state",
-        "model-source",
-        "pi-home",
-        ".pi",
-        "agent",
-      );
+      const source = path.join(root, "daemon-state", "model-source");
+      const profile = path.join(source, "pi-home", ".pi", "agent");
+      const baseUrl = `http://127.0.0.1:${port}/v1`;
+      const tool = path.join(root, "localmodels-fixture");
+      const keyFile = path.join(source, "fixture-key");
+      // Only supply library status. The Daemon must acquire a real use lease
+      // and probe the loopback engine before dispatching a background call.
+      const row = {
+        name: "Fixture",
+        quant: "f16",
+        fit: "system",
+        pool: "system",
+        context_tokens: 128_000,
+        availability: { downloadable: true },
+      };
+      const library = {
+        schema: "localmodels.library-status/v1",
+        host: {
+          platform: process.platform,
+          arch: os.arch() === "x64" ? "x86_64" : os.arch(),
+        },
+        models: [
+          {
+            ...row,
+            id: "fixture",
+            pi_model: piModel,
+            state: "loaded",
+            endpoint: { base_url: baseUrl },
+            pi_spec: {
+              provider: "localmodels-lib-fixture",
+              model: "model",
+              pi_model: piModel,
+              base_url: baseUrl,
+              api_key_file: keyFile,
+              context_tokens: row.context_tokens,
+            },
+          },
+          { ...row, id: "standby", pi_model: standbyModel, state: "idle" },
+        ],
+      };
       const credential = path.join(root, "runner-token");
       await mkdir(profile, { recursive: true });
       await Promise.all([
         installDaemonBinary(binary),
+        writeFile(keyFile, "fixture", { mode: 0o600 }),
+        writeFile(`${tool}.json`, JSON.stringify(library)),
+        writeFile(
+          tool,
+          '#!/bin/sh\n[ "$5 $6" = "library status" ] || exit 1\nexec /bin/cat "$0.json"\n',
+          { mode: 0o700 },
+        ),
         writeFile(credential, token, { mode: 0o600 }),
         writeFile(
           path.join(profile, "settings.json"),
@@ -425,14 +515,14 @@ processTest(
           JSON.stringify({
             providers: {
               "localmodels-lib-fixture": {
-                baseUrl: `http://127.0.0.1:${port}/v1`,
+                baseUrl,
                 api: "openai-completions",
                 apiKey: "fixture",
                 models: [{ id: "model" }],
               },
               // Stands in for the person's own BYOK endpoint and API key.
               "localmodels-byok": {
-                baseUrl: `http://127.0.0.1:${port}/v1`,
+                baseUrl,
                 api: "openai-completions",
                 apiKey: "fixture-own-key",
                 models: [{ id: "hosted" }],
@@ -450,6 +540,12 @@ processTest(
               token_file: credential,
             },
             state_directory: path.join(root, "daemon-state"),
+            local_models: {
+              python: tool,
+              module_directory: root,
+              state_directory: source,
+              base_directory: source,
+            },
             enabled_runtimes: ["pi"],
             runtime_paths: { pi },
             workspace_grants: [
@@ -484,12 +580,50 @@ processTest(
           expect(gateway.supportsModelInvoke(computerId, "pi"), stderr).toBe(
             true,
           );
+          expect(
+            gateway.localModelsSnapshot(computerId)?.models,
+            stderr,
+          ).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ pi_model: piModel, state: "loaded" }),
+              expect.objectContaining({
+                pi_model: standbyModel,
+                state: "idle",
+              }),
+            ]),
+          );
         },
         { timeout: 15_000 },
       );
       expect(gateway.supportsModelInvoke(computerId, "codex")).toBe(false);
       expect(gateway.supportsModelInvoke(computerId, "claude")).toBe(false);
       const signal = AbortSignal.timeout(20_000);
+      // Address the idle row directly so fallback routing cannot substitute
+      // the loaded default. No inference may reach the engine.
+      await expect(
+        gateway.invokeModel(computerId, {
+          ...owner,
+          agentId: "agent-pi-background",
+          runtimeType: "pi",
+          model: standbyModel,
+          mode: "text",
+          reasoningEffort: "none",
+          input: "Standby fixture",
+          queue: {
+            kind: "wiki",
+            key: "fixture-standby",
+            priority: modelCallPolicies.wiki.priority,
+          },
+          timeoutMs: 20_000,
+          signal,
+        }),
+      ).resolves.toMatchObject({
+        outcome: "unavailable",
+        failure_code: "local_model_standby",
+      });
+      expect(inputs).toHaveLength(0);
+      expect(healthChecks).toBe(0);
+      const beforeInference = healthChecks;
       await expect(
         model.chain(
           { kind: "memory", key: "fixture-facts", owner, signal },
@@ -522,6 +656,7 @@ processTest(
         contextWindow: 128_000,
       });
       expect(inputs).toHaveLength(2);
+      expect(healthChecks - beforeInference).toBeGreaterThanOrEqual(2);
       expect(inputs[1]).toContain("Wiki fixture evidence");
       // Configured Another Me placements override Pi's default model and switch providers.
       await expect(
@@ -813,7 +948,7 @@ for (const [action, args] of ${JSON.stringify([
         ])}) {
   const result = spawnSync('teamhub', args, { encoding: 'utf8', timeout: 10000 });
   if (result.error || result.status !== 0) {
-    writeFileSync(${JSON.stringify(path.join(root, "cli-subprocess-failure.json"))}, JSON.stringify({ action, code: result.error?.code ?? result.status }), { mode: 0o600 });
+    writeFileSync(require('node:path').join(process.env.CODEX_HOME, 'cli-subprocess-failure.json'), JSON.stringify({ action, code: result.error?.code ?? result.status }), { mode: 0o600 });
     console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thread-go-canary', turn: { id: 'turn-go-canary', status: 'failed', error: { message: 'Managed CLI subprocess failed: ' + (result.error?.code ?? result.status) } } } }));
     process.exit(1);
   }
@@ -958,9 +1093,9 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
         60_000,
         signal,
       ).catch(async (error: unknown) => {
-        const diagnostic = await readFile(
-          path.join(root, "cli-subprocess-failure.json"),
-          "utf8",
+        const diagnostic = await readCodexMarker(
+          state,
+          "cli-subprocess-failure.json",
         ).catch(() => "unavailable");
         throw new Error(`Managed history CLI failed: ${diagnostic}`, {
           cause: error,
@@ -1385,7 +1520,7 @@ processTest(
       session: { threadId: "thread-go-canary" },
     });
     expect(
-      (await readFile(`${codex}.turn-starts`, "utf8")).trim().split("\n"),
+      (await readCodexMarker(state, "codex.turn-starts")).trim().split("\n"),
     ).toEqual(["turn-go-canary"]);
     if (steeredResult.type !== "run") {
       throw new Error("Expected Codex run result");
@@ -1532,60 +1667,15 @@ processTest(
         run_resources: { mcp_servers: [] },
       },
     };
-    // Real Go Daemon -> real welcome -> native failure with its diagnostics.
-    const failureFrame = JSON.stringify({
-      jsonrpc: "2.0",
-      method: "turn/completed",
-      params: {
-        threadId: "thread-go-canary",
-        turn: {
-          id: "turn-go-canary",
-          status: "failed",
-          error: {
-            message: "fixture provider failure",
-            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
-          },
-        },
-      },
-    });
-    await writeFile(
-      codex,
-      fakeCodexScript(hangMarker).replace(
-        `if [ -f '${hangMarker}' ]; then`,
-        `echo '${failureFrame}'\nexit 0\nif [ -f '${hangMarker}' ]; then`,
-      ),
-      { mode: 0o700 },
-    );
-    try {
-      const failed = await gateway.startOperation(cancellationTarget);
-      await expect(
-        within(failed.result, "negotiated failure diagnostics"),
-      ).rejects.toMatchObject({
-        name: "RuntimeExecutionError",
-        diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
-      });
-      expect(diagnosticFailures).toContainEqual(
-        expect.objectContaining({
-          type: "operation.failed",
-          error: expect.objectContaining({
-            diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
-          }),
-        }),
-      );
-    } finally {
-      await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
-    }
-
     // #195: real Go process cleanup -> negotiated Gateway error -> same-home
     // retry. The native fixture is deterministic; the separate live acceptance
     // must also prove resident reuse and the TeamHub/PG terminal.
-    await writeFile(`${hangMarker}.pids`, "", { mode: 0o600 });
     const killed = await gateway.startOperation(cancellationTarget);
     const killedResult = killed.result.catch((error: unknown) => error);
     let killedPid = 0;
     await vi.waitFor(
       async () => {
-        const pids = (await readFile(`${hangMarker}.pids`, "utf8"))
+        const pids = (await readCodexMarker(state, "hang.pids"))
           .trim()
           .split("\n")
           .filter(Boolean)
@@ -1630,6 +1720,10 @@ processTest(
       await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
     }
 
+    // The SIGTERM case used this same Context. Wait for a fresh marker.
+    for (const marker of await markerPaths(state, "codex", "hang.started")) {
+      await rm(marker);
+    }
     let cancellable:
       | Awaited<ReturnType<RunnerGateway["startOperation"]>>
       | undefined;
@@ -1646,7 +1740,7 @@ processTest(
     if (!cancellable) throw new Error("Cancellable Operation was not admitted");
     await vi.waitFor(
       async () => {
-        await expect(readFile(`${hangMarker}.started`, "utf8")).resolves.toBe(
+        await expect(readCodexMarker(state, "hang.started")).resolves.toBe(
           "turn-go-canary\n",
         );
       },
@@ -1804,7 +1898,7 @@ processTest(
     let codexPids: number[] = [];
     await vi.waitFor(
       async () => {
-        codexPids = (await readFile(`${hangMarker}.pids`, "utf8"))
+        codexPids = (await readCodexMarker(state, "hang.pids"))
           .trim()
           .split("\n")
           .filter(Boolean)
@@ -1927,6 +2021,64 @@ processTest(
     expect(recoveredDaemonOwner.nonce).not.toBe(
       crashRecoveredDaemonOwner.nonce,
     );
+
+    // Exercise the account-wide cooldown last, after all runs that need Codex.
+    const spawnsBeforeLimit = await readCodexMarker(state, "codex.spawns");
+    // Real Go Daemon -> real welcome -> native failure with its diagnostics.
+    const failureFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "turn/completed",
+      params: {
+        threadId: "thread-go-canary",
+        turn: {
+          id: "turn-go-canary",
+          status: "failed",
+          error: {
+            message: "fixture provider failure",
+            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+          },
+        },
+      },
+    });
+    await writeFile(
+      codex,
+      fakeCodexScript(hangMarker).replace(
+        `if [ -f '${hangMarker}' ]; then`,
+        `echo '${failureFrame}'\nexit 0\nif [ -f '${hangMarker}' ]; then`,
+      ),
+      { mode: 0o700 },
+    );
+    try {
+      const failed = await gateway.startOperation(cancellationTarget);
+      await expect(
+        within(failed.result, "negotiated failure diagnostics"),
+      ).rejects.toMatchObject({
+        name: "RuntimeExecutionError",
+        diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
+      });
+      expect(diagnosticFailures).toContainEqual(
+        expect.objectContaining({
+          type: "operation.failed",
+          error: expect.objectContaining({
+            diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
+          }),
+        }),
+      );
+    } finally {
+      await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
+    }
+
+    const spawnsAfterLimit = await readCodexMarker(state, "codex.spawns");
+    expect(spawnsAfterLimit).toBe(`${spawnsBeforeLimit}spawn\n`);
+    const blocked = await gateway.startOperation(cancellationTarget);
+    await expect(
+      within(blocked.result, "immediate retry during quota cooldown"),
+    ).rejects.toMatchObject({
+      name: "RuntimeExecutionError",
+      failure: { code: "rate_limited", runtime_type: "codex" },
+    });
+    expect(await readCodexMarker(state, "codex.spawns")).toBe(spawnsAfterLimit);
+
     child.kill("SIGTERM");
     await new Promise<void>((resolve) => child.once("exit", () => resolve()));
   },
@@ -2105,8 +2257,8 @@ case "$CODEX_HOME" in
     exit 0
     ;;
 esac
-echo spawn >> "$0.spawns"
-echo $$ >> "$0.pids"
+echo spawn >> "$CODEX_HOME/codex.spawns"
+echo $$ >> "$CODEX_HOME/codex.pids"
 exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persist-threads "$@"
 `,
         { mode: 0o700 },
@@ -2302,7 +2454,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
         status: "suspended",
       });
       const spawnCount = async () =>
-        (await readFile(`${codex}.spawns`, "utf8").catch(() => ""))
+        (await readCodexMarker(state, "codex.spawns"))
           .trim()
           .split("\n")
           .filter(Boolean).length;
@@ -2729,8 +2881,21 @@ const openPresenceHarness = async (options: PresenceHarnessOptions) => {
           .map((file) => readFile(file, "utf8")),
       )
     ).join("");
-  const readSpawns = async () =>
-    (await readFile(`${executable}.spawns`, "utf8")).trim().split("\n");
+  // Both prepares and runs can write their own Context's session directory.
+  const readSpawns = async () => {
+    const spawns: string[] = [];
+    for (const marker of await markerPaths(
+      state,
+      options.runtimeType,
+      "sessions/presence.spawns",
+    )) {
+      const contents = (await readFile(marker, "utf8")).trim();
+      if (!contents) throw new Error("Empty presence spawn marker");
+      spawns.push(...contents.split("\n"));
+    }
+    if (!spawns.length) throw new Error("Missing presence spawn marker");
+    return spawns;
+  };
 
   return {
     prepareAndWait,
@@ -2754,7 +2919,7 @@ processTest(
         await writeFile(`${claude}-fake`, fakeClaudeScript(), { mode: 0o700 });
         await writeFile(
           claude,
-          `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id|--resume) echo "spawn profile=$TEAMHUB_PROFILE" >> "$0.spawns" ;; esac; done\nexec "$0-fake" "$@"\n`,
+          `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id|--resume) echo "spawn profile=$TEAMHUB_PROFILE" >> "\${LINGER_CLAUDE_SESSION_ROOT:?}/presence.spawns" || exit 1 ;; esac; done\nexec "$0-fake" "$@"\n`,
           { mode: 0o700 },
         );
         return { executable: claude };
@@ -2888,6 +3053,7 @@ processTest(
       readonly messages: ReadonlyArray<{
         readonly role?: string;
         readonly content?: unknown;
+        readonly tool_call_id?: string;
       }>;
       readonly tools?: ReadonlyArray<{
         readonly function?: { readonly name?: string };
@@ -3006,19 +3172,27 @@ processTest(
           llmRequests.push(parsed);
           const last = parsed.messages.at(-1);
           const active = mcpSpecs[phase];
+          const searchId = `search_${active.name}`;
+          const search = last?.role !== "tool";
           const body =
-            last?.role !== "tool"
+            search || last.tool_call_id === searchId
               ? sse(
                   {
                     role: "assistant",
                     tool_calls: [
                       {
                         index: 0,
-                        id: `call_${active.tool}`,
+                        id: search ? searchId : `call_${active.tool}`,
                         type: "function",
                         function: {
-                          name: `mcp__${active.name}__${active.tool}`,
-                          arguments: JSON.stringify({ note: active.note }),
+                          name: search
+                            ? "tool_search"
+                            : `mcp__${active.name}__${active.tool}`,
+                          arguments: JSON.stringify(
+                            search
+                              ? { query: active.tool }
+                              : { note: active.note },
+                          ),
                         },
                       },
                     ],
@@ -3060,7 +3234,7 @@ processTest(
         await Promise.all([
           writeFile(
             pi,
-            `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id) echo "spawn profile=$TEAMHUB_PROFILE" >> "$0.spawns" ;; esac; done\nexec "${realPi}" "$@"\n`,
+            `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id) echo "spawn profile=$TEAMHUB_PROFILE" >> "\${LINGER_PI_SESSION_ROOT:?}/presence.spawns" || exit 1 ;; esac; done\nexec "${realPi}" "$@"\n`,
             { mode: 0o700 },
           ),
           writeFile(
@@ -3096,32 +3270,32 @@ processTest(
     expect(llmRequests).toEqual([]);
     expect(mcpCalls).toEqual([]);
 
-    const toolNames = (index: number) =>
-      (llmRequests[index]?.tools ?? []).map((t) => t.function?.name);
+    const expectDiscovery = (offset: number, tool: string) => {
+      const computer = ["mcp__computer__ui_exec", "mcp__computer__ui_reset"];
+      const names = (index: number) =>
+        (llmRequests[index]?.tools ?? []).map((t) => t.function?.name);
+      const mcp = (index: number) =>
+        names(index).filter((name) => name?.startsWith("mcp__"));
+      expect(names(offset)).toContain("tool_search");
+      expect(mcp(offset)).toEqual(computer);
+      expect(llmRequests[offset + 1]?.messages.at(-1)?.content).toContain(tool);
+      expect(mcp(offset + 1)).toEqual([...computer, tool]);
+      expect(mcp(offset + 2)).toEqual([...computer, tool]);
+    };
     const first = await harness.runPrompt("run-pi-presence", "call ping");
-    expect(toolNames(0).filter((name) => name?.startsWith("mcp__"))).toEqual([
-      "mcp__computer__ui_exec",
-      "mcp__computer__ui_reset",
-      "mcp__echo__ping",
-    ]);
-    expect(toolNames(0)).not.toContain("tool_search");
+    expectDiscovery(0, "mcp__echo__ping");
     expect(first.finalResponse).toContain("final:pong:warm-pi");
 
     // A second Run with a different MCP set swaps servers in place without restarting Pi.
     phase = "second";
     const second = await harness.runPrompt("run-pi-presence-2", "call greet");
-    expect(toolNames(2).filter((name) => name?.startsWith("mcp__"))).toEqual([
-      "mcp__computer__ui_exec",
-      "mcp__computer__ui_reset",
-      "mcp__second__greet",
-    ]);
-    expect(toolNames(2)).not.toContain("tool_search");
+    expectDiscovery(3, "mcp__second__greet");
     expect(second.finalResponse).toContain("final:hello:second-turn");
     expect(mcpCalls).toEqual([
       { server: "echo", name: "ping", arguments: { note: "warm-pi" } },
       { server: "second", name: "greet", arguments: { note: "second-turn" } },
     ]);
-    expect(llmRequests).toHaveLength(4);
+    expect(llmRequests).toHaveLength(6);
 
     const diagnostics = await harness.readDiagnostics();
     expect(diagnostics, diagnostics).toContain("pi resident adopted");
@@ -3176,7 +3350,7 @@ const processCodexScript = (hang: string, mode: CodexMode): string => {
     );
   return script.replace(
     `if [ -f '${hang}' ]; then`,
-    `${message}\necho turn-go-canary > '${hang}.started'\nwhile [ -f '${hang}' ]; do sleep 0.05; done\nsteer_mode=0\nif false; then`,
+    `${message}\necho turn-go-canary > "$CODEX_HOME/hang.started"\nwhile [ -f '${hang}' ]; do sleep 0.05; done\nsteer_mode=0\nif false; then`,
   );
 };
 
@@ -3323,14 +3497,11 @@ const openProcessHarness = async (mode: CodexMode) => {
       await exited;
     }
   };
-  const turnStarts = (): Promise<string[]> =>
-    readFile(`${codex}.turn-starts`, "utf8").then(
-      (text) => text.trim().split("\n").filter(Boolean),
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return [];
-        throw error;
-      },
-    );
+  const turnStarts = async (): Promise<string[]> =>
+    (await readCodexMarker(state, "codex.turn-starts"))
+      .trim()
+      .split("\n")
+      .filter(Boolean);
 
   const admission = (
     fence: number,
@@ -3561,7 +3732,7 @@ processTest(
           threadId: "thread-go-canary",
         },
       });
-      const methods = (await readFile(`${h.codex}.methods`, "utf8"))
+      const methods = (await readCodexMarker(h.state, "codex.methods"))
         .trim()
         .split("\n");
       expect(methods).toEqual(
@@ -3614,7 +3785,7 @@ processTest(
       });
       await events.done;
       expect(await h.turnStarts()).toEqual(["turn-go-canary"]);
-      const pids = (await readFile(`${h.codex}.pids`, "utf8"))
+      const pids = (await readCodexMarker(h.state, "codex.pids"))
         .trim()
         .split("\n")
         .map(Number);
@@ -3750,7 +3921,6 @@ processTest(
       await Promise.all([mkdir(state), mkdir(workspace)]);
       await writeFile(credential, token, { mode: 0o600 });
       await writeFile(hangMarker, "wait");
-      await writeFile(`${hangMarker}.pids`, "");
       await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
       await new Promise<void>((resolve) =>
         server.listen(0, "127.0.0.1", resolve),
@@ -3811,7 +3981,7 @@ processTest(
         gateway,
         root,
         workspace,
-        hangMarker,
+        state,
         computerId,
         tenantId,
         ownerActorId,
@@ -3887,7 +4057,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
   gateway: RunnerGateway;
   root: string;
   workspace: string;
-  hangMarker: string;
+  state: string;
   computerId: string;
   tenantId: string;
   ownerActorId: string;
@@ -3896,7 +4066,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
     gateway,
     root,
     workspace,
-    hangMarker,
+    state,
     computerId,
     tenantId,
     ownerActorId,
@@ -3906,7 +4076,7 @@ async function verifyManagerRevocationThroughGoDaemon(options: {
     placement: { runtimeType: "codex"; computerId: string };
   }
   const nativePids = async (): Promise<number[]> =>
-    (await readFile(`${hangMarker}.pids`, "utf8"))
+    (await readCodexMarker(state, "hang.pids"))
       .trim()
       .split("\n")
       .filter(Boolean)
@@ -4197,11 +4367,11 @@ case "$CODEX_HOME" in
     exit 0
     ;;
 esac
-echo spawn >> "$0.spawns"
-echo $$ >> "$0.pids"
+echo spawn >> "$CODEX_HOME/codex.spawns"
+echo $$ >> "$CODEX_HOME/codex.pids"
 record_method() {
   method=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"method":"\\([^"]*\\)".*/\\1/p')
-  if [ -n "$method" ]; then echo "$method" >> "$0.methods"; fi
+  if [ -n "$method" ]; then echo "$method" >> "$CODEX_HOME/codex.methods"; fi
 }
 read_request() {
   while IFS= read -r line; do
@@ -4252,11 +4422,11 @@ case "$line" in
 esac
 if ! read_request; then exit 0; fi
 reply '{}'
-echo 'turn-go-canary' >> "$0.turn-starts"
+echo 'turn-go-canary' >> "$CODEX_HOME/codex.turn-starts"
 echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thread-go-canary","turn":{"id":"turn-go-canary"}}}'
 if [ -f '${hangMarker}' ]; then
-  echo 'turn-go-canary' > '${hangMarker}.started'
-  echo "$$" >> '${hangMarker}.pids'
+  echo 'turn-go-canary' > "$CODEX_HOME/hang.started"
+  echo "$$" >> "$CODEX_HOME/hang.pids"
   if [ -f '${hangMarker}.cleanup-error' ]; then
     echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thread-go-canary","turnId":"turn-go-canary","item":{"type":"commandExecution","id":"command-cleanup-error","command":"sleep 90"}}}'
   fi
