@@ -18,6 +18,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { getBotFmState, resetBotFmForTest } from "@/features/bot-fm/store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
+import {
+  collectVoiceElements,
+  resetVoiceUiForTest,
+  voiceRiskyTarget,
+} from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -254,6 +259,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     vi.useRealTimers();
     vi.restoreAllMocks();
     cleanup();
+    resetVoiceUiForTest();
     resetLanguageForTest();
     resetWorldRadioForTest();
     resetBotFmForTest();
@@ -1220,6 +1226,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       "\u79fb\u9664\u6fb3\u5927\u5229\u4e9a\uff08AU\uff09\u7b5b\u9009",
     ],
     ["en", false, "AA", "Remove AA filter"],
+    ["zh-CN", true, "AA", "\u79fb\u9664 AA \u7b5b\u9009"],
   ] as const)(
     "names and removes the %s country filter (embedded=%s, %s) without tuning",
     async (language, embedded, code, name) => {
@@ -1244,6 +1251,18 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       act(() => setWorldRadioCountryLock(code));
       const button = screen.getByRole("button", { name });
       expect(button).toHaveTextContent(code);
+      // Give the bridge a visible target in jsdom, which has no layout.
+      vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(10, 10, 60, 24),
+      );
+      expect(collectVoiceElements(120, { riskyTargets: true })).toContainEqual(
+        expect.objectContaining({ name }),
+      );
+      expect(collectVoiceElements()).not.toContainEqual(
+        expect.objectContaining({ name }),
+      );
+      expect(voiceRiskyTarget(button, name)).toBe(true);
+      expect(button).toHaveAttribute("data-voice-risk", "never");
       fireEvent.click(button);
       expect(button).not.toBeInTheDocument();
       expect(getWorldRadioState()).toMatchObject({

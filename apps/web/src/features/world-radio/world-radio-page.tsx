@@ -1402,6 +1402,7 @@ export function WorldRadioPage({
                         aria-label={removeCountryFilterLabel(radio.countryLock)}
                         className="wr-chip"
                         data-active="true"
+                        data-voice-risk="never"
                         onClick={() => setWorldRadioCountryLock(null)}
                         type="button"
                       >
