@@ -121,13 +121,16 @@ func (s *Service) createAgentMessageAttachmentWithIdentityTx(ctx context.Context
 		input.TenantID, input.Filename, input.RepresentationFormat, input.AgentActorID); err != nil {
 		return MessageAttachmentDocument{}, err
 	}
+	imageWidth, imageHeight := s.probeStoredImageDimensions(ctx, input.MediaType, input.ObjectKey)
 	if _, err := tx.Exec(ctx, `INSERT INTO document_versions(
 		id,tenant_id,document_id,version_number,filename,representation_format,media_type,
-		size_bytes,sha256,content_object_id,source,created_by_actor_id,source_invocation_id
-	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'agent_publication',$10,$11)`,
+		size_bytes,sha256,content_object_id,source,created_by_actor_id,source_invocation_id,
+		image_width,image_height
+	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'agent_publication',$10,$11,$12,$13)`,
 		identity.DocumentVersionID, input.TenantID, identity.DocumentID, input.Filename,
 		input.RepresentationFormat, input.MediaType, input.SizeBytes, input.SHA256,
-		input.ObjectKey, input.AgentActorID, input.SourceInvocationID); err != nil {
+		input.ObjectKey, input.AgentActorID, input.SourceInvocationID,
+		imageWidth, imageHeight); err != nil {
 		return MessageAttachmentDocument{}, err
 	}
 	command, err := tx.Exec(ctx, `UPDATE documents
@@ -227,12 +230,13 @@ func (s *Service) CreateMessageAttachmentTx(
 		input.TenantID, input.Filename, input.RepresentationFormat, authorizedActorID); err != nil {
 		return MessageAttachmentDocument{}, err
 	}
+	imageWidth, imageHeight := s.probeStoredImageDimensions(ctx, input.MediaType, input.ObjectKey)
 	if _, err := tx.Exec(ctx, `INSERT INTO document_versions(
 		id,tenant_id,document_id,version_number,filename,representation_format,media_type,
-		size_bytes,sha256,content_object_id,source,created_by_actor_id
-	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10)`, versionID,
+		size_bytes,sha256,content_object_id,source,created_by_actor_id,image_width,image_height
+	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10,$11,$12)`, versionID,
 		input.TenantID, documentID, input.Filename, input.RepresentationFormat, input.MediaType,
-		input.SizeBytes, input.SHA256, input.ObjectKey, authorizedActorID); err != nil {
+		input.SizeBytes, input.SHA256, input.ObjectKey, authorizedActorID, imageWidth, imageHeight); err != nil {
 		return MessageAttachmentDocument{}, err
 	}
 	command, err := tx.Exec(ctx, `UPDATE documents

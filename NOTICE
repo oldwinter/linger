@@ -193,13 +193,28 @@ README demo materials
 12. Alma (yetone/alma)
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
-    Reference commit: e5e84ba580b0196df01ff47992bf2cacbb267dd1
-    Reference scope: shared/lib/herdr/prompt.ts and terminal UX patterns
+    Reference commits:
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr prompt/terminal UX patterns)
+      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (cross-conversation image gallery,
+        per-account soft-hide table, and row-major masonry layout invariants)
+    Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants).
-    Adapted files in this repository:
+    per-turn change summaries, and conversation stability invariants), and
+    server-go/internal/gallery + postmortem/020-gallery-masonry-layout.md patterns.
+    Adapted / inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/teamhub/migrations/01044_library_image_gallery.sql
+      apps/teamhub/internal/store/queries/library_gallery.sql
+      apps/teamhub/internal/document/gallery.go
+      apps/teamhub/internal/document/gallery_dimensions.go
+      apps/teamhub/internal/app/handlers_library_gallery.go
+      apps/web/src/features/library/gallery-lingerx/gallery-page.tsx
+      apps/web/src/features/library/gallery-lingerx/gallery-masonry-layout.ts
+      apps/web/src/features/library/gallery-lingerx/gallery-masonry-grid.tsx
+      apps/web/src/features/library/gallery-lingerx/gallery-lightbox.tsx
+      apps/web/src/features/library/gallery-lingerx/use-library-gallery.ts
+      apps/web/src/features/library/gallery-lingerx/gallery-lingerx.messages.ts
     License text: third_party/licenses/alma-MIT.txt

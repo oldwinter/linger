@@ -6215,6 +6215,45 @@ func (e LibraryDocumentSelectionView) Valid() bool {
 	}
 }
 
+// Defines values for LibraryGalleryItemOrigin.
+const (
+	LibraryGalleryItemOriginGenerated LibraryGalleryItemOrigin = "generated"
+	LibraryGalleryItemOriginUploaded  LibraryGalleryItemOrigin = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the LibraryGalleryItemOrigin enum.
+func (e LibraryGalleryItemOrigin) Valid() bool {
+	switch e {
+	case LibraryGalleryItemOriginGenerated:
+		return true
+	case LibraryGalleryItemOriginUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LibraryGalleryOriginFilter.
+const (
+	LibraryGalleryOriginFilterAll       LibraryGalleryOriginFilter = "all"
+	LibraryGalleryOriginFilterGenerated LibraryGalleryOriginFilter = "generated"
+	LibraryGalleryOriginFilterUploaded  LibraryGalleryOriginFilter = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the LibraryGalleryOriginFilter enum.
+func (e LibraryGalleryOriginFilter) Valid() bool {
+	switch e {
+	case LibraryGalleryOriginFilterAll:
+		return true
+	case LibraryGalleryOriginFilterGenerated:
+		return true
+	case LibraryGalleryOriginFilterUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LifeFlashbackActionKind.
 const (
 	LifeFlashbackActionSaveNote LifeFlashbackActionKind = "save_note"
@@ -26158,6 +26197,72 @@ type LibraryDocumentSelection struct {
 // LibraryDocumentSelectionView defines model for LibraryDocumentSelection.View.
 type LibraryDocumentSelectionView string
 
+// LibraryGalleryClearRequest defines model for LibraryGalleryClearRequest.
+type LibraryGalleryClearRequest struct {
+	Origin *LibraryGalleryOriginFilter `json:"origin,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// LibraryGalleryClearResult defines model for LibraryGalleryClearResult.
+type LibraryGalleryClearResult struct {
+	HiddenCount int `json:"hidden_count"`
+}
+
+// LibraryGalleryItem defines model for LibraryGalleryItem.
+type LibraryGalleryItem struct {
+	Author UnifiedDocumentActor `json:"author"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id     `json:"document_version_id"`
+	Filename          string `json:"filename"`
+	ImageHeight       *int   `json:"image_height,omitempty"`
+	ImageWidth        *int   `json:"image_width,omitempty"`
+	MediaType         string `json:"media_type"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id                       `json:"message_id"`
+	Origin    LibraryGalleryItemOrigin `json:"origin"`
+
+	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentRoomId *Id `json:"parent_room_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id     `json:"room_id"`
+	RoomName  string `json:"room_name"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// LibraryGalleryItemOrigin defines model for LibraryGalleryItemOrigin.
+type LibraryGalleryItemOrigin string
+
+// LibraryGalleryOriginFilter defines model for LibraryGalleryOriginFilter.
+type LibraryGalleryOriginFilter string
+
+// LibraryGalleryPage defines model for LibraryGalleryPage.
+type LibraryGalleryPage struct {
+	Items      []LibraryGalleryItem        `json:"items"`
+	Page       PageMeta                    `json:"page"`
+	Rooms      []LibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount int                         `json:"total_count"`
+}
+
+// LibraryGalleryRoomSummary defines model for LibraryGalleryRoomSummary.
+type LibraryGalleryRoomSummary struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id     `json:"id"`
+	ImageCount int    `json:"image_count"`
+	Name       string `json:"name"`
+}
+
 // LibraryTrashDocument defines model for LibraryTrashDocument.
 type LibraryTrashDocument struct {
 	Format string `json:"format"`
@@ -39869,6 +39974,15 @@ type GetNeedsYouInboxParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListLibraryGalleryImagesParams defines parameters for ListLibraryGalleryImages.
+type ListLibraryGalleryImagesParams struct {
+	Cursor *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Origin *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q      *string                     `form:"q,omitempty" json:"q,omitempty"`
+}
+
 // ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
 type ListLibraryTrashDocumentsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -40921,6 +41035,9 @@ type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
 
 // UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
 type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
+
+// ClearLibraryGalleryImagesJSONRequestBody defines body for ClearLibraryGalleryImages for application/json ContentType.
+type ClearLibraryGalleryImagesJSONRequestBody = LibraryGalleryClearRequest
 
 // PurgeLibraryTrashDocumentsJSONRequestBody defines body for PurgeLibraryTrashDocuments for application/json ContentType.
 type PurgeLibraryTrashDocumentsJSONRequestBody = LibraryTrashPurgeRequest
