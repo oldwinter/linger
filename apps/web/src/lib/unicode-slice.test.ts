@@ -76,6 +76,21 @@ describe("unicode-slice helpers", () => {
     assertValidUtf16WithoutReplacement(firstUnicodeChar("\uD83D🚀"));
   });
 
+  it("fails closed on NaN, negative, zero, and fractional < 1 limits while handling Infinity", () => {
+    const sample = "\uD83D🚀📌👨‍👩‍👧‍👦abc\uDC00";
+    const failClosedLimits = [Number.NaN, -5, 0, 0.5, Number.NEGATIVE_INFINITY];
+
+    for (const limit of failClosedLimits) {
+      expect(sliceUnicodeCodePoints(sample, limit)).toBe("");
+      expect(truncateUnicode(sample, limit)).toBe("");
+    }
+
+    expect(sliceUnicodeCodePoints(sample, Number.POSITIVE_INFINITY)).toBe(
+      "🚀📌👨‍👩‍👧‍👦abc",
+    );
+    expect(truncateUnicode(sample, Number.POSITIVE_INFINITY)).toBe("🚀📌👨‍👩‍👧‍👦abc");
+  });
+
   it("runs in linear O(n) time (< 50 ms) on 50,000-character non-BMP emoji input", () => {
     const unit = "🚀📌✅🛡️👨‍👩‍👧‍👦abc";
     const input = unit.repeat(Math.ceil(50_000 / unit.length));

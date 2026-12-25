@@ -99,8 +99,9 @@ export function firstUnicodeChar(value: string): string {
  * ever splitting a UTF-16 surrogate pair, variation selector, or ZWJ emoji.
  */
 export function sliceUnicodeCodePoints(value: string, max: number): string {
-  if (!value || max <= 0) return "";
+  if (!value || Number.isNaN(max)) return "";
   const limit = Math.floor(max);
+  if (limit <= 0) return "";
   let out = "";
   let count = 0;
   for (const grapheme of iterateGraphemes(value)) {
@@ -121,8 +122,9 @@ export function truncateUnicode(
   ellipsis = "\u2026",
   options?: { readonly trimEnd?: boolean },
 ): string {
-  if (!value || max <= 0) return "";
+  if (!value || Number.isNaN(max)) return "";
   const limit = Math.floor(max);
+  if (limit <= 0) return "";
   let out = "";
   let count = 0;
   let truncated = false;
