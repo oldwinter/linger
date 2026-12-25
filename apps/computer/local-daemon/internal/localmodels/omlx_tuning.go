@@ -76,6 +76,88 @@ func (b *OMLXBackend) SetMaxContextTokens(tokens uint64) {
 	b.mu.Unlock()
 }
 
+// errOMLXTuningEpochChanged indicates that a newer model load or global tuning
+// update took ownership of the shared oMLX backend before or during LoadModel.
+var errOMLXTuningEpochChanged = errors.New("shared oMLX process tuning was updated by a newer model load")
+
+type expectedOMLXTuningEpochCtxKey struct{}
+
+type expectedOMLXTuningEpoch struct {
+	backend *OMLXBackend
+	epoch   uint64
+}
+
+func withExpectedOMLXTuningEpoch(ctx context.Context, backend *OMLXBackend, epoch uint64) context.Context {
+	if backend == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedOMLXTuningEpochCtxKey{}, expectedOMLXTuningEpoch{
+		backend: backend,
+		epoch:   epoch,
+	})
+}
+
+func expectedOMLXTuningEpochFromContext(ctx context.Context, backend *OMLXBackend) (uint64, bool) {
+	if ctx == nil || backend == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(expectedOMLXTuningEpochCtxKey{}).(expectedOMLXTuningEpoch)
+	if !ok || v.backend != backend {
+		return 0, false
+	}
+	return v.epoch, true
+}
+
+// verifyTuningEpoch checks inside the short b.tuningMu -> b.mu critical
+// section (never held across network I/O) that b.tuningEpoch still equals
+// expected.
+func (b *OMLXBackend) verifyTuningEpoch(expected uint64) error {
+	if b == nil {
+		return nil
+	}
+	b.tuningMu.Lock()
+	b.mu.Lock()
+	cur := b.tuningEpoch
+	b.mu.Unlock()
+	b.tuningMu.Unlock()
+	if cur != expected {
+		return fmt.Errorf("%w (expected epoch %d, current %d)", errOMLXTuningEpochChanged, expected, cur)
+	}
+	return nil
+}
+
+// verifyExpectedTuningEpoch checks inside the short b.tuningMu -> b.mu
+// critical section (never held across network I/O) that b.tuningEpoch still
+// matches the caller's expected epoch carried on ctx.
+func (b *OMLXBackend) verifyExpectedTuningEpoch(ctx context.Context) error {
+	expected, hasExpected := expectedOMLXTuningEpochFromContext(ctx, b)
+	if !hasExpected {
+		return nil
+	}
+	return b.verifyTuningEpoch(expected)
+}
+
+// VerifyTuningEpochAndSetModelContext atomically verifies inside
+// b.tuningMu -> b.mu that b.tuningEpoch still equals expectedEpoch and records
+// modelID's per-model context token only if unchanged.
+func (b *OMLXBackend) VerifyTuningEpochAndSetModelContext(modelID string, expectedEpoch uint64, targetCtx uint64) (uint64, error) {
+	if b == nil {
+		return 0, nil
+	}
+	b.tuningMu.Lock()
+	b.mu.Lock()
+	cur := b.tuningEpoch
+	if cur != expectedEpoch {
+		b.mu.Unlock()
+		b.tuningMu.Unlock()
+		return 0, fmt.Errorf("%w (expected epoch %d, current %d)", errOMLXTuningEpochChanged, expectedEpoch, cur)
+	}
+	ctxGen := b.setModelContextPresetLocked(modelID, targetCtx, true)
+	b.mu.Unlock()
+	b.tuningMu.Unlock()
+	return ctxGen, nil
+}
+
 func (b *OMLXBackend) currentRestartTuningLocked() OMLXRestartTuning {
 	guard := b.cfg.EffectiveMemoryGuard()
 	return OMLXRestartTuning{

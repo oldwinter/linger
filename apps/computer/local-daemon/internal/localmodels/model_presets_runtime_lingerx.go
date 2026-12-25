@@ -611,14 +611,14 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 			}
 		}
 		if preAppliedOMLX {
-			if omlx.TuningEpoch() != preAppliedOMLXEpoch {
-				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("shared oMLX process tuning was updated by a newer model load while %s waited to reload", modelID)
-			}
 			var targetCtx uint64
 			if clamped != nil && clamped.ContextLength != nil && *clamped.ContextLength > 0 {
 				targetCtx = *clamped.ContextLength
 			}
-			ctxGen := omlx.SetModelContextPresetWithToken(modelID, targetCtx)
+			ctxGen, verifyErr := omlx.VerifyTuningEpochAndSetModelContext(modelID, preAppliedOMLXEpoch, targetCtx)
+			if verifyErr != nil {
+				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("verify shared oMLX tuning for %s: %w", modelID, verifyErr)
+			}
 			return clamped, omlx, OMLXTuningApplyResult{
 				Applied: true,
 				Epoch:   preAppliedOMLXEpoch,

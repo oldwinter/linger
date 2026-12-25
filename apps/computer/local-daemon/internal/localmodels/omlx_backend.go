@@ -2530,10 +2530,16 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	managedEntry := strings.TrimSpace(b.cfg.BinaryPath) != ""
 	b.mu.Unlock()
 	if err := b.ensureManagedProcessForLoad(ctx); err != nil {
+		return err
+	}
+	if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 		return err
 	}
 	served := b.resolveServedModelID(modelID)
@@ -2549,6 +2555,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// sole settlement tracker, independent of this caller's
 		// context lifetime; termination takes precedence at join time.
 		if err := b.awaitAsyncResult(ctx, op); err != nil {
+			return err
+		}
+		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 			return err
 		}
 		b.setCachedEmbeddingState(served, "loaded")
@@ -2610,6 +2619,10 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 			b.releaseAsyncAdmission(op, false)
 			return ctx.Err()
 		}
+		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
+			b.releaseAsyncAdmission(op, false)
+			return err
+		}
 		return nil
 	}
 	if err := prePostGuard(); err != nil {
@@ -2657,6 +2670,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		if err := b.awaitAsyncResult(ctx, op); err != nil {
 			return err
 		}
+		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
+			return err
+		}
 		b.setCachedEmbeddingState(served, "loaded")
 		return nil
 	}
@@ -2682,6 +2698,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 			return cause
 		}
 		return errors.New("omlx async load did not complete")
+	}
+	if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
+		return err
 	}
 	b.setCachedEmbeddingState(served, "loaded")
 	return nil

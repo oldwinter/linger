@@ -3363,8 +3363,11 @@ func (l *Library) runBackendLoadActionWithOptions(
 		}
 		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
 		var (
-			appliedPreset *ModelPreset
-			err           error
+			appliedPreset       *ModelPreset
+			fencedOMLX          *OMLXBackend
+			fencedExpectedEpoch uint64
+			fencedLoadCtx       context.Context
+			err                 error
 		)
 		if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
 			err = context.Canceled
@@ -3378,6 +3381,11 @@ func (l *Library) runBackendLoadActionWithOptions(
 				if opts.reloadCapture != nil && omlxBackend != nil {
 					opts.reloadCapture.recordOMLX(omlxBackend, omlxRes)
 				}
+				if err == nil && omlxBackend != nil && omlxRes.Applied {
+					fencedOMLX = omlxBackend
+					fencedExpectedEpoch = omlxRes.Epoch
+					fencedLoadCtx = withExpectedOMLXTuningEpoch(runCtx, omlxBackend, omlxRes.Epoch)
+				}
 			} else {
 				appliedPreset, err = l.applyModelPresetBeforeBackendLoad(runCtx, modelID, backend, !opts.autoRestart)
 			}
@@ -3386,7 +3394,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 			} else if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
 				err = context.Canceled
 			} else {
-				err = backend.LoadModel(runCtx, modelID)
+				loadCtx := runCtx
+				if fencedLoadCtx != nil {
+					loadCtx = fencedLoadCtx
+				}
+				err = backend.LoadModel(loadCtx, modelID)
+				if err == nil && fencedOMLX != nil {
+					err = fencedOMLX.verifyTuningEpoch(fencedExpectedEpoch)
+				}
 			}
 		}
 		cancel()
@@ -3422,6 +3437,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 
 		if err == nil && opts.usePresetGen && (parentCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
 			err = context.Canceled
+		}
+		if err == nil && fencedOMLX != nil {
+			err = fencedOMLX.verifyTuningEpoch(fencedExpectedEpoch)
 		}
 
 		var refusal *wire.LocalModelActionRefusal
