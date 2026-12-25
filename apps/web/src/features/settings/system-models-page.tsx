@@ -178,11 +178,15 @@ function isDraftDirty(
 
 /** Unified visibility and per-workload model routing for built-in system tasks. */
 export function SystemModelsPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <SystemModelsPageBody key={tenantId} tenantId={tenantId} />;
+}
+
+function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
   const t = useT();
   const interfaceMode = useInterfaceMode();
   const isSimple = Boolean(interfaceMode?.simple);
   const { client } = useTeamHubRuntime();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const routes = useSystemModelRoutes(tenantId);
   const computersQuery = useQuery({
     ...localComputersQueryOptions(client, tenantId),

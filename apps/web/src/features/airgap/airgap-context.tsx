@@ -117,10 +117,12 @@ function hasAirgapStateChange(
 export function AirgapProvider({
   children,
   initialState,
+  tenantId,
 }: {
   readonly children: ReactNode;
   /** Optional override for isolated tests and visual stories. */
   readonly initialState?: Partial<AirgapRuntimeState>;
+  readonly tenantId?: string;
 }) {
   const [syncState, setSyncState] = useState<AirgapSyncHandlers>(() => ({
     available: initialState?.available ?? false,
@@ -183,7 +185,7 @@ export function AirgapProvider({
     <AirgapContext value={value}>
       {!initialState ? (
         <Suspense fallback={null}>
-          <LazyAirgapSync onPatch={onPatch} />
+          <LazyAirgapSync onPatch={onPatch} tenantId={tenantId} />
         </Suspense>
       ) : null}
       {children}

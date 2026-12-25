@@ -309,6 +309,12 @@ export function PointChatSettingsPage({
     [],
   );
 
+  useEffect(() => {
+    setLoadedAgents([]);
+    setLoadedAgentsReady(false);
+    setError(null);
+  }, [tenantId]);
+
   const loadSettings = useCallback(() => {
     if (!inDesktop || !bridge) return;
     setLoadError(false);

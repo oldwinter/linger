@@ -144,6 +144,22 @@ export default function NetworkActivityPanel({
   client: TeamHubClient;
   tenantId: string;
 }) {
+  return (
+    <NetworkActivityPanelBody
+      client={client}
+      key={tenantId}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function NetworkActivityPanelBody({
+  client,
+  tenantId,
+}: {
+  client: TeamHubClient;
+  tenantId: string;
+}) {
   const t = useT();
   const airgap = useAirgap();
   const state = useLocation().state as

@@ -88,6 +88,22 @@ export function AgentExternalChannelsSection({
   tenantId: string;
   agentId: string;
 }) {
+  return (
+    <AgentExternalChannelsSectionBody
+      agentId={agentId}
+      key={`${tenantId}:${agentId}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function AgentExternalChannelsSectionBody({
+  tenantId,
+  agentId,
+}: {
+  tenantId: string;
+  agentId: string;
+}) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();

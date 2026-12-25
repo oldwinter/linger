@@ -387,6 +387,7 @@ export function enterpriseSecurityPolicyQueryOptions(
       }
     },
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
 }

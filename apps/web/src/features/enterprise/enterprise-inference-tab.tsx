@@ -9,7 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -24,6 +24,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { enterpriseMessages as m } from "./enterprise.messages";
@@ -159,6 +160,9 @@ export function EnterpriseInferenceTab({
   const t = useT();
   const [notice, setNotice] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [nodeModalError, setNodeModalError] = useState<string | null>(null);
+  const [quotaModalError, setQuotaModalError] = useState<string | null>(null);
+  const [tokenModalError, setTokenModalError] = useState<string | null>(null);
 
   const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
   const [nodeName, setNodeName] = useState("");
@@ -229,6 +233,48 @@ export function EnterpriseInferenceTab({
   const createTokenPendingRef = useRef(false);
   const revokeTokenPendingRef = useRef(false);
 
+  useEffect(() => {
+    setNotice(null);
+    setErrorBanner(null);
+    setNodeModalError(null);
+    setQuotaModalError(null);
+    setTokenModalError(null);
+    setNodeDialogOpen(false);
+    setNodeApiKey("");
+    setDeletingNode(null);
+    setQuotaDialogOpen(false);
+    setTokenDialogOpen(false);
+    setIssuedRawToken(null);
+    setTokenCopied(false);
+    setUrlCopied(false);
+    setRevokingToken(null);
+  }, [tenantId]);
+
+  useEffect(() => {
+    if (!issuedRawToken) return;
+    const timer = window.setTimeout(() => {
+      setIssuedRawToken(null);
+      setTokenCopied(false);
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [issuedRawToken]);
+
+  function closeNodeDialog() {
+    setNodeDialogOpen(false);
+    setNodeApiKey("");
+    setNodeModalError(null);
+  }
+
+  function closeQuotaDialog() {
+    setQuotaDialogOpen(false);
+    setQuotaModalError(null);
+  }
+
+  function closeTokenDialog() {
+    setTokenDialogOpen(false);
+    setTokenModalError(null);
+  }
+
   const nodes = Array.isArray(nodesQuery.data?.nodes)
     ? nodesQuery.data.nodes
     : [];
@@ -247,6 +293,7 @@ export function EnterpriseInferenceTab({
   function handleCreateNode() {
     if (createNodePendingRef.current || createNode.isPending) return;
     setErrorBanner(null);
+    setNodeModalError(null);
     setNotice(null);
     if (!nodeName.trim() || !nodeUrl.trim()) return;
     createNodePendingRef.current = true;
@@ -274,9 +321,10 @@ export function EnterpriseInferenceTab({
           setNodeUrl("");
           setNodeApiKey("");
           setNodeModels("");
+          setNodeModalError(null);
           setNotice(t(m.inferenceNodeSavedNotice));
         },
-        onError: (err) => setErrorBanner(errorMessage(err)),
+        onError: (err) => setNodeModalError(errorMessage(err)),
         onSettled: () => {
           createNodePendingRef.current = false;
         },
@@ -287,6 +335,7 @@ export function EnterpriseInferenceTab({
   function handleSaveQuota() {
     if (saveQuotaPendingRef.current || upsertQuota.isPending) return;
     setErrorBanner(null);
+    setQuotaModalError(null);
     setNotice(null);
     if (!quotaScopeId.trim()) return;
     saveQuotaPendingRef.current = true;
@@ -306,9 +355,10 @@ export function EnterpriseInferenceTab({
       {
         onSuccess: () => {
           setQuotaDialogOpen(false);
+          setQuotaModalError(null);
           setNotice(t(m.inferenceQuotaSavedNotice));
         },
-        onError: (err) => setErrorBanner(errorMessage(err)),
+        onError: (err) => setQuotaModalError(errorMessage(err)),
         onSettled: () => {
           saveQuotaPendingRef.current = false;
         },
@@ -319,6 +369,7 @@ export function EnterpriseInferenceTab({
   function handleIssueToken() {
     if (createTokenPendingRef.current || createToken.isPending) return;
     setErrorBanner(null);
+    setTokenModalError(null);
     setNotice(null);
     if (!tokenLabel.trim()) return;
     createTokenPendingRef.current = true;
@@ -341,11 +392,12 @@ export function EnterpriseInferenceTab({
           setTokenDialogOpen(false);
           setTokenLabel("");
           setTokenModels("");
+          setTokenModalError(null);
           setIssuedRawToken(result.raw_token);
           setTokenCopied(false);
           setUrlCopied(false);
         },
-        onError: (err) => setErrorBanner(errorMessage(err)),
+        onError: (err) => setTokenModalError(errorMessage(err)),
         onSettled: () => {
           createTokenPendingRef.current = false;
         },
@@ -369,7 +421,10 @@ export function EnterpriseInferenceTab({
           canWrite ? (
             <Button
               data-enterprise-add-node="true"
-              onClick={() => setNodeDialogOpen(true)}
+              onClick={() => {
+                setNodeModalError(null);
+                setNodeDialogOpen(true);
+              }}
               size="compact"
               tone="primary"
             >
@@ -546,7 +601,10 @@ export function EnterpriseInferenceTab({
           canWrite ? (
             <Button
               data-enterprise-add-quota="true"
-              onClick={() => setQuotaDialogOpen(true)}
+              onClick={() => {
+                setQuotaModalError(null);
+                setQuotaDialogOpen(true);
+              }}
               size="compact"
               tone="secondary"
             >
@@ -633,9 +691,9 @@ export function EnterpriseInferenceTab({
             <EnterpriseSecretCode>{issuedRawToken}</EnterpriseSecretCode>
             <Button
               onClick={() => {
-                void writeClipboardText(issuedRawToken).then(() =>
-                  setTokenCopied(true),
-                );
+                void writeClipboardText(issuedRawToken)
+                  .then(() => setTokenCopied(true))
+                  .catch(() => undefined);
               }}
               size="compact"
               tone="primary"
@@ -646,6 +704,17 @@ export function EnterpriseInferenceTab({
                   ? m.inferenceCopiedAction
                   : m.inferenceCopyTokenAction,
               )}
+            </Button>
+            <Button
+              data-voice-close=""
+              onClick={() => {
+                setIssuedRawToken(null);
+                setTokenCopied(false);
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {t(uxm.dismissSecretAction)}
             </Button>
           </div>
           <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
@@ -679,7 +748,10 @@ export function EnterpriseInferenceTab({
           canWrite ? (
             <Button
               data-enterprise-issue-token="true"
-              onClick={() => setTokenDialogOpen(true)}
+              onClick={() => {
+                setTokenModalError(null);
+                setTokenDialogOpen(true);
+              }}
               size="compact"
               tone="primary"
             >
@@ -746,7 +818,9 @@ export function EnterpriseInferenceTab({
           footer={
             <>
               <Button
-                onClick={() => setNodeDialogOpen(false)}
+                data-voice-close=""
+                disabled={createNode.isPending}
+                onClick={closeNodeDialog}
                 size="compact"
                 tone="secondary"
               >
@@ -765,11 +839,14 @@ export function EnterpriseInferenceTab({
               </Button>
             </>
           }
-          onClose={() => setNodeDialogOpen(false)}
+          onClose={closeNodeDialog}
           size="md"
           title={t(m.inferenceAddNodeAction)}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
+            {nodeModalError ? (
+              <FormFeedback tone="danger">{nodeModalError}</FormFeedback>
+            ) : null}
             <Field
               label={t(m.inferenceNodeNameLabel)}
               onChange={(event) => setNodeName(event.target.value)}
@@ -866,7 +943,9 @@ export function EnterpriseInferenceTab({
           footer={
             <>
               <Button
-                onClick={() => setQuotaDialogOpen(false)}
+                data-voice-close=""
+                disabled={upsertQuota.isPending}
+                onClick={closeQuotaDialog}
                 size="compact"
                 tone="secondary"
               >
@@ -883,11 +962,14 @@ export function EnterpriseInferenceTab({
               </Button>
             </>
           }
-          onClose={() => setQuotaDialogOpen(false)}
+          onClose={closeQuotaDialog}
           size="md"
           title={t(m.inferenceAddQuotaAction)}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
+            {quotaModalError ? (
+              <FormFeedback tone="danger">{quotaModalError}</FormFeedback>
+            ) : null}
             <div className="flex flex-col gap-1.5">
               <span className="text-sm font-medium text-foreground">
                 {t(m.inferenceQuotaScopeLabel)}
@@ -952,7 +1034,9 @@ export function EnterpriseInferenceTab({
           footer={
             <>
               <Button
-                onClick={() => setTokenDialogOpen(false)}
+                data-voice-close=""
+                disabled={createToken.isPending}
+                onClick={closeTokenDialog}
                 size="compact"
                 tone="secondary"
               >
@@ -969,11 +1053,14 @@ export function EnterpriseInferenceTab({
               </Button>
             </>
           }
-          onClose={() => setTokenDialogOpen(false)}
+          onClose={closeTokenDialog}
           size="sm"
           title={t(m.inferenceIssueTokenAction)}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
+            {tokenModalError ? (
+              <FormFeedback tone="danger">{tokenModalError}</FormFeedback>
+            ) : null}
             <Field
               label={t(m.inferenceTokenLabelField)}
               onChange={(event) => setTokenLabel(event.target.value)}

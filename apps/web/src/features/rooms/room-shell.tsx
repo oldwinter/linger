@@ -453,7 +453,7 @@ function RoomShellReady({
 
   const rooms = roomsQuery.data;
   return (
-    <AirgapProvider>
+    <AirgapProvider key={tenantId} tenantId={tenantId}>
       <CoreModulesProvider accountId={identity.account.id}>
         <VoiceControlProvider
           key={`${identity.account.id}:${tenantId}`}

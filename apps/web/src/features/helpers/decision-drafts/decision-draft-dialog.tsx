@@ -57,7 +57,7 @@ export function DecisionDraftDialog({
   );
   const [history, setHistory] = useState<readonly DecisionDraft[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<readonly DecisionDraft[]>(() =>
-    readLocalDecisionDrafts(),
+    readLocalDecisionDrafts({ tenantId }),
   );
   const [newSourceQuote, setNewSourceQuote] = useState("");
   const [savedNotice, setSavedNotice] = useState("");
@@ -220,9 +220,9 @@ export function DecisionDraftDialog({
   }
 
   function saveDraft() {
-    const saved = saveLocalDecisionDraft(draft);
+    const saved = saveLocalDecisionDraft(draft, { tenantId });
     if (saved) {
-      setSavedDrafts(readLocalDecisionDrafts());
+      setSavedDrafts(readLocalDecisionDrafts({ tenantId }));
       setSavedNotice(t(m.draftSaved));
     } else {
       setSavedNotice(t(m.saveFailed));
@@ -242,10 +242,10 @@ export function DecisionDraftDialog({
       updatedAt: new Date().toISOString(),
       snapshots: [snapshot, ...draft.snapshots].slice(0, 10),
     };
-    if (saveLocalDecisionDraft(next)) {
+    if (saveLocalDecisionDraft(next, { tenantId })) {
       setDraft(next);
       setHistory((current) => [...current, draft].slice(-30));
-      setSavedDrafts(readLocalDecisionDrafts());
+      setSavedDrafts(readLocalDecisionDrafts({ tenantId }));
       setSavedNotice(t(m.snapshotSaved));
     } else {
       setSavedNotice(t(m.saveFailed));

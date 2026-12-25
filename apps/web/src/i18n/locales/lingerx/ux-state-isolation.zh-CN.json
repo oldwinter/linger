@@ -1,0 +1,15 @@
+{
+  "uxStateIsolation": {
+    "teamBotPrivateLoadError": "无法加载私密 1:1 会话。",
+    "teamBotKnowledgeLoadError": "无法加载团队共享知识。",
+    "teamBotLeakAuditLoadError": "无法加载防泄漏审计日志。",
+    "ssoEditProviderTitle": "编辑 OIDC 身份提供方",
+    "policyRemoteUpdatedNotice": "你还有未保存的编辑，但服务器上的组织策略已更新。可保存覆盖，或重新加载最新策略。",
+    "policyReloadLatestAction": "重新加载最新策略",
+    "shieldOrgLockedBadge": "组织策略锁定",
+    "shieldMutationFailed": "无法更新隐私气闸设置。",
+    "shieldPurgeFailed": "无法清空本地隐私气闸保险箱，已保留本地回执。",
+    "shieldDecisionFailed": "无法提交隐私气闸决策。",
+    "dismissSecretAction": "隐藏密钥"
+  }
+}

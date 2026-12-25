@@ -9,7 +9,7 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -57,6 +57,18 @@ export function TeachTaskDraftEditor({
   const [newFallbackItem, setNewFallbackItem] = useState("");
   const [newCustomRedline, setNewCustomRedline] = useState("");
   const [editingStepId, setEditingStepId] = useState<string | null>(null);
+  const nextRowKeyRef = useRef(0);
+  const [successRowKeys, setSuccessRowKeys] = useState<readonly string[]>(() =>
+    draft.successCriteria.map((_, index) => `success-${index}`),
+  );
+  const [fallbackRowKeys, setFallbackRowKeys] = useState<readonly string[]>(
+    () => draft.fallbackHandling.map((_, index) => `fallback-${index}`),
+  );
+  const [customRedlineRowKeys, setCustomRedlineRowKeys] = useState<
+    readonly string[]
+  >(() =>
+    draft.approvalRedlines.customRules.map((_, index) => `redline-${index}`),
+  );
 
   const previewMarkdown = useMemo(
     () => (showMarkdownPreview ? serializeDraftToSkillMarkdown(draft, t) : ""),
@@ -135,6 +147,11 @@ export function TeachTaskDraftEditor({
     });
   }
 
+  function allocateRowKey(prefix: string): string {
+    nextRowKeyRef.current += 1;
+    return `${prefix}-${Date.now().toString(36)}-${nextRowKeyRef.current}`;
+  }
+
   function addStringItem(
     field: "successCriteria" | "fallbackHandling",
     raw: string,
@@ -142,6 +159,17 @@ export function TeachTaskDraftEditor({
   ) {
     const clean = redactInlineSecrets(raw.trim());
     if (!clean) return;
+    if (field === "successCriteria") {
+      setSuccessRowKeys((prev) => [
+        ...prev.slice(0, draft.successCriteria.length),
+        allocateRowKey("success"),
+      ]);
+    } else {
+      setFallbackRowKeys((prev) => [
+        ...prev.slice(0, draft.fallbackHandling.length),
+        allocateRowKey("fallback"),
+      ]);
+    }
     patchDraft({ [field]: [...draft[field], clean] });
     clear();
   }
@@ -149,6 +177,10 @@ export function TeachTaskDraftEditor({
   function addCustomRedline() {
     const clean = redactInlineSecrets(newCustomRedline.trim());
     if (!clean) return;
+    setCustomRedlineRowKeys((prev) => [
+      ...prev.slice(0, draft.approvalRedlines.customRules.length),
+      allocateRowKey("redline"),
+    ]);
     patchDraft({
       approvalRedlines: {
         ...draft.approvalRedlines,
@@ -562,7 +594,10 @@ export function TeachTaskDraftEditor({
         </div>
         <ul className="flex flex-col gap-1.5">
           {draft.successCriteria.map((item, idx) => (
-            <li className="flex items-center gap-2" key={`${idx}-${item}`}>
+            <li
+              className="flex items-center gap-2"
+              key={successRowKeys[idx] ?? `success-slot-${idx}`}
+            >
               <input
                 aria-label={t(m.section4Title)}
                 className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
@@ -578,13 +613,14 @@ export function TeachTaskDraftEditor({
                 aria-label={t(m.removeItemAria)}
                 className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
                 data-voice-risk="never"
-                onClick={() =>
+                onClick={() => {
+                  setSuccessRowKeys((prev) => prev.filter((_, i) => i !== idx));
                   patchDraft({
                     successCriteria: draft.successCriteria.filter(
                       (_, i) => i !== idx,
                     ),
-                  })
-                }
+                  });
+                }}
                 type="button"
               >
                 <Icon icon={Delete02Icon} size={13} />
@@ -637,7 +673,10 @@ export function TeachTaskDraftEditor({
         </div>
         <ul className="flex flex-col gap-1.5">
           {draft.fallbackHandling.map((item, idx) => (
-            <li className="flex items-center gap-2" key={`${idx}-${item}`}>
+            <li
+              className="flex items-center gap-2"
+              key={fallbackRowKeys[idx] ?? `fallback-slot-${idx}`}
+            >
               <input
                 aria-label={t(m.section5Title)}
                 className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
@@ -653,13 +692,16 @@ export function TeachTaskDraftEditor({
                 aria-label={t(m.removeItemAria)}
                 className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
                 data-voice-risk="never"
-                onClick={() =>
+                onClick={() => {
+                  setFallbackRowKeys((prev) =>
+                    prev.filter((_, i) => i !== idx),
+                  );
                   patchDraft({
                     fallbackHandling: draft.fallbackHandling.filter(
                       (_, i) => i !== idx,
                     ),
-                  })
-                }
+                  });
+                }}
                 type="button"
               >
                 <Icon icon={Delete02Icon} size={13} />
@@ -748,14 +790,17 @@ export function TeachTaskDraftEditor({
             {draft.approvalRedlines.customRules.map((rule, idx) => (
               <li
                 className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-1.5 text-xs text-foreground"
-                key={`${idx}-${rule}`}
+                key={customRedlineRowKeys[idx] ?? `redline-slot-${idx}`}
               >
                 <span>{rule}</span>
                 <button
                   aria-label={t(m.removeItemAria)}
                   className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
                   data-voice-risk="never"
-                  onClick={() =>
+                  onClick={() => {
+                    setCustomRedlineRowKeys((prev) =>
+                      prev.filter((_, i) => i !== idx),
+                    );
                     patchDraft({
                       approvalRedlines: {
                         ...draft.approvalRedlines,
@@ -763,8 +808,8 @@ export function TeachTaskDraftEditor({
                           (_, i) => i !== idx,
                         ),
                       },
-                    })
-                  }
+                    });
+                  }}
                   type="button"
                 >
                   <Icon icon={Delete02Icon} size={13} />
