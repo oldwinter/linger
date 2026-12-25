@@ -676,6 +676,7 @@ function AgentTowerViewContent({
             aria-label={t(m.resetCamera)}
             className="inline-flex size-8 items-center justify-center rounded-full border border-border bg-app-surface text-app-muted shadow-sm transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="agent-tower-reset-camera"
+            data-voice-risk="confirm"
             onClick={handleResetView}
             title={t(m.resetCameraHint)}
             type="button"
