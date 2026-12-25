@@ -21,6 +21,7 @@ type daemonDesktopStatusSource struct {
 	localModels    *localmodels.Library
 	localSpeech    *localmodels.SpeechLibrary
 	localTts       *localmodels.TtsLibrary
+	herdrAwake     *herdrCoreAwakeTracker
 	notifyCh       chan struct{}
 }
 
@@ -30,6 +31,7 @@ func newDaemonDesktopStatusSource(
 	models *localmodels.Library,
 	speech *localmodels.SpeechLibrary,
 	tts *localmodels.TtsLibrary,
+	herdrAwake *herdrCoreAwakeTracker,
 ) *daemonDesktopStatusSource {
 	src := &daemonDesktopStatusSource{
 		daemon:         d,
@@ -37,6 +39,7 @@ func newDaemonDesktopStatusSource(
 		localModels:    models,
 		localSpeech:    speech,
 		localTts:       tts,
+		herdrAwake:     herdrAwake,
 		notifyCh:       make(chan struct{}, 1),
 	}
 	if d != nil {
@@ -46,6 +49,22 @@ func newDaemonDesktopStatusSource(
 		gw.SetActivityHook(src.Notify)
 	}
 	return src
+}
+
+func (s *daemonDesktopStatusSource) HerdrCoreWorkingIDs() []string {
+	if s.herdrAwake == nil {
+		return nil
+	}
+	ids, _ := s.herdrAwake.Snapshot()
+	return ids
+}
+
+func (s *daemonDesktopStatusSource) HerdrCoreWatchOnline() *bool {
+	if s.herdrAwake == nil {
+		return nil
+	}
+	_, online := s.herdrAwake.Snapshot()
+	return &online
 }
 
 func (s *daemonDesktopStatusSource) Notify() {

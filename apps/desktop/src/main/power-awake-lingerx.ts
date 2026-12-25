@@ -28,6 +28,7 @@ import type { PowerGuardModule } from "./power-guard.js";
 import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export const DEFAULT_RELEASE_DEBOUNCE_MS = 4_000;
+export const HERDR_CORE_SETTLE_MS = 45_000;
 export const DEFAULT_RECONCILE_INTERVAL_MS = 5_000;
 export const DEFAULT_GATEWAY_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_GATEWAY_PROBE_LEASE_TTL_MS = 15_000;
@@ -444,6 +445,7 @@ export class PowerAwakeLingerxModule implements Module {
   // Every started blocker ID not yet confirmed stopped via `isStarted(id) === false`.
   readonly #pendingReleaseIds = new Map<number, PowerAwakeActiveBlockerMode>();
   #releaseTimer: NodeJS.Timeout | undefined;
+  #herdrCoreSettleTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
   #gatewayPollTimer: NodeJS.Timeout | undefined;
   #temporarilyPaused = false;
@@ -520,6 +522,7 @@ export class PowerAwakeLingerxModule implements Module {
     this.#daemonReportsExecuting = false;
     this.#daemonReportsGatewayActivity = false;
     this.#daemonReportsLocalModelBusy = false;
+    this.#clearHerdrCoreSettleTimer();
     this.#probeEpoch += 1;
     this.#legacyPocketKey = "";
     this.#legacyPocketObservedAtMs = undefined;
@@ -585,6 +588,12 @@ export class PowerAwakeLingerxModule implements Module {
         } else if (this.#daemonReportsLocalModelBusy) {
           this.#setSourceRuns("gateway:models", []);
         }
+        if (
+          frame.herdrCoreWorkingIds !== undefined ||
+          frame.herdrCoreWatchOnline !== undefined
+        ) {
+          this.#syncDaemonHerdrCoreSource(frame.herdrCoreWorkingIds ?? []);
+        }
         this.#evaluate();
       }),
       ctx.bus.on("runtime.executing_activity", (executing) => {
@@ -632,6 +641,8 @@ export class PowerAwakeLingerxModule implements Module {
           this.#daemonReportsExecuting = false;
           this.#daemonReportsGatewayActivity = false;
           this.#daemonReportsLocalModelBusy = false;
+          this.#clearHerdrCoreSettleTimer();
+          this.#setSourceRuns("daemon:herdr-core", []);
           this.#probeEpoch += 1;
           this.#syncDaemonSources(daemon);
           this.#evaluate();
@@ -672,6 +683,8 @@ export class PowerAwakeLingerxModule implements Module {
           this.#setSourceRuns("renderer:local-models", []);
           this.#setSourceRuns("pocket:remote", []);
           this.#setSourceRuns("pocket:local", []);
+          this.#clearHerdrCoreSettleTimer();
+          this.#setSourceRuns("daemon:herdr-core", []);
         }
         void this.reconcileNow();
       }),
@@ -1288,6 +1301,36 @@ export class PowerAwakeLingerxModule implements Module {
         busyModels.map((id) => `gateway:model:${id}`),
       );
     }
+    const herdrIDs = daemon.herdrCoreWorkingIds?.();
+    const herdrOnline = daemon.herdrCoreWatchOnline?.();
+    if (herdrIDs !== undefined || herdrOnline !== undefined) {
+      this.#syncDaemonHerdrCoreSource(herdrIDs ?? []);
+    }
+  }
+
+  #syncDaemonHerdrCoreSource(workingIDs: readonly string[]): void {
+    const ids = workingIDs.map((id) => `herdr:${id}`);
+    if (ids.length > 0) {
+      this.#clearHerdrCoreSettleTimer();
+      this.#setSourceRuns("daemon:herdr-core", ids);
+      return;
+    }
+    const current = this.#runsBySource.get("daemon:herdr-core");
+    if (!current || current.size === 0) return;
+    if (this.#herdrCoreSettleTimer) return;
+    this.#herdrCoreSettleTimer = setTimeout(() => {
+      this.#herdrCoreSettleTimer = undefined;
+      if (this.#stopped || this.#quitting) return;
+      this.#setSourceRuns("daemon:herdr-core", []);
+      this.#evaluate({ immediateRelease: true });
+    }, HERDR_CORE_SETTLE_MS);
+    this.#herdrCoreSettleTimer.unref?.();
+  }
+
+  #clearHerdrCoreSettleTimer(): void {
+    if (!this.#herdrCoreSettleTimer) return;
+    clearTimeout(this.#herdrCoreSettleTimer);
+    this.#herdrCoreSettleTimer = undefined;
   }
 
   #markDaemonGatewayCapable(): void {
@@ -1688,6 +1731,7 @@ export class PowerAwakeLingerxModule implements Module {
 
   #clearTimers(): void {
     this.#clearReleaseTimer();
+    this.#clearHerdrCoreSettleTimer();
     if (this.#reconcileTimer) {
       clearInterval(this.#reconcileTimer);
       this.#reconcileTimer = undefined;

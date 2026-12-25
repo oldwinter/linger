@@ -886,6 +886,8 @@ export class ComputerDaemonModule implements Module {
   #modelInvokes = 0;
   #gatewayActiveRequests: number | undefined;
   #localModelBusyIds: readonly string[] | undefined;
+  #herdrCoreWorkingIds: readonly string[] | undefined;
+  #herdrCoreWatchOnline: boolean | undefined;
   #computerUseApps: readonly ComputerUseApp[] = [];
   #failures = 0;
   #startedAt = 0;
@@ -1140,6 +1142,14 @@ export class ComputerDaemonModule implements Module {
   // daemon, or undefined when the daemon does not report them.
   localModelBusyIds(): readonly string[] | undefined {
     return this.#localModelBusyIds;
+  }
+
+  herdrCoreWorkingIds(): readonly string[] | undefined {
+    return this.#herdrCoreWorkingIds;
+  }
+
+  herdrCoreWatchOnline(): boolean | undefined {
+    return this.#herdrCoreWatchOnline;
   }
 
   // One-shot background model invocations the daemon is executing right now.
@@ -2510,6 +2520,8 @@ export class ComputerDaemonModule implements Module {
       active_model_invokes?: unknown;
       active_gateway_requests?: unknown;
       local_model_busy_ids?: unknown;
+      herdr_core_working_ids?: unknown;
+      herdr_core_watch_online?: unknown;
       computer_use_apps?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
@@ -2666,12 +2678,28 @@ export class ComputerDaemonModule implements Module {
       // Daemon supports gateway/model activity fields and omitted empty array via omitempty.
       nextLocalModelBusyIds = [];
     }
+    let nextHerdrCoreWorkingIds = this.#herdrCoreWorkingIds;
+    if (Array.isArray(status.herdr_core_working_ids)) {
+      nextHerdrCoreWorkingIds = status.herdr_core_working_ids
+        .filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0,
+        )
+        .map((id) => id.trim());
+    } else if (typeof status.herdr_core_watch_online === "boolean") {
+      nextHerdrCoreWorkingIds = [];
+    }
+    const nextHerdrCoreWatchOnline =
+      typeof status.herdr_core_watch_online === "boolean"
+        ? status.herdr_core_watch_online
+        : this.#herdrCoreWatchOnline;
     this.#applyActivityFrame({
       running: nextRunning,
       executing: nextExecuting,
       modelInvokes: nextModelInvokes,
       gatewayActiveRequests: nextGatewayActiveRequests,
       localModelBusyIds: nextLocalModelBusyIds,
+      herdrCoreWorkingIds: nextHerdrCoreWorkingIds,
+      herdrCoreWatchOnline: nextHerdrCoreWatchOnline,
     });
     if (
       typeof status.executable_path === "string" &&
@@ -2959,6 +2987,8 @@ export class ComputerDaemonModule implements Module {
     readonly modelInvokes: number;
     readonly gatewayActiveRequests: number | undefined;
     readonly localModelBusyIds: readonly string[] | undefined;
+    readonly herdrCoreWorkingIds: readonly string[] | undefined;
+    readonly herdrCoreWatchOnline: boolean | undefined;
   }): void {
     const runningChanged = this.#running !== next.running;
     const executingChanged = this.#executing !== next.executing;
@@ -2972,13 +3002,24 @@ export class ComputerDaemonModule implements Module {
         ? prevModels !== nextModels
         : prevModels.length !== nextModels.length ||
           prevModels.some((v, i) => v !== nextModels[i]);
+    const prevHerdr = this.#herdrCoreWorkingIds;
+    const nextHerdr = next.herdrCoreWorkingIds;
+    const herdrChanged =
+      prevHerdr === undefined || nextHerdr === undefined
+        ? prevHerdr !== nextHerdr
+        : prevHerdr.length !== nextHerdr.length ||
+          prevHerdr.some((v, i) => v !== nextHerdr[i]);
+    const herdrOnlineChanged =
+      this.#herdrCoreWatchOnline !== next.herdrCoreWatchOnline;
 
     if (
       !runningChanged &&
       !executingChanged &&
       !modelInvokesChanged &&
       !gatewayChanged &&
-      !localModelsChanged
+      !localModelsChanged &&
+      !herdrChanged &&
+      !herdrOnlineChanged
     ) {
       return;
     }
@@ -2991,6 +3032,8 @@ export class ComputerDaemonModule implements Module {
     this.#modelInvokes = next.modelInvokes;
     this.#gatewayActiveRequests = next.gatewayActiveRequests;
     this.#localModelBusyIds = next.localModelBusyIds;
+    this.#herdrCoreWorkingIds = next.herdrCoreWorkingIds;
+    this.#herdrCoreWatchOnline = next.herdrCoreWatchOnline;
 
     this.#ctx?.bus.emit("runtime.activity_frame", {
       running: this.#running,
@@ -2998,6 +3041,8 @@ export class ComputerDaemonModule implements Module {
       modelInvokes: this.#modelInvokes,
       gatewayActiveRequests: this.#gatewayActiveRequests,
       localModelBusyIds: this.#localModelBusyIds,
+      herdrCoreWorkingIds: this.#herdrCoreWorkingIds,
+      herdrCoreWatchOnline: this.#herdrCoreWatchOnline,
     });
     if (runningChanged) {
       this.#ctx?.bus.emit("runtime.activity", this.#running);
@@ -3029,6 +3074,8 @@ export class ComputerDaemonModule implements Module {
       modelInvokes: 0,
       gatewayActiveRequests: undefined,
       localModelBusyIds: undefined,
+      herdrCoreWorkingIds: undefined,
+      herdrCoreWatchOnline: undefined,
     });
   }
 
