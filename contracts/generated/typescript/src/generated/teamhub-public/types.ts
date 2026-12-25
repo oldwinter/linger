@@ -5458,6 +5458,64 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/library/gallery": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List cross-conversation raster images visible to the current Human in one Tenant. */
+    get: operations["listLibraryGalleryImages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/gallery/clear": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Soft-hide currently visible gallery images for the current Account without modifying source conversations. */
+    post: operations["clearLibraryGalleryImages"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Soft-hide one image version from the current Account's gallery without deleting the source Message or Document. */
+    delete: operations["hideLibraryGalleryImage"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/library/trash": {
     parameters: {
       query?: never;
@@ -23068,6 +23126,46 @@ export interface components {
     SharedDocumentTree: {
       items: components["schemas"]["DocumentPlacementNode"][];
     };
+    /** @enum {string} */
+    LibraryGalleryOriginFilter: "all" | "generated" | "uploaded";
+    /** @enum {string} */
+    LibraryGalleryItemOrigin: "generated" | "uploaded";
+    LibraryGalleryItem: {
+      document_version_id: components["schemas"]["Id"];
+      document_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      parent_room_id?: components["schemas"]["Id"];
+      filename: string;
+      media_type: string;
+      /** Format: int64 */
+      size_bytes: number;
+      sha256: string;
+      image_width?: number;
+      image_height?: number;
+      origin: components["schemas"]["LibraryGalleryItemOrigin"];
+      author: components["schemas"]["UnifiedDocumentActor"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    LibraryGalleryRoomSummary: {
+      id: components["schemas"]["Id"];
+      name: string;
+      image_count: number;
+    };
+    LibraryGalleryPage: {
+      items: components["schemas"]["LibraryGalleryItem"][];
+      total_count: number;
+      rooms: components["schemas"]["LibraryGalleryRoomSummary"][];
+      page: components["schemas"]["PageMeta"];
+    };
+    LibraryGalleryClearRequest: {
+      origin?: components["schemas"]["LibraryGalleryOriginFilter"];
+      room_id?: components["schemas"]["Id"];
+    };
+    LibraryGalleryClearResult: {
+      hidden_count: number;
+    };
     LibraryTrashDocument: {
       id: components["schemas"]["Id"];
       title: string;
@@ -40478,6 +40576,90 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["DocumentFolderSummary"];
         };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listLibraryGalleryImages: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+        origin?: components["schemas"]["LibraryGalleryOriginFilter"];
+        room_id?: components["schemas"]["Id"];
+        q?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated accessible conversation images excluding per-account soft-hidden items. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryPage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  clearLibraryGalleryImages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LibraryGalleryClearRequest"];
+      };
+    };
+    responses: {
+      /** @description Count of gallery images newly hidden for the current Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryClearResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  hideLibraryGalleryImage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Image hidden from the caller's gallery. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
