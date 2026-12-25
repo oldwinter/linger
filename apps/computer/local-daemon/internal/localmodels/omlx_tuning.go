@@ -172,7 +172,8 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 	patch OMLXRestartTuningPatch,
 	opts OMLXRestartTuningOptions,
 ) error {
-	return b.applyRuntimeRestartTuningInternal(ctx, baseEnv, patch, opts, true, nil, false)
+	_, err := b.applyRuntimeRestartTuningInternal(ctx, baseEnv, patch, opts, true, nil, false, "", false)
+	return err
 }
 
 // RestoreGlobalAndModelTuning restores both the pure global baseline guard and
@@ -198,7 +199,8 @@ func (b *OMLXBackend) RestoreGlobalAndModelTuning(
 		HotCacheMaxSize:       &hot,
 		PagedSSDCacheMaxSize:  &ssd,
 	}
-	return b.applyRuntimeRestartTuningInternal(ctx, baseEnv, patch, opts, true, prevOverride, true)
+	_, err := b.applyRuntimeRestartTuningInternal(ctx, baseEnv, patch, opts, true, prevOverride, true, "", false)
+	return err
 }
 
 func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
@@ -209,27 +211,48 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	updateGlobalBaseline bool,
 	explicitOverride *OMLXModelGuardOverride,
 	replaceOverride bool,
-) error {
+	ownerModel string,
+	updateOwner bool,
+) (uint64, error) {
 	if b == nil {
-		return errors.New("omlx backend is nil")
+		return 0, errors.New("omlx backend is nil")
 	}
 	if !b.IsManaged() && opts.StartFn == nil {
-		return errors.New("cannot restart attached read-only oMLX server")
+		return 0, errors.New("cannot restart attached read-only oMLX server")
 	}
 
 	// Fence and drain crash auto-restart for the whole tuning restart
 	// (including the rollback-to-previous-config path below) so no
-	// automatic load races the process stop/start. The Library installs
-	// the hook when it registers this backend; daemon tuning/rollback and
-	// ResetToDefaults callers are covered through the same entry point.
+	// automatic load races the process stop/start. Lock order:
+	// crashFence -> b.tuningMu -> b.mu.
 	if hook := b.restartFenceHook(); hook != nil {
 		release, err := hook("runtime_restart_tuning")
 		if err != nil {
-			return err
+			return 0, err
 		}
 		defer release()
 	}
 
+	b.tuningMu.Lock()
+	defer b.tuningMu.Unlock()
+	return b.applyRuntimeRestartTuningLocked(
+		ctx, baseEnv, patch, opts,
+		updateGlobalBaseline, explicitOverride, replaceOverride,
+		ownerModel, updateOwner,
+	)
+}
+
+func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
+	ctx context.Context,
+	baseEnv map[string]string,
+	patch OMLXRestartTuningPatch,
+	opts OMLXRestartTuningOptions,
+	updateGlobalBaseline bool,
+	explicitOverride *OMLXModelGuardOverride,
+	replaceOverride bool,
+	ownerModel string,
+	updateOwner bool,
+) (uint64, error) {
 	drainTimeout := opts.DrainTimeout
 	if drainTimeout <= 0 {
 		drainTimeout = defaultOMLXRestartDrainTimeout
@@ -240,13 +263,14 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	}
 
 	if err := b.waitForActiveRequestsDrain(ctx, drainTimeout, pollInterval, opts.ActiveRequests); err != nil {
-		return err
+		return 0, err
 	}
 
 	b.mu.Lock()
 	prevCfg := b.cfg
 	nextGlobal := b.globalBaselineGuard
 	nextOverride := cloneOMLXModelGuardOverride(b.activeModelGuardOverride)
+	nextOwner := b.tuningOwnerModel
 	nextCfg := prevCfg
 	if updateGlobalBaseline {
 		if patch.MaxConcurrentRequests != nil {
@@ -263,6 +287,12 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 		}
 		if replaceOverride {
 			nextOverride = cloneOMLXModelGuardOverride(explicitOverride)
+			if updateOwner {
+				nextOwner = strings.TrimSpace(ownerModel)
+			}
+			if nextOverride == nil {
+				nextOwner = ""
+			}
 		} else if nextOverride != nil {
 			// Any field explicitly patched globally supersedes the same field
 			// on the running process while leaving unrelated model overrides
@@ -279,6 +309,7 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 			}
 			if nextOverride.isEmpty() {
 				nextOverride = nil
+				nextOwner = ""
 			}
 		}
 		nextCfg.MaxConcurrentRequests = nextGlobal.MaxConcurrentRequests
@@ -311,11 +342,17 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 		}
 		if replaceOverride {
 			nextOverride = cloneOMLXModelGuardOverride(explicitOverride)
+			if updateOwner {
+				nextOwner = strings.TrimSpace(ownerModel)
+			}
+			if nextOverride == nil {
+				nextOwner = ""
+			}
 		}
 	}
 	if err := nextCfg.Validate(); err != nil {
 		b.mu.Unlock()
-		return err
+		return 0, err
 	}
 	b.mu.Unlock()
 
@@ -338,7 +375,7 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	}
 
 	if err := stopFn(ctx); err != nil {
-		return fmt.Errorf("stop omlx before restart tuning: %w", err)
+		return 0, fmt.Errorf("stop omlx before restart tuning: %w", err)
 	}
 
 	b.mu.Lock()
@@ -369,9 +406,9 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 			}
 		}
 		if len(rbErrs) > 0 {
-			return fmt.Errorf("omlx restart tuning failed (%w) and rollback to previous config also failed: %w", startErr, errors.Join(rbErrs...))
+			return 0, fmt.Errorf("omlx restart tuning failed (%w) and rollback to previous config also failed: %w", startErr, errors.Join(rbErrs...))
 		}
-		return fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
+		return 0, fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
 	}
 	b.mu.Lock()
 	if updateGlobalBaseline {
@@ -379,9 +416,12 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	}
 	if updateGlobalBaseline || replaceOverride {
 		b.activeModelGuardOverride = nextOverride
+		b.tuningOwnerModel = nextOwner
 	}
+	b.tuningEpoch++
+	epoch := b.tuningEpoch
 	b.mu.Unlock()
-	return nil
+	return epoch, nil
 }
 
 // ApplyPresetBeforeLoad merges preset onto this managed oMLX backend's current
@@ -410,58 +450,88 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 	allowRestart bool,
 	opts OMLXRestartTuningOptions,
 ) error {
+	_, _, _, err := b.ApplyEffectivePresetBeforeLoadWithEpoch(ctx, baseEnv, modelID, preset, allowRestart, opts)
+	return err
+}
+
+// ApplyEffectivePresetBeforeLoadWithEpoch merges preset onto this managed oMLX
+// backend under b.tuningMu and reports the committed tuningEpoch, whether
+// process-level config changed (restarted or updated while stopped), and
+// whether process-level guard or override metadata was mutated.
+func (b *OMLXBackend) ApplyEffectivePresetBeforeLoadWithEpoch(
+	ctx context.Context,
+	baseEnv map[string]string,
+	modelID string,
+	preset *ModelPreset,
+	allowRestart bool,
+	opts OMLXRestartTuningOptions,
+) (appliedEpoch uint64, cfgChanged bool, mutated bool, err error) {
 	if b == nil || !b.IsManaged() {
-		return nil
+		return 0, false, false, nil
 	}
-	baseGuard := b.DefaultMemoryGuard()
 	var targetModelCtx uint64
-	targetMemGuardGB := baseGuard.LimitGB
-	targetHotCache := baseGuard.HotCacheMaxSize
-	targetSSDCache := baseGuard.PagedSSDCacheMaxSize
-
-	if preset != nil {
-		if preset.ContextLength != nil && *preset.ContextLength > 0 {
-			targetModelCtx = *preset.ContextLength
-		}
-		if preset.MemoryGuardGB != nil && *preset.MemoryGuardGB > 0 {
-			targetMemGuardGB = *preset.MemoryGuardGB
-		}
-		if hot := strings.TrimSpace(preset.HotCacheMaxSize); hot != "" {
-			targetHotCache = hot
-		}
-		if ssd := strings.TrimSpace(preset.PagedSSDCacheMaxSize); ssd != "" {
-			targetSSDCache = ssd
-		}
+	if preset != nil && preset.ContextLength != nil && *preset.ContextLength > 0 {
+		targetModelCtx = *preset.ContextLength
 	}
-
-	current := b.CurrentRestartTuning()
-	var (
-		patch        OMLXRestartTuningPatch
-		needsRestart bool
-	)
-	if targetMemGuardGB != current.MemoryGuardGB {
-		v := targetMemGuardGB
-		patch.MemoryGuardGB = &v
-		needsRestart = true
-	}
-	if !strings.EqualFold(strings.TrimSpace(targetHotCache), strings.TrimSpace(current.HotCacheMaxSize)) {
-		v := strings.TrimSpace(targetHotCache)
-		patch.HotCacheMaxSize = &v
-		needsRestart = true
-	}
-	if !strings.EqualFold(strings.TrimSpace(targetSSDCache), strings.TrimSpace(current.PagedSSDCacheMaxSize)) {
-		v := strings.TrimSpace(targetSSDCache)
-		patch.PagedSSDCacheMaxSize = &v
-		needsRestart = true
-	}
-
 	modelOverride := buildOMLXModelGuardOverride(preset)
+	ownerModel := ""
+	if modelOverride != nil {
+		ownerModel = strings.TrimSpace(modelID)
+	}
+
+	computeTarget := func() (patch OMLXRestartTuningPatch, needsRestart bool) {
+		baseGuard := b.DefaultMemoryGuard()
+		targetMemGuardGB := baseGuard.LimitGB
+		targetHotCache := baseGuard.HotCacheMaxSize
+		targetSSDCache := baseGuard.PagedSSDCacheMaxSize
+		if preset != nil {
+			if preset.MemoryGuardGB != nil && *preset.MemoryGuardGB > 0 {
+				targetMemGuardGB = *preset.MemoryGuardGB
+			}
+			if hot := strings.TrimSpace(preset.HotCacheMaxSize); hot != "" {
+				targetHotCache = hot
+			}
+			if ssd := strings.TrimSpace(preset.PagedSSDCacheMaxSize); ssd != "" {
+				targetSSDCache = ssd
+			}
+		}
+		current := b.CurrentRestartTuning()
+		if targetMemGuardGB != current.MemoryGuardGB {
+			v := targetMemGuardGB
+			patch.MemoryGuardGB = &v
+			needsRestart = true
+		}
+		if !strings.EqualFold(strings.TrimSpace(targetHotCache), strings.TrimSpace(current.HotCacheMaxSize)) {
+			v := strings.TrimSpace(targetHotCache)
+			patch.HotCacheMaxSize = &v
+			needsRestart = true
+		}
+		if !strings.EqualFold(strings.TrimSpace(targetSSDCache), strings.TrimSpace(current.PagedSSDCacheMaxSize)) {
+			v := strings.TrimSpace(targetSSDCache)
+			patch.PagedSSDCacheMaxSize = &v
+			needsRestart = true
+		}
+		return patch, needsRestart
+	}
+
+	// Fast serialized path when no live restart is needed (equal guard, pure
+	// context/max_tokens preset, or stopped backend).
+	b.tuningMu.Lock()
+	patch, needsRestart := computeTarget()
 	if !needsRestart {
 		b.mu.Lock()
-		b.activeModelGuardOverride = modelOverride
+		changed := !omlxModelGuardOverrideEqual(b.activeModelGuardOverride, modelOverride) || b.tuningOwnerModel != ownerModel
+		if changed {
+			b.activeModelGuardOverride = modelOverride
+			b.tuningOwnerModel = ownerModel
+			b.tuningEpoch++
+			mutated = true
+		}
+		appliedEpoch = b.tuningEpoch
 		b.setModelContextPresetLocked(modelID, targetModelCtx)
 		b.mu.Unlock()
-		return nil
+		b.tuningMu.Unlock()
+		return appliedEpoch, false, mutated, nil
 	}
 
 	b.mu.Lock()
@@ -477,28 +547,164 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 		if patch.PagedSSDCacheMaxSize != nil {
 			nextCfg.PagedSSDCacheMaxSize = *patch.PagedSSDCacheMaxSize
 		}
-		if err := nextCfg.Validate(); err != nil {
+		if valErr := nextCfg.Validate(); valErr != nil {
 			b.mu.Unlock()
-			return err
+			b.tuningMu.Unlock()
+			return 0, false, false, valErr
 		}
 		b.cfg = nextCfg
 		b.activeModelGuardOverride = modelOverride
+		b.tuningOwnerModel = ownerModel
+		b.tuningEpoch++
+		appliedEpoch = b.tuningEpoch
 		b.setModelContextPresetLocked(modelID, targetModelCtx)
 		b.mu.Unlock()
-		return nil
+		b.tuningMu.Unlock()
+		return appliedEpoch, true, true, nil
 	}
 	b.mu.Unlock()
+	b.tuningMu.Unlock()
 
 	if !allowRestart {
-		return errors.New("managed oMLX restart required to apply memory/KV cache limits, but restart is disabled for automatic recovery")
+		return 0, false, false, errors.New("managed oMLX restart required to apply memory/KV cache limits, but restart is disabled for automatic recovery")
 	}
 	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	if err := b.applyRuntimeRestartTuningInternal(restartCtx, baseEnv, patch, opts, false, modelOverride, true); err != nil {
-		return err
+	if hook := b.restartFenceHook(); hook != nil {
+		release, fenceErr := hook("runtime_restart_tuning")
+		if fenceErr != nil {
+			return 0, false, false, fenceErr
+		}
+		defer release()
+	}
+
+	// Re-evaluate under b.tuningMu after acquiring the crash fence so concurrent
+	// ActionLoad / tuning callers cannot interleave.
+	b.tuningMu.Lock()
+	defer b.tuningMu.Unlock()
+	patch, needsRestart = computeTarget()
+	if !needsRestart {
+		b.mu.Lock()
+		changed := !omlxModelGuardOverrideEqual(b.activeModelGuardOverride, modelOverride) || b.tuningOwnerModel != ownerModel
+		if changed {
+			b.activeModelGuardOverride = modelOverride
+			b.tuningOwnerModel = ownerModel
+			b.tuningEpoch++
+			mutated = true
+		}
+		appliedEpoch = b.tuningEpoch
+		b.setModelContextPresetLocked(modelID, targetModelCtx)
+		b.mu.Unlock()
+		return appliedEpoch, false, mutated, nil
+	}
+	epoch, restartErr := b.applyRuntimeRestartTuningLocked(restartCtx, baseEnv, patch, opts, false, modelOverride, true, ownerModel, true)
+	if restartErr != nil {
+		return 0, false, false, restartErr
 	}
 	b.SetModelContextPreset(modelID, targetModelCtx)
-	return nil
+	return epoch, true, true, nil
+}
+
+// RollbackModelTuningIfEpoch restores prevTuning/prevOverride/prevOwner ONLY if
+// the backend's current tuningEpoch still matches expectedEpoch. If another
+// load (such as an ordinary Library.Act(ActionLoad) on a sibling model) has
+// since updated the shared backend's limits, RollbackModelTuningIfEpoch leaves
+// the newer owner's process limits, override, and owner metadata untouched.
+func (b *OMLXBackend) RollbackModelTuningIfEpoch(
+	ctx context.Context,
+	baseEnv map[string]string,
+	expectedEpoch uint64,
+	prevTuning OMLXRestartTuning,
+	prevOverride *OMLXModelGuardOverride,
+	prevOwner string,
+	cfgChanged bool,
+	opts OMLXRestartTuningOptions,
+) (rolledBack bool, err error) {
+	if b == nil || !b.IsManaged() || expectedEpoch == 0 {
+		return false, nil
+	}
+	b.tuningMu.Lock()
+	b.mu.Lock()
+	if b.tuningEpoch != expectedEpoch {
+		b.mu.Unlock()
+		b.tuningMu.Unlock()
+		return false, nil
+	}
+	if !cfgChanged {
+		b.activeModelGuardOverride = cloneOMLXModelGuardOverride(prevOverride)
+		if b.activeModelGuardOverride == nil {
+			b.tuningOwnerModel = ""
+		} else {
+			b.tuningOwnerModel = strings.TrimSpace(prevOwner)
+		}
+		b.tuningEpoch++
+		b.mu.Unlock()
+		b.tuningMu.Unlock()
+		return true, nil
+	}
+	if !b.running && opts.StartFn == nil {
+		nextCfg := b.cfg
+		nextCfg.MemoryGuardGB = prevTuning.MemoryGuardGB
+		nextCfg.HotCacheMaxSize = strings.TrimSpace(prevTuning.HotCacheMaxSize)
+		nextCfg.PagedSSDCacheMaxSize = strings.TrimSpace(prevTuning.PagedSSDCacheMaxSize)
+		if valErr := nextCfg.Validate(); valErr != nil {
+			b.mu.Unlock()
+			b.tuningMu.Unlock()
+			return false, valErr
+		}
+		b.cfg = nextCfg
+		b.activeModelGuardOverride = cloneOMLXModelGuardOverride(prevOverride)
+		if b.activeModelGuardOverride == nil {
+			b.tuningOwnerModel = ""
+		} else {
+			b.tuningOwnerModel = strings.TrimSpace(prevOwner)
+		}
+		b.tuningEpoch++
+		b.mu.Unlock()
+		b.tuningMu.Unlock()
+		return true, nil
+	}
+	b.mu.Unlock()
+	b.tuningMu.Unlock()
+
+	if hook := b.restartFenceHook(); hook != nil {
+		release, fenceErr := hook("runtime_restart_tuning")
+		if fenceErr != nil {
+			return false, fenceErr
+		}
+		defer release()
+	}
+
+	b.tuningMu.Lock()
+	defer b.tuningMu.Unlock()
+	b.mu.Lock()
+	if b.tuningEpoch != expectedEpoch {
+		b.mu.Unlock()
+		return false, nil
+	}
+	b.mu.Unlock()
+
+	memGB := prevTuning.MemoryGuardGB
+	hot := prevTuning.HotCacheMaxSize
+	ssd := prevTuning.PagedSSDCacheMaxSize
+	if _, rbErr := b.applyRuntimeRestartTuningLocked(
+		ctx,
+		baseEnv,
+		OMLXRestartTuningPatch{
+			MemoryGuardGB:        &memGB,
+			HotCacheMaxSize:      &hot,
+			PagedSSDCacheMaxSize: &ssd,
+		},
+		opts,
+		false,
+		prevOverride,
+		true,
+		prevOwner,
+		true,
+	); rbErr != nil {
+		return false, rbErr
+	}
+	return true, nil
 }
 
 func (b *OMLXBackend) waitForActiveRequestsDrain(

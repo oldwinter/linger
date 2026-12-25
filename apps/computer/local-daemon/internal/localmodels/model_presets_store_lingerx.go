@@ -165,7 +165,6 @@ func (c *modelPresetTxCoordinator) acquire(ctx context.Context) (func(), error) 
 // rollback closure so pruning keySeq due to unrelated mutations can never cause
 // a legitimate rollback to drop untouched records or silently return nil.
 type activePresetRollbackTx struct {
-	id           uint64
 	isGlobal     bool
 	key          string
 	keyMutated   bool
@@ -193,7 +192,6 @@ type ModelPresetStore struct {
 	seqCounter       uint64
 	globalDeleteSeq  uint64
 	maxKeySeqEntries int
-	nextTxID         uint64
 	activeTxs        []*activePresetRollbackTx
 	tx               modelPresetTxCoordinator
 }
@@ -563,8 +561,6 @@ func (s *ModelPresetStore) notifyGlobalClearLocked() {
 }
 
 func (s *ModelPresetStore) registerRollbackTxLocked(tx *activePresetRollbackTx) {
-	s.nextTxID++
-	tx.id = s.nextTxID
 	s.activeTxs = append(s.activeTxs, tx)
 	for len(s.activeTxs) > maxActivePresetRollbackTxs {
 		oldest := s.activeTxs[0]
@@ -925,28 +921,18 @@ func (s *ModelPresetStore) Delete(modelID string) (bool, error) {
 // empty) and returns a per-key rollback closure that restores only keys that
 // have not been concurrently overwritten or deleted again by another call.
 func (s *ModelPresetStore) DeleteWithRollback(modelID string) (bool, func() error, error) {
-	clearedIDs, rollback, err := s.DeleteWithRollbackAndIDs(modelID)
-	return len(clearedIDs) > 0, rollback, err
-}
-
-// DeleteWithRollbackAndIDs behaves like DeleteWithRollback and also returns the
-// sorted list of model IDs removed from disk. Even when the target key is
-// already absent on disk, DeleteWithRollbackAndIDs notifies active transactions
-// and advances version tracking so an overlapping earlier DELETE/PUT whose
-// reload fails cannot resurrect it. Active transactions pin their own exact
-// conflict sets independently of keySeq pruning so large batches (1,025+
-// entries) roll back 100% intact even across heavy unrelated keySeq churn.
-func (s *ModelPresetStore) DeleteWithRollbackAndIDs(modelID string) ([]string, func() error, error) {
 	clearedIDs, rb, _, err := s.deleteInternal(modelID, true)
-	return clearedIDs, func() error {
+	return len(clearedIDs) > 0, func() error {
 		_, rbErr := rb()
 		return rbErr
 	}, err
 }
 
-// DeleteWithTx behaves like DeleteWithRollbackAndIDs and additionally returns a
-// superseded indicator on rollback plus a finish callback to release active
-// transaction tracking once the operation settles.
+// DeleteWithTx removes one model preset (or all presets when modelID is empty),
+// returning the sorted removed model IDs, a superseded-aware rollback closure
+// backed by an active conflict set (immune to unrelated keySeq pruning), and a
+// finish callback to release active transaction tracking once the operation
+// settles.
 func (s *ModelPresetStore) DeleteWithTx(modelID string) ([]string, func() (superseded bool, err error), func(), error) {
 	return s.deleteInternal(modelID, true)
 }
@@ -1101,17 +1087,14 @@ func (s *ModelPresetStore) deleteInternal(modelID string, trackRollback bool) ([
 	return []string{id}, rollback, finish, nil
 }
 
-// SnapshotAndClear removes one model preset (or all presets when modelID is
-// empty) and returns a per-key rollback callback so fail-closed reset flows
-// never clobber concurrent writes to unrelated models.
-func (s *ModelPresetStore) SnapshotAndClear(modelID string) (cleared bool, restore func() error, err error) {
-	return s.DeleteWithRollback(modelID)
-}
-
 // SnapshotAndClearWithIDs removes one model preset (or all presets when modelID
 // is empty), returning the removed model IDs and a per-key rollback callback.
 func (s *ModelPresetStore) SnapshotAndClearWithIDs(modelID string) (clearedIDs []string, restore func() error, err error) {
-	return s.DeleteWithRollbackAndIDs(modelID)
+	clearedIDs, rb, _, err := s.deleteInternal(modelID, true)
+	return clearedIDs, func() error {
+		_, rbErr := rb()
+		return rbErr
+	}, err
 }
 
 // SnapshotAndClearWithTx removes one model preset (or all presets when modelID

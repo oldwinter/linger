@@ -633,6 +633,18 @@ type OMLXBackend struct {
 	// tuning patches) so per-model presets merge against the user's current
 	// global policy without leaking model overrides into global defaults.
 	globalBaselineGuard OMLXMemoryGuard
+	// tuningMu serializes process-level restart/guard tuning transitions on
+	// this shared backend (acquired strictly after any crash-restart fence and
+	// before b.mu) so concurrent ActionLoad and immediate-PUT rollbacks never
+	// race or interleave Stop/Start.
+	tuningMu sync.Mutex
+	// tuningEpoch advances atomically on every committed process-level tuning
+	// or guard-override change so a failed preset transaction rolls back ONLY
+	// if it still owns the backend's current tuning epoch.
+	tuningEpoch uint64
+	// tuningOwnerModel records the model ID that currently owns
+	// activeModelGuardOverride (empty when pure global baseline is active).
+	tuningOwnerModel string
 	// activeModelGuardOverride records any per-model memory/KV override
 	// currently overlaid onto the running oMLX process.
 	activeModelGuardOverride *OMLXModelGuardOverride
@@ -695,6 +707,44 @@ func buildOMLXModelGuardOverride(preset *ModelPreset) *OMLXModelGuardOverride {
 	return &out
 }
 
+func omlxModelGuardOverrideEqual(a, b *OMLXModelGuardOverride) bool {
+	if a.isEmpty() && b.isEmpty() {
+		return true
+	}
+	if a.isEmpty() || b.isEmpty() {
+		return false
+	}
+	if (a.MemoryGuardGB == nil) != (b.MemoryGuardGB == nil) {
+		return false
+	}
+	if a.MemoryGuardGB != nil && *a.MemoryGuardGB != *b.MemoryGuardGB {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.HotCacheMaxSize), strings.TrimSpace(b.HotCacheMaxSize)) &&
+		strings.EqualFold(strings.TrimSpace(a.PagedSSDCacheMaxSize), strings.TrimSpace(b.PagedSSDCacheMaxSize))
+}
+
+// TuningEpoch returns the backend's current monotonic process-tuning epoch.
+func (b *OMLXBackend) TuningEpoch() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tuningEpoch
+}
+
+// TuningOwnerModel returns the model ID that currently owns the backend's
+// active per-model memory/KV override, or empty when pure global defaults hold.
+func (b *OMLXBackend) TuningOwnerModel() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tuningOwnerModel
+}
+
 // SnapshotModelGuardOverride returns a copy of the currently active per-model
 // memory/KV override overlaid on the oMLX process, or nil when none is active.
 func (b *OMLXBackend) SnapshotModelGuardOverride() *OMLXModelGuardOverride {
@@ -715,6 +765,10 @@ func (b *OMLXBackend) RestoreModelGuardOverride(prev *OMLXModelGuardOverride) {
 	}
 	b.mu.Lock()
 	b.activeModelGuardOverride = cloneOMLXModelGuardOverride(prev)
+	if b.activeModelGuardOverride == nil {
+		b.tuningOwnerModel = ""
+	}
+	b.tuningEpoch++
 	b.mu.Unlock()
 }
 
@@ -964,26 +1018,6 @@ func (b *OMLXBackend) SnapshotModelContextPresets() map[string]uint64 {
 		out[k] = v
 	}
 	return out
-}
-
-// RestoreModelContextPresets replaces active per-model context overrides with snap.
-func (b *OMLXBackend) RestoreModelContextPresets(snap map[string]uint64) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(snap) == 0 {
-		clear(b.modelContextPresets)
-		return
-	}
-	next := make(map[string]uint64, len(snap))
-	for k, v := range snap {
-		if v > 0 {
-			next[k] = v
-		}
-	}
-	b.modelContextPresets = next
 }
 
 // ClearAllModelContextPresets clears all per-model context overrides without

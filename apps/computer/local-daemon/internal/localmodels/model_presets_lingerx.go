@@ -56,6 +56,12 @@ var (
 	// verified.
 	ErrModelPresetRollbackExpired = errors.New("model preset rollback state expired and could not be verified")
 
+	// ErrPiProfileSyncBusy indicates a strict Pi profile sync could not run
+	// because a concurrent model-source switch holds the exclusive Pi settings
+	// lock; strict callers must fail closed instead of treating the skip as
+	// success.
+	ErrPiProfileSyncBusy = errors.New("managed Pi profile sync deferred while model source switch is in progress")
+
 	presetByteSizePattern = regexp.MustCompile(`(?i)^\s*(\d+(?:\.\d+)?)\s*(mb|m|gb|g)\s*$`)
 )
 

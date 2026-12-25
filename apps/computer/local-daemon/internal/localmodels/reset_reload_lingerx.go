@@ -24,7 +24,7 @@ import (
 // different model fails closed even if status.json still reports a stale
 // "loaded" row.
 func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error {
-	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, nil, false)
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, nil, false, 0)
 }
 
 // ReloadAndWaitLoadedWithPreset behaves like ReloadAndWaitLoaded but binds an
@@ -32,10 +32,14 @@ func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeo
 // reload attempt instead of re-reading disk after waiting on any prior load
 // reservation.
 func (l *Library) ReloadAndWaitLoadedWithPreset(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset) error {
-	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true)
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, 0)
 }
 
-func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID string, timeout time.Duration, explicitPreset *ModelPreset, useExplicitPreset bool) error {
+func (l *Library) reloadAndWaitLoadedWithPreAppliedEpoch(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset, preAppliedOMLXEpoch uint64) error {
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, preAppliedOMLXEpoch)
+}
+
+func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID string, timeout time.Duration, explicitPreset *ModelPreset, useExplicitPreset bool, preAppliedOMLXEpoch uint64) error {
 	if l == nil {
 		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
 	}
@@ -69,12 +73,12 @@ func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID strin
 	// runBackendLoadAction and only answer nil after LoadModel returns nil and
 	// Refresh completes.
 	if backend, engine := l.backendForModelLoad(id); backend != nil {
-		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset)
+		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLXEpoch)
 	}
 	if !known && l.hasLoadableBackend() {
 		l.Refresh(budget)
 		if backend, engine := l.backendForModelLoad(id); backend != nil {
-			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset)
+			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLXEpoch)
 		}
 	}
 
@@ -94,6 +98,7 @@ func (l *Library) reloadViaManagedBackend(
 	timeout time.Duration,
 	explicitPreset *ModelPreset,
 	useExplicitPreset bool,
+	preAppliedOMLXEpoch uint64,
 ) error {
 	reloadCtx, reloadCancel := context.WithCancel(budget)
 	defer reloadCancel()
@@ -105,11 +110,12 @@ func (l *Library) reloadViaManagedBackend(
 		engine,
 		time.Now().Add(timeout),
 		backendLoadOptions{
-			attemptCtx:        reloadCtx,
-			presetGen:         presetGen,
-			usePresetGen:      true,
-			explicitPreset:    cloneModelPresetPtr(explicitPreset),
-			useExplicitPreset: useExplicitPreset,
+			attemptCtx:          reloadCtx,
+			presetGen:           presetGen,
+			usePresetGen:        true,
+			explicitPreset:      cloneModelPresetPtr(explicitPreset),
+			useExplicitPreset:   useExplicitPreset,
+			preAppliedOMLXEpoch: preAppliedOMLXEpoch,
 		},
 	)
 	if !answered {

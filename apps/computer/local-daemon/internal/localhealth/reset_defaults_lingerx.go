@@ -15,6 +15,12 @@ type ResetDefaultsOptions struct {
 	// DefaultIdleUnloadTTLSec is the host's true startup default idle-unload
 	// TTL in seconds (e.g. 600 on <=24 GiB Apple Silicon macOS, 0 when unset).
 	DefaultIdleUnloadTTLSec int
+	// BeforeHotRestore is optionally invoked strictly INSIDE the canonical lock
+	// (evalMu -> executor.mu) after conflict checks and BEFORE Phase 1a mutates
+	// any hot persisted local-model knobs. Callers use it to snapshot exact
+	// pre-restore runtime and managed Pi settings state for fail-closed
+	// compensation.
+	BeforeHotRestore func(ctx context.Context, localKeys []string) error
 	// RestoreDriftedLiveKnobs optionally restores live daemon runtime knobs
 	// that drifted outside persisted overrides. It runs strictly INSIDE the
 	// canonical lock (evalMu -> executor.mu) and AFTER the in-flight Saga
@@ -338,6 +344,12 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 	}
 	if hasRestartBoundOverrides && opts.RestartOMLX == nil {
 		return result, errors.New("oMLX restart handler is unavailable for restart-bound overrides")
+	}
+
+	if opts.BeforeHotRestore != nil {
+		if snapErr := opts.BeforeHotRestore(ctx, slices.Clone(localKeys)); snapErr != nil {
+			return result, snapErr
+		}
 	}
 
 	// Phase 1a: Restore hot persisted local-model overrides first, failing

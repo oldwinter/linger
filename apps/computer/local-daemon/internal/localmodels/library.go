@@ -308,7 +308,6 @@ type Library struct {
 	// restoreCancels tracks cancel functions for in-flight startup restores so
 	// StopAll or Close preempts every restore (whether async or direct) before
 	// cancelling pre-launch loads. Guarded by mu.
-	presetStore         *ModelPresetStore
 	activeLoadedPresets map[string]*ModelPreset
 	activePresetGen     map[string]uint64
 	nextPresetGen       uint64
@@ -2291,7 +2290,7 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 	if stateDir == "" {
 		return
 	}
-	if err := l.syncLocalPiProfileStrict(stateDir, specs, l.activeLoadedPresetsSnapshot()); err != nil {
+	if err := l.syncLocalPiProfileStrict(stateDir, specs, l.activeLoadedPresetsSnapshot()); err != nil && !errors.Is(err, ErrPiProfileSyncBusy) {
 		slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 	}
 }
@@ -2300,12 +2299,19 @@ func (l *Library) syncLocalPiProfileStrict(stateDir string, specs []DirectPiMode
 	if stateDir == "" {
 		return nil
 	}
-	var syncErr error
+	var (
+		executed bool
+		syncErr  error
+	)
 	syncProfile := func() {
+		executed = true
 		_, _, syncErr = syncLocalPiProfileWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), specs, "", activePresets)
 	}
 	if l.withPiSettingsSync != nil {
 		l.withPiSettingsSync(syncProfile)
+		if !executed {
+			return ErrPiProfileSyncBusy
+		}
 		return syncErr
 	}
 	syncProfile()
@@ -3364,7 +3370,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 			err = context.Canceled
 		} else {
 			if opts.useExplicitPreset {
-				appliedPreset, err = l.applyExplicitPresetBeforeBackendLoad(runCtx, modelID, backend, opts.explicitPreset, !opts.autoRestart)
+				appliedPreset, err = l.applyExplicitPresetBeforeBackendLoad(runCtx, modelID, backend, opts.explicitPreset, !opts.autoRestart, opts.preAppliedOMLXEpoch)
 			} else {
 				appliedPreset, err = l.applyModelPresetBeforeBackendLoad(runCtx, modelID, backend, !opts.autoRestart)
 			}

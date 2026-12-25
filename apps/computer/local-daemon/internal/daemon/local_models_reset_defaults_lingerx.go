@@ -12,6 +12,7 @@ import (
 
 	lh "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	pinative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -94,11 +95,14 @@ type localModelPresetStoreProvider interface {
 type localModelPresetSessionController interface {
 	ClearLoadedPreset(modelID string)
 	FreezeLoadedPreset(modelID string, preset *localmodels.ModelPreset)
+	EnsureLoadedPresetFrozen(modelID string, preset *localmodels.ModelPreset)
 	SnapshotLoadedPresets() map[string]*localmodels.ModelPreset
-	RestoreLoadedPresets(prev map[string]*localmodels.ModelPreset)
 	SnapshotLoadedPresetEntry(modelID string) (preset *localmodels.ModelPreset, tracked bool)
 	RestoreLoadedPresetEntry(modelID string, preset *localmodels.ModelPreset, tracked bool)
-	ClearAllLoadedPresets() (prev map[string]*localmodels.ModelPreset, hadNonNil bool)
+}
+
+type localModelPresetResolver interface {
+	ResolveClampedPresetForModel(modelID string) (*localmodels.ModelPreset, localmodels.ModelPresetCapabilities, error)
 }
 
 type localModelMultiOMLXProvider interface {
@@ -379,32 +383,71 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	// (including partial multi-model reload failures, strict Pi sync errors, or
 	// SQLite commit errors) compensates every mutated parameter.
 	var (
-		prevIdleTTL         time.Duration
-		prevQuietMs         *uint64
-		prevStandbyPolicy   string
-		prevMaxConcurrency  map[string]int
-		prevA8Models        map[string]bool
-		prevOMLXMaxCtx      uint64
-		prevOMLXGlobalGuard localmodels.OMLXMemoryGuard
-		prevOMLXOverride    *localmodels.OMLXModelGuardOverride
-		restartedOMLXGlobal bool
-		reloadedAny         bool
-		liveKnobsRestored   bool
-		refreshedInVerify   bool
+		prevIdleTTL              time.Duration
+		prevQuietMs              *uint64
+		prevStandbyPolicy        string
+		prevMaxConcurrency       map[string]int
+		prevA8Models             map[string]bool
+		prevPiCompaction         map[string]pinative.PiCompactionOverrideSnapshot
+		prevPiCompactionAgentDir string
+		prevOMLXMaxCtx           uint64
+		prevOMLXGlobalGuard      localmodels.OMLXMemoryGuard
+		prevOMLXOverride         *localmodels.OMLXModelGuardOverride
+		persistedOMLXMaxCtxKnob  bool
+		restartedOMLXGlobal      bool
+		reloadedAny              bool
+		liveKnobsRestored        bool
+		refreshedInVerify        bool
 	)
-	if tunable != nil {
-		prevIdleTTL = tunable.IdleUnloadTTL()
-		prevQuietMs = cloneUint64Ptr(tunable.ForegroundQuietMs())
-		prevStandbyPolicy = tunable.StandbyPolicy()
+	snapshotLiveKnobs := func() {
+		if tunable != nil {
+			prevIdleTTL = tunable.IdleUnloadTTL()
+			prevQuietMs = cloneUint64Ptr(tunable.ForegroundQuietMs())
+			prevStandbyPolicy = tunable.StandbyPolicy()
+		}
+		if cs, ok := d.localModels.(localModelConcurrencySnapshotter); ok {
+			prevMaxConcurrency = cs.SnapshotMaxConcurrencyOverrides()
+		}
+		if omlxBackend != nil {
+			prevOMLXMaxCtx = omlxBackend.MaxContextTokens()
+			prevOMLXGlobalGuard = omlxBackend.DefaultMemoryGuard()
+			prevOMLXOverride = omlxBackend.SnapshotModelGuardOverride()
+			prevA8Models = omlxBackend.SnapshotTunedA8Models()
+		}
 	}
-	if cs, ok := d.localModels.(localModelConcurrencySnapshotter); ok {
-		prevMaxConcurrency = cs.SnapshotMaxConcurrencyOverrides()
-	}
-	if omlxBackend != nil {
-		prevOMLXMaxCtx = omlxBackend.MaxContextTokens()
-		prevOMLXGlobalGuard = omlxBackend.DefaultMemoryGuard()
-		prevOMLXOverride = omlxBackend.SnapshotModelGuardOverride()
-		prevA8Models = omlxBackend.SnapshotTunedA8Models()
+	snapshotLiveKnobs()
+
+	beforeHotRestore := func(_ context.Context, localKeys []string) error {
+		// Re-snapshot live knobs strictly inside localhealth's canonical lock
+		// (after conflict checks, before Phase 1a mutations) so compensation
+		// always captures the exact pre-restore runtime and managed Pi config.
+		snapshotLiveKnobs()
+		adapter := &daemonHealthAdapter{daemon: d}
+		agentDir := adapter.managedPiAgentDir()
+		var snappedPiCompaction map[string]pinative.PiCompactionOverrideSnapshot
+		for _, key := range localKeys {
+			if key == lh.KnobOMLXMaxContextTokens {
+				persistedOMLXMaxCtxKnob = true
+			}
+			if strings.HasPrefix(key, lh.KnobPiCompactionPrefix) {
+				target := strings.TrimPrefix(key, lh.KnobPiCompactionPrefix)
+				piKey := adapter.resolvePiCompactionModelKey(target)
+				if piKey == "" {
+					piKey = target
+				}
+				snap, snapErr := pinative.SnapshotPiCompactionOverride(agentDir, piKey, d.localModelsStateDir)
+				if snapErr != nil {
+					return fmt.Errorf("snapshot Pi compaction override for %s: %w", piKey, snapErr)
+				}
+				if snappedPiCompaction == nil {
+					snappedPiCompaction = make(map[string]pinative.PiCompactionOverrideSnapshot)
+				}
+				snappedPiCompaction[piKey] = snap
+			}
+		}
+		prevPiCompactionAgentDir = agentDir
+		prevPiCompaction = snappedPiCompaction
+		return nil
 	}
 
 	// Runs strictly inside localhealth's canonical lock & after conflict checks.
@@ -504,6 +547,10 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	// 5) On any error (including SQLite commit error), restore disk presets
 	//    FIRST, then global/hot knobs, frozen sessions, and oMLX contexts, then
 	//    refresh and re-sync Pi fail-closed.
+	type frozenRestoreEntry struct {
+		preset  *localmodels.ModelPreset
+		tracked bool
+	}
 	var (
 		clearedDiskIDs      []string
 		presetsCleared      bool
@@ -512,10 +559,65 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		prevFrozenAll       map[string]*localmodels.ModelPreset
 		prevFrozenSingle    *localmodels.ModelPreset
 		prevFrozenTracked   bool
+		prevEffectiveSingle *localmodels.ModelPreset
+		preClearEffective   = make(map[string]*localmodels.ModelPreset)
+		touchedFrozen       = make(map[string]frozenRestoreEntry)
 		prevOMLXCtxByTarget = make(map[*localmodels.OMLXBackend]map[string]uint64, len(omlxBackends))
 		prevOMLXCtxSingle   = make(map[*localmodels.OMLXBackend]uint64, len(omlxBackends))
 		hadOMLXModelCtx     bool
 	)
+	presetCtrl, hasPresetCtrl := d.localModels.(localModelPresetSessionController)
+	presetResolver, hasPresetResolver := d.localModels.(localModelPresetResolver)
+
+	// Capture pre-clear clamped effective presets BEFORE mutating disk so
+	// rollbacks can restore ONLY participating models without touching
+	// concurrent deferred freezes on non-participating sibling models.
+	if hasPresetCtrl {
+		if trimmedModel == "" {
+			prevFrozenAll = presetCtrl.SnapshotLoadedPresets()
+			for _, p := range prevFrozenAll {
+				if p != nil && !p.IsEmpty() {
+					hadFrozenPresets = true
+					break
+				}
+			}
+			if hasPresetResolver {
+				if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+					if snap := sp.Snapshot(); snap != nil {
+						for _, row := range snap.Models {
+							if row.State != "loaded" {
+								continue
+							}
+							if _, tracked := prevFrozenAll[row.ID]; tracked {
+								continue
+							}
+							if clamped, _, resolveErr := presetResolver.ResolveClampedPresetForModel(row.ID); resolveErr == nil && clamped != nil {
+								preClearEffective[row.ID] = clamped
+							}
+						}
+					}
+				}
+			}
+		} else {
+			prevFrozenSingle, prevFrozenTracked = presetCtrl.SnapshotLoadedPresetEntry(trimmedModel)
+			if prevFrozenTracked {
+				if prevFrozenSingle != nil && !prevFrozenSingle.IsEmpty() {
+					hadFrozenPresets = true
+					copied := *prevFrozenSingle
+					prevEffectiveSingle = &copied
+				}
+			} else if hasPresetResolver {
+				if clamped, _, resolveErr := presetResolver.ResolveClampedPresetForModel(trimmedModel); resolveErr == nil && clamped != nil {
+					prevEffectiveSingle = clamped
+				}
+			}
+			// Preserve the currently loaded session snapshot (including
+			// explicit nil) during targeted reload so concurrent deferred edits
+			// on the same model never bump activePresetGen and self-cancel the
+			// reload.
+			presetCtrl.EnsureLoadedPresetFrozen(trimmedModel, prevEffectiveSingle)
+		}
+	}
 	if presetStore != nil {
 		var (
 			finishPresetsTx func()
@@ -527,23 +629,6 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}
 		defer finishPresetsTx()
 		presetsCleared = len(clearedDiskIDs) > 0
-	}
-	presetCtrl, hasPresetCtrl := d.localModels.(localModelPresetSessionController)
-	if hasPresetCtrl {
-		if trimmedModel == "" {
-			prevFrozenAll = presetCtrl.SnapshotLoadedPresets()
-			for _, p := range prevFrozenAll {
-				if p != nil && !p.IsEmpty() {
-					hadFrozenPresets = true
-					break
-				}
-			}
-		} else {
-			prevFrozenSingle, prevFrozenTracked = presetCtrl.SnapshotLoadedPresetEntry(trimmedModel)
-			if prevFrozenSingle != nil && !prevFrozenSingle.IsEmpty() {
-				hadFrozenPresets = true
-			}
-		}
 	}
 	for _, b := range omlxBackends {
 		if b == nil {
@@ -610,19 +695,26 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}
 	}
 
-	// Clear only stale pre-reset frozen entries that will not be reloaded
-	// below, and clear pre-reset per-model oMLX context ceilings. Reloaded
-	// targets atomically publish explicit nil when each target finishes
-	// reloading so deferred edits made after model A finishes stay frozen.
-	if hasPresetCtrl {
-		if trimmedModel == "" {
-			for id := range prevFrozenAll {
-				if _, willReload := globalReloadTargetSet[id]; !willReload {
-					presetCtrl.ClearLoadedPreset(id)
-				}
+	// Clear ONLY stale non-empty pre-reset frozen entries that will not be
+	// reloaded below, and record ONLY touched keys so a rollback never wipes
+	// deferred freezes created on non-participating sibling models. For
+	// targeted resets, keep the existing frozen entry intact during reload so
+	// concurrent deferred edits on the same model never self-cancel it.
+	if hasPresetCtrl && trimmedModel == "" {
+		for id, p := range prevFrozenAll {
+			if p == nil || p.IsEmpty() {
+				continue
 			}
-		} else {
-			presetCtrl.ClearLoadedPreset(trimmedModel)
+			touchedFrozen[id] = frozenRestoreEntry{preset: p, tracked: true}
+			if _, willReload := globalReloadTargetSet[id]; !willReload {
+				presetCtrl.ClearLoadedPreset(id)
+			}
+		}
+		for _, targetID := range globalReloadTargets {
+			if _, recorded := touchedFrozen[targetID]; recorded {
+				continue
+			}
+			touchedFrozen[targetID] = frozenRestoreEntry{preset: preClearEffective[targetID], tracked: true}
 		}
 	}
 	for _, b := range omlxBackends {
@@ -730,20 +822,29 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	}
 
 	// Verify final runtime snapshot and strict Pi sync BEFORE LocalHealth
-	// commits deletion of persisted overrides (including non-reload
-	// preset-affected branches). Never call ClearAllLoadedPresets() here so
-	// deferred edits made on already-reloaded models stay frozen.
+	// commits deletion of persisted overrides — covering BOTH per-model preset
+	// changes AND global Pi-affecting overrides (such as global oMLX
+	// MaxContextTokens with zero per-model presets and zero reloads).
+	isPiCatalogAffected := func() bool {
+		return presetsAffected ||
+			prevOMLXMaxCtx != 0 ||
+			persistedOMLXMaxCtxKnob ||
+			restartedOMLXGlobal ||
+			reloadedAny ||
+			(omlxBackend != nil && omlxBackend.MaxContextTokens() != prevOMLXMaxCtx)
+	}
 	verifyBeforeCommit := func(rctx context.Context) error {
-		if trimmedModel == "" && d.localModels != nil && (presetsAffected || restartedOMLXGlobal || liveKnobsRestored || reloadedAny) {
+		piAffected := isPiCatalogAffected()
+		if trimmedModel == "" && d.localModels != nil && (piAffected || liveKnobsRestored) {
 			refreshCtx, cancel := context.WithTimeout(rctx, 15*time.Second)
 			_ = d.localModels.Refresh(refreshCtx)
 			cancel()
 			refreshedInVerify = true
 		}
-		if presetsAffected {
+		if piAffected {
 			if syncer, ok := d.localModels.(localModelStrictPiSyncer); ok {
 				if piErr := syncer.SyncPiProfileStrict(); piErr != nil {
-					return fmt.Errorf("sync Pi profile after preset reset: %w", piErr)
+					return fmt.Errorf("sync Pi profile after reset: %w", piErr)
 				}
 			}
 		}
@@ -762,7 +863,8 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}
 		// 2. Compensate mutated global and hot runtime knobs (MaxContextTokens,
 		// ForegroundQuietMs, StandbyPolicy, MaxConcurrencyOverride, A8 prefill,
-		// IdleUnloadTTL, and global oMLX restart tuning).
+		// Pi compaction overrides + settings.json, IdleUnloadTTL, and global
+		// oMLX restart tuning).
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
 		defer rbCancel()
 		if omlxBackend != nil && omlxBackend.MaxContextTokens() != prevOMLXMaxCtx {
@@ -792,6 +894,18 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 				}
 			}
 		}
+		if len(prevPiCompaction) > 0 {
+			compKeys := make([]string, 0, len(prevPiCompaction))
+			for k := range prevPiCompaction {
+				compKeys = append(compKeys, k)
+			}
+			slices.Sort(compKeys)
+			for _, piKey := range compKeys {
+				if rbErr := pinative.RestorePiCompactionOverride(prevPiCompactionAgentDir, prevPiCompaction[piKey], "local_health_reset_rollback", d.localModelsStateDir); rbErr != nil {
+					compErrs = append(compErrs, fmt.Errorf("restore Pi compaction override for %s: %w", piKey, rbErr))
+				}
+			}
+		}
 		if tunable != nil && tunable.IdleUnloadTTL() != prevIdleTTL {
 			tunable.SetIdleUnloadTTL(prevIdleTTL)
 			if omlxBackend != nil && omlxBackend.IsManaged() {
@@ -813,20 +927,27 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 				compErrs = append(compErrs, fmt.Errorf("restore oMLX global tuning: %w", rbErr))
 			}
 		}
-		// 3. Restore frozen active preset sessions and per-model oMLX contexts
-		// strictly within the reset's scope (never overwriting sibling models
-		// on a targeted reset).
+		// 3. Restore ONLY frozen active preset sessions and per-model oMLX
+		// contexts actually touched by this reset transaction so concurrent
+		// deferred freezes on non-participating sibling models are never wiped.
 		if hasPresetCtrl {
 			if trimmedModel == "" {
-				presetCtrl.RestoreLoadedPresets(prevFrozenAll)
+				for id, entry := range touchedFrozen {
+					presetCtrl.RestoreLoadedPresetEntry(id, entry.preset, entry.tracked)
+				}
+			} else if prevFrozenTracked {
+				presetCtrl.RestoreLoadedPresetEntry(trimmedModel, prevFrozenSingle, true)
 			} else {
-				presetCtrl.RestoreLoadedPresetEntry(trimmedModel, prevFrozenSingle, prevFrozenTracked)
+				presetCtrl.FreezeLoadedPreset(trimmedModel, prevEffectiveSingle)
 			}
 		}
 		if trimmedModel == "" {
 			for b, snapCtx := range prevOMLXCtxByTarget {
-				if b != nil {
-					b.RestoreModelContextPresets(snapCtx)
+				if b == nil {
+					continue
+				}
+				for id, ctxVal := range snapCtx {
+					b.SetModelContextPreset(id, ctxVal)
 				}
 			}
 		} else {
@@ -839,7 +960,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		// 4. Refresh snapshot if any model reloaded, global context changed, or
 		// pre-commit verify synced Pi, then strictly sync Pi so partially-
 		// reloaded models or pre-commit Pi writes revert in models.json too.
-		if (reloadedAny || restartedOMLXGlobal || presetsAffected || (omlxBackend != nil && prevOMLXMaxCtx != 0)) && d.localModels != nil {
+		if (isPiCatalogAffected() || liveKnobsRestored) && d.localModels != nil {
 			refreshCtx, cancel := context.WithTimeout(rbCtx, 10*time.Second)
 			_ = d.localModels.Refresh(refreshCtx)
 			cancel()
@@ -855,13 +976,14 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		return resp, err
 	}
 
-	// 1. Run serialized localhealth override reset + in-lock drifted knob
-	// restoration + batched oMLX restart + reload confirmation + strict Pi
-	// pre-commit verification. Any error fails closed and leaves persisted
-	// overrides and collecting verifications intact.
+	// 1. Run serialized localhealth override reset + in-lock pre-restore
+	// snapshot + drifted knob restoration + batched oMLX restart + reload
+	// confirmation + strict Pi pre-commit verification. Any error fails closed
+	// and leaves persisted overrides and collecting verifications intact.
 	if svc := d.LocalHealth(); svc != nil {
 		lhRes, err := svc.ResetToDefaults(ctx, d.computerID, lh.ResetDefaultsOptions{
 			DefaultIdleUnloadTTLSec: defaultTTLSec,
+			BeforeHotRestore:        beforeHotRestore,
 			RestoreDriftedLiveKnobs: restoreDriftedLiveKnobs,
 			RestartOMLX:             restartOMLX,
 			ConfirmReload:           confirmReload,

@@ -1727,6 +1727,11 @@ type backendLoadOptions struct {
 	// immediate reloads never re-read later deferred disk writes.
 	explicitPreset    *ModelPreset
 	useExplicitPreset bool
+	// preAppliedOMLXEpoch records the OMLXBackend.TuningEpoch() already
+	// applied by an outer immediate-PUT transaction before queuing on the
+	// model's load reservation so a newer sibling ActionLoad owner is never
+	// overwritten when the queued attempt wakes up.
+	preAppliedOMLXEpoch uint64
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome

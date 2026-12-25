@@ -4402,3 +4402,519 @@ func TestR4P3_1_FailedIdleBackendLoadsReleaseActivePresetGen(t *testing.T) {
 		t.Fatalf("failed idle loads leaked preset generation state: reservations=%d frozen=%d activePresetGen=%d", resCount, frozenCount, genCount)
 	}
 }
+
+func TestR5P1_1_StandaloneGlobalResetFailurePreservesUntouchedModelADeferredFreeze(t *testing.T) {
+	stateDir := t.TempDir()
+	var loadsA atomic.Int32
+	var failModelB atomic.Bool
+	loadBEntered := make(chan struct{}, 2)
+	releaseLoadB := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if strings.Contains(r.URL.Path, "model-a-8b") {
+				loadsA.Add(1)
+			} else if failModelB.Load() && strings.Contains(r.URL.Path, "model-b-8b") {
+				select {
+				case loadBEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLoadB
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"model-b reload failed"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	var modelA, modelB string
+	for _, m := range lib.Snapshot().Models {
+		if strings.Contains(m.ID, "model-a") {
+			modelA = m.ID
+		} else {
+			modelB = m.ID
+		}
+	}
+
+	readPiMaxByModel := func() map[string]uint64 {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(ManagedPiDir(stateDir), "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Providers map[string]struct {
+				Models []struct {
+					ID        string `json:"id"`
+					MaxTokens uint64 `json:"maxTokens"`
+				} `json:"models"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]uint64)
+		for _, p := range doc.Providers {
+			for _, m := range p.Models {
+				out[m.ID] = m.MaxTokens
+			}
+		}
+		return out
+	}
+
+	initPiA := readPiMaxByModel()["model-a-8b"]
+	// Standalone HTTP handler (no Daemon OnResetDefaults wired).
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+
+	// Seed ONLY model B with 8192/1234; leave model A with no preset or freeze.
+	recSeedB := httptest.NewRecorder()
+	handler.ServeHTTP(recSeedB, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelB+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+	))
+	if recSeedB.Code != http.StatusOK {
+		t.Fatalf("seed PUT B failed: %d %s", recSeedB.Code, recSeedB.Body.String())
+	}
+	loadsA.Store(0)
+	failModelB.Store(true)
+
+	recDelCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		recDelCh <- rec
+	}()
+	select {
+	case <-loadBEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for global reset to pause at model B /load")
+	}
+
+	// While B is paused, deferred PUT 3333 on untouched model A succeeds and freezes A at nil.
+	recDefA := httptest.NewRecorder()
+	handler.ServeHTTP(recDefA, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelA+`","apply_now":false,"preset":{"max_tokens":3333}}`),
+	))
+	if recDefA.Code != http.StatusOK {
+		close(releaseLoadB)
+		t.Fatalf("deferred PUT A failed: %d %s", recDefA.Code, recDefA.Body.String())
+	}
+
+	// Fail B -> standalone global DELETE returns 500.
+	close(releaseLoadB)
+	recDel := <-recDelCh
+	if recDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on failed global DELETE, got %d %s", recDel.Code, recDel.Body.String())
+	}
+	if loadsA.Load() != 0 {
+		t.Fatalf("expected 0 loads on untouched model A, got %d", loadsA.Load())
+	}
+	if rtA, okA := lib.PresetForRuntimeModel(modelA); okA {
+		t.Fatalf("standalone global reset rollback wiped A's nil freeze and leaked 3333: %+v", rtA)
+	}
+	if frozenA, trackedA := lib.SnapshotLoadedPresetEntry(modelA); !trackedA || frozenA != nil {
+		t.Fatalf("expected explicit nil freeze preserved for A, got tracked=%v preset=%+v", trackedA, frozenA)
+	}
+	piAfter := readPiMaxByModel()
+	if piAfter["model-a-8b"] != initPiA || piAfter["model-b-8b"] != 1234 {
+		t.Fatalf("unexpected Pi maxTokens after rollback: A=%d (want %d) B=%d (want 1234)", piAfter["model-a-8b"], initPiA, piAfter["model-b-8b"])
+	}
+	if savedA, ok, err := lib.PresetStore().Get(modelA); err != nil || !ok || savedA.MaxTokens == nil || *savedA.MaxTokens != 3333 {
+		t.Fatalf("expected A disk preset 3333 preserved, ok=%v err=%v saved=%+v", ok, err, savedA)
+	}
+	if savedB, ok, err := lib.PresetStore().Get(modelB); err != nil || !ok || savedB.MaxTokens == nil || *savedB.MaxTokens != 1234 {
+		t.Fatalf("expected B disk preset 1234 restored, ok=%v err=%v saved=%+v", ok, err, savedB)
+	}
+	// Ordinary Refresh must keep A at initPiA (never leaking 3333).
+	lib.Refresh(context.Background())
+	if rtA, okA := lib.PresetForRuntimeModel(modelA); okA {
+		t.Fatalf("ordinary Refresh leaked A's deferred 3333 into runtime: %+v", rtA)
+	}
+	if got := readPiMaxByModel()["model-a-8b"]; got != initPiA {
+		t.Fatalf("ordinary Refresh leaked A's deferred 3333 into Pi: got %d want %d", got, initPiA)
+	}
+}
+
+func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePut(t *testing.T) {
+	// Subtest 1 (TestR5ProofIdleGuard): Real placeholder oMLX subprocess verifies
+	// --memory-guard-gb CLI args stay 9 GB when queued immediate PUT (18 GB) on A
+	// is cancelled after idle B loads via ordinary Library.Act(ActionLoad) at 9 GB.
+	t.Run("real_subprocess_cancelled_queued_put", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell placeholder binary test")
+		}
+		stateDir := t.TempDir()
+		argsLog := filepath.Join(t.TempDir(), "omlx-args.log")
+		fakeBin := filepath.Join(t.TempDir(), "fake-omlx")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec /bin/sleep 60\n", argsLog)
+		if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		waitForArgsLine := func(wantSubstr string) []string {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				raw, readErr := os.ReadFile(argsLog)
+				if readErr == nil {
+					trimmed := strings.TrimSpace(string(raw))
+					if trimmed != "" {
+						lines := strings.Split(trimmed, "\n")
+						if strings.Contains(lines[len(lines)-1], wantSubstr) {
+							return lines
+						}
+					}
+				}
+				if time.Now().After(deadline) {
+					raw, _ := os.ReadFile(argsLog)
+					t.Fatalf("timed out waiting for argsLog last line containing %q; content=%q", wantSubstr, string(raw))
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+
+		var bLoaded atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/health":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{
+						{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+						{"id": "model-b-8b", "loaded": bLoaded.Load(), "context_length": 32768},
+					},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+				if strings.Contains(r.URL.Path, "model-b-8b") {
+					bLoaded.Store(true)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            fakeBin,
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.Start(context.Background(), nil); err != nil {
+			t.Fatalf("backend.Start: %v", err)
+		}
+		waitForArgsLine("--memory-guard-gb 15")
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = backend.Stop(stopCtx)
+		})
+
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		var modelA, modelB string
+		for _, m := range lib.Snapshot().Models {
+			if strings.Contains(m.ID, "model-a") {
+				modelA = m.ID
+			} else {
+				modelB = m.ID
+			}
+		}
+
+		handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+			StateDir: stateDir,
+			Library:  lib,
+		})
+
+		// Hold A's load reservation so A's immediate PUT applies 18 GB then queues.
+		lib.mu.Lock()
+		heldA, ok := lib.tryAcquireLoadReservationLocked(modelA, "manual")
+		lib.mu.Unlock()
+		if !ok || heldA == nil {
+			t.Fatal("failed to acquire load reservation for model A")
+		}
+		defer lib.releaseLoadReservation(heldA)
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		recACh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(
+				http.MethodPut,
+				"/v1/local-models/presets",
+				strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"memory_guard_gb":18}}`),
+			).WithContext(ctxA)
+			handler.ServeHTTP(rec, req)
+			recACh <- rec
+		}()
+
+		// Wait until A has restarted oMLX to 18 GB and queued behind heldA.
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			lib.mu.Lock()
+			genA := lib.activePresetGen[modelA]
+			lib.mu.Unlock()
+			if genA > 0 && backend.CurrentRestartTuning().MemoryGuardGB == 18 {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancelA()
+				t.Fatalf("timed out waiting for A to queue at 18 GB (guard=%d)", backend.CurrentRestartTuning().MemoryGuardGB)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		waitForArgsLine("--memory-guard-gb 18")
+
+		// Save deferred 9 GB for idle B and load B via ordinary Library.Act(ActionLoad).
+		recDefB := httptest.NewRecorder()
+		handler.ServeHTTP(recDefB, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelB+`","apply_now":false,"preset":{"memory_guard_gb":9}}`),
+		))
+		if recDefB.Code != http.StatusOK {
+			cancelA()
+			t.Fatalf("deferred PUT B 9 GB failed: %d %s", recDefB.Code, recDefB.Body.String())
+		}
+		refusal, answered := lib.Act(context.Background(), Action{Name: ActionLoad, Model: modelB}, time.Now().Add(15*time.Second))
+		if !answered || refusal != nil {
+			cancelA()
+			t.Fatalf("Act(ActionLoad, B) failed: answered=%v refusal=%+v", answered, refusal)
+		}
+		if got := backend.CurrentRestartTuning().MemoryGuardGB; got != 9 {
+			cancelA()
+			t.Fatalf("expected 9 GB after B Act(ActionLoad), got %d", got)
+		}
+		linesBeforeCancel := waitForArgsLine("--memory-guard-gb 9")
+
+		// Cancel queued A -> A returns 500, MUST NOT roll back B's 9 GB!
+		cancelA()
+		recA := <-recACh
+		if recA.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 for cancelled queued A, got %d %s", recA.Code, recA.Body.String())
+		}
+
+		if got := backend.CurrentRestartTuning().MemoryGuardGB; got != 9 {
+			t.Fatalf("cancelled A rolled back B's shared oMLX guard: got %d, want 9", got)
+		}
+		if ov := backend.SnapshotModelGuardOverride(); ov == nil || ov.MemoryGuardGB == nil || *ov.MemoryGuardGB != 9 {
+			t.Fatalf("B's guard override metadata lost: got %+v, want 9 GB", ov)
+		}
+		if owner := backend.TuningOwnerModel(); owner != modelB {
+			t.Fatalf("expected tuningOwnerModel=%q, got %q", modelB, owner)
+		}
+		if !backend.Running() {
+			t.Fatal("expected managed oMLX subprocess running at 9 GB after cancelled A")
+		}
+		rawArgs, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read argsLog: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+		if len(lines) != len(linesBeforeCancel) || !strings.Contains(lines[len(lines)-1], "--memory-guard-gb 9") {
+			t.Fatalf("last oMLX subprocess launch args were clobbered: before=%d after=%d lines=%q", len(linesBeforeCancel), len(lines), lines)
+		}
+	})
+
+	// Subtest 2 (TestR5GuardAct): A's immediate PUT 18 GB pauses inside /load,
+	// idle B loads 9 GB via Library.Act(ActionLoad), then A's /load returns 500.
+	t.Run("failed_500_reload_after_sibling_action_load", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var bLoaded atomic.Bool
+		loadAEntered := make(chan struct{}, 2)
+		releaseLoadA := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{
+						{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+						{"id": "model-b-8b", "loaded": bLoaded.Load(), "context_length": 32768},
+					},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+				if strings.Contains(r.URL.Path, "model-a-8b") {
+					select {
+					case loadAEntered <- struct{}{}:
+					default:
+					}
+					<-releaseLoadA
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"model-a load failed"}`))
+					return
+				}
+				bLoaded.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		var modelA, modelB string
+		for _, m := range lib.Snapshot().Models {
+			if strings.Contains(m.ID, "model-a") {
+				modelA = m.ID
+			} else {
+				modelB = m.ID
+			}
+		}
+
+		restartOpts := OMLXRestartTuningOptions{
+			ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+			StopFn:         func(context.Context) error { return nil },
+			StartFn:        func(context.Context, OMLXConfig, map[string]string) error { return nil },
+			HealthFn:       func(context.Context) bool { return true },
+		}
+		handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+			StateDir:           stateDir,
+			Library:            lib,
+			OMLXRestartOptions: restartOpts,
+		})
+
+		recACh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(
+				http.MethodPut,
+				"/v1/local-models/presets",
+				strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"memory_guard_gb":18}}`),
+			))
+			recACh <- rec
+		}()
+		select {
+		case <-loadAEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for A to enter /load")
+		}
+
+		recDefB := httptest.NewRecorder()
+		handler.ServeHTTP(recDefB, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelB+`","apply_now":false,"preset":{"memory_guard_gb":9}}`),
+		))
+		if recDefB.Code != http.StatusOK {
+			close(releaseLoadA)
+			t.Fatalf("deferred PUT B failed: %d %s", recDefB.Code, recDefB.Body.String())
+		}
+		refusal, answered := lib.Act(context.Background(), Action{Name: ActionLoad, Model: modelB}, time.Now().Add(5*time.Second))
+		if !answered || refusal != nil {
+			close(releaseLoadA)
+			t.Fatalf("Act(ActionLoad, B) failed: answered=%v refusal=%+v", answered, refusal)
+		}
+
+		// Fail A's /load 500 -> A must NOT roll back B's 9 GB!
+		close(releaseLoadA)
+		recA := <-recACh
+		if recA.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 for failed A PUT, got %d %s", recA.Code, recA.Body.String())
+		}
+		if got := backend.CurrentRestartTuning().MemoryGuardGB; got != 9 {
+			t.Fatalf("failed A rolled back B's 9 GB limit: got %d, want 9", got)
+		}
+		if ov := backend.SnapshotModelGuardOverride(); ov == nil || ov.MemoryGuardGB == nil || *ov.MemoryGuardGB != 9 {
+			t.Fatalf("B's guard override metadata lost: got %+v", ov)
+		}
+		if owner := backend.TuningOwnerModel(); owner != modelB {
+			t.Fatalf("expected tuningOwnerModel=%q, got %q", modelB, owner)
+		}
+	})
+}

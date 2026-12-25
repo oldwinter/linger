@@ -1280,7 +1280,9 @@ func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceSta
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = syncLocalPiProfileWithActivePresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "", m.activeLoadedPresetsSnapshot())
+			if _, _, err := syncLocalPiProfileWithActivePresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "", m.activeLoadedPresetsSnapshot()); err != nil {
+				slog.Warn("local_models.deferred_pi_profile_sync_failed", "error", err)
+			}
 		}
 		m.settingsSyncMu.Unlock()
 	}()
