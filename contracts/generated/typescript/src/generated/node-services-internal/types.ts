@@ -41,6 +41,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/ephemeral-chat": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer */
+    post: operations["invokeEphemeralChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/model-calls": {
     parameters: {
       query?: never;
@@ -2348,6 +2365,31 @@ export interface components {
       text: string;
       mandate: components["schemas"]["ProactiveMandateStrength"];
     };
+    EphemeralChatRequest: {
+      model: string;
+      /** @description Must match live catalog provenance. No fallback is permitted. */
+      local_only: boolean;
+      /** @description Alternating turns starting and ending with the user. No server-side history. */
+      messages: {
+        /** @enum {string} */
+        role: "user" | "assistant";
+        content: string;
+      }[];
+    };
+    EphemeralChatInvocation: {
+      tenant_id: string;
+      owner_actor_id: string;
+      agent_id: string;
+      computer_id: string;
+      chat?: components["schemas"]["EphemeralChatRequest"];
+    };
+    EphemeralChatCatalog: {
+      items: {
+        id: string;
+        label: string;
+        local: boolean;
+      }[];
+    };
     LocalSkillScanCommandRequest: {
       request_id: components["schemas"]["Id"];
       scan_id: components["schemas"]["Id"];
@@ -4407,6 +4449,15 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
+    /** @description The authenticated principal cannot perform this action in the Tenant or Run. */
+    Forbidden: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
     /** @description The request conflicts with current state or a prior idempotent request. */
     Conflict: {
       headers: {
@@ -4427,15 +4478,6 @@ export interface components {
     };
     /** @description A configured upstream rejected the request or returned an invalid response. */
     BadGateway: {
-      headers: {
-        [name: string]: unknown;
-      };
-      content: {
-        "application/json": components["schemas"]["ErrorResponse"];
-      };
-    };
-    /** @description The authenticated principal cannot perform this action in the Tenant or Run. */
-    Forbidden: {
       headers: {
         [name: string]: unknown;
       };
@@ -4519,6 +4561,35 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  invokeEphemeralChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EphemeralChatInvocation"];
+      };
+    };
+    responses: {
+      /** @description Returns the catalog when chat is omitted, otherwise a stream of JSON lines. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EphemeralChatCatalog"];
+          "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

@@ -285,6 +285,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/promote", nil, session, a.promoteAgentLookAroundSuggestion),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/dismiss", nil, session, a.dismissAgentLookAroundSuggestion),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/look-around/suggestions/:suggestionId/snooze", nil, session, a.snoozeAgentLookAroundSuggestion),
+		route(http.MethodGet, "/v0/tenants/:tenantId/ephemeral-chat/models", nil, session, a.ephemeralChat),
+		route(http.MethodPost, "/v0/tenants/:tenantId/ephemeral-chat/stream", nil, session, a.ephemeralChat),
 		route(http.MethodGet, "/v0/tenants/:tenantId/another-me", nil, session, a.getAnotherMe),
 		route(http.MethodPost, "/v0/tenants/:tenantId/another-me/channels/:channel", nil, session, a.openAnotherMeChannel),
 		route(http.MethodGet, "/v0/tenants/:tenantId/crew/overview", nil, session, a.getCrewOverview),

@@ -4625,6 +4625,24 @@ func (e EnterpriseSSOProtocol) Valid() bool {
 	}
 }
 
+// Defines values for EphemeralChatRequestMessagesRole.
+const (
+	EphemeralChatRequestMessagesRoleAssistant EphemeralChatRequestMessagesRole = "assistant"
+	EphemeralChatRequestMessagesRoleUser      EphemeralChatRequestMessagesRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the EphemeralChatRequestMessagesRole enum.
+func (e EphemeralChatRequestMessagesRole) Valid() bool {
+	switch e {
+	case EphemeralChatRequestMessagesRoleAssistant:
+		return true
+	case EphemeralChatRequestMessagesRoleUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExecutableOverrideSource.
 const (
 	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
@@ -13696,16 +13714,16 @@ func (e SecureFormVaultKind) Valid() bool {
 
 // Defines values for SharedWikiGardenAskHistoryRole.
 const (
-	SharedWikiGardenAskHistoryRoleAssistant SharedWikiGardenAskHistoryRole = "assistant"
-	SharedWikiGardenAskHistoryRoleUser      SharedWikiGardenAskHistoryRole = "user"
+	Assistant SharedWikiGardenAskHistoryRole = "assistant"
+	User      SharedWikiGardenAskHistoryRole = "user"
 )
 
 // Valid indicates whether the value is a known member of the SharedWikiGardenAskHistoryRole enum.
 func (e SharedWikiGardenAskHistoryRole) Valid() bool {
 	switch e {
-	case SharedWikiGardenAskHistoryRoleAssistant:
+	case Assistant:
 		return true
-	case SharedWikiGardenAskHistoryRoleUser:
+	case User:
 		return true
 	default:
 		return false
@@ -23356,6 +23374,31 @@ type EnterpriseStatusResponse struct {
 	Organization   *EnterpriseOrganization   `json:"organization,omitempty"`
 	StrictAirgap   bool                      `json:"strict_airgap"`
 }
+
+// EphemeralChatCatalog defines model for EphemeralChatCatalog.
+type EphemeralChatCatalog struct {
+	Items []struct {
+		Id    string `json:"id"`
+		Label string `json:"label"`
+		Local bool   `json:"local"`
+	} `json:"items"`
+}
+
+// EphemeralChatRequest defines model for EphemeralChatRequest.
+type EphemeralChatRequest struct {
+	// LocalOnly Must match live catalog provenance. No fallback is permitted.
+	LocalOnly bool `json:"local_only"`
+
+	// Messages Alternating turns starting and ending with the user. No server-side history.
+	Messages []struct {
+		Content string                           `json:"content"`
+		Role    EphemeralChatRequestMessagesRole `json:"role"`
+	} `json:"messages"`
+	Model string `json:"model"`
+}
+
+// EphemeralChatRequestMessagesRole defines model for EphemeralChatRequest.Messages.Role.
+type EphemeralChatRequestMessagesRole string
 
 // Error defines model for Error.
 type Error struct {
@@ -40086,6 +40129,9 @@ type CreateEnterpriseSSOProviderJSONRequestBody = CreateEnterpriseSSOProviderReq
 
 // UpdateEnterpriseSSOProviderJSONRequestBody defines body for UpdateEnterpriseSSOProvider for application/json ContentType.
 type UpdateEnterpriseSSOProviderJSONRequestBody = UpdateEnterpriseSSOProviderRequest
+
+// StreamEphemeralChatJSONRequestBody defines body for StreamEphemeralChat for application/json ContentType.
+type StreamEphemeralChatJSONRequestBody = EphemeralChatRequest
 
 // CreateOrReuseHelperFromConversationJSONRequestBody defines body for CreateOrReuseHelperFromConversation for application/json ContentType.
 type CreateOrReuseHelperFromConversationJSONRequestBody = HelperFromConversationRequest

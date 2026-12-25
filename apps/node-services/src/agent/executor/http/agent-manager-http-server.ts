@@ -71,6 +71,7 @@ import {
   type ModelCall,
   type ModelCallErrorKind,
 } from "../../../runtime-model-call.js";
+import { ephemeralChat } from "../../../ephemeral-chat-lingerx.js";
 import { answerModelCall, readModelCallRequest } from "./model-call-http.js";
 import {
   registerVoiceLiveLlmRoute,
@@ -428,7 +429,15 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   admission?: { isDraining(): boolean; enter(): () => void },
   proactiveEvents?: ProactiveEventJudgePort,
   modelCall?: ModelCall,
-  computerTools?: Pick<RunnerGateway, "callComputerTool" | "callHerdrCore">,
+  computerTools?: Pick<
+    RunnerGateway,
+    | "callComputerTool"
+    | "callHerdrCore"
+    | "invokeModel"
+    | "runtimeModels"
+    | "supportsModelInvokeModel"
+    | "supportsModelInvoke"
+  >,
   memoryTidy?: AgentMemoryTidyPort,
 ): Hono => {
   const app = new Hono();
@@ -927,6 +936,16 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     return writeJson(context, 200, { status: status ?? "unavailable" });
   });
   app.all(compactPath, (context) => methodNotAllowed(context, "POST"));
+  app.post("/v1/ephemeral-chat", async (context) => {
+    const input = await readJsonBody(context, 512 * 1024);
+    return ephemeralChat(
+      computerTools,
+      input,
+      context.req.raw.signal,
+      (status, code) =>
+        writeProtocolError(context, status, code, "Temporary chat unavailable"),
+    );
+  });
   const memoryTidyPath = "/v1/agents/:agentId/memory:tidy";
   app.post(memoryTidyPath, async (context: Context) => {
     const agentId = pathId(context, "agentId");
