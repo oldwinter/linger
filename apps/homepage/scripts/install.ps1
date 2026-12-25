@@ -26,13 +26,8 @@
 
     function Test-LoopbackHttp {
         param([string]$UrlText)
-        try {
-            $u = [System.Uri]$UrlText
-            if ($u.Scheme -ne 'http') { return $false }
-            return ($u.Host -eq '127.0.0.1' -or $u.Host -eq 'localhost')
-        } catch {
-            return $false
-        }
+        if ([string]::IsNullOrEmpty($UrlText)) { return $false }
+        return ($UrlText -cmatch '\Ahttp://(127\.0\.0\.1|localhost)(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._:/-]*)?\z')
     }
 
     function Assert-SafeUrl {
@@ -41,15 +36,27 @@
             [bool]$AllowLoopback,
             [string]$Label
         )
-        if ([string]::IsNullOrWhiteSpace($UrlText)) {
+        if ([string]::IsNullOrEmpty($UrlText)) {
             throw ($Label + " is empty.")
+        }
+        # Strict whole-string whitelist anchored with \A...\z (never $, which matches trailing \n in .NET).
+        $matchesHttps = ($UrlText -cmatch '\Ahttps://[A-Za-z0-9._:/-]+\z')
+        $matchesLoopback = ($AllowLoopback -and (Test-LoopbackHttp -UrlText $UrlText))
+        if (-not $matchesHttps -and -not $matchesLoopback) {
+            if (-not $UrlText.StartsWith('https://')) {
+                throw ($Label + " must use https:// (got: " + $UrlText + ").")
+            }
+            throw ("Invalid " + $Label + " (control bytes or unsafe characters rejected): " + $UrlText)
+        }
+        if ($UrlText.Contains('..')) {
+            throw ("Invalid " + $Label + " (path traversal rejected): " + $UrlText)
         }
         $uri = $null
         if (-not [System.Uri]::TryCreate($UrlText, [System.UriKind]::Absolute, [ref]$uri)) {
             throw ("Invalid " + $Label + ": " + $UrlText)
         }
-        if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
-            throw ($Label + " must not contain embedded credentials.")
+        if ([string]::IsNullOrEmpty($uri.Host) -or -not [string]::IsNullOrEmpty($uri.UserInfo)) {
+            throw ($Label + " must have a valid host without embedded credentials.")
         }
         if ($uri.Scheme -eq 'https') {
             return $uri
@@ -191,31 +198,29 @@ public static extern IntPtr SendMessageTimeoutW(
         throw ("Unsupported Windows architecture '" + $arch + "'. LingerX Desktop currently supports Windows x64 (AMD64).")
     }
 
-    # 2. Resolve and validate environment overrides.
-    $releasesUrl = if ([string]::IsNullOrWhiteSpace($env:LINGERX_RELEASES_URL)) {
+    # 2. Resolve and validate environment overrides (validate raw values before trimming trailing slashes).
+    $rawReleasesUrl = if ([string]::IsNullOrEmpty($env:LINGERX_RELEASES_URL)) {
         'https://lingerx.oldwinter.top'
     } else {
-        $env:LINGERX_RELEASES_URL.Trim().TrimEnd('/')
+        $env:LINGERX_RELEASES_URL
     }
-    $allowLoopback = Test-LoopbackHttp -UrlText $releasesUrl
-    [void](Assert-SafeUrl -UrlText $releasesUrl -AllowLoopback $allowLoopback -Label 'LINGERX_RELEASES_URL')
+    $allowLoopback = Test-LoopbackHttp -UrlText $rawReleasesUrl
+    [void](Assert-SafeUrl -UrlText $rawReleasesUrl -AllowLoopback $allowLoopback -Label 'LINGERX_RELEASES_URL')
+    $releasesUrl = $rawReleasesUrl.TrimEnd('/')
 
-    $mirrorUrl = if ([string]::IsNullOrWhiteSpace($env:LINGERX_MIRROR_URL)) {
-        ''
-    } else {
-        $env:LINGERX_MIRROR_URL.Trim().TrimEnd('/')
-    }
-    if (-not [string]::IsNullOrEmpty($mirrorUrl)) {
-        [void](Assert-SafeUrl -UrlText $mirrorUrl -AllowLoopback $false -Label 'LINGERX_MIRROR_URL')
+    $mirrorUrl = ''
+    if (-not [string]::IsNullOrEmpty($env:LINGERX_MIRROR_URL)) {
+        [void](Assert-SafeUrl -UrlText $env:LINGERX_MIRROR_URL -AllowLoopback $false -Label 'LINGERX_MIRROR_URL')
+        $mirrorUrl = $env:LINGERX_MIRROR_URL.TrimEnd('/')
     }
 
     $metadataUrl = $releasesUrl + '/latest.json'
-    if (-not [string]::IsNullOrWhiteSpace($env:LINGERX_VERSION)) {
-        $cleanVer = $env:LINGERX_VERSION.Trim()
+    if (-not [string]::IsNullOrEmpty($env:LINGERX_VERSION)) {
+        $cleanVer = $env:LINGERX_VERSION
         if ($cleanVer.StartsWith('v')) {
             $cleanVer = $cleanVer.Substring(1)
         }
-        if ($cleanVer -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $cleanVer.Contains('..')) {
+        if ($cleanVer -cnotmatch '\A\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?\z' -or $cleanVer.Contains('..')) {
             throw ("Invalid LINGERX_VERSION (expected semver like 0.13.0 or v0.13.0): " + $env:LINGERX_VERSION)
         }
         $metadataUrl = $releasesUrl + '/latest.json?version=v' + $cleanVer
@@ -253,19 +258,18 @@ public static extern IntPtr SendMessageTimeoutW(
 
         $meta = Get-Content -LiteralPath $metadataFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $version = [string]$meta.version
-        if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+        if ($version -cnotmatch '\A\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?\z') {
             throw ("Release metadata returned invalid version: " + $version)
         }
-        $targetObj = $meta.targets.'windows-x86_64'
-        if ($null -eq $targetObj) {
-            throw "Release metadata does not include target windows-x86_64."
+        $assetUrl = [string]$meta.windows_x86_64_url
+        if ([string]::IsNullOrEmpty($assetUrl)) {
+            throw "Release metadata does not include windows_x86_64_url."
         }
-        $assetUrl = [string]$targetObj.url
-        $expectedSha = ([string]$targetObj.sha256).Trim().ToLowerInvariant()
-        $assetSize = $targetObj.size
+        $expectedSha = ([string]$meta.windows_x86_64_sha256).ToLowerInvariant()
+        $assetSize = $meta.windows_x86_64_size
 
         [void](Assert-SafeUrl -UrlText $assetUrl -AllowLoopback $allowLoopback -Label 'asset URL')
-        if ($expectedSha -notmatch '^[0-9a-f]{64}$') {
+        if ($expectedSha -cnotmatch '\A[0-9a-f]{64}\z') {
             throw "Release metadata is missing a valid SHA-256 digest for windows-x86_64."
         }
 

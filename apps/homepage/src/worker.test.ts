@@ -255,18 +255,33 @@ describe("manifest verification & flat latest.json", () => {
 
     expect(snapshot.version).toBe("0.13.0");
     expect(snapshot.publicKeySha256).toBe(await computePublicKeyFingerprint());
-    expect(snapshot.latest.targets["macos-aarch64"].sha256).toBe(
+    expect(snapshot.latest.macos_aarch64_sha256).toBe(
       "dfc17832726863dbb7a94f5c5a0a74a92243e5653b150bd805f849a83584b653",
     );
-    expect(snapshot.latest.direct["macos-dmg"]?.sha256).toBe(
+    expect(snapshot.latest.direct_macos_dmg_sha256).toBe(
       "4f8b1918e347e77fc903f5f1801327ef335d9b0f624e0c17e6ff1ec6595762ce",
     );
-    expect(snapshot.latest.direct["android-apk"]?.sha256).toBe(
+    expect(snapshot.latest.direct_android_apk_sha256).toBe(
       "70ebdf94da4ba3622d03e41af97d7ef6868a08885f837f46b28825f4096ed1e4",
     );
+    expect(snapshot.latest.direct_windows_setup_size).toBe(437971464);
+
+    // Confirm single-byte tampering of the real v0.13.0 manifest fails closed.
+    const tamperedBytes = new TextEncoder().encode(prodManifest);
+    tamperedBytes[tamperedBytes.length - 4] =
+      tamperedBytes[tamperedBytes.length - 4]! ^ 0x01;
+    await expect(
+      verifyAndBuildReleaseSnapshot({
+        tag: "v0.13.0",
+        manifestBytes: tamperedBytes,
+        signatureText: prodSig,
+        sha256SumsText: prodSums,
+        publicKeyInput: DEFAULT_PUBLIC_KEY_SPKI_BASE64,
+      }),
+    ).rejects.toThrow(/signature/i);
   });
 
-  it("formats /latest.json flat so pure POSIX sh sed/tr parses every target without jq", async () => {
+  it("formats /latest.json as a strictly single-level flat object parsed by pure POSIX sh sed/tr without jq", async () => {
     const fixture = await createSignedFixture("0.14.0");
     const snapshot = await verifyAndBuildReleaseSnapshot({
       tag: fixture.tag,
@@ -277,38 +292,54 @@ describe("manifest verification & flat latest.json", () => {
     });
 
     const jsonText = formatFlatLatestJson(snapshot.latest);
-    // Run real POSIX sh + sed/tr extraction identically to install.sh.
-    const parsedOut = execFileSync(
-      "sh",
-      [
-        "-eu",
-        "-c",
-        `
-        flat="$(tr -d '\\r\\n')"
-        ver="$(printf '%s' "$flat" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
-        for t in macos-aarch64 linux-x86_64 windows-x86_64; do
-          blk="$(printf '%s' "$flat" | sed -n 's/.*"'"$t"'"[[:space:]]*:[[:space:]]*{\\([^}]*\\)}.*/\\1/p')"
-          u="$(printf '%s' "$blk" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
-          s="$(printf '%s' "$blk" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
-          sz="$(printf '%s' "$blk" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p')"
-          printf '%s|%s|%s|%s|%s\\n' "$ver" "$t" "$u" "$s" "$sz"
-        done
-      `,
-      ],
-      { input: jsonText, encoding: "utf8" },
-    );
+    const parsedPayload = JSON.parse(jsonText) as Record<string, unknown>;
+    expect(
+      parsedPayload !== null &&
+        typeof parsedPayload === "object" &&
+        !Array.isArray(parsedPayload),
+    ).toBe(true);
+    expect(
+      Object.values(parsedPayload).every(
+        (v) => v === null || typeof v !== "object",
+      ),
+    ).toBe(true);
 
-    const lines = parsedOut.trim().split("\n");
-    expect(lines).toHaveLength(3);
-    expect(lines[0]).toBe(
-      `0.14.0|macos-aarch64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-macos-arm64.app.tar.gz|${"a".repeat(64)}|367682534`,
-    );
-    expect(lines[1]).toBe(
-      `0.14.0|linux-x86_64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-linux-x64.tar.gz|${"b".repeat(64)}|320662633`,
-    );
-    expect(lines[2]).toBe(
-      `0.14.0|windows-x86_64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-windows-x64-portable.zip|${"d".repeat(64)}|550683265`,
-    );
+    const compactJson = `${JSON.stringify(parsedPayload)}\n`;
+    const posixScript = `
+      json_get_string() {
+        printf '%s\\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p'
+      }
+      json_get_number() {
+        printf '%s\\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\)[[:space:]]*[,}].*/\\1/p'
+      }
+      flat="$(tr -d '\\r\\n')"
+      ver="$(json_get_string "$flat" "version")"
+      for t in macos_aarch64 linux_x86_64 windows_x86_64; do
+        u="$(json_get_string "$flat" "\${t}_url")"
+        s="$(json_get_string "$flat" "\${t}_sha256")"
+        sz="$(json_get_number "$flat" "\${t}_size")"
+        printf '%s|%s|%s|%s|%s\\n' "$ver" "$t" "$u" "$s" "$sz"
+      done
+    `;
+
+    // Verify both multi-line formatted and single-line compact flat JSON.
+    for (const candidate of [jsonText, compactJson]) {
+      const parsedOut = execFileSync("sh", ["-eu", "-c", posixScript], {
+        input: candidate,
+        encoding: "utf8",
+      });
+      const lines = parsedOut.trim().split("\n");
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toBe(
+        `0.14.0|macos_aarch64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-macos-arm64.app.tar.gz|${"a".repeat(64)}|367682534`,
+      );
+      expect(lines[1]).toBe(
+        `0.14.0|linux_x86_64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-linux-x64.tar.gz|${"b".repeat(64)}|320662633`,
+      );
+      expect(lines[2]).toBe(
+        `0.14.0|windows_x86_64|https://github.com/oldwinter/linger/releases/download/v0.14.0/LingerX-0.14.0-windows-x64-portable.zip|${"d".repeat(64)}|550683265`,
+      );
+    }
   });
 
   it("validates release tags and GitHub redirect Location headers strictly", () => {
@@ -409,16 +440,22 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     const firstCalls = mock.getCalls();
     expect(firstCalls).toBe(4); // 1 redirect + 3 metadata files
 
-    const json = (await first.json()) as {
-      version: string;
-      tag: string;
-      targets: Record<string, { url: string; sha256: string; size: number }>;
-    };
+    const json = (await first.json()) as Record<string, unknown>;
+    expect(
+      json !== null && typeof json === "object" && !Array.isArray(json),
+    ).toBe(true);
+    expect(
+      Object.values(json).every((v) => v === null || typeof v !== "object"),
+    ).toBe(true);
     expect(json.version).toBe("0.14.2");
     expect(json.tag).toBe("v0.14.2");
-    expect(json.targets["windows-x86_64"]?.url).toContain(
+    expect(json.windows_x86_64_url).toContain(
       "LingerX-0.14.2-windows-x64-portable.zip",
     );
+    expect(json.direct_macos_dmg_url).toContain(
+      "LingerX-0.14.2-macos-arm64.dmg",
+    );
+    expect(json.direct_windows_setup_size).toBe(437971464);
 
     // Subsequent calls within 5-minute TTL must serve from cache with zero upstream calls.
     clockMs += 120_000;
@@ -427,6 +464,12 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     );
     expect(aliasRes.status).toBe(200);
     expect(aliasRes.headers.get("X-LingerX-Cache")).toBe("hit");
+    const aliasJson = (await aliasRes.json()) as Record<string, unknown>;
+    expect(
+      Object.values(aliasJson).every(
+        (v) => v === null || typeof v !== "object",
+      ),
+    ).toBe(true);
 
     const manifestRes = await worker.fetch(
       new Request("https://lingerx.oldwinter.top/manifest.json"),
@@ -545,10 +588,10 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(fallbackRes.status).toBe(200);
     expect(fallbackRes.headers.get("X-LingerX-Cache")).toBe("stale-verified");
     const fallbackBody = (await fallbackRes.json()) as {
-      targets: { "macos-aarch64": { size: number } };
+      macos_aarch64_size: number;
     };
     // Must serve the previously verified size, NEVER the tampered 999999999.
-    expect(fallbackBody.targets["macos-aarch64"].size).toBe(367682534);
+    expect(fallbackBody.macos_aarch64_size).toBe(367682534);
   });
 
   it("redirects /download/<target> with 302 and blocks version path-injection with 400", async () => {
@@ -749,6 +792,10 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(ps1).toContain("LINGERX_MIRROR_URL");
     expect(ps1).toContain("LINGERX_VERSION");
     expect(ps1).toContain("LINGERX_INSTALL_DIR");
+    expect(ps1).toContain("\\Ahttps://[A-Za-z0-9._:/-]+\\z");
+    expect(ps1).toContain("windows_x86_64_url");
+    expect(ps1).toContain("windows_x86_64_sha256");
+    expect(ps1).toContain("windows_x86_64_size");
     expect(ps1).toContain("LingerX.lnk");
     expect(ps1).toContain(
       "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LingerX",

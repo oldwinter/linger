@@ -621,30 +621,50 @@
           fpEl.textContent = data.public_key_sha256;
         }
 
-        var targets = data.targets || {};
-        var direct = data.direct || {};
         var midDot = " \u00b7 ";
 
-        function setMeta(id, prefix, entry) {
+        function setMeta(id, prefix, urlValue, sizeValue) {
           var el = document.getElementById(id);
-          if (!el || !entry) return;
-          var sizeStr = formatBytes(entry.size);
+          if (!el || typeof urlValue !== "string" || !urlValue) return;
+          var sizeStr = formatBytes(sizeValue);
           el.textContent = sizeStr ? prefix + midDot + sizeStr : prefix;
         }
 
         setMeta(
           "meta-macos-dmg",
           state.tag + midDot + "DMG",
-          direct["macos-dmg"],
+          data.direct_macos_dmg_url,
+          data.direct_macos_dmg_size,
         );
-        setMeta("meta-macos-tar", "install.sh", targets["macos-aarch64"]);
-        setMeta("meta-win-setup", "NSIS", direct["windows-setup"]);
-        setMeta("meta-win-portable", "No UAC", targets["windows-x86_64"]);
-        setMeta("meta-linux-tar", "x86_64", targets["linux-x86_64"]);
+        setMeta(
+          "meta-macos-tar",
+          "install.sh",
+          data.macos_aarch64_url,
+          data.macos_aarch64_size,
+        );
+        setMeta(
+          "meta-win-setup",
+          "NSIS",
+          data.direct_windows_setup_url,
+          data.direct_windows_setup_size,
+        );
+        setMeta(
+          "meta-win-portable",
+          "No UAC",
+          data.windows_x86_64_url,
+          data.windows_x86_64_size,
+        );
+        setMeta(
+          "meta-linux-tar",
+          "x86_64",
+          data.linux_x86_64_url,
+          data.linux_x86_64_size,
+        );
         setMeta(
           "meta-android-apk",
           state.tag + midDot + "arm64",
-          direct["android-apk"],
+          data.direct_android_apk_url,
+          data.direct_android_apk_size,
         );
       })
       .catch(function () {

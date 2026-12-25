@@ -48,6 +48,10 @@ for token in \
   'System.Security.Cryptography.SHA256' \
   'LINGERX_DRY_RUN' \
   'PROCESSOR_ARCHITEW6432' \
+  '\Ahttps://[A-Za-z0-9._:/-]+\z' \
+  'windows_x86_64_url' \
+  'windows_x86_64_sha256' \
+  'windows_x86_64_size' \
   'LingerX.lnk' \
   'Uninstall\LingerX'; do
   grep -Fq "$token" "$INSTALL_PS1" || fail "install.ps1 missing required token: $token"
@@ -60,7 +64,7 @@ pass "install.ps1 structural & safety checks"
 # 3. Build isolated mock release archives and launch ephemeral local HTTP server
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingerx-install-test.XXXXXX")"
 WWW_DIR="${WORK_DIR}/www"
-mkdir -p "${WWW_DIR}/files" "${WWW_DIR}/bad-hash" "${WWW_DIR}/traversal" "${WWW_DIR}/upgrade"
+mkdir -p "${WWW_DIR}/files" "${WWW_DIR}/bad-hash" "${WWW_DIR}/traversal" "${WWW_DIR}/upgrade" "${WWW_DIR}/minified"
 
 # Build mock macOS .app.tar.gz (v0.13.0 and v0.13.1)
 build_mac_tarball() {
@@ -178,16 +182,41 @@ write_latest_json() {
   "version": "${ver}",
   "tag": "v${ver}",
   "release_url": "https://github.com/oldwinter/linger/releases/tag/v${ver}",
-  "targets": {
-    "macos-aarch64": {"file": "LingerX-${ver}-macos-arm64.app.tar.gz", "url": "${mac_url}", "sha256": "${mac_sha}", "size": ${mac_sz}},
-    "linux-x86_64": {"file": "LingerX-${ver}-linux-x64.tar.gz", "url": "${lin_url}", "sha256": "${lin_sha}", "size": ${lin_sz}},
-    "windows-x86_64": {"file": "LingerX-${ver}-windows-x64-portable.zip", "url": "${BASE_URL}/files/unused.zip", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 123}
-  }
+  "public_key_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "macos_aarch64_file": "LingerX-${ver}-macos-arm64.app.tar.gz",
+  "macos_aarch64_url": "${mac_url}",
+  "macos_aarch64_sha256": "${mac_sha}",
+  "macos_aarch64_size": ${mac_sz},
+  "linux_x86_64_file": "LingerX-${ver}-linux-x64.tar.gz",
+  "linux_x86_64_url": "${lin_url}",
+  "linux_x86_64_sha256": "${lin_sha}",
+  "linux_x86_64_size": ${lin_sz},
+  "windows_x86_64_file": "LingerX-${ver}-windows-x64-portable.zip",
+  "windows_x86_64_url": "${BASE_URL}/files/unused.zip",
+  "windows_x86_64_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "windows_x86_64_size": 123
 }
 EOF
 }
 
+write_minified_latest_json() {
+  out_json="$1"
+  ver="$2"
+  mac_url="$3"
+  mac_sha="$4"
+  mac_sz="$5"
+  lin_url="$6"
+  lin_sha="$7"
+  lin_sz="$8"
+  printf '{"version":"%s","tag":"v%s","release_url":"https://github.com/oldwinter/linger/releases/tag/v%s","public_key_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","macos_aarch64_file":"LingerX-%s-macos-arm64.app.tar.gz","macos_aarch64_url":"%s","macos_aarch64_sha256":"%s","macos_aarch64_size":%s,"linux_x86_64_file":"LingerX-%s-linux-x64.tar.gz","linux_x86_64_url":"%s","linux_x86_64_sha256":"%s","linux_x86_64_size":%s,"windows_x86_64_file":"LingerX-%s-windows-x64-portable.zip","windows_x86_64_url":"%s/files/unused.zip","windows_x86_64_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","windows_x86_64_size":123}\n' \
+    "$ver" "$ver" "$ver" "$ver" "$mac_url" "$mac_sha" "$mac_sz" "$ver" "$lin_url" "$lin_sha" "$lin_sz" "$ver" "$BASE_URL" >"$out_json"
+}
+
 write_latest_json "${WWW_DIR}/latest.json" "0.13.0" \
+  "${BASE_URL}/files/LingerX-0.13.0-macos-arm64.app.tar.gz" "$MAC_V1_SHA" "$MAC_V1_SIZE" \
+  "${BASE_URL}/files/LingerX-0.13.0-linux-x64.tar.gz" "$LINUX_V1_SHA" "$LINUX_V1_SIZE"
+
+write_minified_latest_json "${WWW_DIR}/minified/latest.json" "0.13.0" \
   "${BASE_URL}/files/LingerX-0.13.0-macos-arm64.app.tar.gz" "$MAC_V1_SHA" "$MAC_V1_SIZE" \
   "${BASE_URL}/files/LingerX-0.13.0-linux-x64.tar.gz" "$LINUX_V1_SHA" "$LINUX_V1_SIZE"
 
@@ -207,14 +236,19 @@ TEST_HOME="${WORK_DIR}/home"
 mkdir -p "${TEST_HOME}/.lingerx"
 printf 'keep-this-user-data-untouched\n' >"${TEST_HOME}/.lingerx/user-memory.md"
 
-# 4. Dry-run test: prints full plan, writes nothing to target dir
+# 4. Dry-run test: prints full plan, writes nothing to target dir (multi-line & minified flat JSON)
 DRY_TARGET="${WORK_DIR}/dry-target"
 DRY_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
 printf '%s\n' "$DRY_OUT" | grep -q 'dry run' || fail "Dry run did not announce dry run mode"
 printf '%s\n' "$DRY_OUT" | grep -q 'v0.13.0' || fail "Dry run missing version"
 printf '%s\n' "$DRY_OUT" | grep -q 'SHA-256:' || fail "Dry run missing SHA-256"
 [ ! -e "$DRY_TARGET" ] || fail "Dry run must not create install target"
-pass "dry-run prints transparent plan and writes nothing"
+
+MIN_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="${BASE_URL}/minified" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
+printf '%s\n' "$MIN_OUT" | grep -q 'v0.13.0' || fail "Minified flat latest.json dry run missing version"
+printf '%s\n' "$MIN_OUT" | grep -q 'SHA-256:' || fail "Minified flat latest.json dry run missing SHA-256"
+[ ! -e "$DRY_TARGET" ] || fail "Minified dry run must not create install target"
+pass "dry-run parses both multi-line and single-line flat latest.json and writes nothing"
 
 # 5. Tampered SHA-256 fail-closed rejection
 BAD_TARGET="${WORK_DIR}/bad-hash-target"
@@ -226,21 +260,95 @@ grep -q 'SHA-256 verification failed' "$BAD_ERR" || fail "Expected SHA-256 misma
 [ ! -e "$BAD_TARGET" ] || fail "Failed SHA-256 must not create install target"
 pass "tampered SHA-256 rejected fail-closed"
 
-# 6. Non-HTTPS LINGERX_MIRROR_URL fail-closed rejection & valid HTTPS mirror host reporting
+# 6. Strict LINGERX_MIRROR_URL & LINGERX_RELEASES_URL fail-closed validation
+assert_mirror_rejected() {
+  label="$1"
+  bad_mirror="$2"
+  err_file="${WORK_DIR}/mirror-bad.err"
+  if HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_MIRROR_URL="$bad_mirror" LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >/dev/null 2>"$err_file"; then
+    fail "LINGERX_MIRROR_URL unexpectedly accepted (${label})"
+  fi
+}
+
+assert_releases_rejected() {
+  label="$1"
+  bad_releases="$2"
+  err_file="${WORK_DIR}/releases-bad.err"
+  if HOME="$TEST_HOME" LINGERX_RELEASES_URL="$bad_releases" LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >/dev/null 2>"$err_file"; then
+    fail "LINGERX_RELEASES_URL unexpectedly accepted (${label})"
+  fi
+}
+
 MIRROR_ERR="${WORK_DIR}/mirror.err"
 if HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_MIRROR_URL="http://insecure.example.com" LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >/dev/null 2>"$MIRROR_ERR"; then
   fail "Insecure HTTP mirror unexpectedly succeeded"
 fi
 grep -q 'must use https://' "$MIRROR_ERR" || fail "Expected HTTPS-only mirror error"
 
+# Reject ASCII control bytes (CR, VT, FF, LF embedded/trailing, TAB) and whitespace
+CR_CHAR="$(printf '\r')"
+VT_CHAR="$(printf '\013')"
+FF_CHAR="$(printf '\014')"
+TAB_CHAR="$(printf '\t')"
+LF_URL="$(printf 'https://mirror.example.cn\nhttps://evil.example.com')"
+# Preserve trailing LF via python3 exec for exact env byte delivery (shell $() strips trailing LF)
+python3 - "$INSTALL_SH" "$TEST_HOME" "$BASE_URL" <<'PY' || fail "LINGERX_MIRROR_URL with trailing LF unexpectedly accepted"
+import os, subprocess, sys
+env = dict(os.environ, HOME=sys.argv[2], LINGERX_RELEASES_URL=sys.argv[3], LINGERX_MIRROR_URL="https://mirror.example.cn\n", LINGERX_DRY_RUN="1")
+rc = subprocess.call(["sh", sys.argv[1]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(0 if rc != 0 else 1)
+PY
+python3 - "$INSTALL_SH" "$TEST_HOME" "$BASE_URL" <<'PY' || fail "LINGERX_RELEASES_URL with trailing LF unexpectedly accepted"
+import os, subprocess, sys
+env = dict(os.environ, HOME=sys.argv[2], LINGERX_RELEASES_URL=sys.argv[3] + "\n", LINGERX_DRY_RUN="1")
+rc = subprocess.call(["sh", sys.argv[1]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(0 if rc != 0 else 1)
+PY
+
+assert_mirror_rejected "CR control byte" "https://mirror.example.cn${CR_CHAR}"
+assert_mirror_rejected "embedded CR" "https://mirror.example.cn/a${CR_CHAR}b"
+assert_mirror_rejected "VT control byte" "https://mirror.example.cn${VT_CHAR}"
+assert_mirror_rejected "FF control byte" "https://mirror.example.cn${FF_CHAR}"
+assert_mirror_rejected "embedded LF" "$LF_URL"
+assert_mirror_rejected "TAB control byte" "https://mirror.example.cn${TAB_CHAR}"
+assert_mirror_rejected "space character" "https://mirror.example.cn/my mirror"
+assert_mirror_rejected "semicolon" 'https://mirror.example.cn;id'
+assert_mirror_rejected "backticks" 'https://mirror.example.cn/`id`'
+assert_mirror_rejected "command substitution" 'https://mirror.example.cn/$(id)'
+assert_mirror_rejected "pipe" 'https://mirror.example.cn|cat'
+assert_mirror_rejected "ampersand" 'https://mirror.example.cn&id'
+assert_mirror_rejected "single quote" "https://mirror.example.cn/a'b"
+assert_mirror_rejected "double quote" 'https://mirror.example.cn/a"b'
+assert_mirror_rejected "backslash" 'https://mirror.example.cn\evil'
+assert_mirror_rejected "angle brackets" 'https://mirror.example.cn/<x>'
+assert_mirror_rejected "wildcard" 'https://mirror.example.cn/*'
+assert_mirror_rejected "query string" 'https://mirror.example.cn/?a=1'
+assert_mirror_rejected "brackets" 'https://mirror.example.cn/[a]'
+assert_mirror_rejected "braces" 'https://mirror.example.cn/{a}'
+assert_mirror_rejected "hash fragment" 'https://mirror.example.cn/#frag'
+assert_mirror_rejected "embedded userinfo" 'https://user:pass@mirror.example.cn'
+assert_mirror_rejected "ftp scheme" 'ftp://mirror.example.cn'
+assert_mirror_rejected "path traversal segment" 'https://mirror.example.cn/../evil'
+assert_mirror_rejected "trailing path traversal" 'https://mirror.example.cn/..'
+assert_mirror_rejected "empty host" 'https://'
+assert_mirror_rejected "slash-only host" 'https:///path'
+
+assert_releases_rejected "CR in releases URL" "${BASE_URL}${CR_CHAR}"
+assert_releases_rejected "VT in releases URL" "${BASE_URL}${VT_CHAR}"
+assert_releases_rejected "FF in releases URL" "${BASE_URL}${FF_CHAR}"
+assert_releases_rejected "semicolon in releases URL" "${BASE_URL};id"
+assert_releases_rejected "command substitution in releases URL" "${BASE_URL}/\$(id)"
+assert_releases_rejected "path traversal in releases URL" "${BASE_URL}/../evil"
+assert_releases_rejected "non-loopback HTTP releases URL" "http://example.com"
+
 mkdir -p "${WWW_DIR}/gh-mirror"
 write_latest_json "${WWW_DIR}/gh-mirror/latest.json" "0.13.0" \
   "https://github.com/oldwinter/linger/releases/download/v0.13.0/LingerX-0.13.0-macos-arm64.app.tar.gz" "$MAC_V1_SHA" "$MAC_V1_SIZE" \
   "https://github.com/oldwinter/linger/releases/download/v0.13.0/LingerX-0.13.0-linux-x64.tar.gz" "$LINUX_V1_SHA" "$LINUX_V1_SIZE"
-MIRROR_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="${BASE_URL}/gh-mirror" LINGERX_MIRROR_URL="https://mirror.example.cn" LINGERX_DRY_RUN=1 sh "$INSTALL_SH")"
-printf '%s\n' "$MIRROR_OUT" | grep -q 'mirror.example.cn' || fail "HTTPS mirror did not report mirror host"
-printf '%s\n' "$MIRROR_OUT" | grep -q 'https://mirror.example.cn/https://github.com/oldwinter/linger/releases/download/v0.13.0/' || fail "HTTPS mirror did not rewrite GitHub asset URL"
-pass "LINGERX_MIRROR_URL rejects non-HTTPS and rewrites GitHub URLs over HTTPS"
+MIRROR_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="${BASE_URL}/gh-mirror" LINGERX_MIRROR_URL="https://mirror.example.cn:8443/proxy/" LINGERX_DRY_RUN=1 sh "$INSTALL_SH")"
+printf '%s\n' "$MIRROR_OUT" | grep -q 'mirror.example.cn:8443' || fail "HTTPS mirror did not report mirror host"
+printf '%s\n' "$MIRROR_OUT" | grep -q 'https://mirror.example.cn:8443/proxy/https://github.com/oldwinter/linger/releases/download/v0.13.0/' || fail "HTTPS mirror did not rewrite GitHub asset URL"
+pass "LINGERX_MIRROR_URL & LINGERX_RELEASES_URL enforce strict whitelist fail-closed and rewrite valid HTTPS mirrors"
 
 # 7. Invalid LINGERX_VERSION rejected (anti-injection)
 VER_ERR="${WORK_DIR}/ver.err"

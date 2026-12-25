@@ -46,28 +46,35 @@ export interface ManifestV2 {
   packages: Record<string, ManifestPackageV2>;
 }
 
-export interface FlatArtifactEntry {
-  file: string;
-  url: string;
-  sha256: string;
-  size?: number;
-}
-
 export interface LatestReleasePayload {
   version: string;
   tag: string;
   release_url: string;
   public_key_sha256: string;
-  targets: {
-    "macos-aarch64": FlatArtifactEntry;
-    "linux-x86_64": FlatArtifactEntry;
-    "windows-x86_64": FlatArtifactEntry;
-  };
-  direct: {
-    "macos-dmg"?: FlatArtifactEntry;
-    "windows-setup"?: FlatArtifactEntry;
-    "android-apk"?: FlatArtifactEntry;
-  };
+  macos_aarch64_file: string;
+  macos_aarch64_url: string;
+  macos_aarch64_sha256: string;
+  macos_aarch64_size: number;
+  linux_x86_64_file: string;
+  linux_x86_64_url: string;
+  linux_x86_64_sha256: string;
+  linux_x86_64_size: number;
+  windows_x86_64_file: string;
+  windows_x86_64_url: string;
+  windows_x86_64_sha256: string;
+  windows_x86_64_size: number;
+  direct_macos_dmg_file?: string;
+  direct_macos_dmg_url?: string;
+  direct_macos_dmg_sha256?: string;
+  direct_macos_dmg_size?: number;
+  direct_windows_setup_file?: string;
+  direct_windows_setup_url?: string;
+  direct_windows_setup_sha256?: string;
+  direct_windows_setup_size?: number;
+  direct_android_apk_file?: string;
+  direct_android_apk_url?: string;
+  direct_android_apk_sha256?: string;
+  direct_android_apk_size?: number;
 }
 
 export interface VerifiedReleaseSnapshot {
@@ -475,41 +482,21 @@ export function buildGitHubAssetUrl(
 }
 
 export function formatFlatLatestJson(payload: LatestReleasePayload): string {
-  // Emit each target and direct entry as a single-line JSON object so POSIX
-  // `sh` installers can parse fields cleanly using `sed`/`tr` without `jq`,
-  // while remaining standard RFC 8259 JSON for browsers and PowerShell.
-  const targetLines = (
-    Object.entries(payload.targets) as Array<[string, FlatArtifactEntry]>
-  ).map(
-    ([key, value]) => `    ${JSON.stringify(key)}: ${JSON.stringify(value)}`,
-  );
-
-  const directEntries = (
-    Object.entries(payload.direct) as Array<
-      [string, FlatArtifactEntry | undefined]
-    >
-  ).filter(
-    (pair): pair is [string, FlatArtifactEntry] => pair[1] !== undefined,
-  );
-  const directLines = directEntries.map(
-    ([key, value]) => `    ${JSON.stringify(key)}: ${JSON.stringify(value)}`,
-  );
-
-  return [
-    "{",
-    `  "version": ${JSON.stringify(payload.version)},`,
-    `  "tag": ${JSON.stringify(payload.tag)},`,
-    `  "release_url": ${JSON.stringify(payload.release_url)},`,
-    `  "public_key_sha256": ${JSON.stringify(payload.public_key_sha256)},`,
-    '  "targets": {',
-    targetLines.join(",\n"),
-    "  },",
-    '  "direct": {',
-    directLines.join(",\n"),
-    "  }",
-    "}",
-    "",
-  ].join("\n");
+  // Emit a strictly single-level JSON object (primitive scalars only, zero
+  // nested objects or arrays) so POSIX `sh` installers can parse fields cleanly
+  // with `sed`/`tr` without `jq`, while staying standard RFC 8259 JSON.
+  const flat: Record<string, string | number | boolean | null> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (value === undefined) continue;
+    if (value !== null && typeof value === "object") {
+      throw new ManifestVerificationError(
+        "nested_latest_json",
+        `Flat /latest.json key "${key}" must be a primitive scalar`,
+      );
+    }
+    flat[key] = value as string | number | boolean | null;
+  }
+  return `${JSON.stringify(flat, null, 2)}\n`;
 }
 
 export async function verifyAndBuildReleaseSnapshot(params: {
@@ -579,57 +566,57 @@ export async function verifyAndBuildReleaseSnapshot(params: {
   const dmgSha = sums.get(dmgFile);
   const apkSha = sums.get(apkFile);
 
-  const direct: LatestReleasePayload["direct"] = {};
-  if (dmgSha) {
-    direct["macos-dmg"] = {
-      file: dmgFile,
-      url: buildGitHubAssetUrl(repo, params.tag, dmgFile),
-      sha256: dmgSha,
-    };
-  }
-  if (winSetupPkg) {
-    direct["windows-setup"] = {
-      file: winSetupPkg.file,
-      url: buildGitHubAssetUrl(repo, params.tag, winSetupPkg.file),
-      sha256: winSetupPkg.sha256,
-      size: winSetupPkg.size,
-    };
-  }
-  if (apkSha) {
-    direct["android-apk"] = {
-      file: apkFile,
-      url: buildGitHubAssetUrl(repo, params.tag, apkFile),
-      sha256: apkSha,
-    };
-  }
-
   const latest: LatestReleasePayload = {
     version: manifest.version,
     tag: params.tag,
     release_url: `https://github.com/${repo}/releases/tag/${params.tag}`,
     public_key_sha256: publicKeySha256,
-    targets: {
-      "macos-aarch64": {
-        file: macosPkg.file,
-        url: buildGitHubAssetUrl(repo, params.tag, macosPkg.file),
-        sha256: macosPkg.sha256,
-        size: macosPkg.size,
-      },
-      "linux-x86_64": {
-        file: linuxPkg.file,
-        url: buildGitHubAssetUrl(repo, params.tag, linuxPkg.file),
-        sha256: linuxPkg.sha256,
-        size: linuxPkg.size,
-      },
-      "windows-x86_64": {
-        file: winArchivePkg.file,
-        url: buildGitHubAssetUrl(repo, params.tag, winArchivePkg.file),
-        sha256: winArchivePkg.sha256,
-        size: winArchivePkg.size,
-      },
-    },
-    direct,
+    macos_aarch64_file: macosPkg.file,
+    macos_aarch64_url: buildGitHubAssetUrl(repo, params.tag, macosPkg.file),
+    macos_aarch64_sha256: macosPkg.sha256,
+    macos_aarch64_size: macosPkg.size,
+    linux_x86_64_file: linuxPkg.file,
+    linux_x86_64_url: buildGitHubAssetUrl(repo, params.tag, linuxPkg.file),
+    linux_x86_64_sha256: linuxPkg.sha256,
+    linux_x86_64_size: linuxPkg.size,
+    windows_x86_64_file: winArchivePkg.file,
+    windows_x86_64_url: buildGitHubAssetUrl(
+      repo,
+      params.tag,
+      winArchivePkg.file,
+    ),
+    windows_x86_64_sha256: winArchivePkg.sha256,
+    windows_x86_64_size: winArchivePkg.size,
   };
+
+  if (dmgSha) {
+    latest.direct_macos_dmg_file = dmgFile;
+    latest.direct_macos_dmg_url = buildGitHubAssetUrl(
+      repo,
+      params.tag,
+      dmgFile,
+    );
+    latest.direct_macos_dmg_sha256 = dmgSha;
+  }
+  if (winSetupPkg) {
+    latest.direct_windows_setup_file = winSetupPkg.file;
+    latest.direct_windows_setup_url = buildGitHubAssetUrl(
+      repo,
+      params.tag,
+      winSetupPkg.file,
+    );
+    latest.direct_windows_setup_sha256 = winSetupPkg.sha256;
+    latest.direct_windows_setup_size = winSetupPkg.size;
+  }
+  if (apkSha) {
+    latest.direct_android_apk_file = apkFile;
+    latest.direct_android_apk_url = buildGitHubAssetUrl(
+      repo,
+      params.tag,
+      apkFile,
+    );
+    latest.direct_android_apk_sha256 = apkSha;
+  }
 
   return {
     tag: params.tag,

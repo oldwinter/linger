@@ -80,21 +80,60 @@ is_loopback_http() {
 }
 
 validate_url_chars() {
-  case "$1" in
-    *" "* | *"	"* | *"'"* | *'"'* | *"
-"*)
+  url_val="$1"
+  [ -n "$url_val" ] || return 1
+
+  # Strict fail-closed whitelist: only [A-Za-z0-9._:/-] is permitted.
+  # Blocks every ASCII control byte (CR, LF, TAB, VT, FF, etc.), whitespace,
+  # embedded credentials (@), and shell/URL metacharacters. The trailing
+  # sentinel keeps command substitution from stripping trailing LF bytes.
+  disallowed="$(printf '%s' "$url_val" | LC_ALL=C tr -d 'A-Za-z0-9._:/-'; printf 'x')"
+  [ "$disallowed" = "x" ] || return 1
+
+  no_scheme="${url_val#*://}"
+  case "$no_scheme" in
+    "" | /* | *..*)
       return 1
       ;;
   esac
-  # Reject embedded userinfo (@ before first path slash after scheme://).
-  no_scheme="${1#*://}"
+
   authority="${no_scheme%%/*}"
   case "$authority" in
-    "" | *"@"*)
+    *:*)
+      host="${authority%%:*}"
+      port="${authority#*:}"
+      case "$port" in
+        "" | 0* | *[!0-9]* | ??????*)
+          return 1
+          ;;
+      esac
+      if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        return 1
+      fi
+      ;;
+    *)
+      host="$authority"
+      ;;
+  esac
+
+  case "$host" in
+    "" | .* | *. | -* | *- | *_* | *:*)
       return 1
       ;;
   esac
+
   return 0
+}
+
+strip_trailing_slashes() {
+  s="$1"
+  while :; do
+    case "$s" in
+      */) s="${s%/}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$s"
 }
 
 extract_url_host() {
@@ -103,8 +142,7 @@ extract_url_host() {
   printf '%s' "$authority"
 }
 
-# Validate LINGERX_RELEASES_URL (HTTPS required; loopback HTTP allowed for local tests).
-RELEASES_URL="$(printf '%s' "$RELEASES_URL" | sed 's:/*$::')"
+# Validate LINGERX_RELEASES_URL before normalizing (HTTPS required; loopback HTTP allowed for local tests).
 ALLOW_LOOPBACK_HTTP=0
 case "$RELEASES_URL" in
   https://*)
@@ -121,25 +159,27 @@ case "$RELEASES_URL" in
     die "LINGERX_RELEASES_URL must start with https:// (got: $RELEASES_URL)"
     ;;
 esac
+RELEASES_URL="$(strip_trailing_slashes "$RELEASES_URL")"
 
-# Validate optional LINGERX_MIRROR_URL (strictly https:// only; fail-closed).
+# Validate optional LINGERX_MIRROR_URL before normalizing (strictly https:// only; fail-closed).
 if [ -n "$MIRROR_URL" ]; then
-  MIRROR_URL="$(printf '%s' "$MIRROR_URL" | sed 's:/*$::')"
   case "$MIRROR_URL" in
     https://*)
-      validate_url_chars "$MIRROR_URL" || die "Invalid LINGERX_MIRROR_URL (credentials or unsafe characters rejected): $MIRROR_URL"
+      validate_url_chars "$MIRROR_URL" || die "Invalid LINGERX_MIRROR_URL (control bytes, traversal, or unsafe characters rejected): $MIRROR_URL"
       ;;
     *)
       die "LINGERX_MIRROR_URL must use https:// (refusing insecure mirror: $MIRROR_URL)"
       ;;
   esac
+  MIRROR_URL="$(strip_trailing_slashes "$MIRROR_URL")"
 fi
 
 # Validate optional LINGERX_VERSION against strict semver grammar.
 METADATA_URL="${RELEASES_URL}/latest.json"
 if [ -n "$PINNED_VERSION" ]; then
   CLEAN_VERSION="${PINNED_VERSION#v}"
-  if ! printf '%s\n' "$CLEAN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+  disallowed_ver="$(printf '%s' "$CLEAN_VERSION" | LC_ALL=C tr -d '0-9A-Za-z.-'; printf 'x')"
+  if [ "$disallowed_ver" != "x" ] || ! printf '%s\n' "$CLEAN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
     die "Invalid LINGERX_VERSION (expected semver like 0.13.0 or v0.13.0): $PINNED_VERSION"
   fi
   case "$CLEAN_VERSION" in
@@ -244,22 +284,29 @@ METADATA_FILE="${WORK_DIR}/latest.json"
 log_info "Fetching release metadata from $(extract_url_host "$METADATA_URL") ..."
 curl_fetch "$METADATA_URL" "$METADATA_FILE" || die "Failed to fetch release metadata from $METADATA_URL"
 
+json_get_string() {
+  printf '%s\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+json_get_number() {
+  printf '%s\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*[,}].*/\1/p'
+}
+
 FLAT_JSON="$(tr -d '\r\n' <"$METADATA_FILE")"
-VERSION="$(printf '%s' "$FLAT_JSON" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-TARGET_BLOCK="$(printf '%s' "$FLAT_JSON" | sed -n 's/.*"'"$TARGET"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p')"
+TARGET_KEY="$(printf '%s' "$TARGET" | tr '-' '_')"
+VERSION="$(json_get_string "$FLAT_JSON" "version")"
 
 [ -n "$VERSION" ] || die "Failed to parse version from release metadata"
-[ -n "$TARGET_BLOCK" ] || die "Release metadata does not contain target $TARGET"
 
 if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
   die "Release metadata returned invalid version: $VERSION"
 fi
 
-ASSET_URL="$(printf '%s' "$TARGET_BLOCK" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-EXPECTED_SHA256="$(printf '%s' "$TARGET_BLOCK" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tr '[:upper:]' '[:lower:]')"
-ASSET_SIZE="$(printf '%s' "$TARGET_BLOCK" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+ASSET_URL="$(json_get_string "$FLAT_JSON" "${TARGET_KEY}_url")"
+EXPECTED_SHA256="$(json_get_string "$FLAT_JSON" "${TARGET_KEY}_sha256" | tr '[:upper:]' '[:lower:]')"
+ASSET_SIZE="$(json_get_number "$FLAT_JSON" "${TARGET_KEY}_size")"
 
-[ -n "$ASSET_URL" ] || die "Release metadata missing url for $TARGET"
+[ -n "$ASSET_URL" ] || die "Release metadata missing ${TARGET_KEY}_url for $TARGET"
 if ! printf '%s\n' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
   die "Release metadata missing valid SHA-256 digest for $TARGET"
 fi
