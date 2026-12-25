@@ -20,10 +20,13 @@ import (
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
+// RuntimeCommandInput describes optional argument hints for an ACP slash command.
 type RuntimeCommandInput = native.RuntimeCommandInput
 
+// RuntimeCommand describes one slash command advertised by an ACP Runtime.
 type RuntimeCommand = native.RuntimeCommand
 
+// RuntimeDirectives carries structured slash-command directives for an Operation.
 type RuntimeDirectives = native.RuntimeDirectives
 
 type RuntimeDiagnostic struct {
