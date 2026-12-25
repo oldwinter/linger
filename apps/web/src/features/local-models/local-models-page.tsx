@@ -2119,10 +2119,12 @@ function Library({
         onCancelEngineUpgrade={() => act({ action: "cancel", modelId })}
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
-        onPresetApplied={() => {
-          void queryClient.invalidateQueries({
-            queryKey: localModelsQueryKey(tenantId, computerId),
-          });
+        onPresetApplied={(event) => {
+          if (event.appliedMode === "reloaded") {
+            void queryClient.invalidateQueries({
+              queryKey: localModelsQueryKey(tenantId, computerId),
+            });
+          }
         }}
         onRemove={() => setDialog({ kind: "remove", modelId })}
         onSelectVariant={(nextModelId) => {

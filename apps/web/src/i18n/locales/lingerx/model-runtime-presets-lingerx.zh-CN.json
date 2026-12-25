@@ -13,6 +13,7 @@
     "badgeCustomSaved": "已保存预设",
     "badgeReadOnly": "只读外部引擎",
     "badgeUsingDefaults": "默认参数",
+    "clampedFieldFallback": "参数项",
     "clampedNotice": "超出安全范围的参数（{fields}）已自动夹紧后保存。",
     "configCopiedNotice": "已复制参考配置。",
     "configCopyFailedNotice": "无法复制参考配置到剪贴板。",

@@ -16,6 +16,7 @@ export const modelRuntimePresetsMessages = defineMessages(
     badgeCustomSaved: "Custom preset",
     badgeReadOnly: "Read-only",
     badgeUsingDefaults: "Defaults",
+    clampedFieldFallback: "setting",
     clampedNotice:
       "Adjusted out-of-range values to safe limits ({fields}) before saving.",
     configCopiedNotice: "Reference configuration copied.",

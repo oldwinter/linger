@@ -80,7 +80,10 @@ import {
   resolveQuantTier,
 } from "./locmodel-ux-lingerx/inline-quant-selector";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
-import { ModelRuntimePresetsPanel } from "./locmodel-ux-lingerx/model-runtime-presets-panel";
+import {
+  ModelRuntimePresetsPanel,
+  type ModelPresetAppliedEvent,
+} from "./locmodel-ux-lingerx/model-runtime-presets-panel";
 import {
   containsSimpleModeJargon,
   formatSimpleModelName,
@@ -828,7 +831,7 @@ export function ModelFacts({
   expanded?: boolean;
   isLocalDesktop?: boolean;
   onCancelEngineUpgrade?: () => void;
-  onPresetApplied?: () => void;
+  onPresetApplied?: (event: ModelPresetAppliedEvent) => void;
   onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
@@ -1449,6 +1452,7 @@ export function ModelFacts({
           entry={entry}
           isLocalDesktop={isLocalDesktop}
           isSimpleMode={isSimpleMode}
+          key={model.id}
           onPresetApplied={onPresetApplied}
           readOnly={!view.viewer_is_owner}
         />

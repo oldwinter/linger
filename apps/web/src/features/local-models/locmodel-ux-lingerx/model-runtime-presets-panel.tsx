@@ -119,13 +119,40 @@ function formatContextChip(tokens: number): string {
   return `${Math.round(tokens / 1024)}K`;
 }
 
+export interface ModelPresetAppliedEvent {
+  readonly appliedMode: "next_load" | "reloaded";
+}
+
 export interface ModelRuntimePresetsPanelProps {
   readonly disabled?: boolean;
   readonly entry: ModelEntry;
   readonly isLocalDesktop?: boolean;
   readonly isSimpleMode?: boolean;
-  readonly onPresetApplied?: () => void;
+  readonly onPresetApplied?: (event: ModelPresetAppliedEvent) => void;
   readonly readOnly?: boolean;
+}
+
+function formatClampedFieldLabel(
+  field: string,
+  isSimpleMode: boolean,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (field) {
+    case "context_length":
+      return t(isSimpleMode ? pm.simpleContextLabel : pm.contextLabel);
+    case "temperature":
+      return t(isSimpleMode ? pm.simpleTemperatureLabel : pm.temperatureLabel);
+    case "max_tokens":
+      return t(isSimpleMode ? pm.simpleMaxTokensLabel : pm.maxTokensLabel);
+    case "memory_guard_gb":
+      return t(isSimpleMode ? pm.simpleMemoryGuardLabel : pm.memoryGuardLabel);
+    case "hot_cache_max_size":
+      return t(isSimpleMode ? pm.simpleHotCacheLabel : pm.hotCacheLabel);
+    case "paged_ssd_cache_max_size":
+      return t(isSimpleMode ? pm.simpleSsdCacheLabel : pm.ssdCacheLabel);
+    default:
+      return t(pm.clampedFieldFallback);
+  }
 }
 
 export function ModelRuntimePresetsPanel({
@@ -184,21 +211,27 @@ export function ModelRuntimePresetsPanel({
 
   const engineHint = inferModelPresetEngineHint(model);
   const hintEngine = engineHint.engine;
-  const hintManaged = engineHint.managed;
 
   useEffect(() => {
+    // Always clear previous model state immediately so a read failure for a
+    // newly selected model can never expose or submit an older model's draft.
+    const emptyDraft = draftFromPreset({});
+    setPresetView(null);
+    setDraft(emptyDraft);
+    setBaselineDraft(emptyDraft);
+    setFeedback(null);
+    setCopyState("idle");
+
     if (!bridgeAvailable || !api?.getModelPreset) {
-      setPresetView(null);
+      setLoading(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
-    setFeedback(null);
     void api
       .getModelPreset({
         modelId: model.id,
         ...(hintEngine ? { engine: hintEngine } : {}),
-        ...(hintManaged !== undefined ? { managed: hintManaged } : {}),
       })
       .then((res) => {
         if (cancelled) return;
@@ -231,12 +264,14 @@ export function ModelRuntimePresetsPanel({
     return () => {
       cancelled = true;
     };
-  }, [api, bridgeAvailable, hintEngine, hintManaged, model.id, t]);
+  }, [api, bridgeAvailable, hintEngine, model.id, t]);
 
-  const capabilities = presetView?.capabilities;
-  const isEngineReadOnly = Boolean(
-    capabilities?.readOnly ?? hintManaged === false,
-  );
+  const readyForCurrentModel =
+    presetView !== null && presetView.modelId === model.id;
+  const capabilities = readyForCurrentModel
+    ? presetView.capabilities
+    : undefined;
+  const isEngineReadOnly = Boolean(capabilities?.readOnly);
   const showOmlxMemoryControls = Boolean(
     capabilities &&
     capabilities.engine === "omlx" &&
@@ -247,11 +282,17 @@ export function ModelRuntimePresetsPanel({
   );
   const isLoaded = status === "loaded";
   const isLoading = status === "loading";
-  const dirty = !draftsEqual(draft, baselineDraft);
-  const hasCustomPreset = presetView?.hasCustomPreset === true;
+  const dirty = readyForCurrentModel && !draftsEqual(draft, baselineDraft);
+  const hasCustomPreset =
+    readyForCurrentModel && presetView.hasCustomPreset === true;
   const isBusy = savingMode !== null;
   const controlsDisabled =
-    readOnly || isBusy || loading || !bridgeAvailable || isEngineReadOnly;
+    readOnly ||
+    isBusy ||
+    loading ||
+    !bridgeAvailable ||
+    !readyForCurrentModel ||
+    isEngineReadOnly;
   const reloadDisabled = controlsDisabled || disabled || isLoading;
 
   async function handleSave(applyNow: boolean) {
@@ -265,7 +306,6 @@ export function ModelRuntimePresetsPanel({
         modelId: model.id,
         preset: payload,
         ...(hintEngine ? { engine: hintEngine } : {}),
-        ...(hintManaged !== undefined ? { managed: hintManaged } : {}),
       });
       if (!res.ok) {
         setFeedback({
@@ -280,8 +320,11 @@ export function ModelRuntimePresetsPanel({
       setBaselineDraft(syncedDraft);
       const clampedFields = res.data.clampedFields ?? [];
       if (clampedFields.length > 0) {
+        const readableFields = clampedFields
+          .map((field) => formatClampedFieldLabel(field, isSimpleMode, t))
+          .join(", ");
         setFeedback({
-          text: t(pm.clampedNotice, { fields: clampedFields.join(", ") }),
+          text: t(pm.clampedNotice, { fields: readableFields }),
           tone: "info",
         });
       } else if (res.data.appliedMode === "reloaded") {
@@ -297,7 +340,7 @@ export function ModelRuntimePresetsPanel({
           tone: "success",
         });
       }
-      onPresetApplied?.();
+      onPresetApplied?.({ appliedMode: res.data.appliedMode });
     } catch (error) {
       const reason =
         error instanceof Error && error.message
@@ -321,7 +364,6 @@ export function ModelRuntimePresetsPanel({
         applyNow: isLoaded && !disabled && !isLoading,
         modelId: model.id,
         ...(hintEngine ? { engine: hintEngine } : {}),
-        ...(hintManaged !== undefined ? { managed: hintManaged } : {}),
       });
       if (!res.ok) {
         setFeedback({
@@ -348,7 +390,7 @@ export function ModelRuntimePresetsPanel({
             : t(pm.restoredNextLoadNotice),
         tone: "success",
       });
-      onPresetApplied?.();
+      onPresetApplied?.({ appliedMode: res.data.appliedMode });
     } catch (error) {
       const reason =
         error instanceof Error && error.message
@@ -501,12 +543,14 @@ export function ModelRuntimePresetsPanel({
                       </span>
                     </Button>
                   </div>
-                  <pre
-                    className="overflow-x-auto rounded-lg border border-border/70 bg-muted/50 p-2.5 font-mono text-[11px] leading-relaxed text-foreground"
-                    data-presets-reference-config=""
-                  >
-                    <code>{capabilities.referenceConfig}</code>
-                  </pre>
+                  {!isSimpleMode ? (
+                    <pre
+                      className="overflow-x-auto rounded-lg border border-border/70 bg-muted/50 p-2.5 font-mono text-[11px] leading-relaxed text-foreground"
+                      data-presets-reference-config=""
+                    >
+                      <code>{capabilities.referenceConfig}</code>
+                    </pre>
+                  ) : null}
                   {copyState === "copied" ? (
                     <p className="text-[11px] text-app-success" role="status">
                       {t(pm.configCopiedNotice)}

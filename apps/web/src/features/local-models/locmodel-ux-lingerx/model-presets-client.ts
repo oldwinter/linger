@@ -77,26 +77,22 @@ export interface DesktopModelPresetsApi {
   readonly getModelPreset?: (request: {
     readonly modelId: string;
     readonly engine?: string;
-    readonly managed?: boolean;
   }) => Promise<LocalModelPresetResult<LocalModelPresetView>>;
   readonly saveModelPreset?: (request: {
     readonly modelId: string;
     readonly engine?: string;
-    readonly managed?: boolean;
     readonly applyNow?: boolean;
     readonly preset: LocalModelRuntimePreset;
   }) => Promise<LocalModelPresetResult<LocalModelPresetSaveData>>;
   readonly deleteModelPreset?: (request?: {
     readonly modelId?: string;
     readonly engine?: string;
-    readonly managed?: boolean;
     readonly applyNow?: boolean;
   }) => Promise<LocalModelPresetResult<LocalModelPresetDeleteData>>;
 }
 
 export interface ModelPresetEngineHint {
   readonly engine?: string;
-  readonly managed?: boolean;
 }
 
 export function getDesktopModelPresetsApi():
@@ -121,49 +117,16 @@ export function hasDesktopModelPresetsApi(
 }
 
 /**
- * Derives an initial engine/managed hint from the wire LocalModel metadata so
- * unloaded or offline models request the matching daemon capability profile.
- * The daemon still overrides this hint with authoritative live backend state
- * whenever the model is known locally.
+ * Extracts only the structured wire `engine` identifier for the daemon preset
+ * query. Ownership (`managed` / `readOnly`) is ALWAYS resolved authoritatively
+ * by the local daemon—never inferred from display labels or asserted by the UI.
  */
 export function inferModelPresetEngineHint(
-  model: Pick<LocalModel, "engine" | "engine_display_name" | "engine_label">,
+  model: Pick<LocalModel, "engine">,
 ): ModelPresetEngineHint {
-  const rawEngine = (model.engine ?? model.engine_display_name ?? "")
-    .trim()
-    .toLowerCase();
-  const label = (model.engine_label ?? "").trim().toLowerCase();
-
-  if (rawEngine === "ollama" || label.includes("ollama")) {
-    return { engine: "ollama", managed: false };
+  const structuredEngine = model.engine?.trim().toLowerCase();
+  if (!structuredEngine) {
+    return {};
   }
-  if (
-    rawEngine === "lmstudio" ||
-    rawEngine === "lm-studio" ||
-    label.includes("lm studio")
-  ) {
-    return { engine: "lmstudio", managed: false };
-  }
-  if (rawEngine === "vllm" || label.includes("vllm")) {
-    return { engine: "vllm", managed: false };
-  }
-  if (
-    rawEngine === "omlx_attached" ||
-    (rawEngine === "omlx" &&
-      (label.includes("external") || label.includes("attached")))
-  ) {
-    return { engine: "omlx", managed: false };
-  }
-  if (rawEngine === "omlx") {
-    return { engine: "omlx", managed: true };
-  }
-  if (
-    rawEngine === "llama.cpp" ||
-    rawEngine === "polystrata" ||
-    rawEngine === "strata" ||
-    rawEngine === "mlx"
-  ) {
-    return { engine: rawEngine, managed: true };
-  }
-  return {};
+  return { engine: structuredEngine };
 }

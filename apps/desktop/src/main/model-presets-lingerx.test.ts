@@ -183,6 +183,8 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       expect(got.data.effective.memoryGuardGb).toBe(12);
       expect(got.data.capabilities.supportsHotCache).toBe(true);
     }
+    // Client-supplied managed hints must never be forwarded to the daemon.
+    expect(calls[0]?.path).not.toContain("managed=");
 
     const savedReload = await bridge.saveModelPreset({
       modelId: "qwen3-8b:4bit",
@@ -202,6 +204,7 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       expect(savedReload.data.restartedOmlx).toBe(true);
     }
     expect(calls[1]?.timeoutMs).toBe(RESET_DEFAULTS_CONTROL_TIMEOUT_MS);
+    expect(calls[1]?.payload).not.toHaveProperty("managed");
 
     const deleted = await bridge.deleteModelPreset({
       modelId: "qwen3-8b:4bit",
@@ -213,6 +216,7 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       expect(deleted.data.deleted).toBe(true);
     }
     expect(calls[2]?.method).toBe("DELETE");
+    expect(calls[2]?.path).not.toContain("managed=");
   });
 
   it("validates preset IPC payloads strictly and forwards valid calls", async () => {

@@ -308,9 +308,10 @@ type Library struct {
 	// restoreCancels tracks cancel functions for in-flight startup restores so
 	// StopAll or Close preempts every restore (whether async or direct) before
 	// cancelling pre-launch loads. Guarded by mu.
-	presetStore    *ModelPresetStore
-	restoreCancels map[uint64]context.CancelFunc
-	nextRestoreID  uint64
+	presetStore         *ModelPresetStore
+	activeLoadedPresets map[string]*ModelPreset
+	restoreCancels      map[uint64]context.CancelFunc
+	nextRestoreID       uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
 	// (all guarded by mu) fence pre-launch startLoad / startJob goroutines
 	// against StopAll so a preempted load or download cannot spawn a detached
@@ -1697,7 +1698,7 @@ func (l *Library) finishRefreshLocked(
 				if skipStale {
 					return
 				}
-				if _, _, err := SyncLocalPiProfileWithUserHome(toolStateDir, l.environment["HOME"], effectiveSpecs, ""); err != nil {
+				if _, _, err := syncLocalPiProfileWithActivePresets(toolStateDir, l.environment["HOME"], effectiveSpecs, "", l.activeLoadedPresetsSnapshot()); err != nil {
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
 			}
@@ -2123,7 +2124,7 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 		return
 	}
 	syncProfile := func() {
-		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), specs, ""); err != nil {
+		if _, _, err := syncLocalPiProfileWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), specs, "", l.activeLoadedPresetsSnapshot()); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -2155,6 +2156,11 @@ func (l *Library) finalizeUnloadedModelsWithDisarm(unloadedIDs map[string]struct
 		l.mu.Unlock()
 		emitCrashLogEntries(logs)
 	}
+	l.mu.Lock()
+	for id := range unloadedIDs {
+		delete(l.activeLoadedPresets, id)
+	}
+	l.mu.Unlock()
 	l.markModelsUnloaded(unloadedIDs)
 	if stateDir := l.effectiveStateDir(); stateDir != "" {
 		l.syncLocalPiProfile(stateDir, l.Specs())
@@ -3088,14 +3094,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 			parentCtx = opts.attemptCtx
 		}
 		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
-		var err error
-		if presetErr := l.applyModelPresetBeforeOMLXLoad(runCtx, modelID, backend, !opts.autoRestart); presetErr != nil {
-			slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(presetErr.Error()))
-			if runCtx.Err() != nil {
-				err = runCtx.Err()
-			}
-		}
-		if err == nil {
+		var (
+			appliedPreset *ModelPreset
+			err           error
+		)
+		appliedPreset, err = l.applyModelPresetBeforeOMLXLoad(runCtx, modelID, backend, !opts.autoRestart)
+		if err != nil {
+			slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(err.Error()))
+		} else {
 			err = backend.LoadModel(runCtx, modelID)
 		}
 		cancel()
@@ -3141,6 +3147,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
+			l.FreezeLoadedPreset(modelID, appliedPreset)
 			l.Refresh(parentCtx)
 			// Reset the crash breaker only for an explicit manual load whose
 			// settled refresh confirms "loaded"; an ensure-origin success
@@ -4049,6 +4056,11 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	l.mu.Unlock()
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
+		if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
+			l.FreezeLoadedPreset(action.Model, clamped)
+		} else {
+			slog.Warn("local_models.preset_freeze_on_load_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
+		}
 		if tool := l.currentTool(); tool != nil {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {

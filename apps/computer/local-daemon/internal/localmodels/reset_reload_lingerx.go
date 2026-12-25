@@ -503,6 +503,11 @@ func (l *Library) superviseReloadJob(
 	l.mu.Unlock()
 
 	if succeeded {
+		if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
+			l.FreezeLoadedPreset(action.Model, clamped)
+		} else {
+			slog.Warn("local_models.preset_freeze_on_reload_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
+		}
 		if tool := l.currentTool(); tool != nil {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {

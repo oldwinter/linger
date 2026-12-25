@@ -236,67 +236,132 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 		if startErr == nil {
 			startErr = errors.New("omlx failed health check after restart tuning")
 		}
-		_ = stopFn(context.WithoutCancel(ctx))
+		rbCtx := context.WithoutCancel(ctx)
+		_ = stopFn(rbCtx)
 		b.mu.Lock()
 		b.cfg = prevCfg
 		b.mu.Unlock()
-		_ = startFn(context.WithoutCancel(ctx), prevCfg, baseEnv)
+		rbErr := startFn(rbCtx, prevCfg, baseEnv)
+		rbHealthy := rbErr == nil && healthFn(rbCtx)
+		if !rbHealthy {
+			if rbErr == nil {
+				rbErr = errors.New("rollback health check failed")
+			}
+			return fmt.Errorf("omlx restart tuning failed (%w) and rollback to previous config also failed: %w", startErr, rbErr)
+		}
 		return fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
 	}
 	return nil
 }
 
-// ApplyPresetBeforeLoad applies a saved per-model preset to a managed oMLX
-// backend before LoadModel starts or loads weights. When the managed process
-// is not yet running, config limits are updated in place without a stop/start
-// cycle; when it is running with different memory/KV cache limits and
-// allowRestart is true, ApplyRuntimeRestartTuning performs a drained restart
-// with health verification and automatic rollback on failure.
+// ApplyPresetBeforeLoad merges preset (or nil for clean defaults) onto this
+// managed oMLX backend's startup baseline before loading weights. When no
+// preset is supplied, any previous model's overrides are cleared back to the
+// clean baseline so settings never leak across models. Restart-bound memory/KV
+// changes fail closed when restart is disallowed or fails.
 func (b *OMLXBackend) ApplyPresetBeforeLoad(
 	ctx context.Context,
 	baseEnv map[string]string,
 	preset ModelPreset,
 	allowRestart bool,
 ) error {
-	if b == nil || !b.IsManaged() || preset.IsEmpty() {
+	return b.ApplyEffectivePresetBeforeLoad(ctx, baseEnv, &preset, allowRestart, OMLXRestartTuningOptions{})
+}
+
+// ApplyEffectivePresetBeforeLoad merges preset (nil resets to the backend's
+// clean default baseline) onto the backend's baseline guard and context limit,
+// applying restart-bound changes before mutating live context ceilings.
+func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
+	ctx context.Context,
+	baseEnv map[string]string,
+	preset *ModelPreset,
+	allowRestart bool,
+	opts OMLXRestartTuningOptions,
+) error {
+	if b == nil || !b.IsManaged() {
 		return nil
 	}
-	if preset.ContextLength != nil && *preset.ContextLength > 0 {
-		b.SetMaxContextTokens(*preset.ContextLength)
+	baseGuard := b.DefaultMemoryGuard()
+	targetMaxCtx := b.DefaultMaxContextTokens()
+	targetMemGuardGB := baseGuard.LimitGB
+	targetHotCache := baseGuard.HotCacheMaxSize
+	targetSSDCache := baseGuard.PagedSSDCacheMaxSize
+
+	if preset != nil {
+		if preset.ContextLength != nil && *preset.ContextLength > 0 {
+			targetMaxCtx = *preset.ContextLength
+		}
+		if preset.MemoryGuardGB != nil && *preset.MemoryGuardGB > 0 {
+			targetMemGuardGB = *preset.MemoryGuardGB
+		}
+		if hot := strings.TrimSpace(preset.HotCacheMaxSize); hot != "" {
+			targetHotCache = hot
+		}
+		if ssd := strings.TrimSpace(preset.PagedSSDCacheMaxSize); ssd != "" {
+			targetSSDCache = ssd
+		}
 	}
+
 	current := b.CurrentRestartTuning()
-	needsRestart, patch := buildOMLXRestartPatchFromPreset(current, preset)
+	var (
+		patch        OMLXRestartTuningPatch
+		needsRestart bool
+	)
+	if targetMemGuardGB != current.MemoryGuardGB {
+		v := targetMemGuardGB
+		patch.MemoryGuardGB = &v
+		needsRestart = true
+	}
+	if !strings.EqualFold(strings.TrimSpace(targetHotCache), strings.TrimSpace(current.HotCacheMaxSize)) {
+		v := strings.TrimSpace(targetHotCache)
+		patch.HotCacheMaxSize = &v
+		needsRestart = true
+	}
+	if !strings.EqualFold(strings.TrimSpace(targetSSDCache), strings.TrimSpace(current.PagedSSDCacheMaxSize)) {
+		v := strings.TrimSpace(targetSSDCache)
+		patch.PagedSSDCacheMaxSize = &v
+		needsRestart = true
+	}
+
 	if !needsRestart {
+		b.SetMaxContextTokens(targetMaxCtx)
 		return nil
 	}
+
 	b.mu.Lock()
 	running := b.running
-	if !running {
+	if !running && opts.StartFn == nil {
 		nextCfg := b.cfg
 		if patch.MemoryGuardGB != nil {
 			nextCfg.MemoryGuardGB = *patch.MemoryGuardGB
 		}
 		if patch.HotCacheMaxSize != nil {
-			nextCfg.HotCacheMaxSize = strings.TrimSpace(*patch.HotCacheMaxSize)
+			nextCfg.HotCacheMaxSize = *patch.HotCacheMaxSize
 		}
 		if patch.PagedSSDCacheMaxSize != nil {
-			nextCfg.PagedSSDCacheMaxSize = strings.TrimSpace(*patch.PagedSSDCacheMaxSize)
+			nextCfg.PagedSSDCacheMaxSize = *patch.PagedSSDCacheMaxSize
 		}
 		if err := nextCfg.Validate(); err != nil {
 			b.mu.Unlock()
 			return err
 		}
+		nextCfg.MaxContextTokens = targetMaxCtx
 		b.cfg = nextCfg
 		b.mu.Unlock()
 		return nil
 	}
 	b.mu.Unlock()
+
 	if !allowRestart {
-		return nil
+		return errors.New("managed oMLX restart required to apply memory/KV cache limits, but restart is disabled for automatic recovery")
 	}
 	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	return b.ApplyRuntimeRestartTuning(restartCtx, baseEnv, patch, OMLXRestartTuningOptions{})
+	if err := b.ApplyRuntimeRestartTuning(restartCtx, baseEnv, patch, opts); err != nil {
+		return err
+	}
+	b.SetMaxContextTokens(targetMaxCtx)
+	return nil
 }
 
 func (b *OMLXBackend) waitForActiveRequestsDrain(

@@ -628,6 +628,14 @@ type OMLXBackend struct {
 	// child process exit channel to observe.
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+	// defaultGuard and defaultMaxContextTokens capture the clean startup
+	// baseline so per-model presets always merge against a fresh baseline
+	// without leaking overrides across models.
+	defaultGuard            OMLXMemoryGuard
+	defaultMaxContextTokens uint64
+	// nativeContextTokens records each model's unclamped native context length
+	// observed from oMLX metadata before applying MaxContextTokens ceilings.
+	nativeContextTokens map[string]uint64
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -659,20 +667,69 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		return nil, err
 	}
 	return &OMLXBackend{
-		cfg:                cfg,
-		baseURL:            baseURL,
-		apiKey:             apiKey,
-		client:             httpClient,
-		loadClient:         loadClient,
-		telemetry:          telemetryClient,
-		now:                nowFunc,
-		servedModels:       make(map[string]string),
-		shutdownCh:         make(chan struct{}),
-		configModelTypes:   make(map[string]string),
-		pinnedModels:       make(map[string]bool),
-		attemptedPinModels: make(map[string]bool),
-		tunedA8Models:      make(map[string]bool),
+		cfg:                     cfg,
+		baseURL:                 baseURL,
+		apiKey:                  apiKey,
+		client:                  httpClient,
+		loadClient:              loadClient,
+		telemetry:               telemetryClient,
+		now:                     nowFunc,
+		servedModels:            make(map[string]string),
+		shutdownCh:              make(chan struct{}),
+		configModelTypes:        make(map[string]string),
+		pinnedModels:            make(map[string]bool),
+		attemptedPinModels:      make(map[string]bool),
+		tunedA8Models:           make(map[string]bool),
+		defaultGuard:            cfg.EffectiveMemoryGuard(),
+		defaultMaxContextTokens: cfg.MaxContextTokens,
+		nativeContextTokens:     make(map[string]uint64),
 	}, nil
+}
+
+// DefaultMemoryGuard returns the clean startup baseline memory and KV cache
+// guard captured when this OMLXBackend was constructed.
+func (b *OMLXBackend) DefaultMemoryGuard() OMLXMemoryGuard {
+	if b == nil {
+		return AdaptiveOMLXMemoryGuard(0)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.defaultGuard
+}
+
+// DefaultMaxContextTokens returns the clean startup baseline context-token
+// ceiling captured when this OMLXBackend was constructed.
+func (b *OMLXBackend) DefaultMaxContextTokens() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.defaultMaxContextTokens
+}
+
+// NativeContextTokens returns the last observed unclamped native context
+// length for modelID before applying any MaxContextTokens ceiling.
+func (b *OMLXBackend) NativeContextTokens(modelID string) uint64 {
+	if b == nil {
+		return 0
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return 0
+	}
+	served := b.resolveServedModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v := b.nativeContextTokens[trimmed]; v > 0 {
+		return v
+	}
+	if served != "" {
+		if v := b.nativeContextTokens[served]; v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 // Name returns the stable backend identifier ("omlx").
@@ -3490,8 +3547,20 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		if state == "loaded" {
 			usedPoolBytes += memBytes
 		}
+		nativeContextTokens := entry.effectiveContextTokens()
+		unclampedNative := nativeContextTokens
+		if unclampedNative == 0 {
+			unclampedNative = defaultOMLXContextTokens
+		}
+		b.mu.Lock()
+		if b.nativeContextTokens == nil {
+			b.nativeContextTokens = make(map[string]uint64)
+		}
+		b.nativeContextTokens[wireID] = unclampedNative
+		b.nativeContextTokens[servedID] = unclampedNative
+		b.mu.Unlock()
 		contextTokens := clampOMLXContextTokens(
-			entry.effectiveContextTokens(),
+			nativeContextTokens,
 			cfg.TotalMemoryBytes,
 			memBytes,
 			servedID,

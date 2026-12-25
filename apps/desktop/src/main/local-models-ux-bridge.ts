@@ -647,9 +647,6 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
     if (request.engine?.trim()) {
       params.set("engine", request.engine.trim());
     }
-    if (typeof request.managed === "boolean") {
-      params.set("managed", request.managed ? "true" : "false");
-    }
     return this.#controlCall<LocalModelPresetView>(
       "GET",
       `/v1/local-models/presets?${params.toString()}`,
@@ -669,9 +666,6 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       apply_now: request.applyNow === true,
       preset: serializePresetPayload(request.preset),
       ...(request.engine?.trim() ? { engine: request.engine.trim() } : {}),
-      ...(typeof request.managed === "boolean"
-        ? { managed: request.managed }
-        : {}),
     };
     return this.#controlCall<LocalModelPresetSaveData>(
       "PUT",
@@ -705,9 +699,6 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
     }
     if (request.engine?.trim()) {
       params.set("engine", request.engine.trim());
-    }
-    if (typeof request.managed === "boolean") {
-      params.set("managed", request.managed ? "true" : "false");
     }
     if (request.applyNow) {
       params.set("apply_now", "true");

@@ -461,4 +461,165 @@ describe("ModelRuntimePresetsPanel", () => {
     const renderedText = container.textContent ?? "";
     expect(containsSimpleModeJargon(renderedText)).toBe(false);
   });
+
+  it("clears previous model draft and disables save when switching models and GET fails (P2 #9)", async () => {
+    const caps = makeOmlxCapabilities();
+    const defaults: LocalModelRuntimePreset = {
+      contextLength: 32768,
+      hotCacheMaxSize: "1GB",
+      maxTokens: 4096,
+      memoryGuardGb: 15,
+      pagedSsdCacheMaxSize: "32GB",
+      temperature: 0.7,
+    };
+    const saveModelPreset = vi.fn();
+    installDesktopPresetsBridge({
+      deleteModelPreset: vi.fn(),
+      getModelPreset: vi.fn(async ({ modelId }) => {
+        if (modelId === "model-a:4bit") {
+          return {
+            data: {
+              capabilities: caps,
+              defaults,
+              effective: defaults,
+              hasCustomPreset: false,
+              modelId,
+              modelState: "idle",
+            },
+            ok: true as const,
+          };
+        }
+        return {
+          code: "DAEMON_UNAVAILABLE",
+          message: "Failed to read model B",
+          ok: false as const,
+        };
+      }),
+      saveModelPreset,
+    });
+
+    const { rerender } = render(
+      <ModelRuntimePresetsPanel
+        entry={makeEntry({ id: "model-a:4bit", name: "Model A" }, "idle")}
+        isLocalDesktop
+      />,
+    );
+    const ctxInput =
+      await screen.findByLabelText<HTMLInputElement>(/Context length/i);
+    fireEvent.change(ctxInput, { target: { value: "8192" } });
+    expect(ctxInput.value).toBe("8192");
+
+    // Switch to model B whose GET fails.
+    rerender(
+      <ModelRuntimePresetsPanel
+        entry={makeEntry({ id: "model-b:4bit", name: "Model B" }, "idle")}
+        isLocalDesktop
+      />,
+    );
+
+    await screen.findByText(/Failed to read model B/i);
+    const currentCtxInput =
+      screen.getByLabelText<HTMLInputElement>(/Context length/i);
+    expect(currentCtxInput.value).toBe("");
+    const saveBtn = screen.getByRole("button", { name: "Save preset" });
+    expect(saveBtn).toBeDisabled();
+    fireEvent.click(saveBtn);
+    expect(saveModelPreset).not.toHaveBeenCalled();
+  });
+
+  it("does not leak CLI flags or raw snake_case field names in Simple Mode (P2 #12) and reports next_load appliedMode (P2 #10)", async () => {
+    const omlxCaps = makeOmlxCapabilities();
+    const defaults: LocalModelRuntimePreset = {
+      contextLength: 32768,
+      hotCacheMaxSize: "1GB",
+      maxTokens: 4096,
+      memoryGuardGb: 15,
+      pagedSsdCacheMaxSize: "32GB",
+      temperature: 0.7,
+    };
+    const onPresetApplied = vi.fn();
+    installDesktopPresetsBridge({
+      deleteModelPreset: vi.fn(),
+      getModelPreset: vi.fn(async ({ modelId }) => {
+        if (modelId === "ext-omlx") {
+          return {
+            data: {
+              capabilities: {
+                ...makeReadOnlyCapabilities("omlx"),
+                referenceConfig:
+                  "omlx serve --memory-guard-gb 15 --hot-cache-max-size 1GB --paged-ssd-cache-max-size 32GB",
+              },
+              defaults,
+              effective: defaults,
+              hasCustomPreset: false,
+              modelId,
+              modelState: "idle",
+            },
+            ok: true as const,
+          };
+        }
+        return {
+          data: {
+            capabilities: omlxCaps,
+            defaults,
+            effective: defaults,
+            hasCustomPreset: false,
+            modelId,
+            modelState: "idle",
+          },
+          ok: true as const,
+        };
+      }),
+      saveModelPreset: vi.fn(async ({ preset }) => ({
+        data: {
+          appliedMode: "next_load" as const,
+          capabilities: omlxCaps,
+          clampedFields: ["memory_guard_gb", "hot_cache_max_size"],
+          defaults,
+          effective: { ...defaults, ...preset },
+          hasCustomPreset: true,
+          modelId: "qwen3-8b:4bit",
+          modelState: "idle",
+          preset,
+          restartedOmlx: false,
+        },
+        ok: true as const,
+      })),
+    });
+
+    // 1. Simple Mode clamped notice must translate field names (no memory_guard_gb).
+    const { container, rerender } = render(
+      <ModelRuntimePresetsPanel
+        entry={makeEntry({ id: "qwen3-8b:4bit" }, "idle")}
+        isLocalDesktop
+        isSimpleMode
+        onPresetApplied={onPresetApplied}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Adjust/i }));
+    const memInput = await screen.findByLabelText(/Maximum memory limit/i);
+    fireEvent.change(memInput, { target: { value: "99" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save preset" }));
+
+    const feedback = await screen.findByRole("status");
+    expect(feedback.textContent).not.toMatch(
+      /memory_guard_gb|hot_cache_max_size/i,
+    );
+    expect(containsSimpleModeJargon(container.textContent ?? "")).toBe(false);
+    expect(onPresetApplied).toHaveBeenCalledWith({ appliedMode: "next_load" });
+
+    // 2. Simple Mode external read-only engine keeps Copy button but hides raw CLI snippet.
+    rerender(
+      <ModelRuntimePresetsPanel
+        entry={makeEntry({ engine: undefined, id: "ext-omlx" }, "idle")}
+        isLocalDesktop
+        isSimpleMode
+      />,
+    );
+    await screen.findByRole("button", { name: /Copy configuration/i });
+    expect(container.textContent ?? "").not.toMatch(
+      /omlx serve|--memory-guard-gb/i,
+    );
+    expect(containsSimpleModeJargon(container.textContent ?? "")).toBe(false);
+  });
 });

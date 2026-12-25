@@ -365,6 +365,20 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}
 	}
 	if presetsCleared {
+		if freezer, ok := d.localModels.(interface {
+			ClearLoadedPreset(modelID string)
+			FreezeLoadedPreset(modelID string, preset *localmodels.ModelPreset)
+		}); ok {
+			if trimmedModel != "" {
+				freezer.FreezeLoadedPreset(trimmedModel, nil)
+			} else if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+				if snap := sp.Snapshot(); snap != nil {
+					for _, m := range snap.Models {
+						freezer.ClearLoadedPreset(m.ID)
+					}
+				}
+			}
+		}
 		addRestored("local_models.model_presets")
 	}
 
