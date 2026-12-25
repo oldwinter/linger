@@ -82,17 +82,18 @@ func TestEphemeralChatStreamsWithoutPersistence(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-service" || r.URL.Path != "/internal/v1/ephemeral-chat" || json.NewDecoder(r.Body).Decode(&input) != nil ||
 			input.OwnerActorId != "human" || input.TenantId != "space" || input.AgentId != "delegate" || input.ComputerId != "mac" {
 			t.Error("invalid invocation scope")
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		body := response
 		if input.Chat == nil {
-			fmt.Fprint(w, `{"items":[]}`)
-			return
-		}
-		if len(input.Chat.Messages) != 3 || input.Chat.Messages[2].Content != "follow up" {
+			body = `{"items":[]}`
+		} else if len(input.Chat.Messages) != 3 || input.Chat.Messages[2].Content != "follow up" {
 			t.Error("lost history")
 		}
-		fmt.Fprint(w, response)
+		if _, err := fmt.Fprint(w, body); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer server.Close()
 	// No persistence services, database, Room, Message or Execution Context
