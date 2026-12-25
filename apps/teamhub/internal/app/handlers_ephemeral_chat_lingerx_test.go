@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	nodeapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
@@ -75,6 +76,41 @@ func TestEphemeralChatGuards(t *testing.T) {
 	}
 }
 
+func TestEphemeralChatEnterpriseCloudPolicy(t *testing.T) {
+	t.Run("strict enterprise config fails closed", func(t *testing.T) {
+		a := &App{cfg: config.Config{Enterprise: config.EnterpriseConfig{
+			Mode: true, StrictAirgap: true,
+		}}}
+		c, rec := ephemeralRequest(strings.Replace(ephemeralTurns, "true", "false", 1))
+		a.serveEphemeralChat(c, nil, func() bool { return false })
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AIRGAP_BLOCKED") {
+			t.Fatalf("strict enterprise policy: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("block public cloud models policy", func(t *testing.T) {
+		svc := newEnterpriseUnitTestService(t, "space", ent.UpdateSecurityPolicyInput{
+			BlockPublicCloudModels:    true,
+			AllowExternalMCP:          true,
+			AllowMobileRelay:          true,
+			AllowSkillExternalInstall: true,
+			MaxSessionTTLHours:        24,
+			AuditRetentionDays:        365,
+			DLPRedactSecrets:          true,
+		})
+		t.Cleanup(svc.Close)
+		a := &App{
+			cfg:        config.Config{Enterprise: config.EnterpriseConfig{Mode: true}},
+			enterprise: svc,
+		}
+		c, rec := ephemeralRequest(strings.Replace(ephemeralTurns, "true", "false", 1))
+		a.serveEphemeralChat(c, nil, func() bool { return false })
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AIRGAP_BLOCKED") {
+			t.Fatalf("cloud policy: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 func TestEphemeralChatStreamsWithoutPersistence(t *testing.T) {
 	const response = "{\"delta\":\"hi\"}\n{\"done\":\"hi!\"}\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,5 +149,16 @@ func TestEphemeralChatStreamsWithoutPersistence(t *testing.T) {
 	a.serveEphemeralChat(c, placements, func() bool { return false })
 	if rec.Code != 200 || rec.Body.String() != `{"items":[]}` {
 		t.Fatalf("catalog: %d", rec.Code)
+	}
+	badRequestServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, `{"error":{"code":"INVALID_MODEL","message":"internal detail"}}`)
+	}))
+	defer badRequestServer.Close()
+	a.cfg.NodeServicesURL = badRequestServer.URL
+	c, rec = ephemeralRequest(ephemeralTurns)
+	a.serveEphemeralChat(c, placements, func() bool { return false })
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "internal detail") || !strings.Contains(rec.Body.String(), "INVALID_REQUEST") {
+		t.Fatalf("invalid downstream request: %d %s", rec.Code, rec.Body.String())
 	}
 }

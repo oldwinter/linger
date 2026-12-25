@@ -18,6 +18,7 @@ type Gateway = Pick<
   | "invokeModel"
   | "runtimeModels"
   | "supportsModelInvokeModel"
+  | "supportsModelInvokeDelta"
   | "supportsModelInvoke"
 >;
 type Failure = (status: 400 | 403 | 503, code: string) => Response;
@@ -61,7 +62,8 @@ function catalog(
 ): components["schemas"]["EphemeralChatCatalog"]["items"] {
   if (
     !gateway.supportsModelInvoke(computerId, "pi") ||
-    !gateway.supportsModelInvokeModel(computerId)
+    !gateway.supportsModelInvokeModel(computerId) ||
+    !gateway.supportsModelInvokeDelta(computerId)
   )
     return [];
   return (gateway.runtimeModels(computerId, "pi") ?? []).flatMap((entry) => {

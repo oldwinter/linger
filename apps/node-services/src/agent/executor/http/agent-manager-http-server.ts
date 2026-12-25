@@ -440,6 +440,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     | "invokeModel"
     | "runtimeModels"
     | "supportsModelInvokeModel"
+    | "supportsModelInvokeDelta"
     | "supportsModelInvoke"
   >,
   memoryTidy?: AgentMemoryTidyPort,

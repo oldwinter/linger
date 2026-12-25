@@ -46,7 +46,7 @@ const request = (model = local, local_only = model === local) => ({
 const signal = () => new AbortController().signal;
 afterEach(() => resetNodeAirgapForTest());
 
-async function connect() {
+async function connect(daemonVersion = "dev") {
   const usage = vi.fn();
   const gateway = createTestRunnerGateway({ onModelInvokeUsage: usage });
   const peer = new RecordingPeer();
@@ -71,7 +71,7 @@ async function connect() {
     {
       ...hello(),
       runtimes: ["pi"],
-      daemon_version: "dev",
+      daemon_version: daemonVersion,
       capabilities: [...CURRENT_RUNNER_CAPABILITIES],
       runtime_diagnostics: diagnostics,
     },
@@ -84,6 +84,21 @@ async function connect() {
     );
   return { connection, gateway, peer, commands, usage };
 }
+
+it("hides the catalog from daemons without streamed model deltas", async () => {
+  const { gateway, connection } = await connect("0.75.0");
+  try {
+    const catalog = await ephemeralChat(
+      gateway,
+      placement,
+      signal(),
+      fail,
+    ).json();
+    expect(catalog.items).toEqual([]);
+  } finally {
+    connection.disconnect();
+  }
+});
 
 it("streams a one-shot Pi conversation offline without a session, workspace, model log or persisted usage", async () => {
   const { gateway, commands, connection, usage } = await connect();

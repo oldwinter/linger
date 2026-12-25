@@ -19,7 +19,7 @@ const items = [
   { id: "local", local: true, label: "Local" },
 ];
 
-function harness(offline = false) {
+function harness(offline = false, refresh = vi.fn(async () => undefined)) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on(
     "GET",
@@ -30,7 +30,7 @@ function harness(offline = false) {
     return render(
       <MemoryRouter initialEntries={["/t/tenant-northstar/temporary-chat"]}>
         <TeamHubRuntimeProvider runtime={runtime}>
-          <AirgapProvider initialState={{ enabled: offline }}>
+          <AirgapProvider initialState={{ enabled: offline, refresh }}>
             <Routes>
               <Route
                 path="/t/:tenantId/temporary-chat"
@@ -182,4 +182,27 @@ it("does not promote a truncated stream to completed history", async () => {
   await screen.findByRole("alert");
   expect(screen.queryByText("partial")).toBeNull();
   expect(input()).toHaveValue("retry this");
+});
+
+it("refreshes the Airgap state after a server-side cloud block", async () => {
+  const refresh = vi.fn(async () => undefined);
+  const { open, server } = harness(false, refresh);
+  server.on("POST", path, () =>
+    Response.json(
+      {
+        error: {
+          code: "AIRGAP_BLOCKED",
+          message: "Air-Gapped Mode requires a local model",
+        },
+      },
+      { status: 403 },
+    ),
+  );
+  open();
+  await screen.findByText(/using a local model/);
+  fireEvent.click(screen.getByRole("combobox"));
+  fireEvent.click(await screen.findByRole("option", { name: /Remote/ }));
+  ask("blocked by policy");
+  await screen.findByRole("alert");
+  expect(refresh).toHaveBeenCalledTimes(1);
 });

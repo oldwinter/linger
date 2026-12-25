@@ -14,6 +14,7 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { isLocalClient } from "@/features/teamhub/network-observation";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import "../chat/message-markdown.css";
@@ -169,7 +170,9 @@ function TemporaryChat({
       );
       controller.signal.throwIfAborted();
       setMessages([...next, { role: "assistant", content }]);
-    } catch {
+    } catch (error) {
+      if (error instanceof TeamHubError && error.code === "AIRGAP_BLOCKED")
+        void airgap.refresh();
       setMessages(messages);
       setDraft(draft);
       setError("failed");

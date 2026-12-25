@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +41,7 @@ func (a *App) serveEphemeralChat(c *gin.Context, placements ephemeralPlacements,
 		unavailable()
 		return
 	}
+	ctx := c.Request.Context()
 	input := nodeapi.EphemeralChatInvocation{TenantId: tenantID, OwnerActorId: owner}
 	blocked := func() {
 		a.writeError(c, http.StatusForbidden, "AIRGAP_BLOCKED", "Air-Gapped Mode requires a local model")
@@ -56,13 +58,12 @@ func (a *App) serveEphemeralChat(c *gin.Context, placements ephemeralPlacements,
 		}
 		chat := body.EphemeralChatRequest
 		chat.LocalOnly = *body.ExplicitLocalOnly
-		if !chat.LocalOnly && offline() {
+		if !chat.LocalOnly && (offline() || a.ephemeralChatEnterpriseCloudBlocked(ctx, tenantID)) {
 			blocked()
 			return
 		}
 		input.Chat = &chat
 	}
-	ctx := c.Request.Context()
 	list, err := placements.AnotherMePlacements(ctx, store.ListAnotherMePlacementsParams{TenantID: tenantID, OwnerActorID: owner})
 	if err != nil || len(list.Items) != 1 {
 		unavailable()
@@ -74,7 +75,7 @@ func (a *App) serveEphemeralChat(c *gin.Context, placements ephemeralPlacements,
 		return
 	}
 	input.AgentId, input.ComputerId = target.AgentId, target.ComputerId
-	client := netaddr.NewHTTPClient(netaddr.ClientOptions{Policy: netaddr.PolicyLoopbackOnly, Timeout: 3 * time.Minute})
+	client := netaddr.NewHTTPClient(netaddr.ClientOptions{Policy: netaddr.PolicyAllowPrivate, Timeout: 3 * time.Minute})
 	defer client.CloseIdleConnections()
 	gateway, err := roomagent.NewAgentManagementClient(a.cfg.NodeServicesURL, a.cfg.NodeServicesInternalToken, client)
 	if err != nil {
@@ -89,6 +90,10 @@ func (a *App) serveEphemeralChat(c *gin.Context, placements ephemeralPlacements,
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusForbidden {
 		blocked()
+		return
+	}
+	if response.StatusCode == http.StatusBadRequest {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid temporary conversation")
 		return
 	}
 	if response.StatusCode != http.StatusOK {
@@ -115,6 +120,29 @@ func (a *App) serveEphemeralChat(c *gin.Context, placements ephemeralPlacements,
 			return
 		}
 	}
+}
+
+func (a *App) ephemeralChatEnterpriseCloudBlocked(ctx context.Context, tenantID string) bool {
+	if !a.cfg.Enterprise.Mode {
+		return false
+	}
+	if a.cfg.Enterprise.StrictAirgap || a.enterprise == nil {
+		return true
+	}
+	pol, err := a.enterprise.GetSecurityPolicy(ctx, tenantID)
+	if err != nil {
+		return true
+	}
+	if pol.AirgapZeroEgress || pol.BlockPublicCloudModels ||
+		slices.Contains(pol.LockedFields, "airgap_zero_egress") ||
+		slices.Contains(pol.LockedFields, "block_public_cloud_models") ||
+		slices.Contains(pol.LockedFields, "network_mode") {
+		return true
+	}
+	if rawMode, ok := pol.CustomRules["network_mode"].(string); ok && strings.EqualFold(strings.TrimSpace(rawMode), "strict_airgap") {
+		return true
+	}
+	return false
 }
 
 func validEphemeralChat(chat nodeapi.EphemeralChatRequest) bool {
