@@ -159,6 +159,11 @@ func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnos
 }
 
 func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
+	if cmds := outcome.availableCommands.clone(); len(cmds) > 0 {
+		d.AvailableCommands = cmds
+	} else if !outcome.accountIdentityInconclusive {
+		d.AvailableCommands = nil
+	}
 	d.AntigravityFileLogin = outcome.antigravityFileLogin
 	if isAntigravityCustomWrapperDiagnostic(*d) {
 		d.AntigravityFileLogin.Script = d.executable

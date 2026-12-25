@@ -20,6 +20,12 @@ import (
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
+type RuntimeCommandInput = native.RuntimeCommandInput
+
+type RuntimeCommand = native.RuntimeCommand
+
+type RuntimeDirectives = native.RuntimeDirectives
+
 type RuntimeDiagnostic struct {
 	Type                     string         `json:"type"`
 	Status                   string         `json:"status"`
@@ -33,6 +39,8 @@ type RuntimeDiagnostic struct {
 	Models                   []RuntimeModel `json:"models"`
 	Health                   *RuntimeHealth `json:"health,omitempty"`
 	ModelCatalogError        string         `json:"model_catalog_error,omitempty"`
+	// AvailableCommands lists ACP slash commands advertised via available_commands_update.
+	AvailableCommands []RuntimeCommand `json:"available_commands,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`
 	Error          *DiagnosticError `json:"error,omitempty"`

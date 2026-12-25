@@ -132,6 +132,7 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			antigravityLoginSource:      probe.LoginSource,
 			antigravityFileRetry:        probe.FileRetry,
 			antigravityFileLogin:        probe.FileLogin,
+			availableCommands:           newRuntimeCommandList(probe.AvailableCommands),
 		}
 	}
 	if len(probe.Models.Models) == 0 {
@@ -152,6 +153,7 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		antigravityFileRetry:        probe.FileRetry,
 		antigravityFileLogin:        probe.FileLogin,
 		catalog:                     &probe.Models,
+		availableCommands:           newRuntimeCommandList(probe.AvailableCommands),
 	}
 }
 

@@ -52,6 +52,7 @@ const (
 	agyFakeInitErrCodeEnv         = "AGY_FAKE_INIT_ERR_CODE"
 	agyFakeInitErrMsgEnv          = "AGY_FAKE_INIT_ERR_MSG"
 	agyFakeProbeTargetsEnv        = "AGY_FAKE_PROBE_TARGETS"
+	agyFakeAvailableCommandsEnv   = "AGY_FAKE_AVAILABLE_COMMANDS"
 	// agyFakeCommandEnv names the command a permission request asks for.
 	agyFakeCommandEnv = "AGY_FAKE_COMMAND"
 )
@@ -621,8 +622,18 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				}
 			}
 		}
+		if method == "session/new" {
+			if rawCmds := strings.TrimSpace(os.Getenv(agyFakeAvailableCommandsEnv)); rawCmds != "" {
+				f.update(sessionID, map[string]any{
+					"sessionUpdate":     "available_commands_update",
+					"availableCommands": json.RawMessage(rawCmds),
+				})
+			}
+		}
 		if method == "session/new" && len(f.usageWindows) > 0 {
-			f.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{}})
+			if strings.TrimSpace(os.Getenv(agyFakeAvailableCommandsEnv)) == "" {
+				f.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{}})
+			}
 			if rawDelay := strings.TrimSpace(os.Getenv(agyFakeInitialUsageDelayEnv)); rawDelay != "" {
 				if ms, err := strconv.Atoi(rawDelay); err == nil && ms > 0 {
 					time.Sleep(time.Duration(ms) * time.Millisecond)
@@ -816,6 +827,44 @@ func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string
 	}
 	if f.mode == "empty-end-turn" {
 		f.result(id, map[string]any{"stopReason": "end_turn"})
+		return
+	}
+	if f.mode == "directive-zero-token" {
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": []any{
+				map[string]any{"name": "compact", "description": "Compact conversation"},
+			},
+		})
+		f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Conversation compacted."}})
+		f.result(id, map[string]any{"stopReason": "end_turn"})
+		return
+	}
+	if f.mode == "goal-stop-hook" {
+		f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Goal work finished."}})
+		resp0 := f.callHook(map[string]any{
+			"hookEventName":      "Stop",
+			"conversationId":     sessionID,
+			"executionNum":       3,
+			"continuationActive": false,
+			"terminationReason":  "NO_TOOL_CALL",
+			"fullyIdle":          true,
+		})
+		if resp0.Decision == "continue" {
+			f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FinalGoalReply:" + resp0.Reason}})
+			resp1 := f.callHook(map[string]any{
+				"hookEventName":      "Stop",
+				"conversationId":     sessionID,
+				"executionNum":       4,
+				"continuationActive": false,
+				"terminationReason":  "NO_TOOL_CALL",
+				"fullyIdle":          true,
+			})
+			if resp1.Decision == "continue" {
+				f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "UNEXPECTED_SECOND_CONTINUE"}})
+			}
+		}
+		f.result(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 25, "outputTokens": 10}})
 		return
 	}
 	if os.Getenv(agyFakeMCPCallEnv) == "1" {

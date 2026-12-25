@@ -166,6 +166,7 @@ func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
 type BYORProbeResult struct {
 	AuthenticationRequired bool
 	Models                 ModelList
+	AvailableCommands      []RuntimeCommand
 }
 
 func invocationEnvMap(entries []string) map[string]string {
@@ -270,13 +271,13 @@ func (u byorPromptUsage) count() TokenCount {
 	}
 }
 
-func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
+func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool, commands []RuntimeCommand) {
 	var envelope struct {
 		SessionID string    `json:"sessionId"`
 		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
-		return "", nil, 0, false, false
+		return "", nil, 0, false, false, nil
 	}
 	switch envelope.Update.SessionUpdate {
 	case "usage_update":
@@ -287,11 +288,11 @@ func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64
 			val := *envelope.Update.Used
 			used = &val
 		}
-		return envelope.SessionID, used, size, true, false
+		return envelope.SessionID, used, size, true, false, nil
 	case "available_commands_update":
-		return envelope.SessionID, nil, 0, false, true
+		return envelope.SessionID, nil, 0, false, true, parseACPAvailableCommands(envelope.Update.AvailableCommands)
 	default:
-		return envelope.SessionID, nil, 0, false, false
+		return envelope.SessionID, nil, 0, false, false, nil
 	}
 }
 
@@ -494,12 +495,14 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	}
 
 	var (
-		probeMu        sync.Mutex
-		probeSizeByID  = map[string]int{}
-		probeAnySize   int
-		probeDone      bool
-		probeNotify    = make(chan struct{}, 1)
-		bridgeObserved *dshBridgeReadyParams
+		probeMu           sync.Mutex
+		probeSizeByID     = map[string]int{}
+		probeAnySize      int
+		probeCommandsByID = map[string][]RuntimeCommand{}
+		probeAnyCommands  []RuntimeCommand
+		probeDone         bool
+		probeNotify       = make(chan struct{}, 1)
+		bridgeObserved    *dshBridgeReadyParams
 	)
 	expectedBridgeNonce = strings.TrimSpace(expectedBridgeNonce)
 	if kind == "dsh" {
@@ -532,7 +535,7 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		if frame.Method != "session/update" {
 			return
 		}
-		sid, _, size, isUsage, isCmd := parseBYORUsageUpdate(frame.Params)
+		sid, _, size, isUsage, isCmd, cmds := parseBYORUsageUpdate(frame.Params)
 		if !isUsage && !isCmd {
 			return
 		}
@@ -544,6 +547,12 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 			probeAnySize = size
 			probeDone = true
 		} else if isCmd {
+			if len(cmds) > 0 {
+				if sid != "" {
+					probeCommandsByID[sid] = cmds
+				}
+				probeAnyCommands = cmds
+			}
 			probeDone = true
 		}
 		probeMu.Unlock()
@@ -625,8 +634,18 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		discoveredSize, _ = readDiscoveredSize()
 	}
 
+	probeMu.Lock()
+	var discoveredCommands []RuntimeCommand
+	if session.SessionID != "" && len(probeCommandsByID[session.SessionID]) > 0 {
+		discoveredCommands = CloneRuntimeCommands(probeCommandsByID[session.SessionID])
+	} else if len(probeAnyCommands) > 0 {
+		discoveredCommands = CloneRuntimeCommands(probeAnyCommands)
+	}
+	probeMu.Unlock()
+
 	return BYORProbeResult{
-		Models: byorCatalogFromSessionWithDefault(byor, session, discoveredSize, fallbackDefaultID),
+		Models:            byorCatalogFromSessionWithDefault(byor, session, discoveredSize, fallbackDefaultID),
+		AvailableCommands: discoveredCommands,
 	}, nil
 }
 
