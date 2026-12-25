@@ -38,6 +38,7 @@ import {
   type AgentInput,
   type AgentProvider,
   type AgentRun,
+  type ProviderCompactOptions,
   type ProviderRunContext,
   type RunResult,
   type RuntimeExecutionFailure,
@@ -177,10 +178,7 @@ const formatMessageForRuntime = (message: Message): string =>
   message.rawMessage ||
   message.segments.map((segment) => segment.content).join("");
 
-export interface CompactSessionOptions {
-  readonly instructions?: string;
-  readonly signal: AbortSignal;
-}
+export type CompactSessionOptions = ProviderCompactOptions;
 
 export type CompactSessionResult =
   | {
@@ -580,7 +578,7 @@ export class RunLoop {
       if (controller.signal.aborted || this.#state.hasPendingWork())
         return { status: "input_arrived" };
       const result = await this.#provider.compactSession(this.#runtimeSession, {
-        ...(options.instructions ? { instructions: options.instructions } : {}),
+        ...options,
         signal,
       });
       if (result.status !== "compacted") return result;

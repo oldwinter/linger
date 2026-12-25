@@ -18,6 +18,7 @@ import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
 import {
   acceptReadyConnection,
   defaultAgentPlacement,
+  deferred,
   hello,
   RecordingPeer,
   sequenceIds,
@@ -95,6 +96,63 @@ const connect = async (
 };
 
 describe("RunnerGateway session compaction", () => {
+  it.each(["manual", "auto", "periodic"] as const)(
+    "waits for the %s notice transaction and consumes duplicate receipts once",
+    async (trigger) => {
+      const recorded = deferred<void>();
+      const onSessionCompactUsage = vi.fn(() => recorded.promise);
+      const { gateway, peer, connection } = await connect(compactingHello(), {
+        onSessionCompactUsage,
+      });
+      try {
+        let settled = false;
+        const pending = gateway
+          .compactParkedSession(target, {
+            runtimeType: "codex",
+            trigger,
+            signal: new AbortController().signal,
+          })
+          .finally(() => {
+            settled = true;
+          });
+        const command = await sentCompaction(peer);
+        await compacted(connection, command);
+        await compacted(connection, command);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+        expect(onSessionCompactUsage).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ trigger, compactId: command.compact_id }),
+        );
+        recorded.resolve();
+        await expect(pending).resolves.toMatchObject({ outcome: "compacted" });
+      } finally {
+        recorded.resolve();
+        connection.disconnect();
+      }
+    },
+  );
+
+  it("bounds the wait for a missing notice acknowledgement", async () => {
+    const { gateway, peer, connection } = await connect(compactingHello(), {
+      onSessionCompactUsage: () => new Promise<void>(() => {}),
+    });
+    try {
+      const pending = gateway.compactParkedSession(target, {
+        runtimeType: "codex",
+        trigger: "manual",
+        signal: new AbortController().signal,
+      });
+      const command = await sentCompaction(peer);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await compacted(connection, command);
+      await vi.advanceTimersByTimeAsync(5001);
+      await expect(pending).resolves.toMatchObject({ outcome: "compacted" });
+    } finally {
+      vi.useRealTimers();
+      connection.disconnect();
+    }
+  });
+
   it("sends session.compact and resolves with the Daemon's outcome", async () => {
     const { gateway, peer, connection } = await connect();
     try {
@@ -429,7 +487,9 @@ describe("RunnerGateway session compaction", () => {
   it("stops waiting on abort without a cancel frame and accounts late receipt usage once before cleanup", async () => {
     const usageEvents: RunnerSessionCompactUsageEvent[] = [];
     const { gateway, peer, connection } = await connect(compactingHello(), {
-      onSessionCompactUsage: (event) => usageEvents.push(event),
+      onSessionCompactUsage: (event) => {
+        usageEvents.push(event);
+      },
     });
     try {
       const controller = new AbortController();
@@ -474,7 +534,11 @@ describe("RunnerGateway session compaction", () => {
         runtimes: ["pi"],
         runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"], link: "api" }),
       },
-      { onSessionCompactUsage: (event) => usageEvents.push(event) },
+      {
+        onSessionCompactUsage: (event) => {
+          usageEvents.push(event);
+        },
+      },
       defaultAgentPlacement({ runtime: { type: "pi" } }),
     );
     try {
@@ -535,7 +599,11 @@ describe("RunnerGateway session compaction", () => {
           link: "api",
         }),
       },
-      { onSessionCompactUsage: (event) => usageEvents.push(event) },
+      {
+        onSessionCompactUsage: (event) => {
+          usageEvents.push(event);
+        },
+      },
       defaultAgentPlacement({
         runtime: { type: "claude" },
       }),
@@ -568,6 +636,7 @@ describe("RunnerGateway session compaction", () => {
 
       // 1. Completed compaction with multi-model entries.
       const firstPromise = provider.compactSession!(session, {
+        trigger: "manual",
         signal: new AbortController().signal,
       });
       const cmd1 = await sentCompaction(peer, 0);
@@ -635,6 +704,7 @@ describe("RunnerGateway session compaction", () => {
           runtimeType: "claude",
           outcome: "compacted",
           compactId: cmd1.compact_id,
+          trigger: "manual",
           model: "claude-opus-4-6",
           preTokens: 120_000,
           tenantId: "tenant-acme",
@@ -681,7 +751,9 @@ describe("RunnerGateway session compaction", () => {
     try {
       const usageEvents: RunnerSessionCompactUsageEvent[] = [];
       const { gateway, peer, connection } = await connect(compactingHello(), {
-        onSessionCompactUsage: (event) => usageEvents.push(event),
+        onSessionCompactUsage: (event) => {
+          usageEvents.push(event);
+        },
         heartbeatIntervalMs: 120_000,
       });
       try {
@@ -721,7 +793,11 @@ describe("RunnerGateway session compaction", () => {
           link: "api",
         }),
       },
-      { onSessionCompactUsage: (event) => usageEvents.push(event) },
+      {
+        onSessionCompactUsage: (event) => {
+          usageEvents.push(event);
+        },
+      },
       defaultAgentPlacement({ runtime: { type: "claude" } }),
     );
     try {

@@ -957,6 +957,55 @@ describe("Room compaction controls", () => {
       await composed.release();
     },
   );
+  it("tracks both directions of a live model window change and retains the latest window on disconnect", async () => {
+    const timers = { set: vi.fn(), clear: vi.fn() };
+    let window: number | undefined = 1_000_000;
+    const persistState = vi.fn(async () => {});
+    const { context } = makeTestFeatureContext({
+      runtime: { type: "local", placement: { runtimeType: "codex" } },
+    });
+    const composed = composeContextFeatures({
+      context,
+      features: [
+        createContextRestartFeature({
+          timers,
+          persistState,
+          readContextWindow: () => window,
+        }),
+      ],
+    });
+    await composed.bindSources({ bootstrap: "restored" });
+    expect(await composed.configureCompaction?.(75, 200_000)).toBe(true);
+    const reply = (contextTokens: number) => {
+      composed.onRunTerminal({
+        runId: "r",
+        terminal: { type: "succeeded" },
+        contextTokens,
+      });
+      return composed.decideMaintenance(threshold);
+    };
+    expect(reply(160_000)).toBeNull();
+    expect(reply(750_000)).toMatchObject({
+      reason: "threshold",
+      trigger: "auto",
+    });
+    window = 200_000;
+    expect(reply(150_000)).toMatchObject({
+      reason: "threshold",
+      trigger: "auto",
+    });
+    window = undefined;
+    expect(reply(149_999)).toBeNull();
+    expect(reply(150_000)).toMatchObject({ reason: "threshold" });
+    await composed.flush();
+    expect(persistState).toHaveBeenLastCalledWith(
+      context.ref,
+      expect.objectContaining({ thresholdWindow: 200_000 }),
+      undefined,
+    );
+    await composed.release();
+  });
+
   it("accepts explicit manual or restored thresholds when periodic compaction is disabled", async () => {
     const timers = { set: vi.fn(), clear: vi.fn() };
     const { context } = makeTestFeatureContext({

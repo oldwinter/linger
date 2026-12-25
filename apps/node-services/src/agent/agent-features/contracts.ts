@@ -243,6 +243,7 @@ export type RunStopHookDecision =
 
 /** One maintenance action the core may run on an idle Context. */
 export interface CompactMaintenanceAction {
+  readonly trigger?: "auto" | "periodic";
   readonly kind: "compact";
   /** Short reason for logs and feature bookkeeping. */
   readonly reason: string;

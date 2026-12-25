@@ -280,6 +280,7 @@ export class ContextExecutor<TRuntimeSettings> {
   #steerRead: Promise<void> | null = null;
   #steerReadAgain = false;
   #inputEpoch = 0;
+  #manualMaintenance = false;
   readonly #sessionRecoveryCounts = new Map<string, number>();
   readonly #sessionRecoveryExhaustedRunIds = new Set<string>();
   readonly #partialWorkRecoveredRunIds = new Set<string>();
@@ -1153,6 +1154,8 @@ export class ContextExecutor<TRuntimeSettings> {
     features.onMaintenance({ phase: "started", trigger, action });
     try {
       const result = await this.compactSession({
+        trigger:
+          trigger.kind === "manual" ? "manual" : (action.trigger ?? "periodic"),
         ...(action.instructions ? { instructions: action.instructions } : {}),
         signal: AbortSignal.any([
           this.#featureScope.signal,
@@ -1267,6 +1270,9 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   #attemptIdleSuspend(): Promise<void> {
+    // A manually requested save or compaction owns its whole transition,
+    // including the final checkpoint. Start a fresh window when it finishes.
+    if (this.#manualMaintenance) return Promise.resolve();
     return this.#appendTransition(async () => {
       const idleTimeoutMs = this.#idleTimeout();
       if (this.#isLazyRestoreIdle()) {
@@ -1620,14 +1626,47 @@ export class ContextExecutor<TRuntimeSettings> {
     runtimeType: string,
     threshold?: { percent: number; window: number },
   ): Promise<string> {
-    if (
-      this.#stopped ||
-      !this.#host.owns(this) ||
-      this.#status !== "active" ||
-      configuredRuntimeName(this.runtime) !== runtimeType
-    )
-      return "unavailable";
-    if (!this.#isIdle()) return "busy";
+    if (this.#manualMaintenance || this.isBusy()) return "busy";
+    if (this.#status !== "active") return "suspended";
+    this.#manualMaintenance = true;
+    this.renewIdleWindow();
+    const epoch = this.#inputEpoch;
+    try {
+      return await this.#host.runContext(this.ref, async () => {
+        let status = "unavailable";
+        await this.#appendTransition(async () => {
+          if (
+            this.#stopped ||
+            this.#host.isClosing() ||
+            !this.#host.owns(this) ||
+            configuredRuntimeName(this.runtime) !== runtimeType
+          )
+            return;
+          if (this.#status !== "active" || this.#targetResidency !== "active") {
+            status = "suspended";
+            return;
+          }
+          if (this.#inputEpoch !== epoch || !this.#isIdle()) {
+            status = "busy";
+            return;
+          }
+          status = await this.#performCompactionRequest(threshold);
+        });
+        return status;
+      });
+    } finally {
+      this.#manualMaintenance = false;
+      if (!this.isBusy()) {
+        this.clearIdleTimer();
+        this.scheduleIdleTimer();
+      }
+    }
+  }
+
+  async #performCompactionRequest(threshold?: {
+    percent: number;
+    window: number;
+  }): Promise<string> {
     if (threshold) {
       return (await this.features.configureCompaction?.(
         threshold.percent,

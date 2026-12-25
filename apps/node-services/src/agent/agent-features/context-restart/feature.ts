@@ -25,6 +25,8 @@ export interface ContextRestartFeatureDeps {
   readonly timers: FeatureTimers;
   readonly periodMs?: number;
   readonly disablePeriodic?: boolean;
+  /** Resolve the current model from the live Computer catalog, without a network call. */
+  readonly readContextWindow?: (runtime: unknown) => number | undefined;
   readonly now?: () => number;
   readonly readSessionRevision?: (
     ref: Readonly<ExecutionContextRef>,
@@ -330,6 +332,12 @@ export const createContextRestartFeature = (
                 notice === undefined
               )
                 return;
+              if (thresholdPercent && runtimeType !== "pi") {
+                const window = deps.readContextWindow?.(context.runtime);
+                if (window && Number.isSafeInteger(window) && window > 0) {
+                  thresholdWindow = window;
+                }
+              }
               const used = event.contextTokens;
               if (
                 runtimeType !== "pi" &&
@@ -371,7 +379,7 @@ export const createContextRestartFeature = (
             if (trigger.kind === "timer" && trigger.name === THRESHOLD_TIMER) {
               if (!thresholdDue) return null;
               thresholdDue = false;
-              return compact("threshold");
+              return { ...compact("threshold"), trigger: "auto" };
             }
             if (deps.disablePeriodic) return null;
             if (trigger.kind === "timer") {

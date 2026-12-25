@@ -97,7 +97,11 @@ export interface BuiltinFeatureServices {
    */
   readonly contextRestart?: Pick<
     ContextRestartFeatureDeps,
-    "periodMs" | "persistState" | "readSessionRevision" | "disablePeriodic"
+    | "periodMs"
+    | "persistState"
+    | "readSessionRevision"
+    | "disablePeriodic"
+    | "readContextWindow"
   >;
   /** Reads the represented Human's memory.md; absent disables user-memory. */
   readonly resolveUserMemory?: UserMemoryResolver;

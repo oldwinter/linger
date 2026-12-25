@@ -1,3 +1,4 @@
+import type { CompactionTrigger } from "../../usage-totals.js";
 import type { RunKind, RunPriority } from "../../model-tasks.js";
 import { redactSensitiveText } from "../../sensitive-text.js";
 import type { RuntimeHistoryOptions, RuntimeHistoryPage } from "./history.js";
@@ -576,6 +577,7 @@ export interface AgentProvider {
 }
 
 export interface ProviderCompactOptions {
+  readonly trigger?: CompactionTrigger;
   /** Extra keep-requirements; Runtimes without a custom prompt ignore them. */
   readonly instructions?: string;
   readonly signal: AbortSignal;

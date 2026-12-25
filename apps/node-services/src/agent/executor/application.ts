@@ -717,6 +717,21 @@ export const createAgentManagerApplication = (
       ...(stateBackend.kind === "teamhub"
         ? {
             contextRestart: {
+              readContextWindow: (runtime) => {
+                try {
+                  const settings = parseRuntimeSettings(runtime);
+                  if (!settings.model) return undefined;
+                  return options.runnerGateway?.requireLocalPlacement(
+                    settings.placement,
+                    settings.model,
+                    settings.reasoningEffort,
+                  ).contextWindow;
+                } catch {
+                  // A reconnect may temporarily remove the live catalog. Keep
+                  // the last window observed on this session in that case.
+                  return undefined;
+                }
+              },
               disablePeriodic:
                 !agentMemoryServices || !options.agentMemoryMaintenance,
               readSessionRevision: (ref) => sessionRevisions.read(ref),

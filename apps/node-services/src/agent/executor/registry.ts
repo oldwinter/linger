@@ -1100,7 +1100,8 @@ export class ExecutorRegistry<
   ): Promise<string> {
     return this.#duringOpen(async () => {
       const context = this.#contexts.get(encodeExecutionContextRef(ref));
-      if (!context || ref.kind !== "meta") return "unavailable";
+      if (ref.kind !== "meta") return "unavailable";
+      if (!context) return "suspended";
       return context.requestCompaction(runtimeType, threshold);
     });
   }
