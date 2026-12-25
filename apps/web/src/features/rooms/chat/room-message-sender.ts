@@ -34,6 +34,8 @@ export interface RoomMessageSender {
   }): Promise<void>;
   createMessage(input: {
     attachments: TeamHubCompositionAttachmentInput[];
+    uploadAttempts?: number[];
+    saveUploadAttempts?: (attempts: number[]) => Promise<void>;
     body: string;
     contextDocumentVersionIds?: string[];
     deliveryMode?: TeamHubMessageDeliveryMode;
@@ -116,6 +118,7 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
 
   async function stageAttachment(input: {
     attachment: TeamHubCompositionAttachmentInput;
+    replayAttempt?: number;
     idempotencyKey: string;
     onProgress?: (progress: number) => void;
     roomId: string;
@@ -123,10 +126,15 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
   }) {
     const intent = compositionIntent(input.idempotencyKey);
     const previous = intent.uploads.get(input.attachment.clientId);
-    if (previous?.upload && previous.status === "available") {
+    if (
+      previous?.upload &&
+      previous.status === "available" &&
+      (input.replayAttempt === undefined ||
+        previous.attempt === input.replayAttempt + 1)
+    ) {
       return previous.upload;
     }
-    const attempt = previous?.attempt ?? 0;
+    const attempt = input.replayAttempt ?? previous?.attempt ?? 0;
     intent.uploads.set(input.attachment.clientId, {
       attempt: attempt + 1,
       clientId: input.attachment.clientId,
@@ -145,7 +153,11 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
     );
     if (input.signal?.aborted) {
       await cancelUpload(input.roomId, upload.id);
-      intent.uploads.delete(input.attachment.clientId);
+      intent.uploads.set(input.attachment.clientId, {
+        attempt: attempt + 1,
+        clientId: input.attachment.clientId,
+        status: "cancelled",
+      });
       throw new DOMException("The operation was aborted.", "AbortError");
     }
     intent.uploads.set(input.attachment.clientId, {
@@ -188,9 +200,10 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
       }
 
       const uploadResults = await Promise.allSettled(
-        input.attachments.map((attachment) =>
+        input.attachments.map((attachment, index) =>
           stageAttachment({
             attachment,
+            replayAttempt: input.uploadAttempts?.[index],
             idempotencyKey: input.idempotencyKey,
             onProgress: (progress) =>
               input.onAttachmentProgress?.(attachment.clientId, progress),
@@ -204,9 +217,39 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           result.status === "rejected",
       );
       if (failedUpload) {
+        // Leaving during staging cancels the finished files. Replaying their
+        // old keys would return the already deleted uploads on the next try.
+        if (
+          input.signal?.aborted &&
+          !intent.createAttempted &&
+          input.saveUploadAttempts
+        ) {
+          const attempts = input.attachments.map(({ clientId }, index) => {
+            const upload = intent.uploads.get(clientId);
+            return upload?.status === "cancelled"
+              ? upload.attempt
+              : (input.uploadAttempts?.[index] ?? 0);
+          });
+          if (attempts.some((n, i) => n !== (input.uploadAttempts?.[i] ?? 0)))
+            await input.saveUploadAttempts(attempts);
+        }
         throw failedUpload.reason;
       }
       input.signal?.throwIfAborted();
+      // A staged file may already be on a retry key when Send is clicked.
+      // Persist only its attempt number before the command can reach TeamHub.
+      const attempts = input.attachments.map(
+        ({ clientId }) => intent.uploads.get(clientId)!.attempt - 1,
+      );
+      if (
+        input.saveUploadAttempts &&
+        attempts.some(
+          (attempt, index) => attempt !== (input.uploadAttempts?.[index] ?? 0),
+        )
+      ) {
+        await input.saveUploadAttempts(attempts);
+        input.signal?.throwIfAborted();
+      }
       const uploads = uploadResults.map((result) => {
         if (result.status !== "fulfilled") {
           throw new Error("unreachable upload state");

@@ -496,15 +496,16 @@ export function RoomChatTimelineSection({
         (item) => item.clientId === clientId,
       );
       if (!pending || !composerRef.current) return;
-      composerRef.current.restoreDraft({
-        body: pending.body,
-        mentions: pending.mentions,
-        mentionTokens: pending.mentionTokens,
+      await cancelMessage(clientId, () => {
+        composerRef.current?.restoreDraft({
+          body: pending.body,
+          mentions: pending.mentions,
+          mentionTokens: pending.mentionTokens,
+        });
+        if (pending.contextMessages.length) {
+          holdReply(pending.contextMessages[0]!);
+        }
       });
-      if (pending.contextMessages.length) {
-        holdReply(pending.contextMessages[0]!);
-      }
-      await cancelMessage(clientId);
     },
     [cancelMessage, composerRef, conversation.pendingMessages, holdReply],
   );

@@ -8,6 +8,8 @@ import { composerMessages } from "./composer.messages";
  * switch or a reload. A stored name keeps its meaning forever.
  */
 export type PendingMessageFailureReason =
+  | "attachment_unavailable"
+  | "draft_restore_failed"
   | "delivery_interrupted"
   | "delivery_may_have_reached"
   | "delivery_unconfirmed"
@@ -18,16 +20,21 @@ export type PendingMessageFailureReason =
 
 export interface PendingMessageFailure {
   reason: PendingMessageFailureReason;
+  storageFull?: boolean;
   /** What the browser said about a storage failure; shown as it came. */
   detail?: string;
 }
 
 /** The sentence for a failure; nothing for a reason this client does not know. */
 export function describePendingMessageFailure(
-  { detail, reason }: PendingMessageFailure,
+  { detail, reason, storageFull }: PendingMessageFailure,
   t: Translate,
 ): string | undefined {
   switch (reason) {
+    case "attachment_unavailable":
+      return t(composerMessages.uploadFailed);
+    case "draft_restore_failed":
+      return t(composerMessages.outboxNormalizationFailed);
     case "delivery_interrupted":
       return t(composerMessages.deliveryInterrupted);
     case "delivery_may_have_reached":
@@ -44,8 +51,8 @@ export function describePendingMessageFailure(
         ? t(composerMessages.outboxCancelFailedDetail, { detail })
         : t(composerMessages.outboxCancelFailed);
     case "outbox_cleanup_failed":
-      return detail
-        ? t(composerMessages.outboxCleanupFailedDetail, { detail })
+      return storageFull
+        ? t(composerMessages.saveLocallyStorageFull)
         : t(composerMessages.outboxCleanupFailed);
     default:
       return undefined;

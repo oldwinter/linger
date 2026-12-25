@@ -597,6 +597,9 @@ describe("Room Chat", () => {
       "title",
       "Fixture staging failed.",
     );
+    expect(
+      screen.queryByRole("button", { name: "Restore to draft" }),
+    ).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
     expect(screen.queryByLabelText("Selected reply context")).toBeNull();
     expect(screen.getByLabelText("Message Room")).toHaveValue("");
@@ -732,12 +735,18 @@ describe("Room Chat", () => {
     fireEvent.change(editor, { target: { value: "Ambiguous delivery" } });
     fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
-    const notSent = await screen.findByText("Not sent");
-    expect(notSent).toBeVisible();
-    expect(notSent.closest('[role="alert"]')).toHaveAttribute(
+    const uncertain = await screen.findByText(
+      "It may have sent. Retry won't send it twice.",
+    );
+    expect(uncertain).toBeVisible();
+    expect(uncertain.closest('[role="alert"]')).toHaveAttribute(
       "title",
       "It may have sent. Retry won't send it twice.",
     );
+    expect(screen.queryByText("Not sent")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Restore to draft" }),
+    ).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 

@@ -1070,46 +1070,66 @@ describe("ThreadPanel", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
-  it("keeps a failed reply after the Thread reopens and retries it with the same key", async () => {
-    const runtime = createTestTeamHubRuntime();
-    acceptRoomMessages(runtime);
-    const root = await fixtureRoot(runtime);
-    const createMessage = vi
-      .spyOn(roomMessageSender(runtime.client), "createMessage")
-      .mockRejectedValueOnce(offline());
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const panel = (
-      <ThreadPanel
-        accountId="account-jenny"
-        mentionOptions={[codex]}
-        rootMessage={root}
-        tenantId="tenant-northstar"
-      />
-    );
-    const first = render(wrap(runtime, panel, queryClient));
-    await sendReply("Retry me later");
+  it.each([
+    [offline(), "It may have sent. Retry won't send it twice.", false],
+    [
+      new TeamHubError({
+        code: "INVALID_REQUEST",
+        message: "Rejected",
+        status: 400,
+      }),
+      "Not sent",
+      true,
+    ],
+  ] as const)(
+    "keeps a reply marked %s after the Thread reopens and retries it with the same key",
+    async (error, label, canRestore) => {
+      const runtime = createTestTeamHubRuntime();
+      acceptRoomMessages(runtime);
+      const root = await fixtureRoot(runtime);
+      const createMessage = vi
+        .spyOn(roomMessageSender(runtime.client), "createMessage")
+        .mockRejectedValueOnce(error);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const panel = (
+        <ThreadPanel
+          accountId="account-jenny"
+          mentionOptions={[codex]}
+          rootMessage={root}
+          tenantId="tenant-northstar"
+        />
+      );
+      const first = render(wrap(runtime, panel, queryClient));
+      await sendReply("Retry me later");
 
-    expect(await screen.findByText("Not sent")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
-    first.unmount();
+      expect(await screen.findByText(label)).toBeVisible();
+      expect(!!screen.queryByRole("button", { name: "Restore to draft" })).toBe(
+        canRestore,
+      );
+      expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+      first.unmount();
 
-    render(wrap(runtime, panel, queryClient));
-    expect(await screen.findByText("Not sent")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      render(wrap(runtime, panel, queryClient));
+      expect(await screen.findByText(label)).toBeVisible();
+      expect(!!screen.queryByRole("button", { name: "Restore to draft" })).toBe(
+        canRestore,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
-    await waitFor(() => expect(createMessage).toHaveBeenCalledTimes(2));
-    expect(createMessage.mock.calls[1]?.[0].idempotencyKey).toBe(
-      createMessage.mock.calls[0]?.[0].idempotencyKey,
-    );
-    await waitFor(() => expect(screen.queryByText("Not sent")).toBeNull());
-    expect(
-      within(screen.getByLabelText("Thread timeline")).getByText(
-        "Retry me later",
-      ),
-    ).toBeVisible();
-  });
+      await waitFor(() => expect(createMessage).toHaveBeenCalledTimes(2));
+      expect(createMessage.mock.calls[1]?.[0].idempotencyKey).toBe(
+        createMessage.mock.calls[0]?.[0].idempotencyKey,
+      );
+      await waitFor(() => expect(screen.queryByText(label)).toBeNull());
+      expect(
+        within(screen.getByLabelText("Thread timeline")).getByText(
+          "Retry me later",
+        ),
+      ).toBeVisible();
+    },
+  );
 
   it("mentions a reply's author from their name", async () => {
     const runtime = createTestTeamHubRuntime();
@@ -1157,7 +1177,13 @@ describe("ThreadPanel", () => {
     const root = await fixtureRoot(runtime);
     const createMessage = vi
       .spyOn(roomMessageSender(runtime.client), "createMessage")
-      .mockRejectedValueOnce(offline());
+      .mockRejectedValueOnce(
+        new TeamHubError({
+          code: "INVALID_REQUEST",
+          message: "Rejected",
+          status: 400,
+        }),
+      );
     render(
       wrap(
         runtime,

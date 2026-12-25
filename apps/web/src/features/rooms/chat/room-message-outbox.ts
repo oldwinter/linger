@@ -25,6 +25,14 @@ export interface RoomMessageOutboxScope {
 }
 
 export type PersistedRoomMessageIntent = PendingRoomMessage & {
+  /** Random lock name shared only by tabs handling this intent. */
+  deliveryLock?: string;
+  /** Only needed when Web Locks are unavailable. Never changes createdAt. */
+  deliveryLease?: { owner: string; until: number };
+  /** Upload key suffixes in attachment order. Never persist upload credentials. */
+  uploadAttempts?: number[];
+  /** After a successful POST, only local cleanup is allowed. */
+  confirmedMessageId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   attachmentInputs: TeamHubCompositionAttachmentInput[];
@@ -36,14 +44,81 @@ export type PersistedRoomMessageIntent = PendingRoomMessage & {
   wireBody: string;
 };
 
+// Replace this exact intent before deletion. A reload between the two writes
+// can finish cleanup without retaining the text, reply context or files.
+export function roomMessageReceipt(
+  { clientId, createdAt, idempotencyKey, scope }: PersistedRoomMessageIntent,
+  confirmedMessageId: string,
+): PersistedRoomMessageIntent {
+  return {
+    clientId,
+    confirmedMessageId,
+    createdAt,
+    idempotencyKey,
+    scope,
+    // Older clients must not retry this record on visibility changes.
+    heldByPerson: true,
+    status: "unknown",
+    body: "",
+    wireBody: "",
+    attachments: [],
+    attachmentInputs: [],
+    contextDocumentVersionIds: [],
+    contextMessages: [],
+    documentReferences: [],
+    mentions: [],
+    skillReferences: [],
+  };
+}
+
+type Guard = PendingRoomMessage["status"] | PersistedRoomMessageIntent;
+
 export interface RoomMessageOutbox {
   clearAccount(accountId: string): Promise<void>;
   list(scope: RoomMessageOutboxScope): Promise<PersistedRoomMessageIntent[]>;
-  put(intent: PersistedRoomMessageIntent): Promise<void>;
-  remove(scope: RoomMessageOutboxScope, clientId: string): Promise<void>;
+  get?(
+    scope: RoomMessageOutboxScope,
+    clientId: string,
+  ): Promise<PersistedRoomMessageIntent | undefined>;
+  put(
+    intent: PersistedRoomMessageIntent,
+    guard?: "update" | Guard,
+  ): Promise<void>;
+  remove(
+    scope: RoomMessageOutboxScope,
+    clientId: string,
+    expected?: Guard,
+  ): Promise<void>;
+  renew?(intent: PersistedRoomMessageIntent, until: number): Promise<void>;
+  onRemoval?(listener: () => void): () => void;
 }
 
 type StoredIntent = PersistedRoomMessageIntent & { key: string };
+
+export class StaleRoomMessageIntent extends Error {}
+
+function checkIntent(
+  saved: PersistedRoomMessageIntent | undefined,
+  expected?: Guard,
+) {
+  if (
+    !saved ||
+    saved.confirmedMessageId ||
+    (typeof expected === "string" && saved.status !== expected) ||
+    (typeof expected === "object" &&
+      (saved.status !== expected.status ||
+        saved.idempotencyKey !== expected.idempotencyKey ||
+        saved.uploadAttempts?.length !== expected.uploadAttempts?.length ||
+        saved.uploadAttempts?.some(
+          (attempt, i) => attempt !== expected.uploadAttempts?.[i],
+        ) ||
+        saved.heldByPerson !== expected.heldByPerson ||
+        saved.deliveryLease?.owner !== expected.deliveryLease?.owner ||
+        saved.deliveryLease?.until !== expected.deliveryLease?.until))
+  ) {
+    throw new StaleRoomMessageIntent();
+  }
+}
 
 export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
   const intents = new Map<string, PersistedRoomMessageIntent>();
@@ -62,13 +137,24 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
         sameScope(intent.scope, scope) ? [cloneIntent(intent)] : [],
       );
     },
-    async put(intent) {
+    async get(scope, clientId) {
+      const intent = intents.get(intentKey(scope, clientId));
+      return intent && cloneIntent(intent);
+    },
+    async put(intent, guard) {
+      if (guard)
+        checkIntent(
+          intents.get(intentKey(intent.scope, intent.clientId)),
+          guard === "update" ? undefined : guard,
+        );
       intents.set(
         intentKey(intent.scope, intent.clientId),
         cloneIntent(intent),
       );
     },
-    async remove(scope, clientId) {
+    async remove(scope, clientId, expected) {
+      if (expected)
+        checkIntent(intents.get(intentKey(scope, clientId)), expected);
       intents.delete(intentKey(scope, clientId));
     },
   };
@@ -79,13 +165,26 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
     return createMemoryRoomMessageOutbox();
   }
   const transaction = createOutboxTransactionFactory();
+  // Only signal invalidation. Neither message content nor identifiers leave IndexedDB.
+  let changes: BroadcastChannel | undefined;
+  try {
+    if (typeof window !== "undefined" && window.BroadcastChannel)
+      changes = new window.BroadcastChannel("linger-room-outbox");
+  } catch {
+    // Restricted browser contexts can deny the channel but allow IndexedDB.
+  }
   return {
+    onRemoval(listener) {
+      changes?.addEventListener("message", listener);
+      return () => changes?.removeEventListener("message", listener);
+    },
     async clearAccount(accountId) {
       await deleteIntents(
         transaction,
         accountIndex,
         IDBKeyRange.only(accountId),
       );
+      changes?.postMessage(null);
     },
     async list(scope) {
       await deleteIntents(
@@ -104,23 +203,91 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
         return [intent];
       });
     },
-    async put(intent) {
-      await runRequest(transaction("readwrite"), (store) =>
-        store.put({
-          ...intent,
-          key: intentKey(intent.scope, intent.clientId),
-        } satisfies StoredIntent),
+    async get(scope, clientId) {
+      const record = await runRequest<StoredIntent | undefined>(
+        transaction("readonly"),
+        (store) => store.get(intentKey(scope, clientId)),
       );
+      if (!record) return;
+      const intent = { ...record };
+      delete (intent as Partial<StoredIntent>).key;
+      return intent;
     },
-    async remove(scope, clientId) {
-      await runRequest(transaction("readwrite"), (store) =>
-        store.delete(intentKey(scope, clientId)),
-      );
+    async renew(intent, until) {
+      const key = intentKey(intent.scope, intent.clientId);
+      await changeExisting(transaction, key, "sending", (store, saved) => {
+        if (
+          !saved.deliveryLease ||
+          saved.deliveryLease.owner !== intent.deliveryLease?.owner
+        )
+          throw new StaleRoomMessageIntent();
+        store.put({
+          ...saved,
+          deliveryLease: { ...saved.deliveryLease, until },
+        });
+      });
+    },
+    async put(intent, guard) {
+      const key = intentKey(intent.scope, intent.clientId);
+      const write = (store: IDBObjectStore) =>
+        store.put({ ...intent, key } satisfies StoredIntent);
+      if (guard) {
+        await changeExisting(
+          transaction,
+          key,
+          guard === "update" ? undefined : guard,
+          (store, saved) => {
+            if (
+              guard === "update" &&
+              !intent.confirmedMessageId &&
+              saved.deliveryLease?.owner !== intent.deliveryLease?.owner
+            )
+              throw new StaleRoomMessageIntent();
+            write(store);
+          },
+        );
+      } else {
+        await runRequest(transaction("readwrite"), write);
+      }
+      if (intent.status !== "sending") changes?.postMessage(null);
+    },
+    async remove(scope, clientId, expected) {
+      const key = intentKey(scope, clientId);
+      const remove = (store: IDBObjectStore) => store.delete(key);
+      if (expected) await changeExisting(transaction, key, expected, remove);
+      else await runRequest(transaction("readwrite"), remove);
+      changes?.postMessage(null);
     },
   };
 }
 
 export const browserRoomMessageOutbox = createBrowserRoomMessageOutbox();
+
+// Read and mutate in one transaction. An old snapshot cannot recreate a
+// deleted row, overwrite a receipt, or cancel another tab's active retry.
+async function changeExisting(
+  transaction: OutboxTransactionFactory,
+  key: string,
+  expected: Guard | undefined,
+  change: (store: IDBObjectStore, saved: StoredIntent) => void,
+) {
+  const tx = await transaction("readwrite");
+  await new Promise<void>((resolve, reject) => {
+    const store = tx.objectStore(intentStore);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      try {
+        checkIntent(read.result, expected);
+        change(store, read.result);
+      } catch (error) {
+        reject(error);
+      }
+    };
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.oncomplete = () => resolve();
+  });
+}
 
 type OutboxTransactionFactory = (
   mode: IDBTransactionMode,
@@ -267,7 +434,7 @@ function expiryCutoff() {
   return Date.now() - intentRetentionMs;
 }
 
-function sameScope(
+export function sameScope(
   first: RoomMessageOutboxScope,
   second: RoomMessageOutboxScope,
 ) {
