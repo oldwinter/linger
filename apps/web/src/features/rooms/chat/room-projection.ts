@@ -1,3 +1,4 @@
+import { notifyMembershipChange } from "../privacy-hold-lingerx/membership";
 import type { TeamHubRoom } from "@/features/teamhub/teamhub-types";
 import { meetingsQueryKey } from "@/features/memory/memory-queries";
 import { refreshQueriesInBackground } from "@/features/teamhub/background-query-refresh";
@@ -387,6 +388,14 @@ async function projectEvent(
       await access.onRoomAccessInvalidated?.();
       return;
     case "room.member.removed":
+      notifyMembershipChange({
+        client: queryClient,
+        tenantId,
+        roomId,
+        actorId: access.currentActorId,
+        member: payload.member,
+        removed: true,
+      });
       if (
         access.currentActorId &&
         payload.member.actor.id === access.currentActorId
@@ -399,6 +408,13 @@ async function projectEvent(
       });
       return;
     case "room.member.added":
+      notifyMembershipChange({
+        client: queryClient,
+        tenantId,
+        roomId,
+        actorId: access.currentActorId,
+        member: payload.member,
+      });
       await Promise.all([
         refreshQueriesInBackground(queryClient, {
           queryKey: roomMembersQueryKey(tenantId, roomId),

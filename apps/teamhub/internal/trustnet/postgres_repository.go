@@ -411,11 +411,11 @@ func (r *PostgresRepository) CreateExchange(ctx context.Context, ex ExchangeReco
 		`INSERT INTO public.trust_a2a_exchanges (
 			id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
 			disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
-			file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+			file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at, origin_room_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
 		ex.ID, ex.TenantID, ex.AccountID, ex.PeerID, nullableString(ex.GroupContextID), ex.Direction, ex.Protocol, ex.Status,
 		ex.DisclosureSummary, ex.PayloadSHA256, ex.PayloadSealed, ex.WireEnvelopeB64, ex.RemoteEnvelopeID,
-		ex.FileName, ex.FileSizeBytes, ex.FileSHA256, ex.ApprovedAt, ex.DecidedAt, ex.CreatedAt, ex.UpdatedAt,
+		ex.FileName, ex.FileSizeBytes, ex.FileSHA256, ex.ApprovedAt, ex.DecidedAt, ex.CreatedAt, ex.UpdatedAt, ex.OriginRoomID,
 	)
 	return mapTrustPGError(err)
 }
@@ -479,14 +479,14 @@ func (r *PostgresRepository) GetExchange(ctx context.Context, tenantID, accountI
 	err := r.pool.QueryRow(ctx,
 		`SELECT id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
 		        disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
-		        file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at
+		        file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at, origin_room_id
 		 FROM public.trust_a2a_exchanges
 		 WHERE id = $1 AND tenant_id = $2 AND account_id = $3`,
 		exchangeID, tenantID, accountID,
 	).Scan(
 		&out.ID, &out.TenantID, &out.AccountID, &out.PeerID, &grpID, &out.Direction, &out.Protocol, &out.Status,
 		&out.DisclosureSummary, &out.PayloadSHA256, &out.PayloadSealed, &out.WireEnvelopeB64, &out.RemoteEnvelopeID,
-		&out.FileName, &out.FileSizeBytes, &out.FileSHA256, &out.ApprovedAt, &out.DecidedAt, &out.CreatedAt, &out.UpdatedAt,
+		&out.FileName, &out.FileSizeBytes, &out.FileSHA256, &out.ApprovedAt, &out.DecidedAt, &out.CreatedAt, &out.UpdatedAt, &out.OriginRoomID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExchangeRecord{}, false, nil
@@ -505,7 +505,7 @@ func (r *PostgresRepository) ListExchanges(ctx context.Context, tenantID, accoun
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
 		        disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
-		        file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at
+		        file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at, origin_room_id
 		 FROM public.trust_a2a_exchanges
 		 WHERE tenant_id = $1 AND account_id = $2
 		   AND ($3 = '' OR peer_id = $3)
@@ -527,7 +527,7 @@ func (r *PostgresRepository) ListExchanges(ctx context.Context, tenantID, accoun
 		if err := rows.Scan(
 			&rec.ID, &rec.TenantID, &rec.AccountID, &rec.PeerID, &grpID, &rec.Direction, &rec.Protocol, &rec.Status,
 			&rec.DisclosureSummary, &rec.PayloadSHA256, &rec.PayloadSealed, &rec.WireEnvelopeB64, &rec.RemoteEnvelopeID,
-			&rec.FileName, &rec.FileSizeBytes, &rec.FileSHA256, &rec.ApprovedAt, &rec.DecidedAt, &rec.CreatedAt, &rec.UpdatedAt,
+			&rec.FileName, &rec.FileSizeBytes, &rec.FileSHA256, &rec.ApprovedAt, &rec.DecidedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.OriginRoomID,
 		); err != nil {
 			return nil, err
 		}
@@ -570,6 +570,10 @@ func (r *PostgresRepository) ClaimExchangeTransition(ctx context.Context, in Exc
 		ts := in.DecidedAt
 		decidedP = &ts
 	}
+	seen := in.Reviewed
+	if seen == nil {
+		seen = &ExchangeRecord{}
+	}
 	err := r.pool.QueryRow(ctx,
 		`UPDATE public.trust_a2a_exchanges
 		 SET status = $5,
@@ -578,14 +582,22 @@ func (r *PostgresRepository) ClaimExchangeTransition(ctx context.Context, in Exc
 		     decided_at = COALESCE($8, decided_at),
 		     updated_at = $9
 		 WHERE id = $1 AND tenant_id = $2 AND account_id = $3 AND status = $4
-		 RETURNING id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
+  AND (NOT $7 OR (
+    payload_sha256=$10 AND payload_sealed=$11 AND origin_room_id=$12 AND peer_id=$13 AND coalesce(group_context_id,'')=$14
+    AND (origin_room_id='' OR EXISTS (`+reviewRoomSQL+`$12))
+    AND EXISTS (SELECT 1 FROM public.trust_peers p WHERE p.id=$13 AND p.tenant_id=$2 AND p.account_id=$3 AND p.status='active')
+    AND ($14='' OR EXISTS (SELECT 1 FROM public.trust_group_contexts g WHERE g.id=$14 AND g.tenant_id=$2 AND g.account_id=$3
+     AND g.status='active' AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp()) AND $13=ANY(g.member_peer_ids)
+     AND g.isolation_mode='strict_ephemeral' AND NOT (g.allow_personal_memory OR g.allow_local_vault OR g.allow_personal_connectors)))
+  ))
+   RETURNING id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
 		           disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
-		           file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at`,
-		in.ExchangeID, in.TenantID, in.AccountID, in.ExpectedStatus, in.NextStatus, in.WireEnvelopeB64, in.SetApproved, decidedP, in.Now,
+		           file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at, origin_room_id`,
+		in.ExchangeID, in.TenantID, in.AccountID, in.ExpectedStatus, in.NextStatus, in.WireEnvelopeB64, in.SetApproved, decidedP, in.Now, seen.PayloadSHA256, seen.PayloadSealed, seen.OriginRoomID, seen.PeerID, seen.GroupContextID,
 	).Scan(
 		&out.ID, &out.TenantID, &out.AccountID, &out.PeerID, &grpID, &out.Direction, &out.Protocol, &out.Status,
 		&out.DisclosureSummary, &out.PayloadSHA256, &out.PayloadSealed, &out.WireEnvelopeB64, &out.RemoteEnvelopeID,
-		&out.FileName, &out.FileSizeBytes, &out.FileSHA256, &out.ApprovedAt, &out.DecidedAt, &out.CreatedAt, &out.UpdatedAt,
+		&out.FileName, &out.FileSizeBytes, &out.FileSHA256, &out.ApprovedAt, &out.DecidedAt, &out.CreatedAt, &out.UpdatedAt, &out.OriginRoomID,
 	)
 	if err == nil {
 		if grpID != nil {

@@ -751,6 +751,18 @@ components:
         raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is
         non-empty.
       properties:
+        expected_membership:
+          description: Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [actor_id, joined_at]
+            properties:
+              actor_id:
+                $ref: "./common.yaml#/components/schemas/Id"
+              joined_at:
+                $ref: "./common.yaml#/components/schemas/Timestamp"
         message_kind:
           allOf:
             - $ref: "./common.yaml#/components/schemas/MessageKind"

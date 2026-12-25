@@ -44,6 +44,7 @@ export type LocalQueueWriteErrorReason =
   | "storage_error";
 
 export interface LocalQueuedPromptItem {
+  readonly reviewedRoster?: string;
   readonly id: string;
   /** Persistent per-item idempotency key reused across retries; rotated only when body text changes. */
   readonly idempotencyKey: string;
@@ -374,6 +375,9 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
       : `lq-idem-${value.id}`;
   const mentionTokens = parseMentionTokens(value.mentionTokens);
   return {
+    ...(typeof value.reviewedRoster === "string"
+      ? { reviewedRoster: value.reviewedRoster }
+      : {}),
     body: normalizedBody,
     createdAt,
     documentReferences: Array.isArray(value.documentReferences)
@@ -861,6 +865,7 @@ function createQueuedPromptId(): string {
 export function enqueueLocalQueueItem(
   scope: LocalQueueScope,
   input: {
+    readonly expectedMembership?: import("../../privacy-hold-lingerx/membership").Audience;
     readonly body: string;
     readonly documentReferences?: readonly TeamHubMessageDocumentReference[];
     /**
@@ -906,6 +911,9 @@ export function enqueueLocalQueueItem(
   }
   const now = Date.now();
   const item: LocalQueuedPromptItem = {
+    ...(input.expectedMembership
+      ? { reviewedRoster: JSON.stringify(input.expectedMembership) }
+      : {}),
     body: normalizedBody,
     createdAt: now,
     documentReferences: input.documentReferences

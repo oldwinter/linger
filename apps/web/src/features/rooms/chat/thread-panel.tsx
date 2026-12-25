@@ -1,3 +1,5 @@
+import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
+import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
 import {
   useInfiniteQuery,
   useQuery,
@@ -518,7 +520,19 @@ function ThreadPanelContent({
     );
   }
 
+  const [threadDraft, setThreadDraft] = useState(Boolean(initialDraft.body));
+  const [threadFiles, setThreadFiles] = useState(false);
+  const privacy = usePrivacyHold({
+    ...draftScope,
+    actorId: currentActorId,
+    enabled: parentRoom.data?.kind !== "direct",
+    members: rowContext.members,
+    hasDraft: threadDraft || threadFiles,
+    composer: composerRef,
+    onDismiss: () => undefined,
+  });
   function sendReply(value: MessageComposition) {
+    if (!privacy.allowed()) return false;
     if (!threadRoomId || !participating) return;
     const clientId =
       value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId();
@@ -528,6 +542,7 @@ function ThreadPanelContent({
       withDirectRoomWireBody(
         {
           ...value,
+          expectedMembership: privacy.audience,
           clientId,
           onCommitted: (messageId) => {
             timeline.bindSentPromptMessageId(anchorToken, messageId);
@@ -642,7 +657,9 @@ function ThreadPanelContent({
         ...conversation.dock,
         liveRunControls: {
           client,
-          onSendSteer: sendReply,
+          onSendSteer: (value) => {
+            sendReply(value);
+          },
           roomId: threadRoomId,
           roomKind: parentRoom.data?.kind === "direct" ? "direct" : "thread",
           tenantId,
@@ -876,7 +893,14 @@ function ThreadPanelContent({
             pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
             showTargetAgents={parentRoom.data?.kind !== "direct"}
           />
+          <OutboxReview
+            privacy={privacy}
+            delivery={conversation.delivery}
+            composer={composerRef}
+          />
+          {privacy.banner}
           <MessageComposer
+            onHasFilesChange={setThreadFiles}
             agentWorking={threadAgentWorking}
             ariaLabel={t(chatMessages.replyInThread)}
             attachmentDraftKey={
@@ -917,6 +941,9 @@ function ThreadPanelContent({
             }
             onCancelAttachment={conversation.delivery.cancelAttachment}
             onDraftStateChange={(draft) => {
+              setThreadDraft(
+                Boolean(draft.body.trim() || draft.documentContexts.length),
+              );
               const stored = readRoomComposerDraft(draftScope);
               writeRoomComposerDraft(draftScope, {
                 ...draft,

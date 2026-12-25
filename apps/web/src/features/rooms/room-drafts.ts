@@ -191,9 +191,17 @@ export function hasRoomDrafts(): boolean {
   return draftStorageEntries().length > 0;
 }
 
+const authListeners = new Set<() => void>();
+export function subscribeQueueAuth(listener: () => void) {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
 export const getLocalQueueAuthEpoch = (): number => localQueueAuthEpoch;
 export const bumpLocalQueueAuthEpoch = (): number => {
   localQueueAuthEpoch += 1;
+  for (const listener of authListeners) listener();
   return localQueueAuthEpoch;
 };
 export const registerLocalQueueResetter = (resetter: () => void): void => {
@@ -206,7 +214,7 @@ export const registerLocalQueueResetter = (resetter: () => void): void => {
  * and recovery state when the lazy module is loaded.
  */
 export function clearLocalQueuedPromptsStorage(): void {
-  localQueueAuthEpoch += 1;
+  bumpLocalQueueAuthEpoch();
   removeStorageMatching(
     (key) =>
       key.startsWith(localQueuedPromptsPrefix) ||

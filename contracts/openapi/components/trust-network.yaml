@@ -323,6 +323,11 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        origin_room_id:
+          description: Original chat for a private owner review. Never included in the peer envelope.
+          type: string
+          minLength: 1
+          maxLength: 128
         group_context_id:
           type: string
           maxLength: 128
@@ -355,6 +360,11 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        origin_room_id:
+          description: Original chat for a private owner review. Never included in the peer envelope.
+          type: string
+          minLength: 1
+          maxLength: 128
         group_context_id:
           type: string
           maxLength: 128
@@ -379,6 +389,11 @@ components:
       required: [peer_id, collab_item_id, title, status, owner_side, revision]
       properties:
         peer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        origin_room_id:
+          description: Original chat for a private owner review. Never included in the peer envelope.
           type: string
           minLength: 1
           maxLength: 128
@@ -449,6 +464,11 @@ components:
           type: string
         peer_id:
           type: string
+        origin_room_id:
+          description: Original chat for a private owner review. Never included in the peer envelope.
+          type: string
+          minLength: 1
+          maxLength: 128
         group_context_id:
           type: string
         direction:

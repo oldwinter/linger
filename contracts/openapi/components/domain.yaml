@@ -1107,6 +1107,12 @@ components:
       additionalProperties: false
       required: [id, tenant_id, kind, name, created_by, created_at, updated_at]
       properties:
+        supports_membership_review:
+          type: boolean
+          description: Room detail indicates that message creation validates expected_membership under the membership lock.
+        supports_chat_sharing:
+          type: boolean
+          description: Room detail indicates that outbound contact sharing can be bound to this chat for owner review.
         snapshot_room_seq:
           type: integer
           format: int64

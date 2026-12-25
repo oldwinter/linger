@@ -1,0 +1,32 @@
+{
+  "privacyHoldLingerx": {
+    "joined": "新成员 {name} 已加入，已暂扣待发内容，请确认后再发送。",
+    "changed": "群成员已变更，请确认谁能看到这条内容后再发送。",
+    "resume": "继续发送",
+    "edit": "修改后发送",
+    "cancel": "取消",
+    "review": "确认分享范围",
+    "outside": "{name} 不在本次聊天的分享范围内。确认后，对方只能看到以下内容。",
+    "schedule": "可约时间",
+    "file": "文件 · {name}（{size} 字节）",
+    "task": "任务详情和进度",
+    "blocked": "分享失败，请检查权限后重试。",
+    "mismatch": "内容已变更，请重新核对后再确认分享。",
+    "approve": "确认分享",
+    "deny": "拒绝",
+    "approved": "已分享",
+    "rejected": "已拒绝，未发送任何内容。",
+    "sending": "正在分享…",
+    "contact": "向联系人分享文字",
+    "choose": "选择联系人",
+    "preview": "分享前核对",
+    "noContacts": "请先添加联系人。",
+    "invited": "已发送邀请",
+    "member": "已加入",
+    "invite": "邀请 {name}",
+    "inviting": "正在邀请…",
+    "offline": "当前网络已断开，请联网后再发送邀请。",
+    "flight": "已开启飞行模式，请关闭后再发送邀请。",
+    "failed": "邀请发送失败，请重试。"
+  }
+}

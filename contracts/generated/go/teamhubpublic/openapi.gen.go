@@ -29539,6 +29539,15 @@ type MessageCreateRequest struct {
 	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
 	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
 
+	// ExpectedMembership Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED.
+	ExpectedMembership *[]struct {
+		// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+		ActorId Id `json:"actor_id"`
+
+		// JoinedAt UTC timestamp in RFC 3339 format with an explicit offset.
+		JoinedAt Timestamp `json:"joined_at"`
+	} `json:"expected_membership,omitempty"`
+
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
 	MessageKind *MessageKind     `json:"message_kind,omitempty"`
 	RawMessage  string           `json:"raw_message"`
@@ -31571,7 +31580,10 @@ type ProposeTrustFileTransferRequest struct {
 	GroupContextId *string `json:"group_context_id,omitempty"`
 	MediaType      string  `json:"media_type"`
 	Note           *string `json:"note,omitempty"`
-	PeerId         string  `json:"peer_id"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string `json:"origin_room_id,omitempty"`
+	PeerId       string  `json:"peer_id"`
 }
 
 // ProposeTrustScheduleRequest defines model for ProposeTrustScheduleRequest.
@@ -31580,9 +31592,12 @@ type ProposeTrustScheduleRequest struct {
 	DurationMinutes int                    `json:"duration_minutes"`
 	FreeSlots       []TrustFreeTimeSlot    `json:"free_slots"`
 	GroupContextId  *string                `json:"group_context_id,omitempty"`
-	PeerId          string                 `json:"peer_id"`
-	RequestId       *string                `json:"request_id,omitempty"`
-	Timezone        string                 `json:"timezone"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string `json:"origin_room_id,omitempty"`
+	PeerId       string  `json:"peer_id"`
+	RequestId    *string `json:"request_id,omitempty"`
+	Timezone     string  `json:"timezone"`
 }
 
 // ProposeTrustTaskSyncRequest defines model for ProposeTrustTaskSyncRequest.
@@ -31591,13 +31606,16 @@ type ProposeTrustTaskSyncRequest struct {
 	CollabItemId   string  `json:"collab_item_id"`
 
 	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
-	DueAt          *Timestamp          `json:"due_at,omitempty"`
-	GroupContextId *string             `json:"group_context_id,omitempty"`
-	OwnerSide      TrustTaskOwnerSide  `json:"owner_side"`
-	PeerId         string              `json:"peer_id"`
-	Revision       int64               `json:"revision"`
-	Status         TrustTaskSyncStatus `json:"status"`
-	Title          string              `json:"title"`
+	DueAt          *Timestamp `json:"due_at,omitempty"`
+	GroupContextId *string    `json:"group_context_id,omitempty"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string             `json:"origin_room_id,omitempty"`
+	OwnerSide    TrustTaskOwnerSide  `json:"owner_side"`
+	PeerId       string              `json:"peer_id"`
+	Revision     int64               `json:"revision"`
+	Status       TrustTaskSyncStatus `json:"status"`
+	Title        string              `json:"title"`
 }
 
 // ProviderKeyDecisionView The view of a provider_key decision: the deployment has no Composio API key, which every Connected App needs. app_key names the app the Agent wanted, when its command said. Saving a key answers it configured.
@@ -32050,6 +32068,12 @@ type Room struct {
 
 	// SnapshotRoomSeq Room event watermark captured before reading this projection. Events at or below this watermark are reflected in the response; newer events may also be reflected. Present on authorized Room detail/member reads. Older servers may omit it.
 	SnapshotRoomSeq *int64 `json:"snapshot_room_seq,omitempty"`
+
+	// SupportsChatSharing Room detail indicates that outbound contact sharing can be bound to this chat for owner review.
+	SupportsChatSharing *bool `json:"supports_chat_sharing,omitempty"`
+
+	// SupportsMembershipReview Room detail indicates that message creation validates expected_membership under the membership lock.
+	SupportsMembershipReview *bool `json:"supports_membership_review,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`
@@ -35647,19 +35671,22 @@ type TrustExchangeRecord struct {
 	CreatedAt Timestamp `json:"created_at"`
 
 	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	DecidedAt         *Timestamp              `json:"decided_at,omitempty"`
-	Direction         TrustExchangeDirection  `json:"direction"`
-	DisclosureSummary string                  `json:"disclosure_summary"`
-	FileName          *string                 `json:"file_name,omitempty"`
-	FileSha256        *string                 `json:"file_sha256,omitempty"`
-	FileSizeBytes     *int64                  `json:"file_size_bytes,omitempty"`
-	GroupContextId    *string                 `json:"group_context_id,omitempty"`
-	Id                string                  `json:"id"`
-	PayloadPreview    *map[string]interface{} `json:"payload_preview,omitempty"`
-	PayloadSha256     string                  `json:"payload_sha256"`
-	PeerId            string                  `json:"peer_id"`
-	Protocol          TrustProtocolKind       `json:"protocol"`
-	Status            TrustExchangeStatus     `json:"status"`
+	DecidedAt         *Timestamp             `json:"decided_at,omitempty"`
+	Direction         TrustExchangeDirection `json:"direction"`
+	DisclosureSummary string                 `json:"disclosure_summary"`
+	FileName          *string                `json:"file_name,omitempty"`
+	FileSha256        *string                `json:"file_sha256,omitempty"`
+	FileSizeBytes     *int64                 `json:"file_size_bytes,omitempty"`
+	GroupContextId    *string                `json:"group_context_id,omitempty"`
+	Id                string                 `json:"id"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId   *string                 `json:"origin_room_id,omitempty"`
+	PayloadPreview *map[string]interface{} `json:"payload_preview,omitempty"`
+	PayloadSha256  string                  `json:"payload_sha256"`
+	PeerId         string                  `json:"peer_id"`
+	Protocol       TrustProtocolKind       `json:"protocol"`
+	Status         TrustExchangeStatus     `json:"status"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt       Timestamp `json:"updated_at"`

@@ -47,7 +47,10 @@ func (s *Service) CreateMessageWithTxGuard(
 	txGuard func(context.Context, *store.Queries) error,
 ) (idempotency.Result, error) {
 	operation := "createMessage:" + roomID
-	requestHash := idempotency.HashRequest(request)
+	// A renewed audience review may retry the same message after a rejection.
+	hashInput := request
+	hashInput.ExpectedMembership = nil
+	requestHash := idempotency.HashRequest(hashInput)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return idempotency.Result{}, err
@@ -106,6 +109,9 @@ func (s *Service) CreateMessageWithTxGuard(
 		return idempotency.Result{}, err
 	} else if found {
 		return replay, tx.Commit(ctx)
+	}
+	if err := checkReviewedMembership(ctx, queries, accountID, roomID, request); err != nil {
+		return idempotency.Result{}, err
 	}
 	// A managed Task is always locked before this transaction can allocate a
 	// Room sequence (mention admission, attachment publication, or Message).

@@ -92,7 +92,15 @@ export function ApprovalFooter({
   approvalScope,
   children,
 }: {
-  decision: ReturnType<typeof useCardDecision>;
+  decision:
+    | ReturnType<typeof useCardDecision>
+    | {
+        card: undefined;
+        canDecide: true;
+        submitting: boolean;
+        error?: string;
+        submit: ReturnType<typeof useCardDecision>["submit"];
+      };
   words: ApprovalWords;
   reasonMode?: Actions["reasonMode"];
   remember?: Actions["remember"];

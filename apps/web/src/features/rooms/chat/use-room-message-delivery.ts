@@ -1,10 +1,15 @@
+import type { Audience } from "../privacy-hold-lingerx/membership";
+import { roomMembersQueryKey, roomQueryKey } from "../room-queries";
 import { type QueryKey, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubMessage,
+  TeamHubRoom,
+} from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import {
@@ -289,6 +294,7 @@ export function useRoomMessageDelivery({
     current: OutgoingMessage,
     options: {
       automatic?: boolean;
+      reviewedAudience?: Audience;
       onAccepted?: () => void;
       onCommitted?: (messageId: string, createdAt?: string) => void;
       validateQueuedSend?: () => boolean;
@@ -326,6 +332,34 @@ export function useRoomMessageDelivery({
       ) {
         replaceOutgoing(normalizeRestoredIntent(saved));
         return false;
+      }
+      if (saved.reviewRequired && !options.reviewedAudience) return false;
+      if (options.reviewedAudience) {
+        if (
+          saved.idempotencyKey !== current.idempotencyKey ||
+          saved.wireBody !== current.wireBody ||
+          JSON.stringify(
+            saved.attachmentInputs.map((file) => file.clientId),
+          ) !==
+            JSON.stringify(
+              current.attachmentInputs.map((file) => file.clientId),
+            ) ||
+          JSON.stringify(saved.contextMessages.map((message) => message.id)) !==
+            JSON.stringify(
+              current.contextMessages.map((message) => message.id),
+            ) ||
+          JSON.stringify(saved.contextDocumentVersionIds) !==
+            JSON.stringify(current.contextDocumentVersionIds) ||
+          JSON.stringify(saved.expectedMembership) !==
+            JSON.stringify(current.expectedMembership) ||
+          saved.status === "sending"
+        )
+          return false;
+        saved = {
+          ...saved,
+          expectedMembership: options.reviewedAudience,
+          reviewRequired: false,
+        };
       }
       return deliver(
         saved,
@@ -501,7 +535,14 @@ export function useRoomMessageDelivery({
         at_perf_ms: performance.now(),
       });
       if (!validateQueuedSend) networkStartedRef.current.add(current.clientId);
+      const detail = queryClient.getQueryData<TeamHubRoom>(
+        roomQueryKey(sending.scope.tenantId, roomId),
+      );
       const result = await composition.createMessage({
+        legacyTenantId:
+          detail && !detail.supports_membership_review
+            ? sending.scope.tenantId
+            : undefined,
         attachments: sending.attachmentInputs,
         // An omitted suffix means attempt zero on replay. A failed re-upload
         // must not advance the sender's in-memory counter past that attempt.
@@ -546,6 +587,7 @@ export function useRoomMessageDelivery({
             }
           : undefined,
         body: sending.wireBody,
+        expectedMembership: sending.expectedMembership,
         deliveryMode: sending.deliveryMode,
         voiceLiveTurn: sending.voiceLiveTurn,
         contextDocumentVersionIds: sending.contextDocumentVersionIds,
@@ -643,6 +685,17 @@ export function useRoomMessageDelivery({
       }
       if (!controller.signal.aborted) {
         if (attemptedWrite) await attemptedWrite;
+        if (
+          error instanceof TeamHubError &&
+          error.code === "ROOM_MEMBERS_CHANGED"
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: roomMembersQueryKey(
+              current.scope.tenantId,
+              current.scope.roomId,
+            ),
+          });
+        }
         const failed = uploadSaveFailed
           ? outboxPersistenceFailedIntent(
               {
@@ -744,6 +797,7 @@ export function useRoomMessageDelivery({
         status: attachmentsWereStaged ? "ready" : "staging",
       })),
       body: value.body,
+      expectedMembership: value.expectedMembership,
       deliveryLock: globalThis.crypto?.randomUUID?.(),
       clientId:
         value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId(),
@@ -800,6 +854,11 @@ export function useRoomMessageDelivery({
     );
   }
 
+  function retryReviewed(current: OutgoingMessage, reviewedAudience: Audience) {
+    if (outgoingRef.current.includes(current)) {
+      void commitOutgoing(current, { reviewedAudience }).catch(() => undefined);
+    }
+  }
   function retryMessage(clientId: string) {
     const current = outgoing.find((item) => item.clientId === clientId);
     if (!current) return;
@@ -958,6 +1017,7 @@ export function useRoomMessageDelivery({
     outgoing: shownOutgoing,
     presentations,
     retryMessage,
+    retryReviewed,
     sendMessage,
     stageAttachment,
   };
@@ -1078,6 +1138,9 @@ function failedIntent(
       : refused
         ? { error: message, failure: undefined }
         : clientFailure("delivery_unconfirmed")),
+    ...(error instanceof TeamHubError && error.code === "ROOM_MEMBERS_CHANGED"
+      ? { heldByPerson: true as const, reviewRequired: true }
+      : {}),
     status: refused ? "failed" : "unknown",
   };
 }

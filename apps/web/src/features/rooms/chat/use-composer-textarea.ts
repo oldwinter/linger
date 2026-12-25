@@ -27,6 +27,7 @@ const maximumComposerHeight = 400;
 
 export interface ComposerTextareaInput {
   blockQuote: ComposerBlockQuote;
+  submitDraft?: () => Promise<void>;
   attachments: ComposerAttachments;
   customHeight?: number | null;
   draft: ComposerDraft;
@@ -40,6 +41,7 @@ export interface ComposerTextareaInput {
 /** Exposes the composer handle and keeps the editor's size and caret in sync. */
 export function useComposerTextarea({
   blockQuote,
+  submitDraft,
   attachments: {
     addFiles,
     attachmentIntentKeyRef,
@@ -71,6 +73,7 @@ export function useComposerTextarea({
   voiceModeEntered,
 }: ComposerTextareaInput) {
   useImperativeHandle(ref, () => ({
+    submitDraft,
     addFiles,
     canAcceptFiles,
     clearCommittedBody: (committedBody) => {
