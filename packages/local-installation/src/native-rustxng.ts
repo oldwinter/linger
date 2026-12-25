@@ -1,7 +1,11 @@
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { atomicPrivate, readPrivate } from "./private-files.js";
+import {
+  atomicPrivate,
+  privateDirectory,
+  readPrivate,
+} from "./private-files.js";
 import { freePort, portFree } from "./ports.js";
 import {
   inspectNativeListeners,
@@ -13,6 +17,12 @@ import {
   childProcessProxyEnv,
   mergeCaseInsensitiveEnv,
 } from "./service-proxy.js";
+import {
+  buildRustXNGTunProxyWrapperSource,
+  hasConfiguredHttpProxy,
+  resolveAirgapStatePath,
+  rustXNGTunProxyWrapperDigest,
+} from "./rustxng-tun-proxy-lingerx.js";
 
 // The RustXNG server Native web search runs beside the services, as
 // docker-compose.yml runs it for Docker. It listens on loopback only over HTTP
@@ -135,6 +145,103 @@ export function rustXNGProxyEnv(
   return mergeCaseInsensitiveEnv(inherited, overrides);
 }
 
+export interface NativeRustXNGLaunchPlan {
+  readonly executable: string;
+  readonly args: string[];
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+  readonly settings: string;
+  readonly wrapperPath?: string;
+}
+
+/**
+ * Computes the supervised launch command for Native RustXNG. When no explicit
+ * HTTP(S) proxy is configured, routes RustXNG through LingerX's hardened
+ * loopback proxy wrapper so TUN Fake-IP (198.18.0.0/15) DNS answers recover
+ * dynamically without relaxing SSRF or Air-Gapped Mode enforcement.
+ */
+export function planNativeRustXNGLaunch(options: {
+  readonly root: string;
+  readonly executable: string;
+  readonly settingsPath: string;
+  readonly settings: RustXNGSettings;
+  readonly proxyEnvSource?: Readonly<NodeJS.ProcessEnv>;
+  readonly nodeExecutable?: string;
+}): NativeRustXNGLaunchPlan {
+  const { settings } = options;
+  const proxyEnv = rustXNGProxyEnv(options.proxyEnvSource);
+  const airgapModeEnv =
+    options.proxyEnvSource?.LINGER_AIRGAP_MODE ??
+    process.env.LINGER_AIRGAP_MODE;
+  const childEnv = mergeCaseInsensitiveEnv(
+    {
+      PATH: process.env.PATH,
+      ...(process.platform === "win32"
+        ? { SystemRoot: process.env.SystemRoot }
+        : {}),
+      ...(airgapModeEnv !== undefined
+        ? { LINGER_AIRGAP_MODE: airgapModeEnv }
+        : {}),
+      SEARXNG_SETTINGS_PATH: options.settingsPath,
+    },
+    proxyEnv,
+  );
+  const cwd = path.join(options.root, "native");
+  const rustxngArgs = [
+    "--bind",
+    "127.0.0.1",
+    "--port",
+    String(settings.httpPort),
+    "--config",
+    options.settingsPath,
+  ];
+
+  if (hasConfiguredHttpProxy(proxyEnv)) {
+    return {
+      executable: options.executable,
+      args: rustxngArgs,
+      cwd,
+      env: childEnv,
+      settings: JSON.stringify({
+        httpPort: settings.httpPort,
+        settingsPath: options.settingsPath,
+        proxy: proxyEnv,
+      }),
+    };
+  }
+
+  const wrapperPath = path.join(cwd, "rustxng-tun-proxy.mjs");
+  const airgapStatePath = resolveAirgapStatePath(
+    options.root,
+    options.proxyEnvSource,
+  );
+  return {
+    executable: options.nodeExecutable ?? process.execPath,
+    args: [
+      "--max-old-space-size=64",
+      wrapperPath,
+      "--airgap-state",
+      airgapStatePath,
+      "--exec",
+      options.executable,
+      "--",
+      ...rustxngArgs,
+    ],
+    cwd,
+    env: childEnv,
+    settings: JSON.stringify({
+      httpPort: settings.httpPort,
+      settingsPath: options.settingsPath,
+      proxy: proxyEnv,
+      tunProxy: {
+        digest: rustXNGTunProxyWrapperDigest(),
+        airgapStatePath,
+      },
+    }),
+    wrapperPath,
+  };
+}
+
 /** Starts (or keeps) the instance's RustXNG and waits until it is healthy. */
 export async function startNativeRustXNG(options: {
   root: string;
@@ -147,36 +254,19 @@ export async function startNativeRustXNG(options: {
   onStarted?: () => void;
 }) {
   const { settings } = options;
-  const proxyEnv = rustXNGProxyEnv(options.proxyEnvSource);
-  const childEnv = mergeCaseInsensitiveEnv(
-    {
-      PATH: process.env.PATH,
-      ...(process.platform === "win32"
-        ? { SystemRoot: process.env.SystemRoot }
-        : {}),
-      SEARXNG_SETTINGS_PATH: options.settingsPath,
-    },
-    proxyEnv,
-  );
+  const plan = planNativeRustXNGLaunch(options);
+  if (plan.wrapperPath) {
+    await privateDirectory(plan.cwd);
+    await atomicPrivate(plan.wrapperPath, buildRustXNGTunProxyWrapperSource());
+  }
   await startNativeProcess({
     root: options.root,
     name: "rustxng",
-    executable: options.executable,
-    args: [
-      "--bind",
-      "127.0.0.1",
-      "--port",
-      String(settings.httpPort),
-      "--config",
-      options.settingsPath,
-    ],
-    cwd: path.join(options.root, "native"),
-    env: childEnv,
-    settings: JSON.stringify({
-      httpPort: settings.httpPort,
-      settingsPath: options.settingsPath,
-      proxy: proxyEnv,
-    }),
+    executable: plan.executable,
+    args: plan.args,
+    cwd: plan.cwd,
+    env: plan.env,
+    settings: plan.settings,
     signal: options.signal,
     restartOnExit: SERVICE_RESTART_POLICY,
     restartOnConfigurationChange: true,

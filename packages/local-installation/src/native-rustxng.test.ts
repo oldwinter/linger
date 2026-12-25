@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  planNativeRustXNGLaunch,
   prepareRustXNGSettings,
   readRustXNGSettings,
   rustXNGEnvironment,
@@ -65,5 +66,76 @@ describe("native-rustxng settings", () => {
     });
 
     expect(rustXNGProxyEnv({})).toEqual({});
+  });
+
+  it("wraps Native RustXNG with the TUN Fake-IP proxy when no HTTP(S) proxy is configured", () => {
+    const plan = planNativeRustXNGLaunch({
+      root: "/tmp/linger-home/instances/desktop",
+      executable: "/opt/linger/bin/rustxng",
+      settingsPath: "/opt/linger/settings.toml",
+      settings: { httpPort: 29483 },
+      proxyEnvSource: {
+        LINGER_HOME: "/tmp/linger-home",
+        LINGER_AIRGAP_MODE: "0",
+      },
+      nodeExecutable: "/opt/linger/bin/node",
+    });
+
+    expect(plan.executable).toBe("/opt/linger/bin/node");
+    expect(plan.wrapperPath).toBe(
+      path.join(
+        "/tmp/linger-home/instances/desktop",
+        "native",
+        "rustxng-tun-proxy.mjs",
+      ),
+    );
+    expect(plan.args).toEqual([
+      "--max-old-space-size=64",
+      plan.wrapperPath,
+      "--airgap-state",
+      path.resolve("/tmp/linger-home/airgap-state.json"),
+      "--exec",
+      "/opt/linger/bin/rustxng",
+      "--",
+      "--bind",
+      "127.0.0.1",
+      "--port",
+      "29483",
+      "--config",
+      "/opt/linger/settings.toml",
+    ]);
+    expect(plan.env.LINGER_AIRGAP_MODE).toBe("0");
+    expect(JSON.parse(plan.settings)).toMatchObject({
+      httpPort: 29483,
+      tunProxy: {
+        airgapStatePath: path.resolve("/tmp/linger-home/airgap-state.json"),
+      },
+    });
+  });
+
+  it("launches Native RustXNG directly when an explicit or system HTTP(S) proxy is configured", () => {
+    const plan = planNativeRustXNGLaunch({
+      root: "/tmp/linger-home/instances/desktop",
+      executable: "/opt/linger/bin/rustxng",
+      settingsPath: "/opt/linger/settings.toml",
+      settings: { httpPort: 29483 },
+      proxyEnvSource: {
+        LINGER_SYSTEM_HTTPS_PROXY: "http://127.0.0.1:7890",
+      },
+      nodeExecutable: "/opt/linger/bin/node",
+    });
+
+    expect(plan.executable).toBe("/opt/linger/bin/rustxng");
+    expect(plan.wrapperPath).toBeUndefined();
+    expect(plan.args).toEqual([
+      "--bind",
+      "127.0.0.1",
+      "--port",
+      "29483",
+      "--config",
+      "/opt/linger/settings.toml",
+    ]);
+    expect(plan.env.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(plan.env.HTTP_PROXY).toBe("http://127.0.0.1:7890");
   });
 });
