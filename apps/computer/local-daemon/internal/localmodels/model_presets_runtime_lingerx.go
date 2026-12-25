@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // PresetStore returns the Library's shared ModelPresetStore rooted at its
@@ -88,28 +89,111 @@ func (l *Library) BeginPresetReload(modelID string) uint64 {
 	return l.nextPresetGenerationLocked(id)
 }
 
+// LoadedPresetSnapshot pairs a frozen active preset snapshot with the
+// monotonic preset generation token active when the snapshot was captured.
+type LoadedPresetSnapshot struct {
+	Preset *ModelPreset
+	Gen    uint64
+}
+
+// PresetReloadResult returns the exact generation and per-backend tuning/context
+// tokens produced by a reload attempt so callers can perform atomic CAS
+// rollback without overwriting a subsequent unload or fresh load.
+type PresetReloadResult struct {
+	PresetGen    uint64
+	GenAllocated bool
+	Superseded   bool
+	OMLXCtxGen   map[*OMLXBackend]uint64
+	OMLXTuning   map[*OMLXBackend]OMLXTuningApplyResult
+}
+
+type presetReloadCapture struct {
+	mu             sync.Mutex
+	omlxCtxGen     map[*OMLXBackend]uint64
+	omlxTuning     map[*OMLXBackend]OMLXTuningApplyResult
+	invalidated    bool
+	postFailureGen uint64
+	superseded     bool
+}
+
+func (c *presetReloadCapture) recordOMLX(omlx *OMLXBackend, res OMLXTuningApplyResult) {
+	if c == nil || omlx == nil {
+		return
+	}
+	c.mu.Lock()
+	if res.CtxGen != 0 {
+		if c.omlxCtxGen == nil {
+			c.omlxCtxGen = make(map[*OMLXBackend]uint64, 1)
+		}
+		c.omlxCtxGen[omlx] = res.CtxGen
+	}
+	if res.Mutated {
+		if c.omlxTuning == nil {
+			c.omlxTuning = make(map[*OMLXBackend]OMLXTuningApplyResult, 1)
+		}
+		c.omlxTuning[omlx] = res
+	}
+	c.mu.Unlock()
+}
+
+func (c *presetReloadCapture) recordInvalidation(postGen uint64, superseded bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.invalidated = true
+	c.postFailureGen = postGen
+	c.superseded = superseded
+	c.mu.Unlock()
+}
+
+func (c *presetReloadCapture) copyInto(out *PresetReloadResult) (invalidated bool, postGen uint64, superseded bool) {
+	if c == nil || out == nil {
+		return false, 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.omlxCtxGen) > 0 {
+		out.OMLXCtxGen = make(map[*OMLXBackend]uint64, len(c.omlxCtxGen))
+		for k, v := range c.omlxCtxGen {
+			out.OMLXCtxGen[k] = v
+		}
+	}
+	if len(c.omlxTuning) > 0 {
+		out.OMLXTuning = make(map[*OMLXBackend]OMLXTuningApplyResult, len(c.omlxTuning))
+		for k, v := range c.omlxTuning {
+			out.OMLXTuning[k] = v
+		}
+	}
+	return c.invalidated, c.postFailureGen, c.superseded
+}
+
 // InvalidatePresetGenerationIf invalidates expectedGen for modelID only if it
 // is still the active generation token, preventing one failed attempt from
 // invalidating a newer attempt while keeping activePresetGen bounded.
 func (l *Library) InvalidatePresetGenerationIf(modelID string, expectedGen uint64) bool {
+	_, ok := l.invalidatePresetGenerationIfWithNext(modelID, expectedGen)
+	return ok
+}
+
+func (l *Library) invalidatePresetGenerationIfWithNext(modelID string, expectedGen uint64) (nextGen uint64, ok bool) {
 	if l == nil {
-		return false
+		return 0, false
 	}
 	id := strings.TrimSpace(modelID)
 	if id == "" || expectedGen == 0 {
-		return false
+		return 0, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.isPresetGenerationCurrentLocked(id, expectedGen) {
-		return false
+		return 0, false
 	}
 	if _, hasFrozen := l.activeLoadedPresets[id]; hasFrozen {
-		l.nextPresetGenerationLocked(id)
-	} else {
-		delete(l.activePresetGen, id)
+		return l.nextPresetGenerationLocked(id), true
 	}
-	return true
+	delete(l.activePresetGen, id)
+	return 0, true
 }
 
 func (l *Library) isPresetGenerationCurrent(modelID string, gen uint64) bool {
@@ -174,14 +258,21 @@ func (l *Library) FreezeLoadedPresetIfGeneration(modelID string, gen uint64, pre
 // in-flight reload's non-zero preset generation so concurrent deferred edits
 // cannot self-cancel a reload in progress.
 func (l *Library) EnsureLoadedPresetFrozen(modelID string, preset *ModelPreset) {
+	_ = l.EnsureLoadedPresetFrozenWithGen(modelID, preset)
+}
+
+// EnsureLoadedPresetFrozenWithGen behaves like EnsureLoadedPresetFrozen and
+// returns the model's current active preset generation under l.mu.
+func (l *Library) EnsureLoadedPresetFrozenWithGen(modelID string, preset *ModelPreset) uint64 {
 	if l == nil {
-		return
+		return 0
 	}
 	id := strings.TrimSpace(modelID)
 	if id == "" {
-		return
+		return 0
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.activeLoadedPresets == nil {
 		l.activeLoadedPresets = make(map[string]*ModelPreset)
 	}
@@ -190,8 +281,10 @@ func (l *Library) EnsureLoadedPresetFrozen(modelID string, preset *ModelPreset) 
 			l.nextPresetGenerationLocked(id)
 		}
 		l.activeLoadedPresets[id] = cloneModelPresetPtr(preset)
+	} else if l.activePresetGen == nil || l.activePresetGen[id] == 0 {
+		l.nextPresetGenerationLocked(id)
 	}
-	l.mu.Unlock()
+	return l.activePresetGen[id]
 }
 
 func (l *Library) clearLoadedPresetLocked(id string) {
@@ -227,58 +320,104 @@ func (l *Library) SnapshotLoadedPresets() map[string]*ModelPreset {
 	return l.activeLoadedPresetsSnapshot()
 }
 
+// SnapshotLoadedPresetsWithGen returns a deep copy of all frozen loaded model
+// presets along with each entry's current preset generation under l.mu.
+func (l *Library) SnapshotLoadedPresetsWithGen() map[string]LoadedPresetSnapshot {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.activeLoadedPresets) == 0 {
+		return nil
+	}
+	out := make(map[string]LoadedPresetSnapshot, len(l.activeLoadedPresets))
+	for k, v := range l.activeLoadedPresets {
+		out[k] = LoadedPresetSnapshot{
+			Preset: cloneModelPresetPtr(v),
+			Gen:    l.activePresetGen[k],
+		}
+	}
+	return out
+}
+
 // SnapshotLoadedPresetEntry returns a deep copy of the single frozen loaded
 // preset entry for modelID and whether modelID was tracked.
 func (l *Library) SnapshotLoadedPresetEntry(modelID string) (preset *ModelPreset, tracked bool) {
-	return l.snapshotLoadedPresetEntry(modelID)
+	snap, ok := l.SnapshotLoadedPresetEntryWithGen(modelID)
+	return snap.Preset, ok
 }
 
-// RestoreLoadedPresetEntry restores only modelID's frozen loaded preset entry
-// without touching sibling models' frozen sessions.
-func (l *Library) RestoreLoadedPresetEntry(modelID string, preset *ModelPreset, tracked bool) {
-	l.restoreLoadedPresetEntry(modelID, preset, tracked)
-}
-
-func (l *Library) snapshotLoadedPresetEntry(modelID string) (preset *ModelPreset, tracked bool) {
+// SnapshotLoadedPresetEntryWithGen returns a deep copy of the single frozen
+// loaded preset entry and its current generation under l.mu.
+func (l *Library) SnapshotLoadedPresetEntryWithGen(modelID string) (LoadedPresetSnapshot, bool) {
 	if l == nil {
-		return nil, false
+		return LoadedPresetSnapshot{}, false
 	}
 	id := strings.TrimSpace(modelID)
 	if id == "" {
-		return nil, false
+		return LoadedPresetSnapshot{}, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.activeLoadedPresets == nil {
-		return nil, false
+		return LoadedPresetSnapshot{}, false
 	}
 	p, ok := l.activeLoadedPresets[id]
 	if !ok {
-		return nil, false
+		return LoadedPresetSnapshot{}, false
 	}
-	return cloneModelPresetPtr(p), true
+	return LoadedPresetSnapshot{
+		Preset: cloneModelPresetPtr(p),
+		Gen:    l.activePresetGen[id],
+	}, true
 }
 
-func (l *Library) restoreLoadedPresetEntry(modelID string, preset *ModelPreset, tracked bool) {
+// RestoreLoadedPresetEntryIfGen restores only modelID's frozen loaded preset
+// entry inside l.mu ONLY when modelID's current session state still matches
+// (expectedGen, expectAbsent). When expectAbsent is true (expectedGen == 0),
+// restore succeeds only if modelID still has no active generation and no
+// frozen entry; otherwise restore succeeds only if activePresetGen[modelID] ==
+// expectedGen. A subsequent unload or fresh load changes the generation and
+// prevents stale transaction rollbacks from overwriting the newer session.
+func (l *Library) RestoreLoadedPresetEntryIfGen(
+	modelID string,
+	expectedGen uint64,
+	expectAbsent bool,
+	preset *ModelPreset,
+	tracked bool,
+) bool {
 	if l == nil {
-		return
+		return false
 	}
 	id := strings.TrimSpace(modelID)
 	if id == "" {
-		return
+		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	curGen := l.activePresetGen[id]
+	_, hasFrozen := l.activeLoadedPresets[id]
+	if expectAbsent {
+		if curGen != 0 || hasFrozen {
+			return false
+		}
+	} else {
+		if expectedGen == 0 || curGen != expectedGen {
+			return false
+		}
+	}
 	if !tracked {
 		delete(l.activeLoadedPresets, id)
 		delete(l.activePresetGen, id)
-		return
+		return true
 	}
 	l.nextPresetGenerationLocked(id)
 	if l.activeLoadedPresets == nil {
 		l.activeLoadedPresets = make(map[string]*ModelPreset)
 	}
 	l.activeLoadedPresets[id] = cloneModelPresetPtr(preset)
+	return true
 }
 
 func (l *Library) activeLoadedPresetsSnapshot() map[string]*ModelPreset {
@@ -437,20 +576,23 @@ func (l *Library) applyModelPresetBeforeBackendLoad(
 // candidate preset (or nil for clean defaults) directly without re-reading
 // disk, ensuring queued immediate operations cannot silently load a later
 // deferred disk edit while still reporting their original candidate. When
-// preAppliedOMLXEpoch is non-zero, it verifies that no newer sibling load has
-// taken ownership of the shared oMLX process tuning while this attempt queued.
+// preAppliedOMLX is true, it always verifies that omlx.TuningEpoch() still
+// equals preAppliedOMLXEpoch (including when preAppliedOMLXEpoch == 0 on a
+// no-op pre-apply) so a queued attempt never overwrites a newer sibling
+// ActionLoad owner.
 func (l *Library) applyExplicitPresetBeforeBackendLoad(
 	ctx context.Context,
 	modelID string,
 	backend LoadableBackend,
 	candidate *ModelPreset,
 	allowRestart bool,
+	preAppliedOMLX bool,
 	preAppliedOMLXEpoch uint64,
-) (*ModelPreset, error) {
+) (*ModelPreset, *OMLXBackend, OMLXTuningApplyResult, error) {
 	var clamped *ModelPreset
 	if omlx, ok := backend.(*OMLXBackend); ok && omlx != nil {
 		if !omlx.IsManaged() {
-			return nil, nil
+			return nil, nil, OMLXTuningApplyResult{}, nil
 		}
 		if candidate != nil && !candidate.IsEmpty() {
 			directCaps := ResolveModelPresetCapabilities(
@@ -462,32 +604,37 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 			)
 			normalized, _, clampErr := ClampAndValidateModelPreset(*candidate, directCaps)
 			if clampErr != nil {
-				return nil, fmt.Errorf("validate model preset for %s: %w", modelID, clampErr)
+				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("validate model preset for %s: %w", modelID, clampErr)
 			}
 			if !normalized.IsEmpty() {
 				clamped = &normalized
 			}
 		}
-		if preAppliedOMLXEpoch != 0 {
+		if preAppliedOMLX {
 			if omlx.TuningEpoch() != preAppliedOMLXEpoch {
-				return nil, fmt.Errorf("shared oMLX process tuning was updated by a newer model load while %s waited to reload", modelID)
+				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("shared oMLX process tuning was updated by a newer model load while %s waited to reload", modelID)
 			}
 			var targetCtx uint64
 			if clamped != nil && clamped.ContextLength != nil && *clamped.ContextLength > 0 {
 				targetCtx = *clamped.ContextLength
 			}
-			omlx.SetModelContextPreset(modelID, targetCtx)
-			return clamped, nil
+			ctxGen := omlx.SetModelContextPresetWithToken(modelID, targetCtx)
+			return clamped, omlx, OMLXTuningApplyResult{
+				Applied: true,
+				Epoch:   preAppliedOMLXEpoch,
+				CtxGen:  ctxGen,
+			}, nil
 		}
-		if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{}); err != nil {
-			return nil, err
+		applyRes, err := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{})
+		if err != nil {
+			return nil, omlx, OMLXTuningApplyResult{}, err
 		}
-		return clamped, nil
+		return clamped, omlx, applyRes, nil
 	}
 	if candidate != nil && !candidate.IsEmpty() {
 		clamped = cloneModelPresetPtr(candidate)
 	}
-	return clamped, nil
+	return clamped, nil, OMLXTuningApplyResult{}, nil
 }
 
 // applyModelPresetBeforeOMLXLoad resolves and clamps the preset for modelID

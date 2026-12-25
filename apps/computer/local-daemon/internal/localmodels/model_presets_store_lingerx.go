@@ -799,24 +799,9 @@ func (s *ModelPresetStore) Set(
 	return saved, clamped, err
 }
 
-// SetWithRollback validates/clamps preset, persists only modelID under the
-// shared store lock, and returns a per-key rollback closure that restores only
-// modelID without overwriting concurrent mutations to any other model.
-func (s *ModelPresetStore) SetWithRollback(
-	modelID string,
-	preset ModelPreset,
-	caps ModelPresetCapabilities,
-) (ModelPreset, []string, func() error, error) {
-	saved, clamped, rb, _, err := s.setInternal(modelID, preset, caps, true)
-	return saved, clamped, func() error {
-		_, rbErr := rb()
-		return rbErr
-	}, err
-}
-
-// SetWithTx behaves like SetWithRollback and additionally reports whether a
-// newer concurrent write/delete superseded rollback plus a finish callback that
-// releases active transaction tracking when the operation settles.
+// SetWithTx validates/clamps preset, persists only modelID under the shared
+// store lock, and returns a superseded-aware per-key rollback closure plus a
+// finish callback that releases active transaction tracking when settled.
 func (s *ModelPresetStore) SetWithTx(
 	modelID string,
 	preset ModelPreset,
@@ -915,17 +900,6 @@ func (s *ModelPresetStore) setInternal(
 func (s *ModelPresetStore) Delete(modelID string) (bool, error) {
 	clearedIDs, _, _, err := s.deleteInternal(modelID, false)
 	return len(clearedIDs) > 0, err
-}
-
-// DeleteWithRollback removes one model preset (or all presets when modelID is
-// empty) and returns a per-key rollback closure that restores only keys that
-// have not been concurrently overwritten or deleted again by another call.
-func (s *ModelPresetStore) DeleteWithRollback(modelID string) (bool, func() error, error) {
-	clearedIDs, rb, _, err := s.deleteInternal(modelID, true)
-	return len(clearedIDs) > 0, func() error {
-		_, rbErr := rb()
-		return rbErr
-	}, err
 }
 
 // DeleteWithTx removes one model preset (or all presets when modelID is empty),
@@ -1085,16 +1059,6 @@ func (s *ModelPresetStore) deleteInternal(modelID string, trackRollback bool) ([
 		s.mu.Unlock()
 	}
 	return []string{id}, rollback, finish, nil
-}
-
-// SnapshotAndClearWithIDs removes one model preset (or all presets when modelID
-// is empty), returning the removed model IDs and a per-key rollback callback.
-func (s *ModelPresetStore) SnapshotAndClearWithIDs(modelID string) (clearedIDs []string, restore func() error, err error) {
-	clearedIDs, rb, _, err := s.deleteInternal(modelID, true)
-	return clearedIDs, func() error {
-		_, rbErr := rb()
-		return rbErr
-	}, err
 }
 
 // SnapshotAndClearWithTx removes one model preset (or all presets when modelID

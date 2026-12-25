@@ -24,7 +24,8 @@ import (
 // different model fails closed even if status.json still reports a stale
 // "loaded" row.
 func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error {
-	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, nil, false, 0)
+	_, err := l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, nil, false, false, 0)
+	return err
 }
 
 // ReloadAndWaitLoadedWithPreset behaves like ReloadAndWaitLoaded but binds an
@@ -32,20 +33,43 @@ func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeo
 // reload attempt instead of re-reading disk after waiting on any prior load
 // reservation.
 func (l *Library) ReloadAndWaitLoadedWithPreset(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset) error {
-	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, 0)
+	_, err := l.ReloadAndWaitLoadedWithPresetResult(ctx, modelID, timeout, preset)
+	return err
 }
 
-func (l *Library) reloadAndWaitLoadedWithPreAppliedEpoch(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset, preAppliedOMLXEpoch uint64) error {
-	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, preAppliedOMLXEpoch)
+// ReloadAndWaitLoadedWithPresetResult behaves like ReloadAndWaitLoadedWithPreset
+// and returns the exact generation and per-backend tuning/context tokens
+// produced by this attempt (even on error) for CAS transaction compensation.
+func (l *Library) ReloadAndWaitLoadedWithPresetResult(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset) (PresetReloadResult, error) {
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, false, 0)
 }
 
-func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID string, timeout time.Duration, explicitPreset *ModelPreset, useExplicitPreset bool, preAppliedOMLXEpoch uint64) error {
+func (l *Library) reloadAndWaitLoadedWithPreApplied(
+	ctx context.Context,
+	modelID string,
+	timeout time.Duration,
+	preset *ModelPreset,
+	preAppliedOMLX bool,
+	preAppliedOMLXEpoch uint64,
+) (PresetReloadResult, error) {
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true, preAppliedOMLX, preAppliedOMLXEpoch)
+}
+
+func (l *Library) reloadAndWaitLoadedInternal(
+	ctx context.Context,
+	modelID string,
+	timeout time.Duration,
+	explicitPreset *ModelPreset,
+	useExplicitPreset bool,
+	preAppliedOMLX bool,
+	preAppliedOMLXEpoch uint64,
+) (PresetReloadResult, error) {
 	if l == nil {
-		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
+		return PresetReloadResult{}, &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
 	}
 	id := strings.TrimSpace(modelID)
 	if id == "" {
-		return nil
+		return PresetReloadResult{}, nil
 	}
 	if timeout <= 0 {
 		timeout = l.ensureLoadTimeout
@@ -57,7 +81,7 @@ func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID strin
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
-		return errLibraryClosed
+		return PresetReloadResult{}, errLibraryClosed
 	}
 	since := l.commits
 	known := l.current != nil
@@ -73,18 +97,18 @@ func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID strin
 	// runBackendLoadAction and only answer nil after LoadModel returns nil and
 	// Refresh completes.
 	if backend, engine := l.backendForModelLoad(id); backend != nil {
-		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLXEpoch)
+		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLX, preAppliedOMLXEpoch)
 	}
 	if !known && l.hasLoadableBackend() {
 		l.Refresh(budget)
 		if backend, engine := l.backendForModelLoad(id); backend != nil {
-			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLXEpoch)
+			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset, preAppliedOMLX, preAppliedOMLXEpoch)
 		}
 	}
 
 	tool := l.currentTool()
 	if tool == nil || !tool.installed() {
-		return &LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id}
+		return PresetReloadResult{}, &LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id}
 	}
 	return l.runSupervisedReload(ctx, budget, id, since, explicitPreset, useExplicitPreset)
 }
@@ -98,11 +122,17 @@ func (l *Library) reloadViaManagedBackend(
 	timeout time.Duration,
 	explicitPreset *ModelPreset,
 	useExplicitPreset bool,
+	preAppliedOMLX bool,
 	preAppliedOMLXEpoch uint64,
-) error {
+) (PresetReloadResult, error) {
 	reloadCtx, reloadCancel := context.WithCancel(budget)
 	defer reloadCancel()
 	presetGen := l.BeginPresetReload(id)
+	capture := &presetReloadCapture{}
+	res := PresetReloadResult{
+		PresetGen:    presetGen,
+		GenAllocated: true,
+	}
 	refusal, answered := l.runBackendLoadActionWithOptions(
 		budget,
 		id,
@@ -115,28 +145,44 @@ func (l *Library) reloadViaManagedBackend(
 			usePresetGen:        true,
 			explicitPreset:      cloneModelPresetPtr(explicitPreset),
 			useExplicitPreset:   useExplicitPreset,
+			preAppliedOMLX:      preAppliedOMLX,
 			preAppliedOMLXEpoch: preAppliedOMLXEpoch,
+			reloadCapture:       capture,
 		},
 	)
-	if !answered {
+	finalizeFailure := func() {
 		reloadCancel()
-		l.InvalidatePresetGenerationIf(id, presetGen)
-		if err := ctx.Err(); err != nil {
-			return err
+		nextGen, ok := l.invalidatePresetGenerationIfWithNext(id, presetGen)
+		capInvalidated, capPostGen, capSuperseded := capture.copyInto(&res)
+		switch {
+		case ok:
+			res.PresetGen = nextGen
+			res.Superseded = false
+		case capInvalidated:
+			res.PresetGen = capPostGen
+			res.Superseded = capSuperseded
+		default:
+			res.PresetGen = 0
+			res.Superseded = true
 		}
-		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
+	}
+	if !answered {
+		finalizeFailure()
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		return res, &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
 	}
 	if refusal != nil {
-		reloadCancel()
-		l.InvalidatePresetGenerationIf(id, presetGen)
-		return l.reloadRefusalError(id, refusal)
+		finalizeFailure()
+		return res, l.reloadRefusalError(id, refusal)
 	}
 	if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
-		reloadCancel()
-		l.InvalidatePresetGenerationIf(id, presetGen)
-		return err
+		finalizeFailure()
+		return res, err
 	}
-	return nil
+	capture.copyInto(&res)
+	return res, nil
 }
 
 func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRefusal) error {
@@ -150,12 +196,12 @@ func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRe
 	return &LocalModelLoadError{Code: code, ModelID: id}
 }
 
-func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64, explicitPreset *ModelPreset, useExplicitPreset bool) error {
+func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64, explicitPreset *ModelPreset, useExplicitPreset bool) (PresetReloadResult, error) {
 	defer l.beginUserPrefetchPreemption()()
 
 	launchCtx, gen, refusal := l.enterPreLaunch()
 	if refusal != nil {
-		return l.reloadRefusalError(id, refusal)
+		return PresetReloadResult{}, l.reloadRefusalError(id, refusal)
 	}
 
 	attemptCtx, attemptCancel := context.WithCancel(budget)
@@ -165,6 +211,10 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 	action := Action{Name: ActionLoad, Model: id}
 	presetGen := l.BeginPresetReload(id)
+	res := PresetReloadResult{
+		PresetGen:    presetGen,
+		GenAllocated: true,
+	}
 	l.mu.Lock()
 	reservation, reservationOK := l.tryAcquireLoadReservationLocked(id, "manual")
 	l.mu.Unlock()
@@ -428,30 +478,38 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		}()
 	}()
 
+	invalidateFailure := func() {
+		attemptCancel()
+		nextGen, ok := l.invalidatePresetGenerationIfWithNext(id, presetGen)
+		if ok {
+			res.PresetGen = nextGen
+			res.Superseded = false
+		} else {
+			res.PresetGen = 0
+			res.Superseded = true
+		}
+	}
+
 	select {
 	case jobErr := <-outcomeCh:
 		if jobErr != nil {
-			attemptCancel()
-			l.InvalidatePresetGenerationIf(id, presetGen)
-			return jobErr
+			invalidateFailure()
+			return res, jobErr
 		}
 		if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
-			attemptCancel()
-			l.InvalidatePresetGenerationIf(id, presetGen)
-			return err
+			invalidateFailure()
+			return res, err
 		}
-		return nil
+		return res, nil
 	case <-budget.Done():
-		attemptCancel()
-		l.InvalidatePresetGenerationIf(id, presetGen)
+		invalidateFailure()
 		if err := ctx.Err(); err != nil {
-			return err
+			return res, err
 		}
-		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
+		return res, &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
 	case <-l.ctx.Done():
-		attemptCancel()
-		l.InvalidatePresetGenerationIf(id, presetGen)
-		return errLibraryClosed
+		invalidateFailure()
+		return res, errLibraryClosed
 	}
 }
 

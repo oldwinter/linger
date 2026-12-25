@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2574,6 +2576,789 @@ func TestR5P2_3_FailedResetAndRealSQLiteCommitFailureRestorePiCompactionOverride
 		resTok, keepTok, found := readCompactionSettings(t, stateDir, piKey)
 		if !found || resTok != 3333 || keepTok != 1111 {
 			t.Fatalf("settings.json Pi compaction override lost after tx.Commit() failure: found=%v reserve=%d keep=%d", found, resTok, keepTok)
+		}
+	})
+}
+
+type r6SyncPiHookLibrary struct {
+	*localmodels.Library
+	onSyncPi func()
+}
+
+func (w *r6SyncPiHookLibrary) SyncPiProfileStrict() error {
+	if w.onSyncPi != nil {
+		w.onSyncPi()
+	}
+	return w.Library.SyncPiProfileStrict()
+}
+
+func TestR6P1_1_DaemonGlobalResetRollbackDoesNotOverwriteUnloadedAndReloadedModelA(t *testing.T) {
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "health.sqlite")
+
+	var (
+		aLoaded      atomic.Bool
+		aLoads       atomic.Int32
+		pauseBLoad   atomic.Bool
+		bLoadEntered = make(chan struct{}, 2)
+		releaseBLoad = make(chan struct{})
+	)
+	aLoaded.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": aLoaded.Load(), "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/unload"):
+			if strings.Contains(r.URL.Path, "model-a-8b") {
+				aLoaded.Store(false)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if strings.Contains(r.URL.Path, "model-a-8b") {
+				aLoads.Add(1)
+				aLoaded.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			if strings.Contains(r.URL.Path, "model-b-8b") && pauseBLoad.Load() {
+				select {
+				case bLoadEntered <- struct{}{}:
+				default:
+				}
+				<-releaseBLoad
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"model-b reload failed"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	var modelA, modelB string
+	for _, m := range lib.Snapshot().Models {
+		if strings.Contains(m.ID, "model-a") {
+			modelA = m.ID
+		} else {
+			modelB = m.ID
+		}
+	}
+
+	d := &Daemon{
+		computerID:           "comp-r6-p1-1",
+		localModels:          lib,
+		localModelsStateDir:  stateDir,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	svc, err := lh.NewService(lh.ServiceOptions{
+		DBPath:        dbPath,
+		ComputerID:    d.computerID,
+		KnobApplier:   &daemonHealthAdapter{daemon: d},
+		DisableTicker: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+	d.healthService = svc
+
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	for _, id := range []string{modelA, modelB} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+id+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed PUT %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	readPiMax := func(substr string) int {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(stateDir, "pi-home", ".pi", "agent", "models.json"))
+		if err != nil {
+			t.Fatalf("read models.json: %v", err)
+		}
+		var doc struct {
+			Providers map[string]struct {
+				Models []struct {
+					ID        string `json:"id"`
+					MaxTokens int    `json:"maxTokens"`
+				} `json:"models"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("parse models.json: %v", err)
+		}
+		for _, prov := range doc.Providers {
+			for _, m := range prov.Models {
+				if strings.Contains(m.ID, substr) {
+					return m.MaxTokens
+				}
+			}
+		}
+		t.Fatalf("model %q not found in Pi models.json", substr)
+		return 0
+	}
+
+	aLoads.Store(0)
+	pauseBLoad.Store(true)
+	delCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		delCh <- rec
+	}()
+
+	select {
+	case <-bLoadEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseBLoad)
+		t.Fatal("timed out waiting for B /load during Daemon global DELETE")
+	}
+
+	// Deferred PUT 16384/3333 on A, then real Unload + real Load on A.
+	recDefA := httptest.NewRecorder()
+	handler.ServeHTTP(recDefA, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelA+`","apply_now":false,"preset":{"context_length":16384,"max_tokens":3333}}`),
+	))
+	if recDefA.Code != http.StatusOK {
+		close(releaseBLoad)
+		t.Fatalf("deferred PUT A failed: %d %s", recDefA.Code, recDefA.Body.String())
+	}
+	if refusal, answered := lib.Act(context.Background(), localmodels.Action{Name: localmodels.ActionUnload, Model: modelA}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
+		close(releaseBLoad)
+		t.Fatalf("Act(ActionUnload, A) failed: answered=%v refusal=%+v", answered, refusal)
+	}
+	if refusal, answered := lib.Act(context.Background(), localmodels.Action{Name: localmodels.ActionLoad, Model: modelA}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
+		close(releaseBLoad)
+		t.Fatalf("Act(ActionLoad, A) failed: answered=%v refusal=%+v", answered, refusal)
+	}
+
+	assertModelA := func(phase string) {
+		t.Helper()
+		savedA, ok, err := lib.PresetStore().Get(modelA)
+		if err != nil || !ok || savedA.MaxTokens == nil || *savedA.MaxTokens != 3333 {
+			t.Fatalf("%s: disk A corrupted: ok=%v err=%v saved=%+v", phase, ok, err, savedA)
+		}
+		rtA, okA := lib.PresetForRuntimeModel(modelA)
+		if !okA || rtA.MaxTokens == nil || *rtA.MaxTokens != 3333 {
+			t.Fatalf("%s: runtime A corrupted: ok=%v rt=%+v", phase, okA, rtA)
+		}
+		if got := readPiMax("model-a"); got != 3333 {
+			t.Fatalf("%s: Pi A maxTokens=%d want 3333", phase, got)
+		}
+		if ctxA, okCtx := backend.ModelContextPreset(modelA); !okCtx || ctxA != 16384 {
+			t.Fatalf("%s: oMLX context A=%d (ok=%v) want 16384", phase, ctxA, okCtx)
+		}
+	}
+
+	assertModelA("before B fails")
+
+	close(releaseBLoad)
+	recDel := <-delCh
+	if recDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 from failed Daemon global DELETE, got %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	assertModelA("after Daemon global DELETE 500")
+	lib.Refresh(context.Background())
+	assertModelA("after trailing Refresh")
+
+	if got := aLoads.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 A /load calls since reset started, got %d", got)
+	}
+	if savedB, ok, err := lib.PresetStore().Get(modelB); err != nil || !ok || savedB.MaxTokens == nil || *savedB.MaxTokens != 1234 {
+		t.Fatalf("disk B not restored: ok=%v err=%v saved=%+v", ok, err, savedB)
+	}
+	if rtB, okB := lib.PresetForRuntimeModel(modelB); !okB || rtB.MaxTokens == nil || *rtB.MaxTokens != 1234 {
+		t.Fatalf("runtime B not restored: ok=%v rt=%+v", okB, rtB)
+	}
+	if got := readPiMax("model-b"); got != 1234 {
+		t.Fatalf("Pi B maxTokens=%d want 1234", got)
+	}
+	if ctxB, okCtx := backend.ModelContextPreset(modelB); !okCtx || ctxB != 8192 {
+		t.Fatalf("oMLX context B=%d (ok=%v) want 8192", ctxB, okCtx)
+	}
+}
+
+func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossCancelAndCommitErr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell placeholder binary test")
+	}
+
+	runCase := func(
+		t *testing.T,
+		seedAGuardGB int,
+		seedAHot string,
+		bGuardGB int,
+		bHot string,
+		customGlobalConc int,
+		mode string, // "cancel" or "commit_err"
+	) {
+		t.Helper()
+		stateDir := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "health.sqlite")
+		argsLog := filepath.Join(t.TempDir(), "omlx-args.log")
+		fakeBin := filepath.Join(t.TempDir(), "fake-omlx")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec /bin/sleep 60\n", argsLog)
+		if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		waitArgs := func(wantSubstrs ...string) []string {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if raw, err := os.ReadFile(argsLog); err == nil {
+					trimmed := strings.TrimSpace(string(raw))
+					if trimmed != "" {
+						lines := strings.Split(trimmed, "\n")
+						last := lines[len(lines)-1]
+						allMatch := true
+						for _, w := range wantSubstrs {
+							if !strings.Contains(last, w) {
+								allMatch = false
+								break
+							}
+						}
+						if allMatch {
+							return lines
+						}
+					}
+				}
+				if time.Now().After(deadline) {
+					raw, _ := os.ReadFile(argsLog)
+					t.Fatalf("timed out waiting for argsLog last line matching %v; content=%q", wantSubstrs, string(raw))
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+
+		var bLoaded atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/health":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{
+						{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+						{"id": "model-b-8b", "loaded": bLoaded.Load(), "context_length": 32768},
+					},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+				if strings.Contains(r.URL.Path, "model-b-8b") {
+					bLoaded.Store(true)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		initConc := 2
+		if customGlobalConc > 0 {
+			initConc = customGlobalConc
+		}
+		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BinaryPath:            fakeBin,
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: initConc,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.Start(context.Background(), nil); err != nil {
+			t.Fatalf("backend.Start: %v", err)
+		}
+		waitArgs("--memory-guard-gb 15", "--hot-cache-max-size 1GB")
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = backend.Stop(stopCtx)
+		})
+
+		lib := localmodels.New(localmodels.Options{
+			StateDirectory:    stateDir,
+			Backends:          []localmodels.LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		var modelA, modelB string
+		for _, m := range lib.Snapshot().Models {
+			if strings.Contains(m.ID, "model-a") {
+				modelA = m.ID
+			} else {
+				modelB = m.ID
+			}
+		}
+
+		var armSyncPause atomic.Bool
+		syncEntered := make(chan struct{}, 1)
+		syncRelease := make(chan struct{})
+		var syncOnce sync.Once
+		wrappedLib := &r6SyncPiHookLibrary{
+			Library: lib,
+			onSyncPi: func() {
+				if armSyncPause.Load() {
+					syncOnce.Do(func() {
+						syncEntered <- struct{}{}
+						<-syncRelease
+					})
+				}
+			},
+		}
+
+		d := &Daemon{
+			computerID:           "comp-r6-p1-3-" + mode,
+			localModels:          wrappedLib,
+			localModelsStateDir:  stateDir,
+			defaultIdleUnloadTTL: 15 * time.Minute,
+		}
+		adapter := &daemonHealthAdapter{daemon: d}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        dbPath,
+			ComputerID:    d.computerID,
+			KnobApplier:   adapter,
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+		d.healthService = svc
+
+		// Seed 1 LocalHealth SQLite quiet override.
+		if _, err := svc.Store().SetOverride(lh.KnobForegroundQuietMs, "2500", "snap-r6-quiet", true); err != nil {
+			t.Fatal(err)
+		}
+		quiet := uint64(2500)
+		lib.SetForegroundQuietMs(&quiet)
+
+		handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+			StateDir:        stateDir,
+			Library:         lib,
+			OnResetDefaults: d.ResetLocalModelDefaults,
+		})
+
+		// Seed A with process-level memory + hot-cache override.
+		recSeedA := httptest.NewRecorder()
+		handler.ServeHTTP(recSeedA, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(fmt.Sprintf(`{"model_id":%q,"apply_now":true,"preset":{"memory_guard_gb":%d,"hot_cache_max_size":%q,"max_tokens":1234}}`, modelA, seedAGuardGB, seedAHot)),
+		))
+		if recSeedA.Code != http.StatusOK {
+			t.Fatalf("seed PUT A failed: %d %s", recSeedA.Code, recSeedA.Body.String())
+		}
+		waitArgs(fmt.Sprintf("--memory-guard-gb %d", seedAGuardGB), "--hot-cache-max-size "+seedAHot)
+
+		if mode == "commit_err" {
+			rawDB, err := healthdb.Open(dbPath)
+			if err != nil {
+				t.Fatalf("open raw sqlite: %v", err)
+			}
+			if _, err := rawDB.Exec(`
+				CREATE TABLE r6_commit_parent (id INTEGER PRIMARY KEY);
+				CREATE TABLE r6_commit_child (pid INTEGER REFERENCES r6_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TRIGGER r6_fail_commit AFTER DELETE ON tuning_overrides BEGIN
+					INSERT INTO r6_commit_child(pid) VALUES (999);
+				END;
+			`); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("install deferred FK trigger: %v", err)
+			}
+			_ = rawDB.Close()
+		}
+
+		armSyncPause.Store(true)
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+		delCh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil).WithContext(reqCtx)
+			handler.ServeHTTP(rec, req)
+			delCh <- rec
+		}()
+
+		select {
+		case <-syncEntered:
+		case <-time.After(10 * time.Second):
+			close(syncRelease)
+			t.Fatal("timed out waiting for global reset to reach first SyncPiProfileStrict")
+		}
+		// At this point A reloaded and oMLX restarted to adaptive 15/1.
+		waitArgs("--memory-guard-gb 15", "--hot-cache-max-size 1GB")
+
+		// Idle B saves deferred limits and loads via ordinary Library.Act(ActionLoad).
+		recDefB := httptest.NewRecorder()
+		handler.ServeHTTP(recDefB, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(fmt.Sprintf(`{"model_id":%q,"apply_now":false,"preset":{"memory_guard_gb":%d,"hot_cache_max_size":%q,"max_tokens":2222}}`, modelB, bGuardGB, bHot)),
+		))
+		if recDefB.Code != http.StatusOK {
+			close(syncRelease)
+			t.Fatalf("deferred PUT B failed: %d %s", recDefB.Code, recDefB.Body.String())
+		}
+		if refusal, answered := lib.Act(context.Background(), localmodels.Action{Name: localmodels.ActionLoad, Model: modelB}, time.Now().Add(10*time.Second)); !answered || refusal != nil {
+			close(syncRelease)
+			t.Fatalf("Act(ActionLoad, B) failed: answered=%v refusal=%+v", answered, refusal)
+		}
+		linesBeforeFail := waitArgs(fmt.Sprintf("--memory-guard-gb %d", bGuardGB), "--hot-cache-max-size "+bHot)
+		if backend.TuningOwnerModel() != modelB {
+			close(syncRelease)
+			t.Fatalf("expected B as owner before reset failure, got %q", backend.TuningOwnerModel())
+		}
+
+		if mode == "cancel" {
+			cancelReq()
+		}
+		close(syncRelease)
+		recDel := <-delCh
+		if recDel.Code != http.StatusInternalServerError {
+			t.Fatalf("expected HTTP 500 on %s failure, got %d %s", mode, recDel.Code, recDel.Body.String())
+		}
+
+		// 1. SQLite still holds the 1 quiet override (verify on fresh connection too).
+		if overrides, err := svc.Store().ListOverrides(); err != nil || len(overrides) != 1 {
+			t.Fatalf("expected 1 SQLite override preserved, got err=%v count=%d", err, len(overrides))
+		}
+		freshStore, err := lh.OpenStore(dbPath, nil)
+		if err != nil {
+			t.Fatalf("OpenStore(fresh): %v", err)
+		}
+		defer func() { _ = freshStore.Close() }()
+		if overrides, err := freshStore.ListOverrides(); err != nil || len(overrides) != 1 {
+			t.Fatalf("fresh store missing SQLite override: err=%v count=%d", err, len(overrides))
+		}
+
+		// 2. B's disk preset, active runtime preset, owner, override metadata,
+		// live tuning, AND last subprocess launch args MUST all belong to B!
+		if savedB, ok, err := lib.PresetStore().Get(modelB); err != nil || !ok || savedB.MemoryGuardGB == nil || *savedB.MemoryGuardGB != bGuardGB || savedB.HotCacheMaxSize != bHot {
+			t.Fatalf("B disk preset corrupted: ok=%v err=%v saved=%+v", ok, err, savedB)
+		}
+		if rtB, ok := lib.PresetForRuntimeModel(modelB); !ok || rtB.MemoryGuardGB == nil || *rtB.MemoryGuardGB != bGuardGB || rtB.HotCacheMaxSize != bHot {
+			t.Fatalf("B runtime preset corrupted: ok=%v rt=%+v", ok, rtB)
+		}
+		if owner := backend.TuningOwnerModel(); owner != modelB {
+			t.Fatalf("TuningOwnerModel=%q want %q", owner, modelB)
+		}
+		if ov := backend.SnapshotModelGuardOverride(); ov == nil || ov.MemoryGuardGB == nil || *ov.MemoryGuardGB != bGuardGB || ov.HotCacheMaxSize != bHot {
+			t.Fatalf("SnapshotModelGuardOverride=%+v want %dGB/%s", ov, bGuardGB, bHot)
+		}
+		cur := backend.CurrentRestartTuning()
+		if cur.MemoryGuardGB != bGuardGB || cur.HotCacheMaxSize != bHot {
+			t.Fatalf("CurrentRestartTuning=%+v want %dGB/%s", cur, bGuardGB, bHot)
+		}
+		if customGlobalConc > 0 {
+			if cur.MaxConcurrentRequests != customGlobalConc {
+				t.Fatalf("expected restored global MaxConcurrentRequests=%d composed with B override, got %d", customGlobalConc, cur.MaxConcurrentRequests)
+			}
+			if base := backend.DefaultMemoryGuard(); base.MaxConcurrentRequests != customGlobalConc {
+				t.Fatalf("expected globalBaselineGuard.MaxConcurrentRequests=%d, got %d", customGlobalConc, base.MaxConcurrentRequests)
+			}
+			lines := waitArgs(
+				fmt.Sprintf("--memory-guard-gb %d", bGuardGB),
+				"--hot-cache-max-size "+bHot,
+				fmt.Sprintf("--max-concurrent-requests %d", customGlobalConc),
+			)
+			if len(lines) != len(linesBeforeFail)+1 {
+				t.Fatalf("expected exactly 1 composed global-restore restart, before=%d after=%d lines=%q", len(linesBeforeFail), len(lines), lines)
+			}
+		} else {
+			rawArgs, err := os.ReadFile(argsLog)
+			if err != nil {
+				t.Fatalf("read argsLog: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+			if len(lines) != len(linesBeforeFail) {
+				t.Fatalf("rollback spuriously restarted oMLX over B: before=%d after=%d lines=%q", len(linesBeforeFail), len(lines), lines)
+			}
+			last := lines[len(lines)-1]
+			if !strings.Contains(last, fmt.Sprintf("--memory-guard-gb %d", bGuardGB)) || !strings.Contains(last, "--hot-cache-max-size "+bHot) {
+				t.Fatalf("last subprocess launch clobbered: %q", last)
+			}
+		}
+	}
+
+	t.Run("caller_cancel_after_b_loads_9gb_3gb", func(t *testing.T) {
+		runCase(t, 18, "2GB", 9, "3GB", 0, "cancel")
+	})
+	t.Run("real_sqlite_tx_commit_failure_after_b_loads_11gb_3gb", func(t *testing.T) {
+		runCase(t, 9, "2GB", 11, "3GB", 0, "commit_err")
+	})
+	t.Run("custom_global_concurrency_resynthesized_with_b_override_preserved", func(t *testing.T) {
+		runCase(t, 18, "2GB", 9, "3GB", 4, "commit_err")
+	})
+}
+
+func TestR6P3_1_MemoryOnlyPiCompactionRollbackNeverSynthesizesDiskSettingsEntry(t *testing.T) {
+	runSubtest := func(t *testing.T, failCommit bool) {
+		t.Helper()
+		stateDir := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "health.sqlite")
+
+		var failReload atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{
+						{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+				if failReload.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"reload failed"}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := localmodels.New(localmodels.Options{
+			StateDirectory:    stateDir,
+			Backends:          []localmodels.LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		modelA := lib.Snapshot().Models[0].ID
+		piKey := lib.Snapshot().Models[0].PiModel
+
+		d := &Daemon{
+			computerID:           "comp-r6-p3-1",
+			localModels:          lib,
+			localModelsStateDir:  stateDir,
+			defaultIdleUnloadTTL: 15 * time.Minute,
+		}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        dbPath,
+			ComputerID:    d.computerID,
+			KnobApplier:   &daemonHealthAdapter{daemon: d},
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+		d.healthService = svc
+
+		handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+			StateDir:        stateDir,
+			Library:         lib,
+			OnResetDefaults: d.ResetLocalModelDefaults,
+		})
+
+		recSeed := httptest.NewRecorder()
+		handler.ServeHTTP(recSeed, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if recSeed.Code != http.StatusOK {
+			t.Fatalf("seed PUT failed: %d %s", recSeed.Code, recSeed.Body.String())
+		}
+
+		// Set ONLY in-memory Pi compaction override (zero settings.json entry!).
+		pinative.SetPiCompactionTuningOverride(piKey, pinative.PiCompactionTuningOverride{
+			ReserveTokens:    3333,
+			KeepRecentTokens: 1111,
+		})
+		t.Cleanup(func() { pinative.DeletePiCompactionTuningOverride(piKey) })
+
+		knobKey := lh.KnobPiCompactionPrefix + modelA
+		if _, err := svc.Store().SetOverride(knobKey, "reserve=3333,keep=1111", "snap-r6-p3-1", true); err != nil {
+			t.Fatal(err)
+		}
+
+		hasCompactionEntry := func() bool {
+			t.Helper()
+			raw, err := os.ReadFile(filepath.Join(stateDir, "pi-home", ".pi", "agent", "settings.json"))
+			if errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+			if err != nil {
+				t.Fatalf("read settings.json: %v", err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("parse settings.json: %v", err)
+			}
+			comp, _ := doc["compaction"].(map[string]any)
+			ovMap, _ := comp["modelOverrides"].(map[string]any)
+			_, ok := ovMap[piKey]
+			return ok
+		}
+
+		if hasCompactionEntry() {
+			t.Fatalf("expected no settings.json modelOverrides entry for %q before reset", piKey)
+		}
+
+		if failCommit {
+			rawDB, err := healthdb.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rawDB.Exec(`
+				CREATE TABLE r6_p3_parent (id INTEGER PRIMARY KEY);
+				CREATE TABLE r6_p3_child (pid INTEGER REFERENCES r6_p3_parent(id) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TRIGGER r6_p3_fail AFTER DELETE ON tuning_overrides BEGIN
+					INSERT INTO r6_p3_child(pid) VALUES (999);
+				END;
+			`); err != nil {
+				_ = rawDB.Close()
+				t.Fatal(err)
+			}
+			_ = rawDB.Close()
+		} else {
+			failReload.Store(true)
+		}
+
+		recDel := httptest.NewRecorder()
+		handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		if recDel.Code != http.StatusInternalServerError {
+			t.Fatalf("expected HTTP 500, got %d %s", recDel.Code, recDel.Body.String())
+		}
+
+		// In-memory override and SQLite row MUST be restored, while settings.json
+		// MUST NOT have a synthesized disk entry created!
+		ov, ok := pinative.GetPiCompactionTuningOverride(piKey)
+		if !ok || ov.ReserveTokens != 3333 || ov.KeepRecentTokens != 1111 {
+			t.Fatalf("in-memory Pi compaction override not restored: ok=%v ov=%+v", ok, ov)
+		}
+		if overrides, err := svc.Store().ListOverrides(); err != nil || len(overrides) != 1 {
+			t.Fatalf("SQLite override not preserved: err=%v count=%d", err, len(overrides))
+		}
+		if hasCompactionEntry() {
+			raw, _ := os.ReadFile(filepath.Join(stateDir, "pi-home", ".pi", "agent", "settings.json"))
+			t.Fatalf("memory-only Pi compaction rollback synthesized settings.json entry for %q: content=%s", piKey, string(raw))
+		}
+	}
+
+	t.Run("reload_failure", func(t *testing.T) {
+		runSubtest(t, false)
+	})
+	t.Run("real_sqlite_tx_commit_failure", func(t *testing.T) {
+		runSubtest(t, true)
+	})
+	t.Run("direct_restore_never_creates_absent_settings_file", func(t *testing.T) {
+		stateDir := t.TempDir()
+		agentDir := filepath.Join(stateDir, "pi-home", ".pi", "agent")
+		key := "localmodels-lib-omlx-model-a-8b/model-a-8b"
+		pinative.SetPiCompactionTuningOverride(key, pinative.PiCompactionTuningOverride{
+			ReserveTokens:    3333,
+			KeepRecentTokens: 1111,
+		})
+		t.Cleanup(func() { pinative.DeletePiCompactionTuningOverride(key) })
+
+		snap, err := pinative.SnapshotPiCompactionOverride(agentDir, key, stateDir)
+		if err != nil {
+			t.Fatalf("SnapshotPiCompactionOverride: %v", err)
+		}
+		if !snap.InMemoryExisted || snap.EntryExisted {
+			t.Fatalf("expected InMemoryExisted=true EntryExisted=false, got %+v", snap)
+		}
+		pinative.DeletePiCompactionTuningOverride(key)
+		if err := pinative.RestorePiCompactionOverride(agentDir, snap, "test_r6_p3_1", stateDir); err != nil {
+			t.Fatalf("RestorePiCompactionOverride: %v", err)
+		}
+		ov, ok := pinative.GetPiCompactionTuningOverride(key)
+		if !ok || ov.ReserveTokens != 3333 || ov.KeepRecentTokens != 1111 {
+			t.Fatalf("in-memory override not restored: ok=%v ov=%+v", ok, ov)
+		}
+		if _, statErr := os.Stat(filepath.Join(agentDir, "settings.json")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("RestorePiCompactionOverride spuriously created absent settings.json: statErr=%v", statErr)
 		}
 	})
 }

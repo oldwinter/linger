@@ -3370,7 +3370,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 			err = context.Canceled
 		} else {
 			if opts.useExplicitPreset {
-				appliedPreset, err = l.applyExplicitPresetBeforeBackendLoad(runCtx, modelID, backend, opts.explicitPreset, !opts.autoRestart, opts.preAppliedOMLXEpoch)
+				var (
+					omlxBackend *OMLXBackend
+					omlxRes     OMLXTuningApplyResult
+				)
+				appliedPreset, omlxBackend, omlxRes, err = l.applyExplicitPresetBeforeBackendLoad(runCtx, modelID, backend, opts.explicitPreset, !opts.autoRestart, opts.preAppliedOMLX, opts.preAppliedOMLXEpoch)
+				if opts.reloadCapture != nil && omlxBackend != nil {
+					opts.reloadCapture.recordOMLX(omlxBackend, omlxRes)
+				}
 			} else {
 				appliedPreset, err = l.applyModelPresetBeforeBackendLoad(runCtx, modelID, backend, !opts.autoRestart)
 			}
@@ -3395,7 +3402,10 @@ func (l *Library) runBackendLoadActionWithOptions(
 			allowed := opts.fenceLocked()
 			l.mu.Unlock()
 			if !allowed {
-				l.InvalidatePresetGenerationIf(modelID, presetGen)
+				nextGen, ok := l.invalidatePresetGenerationIfWithNext(modelID, presetGen)
+				if opts.reloadCapture != nil {
+					opts.reloadCapture.recordInvalidation(nextGen, !ok)
+				}
 				func() {
 					var drainGen uint64
 					var drainExited, drainDone chan struct{}
@@ -3431,6 +3441,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
 			if !l.FreezeLoadedPresetIfGeneration(modelID, presetGen, appliedPreset) {
+				if opts.reloadCapture != nil {
+					opts.reloadCapture.recordInvalidation(0, true)
+				}
 				staleRefusal := &wire.LocalModelActionRefusal{
 					Code:   "CANCELLED",
 					Detail: "model preset reload superseded or rolled back before completion",
@@ -3458,7 +3471,10 @@ func (l *Library) runBackendLoadActionWithOptions(
 			l.runtimeChanged()
 			return
 		}
-		l.InvalidatePresetGenerationIf(modelID, presetGen)
+		nextGen, ok := l.invalidatePresetGenerationIfWithNext(modelID, presetGen)
+		if opts.reloadCapture != nil {
+			opts.reloadCapture.recordInvalidation(nextGen, !ok)
+		}
 		answer.give(refusal)
 		if answer.missed() && parentCtx.Err() == nil {
 			l.Refresh(parentCtx)

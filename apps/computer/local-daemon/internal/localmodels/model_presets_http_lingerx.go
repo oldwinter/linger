@@ -526,7 +526,7 @@ func freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts ModelPresetsHTTPOptio
 		if caps.ReadOnly {
 			continue
 		}
-		if _, alreadyTracked := opts.Library.snapshotLoadedPresetEntry(row.ID); alreadyTracked {
+		if _, alreadyTracked := opts.Library.SnapshotLoadedPresetEntry(row.ID); alreadyTracked {
 			continue
 		}
 		curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(row.ID)
@@ -561,21 +561,16 @@ func applyPresetAndReloadLoadedModel(
 		omlx               *OMLXBackend
 		isManagedOMLXRow   bool
 		prevModelCtx       uint64
-		prevOMLXTuning     OMLXRestartTuning
-		prevOMLXOverride   *OMLXModelGuardOverride
-		prevOMLXOwner      string
-		appliedOMLXEpoch   uint64
+		activeCtxGen       uint64
+		omlxTx             *OMLXTuningTx
 		omlxCfgChangedHere bool
-		omlxTuningMutated  bool
+		reloadStarted      bool
+		reloadRes          PresetReloadResult
 		reloadSucceeded    bool
 	)
 	if o := opts.Library.omlxBackendForModel(modelID, row); o != nil && caps.Engine == EngineOMLX && o.IsManaged() && (row == nil || o.HandlesModel(*row)) {
 		omlx = o
 		isManagedOMLXRow = true
-		prevModelCtx, _ = omlx.ModelContextPreset(modelID)
-		prevOMLXTuning = omlx.CurrentRestartTuning()
-		prevOMLXOverride = omlx.SnapshotModelGuardOverride()
-		prevOMLXOwner = omlx.TuningOwnerModel()
 	}
 
 	rollbackAll := func(cause error) error {
@@ -589,29 +584,39 @@ func applyPresetAndReloadLoadedModel(
 			}
 		}
 		// 2. Keep an explicit frozen snapshot of the loaded model's prior
-		//    effective preset (including explicit nil for clean defaults) so
-		//    any concurrent or subsequent deferred disk edits never leak into
-		//    the running session or Pi before the next real load.
-		opts.Library.FreezeLoadedPreset(modelID, prevEffective)
+		//    effective preset (including explicit nil for clean defaults)
+		//    unless a concurrent explicit unload or fresh load superseded this
+		//    attempt's generation token.
+		restoredFrozen := false
+		if !reloadStarted {
+			opts.Library.FreezeLoadedPreset(modelID, prevEffective)
+			restoredFrozen = true
+		} else if !reloadRes.Superseded {
+			restoredFrozen = opts.Library.RestoreLoadedPresetEntryIfGen(
+				modelID,
+				reloadRes.PresetGen,
+				reloadRes.PresetGen == 0,
+				prevEffective,
+				true,
+			)
+		}
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
 		defer rbCancel()
 		omlxRolledBack := false
 		if isManagedOMLXRow {
-			omlx.SetModelContextPreset(modelID, prevModelCtx)
+			if activeCtxGen != 0 {
+				omlx.RestoreModelContextPresetIfGen(modelID, activeCtxGen, prevModelCtx)
+			}
 			// Restore shared oMLX process tuning/metadata ONLY if this
-			// transaction still holds appliedOMLXEpoch; if a concurrent
-			// Library.Act(ActionLoad) on a sibling model has since taken
-			// ownership of the shared backend, leave the newer owner's process
-			// limits and metadata untouched.
-			if omlxTuningMutated && appliedOMLXEpoch != 0 {
-				rolledBack, rbErr := omlx.RollbackModelTuningIfEpoch(
+			// transaction still holds its committed tuningEpoch; if a
+			// concurrent Library.Act(ActionLoad) on a sibling model has since
+			// taken ownership of the shared backend, leave the newer owner's
+			// process limits and metadata untouched.
+			if omlxTx.HasMutation() {
+				rolledBack, rbErr := omlx.RollbackTuningTx(
 					rbCtx,
 					opts.BaseEnv,
-					appliedOMLXEpoch,
-					prevOMLXTuning,
-					prevOMLXOverride,
-					prevOMLXOwner,
-					omlxCfgChangedHere,
+					omlxTx,
 					opts.OMLXRestartOptions,
 				)
 				if rbErr != nil {
@@ -627,15 +632,17 @@ func applyPresetAndReloadLoadedModel(
 			_ = opts.Library.Refresh(refreshCtx)
 			cancel()
 		}
-		// 3. Sync Pi strictly with the explicit frozen entry for modelID
-		//    (even when prevEffective is nil) so disk fallback cannot leak a
-		//    rejected or newer deferred value into models.json.
+		// 3. Sync Pi strictly with the explicit frozen entry for modelID when
+		//    this rollback still owns the session so disk fallback cannot leak
+		//    a rejected or newer deferred value into models.json.
 		if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
 			rbActive := opts.Library.activeLoadedPresetsSnapshot()
-			if rbActive == nil {
-				rbActive = make(map[string]*ModelPreset, 1)
+			if restoredFrozen {
+				if rbActive == nil {
+					rbActive = make(map[string]*ModelPreset, 1)
+				}
+				rbActive[modelID] = cloneModelPresetPtr(prevEffective)
 			}
-			rbActive[modelID] = cloneModelPresetPtr(prevEffective)
 			if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), rbActive); piErr != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("pi profile rollback sync: %w", piErr))
 			}
@@ -646,25 +653,48 @@ func applyPresetAndReloadLoadedModel(
 		return cause
 	}
 
-	var preAppliedEpoch uint64
+	var (
+		preAppliedOMLX      bool
+		preAppliedOMLXEpoch uint64
+	)
 	if isManagedOMLXRow {
-		epoch, cfgChanged, mutated, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithEpoch(ctx, opts.BaseEnv, modelID, targetPreset, true, opts.OMLXRestartOptions)
+		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, opts.BaseEnv, modelID, targetPreset, true, opts.OMLXRestartOptions)
 		if applyErr != nil {
 			return false, rollbackAll(applyErr)
 		}
-		appliedOMLXEpoch = epoch
-		omlxCfgChangedHere = cfgChanged
-		omlxTuningMutated = mutated
-		if mutated {
-			preAppliedEpoch = epoch
+		prevModelCtx = applyRes.PrevModelCtx
+		activeCtxGen = applyRes.CtxGen
+		omlxCfgChangedHere = applyRes.CfgChanged
+		if applyRes.Mutated {
+			omlxTx = &OMLXTuningTx{}
+			omlxTx.Record(applyRes)
 		}
+		preAppliedOMLX = applyRes.Applied
+		preAppliedOMLXEpoch = applyRes.Epoch
 	}
 
-	// Bind the immutable targetPreset (and pre-applied oMLX tuning epoch when
-	// mutated) directly to this reload so waiting on a prior load reservation
-	// can never cause this attempt to load a newer deferred disk write or
-	// clobber a newer sibling ActionLoad owner.
-	if err := opts.Library.reloadAndWaitLoadedWithPreAppliedEpoch(ctx, modelID, 25*time.Second, targetPreset, preAppliedEpoch); err != nil {
+	// Bind the immutable targetPreset and pre-applied oMLX boolean + epoch
+	// (including epoch == 0 on no-op pre-apply) directly to this reload so
+	// waiting on a prior load reservation can never cause this attempt to load
+	// a newer deferred disk write or clobber a newer sibling ActionLoad owner.
+	reloadStarted = true
+	res, err := opts.Library.reloadAndWaitLoadedWithPreApplied(ctx, modelID, 25*time.Second, targetPreset, preAppliedOMLX, preAppliedOMLXEpoch)
+	reloadRes = res
+	if isManagedOMLXRow {
+		if ctxGen := res.OMLXCtxGen[omlx]; ctxGen != 0 {
+			activeCtxGen = ctxGen
+		}
+		if tok, ok := res.OMLXTuning[omlx]; ok && tok.Mutated {
+			if omlxTx == nil {
+				omlxTx = &OMLXTuningTx{}
+			}
+			omlxTx.Record(tok)
+			if tok.CfgChanged {
+				omlxCfgChangedHere = true
+			}
+		}
+	}
+	if err != nil {
 		return false, rollbackAll(err)
 	}
 	reloadSucceeded = true
@@ -675,6 +705,9 @@ func applyPresetAndReloadLoadedModel(
 		if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), opts.Library.activeLoadedPresetsSnapshot()); piErr != nil {
 			return false, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
 		}
+	}
+	if isManagedOMLXRow && activeCtxGen != 0 {
+		omlx.ReleaseZeroContextPresetToken(modelID, activeCtxGen)
 	}
 	return omlxCfgChangedHere, nil
 }
@@ -760,7 +793,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		prevEffective *ModelPreset
 	)
 	if req.ApplyNow && state == "loaded" && opts.Library != nil {
-		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		prevActive, prevTracked = opts.Library.SnapshotLoadedPresetEntry(modelID)
 		if prevTracked {
 			prevEffective = cloneModelPresetPtr(prevActive)
 		} else {
@@ -987,7 +1020,7 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		prevEffective *ModelPreset
 	)
 	if applyNow && modelID != "" && state == "loaded" && opts.Library != nil {
-		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		prevActive, prevTracked = opts.Library.SnapshotLoadedPresetEntry(modelID)
 		if prevTracked {
 			prevEffective = cloneModelPresetPtr(prevActive)
 		} else {
@@ -1048,10 +1081,10 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		// reloading affected loaded managed models without wiping post-reload
 		// deferred freezes.
 		omlxBackends := opts.Library.OMLXBackends()
-		prevFrozen := opts.Library.SnapshotLoadedPresets()
+		prevFrozen := opts.Library.SnapshotLoadedPresetsWithGen()
 		hadFrozen := false
-		for _, p := range prevFrozen {
-			if p != nil && !p.IsEmpty() {
+		for _, snap := range prevFrozen {
+			if snap.Preset != nil && !snap.Preset.IsEmpty() {
 				hadFrozen = true
 				break
 			}
@@ -1075,8 +1108,8 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		for _, id := range clearedIDs {
 			affected[id] = struct{}{}
 		}
-		for id, p := range prevFrozen {
-			if p != nil && !p.IsEmpty() {
+		for id, snap := range prevFrozen {
+			if snap.Preset != nil && !snap.Preset.IsEmpty() {
 				affected[id] = struct{}{}
 			}
 		}
@@ -1111,32 +1144,57 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		slices.Sort(reloadTargets)
 
 		// Clear only stale non-empty pre-reset entries that will not be
-		// reloaded below, and record ONLY the touched keys so a rollback never
-		// clears or overwrites concurrent deferred freezes on non-participating
-		// sibling models.
+		// reloaded below, and record per-key generation tokens so rollback
+		// compares-and-restores only keys this transaction still owns (never
+		// overwriting a sibling unloaded/reloaded with a newer preset or a
+		// non-participating sibling's deferred freeze).
 		type frozenRestoreEntry struct {
-			preset  *ModelPreset
-			tracked bool
+			preset       *ModelPreset
+			tracked      bool
+			expectedGen  uint64
+			expectAbsent bool
+			superseded   bool
+		}
+		type ctxRestoreEntry struct {
+			prevCtx     uint64
+			expectedGen uint64
 		}
 		touchedFrozen := make(map[string]frozenRestoreEntry, len(reloadTargets)+len(prevFrozen))
-		for id, p := range prevFrozen {
-			if p == nil || p.IsEmpty() {
+		for id, snap := range prevFrozen {
+			if snap.Preset == nil || snap.Preset.IsEmpty() {
 				continue
 			}
-			touchedFrozen[id] = frozenRestoreEntry{preset: cloneModelPresetPtr(p), tracked: true}
 			if _, willReload := reloadTargetSet[id]; !willReload {
 				opts.Library.ClearLoadedPreset(id)
+				touchedFrozen[id] = frozenRestoreEntry{
+					preset:       cloneModelPresetPtr(snap.Preset),
+					tracked:      true,
+					expectedGen:  0,
+					expectAbsent: true,
+				}
+				continue
+			}
+			touchedFrozen[id] = frozenRestoreEntry{
+				preset:       cloneModelPresetPtr(snap.Preset),
+				tracked:      true,
+				expectedGen:  snap.Gen,
+				expectAbsent: snap.Gen == 0,
 			}
 		}
 		for _, targetID := range reloadTargets {
 			if _, recorded := touchedFrozen[targetID]; recorded {
 				continue
 			}
-			if _, wasFrozen := prevFrozen[targetID]; wasFrozen {
+			if snap, wasFrozen := prevFrozen[targetID]; wasFrozen {
 				// Target was already frozen at explicit nil (running clean
 				// defaults with only a deferred disk edit); preserve explicit
 				// nil on rollback instead of promoting the deferred disk edit.
-				touchedFrozen[targetID] = frozenRestoreEntry{preset: nil, tracked: true}
+				touchedFrozen[targetID] = frozenRestoreEntry{
+					preset:       nil,
+					tracked:      true,
+					expectedGen:  snap.Gen,
+					expectAbsent: snap.Gen == 0,
+				}
 				continue
 			}
 			var origEffective *ModelPreset
@@ -1148,15 +1206,40 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 					}
 				}
 			}
-			touchedFrozen[targetID] = frozenRestoreEntry{preset: origEffective, tracked: true}
+			gen := opts.Library.EnsureLoadedPresetFrozenWithGen(targetID, origEffective)
+			touchedFrozen[targetID] = frozenRestoreEntry{
+				preset:       origEffective,
+				tracked:      true,
+				expectedGen:  gen,
+				expectAbsent: gen == 0,
+			}
 		}
+		touchedOMLXCtx := make(map[*OMLXBackend]map[string]ctxRestoreEntry, len(omlxBackends))
 		for omlx, snapCtx := range prevOMLXCtxByBackend {
-			if omlx == nil {
+			if omlx == nil || len(snapCtx) == 0 {
 				continue
 			}
-			for id := range snapCtx {
-				omlx.SetModelContextPreset(id, 0)
+			perModel := make(map[string]ctxRestoreEntry, len(snapCtx))
+			for id, ctxVal := range snapCtx {
+				ctxGen := omlx.SetModelContextPresetWithToken(id, 0)
+				perModel[id] = ctxRestoreEntry{
+					prevCtx:     ctxVal,
+					expectedGen: ctxGen,
+				}
 			}
+			touchedOMLXCtx[omlx] = perModel
+		}
+		omlxTuningTxs := make(map[*OMLXBackend]*OMLXTuningTx, len(omlxBackends))
+		recordOMLXTuning := func(omlx *OMLXBackend, res OMLXTuningApplyResult) {
+			if omlx == nil || !res.Mutated {
+				return
+			}
+			tx := omlxTuningTxs[omlx]
+			if tx == nil {
+				tx = &OMLXTuningTx{}
+				omlxTuningTxs[omlx] = tx
+			}
+			tx.Record(res)
 		}
 
 		reloadedAny := false
@@ -1165,19 +1248,41 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			if _, rbErr := rollbackDelete(); rbErr != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("preset restore rollback: %w", rbErr))
 			}
-			for id, entry := range touchedFrozen {
-				opts.Library.RestoreLoadedPresetEntry(id, entry.preset, entry.tracked)
-			}
-			for omlx, snapCtx := range prevOMLXCtxByBackend {
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 35*time.Second)
+			defer rbCancel()
+			omlxTuningRolledBack := false
+			for _, omlx := range omlxBackends {
 				if omlx == nil {
 					continue
 				}
-				for id, ctxVal := range snapCtx {
-					omlx.SetModelContextPreset(id, ctxVal)
+				tx := omlxTuningTxs[omlx]
+				if !tx.HasMutation() {
+					continue
+				}
+				rolledBack, rbErr := omlx.RollbackTuningTx(rbCtx, opts.BaseEnv, tx, opts.OMLXRestartOptions)
+				if rbErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("omlx runtime rollback: %w", rbErr))
+				}
+				if rolledBack {
+					omlxTuningRolledBack = true
 				}
 			}
-			if reloadedAny || deleted {
-				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			for id, entry := range touchedFrozen {
+				if entry.superseded {
+					continue
+				}
+				opts.Library.RestoreLoadedPresetEntryIfGen(id, entry.expectedGen, entry.expectAbsent, entry.preset, entry.tracked)
+			}
+			for omlx, perModel := range touchedOMLXCtx {
+				if omlx == nil {
+					continue
+				}
+				for id, entry := range perModel {
+					omlx.RestoreModelContextPresetIfGen(id, entry.expectedGen, entry.prevCtx)
+				}
+			}
+			if reloadedAny || deleted || omlxTuningRolledBack {
+				refreshCtx, cancel := context.WithTimeout(rbCtx, 5*time.Second)
 				_ = opts.Library.Refresh(refreshCtx)
 				cancel()
 			}
@@ -1190,7 +1295,33 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			return cause
 		}
 		for _, targetID := range reloadTargets {
-			if reloadErr := opts.Library.ReloadAndWaitLoadedWithPreset(r.Context(), targetID, 25*time.Second, nil); reloadErr != nil {
+			reloadRes, reloadErr := opts.Library.ReloadAndWaitLoadedWithPresetResult(r.Context(), targetID, 25*time.Second, nil)
+			for omlx, tok := range reloadRes.OMLXTuning {
+				recordOMLXTuning(omlx, tok)
+			}
+			for omlx, ctxGen := range reloadRes.OMLXCtxGen {
+				if ctxGen == 0 {
+					continue
+				}
+				if perModel := touchedOMLXCtx[omlx]; perModel != nil {
+					if entry, ok := perModel[targetID]; ok {
+						entry.expectedGen = ctxGen
+						perModel[targetID] = entry
+					}
+				}
+			}
+			if reloadRes.GenAllocated {
+				if entry, ok := touchedFrozen[targetID]; ok {
+					if reloadRes.Superseded {
+						entry.superseded = true
+					} else {
+						entry.expectedGen = reloadRes.PresetGen
+						entry.expectAbsent = reloadRes.PresetGen == 0
+					}
+					touchedFrozen[targetID] = entry
+				}
+			}
+			if reloadErr != nil {
 				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(reloadErr).Error()))
 				return
 			}
@@ -1209,6 +1340,14 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			if piErr := opts.Library.SyncPiProfileStrict(); piErr != nil {
 				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(fmt.Errorf("sync Pi profile after global preset delete: %w", piErr)).Error()))
 				return
+			}
+		}
+		for omlx, perModel := range touchedOMLXCtx {
+			if omlx == nil {
+				continue
+			}
+			for id, entry := range perModel {
+				omlx.ReleaseZeroContextPresetToken(id, entry.expectedGen)
 			}
 		}
 	}

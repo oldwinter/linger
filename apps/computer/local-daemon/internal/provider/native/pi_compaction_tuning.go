@@ -89,7 +89,6 @@ type PiCompactionOverrideSnapshot struct {
 	ModelKey         string
 	InMemoryExisted  bool
 	InMemoryOverride PiCompactionTuningOverride
-	SettingsExisted  bool
 	EntryExisted     bool
 	RawEntry         map[string]any
 }
@@ -150,7 +149,6 @@ func SnapshotPiCompactionOverride(agentDir, modelKey string, stateDirs ...string
 	if info.Mode()&os.ModeSymlink != 0 {
 		return snap, fmt.Errorf("%w: settings.json is a symlink", ErrUnmanagedPiAgentDir)
 	}
-	snap.SettingsExisted = true
 	root, err := piReadSettingsMapForMerge(settingsPath)
 	if err != nil {
 		return snap, err
@@ -206,7 +204,11 @@ func restorePiCompactionSettingsEntry(agentDir, modelID string, snap PiCompactio
 	piSettingsSyncMu.Lock()
 	defer piSettingsSyncMu.Unlock()
 
-	if !snap.EntryExisted && !snap.InMemoryExisted {
+	if !snap.EntryExisted {
+		// No modelOverrides entry existed in settings.json prior to reset.
+		// Remove any stale entry if settings.json exists without creating
+		// settings.json or synthesizing a disk entry from an in-memory-only
+		// override.
 		info, err := os.Lstat(settingsPath)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -270,17 +272,10 @@ func restorePiCompactionSettingsEntry(agentDir, modelID string, snap PiCompactio
 	if err != nil {
 		return err
 	}
-	if snap.EntryExisted && snap.RawEntry != nil {
+	if snap.RawEntry != nil {
 		overrides[modelID] = clonePiJSONMap(snap.RawEntry)
 	} else {
-		entry := map[string]any{
-			"reserveTokens":    snap.InMemoryOverride.ReserveTokens,
-			"keepRecentTokens": snap.InMemoryOverride.KeepRecentTokens,
-		}
-		if snap.InMemoryOverride.ThresholdPercent > 0 {
-			entry["lingerThresholdPercent"] = snap.InMemoryOverride.ThresholdPercent
-		}
-		overrides[modelID] = entry
+		overrides[modelID] = map[string]any{}
 	}
 	encoded, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {

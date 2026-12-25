@@ -653,7 +653,12 @@ type OMLXBackend struct {
 	modelContextMeta map[string]omlxModelContextMeta
 	// modelContextPresets stores active per-model context overrides so
 	// co-loaded models on the same oMLX process never pollute each other.
-	modelContextPresets map[string]uint64
+	// modelContextPresetSeq / modelContextPresetGen version each per-model
+	// context write/clear so failed transaction rollbacks compare-and-restore
+	// without overwriting a subsequent unload or fresh load.
+	modelContextPresets   map[string]uint64
+	modelContextPresetSeq uint64
+	modelContextPresetGen map[string]uint64
 }
 
 // OMLXModelGuardOverride captures process-level memory/KV limits overlaid by a
@@ -756,22 +761,6 @@ func (b *OMLXBackend) SnapshotModelGuardOverride() *OMLXModelGuardOverride {
 	return cloneOMLXModelGuardOverride(b.activeModelGuardOverride)
 }
 
-// RestoreModelGuardOverride restores the active per-model memory/KV override
-// metadata without restarting the oMLX process (used when rolling back a
-// non-restarting preset load such as an equal-guard preset).
-func (b *OMLXBackend) RestoreModelGuardOverride(prev *OMLXModelGuardOverride) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	b.activeModelGuardOverride = cloneOMLXModelGuardOverride(prev)
-	if b.activeModelGuardOverride == nil {
-		b.tuningOwnerModel = ""
-	}
-	b.tuningEpoch++
-	b.mu.Unlock()
-}
-
 type omlxModelContextMeta struct {
 	nativeContextTokens uint64
 	memoryBytes         uint64
@@ -808,22 +797,23 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		return nil, err
 	}
 	return &OMLXBackend{
-		cfg:                 cfg,
-		baseURL:             baseURL,
-		apiKey:              apiKey,
-		client:              httpClient,
-		loadClient:          loadClient,
-		telemetry:           telemetryClient,
-		now:                 nowFunc,
-		servedModels:        make(map[string]string),
-		shutdownCh:          make(chan struct{}),
-		configModelTypes:    make(map[string]string),
-		pinnedModels:        make(map[string]bool),
-		attemptedPinModels:  make(map[string]bool),
-		tunedA8Models:       make(map[string]bool),
-		globalBaselineGuard: cfg.EffectiveMemoryGuard(),
-		modelContextMeta:    make(map[string]omlxModelContextMeta),
-		modelContextPresets: make(map[string]uint64),
+		cfg:                   cfg,
+		baseURL:               baseURL,
+		apiKey:                apiKey,
+		client:                httpClient,
+		loadClient:            loadClient,
+		telemetry:             telemetryClient,
+		now:                   nowFunc,
+		servedModels:          make(map[string]string),
+		shutdownCh:            make(chan struct{}),
+		configModelTypes:      make(map[string]string),
+		pinnedModels:          make(map[string]bool),
+		attemptedPinModels:    make(map[string]bool),
+		tunedA8Models:         make(map[string]bool),
+		globalBaselineGuard:   cfg.EffectiveMemoryGuard(),
+		modelContextMeta:      make(map[string]omlxModelContextMeta),
+		modelContextPresets:   make(map[string]uint64),
+		modelContextPresetGen: make(map[string]uint64),
 	}, nil
 }
 
@@ -931,10 +921,12 @@ func (b *OMLXBackend) DefaultContextTokens(modelID string, row *wire.LocalModel)
 	return clampOMLXContextTokens(native, cfg.TotalMemoryBytes, memBytes, servedID, params, cfg.MaxContextTokens)
 }
 
-func (b *OMLXBackend) setModelContextPresetLocked(modelID string, tokens uint64) {
+const maxOMLXContextPresetGenEntries = 1024
+
+func (b *OMLXBackend) setModelContextPresetLocked(modelID string, tokens uint64, retainZeroToken bool) uint64 {
 	trimmed := strings.TrimSpace(modelID)
 	if trimmed == "" {
-		return
+		return 0
 	}
 	wireID := normalizeOMLXWireModelID(trimmed)
 	served := ""
@@ -953,17 +945,60 @@ func (b *OMLXBackend) setModelContextPresetLocked(modelID string, tokens uint64)
 		if served != "" {
 			delete(b.modelContextPresets, served)
 		}
-		return
+		b.modelContextPresetSeq++
+		if !retainZeroToken {
+			delete(b.modelContextPresetGen, trimmed)
+			if wireID != "" {
+				delete(b.modelContextPresetGen, wireID)
+			}
+			if served != "" {
+				delete(b.modelContextPresetGen, served)
+			}
+			return 0
+		}
+		if b.modelContextPresetGen == nil {
+			b.modelContextPresetGen = make(map[string]uint64)
+		}
+		gen := b.modelContextPresetSeq
+		b.modelContextPresetGen[trimmed] = gen
+		if wireID != "" {
+			b.modelContextPresetGen[wireID] = gen
+		}
+		if served != "" {
+			b.modelContextPresetGen[served] = gen
+		}
+		b.pruneZeroContextPresetGenLocked()
+		return gen
 	}
 	if b.modelContextPresets == nil {
 		b.modelContextPresets = make(map[string]uint64)
 	}
+	if b.modelContextPresetGen == nil {
+		b.modelContextPresetGen = make(map[string]uint64)
+	}
+	b.modelContextPresetSeq++
+	gen := b.modelContextPresetSeq
 	b.modelContextPresets[trimmed] = tokens
+	b.modelContextPresetGen[trimmed] = gen
 	if wireID != "" {
 		b.modelContextPresets[wireID] = tokens
+		b.modelContextPresetGen[wireID] = gen
 	}
 	if served != "" {
 		b.modelContextPresets[served] = tokens
+		b.modelContextPresetGen[served] = gen
+	}
+	return gen
+}
+
+func (b *OMLXBackend) pruneZeroContextPresetGenLocked() {
+	if len(b.modelContextPresetGen) <= maxOMLXContextPresetGenEntries {
+		return
+	}
+	for k := range b.modelContextPresetGen {
+		if _, active := b.modelContextPresets[k]; !active {
+			delete(b.modelContextPresetGen, k)
+		}
 	}
 }
 
@@ -975,8 +1010,94 @@ func (b *OMLXBackend) SetModelContextPreset(modelID string, tokens uint64) {
 		return
 	}
 	b.mu.Lock()
-	b.setModelContextPresetLocked(modelID, tokens)
+	b.setModelContextPresetLocked(modelID, tokens, false)
 	b.mu.Unlock()
+}
+
+// SetModelContextPresetWithToken sets or clears (when tokens == 0) the
+// per-model context ceiling for modelID and returns a monotonic generation
+// token that can later be verified via RestoreModelContextPresetIfGen.
+func (b *OMLXBackend) SetModelContextPresetWithToken(modelID string, tokens uint64) uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	gen := b.setModelContextPresetLocked(modelID, tokens, true)
+	b.mu.Unlock()
+	return gen
+}
+
+// RestoreModelContextPresetIfGen restores modelID's per-model context ceiling
+// to tokens ONLY if modelID's current context generation still matches
+// expectedGen inside b.mu. A subsequent unload or fresh load invalidates
+// expectedGen and prevents stale transaction rollbacks from clobbering it.
+func (b *OMLXBackend) RestoreModelContextPresetIfGen(modelID string, expectedGen uint64, tokens uint64) bool {
+	if b == nil || expectedGen == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	wireID := normalizeOMLXWireModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	served := ""
+	if s, ok := b.servedModels[trimmed]; ok {
+		served = strings.TrimSpace(s)
+	} else if wireID != "" {
+		if s, ok := b.servedModels[wireID]; ok {
+			served = strings.TrimSpace(s)
+		}
+	}
+	matched := b.modelContextPresetGen[trimmed] == expectedGen
+	if !matched && wireID != "" && b.modelContextPresetGen[wireID] == expectedGen {
+		matched = true
+	}
+	if !matched {
+		return false
+	}
+	for _, key := range []string{trimmed, wireID, served} {
+		if key == "" {
+			continue
+		}
+		if g := b.modelContextPresetGen[key]; g != 0 && g != expectedGen {
+			return false
+		}
+	}
+	b.setModelContextPresetLocked(trimmed, tokens, false)
+	return true
+}
+
+// ReleaseZeroContextPresetToken removes a retained zero-context generation
+// token when a transaction commits cleanly so map size stays minimal.
+func (b *OMLXBackend) ReleaseZeroContextPresetToken(modelID string, expectedGen uint64) {
+	if b == nil || expectedGen == 0 {
+		return
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return
+	}
+	wireID := normalizeOMLXWireModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	served := ""
+	if s, ok := b.servedModels[trimmed]; ok {
+		served = strings.TrimSpace(s)
+	} else if wireID != "" {
+		if s, ok := b.servedModels[wireID]; ok {
+			served = strings.TrimSpace(s)
+		}
+	}
+	for _, key := range []string{trimmed, wireID, served} {
+		if key == "" {
+			continue
+		}
+		if _, active := b.modelContextPresets[key]; !active && b.modelContextPresetGen[key] == expectedGen {
+			delete(b.modelContextPresetGen, key)
+		}
+	}
 }
 
 // ModelContextPreset returns the active per-model context override for modelID.
@@ -1028,6 +1149,8 @@ func (b *OMLXBackend) ClearAllModelContextPresets() {
 	}
 	b.mu.Lock()
 	clear(b.modelContextPresets)
+	clear(b.modelContextPresetGen)
+	b.modelContextPresetSeq++
 	b.mu.Unlock()
 }
 
