@@ -9,8 +9,10 @@ import type {
   TeamHubRunVisibilityKind,
 } from "@/features/teamhub/teamhub-types";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
+import { translate, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
+import { uxCoreChatW8bMessages as ux } from "../chat/ux-core-chat-w8b.messages";
 import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
@@ -74,13 +76,47 @@ function contentText(
   return text || undefined;
 }
 
-function activityLabel(kind: string, title: string): string {
-  return `${kind.replaceAll("_", " ")} · ${redactDiagnosticText(title)}`;
+function localizeActivityKind(kind: string, t: Translate): string {
+  switch (kind) {
+    case "tool":
+      return t(ux.diagActivityKindTool);
+    case "command":
+      return t(ux.diagActivityKindCommand);
+    case "review":
+      return t(ux.diagActivityKindReview);
+    case "interaction":
+      return t(ux.diagActivityKindInteraction);
+    default:
+      return kind.replaceAll("_", " ");
+  }
+}
+
+function localizeActivityOutcome(outcome: string, t: Translate): string {
+  switch (outcome) {
+    case "succeeded":
+      return t(ux.diagOutcomeSucceeded);
+    case "failed":
+      return t(ux.diagOutcomeFailed);
+    case "declined":
+      return t(ux.diagOutcomeDeclined);
+    case "cancelled":
+      return t(ux.diagOutcomeCancelled);
+    default:
+      return outcome;
+  }
+}
+
+function activityLabel(kind: string, title: string, t: Translate): string {
+  return t(ux.diagActivityLabel, {
+    kind: localizeActivityKind(kind, t),
+    title: redactDiagnosticText(title),
+  });
 }
 
 /** Projects only committed public events into a diagnostic, preserving ordinal order. */
 export function buildFailureDiagnosticTimeline(
   records: readonly TeamHubRuntimePresentationEventRecord[],
+  t: Translate = translate,
 ): FailureDiagnosticTimelineRow[] {
   const rows: FailureDiagnosticTimelineRow[] = [];
   const activities = new Map<string, { index: number; label: string }>();
@@ -95,7 +131,7 @@ export function buildFailureDiagnosticTimeline(
                 ? redactDiagnosticText(event.failure.detail)
                 : undefined,
               kind: "failure",
-              label: "Run stopped with failure",
+              label: t(ux.diagRunStoppedWithFailure),
               ordinal: record.event_ordinal,
             });
           }
@@ -103,7 +139,9 @@ export function buildFailureDiagnosticTimeline(
           rows.push({
             detail: event.title ? redactDiagnosticText(event.title) : undefined,
             kind: "request",
-            label: `Run ${event.status.replaceAll("_", " ")}`,
+            label: t(ux.diagRunStatus, {
+              status: event.status.replaceAll("_", " "),
+            }),
             ordinal: record.event_ordinal,
           });
         }
@@ -116,7 +154,7 @@ export function buildFailureDiagnosticTimeline(
         const row = {
           detail: contentText(event.content),
           kind,
-          label: activityLabel(event.kind, event.title),
+          label: activityLabel(event.kind, event.title, t),
           ordinal: record.event_ordinal,
         } satisfies FailureDiagnosticTimelineRow;
         activities.set(event.activity_id, {
@@ -149,7 +187,10 @@ export function buildFailureDiagnosticTimeline(
           if (event.outcome === "failed" || event.outcome === "declined") {
             rows.push({
               kind: "failure",
-              label: `${activity.label} ${event.outcome}`,
+              label: t(ux.diagActivityOutcome, {
+                label: activity.label,
+                outcome: localizeActivityOutcome(event.outcome, t),
+              }),
               ordinal: record.event_ordinal,
               outcome: event.outcome,
             });
@@ -161,15 +202,15 @@ export function buildFailureDiagnosticTimeline(
         rows.push({
           detail: `${event.output_kind} · ${event.surface}`,
           kind: "delivery",
-          label: "Output delivered",
+          label: t(ux.diagOutputDelivered),
           ordinal: record.event_ordinal,
         });
         break;
       case "plan.updated":
         rows.push({
-          detail: `${event.steps.length} plan steps`,
+          detail: t(ux.diagPlanStepsCount, { count: event.steps.length }),
           kind: "request",
-          label: "Plan updated",
+          label: t(ux.diagPlanUpdated),
           ordinal: record.event_ordinal,
         });
         break;
@@ -184,6 +225,7 @@ function buildFailureDiagnosticPackageFromTimeline(
   timeline: readonly FailureDiagnosticTimelineRow[],
   metadata: FailureDiagnosticPackageMetadata,
   options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
+  t: Translate = translate,
 ) {
   const firstFailure = timeline.find((row) => row.kind === "failure");
   const hasDelivery = timeline.some((row) => row.kind === "delivery");
@@ -191,28 +233,22 @@ function buildFailureDiagnosticPackageFromTimeline(
     (row) => (row.kind === "tool" || row.kind === "approval") && !row.outcome,
   ).length;
   const unknowns = [
-    !firstFailure && "No recorded event proves where the failure began.",
+    !firstFailure && t(ux.diagUnknownFailureOrigin),
     !timeline.some((row) => row.kind === "request") &&
-      "No committed request or plan event was recorded.",
+      t(ux.diagUnknownNoRequest),
     !timeline.some((row) => row.kind === "tool" || row.kind === "approval") &&
-      "No committed tool or approval event was recorded.",
-    unfinished > 0 && `${unfinished} operation(s) have no committed outcome.`,
-    !hasDelivery && "No committed delivery result was recorded.",
+      t(ux.diagUnknownNoToolOrApproval),
+    unfinished > 0 && t(ux.diagUnknownUnfinishedOps, { count: unfinished }),
+    !hasDelivery && t(ux.diagUnknownNoDelivery),
   ].filter((value): value is string => Boolean(value));
   const nextSteps =
     metadata.failure?.code === "execution_outcome_unknown"
-      ? ["Inspect the affected files or external effects before retrying."]
+      ? [t(ux.diagNextStepOutcomeUnknown)]
       : metadata.failure?.code === "interrupted"
-        ? [
-            "Review the last committed operation, then resume with a narrower step.",
-          ]
+        ? [t(ux.diagNextStepInterrupted)]
         : firstFailure
-          ? [
-              "Address the earliest failed operation and retry only after checking its effects.",
-            ]
-          : [
-              "Collect the missing runtime or delivery evidence before retrying.",
-            ];
+          ? [t(ux.diagNextStepEarliestFailure)]
+          : [t(ux.diagNextStepCollectEvidence)];
   return {
     schema_version: 1,
     generated_at: new Date().toISOString(),
@@ -285,11 +321,13 @@ export function buildFailureDiagnosticPackage(
   records: readonly TeamHubRuntimePresentationEventRecord[],
   metadata: FailureDiagnosticPackageMetadata,
   options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
+  t: Translate = translate,
 ) {
   return buildFailureDiagnosticPackageFromTimeline(
-    buildFailureDiagnosticTimeline(records),
+    buildFailureDiagnosticTimeline(records, t),
     metadata,
     options,
+    t,
   );
 }
 
@@ -363,13 +401,13 @@ function FailureDiagnosticsPackageDialog({
   const { t } = useTranslation();
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
   const timeline = useMemo(
-    () => buildFailureDiagnosticTimeline(records),
-    [records],
+    () => buildFailureDiagnosticTimeline(records, t),
+    [records, t],
   );
   const packageValue = useMemo(
     () =>
-      buildFailureDiagnosticPackageFromTimeline(timeline, metadata, options),
-    [metadata, options, timeline],
+      buildFailureDiagnosticPackageFromTimeline(timeline, metadata, options, t),
+    [metadata, options, t, timeline],
   );
   const preview = useMemo(
     () => JSON.stringify(packageValue, null, 2),
@@ -464,7 +502,7 @@ function FailureDiagnosticsPackageDialog({
               </p>
               <p className="mt-1 text-xs text-foreground">
                 {packageValue.earliest_provable_failure?.summary ??
-                  "Unknown from recorded events"}
+                  t(ux.diagEarliestFailureUnknown)}
               </p>
             </div>
             <div className="rounded-xl border border-border bg-card p-3">
@@ -476,7 +514,9 @@ function FailureDiagnosticsPackageDialog({
                   ? t(m.failureDiagnosticsDeliveryRecorded)
                   : t(m.failureDiagnosticsNoDelivery)}
                 {packageValue.impact.unfinished_operations > 0
-                  ? ` · ${packageValue.impact.unfinished_operations} unfinished operation(s)`
+                  ? t(ux.diagImpactUnfinishedOps, {
+                      count: packageValue.impact.unfinished_operations,
+                    })
                   : ""}
               </p>
             </div>
@@ -533,14 +573,16 @@ function FailureDiagnosticsPackageDialog({
                     {row.detail ? ` · ${row.detail}` : ""}
                   </span>
                   {row.outcome ? (
-                    <span className="text-muted-foreground">{row.outcome}</span>
+                    <span className="text-muted-foreground">
+                      {localizeActivityOutcome(row.outcome, t)}
+                    </span>
                   ) : null}
                 </li>
               ))}
             </ol>
           </div>
           <pre
-            className="max-h-72 overflow-auto rounded-xl border border-border bg-slate-950 p-3 text-[11px] leading-4 text-slate-100"
+            className="max-h-72 overflow-auto rounded-xl border border-border bg-app-surface-soft p-3 font-mono text-[11px] leading-4 text-foreground"
             data-testid="failure-diagnostics-preview"
           >
             {preview}

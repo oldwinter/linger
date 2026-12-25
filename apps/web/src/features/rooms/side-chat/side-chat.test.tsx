@@ -1080,14 +1080,14 @@ describe("Side Chat UI", () => {
     ).toBeVisible();
     expect(screen.getByTestId("side-chat-rename-button")).toHaveAttribute(
       "aria-label",
-      "Rename",
+      "Rename Compact check",
     );
     expect(screen.getByTestId("side-chat-recap-button")).toHaveAttribute(
       "aria-label",
-      "Recap to main",
+      "Recap Compact check",
     );
     const archiveBtn = screen.getByTestId("side-chat-archive-button");
-    expect(archiveBtn).toHaveAttribute("aria-label", "Archive");
+    expect(archiveBtn).toHaveAttribute("aria-label", "Archive Compact check");
     expect(archiveBtn.getAttribute("data-voice-risk")).toBe("never");
   });
 
