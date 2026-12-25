@@ -490,10 +490,54 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
       "false",
     );
 
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    await act(async () => {
+      await api.setQuickPanelShortcut("Shift+F12");
+    });
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
     // Switch shortcut to Alt+Space, then try Quick Panel -> Spring mini panel unlocks.
     fireEvent.click(screen.getByTestId("onboarding-lx-preset-alt"));
     await waitFor(() =>
       expect(api.setQuickPanelShortcut).toHaveBeenCalledWith("Alt+Space"),
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.click(screen.getByTestId("onboarding-lx-record-shortcut"));
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("onboarding-lx-record-shortcut"));
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "false",
     );
 
     fireEvent.click(screen.getByTestId("onboarding-lx-try-shortcut"));
@@ -518,6 +562,34 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
     expect(screen.getByTestId("onboarding-lx-bg-download")).toHaveTextContent(
       "50%",
     );
+
+    const organizeStarter = screen.getByTestId(
+      "onboarding-lx-starter-organize",
+    );
+    const folderStarter = screen.getByTestId("onboarding-lx-starter-folder");
+    const chatStarter = screen.getByTestId("onboarding-lx-starter-chat");
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "true");
+    expect(folderStarter).toHaveAttribute("aria-pressed", "false");
+    expect(chatStarter).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.focus(folderStarter);
+    expect(folderStarter).toHaveAttribute("aria-pressed", "true");
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "false");
+    expect(folderStarter).toHaveClass("olx-starter-card--active");
+    expect(organizeStarter).not.toHaveClass("olx-starter-card--active");
+
+    fireEvent.mouseEnter(chatStarter);
+    expect(chatStarter).toHaveAttribute("aria-pressed", "true");
+    expect(folderStarter).toHaveAttribute("aria-pressed", "false");
+    expect(chatStarter).toHaveClass("olx-starter-card--active");
+
+    chatStarter.focus();
+    fireEvent.keyDown(chatStarter, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(organizeStarter);
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "true");
+    expect(chatStarter).toHaveAttribute("aria-pressed", "false");
+    expect(organizeStarter).toHaveClass("olx-starter-card--active");
+    expect(chatStarter).not.toHaveClass("olx-starter-card--active");
 
     // Click starter #2 (read-only folder grant) -> calls native picker & seeds composer.
     fireEvent.click(screen.getByTestId("onboarding-lx-starter-folder"));

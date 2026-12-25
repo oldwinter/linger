@@ -72,6 +72,7 @@ export function OnboardingLxModal({
   const showingIslandPreview =
     previewIslandOverride ?? Boolean(desktopState?.hudIslandEnabled);
   const [selectedStarter, setSelectedStarter] = useState<number>(0);
+  const focusStarterAfterSelection = useRef<number | null>(null);
 
   const platform = desktopState?.platform ?? "darwin";
   const quickPanel = desktopState?.shortcuts.quickPanel;
@@ -175,6 +176,16 @@ export function OnboardingLxModal({
     }
   }, [step]);
 
+  useLayoutEffect(() => {
+    const index = focusStarterAfterSelection.current;
+    if (index === null || step !== 2) return;
+    focusStarterAfterSelection.current = null;
+    const card = modalRef.current?.querySelector<HTMLButtonElement>(
+      `[data-testid="onboarding-lx-starter-${["organize", "folder", "chat"][index]}"]`,
+    );
+    card?.focus({ preventScroll: true });
+  }, [selectedStarter, step]);
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.isComposing || event.keyCode === 229) return;
@@ -264,10 +275,26 @@ export function OnboardingLxModal({
           handleAdvanceStarter(2);
         } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
           event.preventDefault();
-          setSelectedStarter((prev) => (prev + 1) % 3);
+          const next = (selectedStarter + 1) % 3;
+          if (
+            (event.target as HTMLElement | null)?.closest(
+              '[data-testid^="onboarding-lx-starter-"]',
+            )
+          ) {
+            focusStarterAfterSelection.current = next;
+          }
+          setSelectedStarter(next);
         } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
           event.preventDefault();
-          setSelectedStarter((prev) => (prev + 2) % 3);
+          const next = (selectedStarter + 2) % 3;
+          if (
+            (event.target as HTMLElement | null)?.closest(
+              '[data-testid^="onboarding-lx-starter-"]',
+            )
+          ) {
+            focusStarterAfterSelection.current = next;
+          }
+          setSelectedStarter(next);
         } else if (event.key === "Enter") {
           const tag = (event.target as HTMLElement | null)?.tagName;
           if (tag === "BUTTON" || tag === "A") return;
@@ -437,6 +464,10 @@ export function OnboardingLxModal({
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
+                      aria-pressed={
+                        currentAccel.toLowerCase() ===
+                        defaultAccel.toLowerCase()
+                      }
                       className={cn(
                         "olx-preset-btn",
                         currentAccel.toLowerCase() ===
@@ -453,6 +484,9 @@ export function OnboardingLxModal({
                       {t(m.shortcutPresetDefault)}
                     </button>
                     <button
+                      aria-pressed={
+                        currentAccel.toLowerCase() === altAccel.toLowerCase()
+                      }
                       className={cn(
                         "olx-preset-btn",
                         currentAccel.toLowerCase() === altAccel.toLowerCase() &&
@@ -468,6 +502,7 @@ export function OnboardingLxModal({
                       {t(m.shortcutPresetAlt)}
                     </button>
                     <button
+                      aria-pressed={recording}
                       className={cn(
                         "olx-preset-btn",
                         recording && "olx-preset-btn--active",
@@ -829,6 +864,7 @@ export function OnboardingLxModal({
               <StarterCards
                 grantedFolderLabel={grantedFolder?.label}
                 onFillPrompt={onboarding.fillComposerAndClose}
+                onSelectIndex={setSelectedStarter}
                 selectedIndex={selectedStarter}
                 variant="modal"
               />
