@@ -24,11 +24,13 @@ import { z } from "zod";
 
 import { localizePage, resolvePageMessages } from "../../i18n/page.js";
 import type {
+  NativeCuaPipState,
   OpenKitchenActionResult,
   OpenKitchenBlockerKind,
   OpenKitchenSessionState,
   OpenKitchenSessionView,
   OpenKitchenSnapshot,
+  WatchPipDaemonPolicyPatch,
 } from "../../shared/open-kitchen-api.js";
 import {
   DEFAULT_WATCH_PIP_PREFERENCES,
@@ -63,9 +65,12 @@ import {
   clampWatchPipBounds,
   defaultWatchPipBounds,
   fitWatchPipHeightToFrame,
+  resolveAntiOverlapWatchPipBounds,
   sanitizeWatchPipFrameDataUrl,
   type WatchPipRect,
 } from "./window-geometry.js";
+import { CuaPipFeedGovernor, isMacOSNativePipCapable } from "./cua-feed.js";
+import { WatchPipPolicySyncer } from "./policy-sync.js";
 
 export const WATCH_PIP_URL = "app://watch-pip/";
 export const WATCH_PIP_PARTITION = "linger-watch-pip";
@@ -140,6 +145,9 @@ export interface WatchPipOpenKitchenLike {
   ): Promise<OpenKitchenActionResult>;
   startTakeover(sessionId: string): Promise<OpenKitchenActionResult>;
   stopSession(sessionId: string): Promise<OpenKitchenActionResult>;
+  syncWatchPipPolicy?(
+    patch: WatchPipDaemonPolicyPatch,
+  ): Promise<boolean> | void;
 }
 
 export interface WatchPipWindowHandle {
@@ -232,6 +240,7 @@ export interface WatchPipModuleOptions {
   readonly openKitchen?: WatchPipOpenKitchenLike;
   readonly windows?: WatchPipWindowManagerLike;
   readonly platform?: VoiceWindowPlatform;
+  readonly systemVersion?: () => string | undefined;
   readonly headless?: () => boolean;
   readonly now?: () => number;
   readonly isDarkTheme?: () => boolean;
@@ -300,6 +309,8 @@ export class WatchPipModule implements Module {
   readonly #options: WatchPipModuleOptions;
   readonly #platform: VoiceWindowPlatform;
   readonly #now: () => number;
+  readonly #cuaFeed = new CuaPipFeedGovernor();
+  readonly #policySyncer: WatchPipPolicySyncer;
 
   #ctx: ModuleContext | undefined;
   #window: WatchPipWindowHandle | undefined;
@@ -314,6 +325,9 @@ export class WatchPipModule implements Module {
   #locked = false;
   #airgapPaused = false;
   #expandedModalSessionId: string | null = null;
+  #nativeCuaPip: NativeCuaPipState | undefined;
+  #shiftedForNativePip = false;
+  #preAvoidBounds: WatchPipBounds | undefined;
 
   readonly #stack = new Map<string, StackEntry>();
   readonly #lastSafeFrames = new Map<string, string>();
@@ -322,6 +336,7 @@ export class WatchPipModule implements Module {
   #selectedSessionId: string | undefined;
   #watchedSessionId: string | undefined;
   #watchKeepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  #cuaWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
   #lockHideTimer: ReturnType<typeof setTimeout> | undefined;
   #airgapCloseTimer: ReturnType<typeof setTimeout> | undefined;
   #boundsSaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -337,6 +352,9 @@ export class WatchPipModule implements Module {
     this.#options = options;
     this.#platform = options.platform ?? process.platform;
     this.#now = options.now ?? (() => Date.now());
+    this.#policySyncer = new WatchPipPolicySyncer((patch) =>
+      this.#options.openKitchen?.syncWatchPipPolicy?.(patch),
+    );
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -416,6 +434,7 @@ export class WatchPipModule implements Module {
       this.#unsubscribe.push(offSnapshot);
     }
 
+    this.#syncDaemonPolicy(true);
     this.#emitDesktopState(true);
   }
 
@@ -430,10 +449,15 @@ export class WatchPipModule implements Module {
       timeoutMs:
         this.#options.stopReleaseTimeoutMs ?? WATCH_PIP_STOP_RELEASE_TIMEOUT_MS,
     });
+    this.#cuaFeed.clear();
     this.#lastSafeFrames.clear();
     this.#stack.clear();
     this.#knownSessions.clear();
+    this.#shiftedForNativePip = false;
+    this.#preAvoidBounds = undefined;
     this.#destroyWindow();
+    this.#syncDaemonPolicy(true);
+    this.#policySyncer.reset();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#ctx = undefined;
     await releasePromise;
@@ -468,6 +492,9 @@ export class WatchPipModule implements Module {
 
   desktopState(): WatchPipDesktopState {
     const activeItems = this.#activeStackItems();
+    const cuaFeedCount = activeItems.filter(
+      (item) => item.sourceKind === "cua",
+    ).length;
     return {
       supported: !this.#isHeadless() && !this.#moduleSuspended,
       visible: this.#windowVisible && this.isWindowAlive(),
@@ -477,6 +504,9 @@ export class WatchPipModule implements Module {
         : {}),
       preferences: this.preferences(),
       hasCustomBounds: this.hasCustomBounds(),
+      nativeCuaPipActive: Boolean(this.#nativeCuaPip?.visible),
+      avoidanceActive: this.#shiftedForNativePip,
+      cuaFeedCount,
     };
   }
 
@@ -533,6 +563,7 @@ export class WatchPipModule implements Module {
     });
     this.#applyWindowPolicy();
     this.#reconcile();
+    this.#syncDaemonPolicy(true);
     this.#pushWindowSnapshot(true);
     this.#emitDesktopState(true);
     return this.desktopState();
@@ -547,13 +578,26 @@ export class WatchPipModule implements Module {
       },
     });
     this.#fittedInitialAspect = false;
+    this.#shiftedForNativePip = false;
+    this.#preAvoidBounds = undefined;
     if (this.#window && !this.#window.isDestroyed()) {
       const workArea = this.#workArea();
+      const avoidRects = this.#activeNativePipAvoidRects();
       const target = defaultWatchPipBounds(workArea, {
         mainWindowBounds: this.#mainWindowBounds(),
+        avoidRects,
       });
+      if (avoidRects.length > 0) {
+        this.#preAvoidBounds = defaultWatchPipBounds(workArea, {
+          mainWindowBounds: this.#mainWindowBounds(),
+        });
+        this.#shiftedForNativePip =
+          target.x !== this.#preAvoidBounds.x ||
+          target.y !== this.#preAvoidBounds.y;
+      }
       this.#setBoundsProgrammatically(target);
     }
+    this.#syncDaemonPolicy();
     this.#emitDesktopState(true);
     return this.desktopState();
   }
@@ -628,6 +672,7 @@ export class WatchPipModule implements Module {
       }
       this.#stack.delete(id);
       this.#lastSafeFrames.delete(id);
+      this.#cuaFeed.removeSession(id);
     }
 
     if (this.#stack.size === 0) {
@@ -637,6 +682,7 @@ export class WatchPipModule implements Module {
       this.#clearAirgapCloseTimer();
       this.#releaseWatchingLease();
       this.#destroyWindow();
+      this.#syncDaemonPolicy();
       this.#emitDesktopState(true);
       return { ok: true, state: this.desktopState() };
     }
@@ -702,6 +748,8 @@ export class WatchPipModule implements Module {
     if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     this.#observeMainWindow();
     this.#pruneExpiredCooldowns();
+
+    this.#nativeCuaPip = snapshot.nativeCuaPip;
 
     this.#knownSessions.clear();
     const activeIncoming = new Map<string, OpenKitchenSessionView>();
@@ -920,22 +968,55 @@ export class WatchPipModule implements Module {
     }
 
     const privacy = resolveWatchPipPrivacyState(sessionView, this.#locked);
+    const isCuaFeed = sessionView.sourceKind === "cua";
+    const incomingFrame = sanitizeWatchPipFrameDataUrl(
+      sessionView.frameDataUrl,
+    );
     let safeFrame: string | undefined;
-    if (privacy.privacyVeil) {
+    let feedStatus = sessionView.feedStatus;
+    let feedDegraded = sessionView.feedDegraded;
+    let inputYieldActive = false;
+
+    if (isCuaFeed) {
+      const evaluated = this.#cuaFeed.evaluate(
+        {
+          sessionId: sessionView.sessionId,
+          incomingFrameSeq: sessionView.frameSeq,
+          ...(incomingFrame ? { incomingFrameDataUrl: incomingFrame } : {}),
+          ...(sessionView.feedStatus
+            ? { daemonFeedStatus: sessionView.feedStatus }
+            : {}),
+          ...(sessionView.feedDegraded !== undefined
+            ? { daemonFeedDegraded: sessionView.feedDegraded }
+            : {}),
+          ...(sessionView.inputYieldUntil
+            ? { daemonInputYieldUntil: sessionView.inputYieldUntil }
+            : {}),
+          watching: this.#watchedSessionId === sessionView.sessionId,
+          privacySuppressed:
+            privacy.privacyVeil || this.#locked || this.#airgapPaused,
+        },
+        this.#now(),
+      );
+      safeFrame = evaluated.frameDataUrl;
+      feedStatus = evaluated.feedStatus;
+      feedDegraded = evaluated.feedDegraded;
+      inputYieldActive = evaluated.inputYieldActive;
+      if (privacy.privacyVeil) {
+        this.#lastSafeFrames.delete(sessionView.sessionId);
+      } else if (safeFrame) {
+        this.#lastSafeFrames.set(sessionView.sessionId, safeFrame);
+      }
+    } else if (privacy.privacyVeil) {
       // Immediately erase cached sensitive image data so it never lingers in RAM
       // or paints behind the frosted privacy veil.
       this.#lastSafeFrames.delete(sessionView.sessionId);
       safeFrame = undefined;
+    } else if (incomingFrame) {
+      this.#lastSafeFrames.set(sessionView.sessionId, incomingFrame);
+      safeFrame = incomingFrame;
     } else {
-      const incomingFrame = sanitizeWatchPipFrameDataUrl(
-        sessionView.frameDataUrl,
-      );
-      if (incomingFrame) {
-        this.#lastSafeFrames.set(sessionView.sessionId, incomingFrame);
-        safeFrame = incomingFrame;
-      } else {
-        safeFrame = this.#lastSafeFrames.get(sessionView.sessionId);
-      }
+      safeFrame = this.#lastSafeFrames.get(sessionView.sessionId);
     }
 
     const envColor = sanitizeEnvColor(sessionView.envColor);
@@ -943,6 +1024,9 @@ export class WatchPipModule implements Module {
       sessionId: sessionView.sessionId,
       ...(sessionView.roomId ? { roomId: sessionView.roomId } : {}),
       ...(sessionView.agentId ? { agentId: sessionView.agentId } : {}),
+      ...(sessionView.sourceKind ? { sourceKind: sessionView.sourceKind } : {}),
+      ...(sessionView.appName ? { appName: sessionView.appName } : {}),
+      ...(sessionView.bundleId ? { bundleId: sessionView.bundleId } : {}),
       state: sessionView.state,
       ...(sessionView.domain ? { domain: sessionView.domain } : {}),
       ...(sessionView.displayUrl ? { displayUrl: sessionView.displayUrl } : {}),
@@ -969,6 +1053,9 @@ export class WatchPipModule implements Module {
       ...(privacy.privacyReason
         ? { privacyReason: privacy.privacyReason }
         : {}),
+      ...(feedStatus ? { feedStatus } : {}),
+      ...(feedDegraded !== undefined ? { feedDegraded } : {}),
+      ...(inputYieldActive ? { inputYieldActive: true } : {}),
       completing: false,
       ...(envColor ? { envColor } : {}),
       ...(sessionView.envLabel ? { envLabel: sessionView.envLabel } : {}),
@@ -1034,10 +1121,12 @@ export class WatchPipModule implements Module {
     }
     this.#stack.clear();
     this.#lastSafeFrames.clear();
+    this.#cuaFeed.clear();
     this.#selectedSessionId = undefined;
     this.#manualOpen = false;
     this.#airgapPaused = true;
     this.#releaseWatchingLease();
+    this.#syncDaemonPolicy(true);
 
     if (!this.#locked && !this.#isHeadless()) {
       this.#ensureWindow();
@@ -1067,7 +1156,9 @@ export class WatchPipModule implements Module {
     this.#locked = locked;
     if (locked) {
       this.#lastSafeFrames.clear();
+      this.#cuaFeed.purgeFrames();
       this.#releaseWatchingLease();
+      this.#syncDaemonPolicy(true);
       for (const [id, entry] of this.#stack.entries()) {
         this.#stack.set(id, {
           ...entry,
@@ -1117,12 +1208,14 @@ export class WatchPipModule implements Module {
 
     if (this.#locked) {
       this.#releaseWatchingLease();
+      this.#syncDaemonPolicy();
       this.#emitDesktopState();
       return;
     }
 
     if (this.#airgapPaused) {
       this.#releaseWatchingLease();
+      this.#syncDaemonPolicy();
       this.#pushWindowSnapshot();
       this.#emitDesktopState();
       return;
@@ -1139,11 +1232,13 @@ export class WatchPipModule implements Module {
         // processes linger in memory.
         this.#destroyWindow();
       }
+      this.#syncDaemonPolicy();
       this.#emitDesktopState();
       return;
     }
 
     if (this.#isHeadless()) {
+      this.#syncDaemonPolicy();
       this.#emitDesktopState();
       return;
     }
@@ -1163,7 +1258,10 @@ export class WatchPipModule implements Module {
       }
       this.#applyWindowPolicy();
     }
+    this.#reconcileAntiOverlap();
     this.#syncWatchLease();
+    this.#scheduleCuaWatchdogCheck();
+    this.#syncDaemonPolicy();
     this.#pushWindowSnapshot();
     this.#emitDesktopState();
   }
@@ -1202,11 +1300,25 @@ export class WatchPipModule implements Module {
 
     const savedBounds = this.#ctx.config.get().watchPip?.bounds;
     const workArea = this.#workArea(savedBounds);
-    const initialBounds = savedBounds
+    const avoidRects = this.#activeNativePipAvoidRects();
+    const baseBounds = savedBounds
       ? clampWatchPipBounds(savedBounds, workArea)
       : defaultWatchPipBounds(workArea, {
           mainWindowBounds: this.#mainWindowBounds(),
         });
+    const antiOverlap = resolveAntiOverlapWatchPipBounds(
+      baseBounds,
+      workArea,
+      avoidRects,
+    );
+    const initialBounds = antiOverlap.bounds;
+    if (antiOverlap.shifted) {
+      this.#shiftedForNativePip = true;
+      this.#preAvoidBounds = baseBounds;
+    } else {
+      this.#shiftedForNativePip = false;
+      this.#preAvoidBounds = undefined;
+    }
 
     const prefs = this.preferences();
     const isMac = this.#platform === "darwin";
@@ -1278,7 +1390,10 @@ export class WatchPipModule implements Module {
         win.showInactive();
         this.#windowVisible = true;
         this.#applyWindowPolicyOn(win, this.preferences());
+        this.#reconcileAntiOverlap();
         this.#syncWatchLease();
+        this.#scheduleCuaWatchdogCheck();
+        this.#syncDaemonPolicy();
       }
       this.#pushWindowSnapshot(true);
       this.#emitDesktopState();
@@ -1288,9 +1403,12 @@ export class WatchPipModule implements Module {
       if (this.#programmaticBounds || this.#stopping || win.isDestroyed()) {
         return;
       }
+      this.#shiftedForNativePip = false;
+      this.#preAvoidBounds = undefined;
       const raw = win.getBounds();
       const clamped = clampWatchPipBounds(raw, this.#workArea(raw));
       this.#scheduleBoundsSave(clamped);
+      this.#syncDaemonPolicy();
     };
     win.on("moved", recordUserBounds);
     win.on("resized", recordUserBounds);
@@ -1362,6 +1480,8 @@ export class WatchPipModule implements Module {
     this.#windowVisible = false;
     this.#windowMinimized = false;
     this.#fittedInitialAspect = false;
+    this.#shiftedForNativePip = false;
+    this.#preAvoidBounds = undefined;
     const win = this.#window;
     this.#window = undefined;
     if (win && !win.isDestroyed()) {
@@ -1394,6 +1514,7 @@ export class WatchPipModule implements Module {
     this.#watchedSessionId = targetSessionId;
 
     if (previous) {
+      this.#cuaFeed.onWatchStopped(previous);
       void this.#options.openKitchen
         ?.setWatching(previous, false)
         .catch(() => undefined);
@@ -1402,6 +1523,9 @@ export class WatchPipModule implements Module {
     this.#clearWatchKeepaliveTimer();
 
     if (targetSessionId) {
+      if (selectedEntry?.item.sourceKind === "cua") {
+        this.#cuaFeed.onWatchStarted(targetSessionId, this.#now());
+      }
       void this.#options.openKitchen
         ?.setWatching(targetSessionId, true)
         .catch(() => undefined);
@@ -1413,6 +1537,7 @@ export class WatchPipModule implements Module {
       }, WATCH_PIP_WATCH_KEEPALIVE_MS);
       this.#watchKeepaliveTimer.unref?.();
     }
+    this.#scheduleCuaWatchdogCheck();
   }
 
   #releaseWatchingLease(): void {
@@ -1425,6 +1550,9 @@ export class WatchPipModule implements Module {
     this.#clearWatchKeepaliveTimer();
     const previous = this.#watchedSessionId;
     this.#watchedSessionId = undefined;
+    if (previous) {
+      this.#cuaFeed.onWatchStopped(previous);
+    }
     if (!previous || !this.#options.openKitchen) {
       return Promise.resolve();
     }
@@ -1571,6 +1699,9 @@ export class WatchPipModule implements Module {
           sessionId: stacked.sessionId,
           ...(stacked.roomId ? { roomId: stacked.roomId } : {}),
           ...(stacked.agentId ? { agentId: stacked.agentId } : {}),
+          ...(stacked.sourceKind ? { sourceKind: stacked.sourceKind } : {}),
+          ...(stacked.appName ? { appName: stacked.appName } : {}),
+          ...(stacked.bundleId ? { bundleId: stacked.bundleId } : {}),
           state: stacked.state,
           ...(stacked.domain ? { domain: stacked.domain } : {}),
           ...(stacked.displayUrl ? { displayUrl: stacked.displayUrl } : {}),
@@ -1591,7 +1722,11 @@ export class WatchPipModule implements Module {
             : {}),
           canTakeOver: stacked.canTakeOver,
           interactive: stacked.interactive,
-          isolated: true,
+          isolated: stacked.sourceKind !== "cua",
+          ...(stacked.feedStatus ? { feedStatus: stacked.feedStatus } : {}),
+          ...(stacked.feedDegraded !== undefined
+            ? { feedDegraded: stacked.feedDegraded }
+            : {}),
           updatedAt: stacked.updatedAt,
           ...(stacked.envColor ? { envColor: stacked.envColor } : {}),
           ...(stacked.envLabel ? { envLabel: stacked.envLabel } : {}),
@@ -1765,6 +1900,7 @@ export class WatchPipModule implements Module {
 
   #clearAllTimers(): void {
     this.#clearWatchKeepaliveTimer();
+    this.#clearCuaWatchdogTimer();
     this.#clearLockHideTimer();
     this.#clearAirgapCloseTimer();
     if (this.#boundsSaveTimer) {
@@ -1777,5 +1913,204 @@ export class WatchPipModule implements Module {
         entry.completingTimer = undefined;
       }
     }
+  }
+
+  #clearCuaWatchdogTimer(): void {
+    if (!this.#cuaWatchdogTimer) return;
+    clearTimeout(this.#cuaWatchdogTimer);
+    this.#cuaWatchdogTimer = undefined;
+  }
+
+  #activeNativePipAvoidRects(): WatchPipRect[] {
+    const bounds = this.#nativeCuaPip?.visible
+      ? this.#nativeCuaPip.bounds
+      : undefined;
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+      return [];
+    }
+    return [bounds];
+  }
+
+  #reconcileAntiOverlap(): void {
+    if (!this.#window || this.#window.isDestroyed()) return;
+    const avoidRects = this.#activeNativePipAvoidRects();
+    const current = this.#window.getBounds();
+    const workArea = this.#workArea(current);
+
+    if (avoidRects.length === 0) {
+      if (this.#shiftedForNativePip) {
+        this.#shiftedForNativePip = false;
+        const restoreTarget = this.#preAvoidBounds
+          ? clampWatchPipBounds(
+              this.#preAvoidBounds,
+              this.#workArea(this.#preAvoidBounds),
+            )
+          : defaultWatchPipBounds(workArea, {
+              mainWindowBounds: this.#mainWindowBounds(),
+            });
+        this.#preAvoidBounds = undefined;
+        this.#setBoundsProgrammatically(restoreTarget);
+      }
+      return;
+    }
+
+    const baseRect = this.#shiftedForNativePip
+      ? (this.#preAvoidBounds ?? current)
+      : current;
+    const resolved = resolveAntiOverlapWatchPipBounds(
+      baseRect,
+      workArea,
+      avoidRects,
+    );
+    if (resolved.shifted) {
+      if (!this.#shiftedForNativePip) {
+        this.#preAvoidBounds = clampWatchPipBounds(current, workArea);
+        this.#shiftedForNativePip = true;
+      }
+      if (
+        resolved.bounds.x !== current.x ||
+        resolved.bounds.y !== current.y ||
+        resolved.bounds.width !== current.width ||
+        resolved.bounds.height !== current.height
+      ) {
+        this.#setBoundsProgrammatically(resolved.bounds);
+      }
+    } else if (this.#shiftedForNativePip) {
+      this.#shiftedForNativePip = false;
+      this.#preAvoidBounds = undefined;
+      if (
+        resolved.bounds.x !== current.x ||
+        resolved.bounds.y !== current.y ||
+        resolved.bounds.width !== current.width ||
+        resolved.bounds.height !== current.height
+      ) {
+        this.#setBoundsProgrammatically(resolved.bounds);
+      }
+    }
+  }
+
+  #scheduleCuaWatchdogCheck(): void {
+    this.#clearCuaWatchdogTimer();
+    if (this.#stopping || this.#locked || this.#airgapPaused) return;
+    const nowMs = this.#now();
+    let earliestAt: number | undefined;
+    for (const entry of this.#stack.values()) {
+      if (
+        entry.item.sourceKind !== "cua" ||
+        entry.item.completing ||
+        entry.item.privacyVeil
+      ) {
+        continue;
+      }
+      const watching = this.#watchedSessionId === entry.item.sessionId;
+      if (!watching) continue;
+      const evaluated = this.#cuaFeed.evaluate(
+        {
+          sessionId: entry.item.sessionId,
+          incomingFrameSeq: entry.item.frameSeq,
+          ...(entry.item.feedStatus
+            ? { daemonFeedStatus: entry.item.feedStatus }
+            : {}),
+          ...(entry.item.feedDegraded !== undefined
+            ? { daemonFeedDegraded: entry.item.feedDegraded }
+            : {}),
+          watching: true,
+          privacySuppressed: false,
+        },
+        nowMs,
+      );
+      if (
+        evaluated.feedStatus !== entry.item.feedStatus ||
+        evaluated.feedDegraded !== Boolean(entry.item.feedDegraded) ||
+        evaluated.inputYieldActive !== Boolean(entry.item.inputYieldActive)
+      ) {
+        entry.item = {
+          ...entry.item,
+          feedStatus: evaluated.feedStatus,
+          feedDegraded: evaluated.feedDegraded,
+          ...(evaluated.inputYieldActive
+            ? { inputYieldActive: true }
+            : { inputYieldActive: false }),
+        };
+      }
+      if (
+        evaluated.nextWatchdogAt !== undefined &&
+        (earliestAt === undefined || evaluated.nextWatchdogAt < earliestAt)
+      ) {
+        earliestAt = evaluated.nextWatchdogAt;
+      }
+    }
+    if (earliestAt !== undefined) {
+      const delayMs = Math.max(50, earliestAt - nowMs + 20);
+      this.#cuaWatchdogTimer = setTimeout(() => {
+        this.#cuaWatchdogTimer = undefined;
+        if (this.#stopping) return;
+        this.#scheduleCuaWatchdogCheck();
+        this.#pushWindowSnapshot();
+      }, delayMs);
+      this.#cuaWatchdogTimer.unref?.();
+    }
+  }
+
+  #nativePipCapable(): boolean {
+    const version = this.#options.systemVersion
+      ? this.#options.systemVersion()
+      : typeof process.getSystemVersion === "function"
+        ? process.getSystemVersion()
+        : undefined;
+    return isMacOSNativePipCapable(this.#platform, version);
+  }
+
+  #aggregatePrivacyState(): {
+    readonly privacyVeil: boolean;
+    readonly privacyReason?: WatchPipPrivacyReason;
+  } {
+    if (this.#locked) {
+      return { privacyVeil: true, privacyReason: "locked" };
+    }
+    for (const entry of this.#stack.values()) {
+      if (!entry.item.completing && entry.item.privacyVeil) {
+        return {
+          privacyVeil: true,
+          ...(entry.item.privacyReason
+            ? { privacyReason: entry.item.privacyReason }
+            : {}),
+        };
+      }
+    }
+    for (const known of this.#knownSessions.values()) {
+      if (!isActiveOpenKitchenSession(known)) continue;
+      const privacy = resolveWatchPipPrivacyState(known, false);
+      if (privacy.privacyVeil) {
+        return privacy;
+      }
+    }
+    return { privacyVeil: false };
+  }
+
+  #syncDaemonPolicy(force = false): void {
+    const privacy = this.#aggregatePrivacyState();
+    const visible = Boolean(
+      !this.#stopping &&
+      this.#windowVisible &&
+      this.#window &&
+      !this.#window.isDestroyed(),
+    );
+    const bounds = visible ? this.#window?.getBounds() : undefined;
+    this.#policySyncer.sync(
+      {
+        preferences: this.preferences(),
+        locked: this.#locked,
+        privacyVeil: privacy.privacyVeil,
+        ...(privacy.privacyReason
+          ? { privacyReason: privacy.privacyReason }
+          : {}),
+        airgapPaused: this.#airgapPaused,
+        watchPipVisible: visible,
+        ...(bounds ? { watchPipBounds: bounds } : {}),
+        nativePipCapable: this.#nativePipCapable(),
+      },
+      force,
+    );
   }
 }

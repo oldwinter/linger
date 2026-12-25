@@ -41,19 +41,23 @@ type watchedWindow struct {
 // their floating previews stack cleanly. When the helper is not installed, all
 // operations gracefully no-op.
 type windowShareWatcher struct {
-	mu             sync.Mutex
-	helperPath     string
-	pipEnabled     bool
-	onStopped      func(windowShareStoppedEvent)
-	onPauseToggled func(bool)
-	cmd            *exec.Cmd
-	stdin          io.WriteCloser
-	done           chan struct{}
-	watched        map[uint32]watchedWindow
-	watchedByTask  map[string]map[uint32]watchedWindow
-	lastTaskWindow map[string]uint32
-	closed         bool
-	startFailed    bool
+	mu              sync.Mutex
+	helperPath      string
+	pipEnabled      bool
+	pipPolicy       WatchPipPolicy
+	hasPiPPolicy    bool
+	nativeBounds    NativeCuaPipBounds
+	onStopped       func(windowShareStoppedEvent)
+	onPauseToggled  func(bool)
+	onBoundsChanged func(NativeCuaPipBounds)
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	done            chan struct{}
+	watched         map[uint32]watchedWindow
+	watchedByTask   map[string]map[uint32]watchedWindow
+	lastTaskWindow  map[string]uint32
+	closed          bool
+	startFailed     bool
 }
 
 func newWindowShareWatcher(helperPath string, onStopped func(windowShareStoppedEvent)) *windowShareWatcher {
@@ -62,6 +66,7 @@ func newWindowShareWatcher(helperPath string, onStopped func(windowShareStoppedE
 	}
 	return &windowShareWatcher{
 		helperPath:     helperPath,
+		pipPolicy:      DefaultWatchPipPolicy(),
 		onStopped:      onStopped,
 		watched:        map[uint32]watchedWindow{},
 		watchedByTask:  map[string]map[uint32]watchedWindow{},
@@ -85,6 +90,64 @@ func (w *windowShareWatcher) setOnPauseToggled(fn func(bool)) {
 	w.mu.Lock()
 	w.onPauseToggled = fn
 	w.mu.Unlock()
+}
+
+func (w *windowShareWatcher) setOnBoundsChanged(fn func(NativeCuaPipBounds)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.onBoundsChanged = fn
+	w.mu.Unlock()
+}
+
+func (w *windowShareWatcher) setPiPPolicy(policy WatchPipPolicy) {
+	if w == nil {
+		return
+	}
+	policy.AvoidRect = cloneWatchPipRect(policy.AvoidRect)
+	w.mu.Lock()
+	w.pipPolicy = policy
+	w.hasPiPPolicy = true
+	if !w.closed && w.stdin != nil {
+		w.sendLocked(pipPolicyCommandPayload(policy))
+	}
+	w.mu.Unlock()
+}
+
+func (w *windowShareWatcher) currentNativeBounds() NativeCuaPipBounds {
+	if w == nil {
+		return NativeCuaPipBounds{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.nativeBounds
+	out.Bounds = cloneWatchPipRect(out.Bounds)
+	return out
+}
+
+func pipPolicyCommandPayload(policy WatchPipPolicy) map[string]any {
+	body := map[string]any{
+		"auto_show":          policy.AutoShow,
+		"always_on_top":      policy.AlwaysOnTop,
+		"hide_in_fullscreen": policy.HideInFullscreen,
+		"content_protection": policy.ContentProtection,
+		"locked":             policy.Locked,
+		"privacy_veil":       policy.PrivacyVeil,
+		"airgap_paused":      policy.AirgapPaused,
+	}
+	if policy.PrivacyReason != "" {
+		body["privacy_reason"] = policy.PrivacyReason
+	}
+	if policy.AvoidRect != nil && policy.AvoidRect.Width > 0 && policy.AvoidRect.Height > 0 {
+		body["avoid_rect"] = map[string]any{
+			"x":      policy.AvoidRect.X,
+			"y":      policy.AvoidRect.Y,
+			"width":  policy.AvoidRect.Width,
+			"height": policy.AvoidRect.Height,
+		}
+	}
+	return map[string]any{"pip_policy": body}
 }
 
 func (w *windowShareWatcher) helperPID() int {
@@ -398,17 +461,25 @@ func (w *windowShareWatcher) stopAll() {
 		return
 	}
 	var unpauseCB func(bool)
+	var boundsCB func(NativeCuaPipBounds)
 	w.mu.Lock()
 	if !w.closed && len(w.watched) > 0 {
 		clear(w.watched)
 		clear(w.watchedByTask)
 		clear(w.lastTaskWindow)
+		if w.nativeBounds.Visible {
+			w.nativeBounds = NativeCuaPipBounds{}
+			boundsCB = w.onBoundsChanged
+		}
 		if w.stdin != nil {
 			w.sendLocked(map[string]any{"stop_all": true})
 		}
 		unpauseCB = w.onPauseToggled
 	}
 	w.mu.Unlock()
+	if boundsCB != nil {
+		boundsCB(NativeCuaPipBounds{})
+	}
 	if unpauseCB != nil {
 		unpauseCB(false)
 	}
@@ -428,11 +499,19 @@ func (w *windowShareWatcher) close() {
 	cmd := w.cmd
 	done := w.done
 	unpauseCB := w.onPauseToggled
+	var boundsCB func(NativeCuaPipBounds)
+	if w.nativeBounds.Visible {
+		w.nativeBounds = NativeCuaPipBounds{}
+		boundsCB = w.onBoundsChanged
+	}
 	w.stdin, w.cmd, w.done = nil, nil, nil
 	clear(w.watched)
 	clear(w.watchedByTask)
 	clear(w.lastTaskWindow)
 	w.mu.Unlock()
+	if boundsCB != nil {
+		boundsCB(NativeCuaPipBounds{})
+	}
 	if unpauseCB != nil {
 		unpauseCB(false)
 	}
@@ -474,6 +553,9 @@ func (w *windowShareWatcher) startLocked() bool {
 	w.cmd = cmd
 	w.stdin = stdin
 	w.done = done
+	if w.hasPiPPolicy {
+		w.sendLocked(pipPolicyCommandPayload(w.pipPolicy))
+	}
 	go w.readLoop(stdout, cmd, done)
 	return true
 }
@@ -506,8 +588,38 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 			BundleID      string `json:"bundle_id"`
 			PauseToggled  bool   `json:"pause_toggled"`
 			Paused        bool   `json:"paused"`
+			PiPBounds     *struct {
+				Visible bool `json:"visible"`
+				X       int  `json:"x"`
+				Y       int  `json:"y"`
+				Width   int  `json:"width"`
+				Height  int  `json:"height"`
+				Corner  int  `json:"corner"`
+			} `json:"pip_bounds"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
+			continue
+		}
+		if event.PiPBounds != nil {
+			next := NativeCuaPipBounds{
+				Visible: event.PiPBounds.Visible,
+				Corner:  event.PiPBounds.Corner,
+			}
+			if event.PiPBounds.Visible && event.PiPBounds.Width > 0 && event.PiPBounds.Height > 0 {
+				next.Bounds = &WatchPipRect{
+					X:      event.PiPBounds.X,
+					Y:      event.PiPBounds.Y,
+					Width:  event.PiPBounds.Width,
+					Height: event.PiPBounds.Height,
+				}
+			}
+			w.mu.Lock()
+			w.nativeBounds = next
+			boundsCB := w.onBoundsChanged
+			w.mu.Unlock()
+			if boundsCB != nil {
+				boundsCB(next)
+			}
 			continue
 		}
 		if event.PauseToggled {
@@ -580,9 +692,14 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 	var orphaned []watchedWindow
 	var cb func(windowShareStoppedEvent)
 	var unpauseCB func(bool)
+	var boundsCB func(NativeCuaPipBounds)
 	if w.cmd == cmd {
 		w.cmd, w.stdin, w.done = nil, nil, nil
 		unpauseCB = w.onPauseToggled
+		if w.nativeBounds.Visible {
+			w.nativeBounds = NativeCuaPipBounds{}
+			boundsCB = w.onBoundsChanged
+		}
 		if !w.closed {
 			cb = w.onStopped
 			for _, windows := range w.watchedByTask {
@@ -596,6 +713,9 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 		clear(w.lastTaskWindow)
 	}
 	w.mu.Unlock()
+	if boundsCB != nil {
+		boundsCB(NativeCuaPipBounds{})
+	}
 	if cb != nil {
 		for _, entry := range orphaned {
 			cb(windowShareStoppedEvent{

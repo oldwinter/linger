@@ -8,17 +8,22 @@ import type {
   CuaHumanTakeoverRoomState,
   CuaHumanTakeoverState,
   CuaHumanTakeoverStatus,
+  NativeCuaPipState,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
   OpenKitchenBlockerKind,
   OpenKitchenCursor,
+  OpenKitchenFeedStatus,
   OpenKitchenProfileActionResult,
   OpenKitchenProfileSite,
   OpenKitchenProfileSitesSnapshot,
+  OpenKitchenSessionSourceKind,
   OpenKitchenSessionState,
   OpenKitchenSessionView,
   OpenKitchenSnapshot,
   OpenKitchenTakeoverInput,
+  WatchPipDaemonPolicyPatch,
+  WatchPipScreenRect,
 } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
@@ -46,6 +51,18 @@ const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
   "passkey_sso",
   "two_factor",
   "captcha",
+]);
+
+const VALID_SOURCE_KINDS = new Set<OpenKitchenSessionSourceKind>([
+  "browser",
+  "cua",
+]);
+
+const VALID_FEED_STATUSES = new Set<OpenKitchenFeedStatus>([
+  "live",
+  "input_yield",
+  "watchdog_timeout",
+  "paused",
 ]);
 
 const VALID_HUMAN_TAKEOVER_STATUSES = new Set<CuaHumanTakeoverStatus>([
@@ -175,6 +192,25 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     typeof obj.vault_fill_active === "boolean"
       ? obj.vault_fill_active
       : undefined;
+  const rawSourceKind = asString(obj.source_kind) as
+    | OpenKitchenSessionSourceKind
+    | undefined;
+  const sourceKind =
+    rawSourceKind && VALID_SOURCE_KINDS.has(rawSourceKind)
+      ? rawSourceKind
+      : undefined;
+  const appName = asString(obj.app_name);
+  const bundleId = asString(obj.bundle_id);
+  const rawFeedStatus = asString(obj.feed_status) as
+    | OpenKitchenFeedStatus
+    | undefined;
+  const feedStatus =
+    rawFeedStatus && VALID_FEED_STATUSES.has(rawFeedStatus)
+      ? rawFeedStatus
+      : undefined;
+  const feedDegraded =
+    typeof obj.feed_degraded === "boolean" ? obj.feed_degraded : undefined;
+  const inputYieldUntil = asString(obj.input_yield_until);
 
   return {
     sessionId,
@@ -182,6 +218,9 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     ...(roomId ? { roomId } : {}),
     ...(runRef ? { runRef } : {}),
     ...(taskId ? { taskId } : {}),
+    ...(sourceKind ? { sourceKind } : {}),
+    ...(appName ? { appName } : {}),
+    ...(bundleId ? { bundleId } : {}),
     state,
     ...(pageTitle ? { pageTitle } : {}),
     ...(displayUrl ? { displayUrl } : {}),
@@ -203,6 +242,49 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     ...(envColor ? { envColor } : {}),
     ...(envLabel ? { envLabel } : {}),
     ...(vaultFillActive !== undefined ? { vaultFillActive } : {}),
+    ...(feedStatus ? { feedStatus } : {}),
+    ...(feedDegraded !== undefined ? { feedDegraded } : {}),
+    ...(inputYieldUntil ? { inputYieldUntil } : {}),
+  };
+}
+
+function normalizeScreenRect(raw: unknown): WatchPipScreenRect | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const x = asNumber(obj.x);
+  const y = asNumber(obj.y);
+  const width = asNumber(obj.width);
+  const height = asNumber(obj.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
+}
+
+function normalizeNativeCuaPip(raw: unknown): NativeCuaPipState | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const corner = asNumber(obj.corner);
+  const bounds = normalizeScreenRect(obj.bounds);
+  return {
+    supported: Boolean(obj.supported),
+    active: Boolean(obj.active),
+    visible: Boolean(obj.visible),
+    taskCount: Math.max(0, Math.floor(asNumber(obj.task_count) ?? 0)),
+    ...(corner !== undefined ? { corner: Math.floor(corner) } : {}),
+    ...(bounds ? { bounds } : {}),
   };
 }
 
@@ -392,6 +474,7 @@ export function normalizeOpenKitchenSnapshot(
   const airgapEnabled = Boolean(
     obj?.airgap_enabled || enrichment?.airgapEnabled,
   );
+  const nativeCuaPip = normalizeNativeCuaPip(obj?.native_cua_pip);
   const humanTakeover = normalizeHumanTakeoverState(obj?.human_takeover);
   const humanTakeoverPrefs = normalizeHumanTakeoverPrefs(
     obj?.human_takeover_prefs,
@@ -408,6 +491,7 @@ export function normalizeOpenKitchenSnapshot(
     airgapEnabled,
     ...(activeSessionId ? { activeSessionId } : {}),
     sessions,
+    ...(nativeCuaPip ? { nativeCuaPip } : {}),
     ...(humanTakeover ? { humanTakeover } : {}),
     ...(humanTakeoverPrefs ? { humanTakeoverPrefs } : {}),
     updatedAt: asString(obj?.updated_at) ?? new Date().toISOString(),
@@ -834,6 +918,59 @@ export class OpenKitchenBridge {
 
   stopSession(sessionId: string): Promise<OpenKitchenActionResult> {
     return this.#postSessionAction(sessionId, "stop", {});
+  }
+
+  /**
+   * Synchronizes unified Watch PiP preferences, lock-screen state, privacy
+   * veil status, Flight Mode pause, and anti-overlap bounds to the Local
+   * Computer Daemon so macOS native FloatingPIP.swift and cross-platform CUA
+   * feeds follow the exact same source of truth.
+   */
+  async syncWatchPipPolicy(patch: WatchPipDaemonPolicyPatch): Promise<boolean> {
+    const wire: Record<string, unknown> = {};
+    if (patch.autoShow !== undefined) wire.auto_show = patch.autoShow;
+    if (patch.alwaysOnTop !== undefined) wire.always_on_top = patch.alwaysOnTop;
+    if (patch.hideInFullscreen !== undefined) {
+      wire.hide_in_fullscreen = patch.hideInFullscreen;
+    }
+    if (patch.contentProtection !== undefined) {
+      wire.content_protection = patch.contentProtection;
+    }
+    if (patch.locked !== undefined) wire.locked = patch.locked;
+    if (patch.privacyVeil !== undefined) wire.privacy_veil = patch.privacyVeil;
+    if (patch.privacyReason !== undefined) {
+      wire.privacy_reason = patch.privacyReason;
+    }
+    if (patch.airgapPaused !== undefined) {
+      wire.airgap_paused = patch.airgapPaused;
+    }
+    if (patch.watchPipVisible !== undefined) {
+      wire.watch_pip_visible = patch.watchPipVisible;
+    }
+    if (patch.clearAvoidRect) {
+      wire.clear_avoid_rect = true;
+    } else if (patch.avoidRect) {
+      wire.avoid_rect = {
+        x: Math.round(patch.avoidRect.x),
+        y: Math.round(patch.avoidRect.y),
+        width: Math.round(patch.avoidRect.width),
+        height: Math.round(patch.avoidRect.height),
+      };
+    }
+    if (patch.nativePipCapable !== undefined) {
+      wire.native_pip_capable = patch.nativePipCapable;
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "PUT",
+        "/open-kitchen/watch-pip/policy",
+        wire,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      return res.status >= 200 && res.status < 300 && Boolean(env?.ok);
+    } catch {
+      return false;
+    }
   }
 
   async listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {

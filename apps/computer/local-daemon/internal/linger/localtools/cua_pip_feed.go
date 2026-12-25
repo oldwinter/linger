@@ -1,0 +1,1086 @@
+// Unified Watch PiP policy coordinator and cross-platform throttled CUA PiP
+// feed (Alma A9 Phase 2).
+// Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone,
+// ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
+
+package localtools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+)
+
+const (
+	cuaPipSessionPrefix      = "cua-watch:"
+	cuaPipMaxFPS             = 3
+	cuaPipMinFrameInterval   = 334 * time.Millisecond
+	cuaPipInputYieldDuration = 1200 * time.Millisecond
+	cuaPipWatchdogTimeout    = 4 * time.Second
+	cuaPipCaptureTimeout     = 1500 * time.Millisecond
+)
+
+var cuaPipInputTools = map[string]bool{
+	"click":        true,
+	"double_click": true,
+	"right_click":  true,
+	"move_cursor":  true,
+	"drag":         true,
+	"scroll":       true,
+	"type_text":    true,
+	"set_value":    true,
+	"press_key":    true,
+	"hotkey":       true,
+	"invoke_menu":  true,
+}
+
+// WatchPipRect represents a top-left screen-space rectangle in display points
+// shared between Electron WatchPipModule and macOS native FloatingPIP.swift.
+type WatchPipRect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// WatchPipPolicy is the unified preference, privacy, lock, airgap, and
+// anti-overlap policy forwarded from Desktop WatchPipModule to the Local
+// Computer Daemon and macOS native FloatingPIP.swift.
+type WatchPipPolicy struct {
+	AutoShow          bool          `json:"auto_show"`
+	AlwaysOnTop       bool          `json:"always_on_top"`
+	HideInFullscreen  bool          `json:"hide_in_fullscreen"`
+	ContentProtection bool          `json:"content_protection"`
+	Locked            bool          `json:"locked"`
+	PrivacyVeil       bool          `json:"privacy_veil"`
+	PrivacyReason     string        `json:"privacy_reason,omitempty"`
+	AirgapPaused      bool          `json:"airgap_paused"`
+	AvoidRect         *WatchPipRect `json:"avoid_rect,omitempty"`
+}
+
+// DefaultWatchPipPolicy returns the safe default Watch PiP policy.
+func DefaultWatchPipPolicy() WatchPipPolicy {
+	return WatchPipPolicy{
+		AutoShow:          true,
+		AlwaysOnTop:       true,
+		HideInFullscreen:  false,
+		ContentProtection: true,
+	}
+}
+
+// WatchPipPolicyPatch is the JSON request body accepted by
+// PUT /open-kitchen/watch-pip/policy.
+type WatchPipPolicyPatch struct {
+	AutoShow          *bool         `json:"auto_show,omitempty"`
+	AlwaysOnTop       *bool         `json:"always_on_top,omitempty"`
+	HideInFullscreen  *bool         `json:"hide_in_fullscreen,omitempty"`
+	ContentProtection *bool         `json:"content_protection,omitempty"`
+	Locked            *bool         `json:"locked,omitempty"`
+	PrivacyVeil       *bool         `json:"privacy_veil,omitempty"`
+	PrivacyReason     *string       `json:"privacy_reason,omitempty"`
+	AirgapPaused      *bool         `json:"airgap_paused,omitempty"`
+	AvoidRect         *WatchPipRect `json:"avoid_rect,omitempty"`
+	ClearAvoidRect    bool          `json:"clear_avoid_rect,omitempty"`
+	WatchPipVisible   *bool         `json:"watch_pip_visible,omitempty"`
+	NativePipCapable  *bool         `json:"native_pip_capable,omitempty"`
+}
+
+// NativeCuaPipBounds reports the live visibility and top-left screen coordinates
+// of the macOS native FloatingPIP overlay.
+type NativeCuaPipBounds struct {
+	Visible bool          `json:"visible"`
+	Corner  int           `json:"corner,omitempty"`
+	Bounds  *WatchPipRect `json:"bounds,omitempty"`
+}
+
+// NativeCuaPipState is included in OpenKitchenSnapshot so Desktop WatchPipModule
+// can avoid overlapping macOS native FloatingPIP and decide when to display
+// cross-platform throttled CUA cards.
+type NativeCuaPipState struct {
+	Supported bool          `json:"supported"`
+	Active    bool          `json:"active"`
+	Visible   bool          `json:"visible"`
+	TaskCount int           `json:"task_count"`
+	Corner    int           `json:"corner,omitempty"`
+	Bounds    *WatchPipRect `json:"bounds,omitempty"`
+}
+
+type cuaPipSessionRecord struct {
+	sessionID       string
+	taskID          string
+	op              *operation
+	agentID         string
+	roomID          string
+	runRef          string
+	pid             int
+	windowID        uint32
+	appName         string
+	bundleID        string
+	state           OpenKitchenState
+	stepKind        string
+	stepSummary     string
+	frameSeq        uint64
+	frameDataURL    string
+	frameWidth      int
+	frameHeight     int
+	lastFrameAt     time.Time
+	watchStartedAt  time.Time
+	watching        bool
+	watchUntil      time.Time
+	inputYieldUntil time.Time
+	feedStatus      string
+	feedDegraded    bool
+	updatedAt       time.Time
+}
+
+type cuaPipController struct {
+	manager *Manager
+
+	mu                       sync.Mutex
+	closed                   bool
+	desktopPolicy            WatchPipPolicy
+	nativePipCapableOverride *bool
+	daemonAirgapPaused       bool
+	daemonVaultFillCount     int
+	nativeBounds             NativeCuaPipBounds
+	sessions                 map[string]*cuaPipSessionRecord
+	watchRunning             bool
+	watchWake                chan struct{}
+	stopWatch                chan struct{}
+	watchDone                chan struct{}
+	watchCtx                 context.Context
+	cancelWatch              context.CancelFunc
+
+	// Test seams.
+	captureFrameFn func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error)
+	nowFn          func() time.Time
+}
+
+func newCuaPipController(manager *Manager) *cuaPipController {
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	return &cuaPipController{
+		manager:            manager,
+		desktopPolicy:      DefaultWatchPipPolicy(),
+		daemonAirgapPaused: airgap.Enabled(),
+		sessions:           map[string]*cuaPipSessionRecord{},
+		watchWake:          make(chan struct{}, 1),
+		stopWatch:          make(chan struct{}),
+		watchCtx:           watchCtx,
+		cancelWatch:        cancelWatch,
+		nowFn:              time.Now,
+	}
+}
+
+func (c *cuaPipController) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *cuaPipController) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	cancelWatch := c.cancelWatch
+	close(c.stopWatch)
+	watchDone := c.watchDone
+	for _, rec := range c.sessions {
+		rec.frameDataURL = ""
+	}
+	clear(c.sessions)
+	c.mu.Unlock()
+	if cancelWatch != nil {
+		cancelWatch()
+	}
+	if watchDone != nil {
+		<-watchDone
+	}
+}
+
+func cloneWatchPipRect(r *WatchPipRect) *WatchPipRect {
+	if r == nil || r.Width <= 0 || r.Height <= 0 {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+func (c *cuaPipController) effectivePolicyLocked() WatchPipPolicy {
+	policy := c.desktopPolicy
+	policy.AvoidRect = cloneWatchPipRect(policy.AvoidRect)
+	if c.daemonAirgapPaused || airgap.Enabled() {
+		policy.AirgapPaused = true
+	}
+	if c.daemonVaultFillCount > 0 {
+		policy.PrivacyVeil = true
+		if policy.PrivacyReason == "" {
+			policy.PrivacyReason = "vault_fill"
+		}
+	}
+	if policy.Locked {
+		policy.PrivacyVeil = true
+		policy.PrivacyReason = "locked"
+	}
+	return policy
+}
+
+// EffectivePolicy returns the merged policy currently enforced across native
+// FloatingPIP and cross-platform CUA Watch PiP.
+func (c *cuaPipController) EffectivePolicy() WatchPipPolicy {
+	if c == nil {
+		return DefaultWatchPipPolicy()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.effectivePolicyLocked()
+}
+
+func (c *cuaPipController) nativePipSupportedLocked() bool {
+	if c == nil || c.manager == nil {
+		return false
+	}
+	if !c.manager.features().PiP {
+		return false
+	}
+	if c.nativePipCapableOverride != nil {
+		return *c.nativePipCapableOverride
+	}
+	goos := c.manager.goos
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "darwin" {
+		return false
+	}
+	return isDarwinNativePipOS()
+}
+
+// NativePipSupported reports whether macOS 14+ native FloatingPIP handles CUA
+// cards on this machine. When false (Windows, Linux, macOS < 14, or PiP flag
+// disabled), active CUA sessions automatically feed into WatchPipModule.
+func (c *cuaPipController) NativePipSupported() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.nativePipSupportedLocked()
+}
+
+// ApplyPolicyPatch applies a partial policy update from Desktop WatchPipModule,
+// immediately forwards it to the macOS native FloatingPIP watcher, and wipes
+// cached CUA frames whenever locked, airgap-paused, or privacy-veiled.
+func (c *cuaPipController) ApplyPolicyPatch(patch WatchPipPolicyPatch) WatchPipPolicy {
+	if c == nil {
+		return DefaultWatchPipPolicy()
+	}
+	c.mu.Lock()
+	if patch.AutoShow != nil {
+		c.desktopPolicy.AutoShow = *patch.AutoShow
+	}
+	if patch.AlwaysOnTop != nil {
+		c.desktopPolicy.AlwaysOnTop = *patch.AlwaysOnTop
+	}
+	if patch.HideInFullscreen != nil {
+		c.desktopPolicy.HideInFullscreen = *patch.HideInFullscreen
+	}
+	if patch.ContentProtection != nil {
+		c.desktopPolicy.ContentProtection = *patch.ContentProtection
+	}
+	if patch.Locked != nil {
+		c.desktopPolicy.Locked = *patch.Locked
+	}
+	if patch.PrivacyVeil != nil {
+		c.desktopPolicy.PrivacyVeil = *patch.PrivacyVeil
+	}
+	if patch.PrivacyReason != nil {
+		c.desktopPolicy.PrivacyReason = strings.TrimSpace(*patch.PrivacyReason)
+	}
+	if patch.AirgapPaused != nil {
+		c.desktopPolicy.AirgapPaused = *patch.AirgapPaused
+	}
+	if patch.ClearAvoidRect || (patch.WatchPipVisible != nil && !*patch.WatchPipVisible) {
+		c.desktopPolicy.AvoidRect = nil
+	} else if patch.AvoidRect != nil && patch.AvoidRect.Width > 0 && patch.AvoidRect.Height > 0 {
+		c.desktopPolicy.AvoidRect = cloneWatchPipRect(patch.AvoidRect)
+	}
+	if patch.NativePipCapable != nil {
+		val := *patch.NativePipCapable
+		c.nativePipCapableOverride = &val
+	}
+	effective := c.effectivePolicyLocked()
+	if effective.Locked || effective.AirgapPaused || effective.PrivacyVeil {
+		for _, rec := range c.sessions {
+			rec.frameDataURL = ""
+		}
+	}
+	hasSessions := len(c.sessions) > 0
+	c.mu.Unlock()
+
+	if c.manager != nil {
+		if shared := c.manager.sharedWindowShareIfStarted(); shared != nil {
+			shared.setPiPPolicy(effective)
+		}
+		if hasSessions && c.manager.openKitchen != nil {
+			c.manager.openKitchen.NotifyCuaPipChanged()
+		}
+	}
+	return effective
+}
+
+// SetDaemonAirgapPaused propagates local Flight Mode transitions immediately to
+// native FloatingPIP and cross-platform CUA frames.
+func (c *cuaPipController) SetDaemonAirgapPaused(paused bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.daemonAirgapPaused = paused
+	effective := c.effectivePolicyLocked()
+	if paused {
+		for _, rec := range c.sessions {
+			rec.frameDataURL = ""
+		}
+	}
+	c.mu.Unlock()
+
+	if c.manager != nil {
+		if shared := c.manager.sharedWindowShareIfStarted(); shared != nil {
+			shared.setPiPPolicy(effective)
+		}
+		if c.manager.openKitchen != nil {
+			c.manager.openKitchen.NotifyCuaPipChanged()
+		}
+	}
+}
+
+// SetDaemonVaultFillActive toggles real-time Fill-Not-Reveal privacy masking on
+// native FloatingPIP and cross-platform CUA frames whenever a vault fill runs.
+func (c *cuaPipController) SetDaemonVaultFillActive(active bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if active {
+		c.daemonVaultFillCount++
+	} else if c.daemonVaultFillCount > 0 {
+		c.daemonVaultFillCount--
+	}
+	effective := c.effectivePolicyLocked()
+	if effective.PrivacyVeil {
+		for _, rec := range c.sessions {
+			rec.frameDataURL = ""
+		}
+	}
+	c.mu.Unlock()
+
+	if c.manager != nil {
+		if shared := c.manager.sharedWindowShareIfStarted(); shared != nil {
+			shared.setPiPPolicy(effective)
+		}
+		if c.manager.openKitchen != nil {
+			c.manager.openKitchen.NotifyCuaPipChanged()
+		}
+	}
+}
+
+// HandleNativeBoundsChanged records bounds reported by macOS FloatingPIP.swift
+// and broadcasts an OpenKitchen snapshot update for anti-overlap coordination.
+func (c *cuaPipController) HandleNativeBoundsChanged(bounds NativeCuaPipBounds) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	bounds.Bounds = cloneWatchPipRect(bounds.Bounds)
+	c.nativeBounds = bounds
+	c.mu.Unlock()
+
+	if c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+// NativeState returns the current macOS native FloatingPIP state for inclusion
+// in OpenKitchenSnapshot.
+func (c *cuaPipController) NativeState() *NativeCuaPipState {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	supported := c.nativePipSupportedLocked()
+	taskCount := len(c.sessions)
+	bounds := c.nativeBounds
+	c.mu.Unlock()
+
+	state := &NativeCuaPipState{
+		Supported: supported,
+		Active:    supported && (taskCount > 0 || bounds.Visible),
+		Visible:   supported && bounds.Visible,
+		TaskCount: taskCount,
+		Corner:    bounds.Corner,
+		Bounds:    cloneWatchPipRect(bounds.Bounds),
+	}
+	return state
+}
+
+func cuaPipSessionIDForOp(op *operation) string {
+	if op == nil {
+		return ""
+	}
+	base := strings.TrimSpace(op.identity.OperationID)
+	if base == "" {
+		base = strings.TrimSpace(op.label)
+	}
+	if base == "" {
+		base = fmt.Sprintf("op-%p", op)
+	}
+	return cuaPipSessionPrefix + base
+}
+
+func isCuaPipSessionID(sessionID string) bool {
+	return strings.HasPrefix(sessionID, cuaPipSessionPrefix)
+}
+
+// RecordWindow registers or updates an active CUA operation window so
+// cross-platform Watch PiP (and native task counts) stay in sync.
+func (c *cuaPipController) RecordWindow(op *operation, pid int, bundleID, appName string, windowID uint32) {
+	if c == nil || op == nil || windowID == 0 {
+		return
+	}
+	sessionID := cuaPipSessionIDForOp(op)
+	if sessionID == "" {
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	rec := c.sessions[sessionID]
+	if rec == nil {
+		rec = &cuaPipSessionRecord{
+			sessionID:   sessionID,
+			taskID:      strings.TrimSpace(op.label),
+			op:          op,
+			agentID:     op.spec.AgentID,
+			roomID:      op.spec.ScopeID,
+			runRef:      op.spec.ExecutionRunRef,
+			state:       OpenKitchenStateBrowsing,
+			feedStatus:  "live",
+			stepKind:    "cua_control",
+			stepSummary: describeCuaStep("cua_control", appName),
+		}
+		c.sessions[sessionID] = rec
+	}
+	rec.op = op
+	if pid > 0 {
+		rec.pid = pid
+	}
+	if trimmed := strings.TrimSpace(bundleID); trimmed != "" {
+		rec.bundleID = trimmed
+	}
+	if trimmed := strings.TrimSpace(appName); trimmed != "" {
+		rec.appName = trimmed
+	}
+	rec.windowID = windowID
+	if rec.stepSummary == "" {
+		rec.stepSummary = describeCuaStep(rec.stepKind, rec.appName)
+	}
+	rec.updatedAt = now
+	nativeSupported := c.nativePipSupportedLocked()
+	c.mu.Unlock()
+
+	if !nativeSupported && c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+// ClearOperation removes a completed or cancelled CUA operation from tracking.
+func (c *cuaPipController) ClearOperation(op *operation) {
+	if c == nil || op == nil {
+		return
+	}
+	c.mu.Lock()
+	removed := false
+	for id, rec := range c.sessions {
+		if rec.op == op {
+			rec.frameDataURL = ""
+			delete(c.sessions, id)
+			removed = true
+		}
+	}
+	c.mu.Unlock()
+	if removed && c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+// ClearAll removes all tracked CUA watch sessions.
+func (c *cuaPipController) ClearAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	had := len(c.sessions) > 0
+	for _, rec := range c.sessions {
+		rec.frameDataURL = ""
+	}
+	clear(c.sessions)
+	c.mu.Unlock()
+	if had && c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+// NoteInputActivity records a CUA keyboard/mouse input action and engages the
+// Alma-inspired 1200ms input-yield capture pause so screenshots never contend
+// with live pointer/keyboard dispatch.
+func (c *cuaPipController) NoteInputActivity(op *operation, kind string) {
+	if c == nil || op == nil {
+		return
+	}
+	sessionID := cuaPipSessionIDForOp(op)
+	now := c.now()
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed {
+		c.mu.Unlock()
+		return
+	}
+	rec.inputYieldUntil = now.Add(cuaPipInputYieldDuration)
+	rec.stepKind = kind
+	rec.stepSummary = describeCuaStep(kind, rec.appName)
+	rec.feedStatus = "input_yield"
+	rec.feedDegraded = false
+	rec.updatedAt = now
+	nativeSupported := c.nativePipSupportedLocked()
+	c.mu.Unlock()
+
+	if !nativeSupported && c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+// PublishOpportunisticFrame updates a cross-platform CUA session with an image
+// already captured by a CUA tool call, honoring the 3 fps ceiling and all
+// privacy/lock/airgap suppression rules.
+func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL string, width, height int) bool {
+	if c == nil || op == nil || strings.TrimSpace(dataURL) == "" {
+		return false
+	}
+	if op.isVaultScreenshotSuppressed() {
+		return false
+	}
+	sessionID := cuaPipSessionIDForOp(op)
+	now := c.now()
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	policy := c.effectivePolicyLocked()
+	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil {
+		rec.frameDataURL = ""
+		c.mu.Unlock()
+		return false
+	}
+	if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
+		c.mu.Unlock()
+		return false
+	}
+	rec.frameSeq++
+	rec.frameDataURL = dataURL
+	rec.frameWidth = width
+	rec.frameHeight = height
+	rec.lastFrameAt = now
+	rec.feedDegraded = false
+	if now.Before(rec.inputYieldUntil) {
+		rec.feedStatus = "input_yield"
+	} else {
+		rec.feedStatus = "live"
+	}
+	rec.updatedAt = now
+	nativeSupported := c.nativePipSupportedLocked()
+	c.mu.Unlock()
+
+	if !nativeSupported && c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+	return true
+}
+
+// SetWatching acquires or releases the zero-idle watch lease for a
+// cross-platform CUA PiP session. Zero goroutines run when no session is watched.
+func (c *cuaPipController) SetWatching(sessionID string, watching bool) bool {
+	if c == nil || !isCuaPipSessionID(sessionID) {
+		return false
+	}
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	now := c.now()
+	rec.watching = watching
+	if watching {
+		rec.watchUntil = now.Add(openKitchenWatchTTL)
+		if rec.watchStartedAt.IsZero() {
+			rec.watchStartedAt = now
+		}
+		c.ensureWatcherLocked()
+	} else {
+		rec.watchUntil = time.Time{}
+		rec.watchStartedAt = time.Time{}
+	}
+	select {
+	case c.watchWake <- struct{}{}:
+	default:
+	}
+	c.mu.Unlock()
+	return true
+}
+
+// StartTakeover pauses the controlled CUA operation so the owner can take over.
+func (c *cuaPipController) StartTakeover(sessionID string) error {
+	if c == nil || !isCuaPipSessionID(sessionID) {
+		return errors.New("session not found")
+	}
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed {
+		c.mu.Unlock()
+		return errors.New("session not found")
+	}
+	op := rec.op
+	rec.state = OpenKitchenStateUserTakingOver
+	rec.stepKind = "takeover"
+	rec.stepSummary = "You are in control — hand back when ready"
+	rec.updatedAt = c.now()
+	c.mu.Unlock()
+
+	if op != nil {
+		if op.pauseGate != nil {
+			op.pauseGate.SetPaused(true)
+		}
+		if op.openKitchenGate != nil {
+			op.openKitchenGate.SetPaused(true)
+		}
+	}
+	if c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+	return nil
+}
+
+// ResumeTakeover unpauses a CUA operation after human takeover.
+func (c *cuaPipController) ResumeTakeover(sessionID string) error {
+	if c == nil || !isCuaPipSessionID(sessionID) {
+		return errors.New("session not found")
+	}
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed {
+		c.mu.Unlock()
+		return errors.New("session not found")
+	}
+	op := rec.op
+	rec.state = OpenKitchenStateBrowsing
+	rec.stepKind = "cua_control"
+	rec.stepSummary = describeCuaStep("cua_control", rec.appName)
+	rec.updatedAt = c.now()
+	c.mu.Unlock()
+
+	if op != nil {
+		if op.pauseGate != nil {
+			op.pauseGate.SetPaused(false)
+		}
+		if op.openKitchenGate != nil {
+			op.openKitchenGate.SetPaused(false)
+		}
+	}
+	if c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+	return nil
+}
+
+// StopSession performs an immediate emergency stop on a watched CUA operation.
+func (c *cuaPipController) StopSession(sessionID string) bool {
+	if c == nil || !isCuaPipSessionID(sessionID) {
+		return false
+	}
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil {
+		c.mu.Unlock()
+		return false
+	}
+	op := rec.op
+	taskID := rec.taskID
+	rec.frameDataURL = ""
+	rec.watching = false
+	rec.watchUntil = time.Time{}
+	delete(c.sessions, sessionID)
+	c.mu.Unlock()
+
+	if c.manager != nil {
+		if op != nil {
+			c.manager.clearComputerUseOperation(op)
+		}
+		if shared := c.manager.sharedWindowShareIfStarted(); shared != nil && taskID != "" {
+			shared.stopTask(taskID)
+		}
+		if op != nil && op.cancel != nil {
+			op.cancel()
+		}
+		if c.manager.openKitchen != nil {
+			c.manager.openKitchen.NotifyCuaPipChanged()
+		}
+	}
+	return true
+}
+
+// SessionViews returns cross-platform CUA Watch PiP session views for
+// OpenKitchenSnapshot when native macOS 14+ FloatingPIP is unavailable.
+func (c *cuaPipController) SessionViews(includeFrame bool, minSeq uint64) []OpenKitchenSessionView {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.nativePipSupportedLocked() || len(c.sessions) == 0 {
+		return nil
+	}
+	policy := c.effectivePolicyLocked()
+	now := c.now()
+	views := make([]OpenKitchenSessionView, 0, len(c.sessions))
+	for _, rec := range c.sessions {
+		vaultSuppressed := policy.PrivacyVeil || (rec.op != nil && rec.op.isVaultScreenshotSuppressed())
+		inputYieldActive := now.Before(rec.inputYieldUntil)
+		feedStatus := rec.feedStatus
+		feedDegraded := rec.feedDegraded
+		if policy.Locked || policy.AirgapPaused || vaultSuppressed {
+			feedStatus = "paused"
+			feedDegraded = false
+		} else if inputYieldActive {
+			feedStatus = "input_yield"
+			feedDegraded = false
+		} else if rec.watching {
+			refTime := rec.lastFrameAt
+			if refTime.IsZero() {
+				refTime = rec.watchStartedAt
+			}
+			if !refTime.IsZero() && now.Sub(refTime) >= cuaPipWatchdogTimeout {
+				feedStatus = "watchdog_timeout"
+				feedDegraded = true
+			} else if feedStatus == "" || feedStatus == "input_yield" {
+				feedStatus = "live"
+				feedDegraded = false
+			}
+		} else if feedStatus == "" {
+			feedStatus = "live"
+		}
+
+		label := rec.appName
+		if label == "" {
+			label = rec.bundleID
+		}
+		if label == "" {
+			label = "Desktop App"
+		}
+		view := OpenKitchenSessionView{
+			SessionID:       rec.sessionID,
+			AgentID:         rec.agentID,
+			RoomID:          rec.roomID,
+			RunRef:          rec.runRef,
+			TaskID:          rec.taskID,
+			SourceKind:      "cua",
+			AppName:         rec.appName,
+			BundleID:        rec.bundleID,
+			State:           rec.state,
+			PageTitle:       label,
+			Domain:          label,
+			StepKind:        rec.stepKind,
+			StepSummary:     rec.stepSummary,
+			FrameSeq:        rec.frameSeq,
+			FrameWidth:      rec.frameWidth,
+			FrameHeight:     rec.frameHeight,
+			CanTakeOver:     rec.state == OpenKitchenStateBrowsing || rec.state == OpenKitchenStateNeedsTakeover,
+			Interactive:     rec.state == OpenKitchenStateUserTakingOver,
+			Isolated:        false,
+			VaultFillActive: vaultSuppressed,
+			FeedStatus:      feedStatus,
+			FeedDegraded:    feedDegraded,
+			UpdatedAt:       rec.updatedAt.UTC().Format(time.RFC3339),
+		}
+		if inputYieldActive {
+			view.InputYieldUntil = rec.inputYieldUntil.UTC().Format(time.RFC3339)
+		}
+		if includeFrame && !policy.Locked && !policy.AirgapPaused && !vaultSuppressed && rec.frameDataURL != "" && (minSeq == 0 || rec.frameSeq > minSeq) {
+			view.FrameDataURL = rec.frameDataURL
+		}
+		views = append(views, view)
+	}
+	slices.SortFunc(views, func(a, b OpenKitchenSessionView) int {
+		return strings.Compare(b.UpdatedAt, a.UpdatedAt)
+	})
+	return views
+}
+
+func (c *cuaPipController) ensureWatcherLocked() {
+	if c.watchRunning || c.closed {
+		return
+	}
+	c.watchRunning = true
+	c.watchDone = make(chan struct{})
+	go c.watchLoop(c.watchDone)
+}
+
+func (c *cuaPipController) watchLoop(done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(cuaPipMinFrameInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopWatch:
+			return
+		case <-c.watchWake:
+		case <-ticker.C:
+		}
+		type captureTarget struct {
+			sessionID string
+			op        *operation
+			pid       int
+			windowID  uint32
+		}
+		var targets []captureTarget
+		var watchdogChanged bool
+		c.mu.Lock()
+		now := c.now()
+		policy := c.effectivePolicyLocked()
+		anyWatching := false
+		for _, rec := range c.sessions {
+			if rec.watching && now.After(rec.watchUntil) {
+				rec.watching = false
+				rec.watchStartedAt = time.Time{}
+			}
+			if !rec.watching || c.nativePipSupportedLocked() {
+				continue
+			}
+			anyWatching = true
+			if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || (rec.op != nil && rec.op.isVaultScreenshotSuppressed()) {
+				rec.frameDataURL = ""
+				continue
+			}
+			// Alma-inspired 1200ms keyboard/mouse input yield pause.
+			if now.Before(rec.inputYieldUntil) {
+				if rec.feedStatus != "input_yield" {
+					rec.feedStatus = "input_yield"
+					rec.feedDegraded = false
+					watchdogChanged = true
+				}
+				continue
+			}
+			// 4-second frame watchdog check.
+			refTime := rec.lastFrameAt
+			if refTime.IsZero() {
+				refTime = rec.watchStartedAt
+			}
+			if !refTime.IsZero() && now.Sub(refTime) >= cuaPipWatchdogTimeout {
+				if !rec.feedDegraded || rec.feedStatus != "watchdog_timeout" {
+					rec.feedDegraded = true
+					rec.feedStatus = "watchdog_timeout"
+					rec.updatedAt = now
+					watchdogChanged = true
+				}
+			}
+			// Enforce 3 fps ceiling (>= 334ms between captures).
+			if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
+				continue
+			}
+			targets = append(targets, captureTarget{
+				sessionID: rec.sessionID,
+				op:        rec.op,
+				pid:       rec.pid,
+				windowID:  rec.windowID,
+			})
+		}
+		if !anyWatching || c.closed {
+			c.watchRunning = false
+			c.mu.Unlock()
+			return
+		}
+		captureFn := c.captureFrameFn
+		c.mu.Unlock()
+
+		if watchdogChanged && c.manager != nil && c.manager.openKitchen != nil {
+			c.manager.openKitchen.NotifyCuaPipChanged()
+		}
+
+		for _, target := range targets {
+			if c.watchCtx.Err() != nil {
+				return
+			}
+			c.captureAndPublish(c.watchCtx, target.sessionID, target.op, target.pid, target.windowID, captureFn)
+		}
+	}
+}
+
+func (c *cuaPipController) captureAndPublish(
+	ctx context.Context,
+	sessionID string,
+	op *operation,
+	pid int,
+	windowID uint32,
+	captureFn func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error),
+) {
+	if op == nil || op.isVaultScreenshotSuppressed() {
+		return
+	}
+	captureCtx, cancel := context.WithTimeout(ctx, cuaPipCaptureTimeout)
+	defer cancel()
+	if captureFn == nil {
+		captureFn = captureCuaWindowFrame
+	}
+	frame, err := captureFn(captureCtx, op, pid, windowID)
+	if err != nil || frame == nil || frame.DataURL == "" {
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	rec := c.sessions[sessionID]
+	if rec == nil || c.closed || rec.op != op || !rec.watching {
+		c.mu.Unlock()
+		return
+	}
+	policy := c.effectivePolicyLocked()
+	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || op.isVaultScreenshotSuppressed() {
+		rec.frameDataURL = ""
+		c.mu.Unlock()
+		return
+	}
+	if now.Before(rec.inputYieldUntil) {
+		c.mu.Unlock()
+		return
+	}
+	if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
+		c.mu.Unlock()
+		return
+	}
+	rec.frameSeq++
+	rec.frameDataURL = frame.DataURL
+	rec.frameWidth = frame.Width
+	rec.frameHeight = frame.Height
+	rec.lastFrameAt = now
+	rec.feedDegraded = false
+	rec.feedStatus = "live"
+	rec.updatedAt = now
+	c.mu.Unlock()
+
+	if c.manager != nil && c.manager.openKitchen != nil {
+		c.manager.openKitchen.NotifyCuaPipChanged()
+	}
+}
+
+func captureCuaWindowFrame(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error) {
+	if op == nil || windowID == 0 {
+		return nil, errors.New("no active CUA window")
+	}
+	op.cuaMu.Lock()
+	session := op.cua
+	op.cuaMu.Unlock()
+	if session == nil || session.client == nil {
+		return nil, errors.New("no active CUA client")
+	}
+	args := map[string]any{
+		"session":                    session.label,
+		"window_id":                  windowID,
+		"include_screenshot":         true,
+		"include_accessibility_tree": false,
+		"display_only":               true,
+	}
+	if pid > 0 {
+		args["pid"] = pid
+	}
+	raw, err := session.client.request(ctx, "tools/call", map[string]any{
+		"name":      "get_window_state",
+		"arguments": args,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return extractCapturedFrameFromToolResult(raw)
+}
+
+func extractCapturedFrameFromToolResult(raw json.RawMessage) (*openKitchenCapturedFrame, error) {
+	compacted := compactScreenshots(raw)
+	var reply struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type     string `json:"type"`
+			MimeType string `json:"mimeType"`
+			Data     string `json:"data"`
+		} `json:"content"`
+		Structured struct {
+			ScreenshotWidth  int `json:"screenshot_width"`
+			ScreenshotHeight int `json:"screenshot_height"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(compacted, &reply); err != nil || reply.IsError {
+		return nil, errors.New("invalid CUA frame response")
+	}
+	for _, item := range reply.Content {
+		if item.Type != "image" || strings.TrimSpace(item.Data) == "" {
+			continue
+		}
+		mime := strings.TrimSpace(item.MimeType)
+		if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
+			continue
+		}
+		return &openKitchenCapturedFrame{
+			DataURL: "data:" + mime + ";base64," + strings.TrimSpace(item.Data),
+			Width:   reply.Structured.ScreenshotWidth,
+			Height:  reply.Structured.ScreenshotHeight,
+		}, nil
+	}
+	return nil, errors.New("no image frame in CUA response")
+}
+
+func describeCuaStep(kind, appName string) string {
+	target := strings.TrimSpace(appName)
+	if target == "" {
+		target = "desktop app"
+	}
+	switch kind {
+	case "click", "double_click", "right_click":
+		return "Clicking in " + target
+	case "type_text", "set_value", "press_key", "hotkey":
+		return "Typing in " + target
+	case "scroll":
+		return "Scrolling " + target
+	case "drag":
+		return "Dragging in " + target
+	case "invoke_menu":
+		return "Using menu in " + target
+	default:
+		return "Working in " + target
+	}
+}

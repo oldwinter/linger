@@ -16,6 +16,21 @@ import QuartzCore
 // controlled app window, and drag the front header to move the whole stack.
 
 @available(macOS 14.0, *)
+struct FloatingPIPPolicy: Equatable {
+    var autoShow: Bool = true
+    var alwaysOnTop: Bool = true
+    var hideInFullscreen: Bool = false
+    var contentProtection: Bool = true
+    var locked: Bool = false
+    var privacyVeil: Bool = false
+    var privacyReason: String = ""
+    var airgapPaused: Bool = false
+    /// Top-left CoreGraphics / Electron screen-space rectangle occupied by the
+    /// companion Watch PiP window when visible.
+    var avoidRectCG: CGRect? = nil
+}
+
+@available(macOS 14.0, *)
 struct WatchedWindowMeta {
     let taskID: String
     let windowID: UInt32
@@ -168,6 +183,8 @@ final class PIPCardView: NSView {
     let effectView: NSVisualEffectView
     let titleLabel: NSTextField
     let canvasView: PIPPreviewCanvasView
+    let privacyVeilView: NSVisualEffectView
+    let privacyVeilLabel: NSTextField
     private let dimOverlayLayer = CALayer()
     private let activityGlowLayer = CALayer()
 
@@ -181,6 +198,8 @@ final class PIPCardView: NSView {
         self.effectView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frameRect.size))
         self.titleLabel = NSTextField(labelWithString: "Linger Live")
         self.canvasView = PIPPreviewCanvasView(frame: .zero)
+        self.privacyVeilView = NSVisualEffectView(frame: .zero)
+        self.privacyVeilLabel = NSTextField(wrappingLabelWithString: "Sensitive content hidden")
         super.init(frame: frameRect)
 
         wantsLayer = true
@@ -215,8 +234,26 @@ final class PIPCardView: NSView {
             }
         }
 
+        privacyVeilView.translatesAutoresizingMaskIntoConstraints = false
+        privacyVeilView.blendingMode = .withinWindow
+        privacyVeilView.material = .hudWindow
+        privacyVeilView.state = .active
+        privacyVeilView.wantsLayer = true
+        privacyVeilView.layer?.cornerRadius = 8
+        privacyVeilView.layer?.masksToBounds = true
+        privacyVeilView.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.84).cgColor
+        privacyVeilView.isHidden = true
+
+        privacyVeilLabel.translatesAutoresizingMaskIntoConstraints = false
+        privacyVeilLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        privacyVeilLabel.textColor = .labelColor
+        privacyVeilLabel.alignment = .center
+        privacyVeilLabel.maximumNumberOfLines = 3
+        privacyVeilView.addSubview(privacyVeilLabel)
+
         effectView.addSubview(titleLabel)
         effectView.addSubview(canvasView)
+        effectView.addSubview(privacyVeilView)
         addSubview(effectView)
 
         NSLayoutConstraint.activate([
@@ -234,6 +271,15 @@ final class PIPCardView: NSView {
             canvasView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 6),
             canvasView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -6),
             canvasView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor, constant: -6),
+
+            privacyVeilView.topAnchor.constraint(equalTo: canvasView.topAnchor),
+            privacyVeilView.leadingAnchor.constraint(equalTo: canvasView.leadingAnchor),
+            privacyVeilView.trailingAnchor.constraint(equalTo: canvasView.trailingAnchor),
+            privacyVeilView.bottomAnchor.constraint(equalTo: canvasView.bottomAnchor),
+
+            privacyVeilLabel.centerYAnchor.constraint(equalTo: privacyVeilView.centerYAnchor),
+            privacyVeilLabel.leadingAnchor.constraint(equalTo: privacyVeilView.leadingAnchor, constant: 14),
+            privacyVeilLabel.trailingAnchor.constraint(equalTo: privacyVeilView.trailingAnchor, constant: -14),
         ])
 
         dimOverlayLayer.backgroundColor = NSColor.black.cgColor
@@ -288,6 +334,25 @@ final class PIPCardView: NSView {
         effectView.layer?.borderColor = NSColor.white.withAlphaComponent(borderAlpha).cgColor
         dimOverlayLayer.opacity = dimOpacity
         titleLabel.textColor = (depth == 0 || hovered) ? .labelColor : .secondaryLabelColor
+    }
+
+    func applyPrivacyVeil(active: Bool, reason: String) {
+        if active {
+            canvasView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            canvasView.isHidden = true
+            switch reason {
+            case "vault_fill":
+                privacyVeilLabel.stringValue = "Credential fill in progress. Preview hidden."
+            case "locked":
+                privacyVeilLabel.stringValue = "Screen locked. Preview hidden."
+            default:
+                privacyVeilLabel.stringValue = "Sensitive content hidden for privacy."
+            }
+            privacyVeilView.isHidden = false
+        } else {
+            privacyVeilView.isHidden = true
+            canvasView.isHidden = false
+        }
     }
 
     func flashActivityPulse() {
@@ -377,6 +442,7 @@ private struct TaskCardState {
 final class FloatingPIPController: NSObject {
     private let baseCardSize = NSSize(width: 320, height: 210)
     private let edgeMargin: CGFloat = 18
+    private let externalAvoidGap: CGFloat = 14
     private let shadowHorizontalMargin: CGFloat = 10
     private let shadowBottomMargin: CGFloat = 8
     private let shadowTopMargin: CGFloat = 8
@@ -395,12 +461,25 @@ final class FloatingPIPController: NSObject {
     private var hoveredBackTaskID: String?
     private var manualSelectionUntil: CFTimeInterval = 0
     private var isVisibleOverride = true
+    private var policy = FloatingPIPPolicy()
+    private var osScreenLocked = false
     private var cornerIndex = 3 // 0: topLeft, 1: topRight, 2: bottomLeft, 3: bottomRight
     private var hasPositionedPanel = false
+    private var userDraggedPanel = false
+    private var shiftedForExternalAvoid = false
+    private var preAvoidOrigin: NSPoint?
+    private var programmaticFrameUpdate = false
+    private var lastReportedVisible: Bool?
+    private var lastReportedBoundsCG: CGRect = .zero
+    private var lastReportedCorner: Int = -1
     private var workspaceObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
+    private var panelMoveObserver: NSObjectProtocol?
 
     var onFrameRatesChanged: ((UInt32, Bool) -> Void)?
     var onStopRequested: ((UInt32, Int, String) -> Void)?
+    var onBoundsChanged: ((Bool, CGRect, Int) -> Void)?
 
     override init() {
         super.init()
@@ -411,11 +490,71 @@ final class FloatingPIPController: NSObject {
         ) { [weak self] _ in
             self?.layoutStack(animated: false)
         }
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.osScreenLocked = true
+            self.flushAllSampleBuffers()
+            self.layoutStack(animated: false)
+        }
+        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.osScreenLocked = false
+            self.layoutStack(animated: false)
+        }
     }
 
     deinit {
         if let obs = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        if let obs = screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        if let obs = panelMoveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private var isEffectivelyLocked: Bool {
+        policy.locked || osScreenLocked
+    }
+
+    private var isEffectivelySuppressed: Bool {
+        !isVisibleOverride || !policy.autoShow || isEffectivelyLocked || policy.airgapPaused
+    }
+
+    private var isPrivacyVeiled: Bool {
+        policy.privacyVeil || isEffectivelyLocked || policy.airgapPaused
+    }
+
+    private func flushAllSampleBuffers() {
+        for (_, card) in cardViews {
+            card.canvasView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
+    }
+
+    func applyPolicy(_ next: FloatingPIPPolicy) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let previous = self.policy
+            self.policy = next
+            if self.isEffectivelySuppressed || self.isPrivacyVeiled {
+                self.flushAllSampleBuffers()
+            }
+            self.applyPanelPolicyAttributes()
+            let animateShift = previous.avoidRectCG != next.avoidRectCG && self.panel?.isVisible == true
+            self.layoutStack(animated: animateShift)
         }
     }
 
@@ -436,7 +575,7 @@ final class FloatingPIPController: NSObject {
 
     func enqueueSampleBuffer(windowID: UInt32, sampleBuffer: CMSampleBuffer) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisibleOverride else { return }
+            guard let self, !self.isEffectivelySuppressed, !self.isPrivacyVeiled else { return }
             let shown = Array(self.visibleTaskOrder().prefix(self.maxVisibleCards))
             for tid in shown {
                 guard self.tasks[tid]?.activeWindowID == windowID,
@@ -665,7 +804,7 @@ final class FloatingPIPController: NSObject {
                 if let cgPoint = screenPoint {
                     self.dodgeIfOccluding(cgScreenPoint: cgPoint)
                 }
-                if self.visibleTaskOrder().first == tid && self.isVisibleOverride {
+                if self.visibleTaskOrder().first == tid && !self.isEffectivelySuppressed && !self.isPrivacyVeiled {
                     self.cardViews[tid]?.canvasView.showRipple(nx: nx, ny: ny)
                 }
                 return
@@ -699,8 +838,6 @@ final class FloatingPIPController: NSObject {
             backing: .buffered,
             defer: false
         )
-        p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
@@ -719,6 +856,34 @@ final class FloatingPIPController: NSObject {
         self.panel = p
         self.containerView = container
         self.hasPositionedPanel = false
+        self.applyPanelPolicyAttributes()
+        self.panelMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: p,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.programmaticFrameUpdate else { return }
+            self.userDraggedPanel = true
+            self.shiftedForExternalAvoid = false
+            self.preAvoidOrigin = nil
+            self.emitBoundsIfChanged(visible: p.isVisible)
+        }
+    }
+
+    private func applyPanelPolicyAttributes() {
+        guard let panel else { return }
+        panel.sharingType = policy.contentProtection ? .none : .readOnly
+        if policy.alwaysOnTop {
+            panel.level = .floating
+            var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            if !policy.hideInFullscreen {
+                behavior.insert(.fullScreenAuxiliary)
+            }
+            panel.collectionBehavior = behavior
+        } else {
+            panel.level = .normal
+            panel.collectionBehavior = [.transient, .ignoresCycle]
+        }
     }
 
     private func ensureCardView(for taskID: String) -> PIPCardView {
@@ -749,17 +914,125 @@ final class FloatingPIPController: NSObject {
 
     private func hidePanel() {
         panel?.orderOut(nil)
+        emitBoundsIfChanged(visible: false)
+    }
+
+    private func setPanelFrameProgrammatically(_ frame: NSRect, animate: Bool) {
+        guard let panel else { return }
+        programmaticFrameUpdate = true
+        panel.setFrame(frame, display: true, animate: animate)
+        programmaticFrameUpdate = false
+    }
+
+    private func appKitRect(fromCGRect cgRect: CGRect) -> NSRect? {
+        guard cgRect.width > 0, cgRect.height > 0,
+              let primaryHeight = NSScreen.screens.first?.frame.height, primaryHeight > 0 else {
+            return nil
+        }
+        return NSRect(
+            x: cgRect.origin.x,
+            y: primaryHeight - cgRect.origin.y - cgRect.height,
+            width: cgRect.width,
+            height: cgRect.height
+        )
+    }
+
+    private func cgRect(fromAppKitRect appKitRect: NSRect) -> CGRect {
+        guard let primaryHeight = NSScreen.screens.first?.frame.height, primaryHeight > 0 else {
+            return .zero
+        }
+        return CGRect(
+            x: appKitRect.origin.x.rounded(),
+            y: (primaryHeight - appKitRect.maxY).rounded(),
+            width: appKitRect.width.rounded(),
+            height: appKitRect.height.rounded()
+        )
+    }
+
+    private func emitBoundsIfChanged(visible: Bool) {
+        let currentCG: CGRect
+        if visible, let frame = panel?.frame {
+            currentCG = cgRect(fromAppKitRect: frame)
+        } else {
+            currentCG = .zero
+        }
+        if lastReportedVisible == visible
+            && lastReportedBoundsCG == currentCG
+            && lastReportedCorner == cornerIndex {
+            return
+        }
+        lastReportedVisible = visible
+        lastReportedBoundsCG = currentCG
+        lastReportedCorner = cornerIndex
+        onBoundsChanged?(visible, currentCG, cornerIndex)
+    }
+
+    private func resolveAntiOverlapFrame(desired: NSRect, screen: NSScreen?) -> NSRect {
+        guard let avoidCG = policy.avoidRectCG,
+              let avoidRect = appKitRect(fromCGRect: avoidCG) else {
+            if shiftedForExternalAvoid {
+                shiftedForExternalAvoid = false
+                if !userDraggedPanel {
+                    let restoredOrigin = preAvoidOrigin ?? frameForCorner(cornerIndex, size: desired.size, screen: screen).origin
+                    preAvoidOrigin = nil
+                    return NSRect(origin: clampedOrigin(restoredOrigin, for: desired.size, screen: screen), size: desired.size)
+                }
+                preAvoidOrigin = nil
+            }
+            return desired
+        }
+
+        let paddedAvoid = avoidRect.insetBy(dx: -externalAvoidGap, dy: -externalAvoidGap)
+        if !desired.intersects(paddedAvoid) {
+            return desired
+        }
+
+        if !shiftedForExternalAvoid {
+            preAvoidOrigin = desired.origin
+            shiftedForExternalAvoid = true
+        }
+
+        let candidates: [NSPoint] = [
+            // 1. Stack directly above the companion Watch PiP window (AppKit +Y is up).
+            NSPoint(x: desired.origin.x, y: avoidRect.maxY + externalAvoidGap),
+            // 2. Stack directly below the companion Watch PiP window.
+            NSPoint(x: desired.origin.x, y: avoidRect.minY - desired.size.height - externalAvoidGap),
+            // 3. Shift horizontally left of the companion window.
+            NSPoint(x: avoidRect.minX - desired.size.width - externalAvoidGap, y: desired.origin.y),
+            // 4. Shift horizontally right of the companion window.
+            NSPoint(x: avoidRect.maxX + externalAvoidGap, y: desired.origin.y),
+        ]
+        for origin in candidates {
+            let clamped = clampedOrigin(origin, for: desired.size, screen: screen)
+            let rect = NSRect(origin: clamped, size: desired.size)
+            if !rect.intersects(paddedAvoid) {
+                return rect
+            }
+        }
+        for candidateCorner in [2, 1, 0, 3] {
+            let rect = frameForCorner(candidateCorner, size: desired.size, screen: screen)
+            if !rect.intersects(paddedAvoid) {
+                return rect
+            }
+        }
+        return desired
     }
 
     private func layoutStack(animated: Bool) {
         guard let panel, let containerView else { return }
         let visibleIDs = visibleTaskOrder()
-        if visibleIDs.isEmpty || !isVisibleOverride {
+        if visibleIDs.isEmpty || isEffectivelySuppressed {
             hoveredBackTaskID = nil
+            if isEffectivelySuppressed {
+                flushAllSampleBuffers()
+            }
             panel.orderOut(nil)
             onFrameRatesChanged?(0, false)
+            emitBoundsIfChanged(visible: false)
             return
         }
+
+        applyPanelPolicyAttributes()
 
         let shownIDs = Array(visibleIDs.prefix(maxVisibleCards))
         let shownSet = Set(shownIDs)
@@ -768,20 +1041,22 @@ final class FloatingPIPController: NSObject {
         }
 
         let targetSize = containerSize(forShownCount: shownIDs.count)
-        let targetPanelFrame: NSRect
+        let targetScreen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let desiredPanelFrame: NSRect
         if !hasPositionedPanel {
-            targetPanelFrame = frameForCorner(cornerIndex, size: targetSize)
+            desiredPanelFrame = frameForCorner(cornerIndex, size: targetSize, screen: targetScreen)
             hasPositionedPanel = true
         } else {
             // Preserve the bottom edge of the front card as tasks stack/unstack above it.
-            let origin = clampedOrigin(panel.frame.origin, for: targetSize)
-            targetPanelFrame = NSRect(origin: origin, size: targetSize)
+            let origin = clampedOrigin(panel.frame.origin, for: targetSize, screen: targetScreen)
+            desiredPanelFrame = NSRect(origin: origin, size: targetSize)
         }
+        let targetPanelFrame = resolveAntiOverlapFrame(desired: desiredPanelFrame, screen: targetScreen)
         if abs(panel.frame.width - targetPanelFrame.width) > 0.5
             || abs(panel.frame.height - targetPanelFrame.height) > 0.5
             || abs(panel.frame.origin.x - targetPanelFrame.origin.x) > 0.5
             || abs(panel.frame.origin.y - targetPanelFrame.origin.y) > 0.5 {
-            panel.setFrame(targetPanelFrame, display: true, animate: false)
+            setPanelFrameProgrammatically(targetPanelFrame, animate: animated)
         }
 
         // Hide cards beyond maxVisibleCards or belonging to frontmost app.
@@ -827,6 +1102,7 @@ final class FloatingPIPController: NSObject {
                 let alpha: CGFloat = index == 0 ? 1.0 : (index == 1 ? 0.96 : 0.90)
                 let isHovered = (self.hoveredBackTaskID == tid)
                 card.applyStackDepth(index, hovered: isHovered)
+                card.applyPrivacyVeil(active: self.isPrivacyVeiled, reason: self.isEffectivelyLocked ? "locked" : self.policy.privacyReason)
                 if animated {
                     card.animator().frame = nextFrame
                     card.animator().alphaValue = alpha
@@ -850,15 +1126,16 @@ final class FloatingPIPController: NSObject {
         }
 
         let frontWID = tasks[shownIDs[0]]?.activeWindowID ?? 0
-        onFrameRatesChanged?(frontWID, true)
+        onFrameRatesChanged?(isPrivacyVeiled ? 0 : frontWID, !isPrivacyVeiled)
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        emitBoundsIfChanged(visible: panel.isVisible)
     }
 
-    private func clampedOrigin(_ origin: NSPoint, for size: NSSize) -> NSPoint {
-        let screen = panel?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private func clampedOrigin(_ origin: NSPoint, for size: NSSize, screen: NSScreen? = nil) -> NSPoint {
+        let resolvedScreen = screen ?? panel?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = resolvedScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let minX = visible.minX + 4
         let maxX = max(minX, visible.maxX - size.width - 4)
         let minY = visible.minY + 4
@@ -876,14 +1153,18 @@ final class FloatingPIPController: NSObject {
         let guarded = panel.frame.insetBy(dx: -24, dy: -24)
         guard guarded.contains(appKitPoint) else { return }
         // Pick the corner on the panel's current screen farthest from the click
-        // point (handles user-dragged panels without landing back on the click).
+        // point while staying clear of any external Watch PiP avoid rect.
         let targetScreen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let avoidRect = policy.avoidRectCG.flatMap { appKitRect(fromCGRect: $0)?.insetBy(dx: -externalAvoidGap, dy: -externalAvoidGap) }
         var bestCorner = 3 - cornerIndex
         var bestFrame = frameForCorner(bestCorner, size: panel.frame.size, screen: targetScreen)
         var bestDistSq: CGFloat = -1
         for candidate in 0..<4 {
             let candidateFrame = frameForCorner(candidate, size: panel.frame.size, screen: targetScreen)
             if candidateFrame.insetBy(dx: -24, dy: -24).contains(appKitPoint) {
+                continue
+            }
+            if let avoidRect, candidateFrame.intersects(avoidRect) {
                 continue
             }
             let cx = candidateFrame.midX - appKitPoint.x
@@ -896,7 +1177,12 @@ final class FloatingPIPController: NSObject {
             }
         }
         cornerIndex = bestCorner
-        panel.setFrame(bestFrame, display: true, animate: false)
+        userDraggedPanel = false
+        shiftedForExternalAvoid = false
+        preAvoidOrigin = nil
+        let finalFrame = resolveAntiOverlapFrame(desired: bestFrame, screen: targetScreen)
+        setPanelFrameProgrammatically(finalFrame, animate: false)
+        emitBoundsIfChanged(visible: panel.isVisible)
     }
 
     private func frameForCorner(_ corner: Int, size: NSSize, screen: NSScreen? = nil) -> NSRect {

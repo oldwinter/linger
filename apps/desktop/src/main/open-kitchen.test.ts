@@ -1294,4 +1294,101 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("normalizes native_cua_pip bounds and cross-platform CUA session metadata and forwards watch-pip policy PUT", async () => {
+    const calls: { method: string; path: string; body: unknown }[] = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              pack_installed: true,
+              airgap_enabled: false,
+              native_cua_pip: {
+                supported: true,
+                active: true,
+                visible: true,
+                task_count: 2,
+                corner: 3,
+                bounds: { x: 1080, y: 650, width: 340, height: 226 },
+              },
+              sessions: [
+                {
+                  session_id: "cua-watch:win-1",
+                  source_kind: "cua",
+                  app_name: "Calculator",
+                  bundle_id: "com.apple.calculator",
+                  state: "browsing",
+                  frame_seq: 4,
+                  can_take_over: true,
+                  interactive: false,
+                  isolated: false,
+                  feed_status: "input_yield",
+                  feed_degraded: false,
+                  input_yield_until: "2026-12-26T12:00:02Z",
+                  updated_at: "2026-12-26T12:00:00Z",
+                },
+              ],
+              updated_at: "2026-12-26T12:00:00Z",
+            },
+          },
+        };
+      },
+      isAirgapEnabled: () => false,
+    });
+
+    const snap = await bridge.getState();
+    expect(snap.nativeCuaPip).toEqual({
+      supported: true,
+      active: true,
+      visible: true,
+      taskCount: 2,
+      corner: 3,
+      bounds: { x: 1080, y: 650, width: 340, height: 226 },
+    });
+    expect(snap.sessions[0]).toMatchObject({
+      sessionId: "cua-watch:win-1",
+      sourceKind: "cua",
+      appName: "Calculator",
+      feedStatus: "input_yield",
+      feedDegraded: false,
+      inputYieldUntil: "2026-12-26T12:00:02Z",
+    });
+
+    const synced = await bridge.syncWatchPipPolicy({
+      autoShow: true,
+      alwaysOnTop: false,
+      hideInFullscreen: true,
+      contentProtection: true,
+      locked: true,
+      privacyVeil: true,
+      privacyReason: "locked",
+      airgapPaused: false,
+      watchPipVisible: true,
+      avoidRect: { x: 960, y: 500, width: 380, height: 250 },
+      nativePipCapable: true,
+    });
+    expect(synced).toBe(true);
+    expect(calls.at(-1)).toEqual({
+      method: "PUT",
+      path: "/open-kitchen/watch-pip/policy",
+      body: {
+        auto_show: true,
+        always_on_top: false,
+        hide_in_fullscreen: true,
+        content_protection: true,
+        locked: true,
+        privacy_veil: true,
+        privacy_reason: "locked",
+        airgap_paused: false,
+        watch_pip_visible: true,
+        avoid_rect: { x: 960, y: 500, width: 380, height: 250 },
+        native_pip_capable: true,
+      },
+    });
+  });
 });
