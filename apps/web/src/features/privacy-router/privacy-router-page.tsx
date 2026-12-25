@@ -37,7 +37,10 @@ import {
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router.messages";
+import {
+  privacyPausedBadgeStrings,
+  privacyRouterStrings as m,
+} from "./privacy-router.messages";
 import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 import {
   useComparePrivacyClassifiersMutation,
@@ -370,11 +373,13 @@ export function PrivacyRouterPage({
                   ? t(m.shieldPendingCount, {
                       count: pendingDecisionCount,
                     })
-                  : totalMasked > 0
-                    ? t(m.shieldActiveCount, {
-                        count: totalMasked,
-                      })
-                    : t(m.shieldClean)}
+                  : policyMode === "off"
+                    ? t(privacyPausedBadgeStrings.shieldPaused)
+                    : totalMasked > 0
+                      ? t(m.shieldActiveCount, {
+                          count: totalMasked,
+                        })
+                      : t(m.shieldClean)}
               </span>
             </StatusPill>
           ) : null}

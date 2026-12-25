@@ -49,10 +49,12 @@ type PaneHealth struct {
 }
 
 // PaneHealthEvaluation pairs the derived health record with whether a stale
-// OSC 7501 blocked status was cleared by dual-channel bare-shell verification.
+// OSC 7501 blocked status was cleared by dual-channel bare-shell verification
+// and the fresh screen text observed for this terminal revision (if any).
 type PaneHealthEvaluation struct {
-	Health         PaneHealth
-	ClearedBlocked bool
+	Health          PaneHealth
+	ClearedBlocked  bool
+	FreshScreenText string
 }
 
 // PaneScreenReader reads bounded screen text for Channel B without forking any
@@ -274,9 +276,14 @@ func (e *PaneHealthEvaluator) Evaluate(
 
 	e.recordEvaluation(term, health, clearedBlocked)
 
+	freshScreen := ""
+	if freshForRevision {
+		freshScreen = screenText
+	}
 	return PaneHealthEvaluation{
-		Health:         health,
-		ClearedBlocked: clearedBlocked,
+		Health:          health,
+		ClearedBlocked:  clearedBlocked,
+		FreshScreenText: freshScreen,
 	}
 }
 

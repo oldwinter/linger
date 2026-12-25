@@ -93,6 +93,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Live Web and Desktop terminal view synchronization via server-sent events.
   - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/image/{name}
+    operation_id: getHerdrCoreImage
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Authenticated content-addressed transcript image endpoint for Web and Desktop conversation viewers.
+  - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/machines
     operation_id: listHerdrCoreMachines
     domain: computer
@@ -154,6 +161,27 @@ operations:
       - hc
       - get
     server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation
+    operation_id: getHerdrCoreTerminalConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Paginated coding-assistant transcript timeline for Web and Desktop conversation viewers.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation/stream
+    operation_id: streamHerdrCoreTerminalConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Live SSE transcript stream for Web and Desktop conversation viewers.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation/subagent
+    operation_id: getHerdrCoreTerminalSubagentConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Paginated child subagent transcript drill-down for Web and Desktop conversation viewers.
   - method: POST
     path: /api/v1/computers/{computerId}/herdr-core/terminal/interrupt
     operation_id: interruptHerdrCoreTerminal

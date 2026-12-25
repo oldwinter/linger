@@ -6,6 +6,7 @@ import { clearLocalDecisionDrafts } from "@/features/helpers/decision-drafts/dec
 import { clearAllRecentDocuments } from "@/features/library/recent-documents-storage";
 import { clearLastModelsComputer } from "@/features/local-models/last-models-computer";
 import { resetMeetingPlaybackSession } from "@/features/memory/meeting-carry";
+import { clearClosedSideChatStack } from "@/features/rooms/archive-reopen-lingerx/closed-side-chat-stack";
 import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-dismissal";
 import { clearChatUxPreferences } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
 import { clearEditTargetRecoveryState } from "@/features/rooms/chat/edit-recovery-lingerx/edit-target-recovery-store";
@@ -65,6 +66,7 @@ export function clearLocalAuthenticatedStorage() {
   stopReadAloud();
   clearReadAloudRate();
   clearSidebarStreamPreferences();
+  clearClosedSideChatStack();
   clearAllVoiceCallSummaries();
   clearAllMeetingCompanionRecaps();
   clearAllWikiRefreshDismissals();

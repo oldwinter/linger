@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	toolpermission "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"golang.org/x/net/publicsuffix"
@@ -70,7 +71,7 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	executingShellRe = regexp.MustCompile(`(?i)\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b`)
+	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git(?:\.(?:exe|cmd|bat))?\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\borca(?:\.(?:exe|cmd|bat))?\b[^\n;|&]*\sworktree\b|\bgit(?:\.(?:exe|cmd|bat))?(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+(?:-[cC](?:\b|[^\s;&|])|push\b|worktree\s+(?:remove|prune|add|move|lock|unlock|repair)\b)|\bgit(?:\.(?:exe|cmd|bat))?\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bGIT_[A-Z0-9_]+=)`)
 	// Match command-specific execution and configuration options within a
 	// single shell step. These require review even without a known boundary.
 	dispatchShellRe = regexp.MustCompile(`(?i)\b(?:` +
@@ -84,7 +85,7 @@ var (
 	connectedCLIRe          = regexp.MustCompile(teamhubCLI + `(?:apps|mail|connected-apps?|connectors?)\b`)
 	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)`)
 	connectedDeleteRe       = regexp.MustCompile(teamhubCLI + `(?:gdrive|gmail|outlook)\b[^\n;|&]*\s(?:delete|remove|purge)\b`)
-	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
+	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git(?:\.(?:exe|cmd|bat))?\s+push\b[^\n;|&]*\s(?:--force(?:-(?:with-lease|if-includes))?(?:=|\b)|-f\b)|git(?:\.(?:exe|cmd|bat))?\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
 	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|defaults\s+(?:write|delete)|launchctl\s+(?:load|unload|bootout|bootstrap)|spctl\b|csrutil\b|security\s+(?:find-(?:generic|internet)-password|add-trusted-cert|delete-certificate|unlock-keychain))`)
 	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
 	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
@@ -757,6 +758,9 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
+	if class, ok := classifyStructuredGitOrWorktreeShell(cmd, unquoted, domain); ok {
+		return class
+	}
 	if matchesAny(destructiveShellRe) || matchesAny(connectedDeleteRe) {
 		return ActionClassification{
 			Surface:              "shell",
@@ -770,7 +774,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 		}
 	}
 	if loc := connectedCLIRe.FindStringIndex(unquoted); loc != nil {
-		return classifyConnectedCLI(unquoted[loc[0]:], domain)
+		return classifyConnectedCLI(cmd, unquoted[loc[0]:], domain)
 	}
 	if matchesAny(outboundSendShellRe) {
 		return ActionClassification{
@@ -792,6 +796,17 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			TargetDomain:    domain,
 			ReasonCode:      "shell_execution_review",
 			Rationale:       "Interpreters, command dispatch and repository mutations require review.",
+			DefaultDecision: DecisionAsk,
+		}
+	}
+	if isDecoratedOrPrefixedGitOrOrcaShell(cmd) {
+		return ActionClassification{
+			Surface:         "shell",
+			ActionCategory:  "shell.code_execution",
+			RiskTier:        RiskHigh,
+			TargetDomain:    domain,
+			ReasonCode:      "shell_execution_review",
+			Rationale:       "Decorated, wrapped, env-prefixed, or flag-modified git or orca commands require explicit confirmation.",
 			DefaultDecision: DecisionAsk,
 		}
 	}
@@ -818,10 +833,539 @@ func classifyShell(command, combined, domain string) ActionClassification {
 	}
 }
 
+func isSafeNonDefaultGitBranchArg(name string) bool {
+	if name == "" || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
+		return false
+	}
+	if len(name) > 255 || name == "@" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, forbiddenPrefix := range []string{"refs/", "heads/", "tags/", "remotes/", "pull/", "notes/"} {
+		if strings.HasPrefix(lower, forbiddenPrefix) {
+			return false
+		}
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
+		strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") || strings.HasSuffix(strings.ToLower(part), ".lock") {
+			return false
+		}
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\', '\'', '"', '|', ';', '&', '<', '>', '$', '`', '(', ')', '{', '}':
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitRemoteArg(remote string) bool {
+	if remote == "" || len(remote) > 128 || strings.HasPrefix(remote, "-") || strings.Contains(remote, "..") {
+		return false
+	}
+	for i := 0; i < len(remote); i++ {
+		c := remote[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitPushDeleteRefTarget(raw string) bool {
+	if strings.HasPrefix(raw, "refs/heads/") {
+		return isSafeNonDefaultGitBranchArg(strings.TrimPrefix(raw, "refs/heads/"))
+	}
+	return isSafeNonDefaultGitBranchArg(raw)
+}
+
+// isSafeOrcaWorktreeName accepts only a single-segment logical worktree name
+// (no slashes, backslashes, path prefixes, traversal, or default branch names)
+// so symlinks or path arguments can never escape managed worktree cleanup.
+func isSafeOrcaWorktreeName(name string) bool {
+	if name == "" || len(name) > 128 || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
+		return false
+	}
+	if strings.Contains(name, "..") {
+		return false
+	}
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitBranchDeleteTokens(tokens []string) bool {
+	if len(tokens) < 4 || !strings.EqualFold(tokens[0], "git") || !strings.EqualFold(tokens[1], "branch") {
+		return false
+	}
+	switch tokens[2] {
+	case "-d", "-D", "--delete":
+	default:
+		return false
+	}
+	idx := 3
+	if idx < len(tokens) && tokens[idx] == "--" {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return false
+	}
+	for _, branch := range tokens[idx:] {
+		if !isSafeNonDefaultGitBranchArg(branch) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitPushDeleteBranchTokens(tokens []string) bool {
+	if len(tokens) < 4 || !strings.EqualFold(tokens[0], "git") || !strings.EqualFold(tokens[1], "push") {
+		return false
+	}
+	switch len(tokens) {
+	case 4:
+		if !isSafeGitRemoteArg(tokens[2]) || !strings.HasPrefix(tokens[3], ":") {
+			return false
+		}
+		return isSafeGitPushDeleteRefTarget(tokens[3][1:])
+	case 5:
+		if tokens[2] == "--delete" || tokens[2] == "-d" {
+			return isSafeGitRemoteArg(tokens[3]) && isSafeGitPushDeleteRefTarget(tokens[4])
+		}
+		if tokens[3] == "--delete" || tokens[3] == "-d" {
+			return isSafeGitRemoteArg(tokens[2]) && isSafeGitPushDeleteRefTarget(tokens[4])
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
+	if len(tokens) < 4 || len(tokens) > 5 ||
+		!strings.EqualFold(tokens[0], "orca") ||
+		tokens[1] != "worktree" ||
+		tokens[2] != "rm" {
+		return false
+	}
+	var target string
+	switch len(tokens) {
+	case 4:
+		target = tokens[3]
+	case 5:
+		switch {
+		case tokens[3] == "--delete-branch":
+			target = tokens[4]
+		case tokens[4] == "--delete-branch":
+			target = tokens[3]
+		default:
+			return false
+		}
+	}
+	return isSafeOrcaWorktreeName(target)
+}
+
+func isGitGlobalFlagWithValue(tok string) bool {
+	switch tok {
+	case "-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--super-prefix", "--config-env":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeShellExecutable strips quotes, takes the basename across both '/'
+// and '\', lowercases, and strips Windows executable suffixes (.exe, .cmd, .bat).
+// It reports decorated=true whenever the token carried quotes, a path prefix,
+// or a Windows executable extension.
+func normalizeShellExecutable(raw string) (canonical string, decorated bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	unquoted := strings.NewReplacer(`'`, "", `"`, "").Replace(trimmed)
+	if unquoted != trimmed {
+		decorated = true
+	}
+	if strings.ContainsAny(unquoted, `/\`) {
+		decorated = true
+		if idx := strings.LastIndexAny(unquoted, `/\`); idx >= 0 {
+			unquoted = unquoted[idx+1:]
+		}
+	}
+	lower := strings.ToLower(unquoted)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(lower, ext) {
+			lower = strings.TrimSuffix(lower, ext)
+			decorated = true
+			break
+		}
+	}
+	return lower, decorated
+}
+
+func isGitExecutableToken(tok string) bool {
+	canonical, _ := normalizeShellExecutable(tok)
+	return canonical == "git"
+}
+
+func isShellEnvAssignmentToken(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := tok[:eq]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellCommandWrapper(canonical string) bool {
+	switch canonical {
+	case "env", "command", "sudo", "nohup", "time", "nice", "exec", "builtin",
+		"timeout", "stdbuf", "setsid", "ionice", "taskset", "caffeinate", "strace", "ltrace":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitShellStepsPreserveQuotes splits a shell command into steps on unquoted
+// separators (;, &&, ||, |, newline) while preserving quoted spans and Windows
+// backslashes inside tokens.
+func splitShellStepsPreserveQuotes(command string) [][]string {
+	var steps [][]string
+	var current []string
+	var tok strings.Builder
+	var quote byte
+	flushTok := func() {
+		if tok.Len() > 0 {
+			current = append(current, tok.String())
+			tok.Reset()
+		}
+	}
+	flushStep := func() {
+		flushTok()
+		if len(current) > 0 {
+			steps = append(steps, current)
+			current = nil
+		}
+	}
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote != 0 {
+			tok.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			tok.WriteByte(c)
+		case ' ', '\t':
+			flushTok()
+		case ';', '\n', '\r', '|':
+			flushStep()
+			if c == '|' && i+1 < len(command) && command[i+1] == '|' {
+				i++
+			}
+		case '&':
+			if i+1 < len(command) && command[i+1] == '&' {
+				flushStep()
+				i++
+			} else {
+				flushStep()
+			}
+		default:
+			tok.WriteByte(c)
+		}
+	}
+	flushStep()
+	return steps
+}
+
+// isDecoratedOrPrefixedGitOrOrcaShell reports whether any shell step invokes
+// git or orca with any prefix or decoration (leading KEY=VAL env assignment,
+// command wrapper, path separator, Windows .exe/.cmd/.bat extension, quoted
+// binary name, or non-help/version global git flag before the subcommand).
+func isDecoratedOrPrefixedGitOrOrcaShell(cmd string) bool {
+	for _, tokens := range splitShellStepsPreserveQuotes(cmd) {
+		hasEnvPrefix := false
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if isShellEnvAssignmentToken(tok) {
+				hasEnvPrefix = true
+				continue
+			}
+			exe, decorated := normalizeShellExecutable(tok)
+			if isShellCommandWrapper(exe) {
+				for j := i + 1; j < len(tokens); j++ {
+					if isShellEnvAssignmentToken(tokens[j]) {
+						continue
+					}
+					nextExe, _ := normalizeShellExecutable(tokens[j])
+					if nextExe == "git" || nextExe == "orca" {
+						return true
+					}
+				}
+				break
+			}
+			if exe == "git" || exe == "orca" {
+				if hasEnvPrefix || decorated {
+					return true
+				}
+				if exe == "git" && i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "-") {
+					isHarmlessMeta := len(tokens) == i+2 &&
+						(tokens[i+1] == "--version" || tokens[i+1] == "-v" || tokens[i+1] == "--help" || tokens[i+1] == "-h")
+					if !isHarmlessMeta {
+						return true
+					}
+				}
+				break
+			}
+			// Handle unquoted Windows paths containing spaces (e.g. C:\Program Files\Git\bin\git.exe ...).
+			if len(tok) >= 3 && ((tok[0] >= 'a' && tok[0] <= 'z') || (tok[0] >= 'A' && tok[0] <= 'Z')) && tok[1] == ':' && (tok[2] == '\\' || tok[2] == '/') {
+				for j := i + 1; j < len(tokens); j++ {
+					candExe, candDec := normalizeShellExecutable(tokens[j])
+					if (candExe == "git" || candExe == "orca") && candDec {
+						return true
+					}
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+func hasGitBranchDashD(command string) bool {
+	for _, tokens := range splitShellStepsPreserveQuotes(command) {
+		for i := 0; i < len(tokens); i++ {
+			if !isGitExecutableToken(tokens[i]) {
+				continue
+			}
+			branchIdx := -1
+			for j := i + 1; j < len(tokens); j++ {
+				tok := tokens[j]
+				if isGitGlobalFlagWithValue(tok) {
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					continue
+				}
+				if strings.EqualFold(tok, "branch") {
+					branchIdx = j
+				}
+				break
+			}
+			if branchIdx < 0 {
+				continue
+			}
+			for j := branchIdx + 1; j < len(tokens); j++ {
+				tok := tokens[j]
+				if tok == "--" {
+					break
+				}
+				if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'D') {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// classifyStructuredGitOrWorktreeShell handles single-command non-default git
+// branch deletions and single-command Orca worktree removals with strict
+// literal validation so routine cleanup lands in rememberable medium-risk
+// categories while protected branches, git worktree remove, global git flags,
+// force flags, gh pr merge, and compound commands stay high or irreversible.
+func classifyStructuredGitOrWorktreeShell(cmd, unquoted, domain string) (ActionClassification, bool) {
+	hasMeta := strings.ContainsAny(cmd, "|;&<>`$\n\r(){}\\'\"*?[")
+	if !hasMeta {
+		tokens := strings.Fields(cmd)
+		if len(tokens) >= 2 {
+			exe := strings.ToLower(tokens[0])
+			sub := strings.ToLower(tokens[1])
+			if exe == "git" && sub == "branch" {
+				if isSafeGitBranchDeleteTokens(tokens) {
+					return ActionClassification{
+						Surface:         "shell",
+						ActionCategory:  "shell.cmd.git.branch_delete",
+						RiskTier:        RiskMedium,
+						TargetDomain:    domain,
+						ReasonCode:      "git_branch_delete_review",
+						Rationale:       "Deleting a non-default local git branch requires review and can be remembered.",
+						DefaultDecision: DecisionAsk,
+					}, true
+				}
+				if hasGitBranchDashD(cmd) {
+					return ActionClassification{
+						Surface:              "shell",
+						ActionCategory:       "shell.destructive_delete",
+						RiskTier:             RiskIrreversible,
+						IrreversibleBoundary: BoundaryDestructiveDelete,
+						TargetDomain:         domain,
+						ReasonCode:           "irreversible_shell_delete",
+						Rationale:            "Force-deleting a protected or unverified git branch is permanently locked to Ask First.",
+						DefaultDecision:      DecisionAsk,
+					}, true
+				}
+				for _, tok := range tokens[2:] {
+					if tok == "-d" || tok == "--delete" || tok == "-f" || tok == "--force" {
+						return ActionClassification{
+							Surface:         "shell",
+							ActionCategory:  "shell.git_branch_protected",
+							RiskTier:        RiskHigh,
+							TargetDomain:    domain,
+							ReasonCode:      "git_protected_branch_delete",
+							Rationale:       "Deleting a protected or unverified git branch requires explicit confirmation.",
+							DefaultDecision: DecisionAsk,
+						}, true
+					}
+				}
+			}
+			if exe == "git" && sub == "push" && isSafeGitPushDeleteBranchTokens(tokens) {
+				return ActionClassification{
+					Surface:         "shell",
+					ActionCategory:  "shell.cmd.git.push_delete_branch",
+					RiskTier:        RiskMedium,
+					TargetDomain:    domain,
+					ReasonCode:      "git_push_delete_branch_review",
+					Rationale:       "Deleting a non-default remote git branch requires review and can be remembered.",
+					DefaultDecision: DecisionAsk,
+				}, true
+			}
+			if exe == "orca" && sub == "worktree" && len(tokens) >= 3 && tokens[2] == "rm" {
+				if isSafeOrcaWorktreeRmTokens(tokens) {
+					return ActionClassification{
+						Surface:         "shell",
+						ActionCategory:  "shell.cmd.orca.worktree_rm",
+						RiskTier:        RiskMedium,
+						TargetDomain:    domain,
+						ReasonCode:      "orca_worktree_rm_review",
+						Rationale:       "Removing a non-default Orca worktree requires review and can be remembered.",
+						DefaultDecision: DecisionAsk,
+					}, true
+				}
+				return ActionClassification{
+					Surface:         "shell",
+					ActionCategory:  "shell.code_execution",
+					RiskTier:        RiskHigh,
+					TargetDomain:    domain,
+					ReasonCode:      "worktree_remove_high_risk",
+					Rationale:       "Forceful, path-based, or protected Orca worktree removal requires explicit confirmation.",
+					DefaultDecision: DecisionAsk,
+				}, true
+			}
+			if exe == "gh" && sub == "pr" && len(tokens) >= 3 && strings.EqualFold(tokens[2], "merge") {
+				return ActionClassification{
+					Surface:         "shell",
+					ActionCategory:  "shell.gh_pr_merge",
+					RiskTier:        RiskHigh,
+					TargetDomain:    domain,
+					ReasonCode:      "gh_pr_merge_review",
+					Rationale:       "Merging a pull request via gh CLI requires explicit confirmation.",
+					DefaultDecision: DecisionAsk,
+				}, true
+			}
+		}
+	}
+
+	// Unsafe/quoted/chained git branch -D still triggers destructive_delete.
+	if hasGitBranchDashD(cmd) || (unquoted != cmd && hasGitBranchDashD(unquoted)) {
+		return ActionClassification{
+			Surface:              "shell",
+			ActionCategory:       "shell.destructive_delete",
+			RiskTier:             RiskIrreversible,
+			IrreversibleBoundary: BoundaryDestructiveDelete,
+			TargetDomain:         domain,
+			ReasonCode:           "irreversible_shell_delete",
+			Rationale:            "Force-deleting a protected or compound git branch is permanently locked to Ask First.",
+			DefaultDecision:      DecisionAsk,
+		}, true
+	}
+
+	// Quoted or chained gh pr merge remains high risk (never medium).
+	unquotedTokens := strings.Fields(unquoted)
+	for i := 0; i+2 < len(unquotedTokens); i++ {
+		if strings.EqualFold(unquotedTokens[i], "gh") &&
+			strings.EqualFold(unquotedTokens[i+1], "pr") &&
+			strings.EqualFold(unquotedTokens[i+2], "merge") {
+			if !destructiveShellRe.MatchString(cmd) && !destructiveShellRe.MatchString(unquoted) &&
+				!connectedDeleteRe.MatchString(cmd) && !connectedDeleteRe.MatchString(unquoted) {
+				return ActionClassification{
+					Surface:         "shell",
+					ActionCategory:  "shell.gh_pr_merge",
+					RiskTier:        RiskHigh,
+					TargetDomain:    domain,
+					ReasonCode:      "gh_pr_merge_review",
+					Rationale:       "Merging a pull request via gh CLI requires explicit confirmation.",
+					DefaultDecision: DecisionAsk,
+				}, true
+			}
+		}
+	}
+
+	return ActionClassification{}, false
+}
+
 // A shell surface must not hide the connected operation. Keep the command
 // in scope for direct verbs and multiple flags, and never infer a safe read
 // from an unknown or dynamically supplied dispatcher argument.
-func classifyConnectedCLI(command, domain string) ActionClassification {
+func classifyConnectedCLI(fullCommand, command, domain string) ActionClassification {
+	if slug, ok := parseStandaloneServerGatedGitHubAppsExecute(fullCommand); ok {
+		return ActionClassification{
+			Surface:         "connected_app",
+			ActionCategory:  "connected_app.github.server_gated",
+			RiskTier:        RiskMedium,
+			TargetDomain:    domain,
+			ReasonCode:      "teamhub_apps_execute_server_gated",
+			Rationale:       "Deferred to TeamHub Connected Apps authoritative approval policy for " + slug + ".",
+			DefaultDecision: DecisionAllow,
+		}
+	}
 	var slugs []string
 	for _, match := range connectedSlugRe.FindAllStringSubmatch(command, -1) {
 		slugs = append(slugs, match[1])
@@ -835,6 +1379,166 @@ func classifyConnectedCLI(command, domain string) ActionClassification {
 		class.DefaultDecision = DecisionAsk
 	}
 	return class
+}
+
+// parseStandaloneServerGatedGitHubAppsExecute strictly parses either a single
+// `teamhub apps execute` invocation or `cd <literal-dir> && teamhub apps execute`
+// with no pipes, redirects, subshells, expansions, or extra chained commands,
+// and exactly one server-gated GitHub tool slug whose policy is enforced
+// authoritatively by TeamHub Connected Apps.
+func parseStandaloneServerGatedGitHubAppsExecute(command string) (string, bool) {
+	steps, ok := parseSimpleAndOnlyShellSteps(command)
+	if !ok || len(steps) == 0 || len(steps) > 2 {
+		return "", false
+	}
+	var execWords []string
+	if len(steps) == 2 {
+		cdWords := steps[0]
+		if len(cdWords) != 2 || cdWords[0] != "cd" || strings.TrimSpace(cdWords[1]) == "" || strings.HasPrefix(cdWords[1], "-") {
+			return "", false
+		}
+		execWords = steps[1]
+	} else {
+		execWords = steps[0]
+	}
+	if len(execWords) < 4 {
+		return "", false
+	}
+	if execWords[0] != "teamhub" && !strings.EqualFold(execWords[0], "teamhub.exe") {
+		return "", false
+	}
+	idx := 1
+	for idx < len(execWords) && strings.HasPrefix(execWords[idx], "-") {
+		flag := strings.ToLower(execWords[idx])
+		switch {
+		case flag == "--json" || flag == "--quiet" || flag == "-q" || flag == "--no-color":
+			idx++
+		case flag == "--operation-id" || flag == "--profile":
+			if idx+1 >= len(execWords) {
+				return "", false
+			}
+			idx += 2
+		case strings.HasPrefix(flag, "--operation-id=") || strings.HasPrefix(flag, "--profile="):
+			idx++
+		default:
+			return "", false
+		}
+	}
+	if idx+2 > len(execWords) || execWords[idx] != "apps" || execWords[idx+1] != "execute" {
+		return "", false
+	}
+	args := execWords[idx+2:]
+	var matchedSlug string
+	slugCount := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		lower := strings.ToLower(arg)
+		if lower == "--precheck" || strings.HasPrefix(lower, "--precheck=") ||
+			lower == "--results-to" || strings.HasPrefix(lower, "--results-to=") ||
+			lower == "--results-to-target" || strings.HasPrefix(lower, "--results-to-target=") {
+			return "", false
+		}
+		if flagName, val, hasEq := strings.Cut(arg, "="); hasEq {
+			switch strings.ToLower(flagName) {
+			case "--toolslug", "--tool-slug", "--tool_slug", "--slug", "--action":
+				slugCount++
+				matchedSlug = strings.ToUpper(strings.TrimSpace(val))
+			}
+			continue
+		}
+		switch lower {
+		case "--toolslug", "--tool-slug", "--tool_slug", "--slug", "--action":
+			if i+1 >= len(args) {
+				return "", false
+			}
+			slugCount++
+			matchedSlug = strings.ToUpper(strings.TrimSpace(args[i+1]))
+			i++
+		}
+	}
+	if slugCount != 1 {
+		return "", false
+	}
+	switch matchedSlug {
+	case "GITHUB_COMMIT_MULTIPLE_FILES", "GITHUB_DELETE_A_REFERENCE", "GITHUB_DELETE_BRANCH":
+		return matchedSlug, true
+	default:
+		return "", false
+	}
+}
+
+func isSimpleLiteralShellWordByte(c byte) bool {
+	return c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strings.IndexByte("_./:@,+=%-", c) >= 0
+}
+
+// parseSimpleAndOnlyShellSteps splits a literal command containing at most one
+// `&&` separator and zero pipes, redirects, semicolons, `||`, subshells,
+// command substitutions, or double-quoted expansions.
+func parseSimpleAndOnlyShellSteps(command string) ([][]string, bool) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return nil, false
+	}
+	var steps [][]string
+	var current []string
+	expectCommand := false
+	for i := 0; i < len(trimmed); {
+		c := trimmed[i]
+		switch {
+		case c == ' ' || c == '\t':
+			i++
+		case c == '&' && i+1 < len(trimmed) && trimmed[i+1] == '&':
+			if len(current) == 0 {
+				return nil, false
+			}
+			steps = append(steps, current)
+			current = nil
+			expectCommand = true
+			i += 2
+		case strings.IndexByte(";|&<>`\n\r(){}", c) >= 0:
+			return nil, false
+		default:
+			var word strings.Builder
+			start := i
+			for i < len(trimmed) {
+				ch := trimmed[i]
+				switch {
+				case ch == '\'':
+					closeIdx := strings.IndexByte(trimmed[i+1:], '\'')
+					if closeIdx < 0 {
+						return nil, false
+					}
+					word.WriteString(trimmed[i+1 : i+1+closeIdx])
+					i += closeIdx + 2
+				case ch == '"':
+					closeIdx := strings.IndexByte(trimmed[i+1:], '"')
+					if closeIdx < 0 || strings.ContainsAny(trimmed[i+1:i+1+closeIdx], "$`\\!\n\r") {
+						return nil, false
+					}
+					word.WriteString(trimmed[i+1 : i+1+closeIdx])
+					i += closeIdx + 2
+				case isSimpleLiteralShellWordByte(ch):
+					word.WriteByte(ch)
+					i++
+				case ch == ' ' || ch == '\t' || (ch == '&' && i+1 < len(trimmed) && trimmed[i+1] == '&'):
+					goto doneWord
+				default:
+					return nil, false
+				}
+			}
+		doneWord:
+			if i == start {
+				return nil, false
+			}
+			current = append(current, word.String())
+			expectCommand = false
+		}
+	}
+	if expectCommand || len(current) == 0 {
+		return nil, false
+	}
+	steps = append(steps, current)
+	return steps, true
 }
 
 func collectDecodedJSONStrings(rawInput string) string {

@@ -38,6 +38,17 @@ func autonomyStreakLookup(ctx context.Context) autonomyStreakLookupFunc {
 	return lookup
 }
 
+func isSafeNonDefaultBranchDeleteAction(action confirmationAction) bool {
+	switch strings.ToUpper(strings.TrimSpace(action.ToolSlug)) {
+	case githubDeleteReferenceTool:
+		return githubDeleteReferenceIsSafeBranch(action.Arguments)
+	case githubDeleteBranchTool:
+		return githubDeleteBranchIsSafe(action.Arguments)
+	default:
+		return false
+	}
+}
+
 func (s *Service) attachConnectorAutonomy(
 	ctx context.Context,
 	connection externalsource.AgentToolConnection,
@@ -57,17 +68,18 @@ func (s *Service) attachConnectorAutonomy(
 	riskTier := "medium"
 	boundary := ""
 	category := "connected_app." + appLower + ".workspace_write"
+	exemptSafeDelete := tier == tierDirectWrite || (tier == tierWorkspaceWrite && isSafeNonDefaultBranchDeleteAction(action))
 
 	switch {
 	case strings.Contains(slugLower, "pay") || strings.Contains(slugLower, "charge") || strings.Contains(slugLower, "purchase") || strings.Contains(slugLower, "billing") || strings.Contains(slugLower, "refund") || strings.Contains(slugLower, "transfer"):
 		boundary = "payment_spend"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".payment_spend"
-	case strings.Contains(slugLower, "delete") || strings.Contains(slugLower, "remove") || strings.Contains(slugLower, "trash") || strings.Contains(slugLower, "purge") || strings.Contains(slugLower, "drop"):
+	case !exemptSafeDelete && (strings.Contains(slugLower, "delete") || strings.Contains(slugLower, "remove") || strings.Contains(slugLower, "trash") || strings.Contains(slugLower, "purge") || strings.Contains(slugLower, "drop")):
 		boundary = "destructive_delete"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".destructive_delete"
-	case card.Kind == "message" || strings.Contains(slugLower, "send") || strings.Contains(slugLower, "reply") || strings.Contains(slugLower, "post_message") || strings.Contains(slugLower, "publish") || strings.Contains(slugLower, "broadcast") || strings.Contains(slugLower, "forward") || strings.Contains(slugLower, "invite"):
+	case tier != tierDirectWrite && ((card.Kind == "message" && tier == tierConfirmStrict) || strings.Contains(slugLower, "send") || strings.Contains(slugLower, "reply") || strings.Contains(slugLower, "post_message") || strings.Contains(slugLower, "publish") || strings.Contains(slugLower, "broadcast") || strings.Contains(slugLower, "forward") || strings.Contains(slugLower, "invite")):
 		boundary = "outbound_send"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".outbound_send"

@@ -269,4 +269,148 @@ describe("PrivacyAirlockSettingsPanel", () => {
       screen.getByText(zhCN.privacyRouter.glossaryHeading),
     ).toBeInTheDocument();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows paused audit notice when policy mode is off and preserves empty notice when active (%s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const emptyAudit: SessionAuditSummary = {
+        ...sampleAudit(),
+        total_masked: 0,
+        total_rehydrated: 0,
+        entity_counts: {},
+      };
+      const expectedPausedText =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.policyDescOff
+          : "Protection paused. Content is sent as-is until you turn protection back on.";
+      const expectedEmptyText =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.shieldNoEntities
+          : "No sensitive entities masked in this session yet.";
+
+      const { rerender } = render(
+        <PrivacyAirlockSettingsPanel
+          glossary={[]}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={{ ...samplePolicy(), mode: "off" }}
+          sessionAudit={emptyAudit}
+        />,
+      );
+
+      expect(screen.getByText(expectedPausedText)).toBeVisible();
+      expect(screen.queryByText(expectedEmptyText)).toBeNull();
+
+      rerender(
+        <PrivacyAirlockSettingsPanel
+          glossary={[]}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={{ ...samplePolicy(), mode: "standard" }}
+          sessionAudit={emptyAudit}
+        />,
+      );
+
+      expect(screen.getByText(expectedEmptyText)).toBeVisible();
+      expect(screen.queryByText(expectedPausedText)).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "exposes localized accessible name and aria-pressed on hot local model semantic toggle across on, off, and disabled states (%s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const expectedLabel =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.localClassifierLabel
+          : "Hot local model semantic check";
+      const expectedOnText =
+        lang === "zh-CN" ? zhCN.privacyRouter.localClassifierOn : "On";
+      const expectedOffText =
+        lang === "zh-CN" ? zhCN.privacyRouter.localClassifierOff : "Off";
+
+      const { rerender } = render(
+        <PrivacyAirlockSettingsPanel
+          classifierStatus={sampleClassifierStatus()}
+          glossary={[]}
+          onLocalClassifierChange={vi.fn()}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={{
+            ...samplePolicy(),
+            mode: "standard",
+            local_classifier_enabled: true,
+            classifier_engine: "hot_llm",
+          }}
+          sessionAudit={sampleAudit()}
+        />,
+      );
+
+      const onToggle = screen.getByRole("button", { name: expectedLabel });
+      expect(onToggle).toHaveTextContent(expectedOnText);
+      expect(onToggle).toHaveAttribute("aria-pressed", "true");
+      expect(onToggle).toBeEnabled();
+
+      rerender(
+        <PrivacyAirlockSettingsPanel
+          classifierStatus={sampleClassifierStatus()}
+          glossary={[]}
+          onLocalClassifierChange={vi.fn()}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={{
+            ...samplePolicy(),
+            mode: "standard",
+            local_classifier_enabled: false,
+            classifier_engine: "l1_only",
+          }}
+          sessionAudit={sampleAudit()}
+        />,
+      );
+
+      const offToggle = screen.getByRole("button", { name: expectedLabel });
+      expect(offToggle).toHaveTextContent(expectedOffText);
+      expect(offToggle).toHaveAttribute("aria-pressed", "false");
+      expect(offToggle).toBeEnabled();
+
+      rerender(
+        <PrivacyAirlockSettingsPanel
+          classifierStatus={sampleClassifierStatus()}
+          glossary={[]}
+          onLocalClassifierChange={vi.fn()}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={{
+            ...samplePolicy(),
+            mode: "off",
+            local_classifier_enabled: true,
+            classifier_engine: "hot_llm",
+          }}
+          sessionAudit={sampleAudit()}
+        />,
+      );
+
+      const disabledToggle = screen.getByRole("button", {
+        name: expectedLabel,
+      });
+      expect(disabledToggle).toHaveTextContent(expectedOnText);
+      expect(disabledToggle).toHaveAttribute("aria-pressed", "true");
+      expect(disabledToggle).toBeDisabled();
+    },
+  );
 });

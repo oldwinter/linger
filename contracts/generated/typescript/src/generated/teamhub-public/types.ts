@@ -7947,6 +7947,83 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/computers/{computerId}/herdr-core/terminal/conversation": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a byte-offset paginated v2 coding-assistant transcript for one herdr-core terminal. */
+    get: operations["getHerdrCoreTerminalConversation"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/terminal/conversation/stream": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Stream incremental v2 transcript events (items, todos, queued, settings, subagents, session_changed, tick) via SSE. */
+    get: operations["streamHerdrCoreTerminalConversation"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/terminal/conversation/subagent": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a paginated child subagent transcript identified by tool_id. */
+    get: operations["getHerdrCoreTerminalSubagentConversation"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/image/{name}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+        name: string;
+      };
+      cookie?: never;
+    };
+    /** Fetch an authenticated content-addressed transcript image from the owned Local Computer. */
+    get: operations["getHerdrCoreImage"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/computers/{computerId}/herdr-core/terminal/send": {
     parameters: {
       query?: never;
@@ -24785,7 +24862,7 @@ export interface components {
       blocked_count: number;
       working_count: number;
       machines: components["schemas"]["HerdrCoreMachine"][];
-      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1). */
+      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2). */
       features?: string[];
       login_session?: components["schemas"]["HerdrCoreLoginSession"];
       pty_usage?: components["schemas"]["HerdrCorePtyUsage"];
@@ -24960,6 +25037,95 @@ export interface components {
       how: string;
       why: string;
       conversation?: components["schemas"]["HerdrCoreConversation"];
+    };
+    /**
+     * @description Coding-assistant engine backing a v2 transcript timeline.
+     * @enum {string}
+     */
+    HerdrCoreConversationAgentV2:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "omp"
+      | "agy"
+      | "opencode"
+      | "grok";
+    /** @enum {string} */
+    HerdrCoreConversationItemKind:
+      | "user"
+      | "assistant"
+      | "thinking"
+      | "tool"
+      | "notice"
+      | "teammate"
+      | "recap";
+    HerdrCoreConversationImageRef: {
+      name: string;
+      url: string;
+      /** @enum {string} */
+      mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+    };
+    HerdrCoreConversationToolCall: {
+      id: string;
+      name: string;
+      summary?: string;
+      input?: {
+        [key: string]: unknown;
+      };
+      result?: string;
+      is_error?: boolean;
+      done: boolean;
+      background?: boolean;
+      diff?: string;
+      subagent_id?: string;
+    };
+    HerdrCoreConversationItem: {
+      id: string;
+      kind: components["schemas"]["HerdrCoreConversationItemKind"];
+      time?: string;
+      text: string;
+      queued?: boolean;
+      streaming?: boolean;
+      images?: components["schemas"]["HerdrCoreConversationImageRef"][];
+      tool?: components["schemas"]["HerdrCoreConversationToolCall"];
+    };
+    HerdrCoreConversationTodo: {
+      content: string;
+      status: string;
+      active_form?: string;
+    };
+    HerdrCoreConversationQueuedMessage: {
+      id: string;
+      text: string;
+    };
+    HerdrCoreConversationSettings: {
+      model?: string;
+      effort?: string;
+      permission_mode?: string;
+      /** Format: int64 */
+      context_tokens?: number;
+      git_branch?: string;
+    };
+    HerdrCoreConversationPendingSubagent: {
+      tool_id: string;
+      role?: string;
+      running: boolean;
+    };
+    /** @description Byte-offset paginated coding-assistant transcript response across all 7 engines. */
+    HerdrCoreConversationPageResponse: {
+      supported: boolean;
+      agent?: components["schemas"]["HerdrCoreConversationAgentV2"];
+      session_id?: string;
+      /** Format: int64 */
+      start: number;
+      /** Format: int64 */
+      end: number;
+      has_more: boolean;
+      items: components["schemas"]["HerdrCoreConversationItem"][];
+      todos?: components["schemas"]["HerdrCoreConversationTodo"][];
+      queued?: components["schemas"]["HerdrCoreConversationQueuedMessage"][];
+      settings?: components["schemas"]["HerdrCoreConversationSettings"];
+      pending_subagents?: components["schemas"]["HerdrCoreConversationPendingSubagent"][];
     };
     /** @description Verify this exact live blocked prompt immediately before sending input. */
     HerdrCoreBlockedPrompt: {
@@ -44332,6 +44498,184 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["HerdrCoreTerminalReadResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getHerdrCoreTerminalConversation: {
+    parameters: {
+      query: {
+        address: string;
+        before?: number;
+        since?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated v2 transcript items, todos, queued messages, settings, and pending subagents. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreConversationPageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  streamHerdrCoreTerminalConversation: {
+    parameters: {
+      query: {
+        address: string;
+        from?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Ordered transcript server-sent events. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/event-stream": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description The connected relay or Computer does not support conversation streaming. */
+      501: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getHerdrCoreTerminalSubagentConversation: {
+    parameters: {
+      query: {
+        address: string;
+        tool_id: string;
+        before?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated child subagent transcript page. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreConversationPageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getHerdrCoreImage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+        name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Stored image bytes with nosniff and private cache headers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "image/png": string;
+          "image/jpeg": string;
+          "image/webp": string;
+          "image/gif": string;
         };
       };
       400: components["responses"]["BadRequest"];

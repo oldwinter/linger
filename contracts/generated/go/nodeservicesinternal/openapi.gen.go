@@ -817,43 +817,50 @@ func (e ExportDocumentResultMediaType) Valid() bool {
 
 // Defines values for HerdrCoreToolName.
 const (
-	Answer         HerdrCoreToolName = "answer"
-	DocGet         HerdrCoreToolName = "doc_get"
-	DocSet         HerdrCoreToolName = "doc_set"
-	Exec           HerdrCoreToolName = "exec"
-	FileEdit       HerdrCoreToolName = "file_edit"
-	FileRead       HerdrCoreToolName = "file_read"
-	FileWrite      HerdrCoreToolName = "file_write"
-	Get            HerdrCoreToolName = "get"
-	Interrupt      HerdrCoreToolName = "interrupt"
-	Keep           HerdrCoreToolName = "keep"
-	Keys           HerdrCoreToolName = "keys"
-	Kill           HerdrCoreToolName = "kill"
-	Label          HerdrCoreToolName = "label"
-	List           HerdrCoreToolName = "list"
-	Machines       HerdrCoreToolName = "machines"
-	Put            HerdrCoreToolName = "put"
-	Read           HerdrCoreToolName = "read"
-	Rm             HerdrCoreToolName = "rm"
-	Run            HerdrCoreToolName = "run"
-	Send           HerdrCoreToolName = "send"
-	SessionRepair  HerdrCoreToolName = "session_repair"
-	Status         HerdrCoreToolName = "status"
-	Templates      HerdrCoreToolName = "templates"
-	Wait           HerdrCoreToolName = "wait"
-	WorktreeCreate HerdrCoreToolName = "worktree_create"
-	WorktreeFile   HerdrCoreToolName = "worktree_file"
-	WorktreeList   HerdrCoreToolName = "worktree_list"
-	WorktreePrune  HerdrCoreToolName = "worktree_prune"
-	WorktreeRemove HerdrCoreToolName = "worktree_remove"
-	WorktreeStatus HerdrCoreToolName = "worktree_status"
-	WorktreeTree   HerdrCoreToolName = "worktree_tree"
+	Answer               HerdrCoreToolName = "answer"
+	Conversation         HerdrCoreToolName = "conversation"
+	ConversationSubagent HerdrCoreToolName = "conversation_subagent"
+	DocGet               HerdrCoreToolName = "doc_get"
+	DocSet               HerdrCoreToolName = "doc_set"
+	Exec                 HerdrCoreToolName = "exec"
+	FileEdit             HerdrCoreToolName = "file_edit"
+	FileRead             HerdrCoreToolName = "file_read"
+	FileWrite            HerdrCoreToolName = "file_write"
+	Get                  HerdrCoreToolName = "get"
+	Image                HerdrCoreToolName = "image"
+	Interrupt            HerdrCoreToolName = "interrupt"
+	Keep                 HerdrCoreToolName = "keep"
+	Keys                 HerdrCoreToolName = "keys"
+	Kill                 HerdrCoreToolName = "kill"
+	Label                HerdrCoreToolName = "label"
+	List                 HerdrCoreToolName = "list"
+	Machines             HerdrCoreToolName = "machines"
+	Put                  HerdrCoreToolName = "put"
+	Read                 HerdrCoreToolName = "read"
+	Rm                   HerdrCoreToolName = "rm"
+	Run                  HerdrCoreToolName = "run"
+	Send                 HerdrCoreToolName = "send"
+	SessionRepair        HerdrCoreToolName = "session_repair"
+	Status               HerdrCoreToolName = "status"
+	Templates            HerdrCoreToolName = "templates"
+	Wait                 HerdrCoreToolName = "wait"
+	WorktreeCreate       HerdrCoreToolName = "worktree_create"
+	WorktreeFile         HerdrCoreToolName = "worktree_file"
+	WorktreeList         HerdrCoreToolName = "worktree_list"
+	WorktreePrune        HerdrCoreToolName = "worktree_prune"
+	WorktreeRemove       HerdrCoreToolName = "worktree_remove"
+	WorktreeStatus       HerdrCoreToolName = "worktree_status"
+	WorktreeTree         HerdrCoreToolName = "worktree_tree"
 )
 
 // Valid indicates whether the value is a known member of the HerdrCoreToolName enum.
 func (e HerdrCoreToolName) Valid() bool {
 	switch e {
 	case Answer:
+		return true
+	case Conversation:
+		return true
+	case ConversationSubagent:
 		return true
 	case DocGet:
 		return true
@@ -868,6 +875,8 @@ func (e HerdrCoreToolName) Valid() bool {
 	case FileWrite:
 		return true
 	case Get:
+		return true
+	case Image:
 		return true
 	case Interrupt:
 		return true
