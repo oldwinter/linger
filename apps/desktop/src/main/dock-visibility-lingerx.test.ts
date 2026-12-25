@@ -2379,4 +2379,410 @@ describe("DockVisibilityLingerxModule", () => {
       }
     }
   });
+
+  it("[Round 5 P2] never re-hides an externally restored Dock when an earlier timed-out dock.show() settles (pure resolve, idempotent native show, or after-timeout close), while preserving late re-hide across a single poll tick", async () => {
+    vi.useFakeTimers();
+
+    // Cases 1 & 2: externalPureSettle & externalLate
+    // Close -> reopen hangs dock.show() -> close -> 3s timeout & hide ->
+    // independent external native show + sync -> old timed-out Promise settles
+    // (either pure resolve without native show, or calling native show again)
+    // -> past cooldown: zero new hide(), Dock stays visible, dockHidden=false, 0 timers.
+    for (const mode of ["pure_settle", "idempotent_native_show"] as const) {
+      let nowMs = 10_000;
+      let dockVisible = true;
+      let lastNativeShowAtMs = -Infinity;
+      let releaseHung!: () => void;
+      const mainWin = new MockWindow({ visible: false });
+
+      const dock: DockHostApi = {
+        hide: vi.fn(() => {
+          if (nowMs - lastNativeShowAtMs < 1_000) {
+            return;
+          }
+          dockVisible = false;
+        }),
+        show: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHung = () => {
+                if (mode === "idempotent_native_show") {
+                  dockVisible = true;
+                  lastNativeShowAtMs = nowMs;
+                }
+                resolve();
+              };
+            }),
+        ),
+        isVisible: () => dockVisible,
+      };
+
+      const h = createTestHost({
+        platform: "darwin",
+        dock,
+        configPatch: { hideDockOnClose: true },
+        checkTrayAvailable: async () => true,
+        isTrayAvailableSync: () => true,
+        getAllWindows: () => [mainWin],
+        isNoFocus: () => false,
+        hideCooldownMs: 1_100,
+        hideRetryDelayMs: 200,
+        trayHealthIntervalMs: 250,
+        dockShowTimeoutMs: 3_000,
+        now: () => nowMs,
+      });
+      await h.host.start();
+
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+      expect(dockVisible).toBe(false);
+
+      // Reopen triggers hung dock.show(), then user closes again before timeout.
+      nowMs += 500;
+      mainWin.visible = true;
+      const hungRestore = h.dockVisibility.restoreDock("window_show");
+      nowMs += 358;
+      mainWin.visible = false;
+      const closeHide = h.dockVisibility.handleMainWindowClosedToHide(mainWin);
+
+      // 3s timeout fires -> closeHide hides Dock.
+      nowMs += 3_000;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await hungRestore).toBe(false);
+      expect(await closeHide).toBe(true);
+      expect(dockVisible).toBe(false);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+
+      // Independent external native app.dock.show() restores Dock.
+      nowMs += 10;
+      dockVisible = true;
+      lastNativeShowAtMs = nowMs;
+
+      // Advance across external sync confirmation (2 poll ticks -> dockHidden=false, 0 timers).
+      nowMs += 550;
+      await vi.advanceTimersByTimeAsync(550);
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Later, old timed-out Promise settles -> MUST NOT hide Dock again.
+      const hidesBeforeSettle = vi.mocked(dock.hide).mock.calls.length;
+      nowMs += 1_280;
+      releaseHung();
+      await Promise.resolve();
+      await Promise.resolve();
+      nowMs += 1_600;
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      expect(vi.mocked(dock.hide).mock.calls.length).toBe(hidesBeforeSettle);
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      await h.host.stop("quit");
+    }
+
+    // Case 3: r5ExternalAfterTimeout (timeout FIRST -> close & hide ->
+    // external native show + sync -> old timed-out Promise settles).
+    {
+      let nowMs = 20_000;
+      let dockVisible = true;
+      let releaseHung!: () => void;
+      const mainWin = new MockWindow({ visible: false });
+      const dock: DockHostApi = {
+        hide: vi.fn(() => {
+          dockVisible = false;
+        }),
+        show: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHung = () => {
+                resolve();
+              };
+            }),
+        ),
+        isVisible: () => dockVisible,
+      };
+      const h = createTestHost({
+        platform: "darwin",
+        dock,
+        configPatch: { hideDockOnClose: true },
+        checkTrayAvailable: async () => true,
+        isTrayAvailableSync: () => true,
+        getAllWindows: () => [mainWin],
+        isNoFocus: () => false,
+        trayHealthIntervalMs: 250,
+        dockShowTimeoutMs: 3_000,
+        now: () => nowMs,
+      });
+      await h.host.start();
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+
+      // Reopen hangs and times out FIRST while mainWin is still open.
+      nowMs += 500;
+      mainWin.visible = true;
+      const hungRestore = h.dockVisibility.restoreDock("window_show");
+      nowMs += 3_050;
+      await vi.advanceTimersByTimeAsync(3_050);
+      expect(await hungRestore).toBe(false);
+
+      // Now user closes mainWin and hides Dock.
+      mainWin.visible = false;
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+      expect(dockVisible).toBe(false);
+
+      // External native show restores Dock and completes sync.
+      dockVisible = true;
+      nowMs += 550;
+      await vi.advanceTimersByTimeAsync(550);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Old timed-out Promise settles -> MUST NOT hide Dock.
+      const hidesBeforeSettle = vi.mocked(dock.hide).mock.calls.length;
+      nowMs += 1_280;
+      releaseHung();
+      await Promise.resolve();
+      await Promise.resolve();
+      nowMs += 1_600;
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(vi.mocked(dock.hide).mock.calls.length).toBe(hidesBeforeSettle);
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      await h.host.stop("quit");
+    }
+
+    // Case 4: r5AfterTimeout control (timeout FIRST -> close & hide ->
+    // old timed-out Promise executes native show and resolves late -> re-hides past cooldown).
+    {
+      let nowMs = 30_000;
+      let dockVisible = true;
+      let lastNativeShowAtMs = -Infinity;
+      let releaseHung!: () => void;
+      const mainWin = new MockWindow({ visible: false });
+      const dock: DockHostApi = {
+        hide: vi.fn(() => {
+          if (nowMs - lastNativeShowAtMs < 1_000) return;
+          dockVisible = false;
+        }),
+        show: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHung = () => {
+                dockVisible = true;
+                lastNativeShowAtMs = nowMs;
+                resolve();
+              };
+            }),
+        ),
+        isVisible: () => dockVisible,
+      };
+      const h = createTestHost({
+        platform: "darwin",
+        dock,
+        configPatch: { hideDockOnClose: true },
+        checkTrayAvailable: async () => true,
+        isTrayAvailableSync: () => true,
+        getAllWindows: () => [mainWin],
+        isNoFocus: () => false,
+        hideCooldownMs: 1_100,
+        hideRetryDelayMs: 200,
+        trayHealthIntervalMs: 250,
+        dockShowTimeoutMs: 3_000,
+        now: () => nowMs,
+      });
+      await h.host.start();
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+
+      mainWin.visible = true;
+      const hungRestore = h.dockVisibility.restoreDock("window_show");
+      nowMs += 3_050;
+      await vi.advanceTimersByTimeAsync(3_050);
+      expect(await hungRestore).toBe(false);
+
+      mainWin.visible = false;
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+      expect(dockVisible).toBe(false);
+
+      nowMs += 500;
+      releaseHung();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+
+      nowMs += 1_150;
+      await vi.advanceTimersByTimeAsync(1_150);
+      expect(dockVisible).toBe(false);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+      await h.host.stop("quit");
+    }
+
+    // Case 5: lateReopen control (reopening during the cooldown retry after a
+    // late module show cancels the retry and keeps Dock visible).
+    {
+      let nowMs = 40_000;
+      let dockVisible = true;
+      let lastNativeShowAtMs = -Infinity;
+      let showCalls = 0;
+      let releaseHung!: () => void;
+      const mainWin = new MockWindow({ visible: false });
+      const dock: DockHostApi = {
+        hide: vi.fn(() => {
+          if (nowMs - lastNativeShowAtMs < 1_000) return;
+          dockVisible = false;
+        }),
+        show: vi.fn(() => {
+          showCalls += 1;
+          if (showCalls === 1) {
+            return new Promise<void>((resolve) => {
+              releaseHung = () => {
+                dockVisible = true;
+                lastNativeShowAtMs = nowMs;
+                resolve();
+              };
+            });
+          }
+          dockVisible = true;
+          lastNativeShowAtMs = nowMs;
+          return Promise.resolve();
+        }),
+        isVisible: () => dockVisible,
+      };
+      const h = createTestHost({
+        platform: "darwin",
+        dock,
+        configPatch: { hideDockOnClose: true },
+        checkTrayAvailable: async () => true,
+        isTrayAvailableSync: () => true,
+        getAllWindows: () => [mainWin],
+        isNoFocus: () => false,
+        hideCooldownMs: 1_100,
+        hideRetryDelayMs: 200,
+        trayHealthIntervalMs: 250,
+        dockShowTimeoutMs: 3_000,
+        now: () => nowMs,
+      });
+      await h.host.start();
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+
+      mainWin.visible = true;
+      const hungRestore = h.dockVisibility.restoreDock("window_show");
+      mainWin.visible = false;
+      const closeHide = h.dockVisibility.handleMainWindowClosedToHide(mainWin);
+      nowMs += 3_050;
+      await vi.advanceTimersByTimeAsync(3_050);
+      expect(await hungRestore).toBe(false);
+      expect(await closeHide).toBe(true);
+
+      // Late show triggers cooldown retry; user reopens during cooldown -> cancelled.
+      nowMs += 500;
+      releaseHung();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dockVisible).toBe(true);
+
+      nowMs += 300;
+      await vi.advanceTimersByTimeAsync(300);
+      mainWin.visible = true;
+      await h.dockVisibility.restoreDock("window_show");
+      nowMs += 1_500;
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+      await h.host.stop("quit");
+    }
+
+    // Case 6: Native effect and JS Promise callback separated by ONE 250 ms
+    // health-watch tick -> must NOT mistake the lagging callback for an
+    // independent external restore; re-hides Dock cleanly past 1.1 s cooldown.
+    {
+      let nowMs = 50_000;
+      let dockVisible = true;
+      let lastNativeShowAtMs = -Infinity;
+      let resolveLaggingPromise!: () => void;
+      const mainWin = new MockWindow({ visible: false });
+      const dock: DockHostApi = {
+        hide: vi.fn(() => {
+          if (nowMs - lastNativeShowAtMs < 1_000) return;
+          dockVisible = false;
+        }),
+        show: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveLaggingPromise = resolve;
+            }),
+        ),
+        isVisible: () => dockVisible,
+      };
+      const h = createTestHost({
+        platform: "darwin",
+        dock,
+        configPatch: { hideDockOnClose: true },
+        checkTrayAvailable: async () => true,
+        isTrayAvailableSync: () => true,
+        getAllWindows: () => [mainWin],
+        isNoFocus: () => false,
+        hideCooldownMs: 1_100,
+        hideRetryDelayMs: 200,
+        trayHealthIntervalMs: 250,
+        dockShowTimeoutMs: 3_000,
+        now: () => nowMs,
+      });
+      await h.host.start();
+      expect(await h.dockVisibility.handleMainWindowClosedToHide(mainWin)).toBe(
+        true,
+      );
+
+      mainWin.visible = true;
+      const hungRestore = h.dockVisibility.restoreDock("window_show");
+      mainWin.visible = false;
+      const closeHide = h.dockVisibility.handleMainWindowClosedToHide(mainWin);
+
+      nowMs += 3_000;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await hungRestore).toBe(false);
+      expect(await closeHide).toBe(true);
+      expect(dockVisible).toBe(false);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+
+      // Module's own native dock.show() flips dockVisible=true BEFORE its JS
+      // Promise callback fires, and ONE 250 ms health-watch tick lands in between.
+      nowMs += 100;
+      dockVisible = true;
+      lastNativeShowAtMs = nowMs;
+      nowMs += 250;
+      await vi.advanceTimersByTimeAsync(250);
+
+      // Single poll tick defers confirmation (does NOT prematurely clear hide intent).
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+
+      // JS Promise callback fires right after that tick -> triggers cooldown re-hide!
+      resolveLaggingPromise();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dockVisible).toBe(true);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+
+      nowMs += 1_150;
+      await vi.advanceTimersByTimeAsync(1_150);
+      expect(dockVisible).toBe(false);
+      expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+      await h.host.stop("quit");
+    }
+  });
 });
