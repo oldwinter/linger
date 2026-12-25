@@ -1,7 +1,6 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 import {
   useCallback,
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -47,9 +46,17 @@ export interface PromptOptimizeUndoSnapshot {
   readonly documentReferences: readonly RoomComposerDocumentReference[];
   readonly mentions: readonly TeamHubActorRef[];
   readonly mentionTokens: Readonly<Record<string, string>>;
+  readonly scopeKey: string;
   readonly selectionEnd: number;
   readonly selectionStart: number;
   readonly skillReferences: readonly TeamHubMessageSkillReference[];
+}
+
+function buildPromptOptimizeScopeKey(
+  tenantId: string | undefined,
+  roomId: string | undefined,
+): string {
+  return `${tenantId ?? ""}\0${roomId ?? ""}`;
 }
 
 export interface UsePromptOptimizeInput {
@@ -103,12 +110,24 @@ export function usePromptOptimize({
   const airgap = useAirgap();
   const privacyChannel = useRoomPrivacyChannelStatus(roomId);
 
+  const scopeKey = buildPromptOptimizeScopeKey(tenantId, roomId);
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey);
   const [optimizing, setOptimizing] = useState(false);
   const [undoSnapshot, setUndoSnapshot] =
     useState<PromptOptimizeUndoSnapshot | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
+  // Synchronously drop previous room/tenant undo and in-flight UI state during
+  // render so Room A's snapshot can never surface or restore inside Room B.
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey);
+    setUndoSnapshot(null);
+    setOptimizing(false);
+    setLiveAnnouncement("");
+  }
+
   const genRef = useRef(0);
+  const scopeKeyRef = useRef(scopeKey);
   const abortRef = useRef<AbortController | null>(null);
   const sentDraftRef = useRef<string | null>(null);
   const getSelectionElementRef = useRef(getSelectionElement);
@@ -124,7 +143,9 @@ export function usePromptOptimize({
   );
   const hasDraft = draft.body.trim().length > 0;
   const activeUndoSnapshot =
-    undoSnapshot && undoSnapshot.appliedBody === draft.body
+    undoSnapshot &&
+    undoSnapshot.scopeKey === scopeKey &&
+    undoSnapshot.appliedBody === draft.body
       ? undoSnapshot
       : null;
 
@@ -138,15 +159,17 @@ export function usePromptOptimize({
     setOptimizing(false);
   }, []);
 
-  // Cancel any in-flight optimization on unmount or Room/Tenant switch.
-  useEffect(() => {
+  // Synchronously bind scopeKeyRef and invalidate/abort any in-flight work
+  // whenever (tenantId, roomId) changes or on unmount.
+  useLayoutEffect(() => {
+    scopeKeyRef.current = scopeKey;
     return () => {
       genRef.current += 1;
       sentDraftRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, [roomId, tenantId]);
+  }, [scopeKey]);
 
   const cancel = useCallback(() => {
     if (!abortRef.current && !optimizing) return;
@@ -186,7 +209,15 @@ export function usePromptOptimize({
   );
 
   const undo = useCallback(() => {
-    if (!activeUndoSnapshot || optimizing || disabled) return;
+    if (
+      !activeUndoSnapshot ||
+      activeUndoSnapshot.scopeKey !== scopeKey ||
+      activeUndoSnapshot.scopeKey !== scopeKeyRef.current ||
+      optimizing ||
+      disabled
+    ) {
+      return;
+    }
     draft.selectedMentionsRef.current = [...activeUndoSnapshot.mentions];
     draft.selectedMentionTokensRef.current = {
       ...activeUndoSnapshot.mentionTokens,
@@ -210,6 +241,7 @@ export function usePromptOptimize({
     disabled,
     draft,
     optimizing,
+    scopeKey,
     t,
   ]);
 
@@ -231,6 +263,7 @@ export function usePromptOptimize({
       return;
     }
 
+    const requestScopeKey = scopeKey;
     const activeElement =
       getSelectionElementRef.current?.() ?? draft.textareaRef.current;
     const selectionStart = activeElement?.selectionStart ?? sentDraft.length;
@@ -242,6 +275,7 @@ export function usePromptOptimize({
       documentReferences: draft.selectedDocumentsRef.current.map((ref) => ({
         ...ref,
       })),
+      scopeKey: requestScopeKey,
       skillReferences: draft.selectedSkillsRef.current.map((ref) => ({
         ...ref,
       })),
@@ -275,7 +309,9 @@ export function usePromptOptimize({
 
     void execute.then(
       (result) => {
-        if (gen !== genRef.current) return;
+        if (gen !== genRef.current || scopeKeyRef.current !== requestScopeKey) {
+          return;
+        }
         abortRef.current = null;
         sentDraftRef.current = null;
         setOptimizing(false);
@@ -312,7 +348,9 @@ export function usePromptOptimize({
         setLiveAnnouncement(t(m.statusRefined));
       },
       (error: unknown) => {
-        if (gen !== genRef.current) return;
+        if (gen !== genRef.current || scopeKeyRef.current !== requestScopeKey) {
+          return;
+        }
         abortRef.current = null;
         sentDraftRef.current = null;
         setOptimizing(false);
@@ -347,6 +385,7 @@ export function usePromptOptimize({
     roomId,
     runner,
     runtime,
+    scopeKey,
     t,
     tenantId,
   ]);

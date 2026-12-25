@@ -23,11 +23,11 @@ import (
 )
 
 const (
-	promptOptimizeMaxBodyBytes      = 128 << 10
-	promptOptimizeMaxResponseBytes  = 256 << 10
-	promptOptimizeMaxChars          = 24000
-	promptOptimizeMaxRoomIDLen      = 128
-	promptOptimizeUpstreamTimeout   = 60 * time.Second
+	promptOptimizeMaxBodyBytes     = 128 << 10
+	promptOptimizeMaxResponseBytes = 256 << 10
+	promptOptimizeMaxChars         = 24000
+	promptOptimizeMaxRoomIDLen     = 128
+	promptOptimizeUpstreamTimeout  = 60 * time.Second
 )
 
 type promptOptimizeRoomReader interface {

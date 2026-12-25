@@ -4,11 +4,12 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
@@ -34,6 +35,10 @@ import {
   type PromptOptimizeRunner,
 } from "./prompt-optimize-client";
 import { promptOptimizeMessages } from "./prompt-optimize-lingerx.messages";
+import {
+  usePromptOptimize,
+  type PromptOptimizeDraftTarget,
+} from "./use-prompt-optimize";
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -452,5 +457,184 @@ describe("Alma A3 composer prompt optimization", () => {
         expect(value).not.toMatch(pattern);
       }
     }
+  });
+
+  it("clears undoSnapshot and prevents restoring Room A text/mentions/references when switching to Room B with matching draft text on the same composer instance", async () => {
+    const sharedRefinedText =
+      "Shared refined wording present in both rooms after switch.";
+    const roomAOriginalDraft =
+      "@Reviewer /review Room A secret draft @DesignSpec.md";
+    const roomADocRefs: RoomComposerDocumentReference[] = [
+      { documentId: "doc-spec", occurrence: 0, token: "@DesignSpec.md" },
+    ];
+    const roomASkillRefs = [
+      {
+        manifestVersion: "1.0.0",
+        skillId: "skill-review",
+        target: reviewerAgent.id,
+        token: "/review",
+      },
+    ];
+
+    const bodyRef = { current: roomAOriginalDraft };
+    const selectedMentionsRef = { current: [reviewerAgent] };
+    const selectedMentionTokensRef = {
+      current: { [reviewerAgent.id]: "@Reviewer" },
+    };
+    const selectedDocumentsRef = { current: [...roomADocRefs] };
+    const selectedSkillsRef = { current: [...roomASkillRefs] };
+    const pendingCaretRef = { current: null as number | null };
+    const textareaRef = { current: null as HTMLTextAreaElement | null };
+
+    let currentBody = roomAOriginalDraft;
+    const updateBody = vi.fn((next: string) => {
+      currentBody = next;
+      bodyRef.current = next;
+    });
+
+    const makeDraft = (): PromptOptimizeDraftTarget => ({
+      body: currentBody,
+      bodyRef,
+      pendingCaretRef,
+      selectedDocumentsRef,
+      selectedMentionsRef,
+      selectedMentionTokensRef,
+      selectedSkillsRef,
+      textareaRef,
+      updateBody,
+    });
+
+    const runner: PromptOptimizeRunner = vi.fn(async () => ({
+      model: "localmodels-lib-qwen/qwen",
+      prompt: sharedRefinedText,
+    }));
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          {children}
+        </AirgapProvider>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ roomId, tenantId }: { roomId: string; tenantId: string }) =>
+        usePromptOptimize({
+          disabled: false,
+          draft: makeDraft(),
+          enabled: true,
+          roomId,
+          runner,
+          tenantId,
+        }),
+      {
+        initialProps: { roomId: "room-a", tenantId: "tenant-1" },
+        wrapper,
+      },
+    );
+
+    // 1. Refine in Room A -> undoSnapshot captured with Room A refs, canUndo becomes true.
+    await act(async () => {
+      result.current.optimize();
+      await Promise.resolve();
+    });
+    rerender({ roomId: "room-a", tenantId: "tenant-1" });
+    expect(currentBody).toBe(sharedRefinedText);
+    expect(result.current.canUndo).toBe(true);
+
+    // 2. Switch same hook instance to Room B while Room B happens to have identical draft text.
+    selectedMentionsRef.current = [];
+    selectedMentionTokensRef.current = {};
+    selectedDocumentsRef.current = [];
+    selectedSkillsRef.current = [];
+    updateBody.mockClear();
+
+    rerender({ roomId: "room-b", tenantId: "tenant-1" });
+
+    // Undo MUST synchronously be false for Room B and calling undo() must be a no-op.
+    expect(result.current.canUndo).toBe(false);
+    act(() => {
+      result.current.undo();
+    });
+    expect(updateBody).not.toHaveBeenCalled();
+    expect(currentBody).toBe(sharedRefinedText);
+    expect(selectedMentionsRef.current).toEqual([]);
+    expect(selectedDocumentsRef.current).toEqual([]);
+    expect(selectedSkillsRef.current).toEqual([]);
+
+    // 3. Switching back to Room A must NOT resurrect the cleared Room A undoSnapshot.
+    rerender({ roomId: "room-a", tenantId: "tenant-1" });
+    expect(result.current.canUndo).toBe(false);
+
+    // 4. Switching tenantId on the same roomId also clears undoSnapshot synchronously.
+    currentBody = "Tenant 1 draft text";
+    bodyRef.current = currentBody;
+    rerender({ roomId: "room-a", tenantId: "tenant-1" });
+    await act(async () => {
+      result.current.optimize();
+      await Promise.resolve();
+    });
+    rerender({ roomId: "room-a", tenantId: "tenant-1" });
+    expect(result.current.canUndo).toBe(true);
+
+    rerender({ roomId: "room-a", tenantId: "tenant-2" });
+    expect(result.current.canUndo).toBe(false);
+
+    // 5. Switching room while an optimization is in flight aborts and discards late Room A output.
+    const deferred = createDeferred<PromptOptimizeResponse>();
+    let capturedSignal: AbortSignal | undefined;
+    const slowRunner: PromptOptimizeRunner = vi.fn((_req, signal) => {
+      capturedSignal = signal;
+      return deferred.promise;
+    });
+    const inFlightBodyRef = { current: "Room A in-flight draft" };
+    const inFlightUpdateBody = vi.fn((next: string) => {
+      inFlightBodyRef.current = next;
+    });
+    const slowHook = renderHook(
+      ({ roomId }: { roomId: string }) =>
+        usePromptOptimize({
+          disabled: false,
+          draft: {
+            body: inFlightBodyRef.current,
+            bodyRef: inFlightBodyRef,
+            pendingCaretRef: { current: null },
+            selectedDocumentsRef: { current: [] },
+            selectedMentionsRef: { current: [] },
+            selectedMentionTokensRef: { current: {} },
+            selectedSkillsRef: { current: [] },
+            textareaRef: { current: null },
+            updateBody: inFlightUpdateBody,
+          },
+          enabled: true,
+          roomId,
+          runner: slowRunner,
+          tenantId: "tenant-1",
+        }),
+      {
+        initialProps: { roomId: "room-a" },
+        wrapper,
+      },
+    );
+
+    act(() => {
+      slowHook.result.current.optimize();
+    });
+    expect(slowHook.result.current.optimizing).toBe(true);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    slowHook.rerender({ roomId: "room-b" });
+    expect(slowHook.result.current.optimizing).toBe(false);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      deferred.resolve({ model: "m", prompt: "Late Room A overwrite" });
+      await Promise.resolve();
+    });
+    expect(inFlightUpdateBody).not.toHaveBeenCalled();
+    expect(slowHook.result.current.canUndo).toBe(false);
   });
 });
