@@ -5,7 +5,7 @@ import {
   Delete02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -84,6 +84,7 @@ export function StorageHistoryReclaimPanel({
   const [pendingPermanent, setPendingPermanent] =
     useState<PendingPermanentConfirm | null>(null);
   const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
+  const previewRequestSeqRef = useRef(0);
 
   if (trackedTenantId !== tenantId) {
     setTrackedTenantId(tenantId);
@@ -94,6 +95,10 @@ export function StorageHistoryReclaimPanel({
     setSelectedContextIds(new Set());
     setPendingPermanent(null);
   }
+
+  useEffect(() => {
+    previewRequestSeqRef.current += 1;
+  }, [tenantId]);
 
   const preview = overridePreview ?? summaryPreview;
   const daemonOnline =
@@ -110,11 +115,12 @@ export function StorageHistoryReclaimPanel({
   useEffect(() => {
     if (!daemonOnline || !bridgeApi || preview) return;
     let cancelled = false;
+    const reqSeq = ++previewRequestSeqRef.current;
     setLoadingPreview(true);
     void bridgeApi
       .fetchPreview(idleDays)
       .then((fetched) => {
-        if (!cancelled && fetched) {
+        if (!cancelled && reqSeq === previewRequestSeqRef.current && fetched) {
           setOverridePreview(fetched);
           setIdleDays(fetched.idleDays);
         }
@@ -123,7 +129,7 @@ export function StorageHistoryReclaimPanel({
         // Silently degrade if running against an older daemon without Tier 2 routes.
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && reqSeq === previewRequestSeqRef.current) {
           setLoadingPreview(false);
         }
       });
@@ -188,6 +194,7 @@ export function StorageHistoryReclaimPanel({
 
   async function handleChangeIdleDays(nextDays: HistoryReclaimIdleDays) {
     if (nextDays === idleDays && preview) return;
+    const reqSeq = ++previewRequestSeqRef.current;
     setIdleDays(nextDays);
     setErrorMessage(null);
     setSelectedArchivedIds(new Set());
@@ -196,18 +203,23 @@ export function StorageHistoryReclaimPanel({
     setLoadingPreview(true);
     try {
       const fetched = await bridgeApi.fetchPreview(nextDays);
+      if (reqSeq !== previewRequestSeqRef.current) return;
       if (fetched) {
         setOverridePreview(fetched);
       }
     } catch {
+      if (reqSeq !== previewRequestSeqRef.current) return;
       setErrorMessage(t(m.errorLoad));
     } finally {
-      setLoadingPreview(false);
+      if (reqSeq === previewRequestSeqRef.current) {
+        setLoadingPreview(false);
+      }
     }
   }
 
   async function handleToggleAutoHygiene() {
     if (!bridgeApi || !preview || policyBusy || actionBusy || busy) return;
+    const reqSeq = ++previewRequestSeqRef.current;
     setPolicyBusy(true);
     setErrorMessage(null);
     const nextEnabled = !preview.policy.enabled;
@@ -216,6 +228,7 @@ export function StorageHistoryReclaimPanel({
         enabled: nextEnabled,
         idleDays,
       });
+      if (reqSeq !== previewRequestSeqRef.current) return;
       if (res.preview) {
         setOverridePreview(res.preview);
       } else if (res.policy) {
@@ -226,9 +239,12 @@ export function StorageHistoryReclaimPanel({
       }
       applySummaryToCache(res.summary);
     } catch {
+      if (reqSeq !== previewRequestSeqRef.current) return;
       setErrorMessage(t(m.errorPolicy));
     } finally {
-      setPolicyBusy(false);
+      if (reqSeq === previewRequestSeqRef.current) {
+        setPolicyBusy(false);
+      }
     }
   }
 
@@ -241,6 +257,7 @@ export function StorageHistoryReclaimPanel({
     readonly clearSelectionScope?: "archived_tasks" | "context_views";
   }) {
     if (!bridgeApi || actionBusy || busy) return;
+    const reqSeq = ++previewRequestSeqRef.current;
     setActionBusy(true);
     setErrorMessage(null);
     try {
@@ -256,6 +273,7 @@ export function StorageHistoryReclaimPanel({
           ? { explicitItemIds: params.explicitItemIds }
           : {}),
       });
+      if (reqSeq !== previewRequestSeqRef.current) return;
       if (res.result) {
         setReceipt(res.result);
         if (res.result.preview) {
@@ -274,9 +292,12 @@ export function StorageHistoryReclaimPanel({
         setSelectedContextIds(new Set());
       }
     } catch {
+      if (reqSeq !== previewRequestSeqRef.current) return;
       setErrorMessage(t(m.errorAction));
     } finally {
-      setActionBusy(false);
+      if (reqSeq === previewRequestSeqRef.current) {
+        setActionBusy(false);
+      }
     }
   }
 

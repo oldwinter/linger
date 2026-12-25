@@ -1,10 +1,12 @@
 package storagemanager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +52,7 @@ func (s *Service) UpdateHistoryReclaimPolicy(req HistoryReclaimPolicyUpdateReque
 		return HistoryReclaimPolicy{}, fmt.Errorf("%w: at least one policy field must be provided", ErrInvalidRequest)
 	}
 	if req.IdleDays != nil && !IsValidHistoryReclaimIdleDays(*req.IdleDays) {
-		return HistoryReclaimPolicy{}, fmt.Errorf("%w: idle_days must be 7, 14, or 30", ErrInvalidRequest)
+		return HistoryReclaimPolicy{}, fmt.Errorf("%w: %w", ErrInvalidRequest, ErrInvalidIdleDays)
 	}
 
 	s.historyPolicyMu.Lock()
@@ -74,6 +76,13 @@ func (s *Service) UpdateHistoryReclaimPolicy(req HistoryReclaimPolicyUpdateReque
 	return policy, nil
 }
 
+type rawHistoryReclaimPolicy struct {
+	Enabled     *bool                         `json:"enabled"`
+	IdleDays    *int                          `json:"idle_days"`
+	UpdatedAtMs int64                         `json:"updated_at_ms,omitempty"`
+	LastAutoRun *HistoryReclaimAutoRunSummary `json:"last_auto_run,omitempty"`
+}
+
 func (s *Service) loadHistoryReclaimPolicyLocked(stateDir string) (HistoryReclaimPolicy, error) {
 	policy := defaultHistoryReclaimPolicy()
 	policyPath := filepath.Join(stateDir, historyReclaimPolicyFileName)
@@ -84,15 +93,32 @@ func (s *Service) loadHistoryReclaimPolicyLocked(stateDir string) (HistoryReclai
 	if err != nil {
 		return policy, err
 	}
-	var decoded HistoryReclaimPolicy
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		// Corrupted policy fails closed to disabled default rather than enabling auto-delete.
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return policy, nil
+	}
+	var decoded rawHistoryReclaimPolicy
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&decoded); err != nil {
+		// Corrupted or malformed policy fails closed to disabled default.
 		return policy, nil //nolint:nilerr // fail closed to safe disabled default on corrupt policy JSON
 	}
-	if !IsValidHistoryReclaimIdleDays(decoded.IdleDays) {
-		decoded.IdleDays = DefaultHistoryReclaimIdleDays
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		// Trailing garbage fails closed to disabled default.
+		return policy, nil
 	}
-	return decoded, nil
+	if decoded.Enabled == nil || decoded.IdleDays == nil || !IsValidHistoryReclaimIdleDays(*decoded.IdleDays) {
+		// Missing required fields or out-of-contract idle_days MUST fail closed
+		// (never coerce idle_days while preserving Enabled=true).
+		return policy, nil
+	}
+	return HistoryReclaimPolicy{
+		Enabled:     *decoded.Enabled,
+		IdleDays:    *decoded.IdleDays,
+		UpdatedAtMs: decoded.UpdatedAtMs,
+		LastAutoRun: decoded.LastAutoRun,
+	}, nil
 }
 
 func (s *Service) saveHistoryReclaimPolicyLocked(stateDir string, policy HistoryReclaimPolicy) error {
@@ -141,8 +167,8 @@ func (s *Service) RunHistoryReclaimAutoHygienePass(ctx context.Context) (*Histor
 	summary := HistoryReclaimAutoRunSummary{
 		RanAtMs:               s.deps.Now().UnixMilli(),
 		IdleDays:              policy.IdleDays,
-		ReclaimedBytes:        res.FreedBytes,
-		CleanedItems:          res.CleanedItems,
+		ReclaimedBytes:        res.FreedBytes + res.TrashedBytes + res.QuarantinedBytes,
+		CleanedItems:          res.CleanedItems + res.TrashedItems + res.QuarantinedItems,
 		SkippedDirtyWorktrees: res.SkippedDirtyWorktrees,
 		SkippedActiveItems:    res.SkippedActiveItems,
 		UnlinkedSymlinks:      res.UnlinkedSymlinks,

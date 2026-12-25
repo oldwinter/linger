@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -223,7 +225,7 @@ func TestHistoryReclaimGitWorktreeProtectionAndStaleCaches(t *testing.T) {
 		t.Fatalf("auto-hygiene policy MUST be disabled by default")
 	}
 
-	// Execute task_workspaces_stale_caches.
+	// Execute task_workspaces_stale_caches (default Mode: trash -> recoverable move).
 	res, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
 		Categories: []CleanupCategory{CategoryTaskWorkspacesStaleCaches},
 		IdleDays:   14,
@@ -234,8 +236,14 @@ func TestHistoryReclaimGitWorktreeProtectionAndStaleCaches(t *testing.T) {
 	if res.SkippedDirtyWorktrees != 5 {
 		t.Fatalf("SkippedDirtyWorktrees=%d want 5", res.SkippedDirtyWorktrees)
 	}
-	if res.FreedBytes <= 0 {
-		t.Fatalf("expected positive FreedBytes, got %d", res.FreedBytes)
+	if res.Mode != HistoryReclaimModeTrash || len(res.Results) != 1 || res.Results[0].Mode != HistoryReclaimModeTrash {
+		t.Fatalf("expected trash mode in result, got %+v", res)
+	}
+	if res.TrashedBytes+res.QuarantinedBytes <= 0 || res.TrashedItems+res.QuarantinedItems == 0 {
+		t.Fatalf("expected positive trashed/quarantined stale caches, got %+v", res)
+	}
+	if res.FreedBytes != 0 {
+		t.Fatalf("expected FreedBytes=0 in trash mode, got %d", res.FreedBytes)
 	}
 	if res.UnlinkedSymlinks != 1 || res.PrunedLinkRows != 1 || len(unlinkedTargets) != 1 {
 		t.Fatalf("expected empty workitem symlink hygiene to run: res=%+v targets=%v", res, unlinkedTargets)
@@ -767,5 +775,312 @@ func TestHistoryReclaimLiveResidentAndGenerationLockProtection(t *testing.T) {
 	}
 	if _, err := os.Lstat(parkedTask); !os.IsNotExist(err) {
 		t.Fatalf("parkedTask should have been trashed: err=%v", err)
+	}
+}
+
+func TestProbeCorruptPolicyEnabledFailsClosed(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		raw         string
+		wantEnabled bool
+		wantDays    int
+	}{
+		{name: "zero idle_days fails closed", raw: `{"enabled":true,"idle_days":0}`, wantEnabled: false, wantDays: 14},
+		{name: "missing idle_days fails closed", raw: `{"enabled":true}`, wantEnabled: false, wantDays: 14},
+		{name: "negative idle_days fails closed", raw: `{"enabled":true,"idle_days":-5}`, wantEnabled: false, wantDays: 14},
+		{name: "out of contract idle_days fails closed", raw: `{"enabled":true,"idle_days":99}`, wantEnabled: false, wantDays: 14},
+		{name: "missing enabled fails closed", raw: `{"idle_days":7}`, wantEnabled: false, wantDays: 14},
+		{name: "malformed json fails closed", raw: `{"enabled":true,`, wantEnabled: false, wantDays: 14},
+		{name: "trailing garbage fails closed", raw: `{"enabled":true,"idle_days":14} garbage`, wantEnabled: false, wantDays: 14},
+		{name: "empty file fails closed", raw: ``, wantEnabled: false, wantDays: 14},
+		{name: "valid enabled policy preserved", raw: `{"enabled":true,"idle_days":14}`, wantEnabled: true, wantDays: 14},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			policyPath := filepath.Join(stateDir, historyReclaimPolicyFileName)
+			if err := privatefs.WriteFile(policyPath, []byte(tc.raw), false); err != nil {
+				t.Fatalf("write policy: %v", err)
+			}
+			svc := NewService(Dependencies{StateDirectory: stateDir, HomeDirectory: t.TempDir()})
+			got, err := svc.HistoryReclaimPolicy()
+			if err != nil {
+				t.Fatalf("HistoryReclaimPolicy: %v", err)
+			}
+			if got.Enabled != tc.wantEnabled || got.IdleDays != tc.wantDays {
+				t.Fatalf("got %+v, want Enabled=%v IdleDays=%d", got, tc.wantEnabled, tc.wantDays)
+			}
+		})
+	}
+}
+
+func TestProbeNoUpstreamBranchFailsClosed(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	// 1. Local-only repo with multiple local branches and NO remote MUST fail closed.
+	localRepo := filepath.Join(t.TempDir(), "wt_local_only")
+	if err := os.MkdirAll(localRepo, 0o700); err != nil {
+		t.Fatalf("mkdir localRepo: %v", err)
+	}
+	runTestGit(t, localRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(localRepo, "x.txt"), []byte("unpushed local work\n"), 0o600); err != nil {
+		t.Fatalf("write x.txt: %v", err)
+	}
+	runTestGit(t, localRepo, "add", "x.txt")
+	runTestGit(t, localRepo, "commit", "-m", "local only commit")
+	runTestGit(t, localRepo, "checkout", "-b", "feature")
+	runTestGit(t, localRepo, "branch", "main2")
+
+	verdict := verifyCleanGitWorktree(context.Background(), localRepo)
+	if verdict.Clean {
+		t.Fatalf("local-only repo without remote/upstream MUST fail closed, got %+v", verdict)
+	}
+
+	// 2. Repo with remote bare origin: synced branch & detached HEAD on origin/main are clean; 1 unpushed commit fails closed.
+	_, cloneDir := createSeededGitWorktrees(t, t.TempDir())
+	syncedWT := cloneDir("wt_synced")
+	if v := verifyCleanGitWorktree(context.Background(), syncedWT); !v.Clean {
+		t.Fatalf("synced remote branch should be clean, got %+v", v)
+	}
+	detachedSynced := cloneDir("wt_detached_synced")
+	runTestGit(t, detachedSynced, "checkout", "--detach", "HEAD")
+	if v := verifyCleanGitWorktree(context.Background(), detachedSynced); !v.Clean {
+		t.Fatalf("detached HEAD reachable from origin/main should be clean, got %+v", v)
+	}
+	aheadWT := cloneDir("wt_ahead_1")
+	if err := os.WriteFile(filepath.Join(aheadWT, "ahead.txt"), []byte("ahead\n"), 0o600); err != nil {
+		t.Fatalf("write ahead.txt: %v", err)
+	}
+	runTestGit(t, aheadWT, "add", "ahead.txt")
+	runTestGit(t, aheadWT, "commit", "-m", "unpushed ahead commit")
+	if v := verifyCleanGitWorktree(context.Background(), aheadWT); v.Clean {
+		t.Fatalf("unpushed ahead commit MUST fail closed, got %+v", v)
+	}
+}
+
+func TestProbeActiveOperationStartsDuringStaleExecute(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	taskDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a", "rooms", "r1", "tasks", "workitem_x")
+	nmDir := filepath.Join(taskDir, "node_modules")
+	if err := os.MkdirAll(nmDir, 0o700); err != nil {
+		t.Fatalf("mkdir node_modules: %v", err)
+	}
+	nmFile := filepath.Join(nmDir, "pkg.js")
+	if err := os.WriteFile(nmFile, bytes.Repeat([]byte("a"), 2048), 0o600); err != nil {
+		t.Fatalf("write pkg.js: %v", err)
+	}
+	setTreeModTime(t, taskDir, oldTime)
+
+	// Call 1 (outer task check) returns nil; call 2 (right before node_modules mutation) reports active op for agent "a".
+	var opCalls atomic.Int32
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		Now:            func() time.Time { return now },
+		ActiveOperations: func() []ActiveOperation {
+			if opCalls.Add(1) >= 2 {
+				return []ActiveOperation{{OperationID: "op-mid", AgentID: "a"}}
+			}
+			return nil
+		},
+	})
+
+	res, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryTaskWorkspacesStaleCaches},
+		IdleDays:   14,
+		Mode:       HistoryReclaimModeTrash,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHistoryReclaim: %v", err)
+	}
+	if res.SkippedActiveItems < 1 {
+		t.Fatalf("expected SkippedActiveItems >= 1 when op starts mid-execute, got %+v", res)
+	}
+	if res.TrashedItems != 0 || res.QuarantinedItems != 0 || res.CleanedItems != 0 {
+		t.Fatalf("expected zero mutated items when op becomes active mid-execute, got %+v", res)
+	}
+	if _, err := os.Lstat(nmFile); err != nil {
+		t.Fatalf("workitem_x/node_modules MUST survive mid-execute active op: %v", err)
+	}
+}
+
+func TestProbeContextTouchAfterCaptureStillReclaimed(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	hash := "hash_touch_race_001"
+	viewDir := filepath.Join(stateDir, "context-views", hash)
+	nmDir := filepath.Join(viewDir, "workspace", "agent", "node_modules")
+	if err := os.MkdirAll(nmDir, 0o700); err != nil {
+		t.Fatalf("mkdir nmDir: %v", err)
+	}
+	touchedFile := filepath.Join(nmDir, "x")
+	if err := os.WriteFile(touchedFile, bytes.Repeat([]byte("z"), 2048), 0o600); err != nil {
+		t.Fatalf("write x: %v", err)
+	}
+	setTreeModTime(t, viewDir, oldTime)
+
+	// Touch context-views/<hash>/workspace/agent/node_modules/x to now on the first ActiveOperations check.
+	var opCalls atomic.Int32
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		Now:            func() time.Time { return now },
+		ActiveOperations: func() []ActiveOperation {
+			if opCalls.Add(1) == 1 {
+				_ = os.Chtimes(touchedFile, now, now)
+			}
+			return nil
+		},
+	})
+
+	res, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+		Categories:      []CleanupCategory{CategoryContextViewsReclaimable},
+		IdleDays:        14,
+		Mode:            HistoryReclaimModeTrash,
+		SelectedItemIDs: []string{"cv_cache:" + hash},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHistoryReclaim: %v", err)
+	}
+	if res.TrashedItems != 0 || res.QuarantinedItems != 0 || res.CleanedItems != 0 {
+		t.Fatalf("freshly touched node_modules MUST NOT be reclaimed, got %+v", res)
+	}
+	if res.SkippedActiveItems < 1 {
+		t.Fatalf("expected SkippedActiveItems >= 1 for freshly touched context cache, got %+v", res)
+	}
+	if _, err := os.Lstat(touchedFile); err != nil {
+		t.Fatalf("touchedFile must remain intact: %v", err)
+	}
+}
+
+func TestProbeStaleCachesTrashModeMustRecover(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	taskDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_x")
+	nmDir := filepath.Join(taskDir, "node_modules")
+	if err := os.MkdirAll(nmDir, 0o700); err != nil {
+		t.Fatalf("mkdir node_modules: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nmDir, "dep.js"), bytes.Repeat([]byte("b"), 4096), 0o600); err != nil {
+		t.Fatalf("write dep.js: %v", err)
+	}
+	setTreeModTime(t, taskDir, oldTime)
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		Now:            func() time.Time { return now },
+	})
+
+	res, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryTaskWorkspacesStaleCaches},
+		IdleDays:   14,
+		Mode:       HistoryReclaimModeTrash,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHistoryReclaim trash: %v", err)
+	}
+	if len(res.Results) != 1 || res.Results[0].Mode != HistoryReclaimModeTrash {
+		t.Fatalf("expected Results[0].Mode=trash, got %+v", res.Results)
+	}
+	if res.TrashedItems+res.QuarantinedItems < 1 || res.TrashedBytes+res.QuarantinedBytes < 4096 {
+		t.Fatalf("expected trashed/quarantined item & bytes, got %+v", res)
+	}
+	if res.FreedBytes != 0 || res.CleanedItems != 0 {
+		t.Fatalf("Trash mode must NOT report permanent CleanedItems/FreedBytes, got %+v", res)
+	}
+	if _, err := os.Lstat(nmDir); !os.IsNotExist(err) {
+		t.Fatalf("source node_modules should have been moved out of taskDir, err=%v", err)
+	}
+
+	// Confirm the moved node_modules actually exists recoverably in Trash or soft quarantine.
+	foundRecoverable := false
+	for _, root := range []string{
+		filepath.Join(homeDir, ".Trash"),
+		filepath.Join(homeDir, ".local", "share", "Trash", "files"),
+		filepath.Join(stateDir, storageQuarantineDirName),
+	} {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && d.Name() == "dep.js" {
+				foundRecoverable = true
+			}
+			return nil
+		})
+	}
+	if !foundRecoverable {
+		t.Fatalf("expected moved node_modules/dep.js to exist recoverably in Trash or storage-quarantine")
+	}
+}
+
+func TestProbeExplicitZeroIdleDaysRejected(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	svc := NewService(Dependencies{StateDirectory: stateDir, HomeDirectory: t.TempDir()})
+
+	// Go service boundary MUST reject explicit 0 or negative IdleDays.
+	for _, badDays := range []int{0, -1, 5, 99} {
+		if _, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+			Categories: []CleanupCategory{CategoryTaskWorkspacesArchived},
+			IdleDays:   badDays,
+		}); !errors.Is(err, ErrInvalidIdleDays) {
+			t.Fatalf("ExecuteHistoryReclaim(IdleDays=%d) err=%v, want ErrInvalidIdleDays", badDays, err)
+		}
+		if _, err := svc.PreviewHistoryReclaim(context.Background(), badDays); !errors.Is(err, ErrInvalidIdleDays) {
+			t.Fatalf("PreviewHistoryReclaim(IdleDays=%d) err=%v, want ErrInvalidIdleDays", badDays, err)
+		}
+	}
+
+	// HTTP boundary: explicit idle_days=0 -> 400 invalid_idle_days; omitted idle_days -> 200 default 14.
+	handler := svc.HTTPHandler()
+
+	recZeroExec := httptest.NewRecorder()
+	handler.ServeHTTP(recZeroExec, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/storage/history-reclaim/execute",
+		strings.NewReader(`{"categories":["task_workspaces_archived"],"idle_days":0}`),
+	))
+	if recZeroExec.Code != http.StatusBadRequest || !strings.Contains(recZeroExec.Body.String(), "invalid_idle_days") {
+		t.Fatalf("POST execute idle_days=0 -> status=%d body=%s", recZeroExec.Code, recZeroExec.Body.String())
+	}
+
+	recOmittedExec := httptest.NewRecorder()
+	handler.ServeHTTP(recOmittedExec, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/storage/history-reclaim/execute",
+		strings.NewReader(`{"categories":["task_workspaces_archived"]}`),
+	))
+	if recOmittedExec.Code != http.StatusOK {
+		t.Fatalf("POST execute omitted idle_days -> status=%d body=%s", recOmittedExec.Code, recOmittedExec.Body.String())
+	}
+
+	recZeroPreview := httptest.NewRecorder()
+	handler.ServeHTTP(recZeroPreview, httptest.NewRequest(http.MethodGet, "/v1/storage/history-reclaim/preview?idle_days=0", nil))
+	if recZeroPreview.Code != http.StatusBadRequest || !strings.Contains(recZeroPreview.Body.String(), "invalid_idle_days") {
+		t.Fatalf("GET preview?idle_days=0 -> status=%d body=%s", recZeroPreview.Code, recZeroPreview.Body.String())
+	}
+
+	recOmittedPreview := httptest.NewRecorder()
+	handler.ServeHTTP(recOmittedPreview, httptest.NewRequest(http.MethodGet, "/v1/storage/history-reclaim/preview", nil))
+	if recOmittedPreview.Code != http.StatusOK {
+		t.Fatalf("GET preview omitted idle_days -> status=%d body=%s", recOmittedPreview.Code, recOmittedPreview.Body.String())
 	}
 }

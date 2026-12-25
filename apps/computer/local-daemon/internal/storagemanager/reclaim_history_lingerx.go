@@ -184,15 +184,12 @@ func (s *Service) PreviewHistoryReclaim(ctx context.Context, idleDays int) (Hist
 	if stateDir == "" {
 		return HistoryReclaimPreview{}, ErrStateDirectoryMissing
 	}
+	if !IsValidHistoryReclaimIdleDays(idleDays) {
+		return HistoryReclaimPreview{}, fmt.Errorf("%w: %w", ErrInvalidRequest, ErrInvalidIdleDays)
+	}
 	policy, err := s.HistoryReclaimPolicy()
 	if err != nil {
 		return HistoryReclaimPreview{}, err
-	}
-	if idleDays == 0 {
-		idleDays = policy.IdleDays
-	}
-	if !IsValidHistoryReclaimIdleDays(idleDays) {
-		return HistoryReclaimPreview{}, fmt.Errorf("%w: idle_days must be 7, 14, or 30", ErrInvalidRequest)
 	}
 	return s.previewHistoryReclaimLocked(ctx, filepath.Clean(stateDir), idleDays, policy)
 }
@@ -853,16 +850,14 @@ func (s *Service) ExecuteHistoryReclaim(ctx context.Context, req HistoryReclaimE
 		}
 	}
 
+	if !IsValidHistoryReclaimIdleDays(req.IdleDays) {
+		return HistoryReclaimExecuteResult{}, fmt.Errorf("%w: %w", ErrInvalidRequest, ErrInvalidIdleDays)
+	}
+	idleDays := req.IdleDays
+
 	policy, err := s.HistoryReclaimPolicy()
 	if err != nil {
 		return HistoryReclaimExecuteResult{}, err
-	}
-	idleDays := req.IdleDays
-	if idleDays == 0 {
-		idleDays = policy.IdleDays
-	}
-	if !IsValidHistoryReclaimIdleDays(idleDays) {
-		return HistoryReclaimExecuteResult{}, fmt.Errorf("%w: idle_days must be 7, 14, or 30", ErrInvalidRequest)
 	}
 
 	mode := req.Mode
@@ -911,7 +906,7 @@ func (s *Service) ExecuteHistoryReclaim(ctx context.Context, req HistoryReclaimE
 		var catRes HistoryReclaimCategoryResult
 		switch cat {
 		case CategoryTaskWorkspacesStaleCaches:
-			catRes = s.executeTaskWorkspacesStaleCaches(ctx, cleanState, threshold)
+			catRes = s.executeTaskWorkspacesStaleCaches(ctx, cleanState, threshold, mode)
 		case CategoryTaskWorkspacesArchived:
 			catRes = s.executeTaskWorkspacesArchived(ctx, cleanState, threshold, mode, selectedSet)
 		case CategoryContextViewsReclaimable:
@@ -974,10 +969,11 @@ func (s *Service) executeTaskWorkspacesStaleCaches(
 	ctx context.Context,
 	stateDir string,
 	threshold time.Duration,
+	mode HistoryReclaimMode,
 ) HistoryReclaimCategoryResult {
 	res := HistoryReclaimCategoryResult{
 		Category: CategoryTaskWorkspacesStaleCaches,
-		Mode:     HistoryReclaimModePermanent,
+		Mode:     mode,
 	}
 	stateRoot, err := openStateRoot(stateDir)
 	if err != nil {
@@ -1010,7 +1006,7 @@ func (s *Service) executeTaskWorkspacesStaleCaches(
 		if !strings.HasPrefix(entry.taskName, workitemDirPrefix) {
 			return true
 		}
-		// Revalidate active operations, live residents, locks, and grace window immediately before mutating.
+		// Initial active & idle check before descending.
 		active := s.historyActiveSnapshot()
 		taskRoot, taskExists, taskUnsafe, taskOpenErr := openRealSubroot(tasksRoot, entry.taskName)
 		if taskUnsafe || !taskExists || taskRoot == nil {
@@ -1040,6 +1036,46 @@ func (s *Service) executeTaskWorkspacesStaleCaches(
 
 		// (a) Strictly empty workitem_* directory.
 		if empty {
+			// Fresh per-target TOCTOU recheck immediately before mutating.
+			freshActive := s.historyActiveSnapshot()
+			if directoryHasAnyActiveLock(entry.fullPath) || freshActive.matchesTask(entry.fullPath, entry.taskName, entry.agentKey) {
+				res.SkippedActiveItems++
+				res.SkippedItems++
+				return true
+			}
+			recheckRoot, reExists, reUnsafe, reErr := openRealSubroot(tasksRoot, entry.taskName)
+			if reUnsafe || reErr != nil || !reExists || recheckRoot == nil {
+				return true
+			}
+			reSub := scanRootTreeSafe(ctx, recheckRoot, treeScanOptions{Budget: budget})
+			stillEmpty := isDirectoryTreeStrictlyEmpty(recheckRoot, 8)
+			_ = recheckRoot.Close()
+			if !stillEmpty || reSub.Truncated || reSub.Incomplete {
+				res.SkippedItems++
+				return true
+			}
+			if now.Sub(reSub.ModTime) < threshold || isWithinGraceWindow(now, reSub.ModTime, s.deps.TransientGraceWindow) {
+				res.SkippedActiveItems++
+				res.SkippedItems++
+				return true
+			}
+
+			if mode == HistoryReclaimModeTrash {
+				outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, entry.fullPath, now)
+				if trashErr != nil {
+					res.SkippedItems++
+					res.Errors = append(res.Errors, trashErr.Error())
+					return true
+				}
+				if outcome.Location == TrashLocationSoftQuarantine {
+					res.QuarantinedItems++
+				} else {
+					res.TrashedItems++
+				}
+				s.unlinkSharedTaskLinksAfterRemoval(ctx, entry.fullPath, &res)
+				return true
+			}
+
 			removed, skippedNonEmpty, rmErr := removeEmptyTreeAtomic(tasksRoot, entry.taskName, 8)
 			if rmErr != nil {
 				res.SkippedItems++
@@ -1062,7 +1098,7 @@ func (s *Service) executeTaskWorkspacesStaleCaches(
 		if !t2Exists || t2Unsafe || taskRoot2 == nil {
 			return true
 		}
-		cleanTaskStaleSubdirs(ctx, taskRoot2, entry.fullPath, 0, budget, &res)
+		s.cleanTaskStaleSubdirs(ctx, taskRoot2, stateDir, entry, entry.fullPath, 0, mode, now, threshold, budget, &res)
 		_ = taskRoot2.Close()
 		// Preserve the idle task directory's pre-cleanup mtime so cleaning
 		// caches inside an idle task does not reset its historical idle age.
@@ -1073,11 +1109,16 @@ func (s *Service) executeTaskWorkspacesStaleCaches(
 	return res
 }
 
-func cleanTaskStaleSubdirs(
+func (s *Service) cleanTaskStaleSubdirs(
 	ctx context.Context,
 	dirRoot *os.Root,
+	stateDir string,
+	taskEntry taskWorkspacesVisitEntry,
 	dirFullPath string,
 	depth int,
+	mode HistoryReclaimMode,
+	now time.Time,
+	threshold time.Duration,
 	budget *scanBudget,
 	res *HistoryReclaimCategoryResult,
 ) {
@@ -1128,7 +1169,11 @@ func cleanTaskStaleSubdirs(
 
 		// (b) Verified clean wt* git worktree at depth 0.
 		if depth == 0 && strings.HasPrefix(name, worktreeSubdirPrefix) {
-			if directoryHasAnyActiveLock(childFull) {
+			// Fresh per-target active/lock check immediately before mutating.
+			freshActive := s.historyActiveSnapshot()
+			if freshActive.matchesTask(taskEntry.fullPath, taskEntry.taskName, taskEntry.agentKey) ||
+				directoryHasAnyActiveLock(taskEntry.fullPath) ||
+				directoryHasAnyActiveLock(childFull) {
 				res.SkippedActiveItems++
 				res.SkippedItems++
 				continue
@@ -1139,12 +1184,34 @@ func cleanTaskStaleSubdirs(
 				res.SkippedItems++
 				continue
 			}
-			if sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget}); sub.Truncated || sub.Incomplete {
+			sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
+			if sub.Truncated || sub.Incomplete {
 				res.SkippedDirtyWorktrees++
 				res.SkippedItems++
 				continue
 			}
+			if now.Sub(sub.ModTime) < threshold || isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) {
+				res.SkippedActiveItems++
+				res.SkippedItems++
+				continue
+			}
 			_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			if mode == HistoryReclaimModeTrash {
+				outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, childFull, now)
+				if trashErr != nil {
+					res.SkippedItems++
+					res.Errors = append(res.Errors, trashErr.Error())
+					continue
+				}
+				if outcome.Location == TrashLocationSoftQuarantine {
+					res.QuarantinedItems++
+					res.QuarantinedBytes += sub.Bytes
+				} else {
+					res.TrashedItems++
+					res.TrashedBytes += sub.Bytes
+				}
+				continue
+			}
 			_, subSkipped, subFreed, subErrs := removeSubtreeRootCounted(dirRoot, name)
 			res.FreedBytes += subFreed
 			res.SkippedItems += subSkipped
@@ -1157,12 +1224,42 @@ func cleanTaskStaleSubdirs(
 
 		// (c) Exact rebuildable dependency/build cache dir.
 		if _, isCache := rebuildableCacheDirNames[name]; isCache {
-			if directoryHasAnyActiveLock(childFull) {
+			// Fresh per-target active/lock/mtime check immediately before mutating.
+			freshActive := s.historyActiveSnapshot()
+			if freshActive.matchesTask(taskEntry.fullPath, taskEntry.taskName, taskEntry.agentKey) ||
+				directoryHasAnyActiveLock(taskEntry.fullPath) ||
+				directoryHasAnyActiveLock(childFull) {
+				res.SkippedActiveItems++
+				res.SkippedItems++
+				continue
+			}
+			sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
+			if sub.Truncated || sub.Incomplete {
+				res.SkippedItems++
+				continue
+			}
+			if now.Sub(sub.ModTime) < threshold || isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) {
 				res.SkippedActiveItems++
 				res.SkippedItems++
 				continue
 			}
 			_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			if mode == HistoryReclaimModeTrash {
+				outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, childFull, now)
+				if trashErr != nil {
+					res.SkippedItems++
+					res.Errors = append(res.Errors, trashErr.Error())
+					continue
+				}
+				if outcome.Location == TrashLocationSoftQuarantine {
+					res.QuarantinedItems++
+					res.QuarantinedBytes += sub.Bytes
+				} else {
+					res.TrashedItems++
+					res.TrashedBytes += sub.Bytes
+				}
+				continue
+			}
 			_, subSkipped, subFreed, subErrs := removeSubtreeRootCounted(dirRoot, name)
 			res.FreedBytes += subFreed
 			res.SkippedItems += subSkipped
@@ -1177,7 +1274,7 @@ func cleanTaskStaleSubdirs(
 		if unsafeLink || !exists || childRoot == nil {
 			continue
 		}
-		cleanTaskStaleSubdirs(ctx, childRoot, childFull, depth+1, budget, res)
+		s.cleanTaskStaleSubdirs(ctx, childRoot, stateDir, taskEntry, childFull, depth+1, mode, now, threshold, budget, res)
 		_ = childRoot.Close()
 	}
 }
@@ -1255,11 +1352,13 @@ func (s *Service) executeTaskWorkspacesArchived(
 				return
 			}
 
+			// Query fresh active state BEFORE scanning live mtime so any
+			// concurrent op or file write happening right before mutation is caught.
+			active := s.historyActiveSnapshot()
 			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
 			dirtyWt := countDirtyWorktreesInTask(ctx, taskRoot, taskFullPath)
 			_ = taskRoot.Close()
 
-			active := s.historyActiveSnapshot()
 			if sub.Truncated || sub.Incomplete {
 				res.SkippedItems++
 				return
@@ -1274,6 +1373,12 @@ func (s *Service) executeTaskWorkspacesArchived(
 			}
 			if dirtyWt > 0 {
 				res.SkippedDirtyWorktrees += dirtyWt
+				res.SkippedItems++
+				return
+			}
+			// Final fresh active/lock recheck immediately before mutating.
+			if finalActive := s.historyActiveSnapshot(); finalActive.matchesTask(taskFullPath, taskName, agentKey) || directoryHasAnyActiveLock(taskFullPath) {
+				res.SkippedActiveItems++
 				res.SkippedItems++
 				return
 			}
@@ -1366,27 +1471,6 @@ func (s *Service) executeContextViewsReclaimable(
 	}
 	slices.Sort(sortedIDs)
 
-	// Pre-capture each targeted context-view's pre-mutation mtime so mutating
-	// one target (e.g. cv_cache:<hash>) does not bump the parent directory mtime
-	// and falsely block a sibling target (e.g. cv_legacy:<hash>) in the same batch.
-	preModTimeByHash := make(map[string]time.Time)
-	for _, itemID := range sortedIDs {
-		h := extractContextViewHashFromItemID(itemID)
-		if h == "" {
-			continue
-		}
-		if _, seen := preModTimeByHash[h]; seen {
-			continue
-		}
-		if vRoot, vExists, vUnsafe, vErr := openRealSubroot(cvRoot, h); vErr == nil && vExists && !vUnsafe && vRoot != nil {
-			scan := scanRootTreeSafe(ctx, vRoot, treeScanOptions{Budget: budget})
-			_ = vRoot.Close()
-			if !scan.Truncated && !scan.Incomplete {
-				preModTimeByHash[h] = scan.ModTime
-			}
-		}
-	}
-
 	for _, itemID := range sortedIDs {
 		isExplicit := allIDs[itemID]
 		switch {
@@ -1396,7 +1480,7 @@ func (s *Service) executeContextViewsReclaimable(
 				res.SkippedItems++
 				continue
 			}
-			s.reclaimContextViewProjectionCaches(ctx, cvRoot, stateDir, cvDisplayPath, hashName, snapshotsByHash[hashName], preModTimeByHash[hashName], now, threshold, mode, budget, &res)
+			s.reclaimContextViewProjectionCaches(ctx, cvRoot, stateDir, cvDisplayPath, hashName, snapshotsByHash[hashName], now, threshold, mode, budget, &res)
 
 		case strings.HasPrefix(itemID, contextViewLegacyIDPrefix):
 			hashName := strings.TrimPrefix(itemID, contextViewLegacyIDPrefix)
@@ -1416,7 +1500,7 @@ func (s *Service) executeContextViewsReclaimable(
 				res.SkippedItems++
 				continue
 			}
-			s.reclaimContextViewLegacyPlayground(ctx, cvRoot, stateDir, cvDisplayPath, hashName, snap, preModTimeByHash[hashName], now, threshold, mode, budget, &res)
+			s.reclaimContextViewLegacyPlayground(ctx, cvRoot, stateDir, cvDisplayPath, hashName, snap, now, threshold, mode, budget, &res)
 
 		case strings.HasPrefix(itemID, contextViewExplicitIDPrefix):
 			// .previous-context and orphaned-projection-* NEVER run unless explicitly requested.
@@ -1424,64 +1508,26 @@ func (s *Service) executeContextViewsReclaimable(
 				res.SkippedItems++
 				continue
 			}
-			s.reclaimContextViewExplicitArtifact(ctx, cvRoot, stateDir, cvDisplayPath, strings.TrimPrefix(itemID, contextViewExplicitIDPrefix), snapshotsByHash, preModTimeByHash, now, threshold, mode, budget, &res)
+			s.reclaimContextViewExplicitArtifact(ctx, cvRoot, stateDir, cvDisplayPath, strings.TrimPrefix(itemID, contextViewExplicitIDPrefix), snapshotsByHash, now, threshold, mode, budget, &res)
 		}
 	}
 
 	return res
 }
 
-func extractContextViewHashFromItemID(itemID string) string {
-	switch {
-	case strings.HasPrefix(itemID, contextViewCacheIDPrefix):
-		h := strings.TrimPrefix(itemID, contextViewCacheIDPrefix)
-		if isSinglePathSegment(h) {
-			return h
-		}
-	case strings.HasPrefix(itemID, contextViewLegacyIDPrefix):
-		h := strings.TrimPrefix(itemID, contextViewLegacyIDPrefix)
-		if isSinglePathSegment(h) {
-			return h
-		}
-	case strings.HasPrefix(itemID, contextViewExplicitIDPrefix):
-		spec := strings.TrimPrefix(itemID, contextViewExplicitIDPrefix)
-		parts := strings.Split(spec, "/")
-		if len(parts) > 0 && isSinglePathSegment(parts[0]) {
-			return parts[0]
-		}
-	}
-	return ""
-}
-
-func (s *Service) checkContextViewSafeToMutate(
-	ctx context.Context,
+func (s *Service) openSafeContextViewRoot(
 	cvRoot *os.Root,
 	cvDisplayPath string,
 	hashName string,
 	snap AgentContextSnapshot,
-	preModTime time.Time,
-	now time.Time,
-	threshold time.Duration,
-	budget *scanBudget,
 ) (*os.Root, bool) {
 	viewRoot, vExists, vUnsafe, vErr := openRealSubroot(cvRoot, hashName)
 	if vUnsafe || vErr != nil || !vExists || viewRoot == nil {
 		return nil, false
 	}
-	effectiveModTime := preModTime
-	if effectiveModTime.IsZero() {
-		viewScan := scanRootTreeSafe(ctx, viewRoot, treeScanOptions{Budget: budget})
-		if viewScan.Truncated || viewScan.Incomplete {
-			_ = viewRoot.Close()
-			return nil, false
-		}
-		effectiveModTime = viewScan.ModTime
-	}
 	viewFullPath := filepath.Join(cvDisplayPath, hashName)
 	active := s.historyActiveSnapshot()
-	if now.Sub(effectiveModTime) < threshold ||
-		isWithinGraceWindow(now, effectiveModTime, s.deps.TransientGraceWindow) ||
-		directoryHasAnyActiveLock(viewFullPath) ||
+	if directoryHasAnyActiveLock(viewFullPath) ||
 		active.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) {
 		_ = viewRoot.Close()
 		return nil, false
@@ -1496,14 +1542,13 @@ func (s *Service) reclaimContextViewProjectionCaches(
 	cvDisplayPath string,
 	hashName string,
 	snap AgentContextSnapshot,
-	preModTime time.Time,
 	now time.Time,
 	threshold time.Duration,
 	mode HistoryReclaimMode,
 	budget *scanBudget,
 	res *HistoryReclaimCategoryResult,
 ) {
-	viewRoot, safe := s.checkContextViewSafeToMutate(ctx, cvRoot, cvDisplayPath, hashName, snap, preModTime, now, threshold, budget)
+	viewRoot, safe := s.openSafeContextViewRoot(cvRoot, cvDisplayPath, hashName, snap)
 	if !safe {
 		res.SkippedActiveItems++
 		res.SkippedItems++
@@ -1511,18 +1556,47 @@ func (s *Service) reclaimContextViewProjectionCaches(
 	}
 	defer func() { _ = viewRoot.Close() }()
 
+	viewFullPath := filepath.Join(cvDisplayPath, hashName)
+	var origViewModTime time.Time
+	if vInfo, err := viewRoot.Stat("."); err == nil {
+		origViewModTime = vInfo.ModTime()
+	}
+
 	wsRoot, wsExists, wsUnsafe, _ := openRealSubroot(viewRoot, reclaimableCacheParentDefault)
 	if wsUnsafe || !wsExists || wsRoot == nil {
 		return
 	}
 	defer func() { _ = wsRoot.Close() }()
 
-	wsFullPath := filepath.Join(cvDisplayPath, hashName, reclaimableCacheParentDefault)
+	wsFullPath := filepath.Join(viewFullPath, reclaimableCacheParentDefault)
+	var origWSModTime time.Time
+	if wsInfo, err := wsRoot.Stat("."); err == nil {
+		origWSModTime = wsInfo.ModTime()
+	}
+
 	actedAny := false
 	usedQuarantine := false
 	for _, subpath := range contextProjectionCacheSubpaths {
-		targetBytes, removedOrMoved, trashLoc, errs := s.reclaimNestedRealSubdir(ctx, wsRoot, wsFullPath, stateDir, subpath, mode, now, budget)
+		targetBytes, removedOrMoved, skippedActive, trashLoc, errs := s.reclaimNestedRealSubdir(
+			ctx,
+			wsRoot,
+			wsFullPath,
+			viewFullPath,
+			hashName,
+			snap,
+			stateDir,
+			subpath,
+			mode,
+			now,
+			threshold,
+			budget,
+		)
 		res.Errors = append(res.Errors, errs...)
+		if skippedActive {
+			res.SkippedActiveItems++
+			res.SkippedItems++
+			continue
+		}
 		if !removedOrMoved {
 			continue
 		}
@@ -1537,19 +1611,21 @@ func (s *Service) reclaimContextViewProjectionCaches(
 			res.TrashedBytes += targetBytes
 		}
 	}
-	if actedAny && !preModTime.IsZero() {
-		// Restore directory mtimes touched by our own cache removal so sibling
-		// legacy items retain their true historical idle age.
-		for _, restorePath := range []string{
-			filepath.Join(wsFullPath, ".agents"),
-			filepath.Join(wsFullPath, "agent"),
-			wsFullPath,
-			filepath.Join(cvDisplayPath, hashName),
-		} {
-			_ = os.Chtimes(restorePath, preModTime, preModTime)
-		}
-	}
 	if actedAny {
+		// Restore only parent dir mtimes bumped by our own removal so sibling
+		// legacy items retain their true historical idle age.
+		if !origWSModTime.IsZero() {
+			for _, restorePath := range []string{
+				filepath.Join(wsFullPath, ".agents"),
+				filepath.Join(wsFullPath, "agent"),
+				wsFullPath,
+			} {
+				_ = os.Chtimes(restorePath, origWSModTime, origWSModTime)
+			}
+		}
+		if !origViewModTime.IsZero() {
+			_ = os.Chtimes(viewFullPath, origViewModTime, origViewModTime)
+		}
 		switch {
 		case mode == HistoryReclaimModePermanent:
 			res.CleanedItems++
@@ -1568,20 +1644,25 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 	cvDisplayPath string,
 	hashName string,
 	snap AgentContextSnapshot,
-	preModTime time.Time,
 	now time.Time,
 	threshold time.Duration,
 	mode HistoryReclaimMode,
 	budget *scanBudget,
 	res *HistoryReclaimCategoryResult,
 ) {
-	viewRoot, safe := s.checkContextViewSafeToMutate(ctx, cvRoot, cvDisplayPath, hashName, snap, preModTime, now, threshold, budget)
+	viewRoot, safe := s.openSafeContextViewRoot(cvRoot, cvDisplayPath, hashName, snap)
 	if !safe {
 		res.SkippedActiveItems++
 		res.SkippedItems++
 		return
 	}
 	defer func() { _ = viewRoot.Close() }()
+
+	viewFullPath := filepath.Join(cvDisplayPath, hashName)
+	var origViewModTime time.Time
+	if vInfo, err := viewRoot.Stat("."); err == nil {
+		origViewModTime = vInfo.ModTime()
+	}
 
 	wsRoot, wsExists, wsUnsafe, _ := openRealSubroot(viewRoot, reclaimableCacheParentDefault)
 	if wsUnsafe || !wsExists || wsRoot == nil {
@@ -1595,6 +1676,11 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 	}
 	defer func() { _ = pgRoot.Close() }()
 
+	var origPGModTime time.Time
+	if pgInfo, err := pgRoot.Stat("."); err == nil {
+		origPGModTime = pgInfo.ModTime()
+	}
+
 	f, err := pgRoot.Open(".")
 	if err != nil {
 		res.Errors = append(res.Errors, err.Error())
@@ -1607,7 +1693,7 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 		return
 	}
 
-	pgFullPath := filepath.Join(cvDisplayPath, hashName, reclaimableCacheParentDefault, "playground")
+	pgFullPath := filepath.Join(viewFullPath, reclaimableCacheParentDefault, "playground")
 	acted := false
 	usedQuarantine := false
 	for _, entry := range entries {
@@ -1616,11 +1702,24 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 		if !isSinglePathSegment(name) || isProtectedName(name) || name == previousContextDirName || strings.HasPrefix(name, orphanedProjectionDirPrefix) {
 			continue
 		}
+		childFull := filepath.Join(pgFullPath, name)
+
+		// Fresh per-target active, lock, and live mtime check right before mutating.
+		freshActive := s.historyActiveSnapshot()
+		if freshActive.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) ||
+			directoryHasAnyActiveLock(viewFullPath) ||
+			directoryHasAnyActiveLock(childFull) {
+			res.SkippedActiveItems++
+			res.SkippedItems++
+			continue
+		}
+
 		info, lErr := pgRoot.Lstat(name)
 		if lErr != nil || isSymlinkOrReparse(info) {
 			continue
 		}
 		var childBytes int64
+		var childModTime time.Time
 		if info.IsDir() {
 			sub := scanChildTreeSafe(ctx, pgRoot, name, treeScanOptions{Budget: budget})
 			if sub.Truncated || sub.Incomplete {
@@ -1628,13 +1727,19 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 				continue
 			}
 			childBytes = sub.Bytes
+			childModTime = sub.ModTime
 		} else if info.Mode().IsRegular() {
 			childBytes = info.Size()
+			childModTime = info.ModTime()
 		} else {
 			continue
 		}
+		if now.Sub(childModTime) < threshold || isWithinGraceWindow(now, childModTime, s.deps.TransientGraceWindow) {
+			res.SkippedActiveItems++
+			res.SkippedItems++
+			continue
+		}
 
-		childFull := filepath.Join(pgFullPath, name)
 		if mode == HistoryReclaimModeTrash {
 			if info.IsDir() {
 				_ = makeRealSubtreeWritableRoot(pgRoot, name)
@@ -1677,14 +1782,12 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 	}
 
 	if acted {
-		if !preModTime.IsZero() {
-			for _, restorePath := range []string{
-				pgFullPath,
-				filepath.Join(cvDisplayPath, hashName, reclaimableCacheParentDefault),
-				filepath.Join(cvDisplayPath, hashName),
-			} {
-				_ = os.Chtimes(restorePath, preModTime, preModTime)
-			}
+		if !origPGModTime.IsZero() {
+			_ = os.Chtimes(pgFullPath, origPGModTime, origPGModTime)
+		}
+		if !origViewModTime.IsZero() {
+			_ = os.Chtimes(filepath.Join(viewFullPath, reclaimableCacheParentDefault), origViewModTime, origViewModTime)
+			_ = os.Chtimes(viewFullPath, origViewModTime, origViewModTime)
 		}
 		switch {
 		case mode == HistoryReclaimModePermanent:
@@ -1704,7 +1807,6 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 	cvDisplayPath string,
 	spec string,
 	snapshotsByHash map[string]AgentContextSnapshot,
-	preModTimeByHash map[string]time.Time,
 	now time.Time,
 	threshold time.Duration,
 	mode HistoryReclaimMode,
@@ -1717,7 +1819,8 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 		return
 	}
 	hashName := parts[0]
-	viewRoot, safe := s.checkContextViewSafeToMutate(ctx, cvRoot, cvDisplayPath, hashName, snapshotsByHash[hashName], preModTimeByHash[hashName], now, threshold, budget)
+	snap := snapshotsByHash[hashName]
+	viewRoot, safe := s.openSafeContextViewRoot(cvRoot, cvDisplayPath, hashName, snap)
 	if !safe {
 		res.SkippedActiveItems++
 		res.SkippedItems++
@@ -1725,6 +1828,7 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 	}
 	defer func() { _ = viewRoot.Close() }()
 
+	viewFullPath := filepath.Join(cvDisplayPath, hashName)
 	var parentRoot *os.Root
 	var closeParent func()
 	var targetName string
@@ -1747,19 +1851,29 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 			_ = wsRoot.Close()
 		}
 		targetName = previousContextDirName
-		targetFullPath = filepath.Join(cvDisplayPath, hashName, reclaimableCacheParentDefault, "playground", previousContextDirName)
+		targetFullPath = filepath.Join(viewFullPath, reclaimableCacheParentDefault, "playground", previousContextDirName)
 
 	case len(parts) == 2 && isSinglePathSegment(parts[1]) && strings.HasPrefix(parts[1], orphanedProjectionDirPrefix):
 		parentRoot = viewRoot
 		closeParent = func() {}
 		targetName = parts[1]
-		targetFullPath = filepath.Join(cvDisplayPath, hashName, parts[1])
+		targetFullPath = filepath.Join(viewFullPath, parts[1])
 
 	default:
 		res.SkippedItems++
 		return
 	}
 	defer closeParent()
+
+	// Fresh per-target active, lock, and live mtime check right before mutating.
+	freshActive := s.historyActiveSnapshot()
+	if freshActive.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) ||
+		directoryHasAnyActiveLock(viewFullPath) ||
+		directoryHasAnyActiveLock(targetFullPath) {
+		res.SkippedActiveItems++
+		res.SkippedItems++
+		return
+	}
 
 	info, lErr := parentRoot.Lstat(targetName)
 	if lErr != nil || isSymlinkOrReparse(info) || !info.IsDir() {
@@ -1768,6 +1882,11 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 	}
 	sub := scanChildTreeSafe(ctx, parentRoot, targetName, treeScanOptions{Budget: budget})
 	if sub.Truncated || sub.Incomplete {
+		res.SkippedItems++
+		return
+	}
+	if now.Sub(sub.ModTime) < threshold || isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) {
+		res.SkippedActiveItems++
 		res.SkippedItems++
 		return
 	}
@@ -1803,14 +1922,18 @@ func (s *Service) reclaimNestedRealSubdir(
 	ctx context.Context,
 	baseRoot *os.Root,
 	baseFullPath string,
+	viewFullPath string,
+	hashName string,
+	snap AgentContextSnapshot,
 	stateDir string,
 	subpath []string,
 	mode HistoryReclaimMode,
 	now time.Time,
+	threshold time.Duration,
 	budget *scanBudget,
-) (int64, bool, TrashLocation, []string) {
+) (int64, bool, bool, TrashLocation, []string) {
 	if len(subpath) == 0 {
-		return 0, false, "", nil
+		return 0, false, false, "", nil
 	}
 	opened := make([]*os.Root, 0, len(subpath))
 	defer func() {
@@ -1825,7 +1948,7 @@ func (s *Service) reclaimNestedRealSubdir(
 		seg := subpath[i]
 		next, exists, unsafeLink, err := openRealSubroot(cur, seg)
 		if unsafeLink || err != nil || !exists || next == nil {
-			return 0, false, "", nil
+			return 0, false, false, "", nil
 		}
 		opened = append(opened, next)
 		cur = next
@@ -1835,14 +1958,28 @@ func (s *Service) reclaimNestedRealSubdir(
 	leaf := subpath[len(subpath)-1]
 	info, lErr := cur.Lstat(leaf)
 	if errors.Is(lErr, fs.ErrNotExist) {
-		return 0, false, "", nil
+		return 0, false, false, "", nil
 	}
 	if lErr != nil || isSymlinkOrReparse(info) || !info.IsDir() {
-		return 0, false, "", nil
+		return 0, false, false, "", nil
 	}
+	targetFull := filepath.Join(append(fullParts, leaf)...)
+
+	// Fresh per-target active, lock, and live subtree mtime check right before
+	// mutating (never rely on a stale pre-scan whole-view mtime).
+	freshActive := s.historyActiveSnapshot()
+	if freshActive.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) ||
+		directoryHasAnyActiveLock(viewFullPath) ||
+		directoryHasAnyActiveLock(targetFull) {
+		return 0, false, true, "", nil
+	}
+
 	sub := scanChildTreeSafe(ctx, cur, leaf, treeScanOptions{Budget: budget})
 	if sub.Truncated || sub.Incomplete {
-		return 0, false, "", []string{fmt.Sprintf("skipped %s because scan was incomplete", strings.Join(subpath, "/"))}
+		return 0, false, false, "", []string{fmt.Sprintf("skipped %s because scan was incomplete", strings.Join(subpath, "/"))}
+	}
+	if now.Sub(sub.ModTime) < threshold || isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) {
+		return 0, false, true, "", nil
 	}
 
 	// Ensure parent and target directories are writable (read-only projections use 0500).
@@ -1853,16 +1990,15 @@ func (s *Service) reclaimNestedRealSubdir(
 	_ = makeRealSubtreeWritableRoot(cur, leaf)
 
 	if mode == HistoryReclaimModeTrash {
-		targetFull := filepath.Join(append(fullParts, leaf)...)
 		outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, targetFull, now)
 		if trashErr != nil {
-			return 0, false, "", []string{trashErr.Error()}
+			return 0, false, false, "", []string{trashErr.Error()}
 		}
-		return sub.Bytes, true, outcome.Location, nil
+		return sub.Bytes, true, false, outcome.Location, nil
 	}
 
 	_, subSkipped, subFreed, subErrs := removeSubtreeRootCounted(cur, leaf)
-	return subFreed, len(subErrs) == 0 && subSkipped == 0, "", subErrs
+	return subFreed, len(subErrs) == 0 && subSkipped == 0, false, "", subErrs
 }
 
 func (s *Service) unlinkSharedTaskLinksAfterRemoval(ctx context.Context, removedTaskPath string, res *HistoryReclaimCategoryResult) {

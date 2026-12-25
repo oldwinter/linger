@@ -458,4 +458,106 @@ describe("StorageHistoryReclaimPanel", () => {
       /\b(git|worktree|sqlite|symlink|context-views|task-workspaces)\b/i,
     );
   });
+
+  it("ignores stale out-of-order fetchPreview responses during rapid threshold switching (P2-2)", async () => {
+    let resolve7!: (value: HistoryReclaimPreview) => void;
+    let resolve30!: (value: HistoryReclaimPreview) => void;
+    const p7 = new Promise<HistoryReclaimPreview>((resolve) => {
+      resolve7 = resolve;
+    });
+    const p30 = new Promise<HistoryReclaimPreview>((resolve) => {
+      resolve30 = resolve;
+    });
+
+    const fetchPreview = vi.fn((days: HistoryReclaimIdleDays) => {
+      if (days === 7) return p7;
+      if (days === 30) return p30;
+      return Promise.resolve(makePreview(days));
+    });
+
+    renderPanel(
+      {
+        fetchPreview,
+        updatePolicy: vi.fn(async () => ({})),
+        executeReclaim: vi.fn(async () => ({})),
+      },
+      makePreview(14),
+    );
+
+    // Rapidly click 7 days, then 30 days before 7 days resolves.
+    fireEvent.click(screen.getByTestId("history-reclaim-threshold-7"));
+    fireEvent.click(screen.getByTestId("history-reclaim-threshold-30"));
+
+    expect(fetchPreview).toHaveBeenCalledWith(7);
+    expect(fetchPreview).toHaveBeenCalledWith(30);
+
+    // Resolve the newer 30-day request FIRST with a distinct task label.
+    resolve30(
+      makePreview(30, {
+        archivedTasks: {
+          totalBytes: 5 * GB,
+          reclaimableBytes: 5 * GB,
+          eligibleCount: 1,
+          protectedCount: 0,
+          items: [
+            {
+              id: "tenants/t1/agents/a1/rooms/r1/tasks/workitem_only_30d",
+              taskId: "workitem_only_30d",
+              label: "Task 30d Winner",
+              bytes: 5 * GB,
+              idleDays: 45,
+              updatedAtMs: 1_794_000_000_000,
+              lockedOrActive: false,
+              hasDirtyWorktree: false,
+              dirtyWorktreeCount: 0,
+              hasBoundLink: false,
+              eligible: true,
+            },
+          ],
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("history-archived-row-workitem_only_30d"),
+      ).toBeTruthy();
+    });
+
+    // Now resolve the older 7-day request LATE — it MUST be ignored and never overwrite 30d!
+    resolve7(
+      makePreview(7, {
+        archivedTasks: {
+          totalBytes: 9 * GB,
+          reclaimableBytes: 9 * GB,
+          eligibleCount: 1,
+          protectedCount: 0,
+          items: [
+            {
+              id: "tenants/t1/agents/a1/rooms/r1/tasks/workitem_stale_7d",
+              taskId: "workitem_stale_7d",
+              label: "Task 7d Stale",
+              bytes: 9 * GB,
+              idleDays: 9,
+              updatedAtMs: 1_797_000_000_000,
+              lockedOrActive: false,
+              hasDirtyWorktree: false,
+              dirtyWorktreeCount: 0,
+              hasBoundLink: false,
+              eligible: true,
+            },
+          ],
+        },
+      }),
+    );
+
+    // Flush microtasks and verify 30d preview remains authoritative.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      screen.getByTestId("history-archived-row-workitem_only_30d"),
+    ).toBeTruthy();
+    expect(
+      screen.queryByTestId("history-archived-row-workitem_stale_7d"),
+    ).toBeNull();
+  });
 });

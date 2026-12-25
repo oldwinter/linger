@@ -67,10 +67,12 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string) worktreeCleanVer
 		return worktreeCleanVerdict{Clean: false, Reason: "unresolvable_head"}
 	}
 
-	// 5. Verify zero unpushed / unique commits.
-	// Preferred check: upstream tracking branch exists and rev-list @{u}..HEAD == 0.
-	upstreamRef, upstreamErr := runBoundedGit(ctx, cleaned, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-	if upstreamErr == nil && strings.TrimSpace(upstreamRef) != "" {
+	// 5. Verify zero unpushed / unique commits against a verifiable remote ref.
+	// Preferred check: upstream tracking branch exists and points to a remote
+	// ref (refs/remotes/...) with rev-list @{u}..HEAD == 0.
+	upstreamFullRef, upstreamErr := runBoundedGit(ctx, cleaned, "rev-parse", "--symbolic-full-name", "@{u}")
+	upstreamFullRef = strings.TrimSpace(upstreamFullRef)
+	if upstreamErr == nil && strings.HasPrefix(upstreamFullRef, "refs/remotes/") {
 		aheadOut, aheadErr := runBoundedGit(ctx, cleaned, "rev-list", "--count", "@{u}..HEAD")
 		if aheadErr != nil {
 			return worktreeCleanVerdict{Clean: false, Reason: "upstream_rev_list_failed"}
@@ -82,27 +84,22 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string) worktreeCleanVer
 		return worktreeCleanVerdict{Clean: true}
 	}
 
-	// Fallback check when no upstream is configured (e.g. detached HEAD or
-	// branch merged into a remote/default ref): HEAD must be an ancestor of a
-	// DIFFERENT remote or default/main ref (never comparing a local branch to itself).
-	currentSymRef, _ := runBoundedGit(ctx, cleaned, "symbolic-ref", "--quiet", "HEAD")
-	currentSymRef = strings.TrimSpace(currentSymRef)
-
-	refsOut, refsErr := runBoundedGit(ctx, cleaned, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/heads/main", "refs/heads/master")
+	// Fallback check when no remote upstream is configured (e.g. detached HEAD
+	// or a branch pushed to a remote without local tracking config): HEAD MUST
+	// be reachable from a genuine remote-tracking ref under refs/remotes/.
+	// Purely local branches under refs/heads/ NEVER qualify.
+	refsOut, refsErr := runBoundedGit(ctx, cleaned, "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes/")
 	if refsErr != nil {
-		return worktreeCleanVerdict{Clean: false, Reason: "no_verifiable_base_ref"}
+		return worktreeCleanVerdict{Clean: false, Reason: "no_remote_or_upstream_ref"}
 	}
 	for _, rawLine := range strings.Split(refsOut, "\n") {
 		ref := strings.TrimSpace(rawLine)
-		if ref == "" || ref == currentSymRef {
-			continue
-		}
-		if _, ancErr := runBoundedGit(ctx, cleaned, "merge-base", "--is-ancestor", "HEAD", ref); ancErr == nil {
+		if strings.HasPrefix(ref, "refs/remotes/") {
 			return worktreeCleanVerdict{Clean: true}
 		}
 	}
 
-	return worktreeCleanVerdict{Clean: false, Reason: "unique_or_unpushed_commit"}
+	return worktreeCleanVerdict{Clean: false, Reason: "no_remote_or_upstream_ref"}
 }
 
 func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {

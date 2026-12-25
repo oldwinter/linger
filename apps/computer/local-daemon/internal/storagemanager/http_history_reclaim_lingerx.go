@@ -7,6 +7,15 @@ import (
 	"strings"
 )
 
+type httpHistoryReclaimExecuteRequest struct {
+	Categories       []CleanupCategory  `json:"categories"`
+	IdleDays         *int               `json:"idle_days,omitempty"`
+	Mode             HistoryReclaimMode `json:"mode,omitempty"`
+	ConfirmPermanent bool               `json:"confirm_permanent,omitempty"`
+	SelectedItemIDs  []string           `json:"selected_item_ids,omitempty"`
+	ExplicitItemIDs  []string           `json:"explicit_item_ids,omitempty"`
+}
+
 func (s *Service) serveHistoryReclaimHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/v1/storage/history-reclaim/preview":
@@ -14,18 +23,28 @@ func (s *Service) serveHistoryReclaimHTTP(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 			return
 		}
-		idleDays := 0
-		if rawDays := strings.TrimSpace(r.URL.Query().Get("idle_days")); rawDays != "" {
+		var idleDays int
+		if r.URL.Query().Has("idle_days") {
+			rawDays := strings.TrimSpace(r.URL.Query().Get("idle_days"))
 			parsed, err := strconv.Atoi(rawDays)
 			if err != nil || !IsValidHistoryReclaimIdleDays(parsed) {
-				writeJSONError(w, http.StatusBadRequest, "invalid_request", "idle_days must be 7, 14, or 30")
+				writeJSONError(w, http.StatusBadRequest, "invalid_idle_days", ErrInvalidIdleDays.Error())
 				return
 			}
 			idleDays = parsed
+		} else {
+			policy, err := s.HistoryReclaimPolicy()
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "history_reclaim_preview_failed", "Failed to read history reclaim policy")
+				return
+			}
+			idleDays = policy.IdleDays
 		}
 		preview, err := s.PreviewHistoryReclaim(r.Context(), idleDays)
 		if err != nil {
 			switch {
+			case errors.Is(err, ErrInvalidIdleDays):
+				writeJSONError(w, http.StatusBadRequest, "invalid_idle_days", err.Error())
 			case errors.Is(err, ErrInvalidRequest):
 				writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			default:
@@ -52,6 +71,8 @@ func (s *Service) serveHistoryReclaimHTTP(w http.ResponseWriter, r *http.Request
 			policy, err := s.UpdateHistoryReclaimPolicy(req)
 			if err != nil {
 				switch {
+				case errors.Is(err, ErrInvalidIdleDays):
+					writeJSONError(w, http.StatusBadRequest, "invalid_idle_days", err.Error())
 				case errors.Is(err, ErrInvalidRequest):
 					writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 				default:
@@ -69,15 +90,36 @@ func (s *Service) serveHistoryReclaimHTTP(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 			return
 		}
-		var req HistoryReclaimExecuteRequest
-		if !decodeStrictJSON(w, r, &req) {
+		var httpReq httpHistoryReclaimExecuteRequest
+		if !decodeStrictJSON(w, r, &httpReq) {
 			return
+		}
+		var idleDays int
+		if httpReq.IdleDays != nil {
+			idleDays = *httpReq.IdleDays
+		} else {
+			policy, err := s.HistoryReclaimPolicy()
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "history_reclaim_execute_failed", "Failed to read history reclaim policy")
+				return
+			}
+			idleDays = policy.IdleDays
+		}
+		req := HistoryReclaimExecuteRequest{
+			Categories:       httpReq.Categories,
+			IdleDays:         idleDays,
+			Mode:             httpReq.Mode,
+			ConfirmPermanent: httpReq.ConfirmPermanent,
+			SelectedItemIDs:  httpReq.SelectedItemIDs,
+			ExplicitItemIDs:  httpReq.ExplicitItemIDs,
 		}
 		res, err := s.ExecuteHistoryReclaim(r.Context(), req)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidCategory):
 				writeJSONError(w, http.StatusBadRequest, "invalid_category", err.Error())
+			case errors.Is(err, ErrInvalidIdleDays):
+				writeJSONError(w, http.StatusBadRequest, "invalid_idle_days", err.Error())
 			case errors.Is(err, ErrInvalidRequest):
 				writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			default:

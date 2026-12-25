@@ -1,5 +1,10 @@
 package storagemanager
 
+import "errors"
+
+// ErrInvalidIdleDays indicates an explicit idle_days value outside {7, 14, 30}.
+var ErrInvalidIdleDays = errors.New("idle_days must be 7, 14, or 30")
+
 // Tier 2 controlled history reclaim category identifiers.
 const (
 	CategoryTaskWorkspacesStaleCaches CleanupCategory = "task_workspaces_stale_caches"
