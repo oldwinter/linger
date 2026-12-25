@@ -41,6 +41,7 @@ import {
   type ResourceSnapshot,
 } from "@/features/resource-manager/resource-manager-client";
 import { ResourceHealthCapsule } from "@/features/resource-manager/resource-health-capsule";
+import { LocalSkillsPanel } from "@/features/skills/local-skills-panel";
 import { SkillUploadDialog } from "@/features/skills/skill-upload-dialog";
 import { StorageOverviewHeader } from "@/features/storage-manager-lingerx/storage-overview-header";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -485,12 +486,13 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       });
     });
 
-    it("closes TearOffHost on Escape and restores focus to opener", async () => {
+    it("closes TearOffHost on Escape only when no foreground modal is open and restores focus to opener", async () => {
       setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
       vi.spyOn(window, "open").mockReturnValue(null);
       const runtime = createTestTeamHubRuntime();
-      render(
-        <QueryClientProvider client={makeQueryClient()}>
+      const queryClient = makeQueryClient();
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
           <TeamHubRuntimeProvider runtime={runtime}>
             <button data-testid="tear-off-opener" type="button">
               Open card
@@ -518,6 +520,34 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
           aside.contains(document.activeElement),
       ).toBe(true);
 
+      // Foreground modal mounted AFTER TearOffHost must not have its Escape hijacked
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <button data-testid="tear-off-opener" type="button">
+              Open card
+            </button>
+            <TearOffHost rooms={[]} tenantId="t1" />
+            <div aria-label="Foreground modal" aria-modal="true" role="dialog">
+              <button type="button">Modal action</button>
+            </div>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByRole("complementary")).toBeVisible();
+
+      // Once foreground modal unmounts, Escape dismisses TearOffHost and restores opener focus
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <button data-testid="tear-off-opener" type="button">
+              Open card
+            </button>
+            <TearOffHost rooms={[]} tenantId="t1" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
       fireEvent.keyDown(window, { key: "Escape" });
       await waitFor(() => {
         expect(screen.queryByRole("complementary")).toBeNull();
@@ -527,10 +557,11 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       });
     });
 
-    it("closes DeepLinkAirgapConfirmBanner alertdialog on Escape and restores focus", async () => {
+    it("focuses safe cancel button in DeepLinkAirgapConfirmBanner, yields Escape to foreground modals, and restores focus", async () => {
       const runtime = createTestTeamHubRuntime();
-      render(
-        <QueryClientProvider client={makeQueryClient()}>
+      const queryClient = makeQueryClient();
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
           <TeamHubRuntimeProvider runtime={runtime}>
             <AirgapProvider>
               <button data-testid="airgap-opener" type="button">
@@ -554,8 +585,53 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
 
       const alertDialog = await screen.findByRole("alertdialog");
       expect(alertDialog).toHaveAccessibleName();
-      expect(alertDialog.contains(document.activeElement)).toBe(true);
+      // P2: initial focus lands on the safe close/cancel button, NOT the primary data-voice-risk="never" button
+      const safeCloseButton = alertDialog.querySelector<HTMLElement>(
+        "button[data-voice-close]",
+      );
+      expect(safeCloseButton).toBeTruthy();
+      expect(document.activeElement).toBe(safeCloseButton);
+      expect(document.activeElement).not.toHaveAttribute(
+        "data-voice-risk",
+        "never",
+      );
 
+      // P1-2: foreground modal mounted AFTER banner must not have its Escape hijacked
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AirgapProvider>
+              <button data-testid="airgap-opener" type="button">
+                Trigger
+              </button>
+              <DeepLinkAirgapConfirmBanner onOpenSettings={vi.fn()} />
+              <div
+                aria-label="Foreground modal"
+                aria-modal="true"
+                role="dialog"
+              >
+                <button type="button">Modal action</button>
+              </div>
+            </AirgapProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByRole("alertdialog")).toBeVisible();
+
+      // Once foreground modal unmounts, Escape dismisses banner and restores opener focus
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AirgapProvider>
+              <button data-testid="airgap-opener" type="button">
+                Trigger
+              </button>
+              <DeepLinkAirgapConfirmBanner onOpenSettings={vi.fn()} />
+            </AirgapProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
       fireEvent.keyDown(window, { key: "Escape" });
       await waitFor(() => {
         expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -682,6 +758,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
         ],
       }));
 
+      const onToggleExpanded = vi.fn();
       const { container, unmount } = render(
         <QueryClientProvider client={makeQueryClient()}>
           <TeamHubRuntimeProvider runtime={runtime}>
@@ -700,7 +777,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
                           expanded={false}
                           icon={<span>icon</span>}
                           onToggle={vi.fn()}
-                          onToggleExpanded={vi.fn()}
+                          onToggleExpanded={onToggleExpanded}
                           switchLabel="Use Telegram"
                           title="Telegram"
                         >
@@ -725,6 +802,16 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       expect(container.querySelector("a button")).toBeNull();
       expect(container.querySelector("button button")).toBeNull();
       expect(container.querySelector('[role="button"] button')).toBeNull();
+      // P1-1: clicking the right aria-hidden chevron toggles expansion without adding a duplicate button
+      const channelCard = screen
+        .getByRole("button", { name: /Telegram/ })
+        .closest("section")!;
+      const chevron = channelCard.querySelector<HTMLElement>(
+        'span[aria-hidden="true"]',
+      );
+      expect(chevron).toBeTruthy();
+      fireEvent.click(chevron!);
+      expect(onToggleExpanded).toHaveBeenCalledTimes(1);
       unmount();
 
       // SkillUploadDialog upload tab has zero nested interactives
@@ -847,6 +934,91 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       expect(document.activeElement?.getAttribute("data-day")).toBe(
         buckets[0]!.date,
       );
+    });
+
+    it("keeps a single tabIndex=0 stop in LocalSkillsPanel filter bar when switching computers drops the selected harness", async () => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              computer_id: "comp-a",
+              display_name: "Studio Mac",
+              platform: "darwin",
+              status: "online",
+              upgrade_required: false,
+              active_operations: 0,
+              workspace_grants: [],
+              runtimes: [
+                { type: "codex", status: "ready", models: [] },
+                { type: "claude", status: "ready", models: [] },
+              ],
+            },
+            {
+              computer_id: "comp-b",
+              display_name: "Linux Box",
+              platform: "linux",
+              status: "online",
+              upgrade_required: false,
+              active_operations: 0,
+              workspace_grants: [],
+              runtimes: [{ type: "claude", status: "ready", models: [] }],
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/skill-manifests",
+        () => ({
+          items: [],
+          page: { has_more: false },
+        }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+        () => ({ items: [] }),
+      );
+
+      const queryClient = makeQueryClient();
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <LocalSkillsPanel fixedComputerId="comp-a" tenantId="t1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const codexBtn = await screen.findByRole("button", { name: "Codex" });
+      fireEvent.click(codexBtn);
+      expect(codexBtn).toHaveAttribute("tabindex", "0");
+
+      // Switch to comp-b where codex runtime does not exist
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <LocalSkillsPanel fixedComputerId="comp-b" tenantId="t1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "Codex" })).toBeNull();
+      });
+      const filterGroup = screen.getByRole("group", { name: "All harnesses" });
+      const filterButtons = within(filterGroup).getAllByRole("button");
+      const tabbableButtons = filterButtons.filter(
+        (btn) => btn.getAttribute("tabindex") === "0",
+      );
+      expect(tabbableButtons).toHaveLength(1);
+      expect(tabbableButtons[0]).toHaveTextContent("All harnesses");
     });
 
     it("uses macOS-safe button group with Arrow roving in PointChatLivePreview", () => {

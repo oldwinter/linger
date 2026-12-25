@@ -111,6 +111,8 @@ function TearOffHostActive({
         !event.defaultPrevented &&
         !isImeComposition(event)
       ) {
+        const doc = event.view?.document ?? document;
+        if (doc.querySelector('[aria-modal="true"], dialog[open]')) return;
         event.preventDefault();
         closeTearOff();
       }

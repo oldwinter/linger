@@ -586,6 +586,9 @@ export function LocalSkillsPanel({
               {(["all", ...availableRuntimes] as const).map(
                 (harnessOption, index, allOptions) => {
                   const selected = selectedHarness === harnessOption;
+                  const activeTabStop = allOptions.includes(selectedHarness)
+                    ? selectedHarness
+                    : "all";
                   return (
                     <button
                       aria-pressed={selected}
@@ -618,7 +621,7 @@ export function LocalSkillsPanel({
                       ref={(node) => {
                         harnessFilterRefs.current[index] = node;
                       }}
-                      tabIndex={selected ? 0 : -1}
+                      tabIndex={harnessOption === activeTabStop ? 0 : -1}
                       type="button"
                     >
                       {harnessOption === "all"

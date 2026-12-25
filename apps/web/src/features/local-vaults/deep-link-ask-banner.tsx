@@ -219,10 +219,10 @@ export function DeepLinkAirgapConfirmBanner({
         ? active
         : null;
     if (dialog) {
-      const firstButton = dialog.querySelector<HTMLElement>(
-        "button:not([disabled])",
+      const safeCloseButton = dialog.querySelector<HTMLElement>(
+        "button[data-voice-close]:not([disabled])",
       );
-      (firstButton ?? dialog).focus();
+      (safeCloseButton ?? dialog).focus();
     }
     return () => {
       const opener = openerRef.current;
@@ -253,6 +253,8 @@ export function DeepLinkAirgapConfirmBanner({
         !event.defaultPrevented &&
         !isImeComposition(event)
       ) {
+        const doc = event.view?.document ?? document;
+        if (doc.querySelector('[aria-modal="true"], dialog[open]')) return;
         event.preventDefault();
         dismissPendingDeepLinkAirgapConfirmation();
       }

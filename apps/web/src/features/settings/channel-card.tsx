@@ -174,7 +174,8 @@ export function ChannelCard({
         {canExpand ? (
           <span
             aria-hidden="true"
-            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60"
+            className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:text-foreground"
+            onClick={onToggleExpanded}
           >
             <Icon
               className={cn(
