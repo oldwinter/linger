@@ -1732,4 +1732,380 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       );
     }
   });
+
+  it("F1-a: aborts in-flight poll on cancel and refuses stale poll log duplication or running revert", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+      job_id: "job-f1a-race",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      command_preview: "brew install schpet/tap/linear",
+      status: "running",
+      started_at: "2026-12-25T10:00:00Z",
+    }));
+
+    let pollCount = 0;
+    let secondPollSignal: AbortSignal | null = null;
+    let resolveSecondPoll!: (payload: Record<string, unknown>) => void;
+
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, ({ request }) => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return {
+          job_id: "job-f1a-race",
+          tool_id: "linear",
+          action: "install",
+          installer: "brew",
+          status: "running",
+          started_at: "2026-12-25T10:00:00Z",
+          command_preview: "brew install schpet/tap/linear",
+          log_lines: ["line-1", "line-2"],
+          next_cursor: 2,
+        };
+      }
+      secondPollSignal = request.signal;
+      return new Promise<Record<string, unknown>>((resolve) => {
+        resolveSecondPoll = resolve;
+      });
+    });
+
+    runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () => ({
+      job_id: "job-f1a-race",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      status: "cancelled",
+      started_at: "2026-12-25T10:00:00Z",
+      finished_at: "2026-12-25T10:00:04Z",
+      command_preview: "brew install schpet/tap/linear",
+      log_lines: ["line-1", "line-2", "cancelled by owner"],
+      next_cursor: 3,
+    }));
+
+    renderCliToolsPanel({ runtime, simple: false });
+    fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "line-1\nline-2",
+      ),
+    );
+
+    // Advance 1.5s so the second poll is in flight when Cancel is clicked
+    await act(async () => {
+      vi.advanceTimersByTime(CLI_TOOL_JOB_POLL_INTERVAL_MS);
+    });
+    await waitFor(() => expect(pollCount).toBe(2));
+    expect(secondPollSignal).not.toBeNull();
+    expect(secondPollSignal!.aborted).toBe(false);
+
+    // Click Cancel while the second poll is still in flight
+    fireEvent.click(screen.getByTestId("cli-tools-log-cancel"));
+
+    // In-flight poll AbortController is aborted immediately
+    expect(secondPollSignal!.aborted).toBe(true);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "line-1\nline-2\ncancelled by owner",
+      ),
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancelled");
+
+    // Even if the stale in-flight poll resolves afterward with "running" and extra lines,
+    // it must NOT duplicate logs, revert status to "Running", or show a poll error.
+    await act(async () => {
+      resolveSecondPoll({
+        job_id: "job-f1a-race",
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        status: "running",
+        started_at: "2026-12-25T10:00:00Z",
+        command_preview: "brew install schpet/tap/linear",
+        log_lines: ["line-2-dup", "line-3-stale"],
+        next_cursor: 3,
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+      "line-1\nline-2\ncancelled by owner",
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancelled");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("Running");
+    expect(screen.queryByTestId("cli-tools-action-error")).toBeNull();
+    expect(screen.queryByTestId("cli-tools-log-error")).toBeNull();
+
+    // No further polling occurs after cancel
+    await act(async () => {
+      vi.advanceTimersByTime(CLI_TOOL_JOB_POLL_INTERVAL_MS * 3);
+    });
+    expect(pollCount).toBe(2);
+  });
+
+  it("F1-b: isolates concurrent non-brew tool cancellation from active polling tool and clears cancelled set on computer switch", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+
+    // Add a second online computer to verify cancelledServerJobIds resets on switch
+    const betaComputerId = "comp-beta-2";
+    runtime.seed.localComputers.push({
+      ...runtime.seed.localComputers[0]!,
+      computer_id: betaComputerId,
+      display_name: "Beta Mac",
+      status: "online",
+    });
+
+    let resolveAlphaRefresh: ((snap: CliToolsStatusResponse) => void) | null =
+      null;
+    let alphaRefreshHold = false;
+
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, ({ params, query }) => {
+      if (params.computerId === betaComputerId) {
+        return makeStatusSnapshot();
+      }
+      if (query.get("refresh") === "true" && alphaRefreshHold) {
+        return new Promise<CliToolsStatusResponse>((resolve) => {
+          resolveAlphaRefresh = resolve;
+        });
+      }
+      return makeStatusSnapshot({
+        tools: makeCurated18Tools({
+          opencli: { active_job_id: "job-tool-b-opencli" },
+        }),
+      });
+    });
+
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+      job_id: "job-tool-a-linear",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      command_preview: "brew install schpet/tap/linear",
+      status: "running",
+      started_at: "2026-12-25T10:00:00Z",
+    }));
+
+    const toolAPollCursors: string[] = [];
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, ({ params, query }) => {
+      expect(params.jobId).toBe("job-tool-a-linear");
+      const cursor = query.get("cursor") ?? "0";
+      toolAPollCursors.push(cursor);
+      if (toolAPollCursors.length === 1) {
+        return {
+          job_id: "job-tool-a-linear",
+          tool_id: "linear",
+          action: "install",
+          installer: "brew",
+          status: "running",
+          started_at: "2026-12-25T10:00:00Z",
+          command_preview: "brew install schpet/tap/linear",
+          log_lines: ["a-line-1", "a-line-2"],
+          next_cursor: 2,
+        };
+      }
+      return {
+        job_id: "job-tool-a-linear",
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        status: "running",
+        started_at: "2026-12-25T10:00:00Z",
+        command_preview: "brew install schpet/tap/linear",
+        log_lines: ["a-line-3"],
+        next_cursor: 3,
+      };
+    });
+
+    const cancelledJobIds: string[] = [];
+    runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, ({ params }) => {
+      cancelledJobIds.push(params.jobId!);
+      return {
+        job_id: params.jobId!,
+        tool_id: "opencli",
+        action: "install",
+        installer: "npm",
+        status: "cancelled",
+        started_at: "2026-12-25T10:00:00Z",
+        finished_at: "2026-12-25T10:00:03Z",
+        command_preview: "npm install -g @jackwener/opencli",
+        log_lines: ["b-line-1", "b-cancelled"],
+        next_cursor: 99,
+      };
+    });
+
+    renderCliToolsPanel({ runtime, simple: false });
+
+    // Confirm concurrent Tool B (opencli) shows server-running cancel control
+    expect(await screen.findByTestId("cli-tool-cancel-opencli")).toBeVisible();
+
+    // Start Tool A (linear) and wait for its first poll (cursor 0 -> 2)
+    fireEvent.click(screen.getByTestId("cli-tool-install-linear"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "a-line-1\na-line-2",
+      ),
+    );
+
+    // Hold the post-cancel status refresh so we prove Tool B exits running immediately
+    alphaRefreshHold = true;
+    fireEvent.click(screen.getByTestId("cli-tool-cancel-opencli"));
+
+    await waitFor(() =>
+      expect(cancelledJobIds).toEqual(["job-tool-b-opencli"]),
+    );
+    // Tool B exits running immediately via cancelledServerJobIds even before refresh resolves
+    await waitFor(() =>
+      expect(screen.queryByTestId("cli-tool-cancel-opencli")).toBeNull(),
+    );
+
+    // Tool A's drawer and logs remain completely untouched by Tool B's cancel
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "Installing Linear CLI",
+    );
+    expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+      "a-line-1\na-line-2",
+    );
+
+    // Next 1.5s poll for Tool A still uses cursor=2 (not Tool B's cursor=99) and appends a-line-3
+    await act(async () => {
+      vi.advanceTimersByTime(CLI_TOOL_JOB_POLL_INTERVAL_MS);
+    });
+    await waitFor(() => expect(toolAPollCursors).toEqual(["0", "2"]));
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "a-line-1\na-line-2\na-line-3",
+      ),
+    );
+
+    // Release held refresh
+    alphaRefreshHold = false;
+    await act(async () => {
+      resolveAlphaRefresh?.(
+        makeStatusSnapshot({
+          tools: makeCurated18Tools({
+            opencli: { active_job_id: undefined },
+          }),
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Switch computer Alpha -> Beta -> Alpha: cancelledServerJobIds must reset so
+    // a server-reported active_job_id on Alpha is shown fresh after switching back.
+    fireEvent.click(screen.getByTestId("cli-tools-log-close"));
+    const alphaName = runtime.seed.localComputers[0]!.display_name;
+    const picker = await screen.findByRole("combobox", {
+      name: /Choose Local Computer|Computer/i,
+    });
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /Beta Mac/i }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("cli-tool-cancel-opencli")).toBeNull(),
+    );
+
+    fireEvent.click(
+      await screen.findByRole("combobox", {
+        name: /Choose Local Computer|Computer/i,
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("option", { name: new RegExp(alphaName, "i") }),
+    );
+    expect(await screen.findByTestId("cli-tool-cancel-opencli")).toBeVisible();
+  });
+
+  it("P3 handleViewLog: opens new server active_job_id instead of reusing a stale completed activeJob", async () => {
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+
+    let statusPhase: "initial" | "new-server-job" = "initial";
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => {
+      if (statusPhase === "new-server-job") {
+        return makeStatusSnapshot({
+          tools: makeCurated18Tools({
+            linear: { active_job_id: "job-new-server" },
+          }),
+        });
+      }
+      return makeStatusSnapshot();
+    });
+
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+      job_id: "job-old-completed",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      command_preview: "brew install schpet/tap/linear",
+      status: "running",
+      started_at: "2026-12-25T10:00:00Z",
+    }));
+
+    const fetchedJobIds: string[] = [];
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, ({ params }) => {
+      fetchedJobIds.push(params.jobId!);
+      if (params.jobId === "job-old-completed") {
+        return {
+          job_id: "job-old-completed",
+          tool_id: "linear",
+          action: "install",
+          installer: "brew",
+          status: "succeeded",
+          exit_code: 0,
+          started_at: "2026-12-25T10:00:00Z",
+          finished_at: "2026-12-25T10:00:02Z",
+          command_preview: "brew install schpet/tap/linear",
+          log_lines: ["old-job-done"],
+          next_cursor: 1,
+        };
+      }
+      return {
+        job_id: "job-new-server",
+        tool_id: "linear",
+        action: "upgrade",
+        installer: "brew",
+        status: "running",
+        started_at: "2026-12-25T10:05:00Z",
+        command_preview: "brew upgrade schpet/tap/linear",
+        log_lines: ["new-job-line-1"],
+        next_cursor: 1,
+      };
+    });
+
+    renderCliToolsPanel({ runtime, simple: false });
+
+    // Start & finish job-old-completed, then close drawer
+    fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "old-job-done",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("cli-tools-log-close"));
+    expect(screen.queryByTestId("cli-tools-log-drawer")).toBeNull();
+
+    // Server now reports a brand-new active_job_id for linear
+    statusPhase = "new-server-job";
+    fireEvent.click(screen.getByTestId("cli-tools-refresh"));
+    const viewLogBtn = await screen.findByTestId("cli-tool-view-log-linear");
+
+    // Clicking View log opens job-new-server instead of reopening job-old-completed
+    fireEvent.click(viewLogBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+        "new-job-line-1",
+      ),
+    );
+    expect(fetchedJobIds).toEqual(["job-old-completed", "job-new-server"]);
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "Upgrading Linear CLI",
+    );
+  });
 });
