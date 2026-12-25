@@ -20,6 +20,7 @@ type command struct {
 	path, searchPath string
 	args             []string
 	env              []string
+	captureStderr    bool
 }
 
 func (r recipe) mutation(action, installer string) command {
@@ -30,14 +31,16 @@ func (r recipe) mutation(action, installer string) command {
 		}
 		return command{args: append(args, r.brew), env: []string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ENV_HINTS=1", "NONINTERACTIVE=1", "CI=1"}}
 	}
+	pkg := r.npm
 	if action == "upgrade" {
-		action = "update"
+		action = "install"
+		pkg += "@latest"
 	}
 	args := []string{action, "-g", "--no-audit", "--no-fund"}
 	if !r.allowLifecycleScripts {
 		args = append(args, "--ignore-scripts")
 	}
-	return command{args: append(args, r.npm), env: []string{"CI=1"}}
+	return command{args: append(args, pkg), env: []string{"CI=1"}}
 }
 
 func find(path, name string) string {
@@ -115,17 +118,30 @@ func (w *lineWriter) flush() {
 	w.overflow = false
 }
 
-func probeCommand(ctx context.Context, c command) (string, error) {
-	var b strings.Builder
-	w := &lineWriter{emit: func(line string) {
+func probeWriter(b *strings.Builder) *lineWriter {
+	return &lineWriter{emit: func(line string) {
 		if b.Len()+len(line) < 128<<10 {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
 	}}
-	_, err := c.run(ctx, w, io.Discard)
-	w.flush()
-	return strings.TrimSpace(b.String()), err
+}
+
+func probeCommand(ctx context.Context, c command) (string, error) {
+	var out, diagnostics strings.Builder
+	stdout, diagnosticWriter := probeWriter(&out), probeWriter(&diagnostics)
+	stderr := io.Discard
+	if c.captureStderr {
+		stderr = diagnosticWriter
+	}
+	_, err := c.run(ctx, stdout, stderr)
+	stdout.flush()
+	// Keep parser diagnostics separate from successful JSON responses.
+	if err != nil && c.captureStderr {
+		diagnosticWriter.flush()
+		return strings.TrimSpace(out.String() + "\n" + diagnostics.String()), err
+	}
+	return strings.TrimSpace(out.String()), err
 }
 
 func blocked(kind, host string) bool {
