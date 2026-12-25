@@ -778,3 +778,36 @@ func TestAntigravityStoreRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityFileRoutingChange(t *testing.T) {
+	invoker := &credentialScopedInvoker{fakeModelInvoker: newFakeModelInvoker()}
+	d := &Daemon{modelInvoker: invoker, executor: provider.Executor{QuotaCooldown: provider.NewQuotaCooldownTracker(time.Now)}}
+	script := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ready := provider.RuntimeDiagnostic{
+		Type: "antigravity", ExecutablePath: script, Status: "ready", Version: "1",
+		AccountKeyHash: "file", AccountIdentityKnown: true, AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+		AntigravityFileLogin: localworkspace.AntigravityFileLogin{Wrapper: true, FollowsHost: true, AccountKeyHash: "file"}}
+	send := func() { d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{ready}) }
+	send()
+	d.NotifyAntigravityCredentialSwitch("previous", "current")
+	if invoker.closed != "previous" {
+		t.Fatal("credential switch closed the wrong sessions")
+	}
+	generation := d.executor.QuotaCooldown.Generation("antigravity")
+	ready.AntigravityFileLogin.FollowsHost = false
+	send()
+	if d.executor.QuotaCooldown.Generation("antigravity") != generation {
+		t.Error("same credential invalidated twice")
+	}
+	if invoker.closed != "all" {
+		t.Error("changed file routing retained a background session on the new credential")
+	}
+	invoker.closed = ""
+	send()
+	if invoker.closed != "" {
+		t.Error("unchanged file routing retired the replacement")
+	}
+}

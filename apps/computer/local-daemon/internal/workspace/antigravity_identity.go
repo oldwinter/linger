@@ -28,7 +28,7 @@ const (
 	AntigravityIdentityInconclusive
 )
 
-// AntigravityFileLogin is local proof from a successful file-backed session.
+// AntigravityFileLogin records local routing evidence from an authenticated session.
 // The scope of an opaque grant is not evidence of a public account change.
 type AntigravityFileLogin struct {
 	// A forwarding script that only saw a file while Keychain was absent
@@ -37,6 +37,24 @@ type AntigravityFileLogin struct {
 	AccountKeyHash string `json:"-"`
 	Wrapper        bool   `json:"-"`
 	Independent    bool   `json:"-"`
+	// The account hash uses subject before email. A change in available
+	// metadata alone cannot establish that two grants belong to different users.
+	HasSubject bool `json:"-"`
+}
+
+// Route identifies changes in how a session selects a login. Keep opaque
+// credential rotation separate from executable and storage changes.
+func (login AntigravityFileLogin) Route() string {
+	switch {
+	case !login.Wrapper:
+		return ""
+	case login.Independent:
+		return "independent"
+	case login.FollowsHost:
+		return "forwarder"
+	default:
+		return "file-wrapper"
+	}
 }
 
 // UseKeychain reports whether a fresh session should withhold host files.
@@ -61,6 +79,7 @@ func AntigravityHostLoginSource(state AntigravityIdentityLookupState, keychain b
 // marker so callers detect file writes or replacements even when the written
 // bytes match the host seed digest.
 type AntigravityAppDataTokenState struct {
+	Unified            bool
 	Exists             bool
 	Digest             string
 	ModTimeUnixNano    int64
@@ -288,6 +307,7 @@ func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataToken
 	}
 	sum := sha256.Sum256(data)
 	state.Exists = true
+	state.Unified = name == antigravityUnifiedOAuthTokenFile
 	state.Digest = hex.EncodeToString(sum[:])
 	state.ModTimeUnixNano = info.ModTime().UnixNano()
 	state.Size = info.Size()

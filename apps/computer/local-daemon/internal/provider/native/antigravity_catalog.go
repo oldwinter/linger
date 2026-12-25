@@ -184,6 +184,11 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		// empty session in a fresh file-backed home. Never retry a prompt.
 		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
 		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
+		if result.FileRetry {
+			// Both OAuth attempts were challenged. Trying a file does not prove
+			// that the script used it or that it should receive it on a later turn.
+			result.FileLogin = localworkspace.AntigravityFileLogin{Wrapper: true, FollowsHost: true}
+		}
 	}
 	return result, err
 }
@@ -344,10 +349,16 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		}
 		if result.LoginSource == localworkspace.AntigravityStorageFileStore {
 			login, _ := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+			// Unified-only file stores have a local quota identity even when
+			// their payload is opaque. An untouched legacy seed does not.
+			if lookupState == localworkspace.AntigravityIdentityAbsent && postRunTokenState.Unified && login.AccountKeyHash != "" {
+				identity, lookupState = login, localworkspace.AntigravityIdentityKnown
+			}
 			result.FileLogin = localworkspace.AntigravityFileLogin{
+				HasSubject:     login.Subject != "",
 				AccountKeyHash: login.AccountKeyHash,
 				Wrapper:        opts.CustomWrapper,
-				FollowsHost:    signal.CustomWrapper && !signal.KeychainRejected && !signal.TokenModified && !signal.KeyringUnavailableCreated,
+				FollowsHost:    !opts.CustomWrapper || signal.CustomWrapper && !signal.KeychainRejected && !signal.TokenModified && !signal.KeyringUnavailableCreated,
 				Independent:    opts.CustomWrapper && signal.TokenModified && login.AccountKeyHash != "" && login.AccountKeyHash != seed.AccountKeyHash,
 			}
 		}

@@ -1484,3 +1484,20 @@ func TestAntigravityCredentialProbeUsesOneParentBoundObservation(t *testing.T) {
 		t.Fatal("already canceled context launched another probe")
 	}
 }
+
+func TestAntigravityKeychainRecoveryWithoutPublicIdentity(t *testing.T) {
+	status := AntigravityKeychainNotFound
+	withAntigravityKeychainHooks(t, "darwin", func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+		return AntigravityKeychainMetadata{CreatedAt: "20261215174214Z"}, status, nil
+	}, func() bool { return false })
+	withAntigravityOrcaHooks(t, func(string, map[string]string) string { return "test-orca" }, func(context.Context, string, map[string]string) ([]byte, error) { return nil, context.DeadlineExceeded }, time.Now)
+	env := map[string]string{"HOME": t.TempDir()}
+	file := AntigravityAccountIdentityFingerprint(env)
+	status = AntigravityKeychainFound
+	if _, state, active := ReadAntigravityHostActivePublicIdentityState(env); !active || state != AntigravityIdentityInconclusive {
+		t.Fatal("expected Keychain with unavailable metadata")
+	}
+	if AntigravityAccountIdentityFingerprint(env) == file {
+		t.Error("active Keychain borrowed the previous file fingerprint")
+	}
+}

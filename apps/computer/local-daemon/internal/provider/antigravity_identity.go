@@ -53,6 +53,18 @@ func prepareAntigravityOperationHome(
 	if pinned.hostStoreUnknown && (spec.AntigravityLoginSource != ws.AntigravityStorageFileStore || spec.AntigravityFileLogin.Wrapper && !pinned.fileWrapper) {
 		return nil, ws.ErrAntigravityLoginUnavailable
 	}
+	options := ws.AntigravityRuntimeHomeOptions{
+		ExpectedAccountKeyHash: expected,
+		AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
+		UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
+		PreserveLogin:          pinned.hostStoreUnknown,
+		IndependentWrapper:     pinned.independentWrapper,
+	}
+	login := spec.AntigravityFileLogin
+	if login.Independent && (login.HasSubject || spec.AccountEmail != "") && spec.AccountIdentityKnown &&
+		login.AccountKeyHash == expected && spec.AccountKeyHash == expected {
+		options.ConfirmedIndependent = &login
+	}
 	return ws.PrepareAntigravityRuntimeHomeWithOptions(
 		ctx,
 		runtimeHomeRoot,
@@ -65,13 +77,7 @@ func prepareAntigravityOperationHome(
 			ProviderType: spec.Provider,
 		},
 		retire,
-		ws.AntigravityRuntimeHomeOptions{
-			ExpectedAccountKeyHash: expected,
-			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
-			UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
-			PreserveLogin:          pinned.hostStoreUnknown,
-			IndependentWrapper:     pinned.independentWrapper,
-		},
+		options,
 	)
 }
 
@@ -308,8 +314,7 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		}
 		// A refresh retires observations but keeps login limits. Check the
 		// projected grant even if discovery reported a key or no public ID.
-		if useFile && !pinned.hostStoreUnknown && !pinned.adoptedIdentity && !pinned.independentWrapper &&
-			(pinned.hasHostIdentity || spec.AntigravityLoginSource == ws.AntigravityStorageKeychain) {
+		if useFile && !pinned.hostStoreUnknown && !pinned.adoptedIdentity && !pinned.independentWrapper {
 			pinned.accountKeyHash = pinned.hostIdentity.AccountKeyHash
 			pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostIdentity.Email)
 			pinned.adoptedIdentityKnown = true
@@ -628,6 +633,7 @@ func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
 		left.AccountIdentityKnown == right.AccountIdentityKnown &&
 		left.AntigravityLoginSource == right.AntigravityLoginSource &&
 		left.AntigravityFileRetry == right.AntigravityFileRetry &&
+		left.AntigravityFileLogin.Route() == right.AntigravityFileLogin.Route() &&
 		left.ExecutableOverride == right.ExecutableOverride &&
 		left.ExecutableOverrideSource == right.ExecutableOverrideSource
 }

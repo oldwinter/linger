@@ -13,6 +13,7 @@ type antigravityLogin struct {
 	source      localworkspace.AntigravityCredentialStorageMode
 	fileRetry   bool
 	fileWrapper bool
+	route       string
 }
 
 type antigravityIdentityState struct {
@@ -68,7 +69,8 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 				state.login = antigravityLogin{
 					source:      diag.AntigravityLoginSource,
 					fileRetry:   diag.AntigravityFileRetry,
-					fileWrapper: diag.AntigravityLoginSource.UsesFileWrapper(diag.AntigravityFileRetry, diag.ExecutablePath, diag.ExecutableOverride),
+					route:       diag.AntigravityFileLogin.Route(),
+					fileWrapper: !diag.AntigravityFileLogin.FollowsHost && diag.AntigravityLoginSource.UsesFileWrapper(diag.AntigravityFileRetry, diag.ExecutablePath, diag.ExecutableOverride),
 				}
 			}
 			return state
@@ -130,6 +132,7 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 type antigravityReconcileAction struct {
 	reason              string
 	preserveAccountHash string
+	residentsOnly       bool
 }
 
 func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) antigravityReconcileAction {
@@ -181,6 +184,11 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	// A credential notification may already have retired the old process.
 	if tr.loginChanged {
 		if pendingCred && (tracker == nil || tracker.Generation("antigravity") == pendingGen) {
+			// The credential switch retired only the previous fingerprint. A
+			// session on the new fingerprint can still have the old login route.
+			if prev.login.route != next.login.route {
+				return antigravityReconcileAction{reason: "credentials_changed", residentsOnly: true}
+			}
 			return antigravityReconcileAction{}
 		}
 		return antigravityReconcileAction{reason: "credentials_changed"}
@@ -334,6 +342,10 @@ func (d *Daemon) ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics []provid
 }
 
 func (d *Daemon) invalidateAntigravityForReconcile(action antigravityReconcileAction) {
+	if action.residentsOnly {
+		d.invalidateAntigravityResidentsWithQuotaClear(action.reason, nil)
+		return
+	}
 	if action.reason == "credentials_changed" && action.preserveAccountHash != "" {
 		d.InvalidateAntigravityResidentsForAccountSwitch(action.reason, action.preserveAccountHash)
 		return

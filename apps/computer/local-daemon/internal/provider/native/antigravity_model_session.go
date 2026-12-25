@@ -135,11 +135,8 @@ func antigravityModelSessionSignature(runtime AntigravityModelRuntime, call Anti
 		call.Instructions,
 		antigravityPrintEffort(call.Effort),
 	}
-	if runtime.FileLogin.Wrapper {
-		parts = append(parts, "probed-wrapper")
-	}
-	if runtime.FileLogin.Independent {
-		parts = append(parts, "independent")
+	if route := runtime.FileLogin.Route(); route != "" {
+		parts = append(parts, route)
 	}
 	if runtime.FileWrapper {
 		parts = append(parts, "file_store")
