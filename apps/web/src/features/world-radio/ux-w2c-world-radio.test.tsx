@@ -13,7 +13,10 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
-import { resetBotFmForTest } from "@/features/bot-fm/store";
+import {
+  pauseBotFmForExclusiveAudio,
+  resetBotFmForTest,
+} from "@/features/bot-fm/store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import * as worldRadioClient from "@/features/teamhub/world-radio-client";
@@ -25,8 +28,10 @@ import { FALLBACK_SEED_STATIONS } from "./catalog";
 import * as desktopBridge from "./desktop-bridge";
 import {
   applyWorldRadioAiTunePrompt,
+  dismissWorldRadioMiniBar,
   getWorldRadioState,
   initWorldRadioSession,
+  pauseWorldRadio,
   resetWorldRadioForTest,
   setWorldRadioAudioEngineFactoryForTest,
   setWorldRadioPopoverOpen,
@@ -173,6 +178,19 @@ describe("Wave 2C World Radio & Bot FM UX polish regressions", () => {
       fireEvent.keyDown(window, { key: "Tab", shiftKey: false });
       expect(document.activeElement).toBe(first);
 
+      // Focus trap: Shift+Tab while focus sits on the root dialog container wraps cleanly to last.
+      dialog.focus();
+      expect(document.activeElement).toBe(dialog);
+      const rootShiftTab = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Tab",
+        shiftKey: true,
+      });
+      dialog.dispatchEvent(rootShiftTab);
+      expect(rootShiftTab.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(last);
+
       // IME composing Escape MUST NOT close the popover.
       fireEvent.keyDown(window, { key: "Escape", isComposing: true });
       expect(screen.getByTestId("world-radio-popover")).toBeVisible();
@@ -261,6 +279,121 @@ describe("Wave 2C World Radio & Bot FM UX polish regressions", () => {
     expect(result.unavailableReason).toBe("stale");
     expect(getWorldRadioState().currentStation?.id).toBe("st-b");
     expect(getWorldRadioState().lastTranslation).toBeNull();
+  });
+
+  it("resets translationBusy and drops stale 15s translations on pause, dismiss, exclusive audio, and air-gapped branches so new translations succeed", async () => {
+    const stationA = makeStation("st-busy-a", "Tokyo", "JP");
+
+    vi.spyOn(desktopBridge, "getWorldRadioDaemonBridge").mockResolvedValue({
+      baseUrl: "http://127.0.0.1:4101",
+      token: "test-token",
+    });
+    vi.spyOn(worldRadioClient, "fetchWorldRadioHealth").mockResolvedValue({
+      ok: true,
+      hasLocalAsr: true,
+      hasLocalTts: false,
+      airGapped: false,
+    });
+    vi.spyOn(worldRadioClient, "probeWorldRadioStream").mockResolvedValue({
+      ok: true,
+      finalUrl: stationA.url,
+      bitrateKbps: 128,
+    });
+    vi.spyOn(worldRadioClient, "subscribeWorldRadioIcyEvents").mockReturnValue(
+      () => {},
+    );
+
+    interface TranslatePayload {
+      ok: boolean;
+      original_text: string;
+      translated_text: string;
+      detected_language: string;
+      model_name: string;
+    }
+    const pendingResolvers: Array<(value: TranslatePayload) => void> = [];
+    vi.spyOn(worldRadioClient, "translateWorldRadioRecent").mockImplementation(
+      () =>
+        new Promise<TranslatePayload>((resolve) => {
+          pendingResolvers.push(resolve);
+        }),
+    );
+
+    initWorldRadioSession({ accountId: "acc-tr-busy", labEnabled: true });
+    setWorldRadioAudioEngineFactoryForTest(() => createFakeAudioEngine());
+
+    async function assertInterruptClearsBusyAndAllowsRetry(
+      interruptLabel: string,
+      interruptAction: () => Promise<void> | void,
+    ) {
+      await tuneWorldRadioStation(stationA, { playStatic: false });
+      const firstPromise = translateWorldRadioRecent15s("en");
+      await waitFor(() => {
+        expect(pendingResolvers.length).toBeGreaterThan(0);
+      });
+      const resolveStale = pendingResolvers.shift()!;
+      expect(getWorldRadioState().translationBusy).toBe(true);
+
+      await interruptAction();
+      expect(getWorldRadioState().translationBusy).toBe(false);
+
+      resolveStale({
+        ok: true,
+        original_text: `Stale ${interruptLabel}`,
+        translated_text: `Stale caption (${interruptLabel})`,
+        detected_language: "ja",
+        model_name: "whisper-local",
+      });
+      const staleResult = await firstPromise;
+      expect(staleResult.ok).toBe(false);
+      expect(staleResult.unavailableReason).toBe("stale");
+      expect(getWorldRadioState().translationBusy).toBe(false);
+      expect(getWorldRadioState().lastTranslation).toBeNull();
+
+      // Subsequent translation starts and resolves cleanly without getting stuck on busy.
+      const nextPromise = translateWorldRadioRecent15s("en");
+      await waitFor(() => {
+        expect(pendingResolvers.length).toBeGreaterThan(0);
+      });
+      const resolveFresh = pendingResolvers.shift()!;
+      resolveFresh({
+        ok: true,
+        original_text: `Fresh ${interruptLabel}`,
+        translated_text: `Fresh caption (${interruptLabel})`,
+        detected_language: "ja",
+        model_name: "whisper-local",
+      });
+      const freshResult = await nextPromise;
+      expect(freshResult.ok).toBe(true);
+      expect(freshResult.translatedText).toBe(
+        `Fresh caption (${interruptLabel})`,
+      );
+      expect(getWorldRadioState().translationBusy).toBe(false);
+    }
+
+    // 1. pauseWorldRadio()
+    await assertInterruptClearsBusyAndAllowsRetry("pause", () => {
+      pauseWorldRadio();
+    });
+
+    // 2. dismissWorldRadioMiniBar()
+    await assertInterruptClearsBusyAndAllowsRetry("dismiss", () => {
+      dismissWorldRadioMiniBar();
+    });
+
+    // 3. Exclusive audio handoff (Bot FM / Commute Briefing claims focus -> pauseForExclusiveAudio)
+    await assertInterruptClearsBusyAndAllowsRetry("exclusive-audio", () => {
+      pauseBotFmForExclusiveAudio();
+    });
+
+    // 4. Air-gapped / offline branch in tuneWorldRadioStation()
+    const onlineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(true);
+    await assertInterruptClearsBusyAndAllowsRetry("air-gapped", async () => {
+      onlineSpy.mockReturnValue(false);
+      await tuneWorldRadioStation(stationA, { playStatic: false });
+      onlineSpy.mockReturnValue(true);
+    });
   });
 
   it("surfaces explicit user-visible error feedback when Copy PNG clipboard write fails and cleans up timers on unmount", async () => {

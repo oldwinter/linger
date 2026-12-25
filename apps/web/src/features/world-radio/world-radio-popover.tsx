@@ -213,7 +213,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
         if (!dialog.contains(active)) {
           event.preventDefault();
           (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
+        } else if (event.shiftKey && (active === first || active === dialog)) {
           event.preventDefault();
           last.focus();
         } else if (!event.shiftKey && active === last) {
