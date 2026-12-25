@@ -1630,23 +1630,42 @@ func (s *AppStore) CancelRunWithRequestID(ctx context.Context, roomID, runID, re
 	defer release()
 	res, err := client.CancelRoomRunWithRequestID(ctx, roomID, runID, requestID)
 	if err != nil {
-		s.mu.RLock()
-		superseded := s.isRunSupersededLocked(roomID, runID)
-		s.mu.RUnlock()
-		if !superseded {
-			if !s.setTransientErrorForSession(session, api.PresentError(err)) {
-				return api.RoomRunCancelResult{}, context.Canceled
-			}
+		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return api.RoomRunCancelResult{}, context.Canceled
+		}
+		stale := s.isCancelTargetStaleLocked(roomID, runID)
+		if !stale {
+			s.transientError = api.PresentError(err)
+		}
+		s.mu.Unlock()
+		if !stale {
+			s.notify()
 		}
 		return api.RoomRunCancelResult{}, err
+	}
+	if resRunID := strings.TrimSpace(res.RunID); resRunID != "" && resRunID != runID {
+		return api.RoomRunCancelResult{}, fmt.Errorf("state: cancel run receipt run_id mismatch: got %q, want %q", resRunID, runID)
+	}
+	var refreshedRuns []api.RoomRunStatus
+	var refreshedOK bool
+	if res.Status == "already_terminal" {
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, 3*time.Second)
+		runs, rsErr := client.ListRoomRunStatuses(refreshCtx, roomID)
+		cancelRefresh()
+		if rsErr == nil {
+			refreshedRuns = runs
+			refreshedOK = true
+		}
 	}
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.RoomRunCancelResult{}, context.Canceled
 	}
-	superseded := s.isRunSupersededLocked(roomID, runID)
-	if !superseded {
+	stale := s.isCancelTargetStaleLocked(roomID, runID)
+	if !stale {
 		// Never optimistically flip active -> aborted on cancel_requested; keep the
 		// run active until server confirmation or SSE/poll delivers terminal state.
 		if res.Status == "canceled" {
@@ -1656,26 +1675,29 @@ func (s *AppStore) CancelRunWithRequestID(ctx context.Context, roomID, runID, re
 				}
 			}
 			s.rebuildWorkingRoomsLocked()
+		} else if res.Status == "already_terminal" && refreshedOK {
+			s.mergeRoomRunsLocked(roomID, refreshedRuns)
 		}
 		s.transientError = ""
 		s.statusMessage = i18n.T("state.toast.run_cancel_requested")
+	} else if res.Status == "already_terminal" && refreshedOK {
+		s.mergeRoomRunsLocked(roomID, refreshedRuns)
 	}
-	gen := s.connGen
 	s.mu.Unlock()
-	if !superseded {
-		if res.Status == "already_terminal" {
-			s.refreshRoomRunStatusesAsync(ctx, gen, roomID)
-		}
+	if !stale || (res.Status == "already_terminal" && refreshedOK) {
 		s.notify()
 	}
 	return res, nil
 }
 
-// isRunSupersededLocked reports whether runID is no longer active in roomID
-// (already terminal or absent) while a different active run is running in roomID.
-func (s *AppStore) isRunSupersededLocked(roomID, runID string) bool {
+// isCancelTargetStaleLocked reports whether (roomID, runID) is no longer the
+// active stoppable target: either runID is already terminal/absent (including
+// when the room is idle), or runID has already replied while a newer unreplied
+// active run has taken over in roomID.
+func (s *AppStore) isCancelTargetStaleLocked(roomID, runID string) bool {
 	targetActive := false
-	otherActive := false
+	targetReplied := false
+	otherUnrepliedActive := false
 	for _, run := range s.activeRuns {
 		if run.RoomID != roomID {
 			continue
@@ -1683,12 +1705,16 @@ func (s *AppStore) isRunSupersededLocked(roomID, runID string) bool {
 		if run.RunID == runID {
 			if run.Status == "active" {
 				targetActive = true
+				targetReplied = run.Replied
 			}
-		} else if run.Status == "active" {
-			otherActive = true
+		} else if run.Status == "active" && !run.Replied {
+			otherUnrepliedActive = true
 		}
 	}
-	return !targetActive && otherActive
+	if !targetActive {
+		return true
+	}
+	return targetReplied && otherUnrepliedActive
 }
 
 // RedeliverRunInputs retries unconfirmed inputs on a stopped run.

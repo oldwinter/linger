@@ -1152,11 +1152,27 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 				"confirmed_terminal": false,
 			}, "", err
 		}
+		resRunID := strings.TrimSpace(res.RunID)
+		if resRunID != "" && resRunID != runID {
+			mismatchErr := fmt.Errorf("corebridge: cancel run receipt run_id mismatch: got %q, want %q", resRunID, runID)
+			return map[string]any{
+				"room_id":            roomID,
+				"run_id":             runID,
+				"request_id":         reqID,
+				"status":             "delivery_failed",
+				"canceled":           false,
+				"cancel_requested":   false,
+				"confirmed_terminal": false,
+			}, "", mismatchErr
+		}
+		if resRunID == "" {
+			resRunID = runID
+		}
 		confirmedTerminal := res.Status == "canceled" || res.Status == "already_terminal"
 		r.coalescer.MarkDirty("live", "room:"+roomID)
 		return map[string]any{
 			"room_id":            roomID,
-			"run_id":             res.RunID,
+			"run_id":             resRunID,
 			"request_id":         reqID,
 			"status":             res.Status,
 			"canceled":           confirmedTerminal,

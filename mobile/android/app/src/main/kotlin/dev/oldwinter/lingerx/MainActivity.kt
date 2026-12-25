@@ -1471,10 +1471,10 @@ private fun RenderRoomChatDestination(
                 ChatRoutineEditor(state, room, viewModel, source.id) { routineSource = null }
             }
         }
-        val stopControl = if (writable) rememberRunStopControl(detail, state, viewModel) else null
+        val stopControl = if (state.canViewRoomStopControl(roomId)) rememberRunStopControl(detail, state, viewModel) else null
         RoomChatScreen(
             detail = detail,
-            onStopRun = stopControl?.let { ctrl ->
+            onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPED -> null

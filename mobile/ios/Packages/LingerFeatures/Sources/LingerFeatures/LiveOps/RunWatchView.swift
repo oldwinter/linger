@@ -7,17 +7,24 @@ struct RunWatchStopConfirmation: Identifiable {
     let id = UUID()
     let roomId: String
     let runId: String
+    let visitEpoch: UInt64
     let workspace: WorkspaceLease
 
     @MainActor
     func isCurrent(in store: LingerAppStore) -> Bool {
-        workspace === store.currentWorkspace
+        workspace === store.currentWorkspace && visitEpoch == store.runStopVisitEpoch
     }
 
     @MainActor
     func confirm(in store: LingerAppStore) async {
         guard isCurrent(in: store) else { return }
-        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+        await store.cancelRun(
+            roomId: roomId,
+            runId: runId,
+            expectedRequestId: nil,
+            visitEpoch: visitEpoch,
+            workspace: workspace
+        )
     }
 }
 
@@ -198,6 +205,8 @@ public struct RunWatchView: View {
                                 ? store.runStopRetryState
                                 : nil
                             let stopPhase = matchedStop?.phase ?? .idle
+                            let capturedRequestId = stopPhase == .retryRequired ? matchedStop?.requestId : nil
+                            let capturedVisitEpoch = store.runStopVisitEpoch
                             if stopPhase == .retryRequired {
                                 let reasonKey: String = {
                                     switch matchedStop?.failureReason {
@@ -225,15 +234,26 @@ public struct RunWatchView: View {
                                         return TownL10n.string("runwatch_stop_run", language: language)
                                     }
                                 }(),
-                                loading: isBusy || stopPhase == .stopping
+                                // Drive stop loading strictly from stopPhase so 8s timeout unlocks Retry immediately
+                                // even while an earlier hung bridge dispatch has not yet settled.
+                                loading: stopPhase == .stopping
                             ) {
                                 guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
                                 if stopPhase == .retryRequired {
-                                    Task { await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace) }
+                                    Task {
+                                        await store.cancelRun(
+                                            roomId: roomId,
+                                            runId: runId,
+                                            expectedRequestId: capturedRequestId,
+                                            visitEpoch: capturedVisitEpoch,
+                                            workspace: workspace
+                                        )
+                                    }
                                 } else {
                                     stopConfirm = RunWatchStopConfirmation(
                                         roomId: roomId,
                                         runId: runId,
+                                        visitEpoch: capturedVisitEpoch,
                                         workspace: workspace
                                     )
                                 }
@@ -359,7 +379,20 @@ public struct RunWatchView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .onChange(of: workspace?.id) { _, _ in stopConfirm = nil }
+        .onChange(of: workspace?.id) { _, _ in
+            stopConfirm = nil
+            store.leaveRunStopSurface(roomId: roomId, runId: runId)
+        }
+        .onChange(of: currentModel.isLive) { _, isLive in
+            if !isLive {
+                stopConfirm = nil
+                store.reconcileRunStopRetryState(forRoomId: roomId)
+            }
+        }
+        .onDisappear {
+            stopConfirm = nil
+            store.leaveRunStopSurface(roomId: roomId, runId: runId)
+        }
         .sheet(
             item: Binding(
                 get: {

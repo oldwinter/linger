@@ -484,6 +484,9 @@ func (c *Client) CancelRoomRunWithRequestID(ctx context.Context, roomID, runID, 
 		}
 	}
 	out.RunID = strings.TrimSpace(out.RunID)
+	if out.RunID != "" && out.RunID != runID {
+		return RoomRunCancelResult{}, fmt.Errorf("api: cancel run receipt run_id mismatch: got %q, want %q", out.RunID, runID)
+	}
 	if out.RunID == "" {
 		out.RunID = runID
 	}

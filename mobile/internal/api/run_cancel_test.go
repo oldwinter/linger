@@ -109,3 +109,39 @@ func TestCancelRoomRunWithRequestIDForwardsIdempotentKeyAndDecodesStatus(t *test
 		}
 	}
 }
+
+func TestCancelRoomRunWithRequestIDRejectsMismatchedRunIDAndAllowsOmittedRunID(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           AuthModeCompanion,
+		Token:          "lmc_test_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// Mismatched non-empty run_id must fail closed.
+	body = `{"run_id":"run_other","status":"canceled"}`
+	if _, err := client.CancelRoomRunWithRequestID(ctx, "room_1", "run_7", "req-mismatch"); err == nil {
+		t.Fatalf("expected error on mismatched run_id, got nil")
+	}
+
+	// Legacy server omitting run_id stays compatible and fills requested run_id.
+	body = `{"status":"cancel_requested"}`
+	res, err := client.CancelRoomRunWithRequestID(ctx, "room_1", "run_7", "req-legacy")
+	if err != nil {
+		t.Fatalf("expected omitted run_id to succeed, got %v", err)
+	}
+	if res.RunID != "run_7" || res.Status != "cancel_requested" {
+		t.Fatalf("unexpected legacy receipt: %+v", res)
+	}
+}

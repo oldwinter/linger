@@ -41,17 +41,17 @@ internal fun rememberRunStopControl(
     vm: LingerAppViewModel,
 ): RoomStopControlState? {
     val run = selectActiveStopTargetRun(detail.runStatuses, detail.roomId) ?: return null
-    val canControl = state.canStopRun(state, detail.roomId, run.runId) ||
-        (!state.core.online && state.canWriteRoom(detail.roomId) && !state.core.suspended)
-    if (!canControl) return null
+    val canView = state.canViewRoomStopControl(detail.roomId) && !state.core.suspended
+    if (!canView) return null
 
     val stopRetry by vm.runStopRetryState.collectAsState()
     val matchedRetry = stopRetry.takeIf { it.matchesRun(detail.roomId, run.runId) }
     val phase = matchedRetry?.phase ?: RunStopPhase.IDLE
+    val enabled = !state.busy && state.pendingPairConfirmation == null
 
     var confirm by remember(state.identityKey(), detail.roomId, run.runId) { mutableStateOf<LingerUiState?>(null) }
     val origin = confirm
-    if (origin != null && (state.canStopRun(origin, detail.roomId, run.runId) || !state.core.online)) {
+    if (origin != null && enabled && (state.canStopRun(origin, detail.roomId, run.runId) || !state.core.online)) {
         RunStopConfirmSheet(
             body = stringResource(R.string.runwatch_stop_body_named, run.agent.displayName, detail.room?.title().orEmpty()),
             onDismiss = { confirm = null },
@@ -64,18 +64,20 @@ internal fun rememberRunStopControl(
         )
     }
 
+    val capturedRequestId = matchedRetry?.requestId
     return RoomStopControlState(
         runId = run.runId,
         phase = phase,
         failureReason = matchedRetry?.failureReason,
+        enabled = enabled,
         onRequestStop = {
-            if (phase == RunStopPhase.IDLE) {
+            if (enabled && phase == RunStopPhase.IDLE) {
                 confirm = state
             }
         },
         onRetryStop = {
-            if (phase == RunStopPhase.RETRY_REQUIRED) {
-                vm.stopRoomRun(state, detail.roomId, run.runId)
+            if (enabled && phase == RunStopPhase.RETRY_REQUIRED && !capturedRequestId.isNullOrBlank()) {
+                vm.stopRoomRun(state, detail.roomId, run.runId, expectedRequestId = capturedRequestId)
             }
         },
     )

@@ -21,16 +21,19 @@ enum class RunStopFailureReason {
 /**
  * Pure state machine for stopping an active Room Run.
  *
- * Anti-mis-stop invariant: every in-flight stop, 8-second timeout watchdog, and
- * retry prompt is strictly bound to the `(roomId, runId, requestId)` triple.
- * Any late receipt for a mismatched triple is ignored, and switching to a new
- * `runId`, reaching a terminal state, leaving the room, or switching workspace
- * immediately invalidates the prior state.
+ * Anti-mis-stop & out-of-order invariants:
+ * - Online idempotency keeps the same `requestId` across retries for `(roomId, runId)`.
+ * - Every local attempt gets a monotonic `attemptSeq` so a late failure or timeout
+ *   from Attempt 1 can never downgrade Attempt 2 (neither while `STOPPING` nor after
+ *   reaching terminal `STOPPED`).
+ * - Switching to a new `runId`, reaching a terminal state, leaving the foreground
+ *   chat route, or switching workspace immediately clears the prior state.
  */
 data class RunStopRetryState(
     val roomId: String = "",
     val runId: String = "",
     val requestId: String = "",
+    val attemptSeq: Long = 0L,
     val phase: RunStopPhase = RunStopPhase.IDLE,
     val attemptCount: Int = 0,
     val startedAtMs: Long? = null,
@@ -49,22 +52,37 @@ data class RunStopRetryState(
             requestId.isNotBlank() &&
             this.requestId == requestId
 
+    fun matchesAttempt(
+        roomId: String,
+        runId: String,
+        requestId: String,
+        attemptSeq: Long,
+    ): Boolean =
+        matchesRequest(roomId, runId, requestId) &&
+            attemptSeq > 0L &&
+            this.attemptSeq == attemptSeq
+
     fun beginStop(
         roomId: String,
         runId: String,
         nowMs: Long,
         requestId: String = newRunStopRequestId(runId),
+        attemptSeq: Long = this.attemptSeq + 1L,
     ): RunStopRetryState {
         val cleanRoom = roomId.trim()
         val cleanRun = runId.trim()
         if (cleanRoom.isEmpty() || cleanRun.isEmpty()) return this
 
-        // Deduplicate double-taps while a stop for this exact (room, run) is already in flight.
-        if (phase == RunStopPhase.STOPPING && this.roomId == cleanRoom && this.runId == cleanRun) {
+        // Deduplicate double-taps while a stop for this exact (room, run) is already in flight
+        // or already confirmed stopped.
+        if ((phase == RunStopPhase.STOPPING || phase == RunStopPhase.STOPPED) &&
+            this.roomId == cleanRoom &&
+            this.runId == cleanRun
+        ) {
             return this
         }
 
-        // Reuse the idempotent request_id when retrying the exact same (room, run).
+        // Reuse the idempotent wire request_id when retrying the exact same (room, run).
         val effectiveRequestId = if (
             this.roomId == cleanRoom &&
             this.runId == cleanRun &&
@@ -81,11 +99,13 @@ data class RunStopRetryState(
         } else {
             1
         }
+        val nextSeq = maxOf(attemptSeq, this.attemptSeq + 1L)
 
         return RunStopRetryState(
             roomId = cleanRoom,
             runId = cleanRun,
             requestId = effectiveRequestId,
+            attemptSeq = nextSeq,
             phase = RunStopPhase.STOPPING,
             attemptCount = nextAttempt,
             startedAtMs = nowMs,
@@ -100,12 +120,16 @@ data class RunStopRetryState(
         requestId: String,
         status: String,
         confirmedTerminal: Boolean = false,
+        attemptSeq: Long = this.attemptSeq,
     ): RunStopRetryState {
         if (!matchesRequest(roomId, runId, requestId)) return this
+        if (phase == RunStopPhase.STOPPED) return this
         val normalized = status.trim().lowercase()
         val terminal = confirmedTerminal || normalized == "canceled" || normalized == "already_terminal"
         if (!terminal) {
             // cancel_requested is only a receipt; remain STOPPING until terminal confirmation or 8s timeout.
+            // Ignore stale non-terminal receipts from earlier attempts.
+            if (!matchesAttempt(roomId, runId, requestId, attemptSeq)) return this
             return this
         }
         return copy(
@@ -121,8 +145,10 @@ data class RunStopRetryState(
         requestId: String,
         reason: RunStopFailureReason,
         errorMessage: String? = null,
+        attemptSeq: Long = this.attemptSeq,
     ): RunStopRetryState {
-        if (!matchesRequest(roomId, runId, requestId)) return this
+        if (phase != RunStopPhase.STOPPING) return this
+        if (!matchesAttempt(roomId, runId, requestId, attemptSeq)) return this
         return copy(
             phase = RunStopPhase.RETRY_REQUIRED,
             failureReason = reason,
@@ -136,9 +162,10 @@ data class RunStopRetryState(
         requestId: String,
         nowMs: Long,
         timeoutMs: Long = RUN_STOP_TIMEOUT_MS,
+        attemptSeq: Long = this.attemptSeq,
     ): RunStopRetryState {
-        if (!matchesRequest(roomId, runId, requestId)) return this
         if (phase != RunStopPhase.STOPPING) return this
+        if (!matchesAttempt(roomId, runId, requestId, attemptSeq)) return this
         val started = startedAtMs ?: return this
         if (nowMs - started < timeoutMs) return this
         return copy(

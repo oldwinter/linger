@@ -651,6 +651,19 @@ extension LingerAppStore {
         runStopTimeoutTask?.cancel()
         runStopTimeoutTask = nil
         runStopRetryState = RunStopRetryState()
+        runStopVisitEpoch &+= 1
+    }
+
+    public func leaveRunStopSurface(roomId: String, runId: String? = nil) {
+        guard runStopRetryState.phase != .idle else {
+            runStopVisitEpoch &+= 1
+            return
+        }
+        guard runStopRetryState.roomId == roomId else { return }
+        if let runId, !runId.isEmpty, runStopRetryState.runId != runId {
+            return
+        }
+        clearRunStopRetryState()
     }
 
     public func reconcileRunStopRetryState(forRoomId roomId: String?) {
@@ -659,6 +672,8 @@ extension LingerAppStore {
             clearRunStopRetryState()
             return
         }
+        // Background refreshes for another room must never clear the current room's stop state or timer.
+        guard runStopRetryState.roomId == roomId else { return }
         let runs = mergedRoomRunStatuses(forRoomId: roomId)
         let activeTarget = selectActiveStopTargetRun(runs: runs, roomId: roomId)
         let tracked = runs.first { $0.runId == runStopRetryState.runId }
@@ -670,22 +685,57 @@ extension LingerAppStore {
         )
         if reconciled != runStopRetryState {
             if reconciled.phase == .idle {
-                runStopTimeoutTask?.cancel()
-                runStopTimeoutTask = nil
+                clearRunStopRetryState()
+            } else {
+                runStopRetryState = reconciled
             }
-            runStopRetryState = reconciled
         }
     }
 
     @discardableResult
     public func stopGenerating(roomId: String) async -> Bool {
         guard let workspace = currentWorkspace else { return false }
-        return await stopGenerating(roomId: roomId, workspace: workspace)
+        let capturedRunId = activeStopTargetRun(forRoomId: roomId)?.runId
+        let capturedEpoch = runStopVisitEpoch
+        return await stopGenerating(
+            roomId: roomId,
+            targetRunId: capturedRunId,
+            expectedRequestId: nil,
+            visitEpoch: capturedEpoch,
+            workspace: workspace
+        )
     }
 
     @discardableResult
-    func stopGenerating(roomId: String, workspace: WorkspaceLease) async -> Bool {
+    func stopGenerating(
+        roomId: String,
+        targetRunId: String? = nil,
+        expectedRequestId: String? = nil,
+        visitEpoch: UInt64? = nil,
+        workspace: WorkspaceLease
+    ) async -> Bool {
         guard workspace === currentWorkspace else { return false }
+        let effectiveEpoch = visitEpoch ?? runStopVisitEpoch
+        guard effectiveEpoch == runStopVisitEpoch else { return false }
+
+        // Freeze the target run synchronously before any await so an old tap can never
+        // retarget a newly started run after suspension or async scheduling.
+        let frozenRunId = targetRunId ?? activeStopTargetRun(forRoomId: roomId)?.runId
+        if let expectedRequestId {
+            guard let frozenRunId,
+                  !frozenRunId.isEmpty,
+                  runStopRetryState.matchesRequest(roomId: roomId, runId: frozenRunId, requestId: expectedRequestId),
+                  runStopRetryState.phase == .retryRequired
+            else {
+                return false
+            }
+        }
+        if let frozenRunId, !frozenRunId.isEmpty {
+            guard activeStopTargetRun(forRoomId: roomId)?.runId == frozenRunId || core.demoMode else {
+                return false
+            }
+        }
+
         if let task = demoStreamTasksByRoom.removeValue(forKey: roomId) {
             task.cancel()
         }
@@ -694,32 +744,64 @@ extension LingerAppStore {
         {
             demoLocalSentMessagesByRoom[roomId, default: []].append(partial)
             await refreshRoomDetail(roomId: roomId)
-            guard workspace === currentWorkspace else { return false }
+            guard workspace === currentWorkspace, effectiveEpoch == runStopVisitEpoch else { return false }
         }
-        guard let targetRun = activeStopTargetRun(forRoomId: roomId) else {
+        guard let cleanRunId = frozenRunId, !cleanRunId.isEmpty else {
             reconcileRunStopRetryState(forRoomId: roomId)
             return true
         }
-        return await requestStopRun(roomId: roomId, runId: targetRun.runId, workspace: workspace, refreshLive: false)
+        // Re-verify after any await that the captured run is still the active target.
+        guard activeStopTargetRun(forRoomId: roomId)?.runId == cleanRunId || core.demoMode else {
+            return false
+        }
+        return await requestStopRun(
+            roomId: roomId,
+            runId: cleanRunId,
+            expectedRequestId: expectedRequestId,
+            visitEpoch: effectiveEpoch,
+            workspace: workspace,
+            refreshLive: false
+        )
     }
 
     @discardableResult
     func requestStopRun(
         roomId: String,
         runId: String,
+        expectedRequestId: String? = nil,
+        visitEpoch: UInt64? = nil,
         workspace: WorkspaceLease,
         refreshLive: Bool
     ) async -> Bool {
         let cleanRoom = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanRoom.isEmpty, !cleanRun.isEmpty, workspace === currentWorkspace else { return false }
+        let capturedVisitEpoch = visitEpoch ?? runStopVisitEpoch
+        guard capturedVisitEpoch == runStopVisitEpoch else { return false }
+
+        if let expectedRequestId {
+            guard runStopRetryState.matchesRequest(roomId: cleanRoom, runId: cleanRun, requestId: expectedRequestId),
+                  runStopRetryState.phase == .retryRequired
+            else {
+                return false
+            }
+        }
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        let started = runStopRetryState.beginStop(roomId: cleanRoom, runId: cleanRun, nowMs: nowMs)
-        if started == runStopRetryState && started.phase == .stopping {
+        runStopAttemptCounter &+= 1
+        let allocatedSeq = runStopAttemptCounter
+        let started = runStopRetryState.beginStop(
+            roomId: cleanRoom,
+            runId: cleanRun,
+            nowMs: nowMs,
+            requestId: expectedRequestId,
+            attemptSeq: allocatedSeq
+        )
+        if started == runStopRetryState && (started.phase == .stopping || started.phase == .stopped) {
             return false
         }
         let requestId = started.requestId
+        let attemptSeq = started.attemptSeq
         runStopRetryState = started
 
         if core.demoMode {
@@ -732,7 +814,8 @@ extension LingerAppStore {
                 runId: cleanRun,
                 requestId: requestId,
                 status: "canceled",
-                confirmedTerminal: true
+                confirmedTerminal: true,
+                attemptSeq: attemptSeq
             )
             showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
             return true
@@ -745,7 +828,8 @@ extension LingerAppStore {
                 roomId: cleanRoom,
                 runId: cleanRun,
                 requestId: requestId,
-                reason: .offline
+                reason: .offline,
+                attemptSeq: attemptSeq
             )
             let offlineMsg = TownL10n.string("run_stop_offline_hint", table: "StopRetry", language: languagePreference)
             runWatchErrorByRunId[cleanRun] = offlineMsg
@@ -756,25 +840,31 @@ extension LingerAppStore {
         runStopTimeoutTask?.cancel()
         runStopTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(RunStopRetryConstants.timeoutMilliseconds)))
-            guard let self, !Task.isCancelled, workspace === self.currentWorkspace else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  workspace === self.currentWorkspace,
+                  capturedVisitEpoch == self.runStopVisitEpoch,
+                  self.runStopRetryState.matchesAttempt(
+                      roomId: cleanRoom,
+                      runId: cleanRun,
+                      requestId: requestId,
+                      attemptSeq: attemptSeq
+                  )
+            else { return }
             let elapsedNow = Int64(Date().timeIntervalSince1970 * 1000.0)
             let timedOut = self.runStopRetryState.onTimeout(
                 roomId: cleanRoom,
                 runId: cleanRun,
                 requestId: requestId,
-                nowMs: elapsedNow
+                nowMs: elapsedNow,
+                attemptSeq: attemptSeq
             )
             if timedOut != self.runStopRetryState {
                 self.runStopRetryState = timedOut
-                let msg = TownL10n.string("run_stop_not_delivered", table: "StopRetry", language: self.languagePreference)
+                let msg = TownL10n.string("run_stop_timeout_hint", table: "StopRetry", language: self.languagePreference)
                 self.runWatchErrorByRunId[cleanRun] = msg
                 self.showToast(msg, isError: true)
             }
-        }
-
-        runWatchBusyByRunId[cleanRun] = true
-        defer {
-            if workspace === currentWorkspace { runWatchBusyByRunId[cleanRun] = false }
         }
 
         let resp = await dispatchWorkspace(
@@ -786,9 +876,39 @@ extension LingerAppStore {
             ]),
             workspace: workspace
         )
-        guard workspace === currentWorkspace else { return false }
+        guard workspace === currentWorkspace, capturedVisitEpoch == runStopVisitEpoch else { return false }
+
+        let isSameRequest = runStopRetryState.matchesRequest(roomId: cleanRoom, runId: cleanRun, requestId: requestId)
+        let isCurrentAttempt = runStopRetryState.matchesAttempt(
+            roomId: cleanRoom,
+            runId: cleanRun,
+            requestId: requestId,
+            attemptSeq: attemptSeq
+        )
+        guard isSameRequest else {
+            // Stale receipt for a superseded room/run: never emit toasts, cancel timers, or refresh unrelated rooms.
+            return false
+        }
 
         if resp.ok {
+            let receiptRunId = resp.data?.objectValue?["run_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !receiptRunId.isEmpty && receiptRunId != cleanRun {
+                if isCurrentAttempt {
+                    runStopTimeoutTask?.cancel()
+                    runStopTimeoutTask = nil
+                    runStopRetryState = runStopRetryState.onCancelFailure(
+                        roomId: cleanRoom,
+                        runId: cleanRun,
+                        requestId: requestId,
+                        reason: .serverUnconfirmed,
+                        attemptSeq: attemptSeq
+                    )
+                    let msg = TownL10n.string("run_stop_not_delivered", table: "StopRetry", language: languagePreference)
+                    runWatchErrorByRunId[cleanRun] = msg
+                    showToast(msg, isError: true)
+                }
+                return false
+            }
             let status = resp.data?.objectValue?["status"]?.stringValue ?? "cancel_requested"
             let confirmedTerminal = resp.data?.objectValue?["confirmed_terminal"]?.boolValue ?? false
             let updated = runStopRetryState.onCancelAck(
@@ -796,28 +916,31 @@ extension LingerAppStore {
                 runId: cleanRun,
                 requestId: requestId,
                 status: status,
-                confirmedTerminal: confirmedTerminal
+                confirmedTerminal: confirmedTerminal,
+                attemptSeq: attemptSeq
             )
             runStopRetryState = updated
             if updated.phase == .stopped {
                 runStopTimeoutTask?.cancel()
                 runStopTimeoutTask = nil
             }
-            runWatchErrorByRunId.removeValue(forKey: cleanRun)
-            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
+            if updated.phase == .stopped || isCurrentAttempt {
+                runWatchErrorByRunId.removeValue(forKey: cleanRun)
+                showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
+            }
             if refreshLive {
                 await syncRunPresentation(roomId: cleanRoom, runId: cleanRun, workspace: workspace)
-                guard workspace === currentWorkspace else { return true }
+                guard workspace === currentWorkspace, capturedVisitEpoch == runStopVisitEpoch else { return true }
                 await refreshAllScopes(scopes: ["core", "live", "rooms"])
             } else {
                 await refreshRoomDetail(roomId: cleanRoom)
             }
-            if workspace === currentWorkspace {
+            if workspace === currentWorkspace, capturedVisitEpoch == runStopVisitEpoch {
                 reconcileRunStopRetryState(forRoomId: cleanRoom)
             }
             return true
         } else {
-            if runStopRetryState.matchesRequest(roomId: cleanRoom, runId: cleanRun, requestId: requestId) {
+            if isCurrentAttempt {
                 runStopTimeoutTask?.cancel()
                 runStopTimeoutTask = nil
                 let sanitized = CoreErrorSanitizer.sanitize(resp.message)
@@ -826,7 +949,8 @@ extension LingerAppStore {
                     runId: cleanRun,
                     requestId: requestId,
                     reason: .serverUnconfirmed,
-                    errorMessage: sanitized
+                    errorMessage: sanitized,
+                    attemptSeq: attemptSeq
                 )
                 let fallbackMsg = TownL10n.string("run_stop_not_delivered", table: "StopRetry", language: languagePreference)
                 let msg = sanitized ?? fallbackMsg

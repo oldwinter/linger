@@ -25,6 +25,7 @@ public struct ChatComposerView: View {
     public let onRetryUpload: (String) -> Void
     public let onSend: () -> Void
     public let onStopGenerating: () -> Void
+    public let onStopTarget: ((_ runId: String?, _ expectedRequestId: String?, _ visitEpoch: UInt64) -> Void)?
     public let onStartVoice: () -> Void
 
     public init(
@@ -45,6 +46,7 @@ public struct ChatComposerView: View {
         onRetryUpload: @escaping (String) -> Void,
         onSend: @escaping () -> Void,
         onStopGenerating: @escaping () -> Void,
+        onStopTarget: ((_ runId: String?, _ expectedRequestId: String?, _ visitEpoch: UInt64) -> Void)? = nil,
         onStartVoice: @escaping () -> Void
     ) {
         self.store = store
@@ -64,6 +66,7 @@ public struct ChatComposerView: View {
         self.onRetryUpload = onRetryUpload
         self.onSend = onSend
         self.onStopGenerating = onStopGenerating
+        self.onStopTarget = onStopTarget
         self.onStartVoice = onStartVoice
     }
 
@@ -159,7 +162,11 @@ public struct ChatComposerView: View {
     }
 
     private var primaryActionButton: some View {
-        let stopPhase = matchedStopRetryState?.phase ?? .idle
+        let activeRunId = store.activeStopTargetRun(forRoomId: roomId)?.runId
+        let matchedState = matchedStopRetryState
+        let stopPhase = matchedState?.phase ?? .idle
+        let capturedRequestId = stopPhase == .retryRequired ? matchedState?.requestId : nil
+        let capturedVisitEpoch = store.runStopVisitEpoch
         return Group {
             if isStreaming {
                 if stopPhase == .stopping {
@@ -170,7 +177,13 @@ public struct ChatComposerView: View {
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                         .accessibilityLabel(TownL10n.string("run_stop_stopping_a11y", table: "StopRetry", language: language))
                 } else {
-                    Button(action: onStopGenerating) {
+                    Button {
+                        if let onStopTarget {
+                            onStopTarget(activeRunId, capturedRequestId, capturedVisitEpoch)
+                        } else {
+                            onStopGenerating()
+                        }
+                    } label: {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
                             .fill(colors.onPrimary)
                             .frame(width: 13, height: 13)
@@ -201,6 +214,9 @@ public struct ChatComposerView: View {
 
     private func runStopFeedbackStrip(_ stopState: RunStopRetryState) -> some View {
         let isRetry = stopState.phase == .retryRequired
+        let capturedRunId = stopState.runId
+        let capturedRequestId = stopState.requestId
+        let capturedVisitEpoch = store.runStopVisitEpoch
         let labelKey: String = {
             if !isRetry { return "run_stop_stopping" }
             switch stopState.failureReason {
@@ -224,7 +240,13 @@ public struct ChatComposerView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             if isRetry {
-                Button(action: onStopGenerating) {
+                Button {
+                    if let onStopTarget {
+                        onStopTarget(capturedRunId, capturedRequestId, capturedVisitEpoch)
+                    } else {
+                        onStopGenerating()
+                    }
+                } label: {
                     Text(TownL10n.string("run_stop_retry_action", table: "StopRetry", language: language))
                         .font(TownTypography.badge.weight(.semibold))
                         .foregroundStyle(colors.onPrimary)

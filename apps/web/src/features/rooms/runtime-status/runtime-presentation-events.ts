@@ -356,6 +356,16 @@ export function projectRuntimeChatPresentation(
       continue;
     }
     if (event.type === "activity.started") {
+      // A live activity (such as context_compaction) arriving after a stopped
+      // marker in the same segment supersedes the terminal outcome so Stop stays visible.
+      if (selected.terminalOutcome !== undefined) {
+        selected.terminalOutcome = undefined;
+        selected.failure = undefined;
+        if (currentStatus === undefined) {
+          currentStatus = "working";
+          selected.status = "working";
+        }
+      }
       activities.set(event.activity_id, {
         activityEntries:
           event.content?.map((block) => ({

@@ -573,10 +573,23 @@ extension LingerAppStore {
         await cancelRun(roomId: roomId, runId: runId, workspace: workspace)
     }
 
-    func cancelRun(roomId: String, runId: String, workspace: WorkspaceLease) async {
+    func cancelRun(
+        roomId: String,
+        runId: String,
+        expectedRequestId: String? = nil,
+        visitEpoch: UInt64? = nil,
+        workspace: WorkspaceLease
+    ) async {
         guard !runId.isEmpty, workspace === currentWorkspace else { return }
         clearLiveStopRunTarget()
-        _ = await requestStopRun(roomId: roomId, runId: runId, workspace: workspace, refreshLive: true)
+        _ = await requestStopRun(
+            roomId: roomId,
+            runId: runId,
+            expectedRequestId: expectedRequestId,
+            visitEpoch: visitEpoch,
+            workspace: workspace,
+            refreshLive: true
+        )
     }
 
     public func redeliverRunInputs(roomId: String, runId: String) async {

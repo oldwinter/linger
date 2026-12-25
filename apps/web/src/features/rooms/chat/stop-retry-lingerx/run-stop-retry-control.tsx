@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomRunCancelResult } from "@/features/teamhub/teamhub-types";
@@ -30,10 +31,58 @@ export function RunStopRetryControl({
     timeoutMs,
   });
 
+  const containerRef = useRef<HTMLSpanElement | null>(null);
+  const keepFocusOnRetryRef = useRef(false);
+  const prevPhaseRef = useRef(state.phase);
+
   const stopping = state.phase === "stopping";
   const stopped = state.phase === "stopped";
   const retryRequired = state.phase === "retry_required";
   const isTimeout = retryRequired && state.failureReason === "timeout";
+
+  const getStopButton = () =>
+    containerRef.current?.querySelector<HTMLButtonElement>("button") ?? null;
+
+  // While the button is disabled during `stopping`, track whether the user
+  // deliberately moved keyboard focus elsewhere. If focus only fell back to
+  // `document.body` due to disabling, restore focus to the Retry button once
+  // `retry_required` arrives — without ever stealing focus the user moved away.
+  useEffect(() => {
+    if (!stopping) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const btn = getStopButton();
+      if (
+        event.target &&
+        event.target !== btn &&
+        event.target !== document.body &&
+        event.target !== document.documentElement
+      ) {
+        keepFocusOnRetryRef.current = false;
+      }
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn, true);
+    };
+  }, [stopping]);
+
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = state.phase;
+    if (
+      prevPhase === "stopping" &&
+      state.phase === "retry_required" &&
+      keepFocusOnRetryRef.current
+    ) {
+      keepFocusOnRetryRef.current = false;
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        getStopButton()?.focus();
+      }
+    } else if (state.phase !== "stopping") {
+      keepFocusOnRetryRef.current = false;
+    }
+  }, [state.phase]);
 
   const buttonLabel = stopping
     ? t(m.stopping)
@@ -43,17 +92,26 @@ export function RunStopRetryControl({
         ? t(m.retryStop)
         : t(m.stop);
 
+  // Use role="alert" exclusively for failure/timeout to avoid duplicate or
+  // conflicting announcements with the polite status live region.
   const liveAnnouncement = stopping
     ? t(m.stoppingAnnouncement, { name })
     : stopped
       ? t(m.stoppedAnnouncement, { name })
-      : retryRequired
-        ? t(m.retryAvailableAnnouncement, { name })
-        : "";
+      : "";
+
+  const handleClick = () => {
+    const btn = getStopButton();
+    if (btn && document.activeElement === btn) {
+      keepFocusOnRetryRef.current = true;
+    }
+    requestStop();
+  };
 
   return (
     <span
-      className="inline-flex min-w-0 shrink-0 flex-wrap items-center gap-1.5"
+      ref={containerRef}
+      className="inline-flex min-w-0 max-w-full shrink flex-wrap items-center justify-end gap-1.5"
       data-stop-phase={state.phase}
       data-stop-run-id={runId}
     >
@@ -68,8 +126,12 @@ export function RunStopRetryControl({
         }
         disabled={stopping || stopped}
         aria-busy={stopping || undefined}
-        onClick={requestStop}
-        aria-label={t(runtimeMessages.stopAgentTask, { name })}
+        onClick={handleClick}
+        aria-label={
+          retryRequired
+            ? t(m.retryStopAria, { name })
+            : t(runtimeMessages.stopAgentTask, { name })
+        }
       >
         {stopping ? (
           <span
@@ -82,7 +144,7 @@ export function RunStopRetryControl({
       {retryRequired ? (
         <span
           role="alert"
-          className="text-[12px] leading-4 font-medium text-app-danger"
+          className="min-w-0 max-w-full whitespace-normal text-[12px] leading-4 font-medium text-app-danger"
         >
           {isTimeout ? t(m.stopTimedOut) : t(m.stopNotDelivered)}
         </span>

@@ -224,8 +224,9 @@ describe("AgentRunStopButton weak-network timeout, retry, and anti-mis-stop", ()
     });
     expect(stopBtn).toBeEnabled();
     expect(stopBtn).toHaveTextContent("Retry stop");
+    expect(stopBtn).toHaveAccessibleName("Retry stopping Local's task");
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Stop didn't go through",
+      "No stop confirmation after 8s",
     );
 
     // Clicking Retry stop sends the exact same idempotent requestId and confirms stopped.
@@ -496,6 +497,461 @@ describe("RoomExecutionDock stop button visibility during compaction and post-co
         expect.any(String),
       ),
     );
+    queryClient.clear();
+  });
+
+  it("keeps the Stop button visible on direct stopped(completed) -> compaction and post-compaction same-run thinking with replied=true (P2-7)", async () => {
+    const queryClient = new QueryClient();
+    const cancelRoomRun = vi.fn().mockResolvedValue({
+      agent_actor_id: "agent-1",
+      message_ids: ["msg-1"],
+      run_id: "run-compact-direct",
+      status: "cancel_requested" as const,
+    });
+
+    const run = makeRunStatus({
+      id: "run-compact-direct",
+      run_id: "run-compact-direct",
+      replied: true,
+      status: "active",
+    });
+
+    // Direct transition: stopped(completed) -> activity.started(context_compaction) with NO intermediate working status.changed.
+    const directCompactionEvents: TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event_ordinal: "1",
+        segment_id: "seg-1",
+        event: {
+          type: "status.changed",
+          status: "stopped",
+          outcome: "completed",
+        },
+      },
+      {
+        event_ordinal: "2",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-compact-direct",
+          kind: "recovery",
+          title: "context_compaction",
+        },
+      },
+    ];
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RoomExecutionDock
+          cancelRoomRun={cancelRoomRun}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{
+            "run-compact-direct": directCompactionEvents,
+          }}
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const stopDuringDirectCompaction = await screen.findByRole("button", {
+      name: "Stop Local's task",
+    });
+    expect(stopDuringDirectCompaction).toBeEnabled();
+
+    // After compaction completes, the same Run continues thinking while replied remains true.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <RoomExecutionDock
+          cancelRoomRun={cancelRoomRun}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{
+            "run-compact-direct": [
+              ...directCompactionEvents,
+              {
+                event_ordinal: "3",
+                segment_id: "seg-1",
+                event: {
+                  type: "activity.finished",
+                  activity_id: "act-compact-direct",
+                  outcome: "succeeded",
+                },
+              },
+              {
+                event_ordinal: "4",
+                segment_id: "seg-1",
+                event: {
+                  type: "status.changed",
+                  status: "thinking",
+                  title: "Thinking after compaction",
+                },
+              },
+            ],
+          }}
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const stopAfterCompactionThinking = await screen.findByRole("button", {
+      name: "Stop Local's task",
+    });
+    expect(stopAfterCompactionThinking).toBeEnabled();
+    queryClient.clear();
+  });
+});
+
+describe("Round 2 adversarial regression coverage (P1-4, P2-3, P2-6, P2-8, P3)", () => {
+  it("ignores late Attempt 1 failure after Attempt 2 already confirmed stopped or is still stopping (P1-4)", async () => {
+    vi.useFakeTimers();
+    let rejectAttempt1!: (err: Error) => void;
+    let resolveAttempt2!: (res: TeamHubRoomRunCancelResult) => void;
+    const cancel = vi
+      .fn<(requestId: string) => Promise<TeamHubRoomRunCancelResult>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<TeamHubRoomRunCancelResult>((_resolve, reject) => {
+            rejectAttempt1 = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<TeamHubRoomRunCancelResult>((resolve) => {
+            resolveAttempt2 = resolve;
+          }),
+      );
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancel}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-attempt-race"
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btn = screen.getByRole("button", { name: "Stop Local's task" });
+    fireEvent.click(btn);
+    expect(btn).toBeDisabled();
+
+    // Wait 8s so Attempt 1 times out and enters retry_required.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+    expect(btn).toBeEnabled();
+    expect(btn).toHaveAccessibleName("Retry stopping Local's task");
+
+    // Start Attempt 2 (reuses same requestId K, gets attemptSeq = 2).
+    fireEvent.click(btn);
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveTextContent("Stopping");
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(cancel.mock.calls[1]![0]).toBe(cancel.mock.calls[0]![0]);
+
+    // While Attempt 2 is stopping, Attempt 1 rejects late (503).
+    // Attempt 2 must remain stopping with its 8s timer intact!
+    await act(async () => {
+      rejectAttempt1(new Error("503 late failure from attempt 1"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveTextContent("Stopping");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Advance 4s (Attempt 2 still has 4s left); resolve Attempt 2 as canceled -> stopped.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+      resolveAttempt2({
+        agent_actor_id: "actor-a",
+        message_ids: ["msg-1"],
+        run_id: "run-attempt-race",
+        status: "canceled",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(btn).toHaveTextContent("Stopped");
+    expect(btn).toBeDisabled();
+
+    // Advancing past Attempt 2's original 8s deadline cannot revert stopped.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+    expect(btn).toHaveTextContent("Stopped");
+    queryClient.clear();
+  });
+
+  it("ignores late Attempt 1 failure after Attempt 2 already reached stopped (P1-4 pure + hook)", async () => {
+    vi.useFakeTimers();
+    let rejectAttempt1!: (err: Error) => void;
+    const cancel = vi
+      .fn<(requestId: string) => Promise<TeamHubRoomRunCancelResult>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<TeamHubRoomRunCancelResult>((_resolve, reject) => {
+            rejectAttempt1 = reject;
+          }),
+      )
+      .mockResolvedValueOnce({
+        agent_actor_id: "actor-a",
+        message_ids: ["msg-1"],
+        run_id: "run-already-stopped",
+        status: "canceled",
+      });
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancel}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-already-stopped"
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btn = screen.getByRole("button", { name: "Stop Local's task" });
+    fireEvent.click(btn);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+
+    // Attempt 2 confirms canceled immediately.
+    await act(async () => {
+      fireEvent.click(btn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(btn).toHaveTextContent("Stopped");
+
+    // Attempt 1 rejects late after Attempt 2 is already stopped -> must stay stopped.
+    await act(async () => {
+      rejectAttempt1(new Error("late 503"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(btn).toHaveTextContent("Stopped");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    queryClient.clear();
+  });
+
+  it("fails closed when receipt run_id mismatches requested runId and accepts omitted run_id (P2-3)", async () => {
+    const cancelMismatch = vi.fn().mockResolvedValue({
+      agent_actor_id: "actor-a",
+      message_ids: ["msg-1"],
+      run_id: "run-other",
+      status: "canceled" as const,
+    });
+    const queryClient = new QueryClient();
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancelMismatch}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-requested"
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop Local's task" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("not confirmed yet");
+    expect(
+      screen.getByRole("button", { name: "Retry stopping Local's task" }),
+    ).toBeEnabled();
+    view.unmount();
+
+    // Omitted/empty run_id from older server remains backward-compatible.
+    const cancelLegacy = vi.fn().mockResolvedValue({
+      agent_actor_id: "actor-a",
+      message_ids: ["msg-2"],
+      run_id: "",
+      status: "canceled" as const,
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancelLegacy}
+          controlKey="actor-b"
+          name="Local"
+          runId="run-legacy"
+          scopeKey={["teamhub", "tenant-1", "room-1"]}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Stop Local's task" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Stop Local's task" }),
+      ).toHaveTextContent("Stopped"),
+    );
+    queryClient.clear();
+  });
+
+  it("clears retry_required state when leaving the room (dock unmount) or on queryClient.clear() logout (P2-6)", async () => {
+    const queryClient = new QueryClient();
+    const cancelRoomRun = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("503"))
+      .mockResolvedValue({
+        agent_actor_id: "agent-1",
+        message_ids: ["msg-1"],
+        run_id: "run-leave-1",
+        status: "canceled" as const,
+      });
+
+    const run = makeRunStatus({
+      id: "run-leave-1",
+      run_id: "run-leave-1",
+      status: "active",
+      replied: false,
+    });
+
+    const firstMount = render(
+      <QueryClientProvider client={queryClient}>
+        <RoomExecutionDock
+          cancelRoomRun={cancelRoomRun}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{}}
+          scopeKey={["teamhub", "tenant-1", "room-leave"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Stop Local's task" }),
+    );
+    await screen.findByRole("alert");
+    expect(
+      screen.getByRole("button", { name: "Retry stopping Local's task" }),
+    ).toBeEnabled();
+
+    // Leaving the room unmounts RoomExecutionDock and purges stale retry state.
+    firstMount.unmount();
+
+    const secondMount = render(
+      <QueryClientProvider client={queryClient}>
+        <RoomExecutionDock
+          cancelRoomRun={cancelRoomRun}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{}}
+          scopeKey={["teamhub", "tenant-1", "room-leave"]}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Stop Local's task" }),
+    ).toHaveTextContent("Stop");
+    secondMount.unmount();
+
+    // Now test queryClient.clear() (logout / account switch) directly on AgentRunStopButton.
+    const cancelLogout = vi.fn().mockRejectedValue(new Error("offline"));
+    const mountBeforeLogout = render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancelLogout}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-logout-1"
+          scopeKey={["teamhub", "tenant-1", "room-logout"]}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Stop Local's task" }));
+    await screen.findByRole("alert");
+    mountBeforeLogout.unmount();
+
+    act(() => {
+      queryClient.clear();
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancelLogout}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-logout-1"
+          scopeKey={["teamhub", "tenant-1", "room-logout"]}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Stop Local's task" }),
+    ).toHaveTextContent("Stop");
+    queryClient.clear();
+  });
+
+  it("wires retryStopAria, avoids duplicate polite live-region alert text, and restores keyboard focus without stealing user-moved focus (P2-8, P3)", async () => {
+    vi.useFakeTimers();
+    const cancel = vi
+      .fn<(requestId: string) => Promise<TeamHubRoomRunCancelResult>>()
+      .mockImplementation(
+        () => new Promise<TeamHubRoomRunCancelResult>(() => {}),
+      );
+
+    const queryClient = new QueryClient();
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancel}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-focus-1"
+          scopeKey={["teamhub", "tenant-1", "room-focus"]}
+        />
+        <button type="button">Other control</button>
+      </QueryClientProvider>,
+    );
+
+    const stopBtn = screen.getByRole("button", { name: "Stop Local's task" });
+    stopBtn.focus();
+    expect(document.activeElement).toBe(stopBtn);
+
+    fireEvent.click(stopBtn);
+    // Simulate a real browser dropping focus to document.body when the button becomes disabled.
+    document.body.tabIndex = -1;
+    document.body.focus();
+    expect(document.activeElement).toBe(document.body);
+    document.body.removeAttribute("tabindex");
+
+    // Timeout transitions stopping -> retry_required and restores focus to Retry button.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+    const retryBtn = screen.getByRole("button", {
+      name: "Retry stopping Local's task",
+    });
+    expect(retryBtn).toBeEnabled();
+    expect(document.activeElement).toBe(retryBtn);
+
+    // Polite live region is empty while role="alert" is visible (no duplicate/conflicting announcement).
+    const politeRegion = container.querySelector('[aria-live="polite"]');
+    expect(politeRegion).not.toBeNull();
+    expect(politeRegion?.textContent).toBe("");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "No stop confirmation after 8s",
+    );
+
+    // Now click Retry, move focus deliberately to another control, and confirm focus is NOT stolen on next timeout.
+    fireEvent.click(retryBtn);
+    const otherBtn = screen.getByRole("button", { name: "Other control" });
+    otherBtn.focus();
+    expect(document.activeElement).toBe(otherBtn);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+    expect(document.activeElement).toBe(otherBtn);
     queryClient.clear();
   });
 });

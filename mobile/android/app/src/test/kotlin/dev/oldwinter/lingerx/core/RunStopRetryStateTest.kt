@@ -212,4 +212,120 @@ class RunStopRetryStateTest {
         assertTrue(state.canStopRun(state, "room_1", "run_followup_2"))
         assertFalse(state.canStopRun(state, "room_1", "run_missing"))
     }
+
+    @Test
+    fun lateFailureFromAttemptOneNeverDowngradesAttemptTwoStoppingOrStopped() {
+        val attempt1 = RunStopRetryState().beginStop(
+            roomId = "room_1",
+            runId = "run_a",
+            nowMs = 1_000L,
+            requestId = "req_k",
+            attemptSeq = 1L,
+        )
+        val timedOut1 = attempt1.onTimeout(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_k",
+            nowMs = 9_000L,
+            attemptSeq = 1L,
+        )
+        assertEquals(RunStopPhase.RETRY_REQUIRED, timedOut1.phase)
+
+        // Attempt 2 reuses wire requestId = req_k but advances attemptSeq to 2.
+        val attempt2 = timedOut1.beginStop(
+            roomId = "room_1",
+            runId = "run_a",
+            nowMs = 10_000L,
+            attemptSeq = 2L,
+        )
+        assertEquals(RunStopPhase.STOPPING, attempt2.phase)
+        assertEquals("req_k", attempt2.requestId)
+        assertEquals(2L, attempt2.attemptSeq)
+
+        // Case A: Attempt 1 fails late while Attempt 2 is still STOPPING -> Attempt 2 stays STOPPING.
+        val afterLateFailDuringStopping = attempt2.onCancelFailure(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_k",
+            reason = RunStopFailureReason.SERVER_UNCONFIRMED,
+            attemptSeq = 1L,
+        )
+        assertEquals(attempt2, afterLateFailDuringStopping)
+
+        // Late timeout from Attempt 1 must also be ignored during Attempt 2.
+        val afterLateTimeoutDuringStopping = attempt2.onTimeout(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_k",
+            nowMs = 18_500L,
+            attemptSeq = 1L,
+        )
+        assertEquals(attempt2, afterLateTimeoutDuringStopping)
+
+        // Case B: Attempt 2 confirms STOPPED -> late Attempt 1 failure must never downgrade STOPPED.
+        val stopped2 = attempt2.onCancelAck(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_k",
+            status = "canceled",
+            confirmedTerminal = true,
+            attemptSeq = 2L,
+        )
+        assertEquals(RunStopPhase.STOPPED, stopped2.phase)
+        val afterLateFailAfterStopped = stopped2.onCancelFailure(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_k",
+            reason = RunStopFailureReason.NETWORK_ERROR,
+            attemptSeq = 1L,
+        )
+        assertEquals(RunStopPhase.STOPPED, afterLateFailAfterStopped.phase)
+    }
+
+    @Test
+    fun canStopRunRejectsStaleRepliedRunAndCanViewRoomStopControlSurvivesGlobalBusy() {
+        val host = HostProfileDto(id = "host_1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val owner = ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")
+        val core = CoreScopeDto(
+            phase = "connected",
+            online = true,
+            activeHost = host,
+            identity = CurrentIdentityDto(listOf(owner), AccountRefDto("acc_1")),
+            tenantId = "ten_1",
+        )
+        val room = RoomListItemDto(id = "room_1", tenantId = "ten_1", name = "General")
+        val repliedOldRun = RoomRunStatusDto(
+            runId = "run_compact_1",
+            roomId = "room_1",
+            status = RunStatus.ACTIVE,
+            replied = true,
+            createdAt = "2026-12-24T10:00:00Z",
+        )
+        val newFollowUpRun = RoomRunStatusDto(
+            runId = "run_followup_2",
+            roomId = "room_1",
+            status = RunStatus.ACTIVE,
+            replied = false,
+            createdAt = "2026-12-24T10:00:05Z",
+        )
+        val state = LingerUiState(
+            route = AppRoute.RoomChat("room_1"),
+            nativeCoreActive = true,
+            core = core,
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+            activeRoomDetail = RoomDetailScopeDto(
+                roomId = "room_1",
+                room = room,
+                runStatuses = listOf(repliedOldRun, newFollowUpRun),
+            ),
+        )
+        // Only the active stop target (run_followup_2) is accepted; stale replied run_compact_1 is rejected.
+        assertTrue(state.canStopRun(state, "room_1", "run_followup_2"))
+        assertFalse(state.canStopRun(state, "room_1", "run_compact_1"))
+
+        // Global busy must not hide the stop control (it stays viewable and disabled).
+        val busyState = state.copy(busy = true)
+        assertTrue(busyState.canViewRoomStopControl("room_1"))
+        assertFalse(busyState.canWriteRoom("room_1"))
+    }
 }

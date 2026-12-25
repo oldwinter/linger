@@ -22,15 +22,17 @@ public enum RunStopFailureReason: String, Equatable, Sendable {
 
 /// Pure state machine for stopping an active Room Run on iOS.
 ///
-/// Anti-mis-stop invariant: every in-flight stop, 8-second timeout watchdog, and
-/// retry prompt is strictly bound to `(roomId, runId, requestId)`. Any late
-/// receipt or timeout for a mismatched triple is ignored, and switching to a new
-/// `runId`, reaching a terminal state, leaving the room, or switching workspace
-/// immediately clears the prior state.
+/// Anti-mis-stop & out-of-order invariants:
+/// - Online idempotency keeps the same `requestId` across retries for `(roomId, runId)`.
+/// - Every local attempt gets a monotonic `attemptSeq` so a late failure or timeout
+///   from Attempt 1 can never downgrade Attempt 2 (whether `stopping` or `stopped`).
+/// - Switching to a new `runId`, reaching a terminal state, leaving the room/view,
+///   or switching workspace immediately clears the prior state.
 public struct RunStopRetryState: Equatable, Sendable {
     public var roomId: String
     public var runId: String
     public var requestId: String
+    public var attemptSeq: UInt64
     public var phase: RunStopPhase
     public var attemptCount: Int
     public var startedAtMs: Int64?
@@ -41,6 +43,7 @@ public struct RunStopRetryState: Equatable, Sendable {
         roomId: String = "",
         runId: String = "",
         requestId: String = "",
+        attemptSeq: UInt64 = 0,
         phase: RunStopPhase = .idle,
         attemptCount: Int = 0,
         startedAtMs: Int64? = nil,
@@ -50,6 +53,7 @@ public struct RunStopRetryState: Equatable, Sendable {
         self.roomId = roomId
         self.runId = runId
         self.requestId = requestId
+        self.attemptSeq = attemptSeq
         self.phase = phase
         self.attemptCount = attemptCount
         self.startedAtMs = startedAtMs
@@ -71,17 +75,29 @@ public struct RunStopRetryState: Equatable, Sendable {
             && self.requestId == requestId
     }
 
+    public func matchesAttempt(
+        roomId: String,
+        runId: String,
+        requestId: String,
+        attemptSeq: UInt64
+    ) -> Bool {
+        matchesRequest(roomId: roomId, runId: runId, requestId: requestId)
+            && attemptSeq > 0
+            && self.attemptSeq == attemptSeq
+    }
+
     public func beginStop(
         roomId: String,
         runId: String,
         nowMs: Int64,
-        requestId: String? = nil
+        requestId: String? = nil,
+        attemptSeq: UInt64? = nil
     ) -> RunStopRetryState {
         let cleanRoom = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanRoom.isEmpty, !cleanRun.isEmpty else { return self }
 
-        if phase == .stopping && self.roomId == cleanRoom && self.runId == cleanRun {
+        if (phase == .stopping || phase == .stopped) && self.roomId == cleanRoom && self.runId == cleanRun {
             return self
         }
 
@@ -94,10 +110,13 @@ public struct RunStopRetryState: Equatable, Sendable {
         }
 
         let nextAttempt = (self.roomId == cleanRoom && self.runId == cleanRun) ? attemptCount + 1 : 1
+        let minNextSeq = self.attemptSeq &+ 1
+        let resolvedSeq = max(attemptSeq ?? minNextSeq, minNextSeq)
         return RunStopRetryState(
             roomId: cleanRoom,
             runId: cleanRun,
             requestId: effectiveRequestId,
+            attemptSeq: resolvedSeq,
             phase: .stopping,
             attemptCount: nextAttempt,
             startedAtMs: nowMs,
@@ -111,13 +130,18 @@ public struct RunStopRetryState: Equatable, Sendable {
         runId: String,
         requestId: String,
         status: String,
-        confirmedTerminal: Bool = false
+        confirmedTerminal: Bool = false,
+        attemptSeq: UInt64? = nil
     ) -> RunStopRetryState {
         guard matchesRequest(roomId: roomId, runId: runId, requestId: requestId) else { return self }
+        guard phase != .stopped else { return self }
         let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let terminal = confirmedTerminal || normalized == "canceled" || normalized == "already_terminal"
         guard terminal else {
             // cancel_requested is only a receipt; remain stopping until terminal confirmation or 8s timeout.
+            if let attemptSeq, !matchesAttempt(roomId: roomId, runId: runId, requestId: requestId, attemptSeq: attemptSeq) {
+                return self
+            }
             return self
         }
         var next = self
@@ -132,9 +156,14 @@ public struct RunStopRetryState: Equatable, Sendable {
         runId: String,
         requestId: String,
         reason: RunStopFailureReason,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        attemptSeq: UInt64? = nil
     ) -> RunStopRetryState {
-        guard matchesRequest(roomId: roomId, runId: runId, requestId: requestId) else { return self }
+        guard phase == .stopping else { return self }
+        let expectedSeq = attemptSeq ?? self.attemptSeq
+        guard matchesAttempt(roomId: roomId, runId: runId, requestId: requestId, attemptSeq: expectedSeq) else {
+            return self
+        }
         var next = self
         next.phase = .retryRequired
         next.failureReason = reason
@@ -148,10 +177,15 @@ public struct RunStopRetryState: Equatable, Sendable {
         runId: String,
         requestId: String,
         nowMs: Int64,
-        timeoutMs: Int64 = RunStopRetryConstants.timeoutMilliseconds
+        timeoutMs: Int64 = RunStopRetryConstants.timeoutMilliseconds,
+        attemptSeq: UInt64? = nil
     ) -> RunStopRetryState {
-        guard matchesRequest(roomId: roomId, runId: runId, requestId: requestId) else { return self }
-        guard phase == .stopping, let started = startedAtMs, nowMs - started >= timeoutMs else { return self }
+        guard phase == .stopping else { return self }
+        let expectedSeq = attemptSeq ?? self.attemptSeq
+        guard matchesAttempt(roomId: roomId, runId: runId, requestId: requestId, attemptSeq: expectedSeq) else {
+            return self
+        }
+        guard let started = startedAtMs, nowMs - started >= timeoutMs else { return self }
         var next = self
         next.phase = .retryRequired
         next.failureReason = .timeout

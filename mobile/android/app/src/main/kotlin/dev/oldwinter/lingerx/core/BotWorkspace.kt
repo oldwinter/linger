@@ -147,7 +147,21 @@ internal fun LingerUiState.canMarkAllRead(origin: LingerUiState): Boolean {
 internal fun LingerUiState.canStopRun(origin: LingerUiState, roomId: String, runId: String): Boolean =
     canActOn(origin) && canWriteRoom(roomId) && activeRoomDetail?.roomId == roomId &&
         runId.isNotBlank() &&
-        activeRoomDetail.runStatuses.any { it.roomId == roomId && it.isActive && it.runId == runId }
+        selectActiveStopTargetRun(activeRoomDetail.runStatuses, roomId)?.runId == runId
+
+internal fun LingerUiState.canViewRoomStopControl(id: String): Boolean {
+    if (restricted || core.biometricLocked) return false
+    if (!core.demoMode && (!nativeCoreActive || core.identity == null || !core.hasWorkspaceOwner())) return false
+    val room = roomForAccess(id) ?: return false
+    if (room.kind == "thread" && room.parentRoomId != null) {
+        val parents = roomsScope.rooms.filter { it.id == room.parentRoomId }
+        val parent = parents.singleOrNull()
+        if (parent == null) {
+            if (parents.isNotEmpty() || roomAccess?.room !== room || !roomAccess.verifiedWithoutListedParent) return false
+        } else if (parent.tenantId != room.tenantId || parent.isArchived || parent.isLeft) return false
+    }
+    return room.tenantId == identityKey().tenantId && !room.isLeft && !room.isArchived
+}
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
     if (busy || restricted || core.biometricLocked) return false

@@ -151,6 +151,7 @@ data class RoomStopControlState(
     val runId: String,
     val phase: RunStopPhase,
     val failureReason: RunStopFailureReason? = null,
+    val enabled: Boolean = true,
     val onRequestStop: () -> Unit,
     val onRetryStop: () -> Unit,
 )
@@ -276,8 +277,9 @@ fun DesktopMinimalComposer(
                         ComposerCircleButton(
                             iconRes = R.drawable.ic_town_stop,
                             contentDescription = stringResource(R.string.run_stop_retry_a11y),
-                            containerColor = colors.danger,
+                            containerColor = if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f),
                             tint = Color.White,
+                            enabled = stopControl.enabled,
                             onClick = stopControl.onRetryStop,
                         )
                     }
@@ -285,8 +287,9 @@ fun DesktopMinimalComposer(
                         ComposerCircleButton(
                             iconRes = R.drawable.ic_town_stop,
                             contentDescription = stringResource(R.string.bot_stop),
-                            containerColor = colors.ink,
+                            containerColor = if (stopControl.enabled) colors.ink else colors.ink.copy(alpha = 0.45f),
                             tint = colors.canvasChat,
+                            enabled = stopControl.enabled,
                             onClick = stopControl.onRequestStop,
                         )
                     }
@@ -383,8 +386,8 @@ private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(12.dp))
-                    .background(colors.danger)
-                    .clickable(role = Role.Button, onClick = stopControl.onRetryStop)
+                    .background(if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f))
+                    .clickable(enabled = stopControl.enabled, role = Role.Button, onClick = stopControl.onRetryStop)
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
                 Text(
@@ -403,6 +406,7 @@ private fun ComposerCircleButton(
     contentDescription: String,
     containerColor: Color,
     tint: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val haptics = TownTheme.haptics
@@ -410,7 +414,7 @@ private fun ComposerCircleButton(
         modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
-            .clickable(role = Role.Button) {
+            .clickable(enabled = enabled, role = Role.Button) {
                 haptics?.tick()
                 onClick()
             },

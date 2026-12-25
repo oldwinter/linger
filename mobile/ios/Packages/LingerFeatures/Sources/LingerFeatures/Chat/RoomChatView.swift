@@ -267,7 +267,29 @@ public struct RoomChatView: View {
                     },
                     onStopGenerating: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
-                        Task { await store.stopGenerating(roomId: roomId, workspace: currentWorkspace) }
+                        let capturedRunId = store.activeStopTargetRun(forRoomId: roomId)?.runId
+                        let capturedEpoch = store.runStopVisitEpoch
+                        Task {
+                            await store.stopGenerating(
+                                roomId: roomId,
+                                targetRunId: capturedRunId,
+                                expectedRequestId: nil,
+                                visitEpoch: capturedEpoch,
+                                workspace: currentWorkspace
+                            )
+                        }
+                    },
+                    onStopTarget: { targetRunId, expectedRequestId, visitEpoch in
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task {
+                            await store.stopGenerating(
+                                roomId: roomId,
+                                targetRunId: targetRunId,
+                                expectedRequestId: expectedRequestId,
+                                visitEpoch: visitEpoch,
+                                workspace: currentWorkspace
+                            )
+                        }
                     },
                     onStartVoice: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
@@ -298,9 +320,7 @@ public struct RoomChatView: View {
             store.reconcileRunStopRetryState(forRoomId: roomId)
         }
         .onDisappear {
-            if store.runStopRetryState.roomId == roomId {
-                store.clearRunStopRetryState()
-            }
+            store.leaveRunStopSurface(roomId: roomId)
         }
         .onChange(of: store.activeStopTargetRun(forRoomId: roomId)?.runId) { _, _ in
             store.reconcileRunStopRetryState(forRoomId: roomId)
@@ -862,6 +882,9 @@ public struct RoomChatView: View {
                 return TownL10n.string("ios_chat_stop_label", language: language)
             }
         }()
+        let capturedRunId = activeRun?.runId
+        let capturedRequestId = stopPhase == .retryRequired ? matchedStop?.requestId : nil
+        let capturedVisitEpoch = store.runStopVisitEpoch
         return HStack(spacing: 8) {
             ProgressView()
                 .scaleEffect(0.75)
@@ -873,7 +896,15 @@ public struct RoomChatView: View {
             Spacer(minLength: 4)
             Button {
                 guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
-                Task { await store.stopGenerating(roomId: roomId, workspace: workspace) }
+                Task {
+                    await store.stopGenerating(
+                        roomId: roomId,
+                        targetRunId: capturedRunId,
+                        expectedRequestId: capturedRequestId,
+                        visitEpoch: capturedVisitEpoch,
+                        workspace: workspace
+                    )
+                }
             } label: {
                 Text(stopLabel)
                     .font(TownTypography.badge.weight(.semibold))

@@ -10,17 +10,21 @@ export type RunStopFailureReason =
   | "timeout";
 
 /**
- * Pure stop-retry state strictly bound to a `(roomKey, runId, requestId)` triple.
+ * Pure stop-retry state strictly bound to `(roomKey, runId, requestId)` for wire
+ * idempotency AND a monotonic local `attemptSeq` for out-of-order attempt safety.
  *
- * Anti-mis-stop invariant:
- * - Late receipts, rejections, and timeout ticks for any mismatched triple are ignored.
- * - Switching to a new `runId`, changing room/account scope, or reaching a terminal
- *   run state immediately resets the state back to idle.
+ * Anti-mis-stop & out-of-order invariants:
+ * - Retries for the same `(roomKey, runId)` reuse wire `requestId = K` while
+ *   advancing `attemptSeq` so late failures or timeouts from Attempt 1 can never
+ *   downgrade Attempt 2 (neither while `stopping` nor after `stopped`).
+ * - Switching to a new `runId`, changing room/account scope, or reaching a
+ *   terminal run state immediately resets state back to `idle`.
  */
 export interface RunStopRetryState {
   readonly roomKey: string;
   readonly runId: string;
   readonly requestId: string;
+  readonly attemptSeq: number;
   readonly phase: RunStopPhase;
   readonly attemptCount: number;
   readonly startedAtMs: number | null;
@@ -31,6 +35,7 @@ export const INITIAL_RUN_STOP_RETRY_STATE: RunStopRetryState = {
   roomKey: "",
   runId: "",
   requestId: "",
+  attemptSeq: 0,
   phase: "idle",
   attemptCount: 0,
   startedAtMs: null,
@@ -64,6 +69,20 @@ export function matchesStopRequest(
   );
 }
 
+export function matchesStopAttempt(
+  state: RunStopRetryState,
+  roomKey: string,
+  runId: string,
+  requestId: string,
+  attemptSeq: number,
+): boolean {
+  return (
+    matchesStopRequest(state, roomKey, runId, requestId) &&
+    attemptSeq > 0 &&
+    state.attemptSeq === attemptSeq
+  );
+}
+
 export function beginRunStop(
   state: RunStopRetryState,
   input: {
@@ -71,22 +90,23 @@ export function beginRunStop(
     readonly runId: string;
     readonly nowMs: number;
     readonly createRequestId: () => string;
+    readonly attemptSeq?: number;
   },
 ): RunStopRetryState {
   const roomKey = input.roomKey.trim();
   const runId = input.runId.trim();
   if (!roomKey || !runId) return state;
 
-  // Deduplicate rapid double-clicks while stopping this exact (roomKey, runId).
+  // Deduplicate rapid double-clicks while stopping or already stopped for this (roomKey, runId).
   if (
-    state.phase === "stopping" &&
+    (state.phase === "stopping" || state.phase === "stopped") &&
     state.roomKey === roomKey &&
     state.runId === runId
   ) {
     return state;
   }
 
-  // Reuse the idempotent request_id when retrying the exact same (roomKey, runId).
+  // Reuse the idempotent wire request_id when retrying the exact same (roomKey, runId).
   const isRetrySameRun =
     state.roomKey === roomKey &&
     state.runId === runId &&
@@ -98,11 +118,16 @@ export function beginRunStop(
     state.roomKey === roomKey && state.runId === runId
       ? state.attemptCount + 1
       : 1;
+  const nextSeq = Math.max(
+    input.attemptSeq ?? state.attemptSeq + 1,
+    state.attemptSeq + 1,
+  );
 
   return {
     roomKey,
     runId,
     requestId,
+    attemptSeq: nextSeq,
     phase: "stopping",
     attemptCount,
     startedAtMs: input.nowMs,
@@ -117,9 +142,13 @@ export function receiveRunStopAck(
     readonly runId: string;
     readonly requestId: string;
     readonly status: TeamHubRoomRunCancelResult["status"];
+    readonly attemptSeq?: number;
   },
 ): RunStopRetryState {
   if (!matchesStopRequest(state, input.roomKey, input.runId, input.requestId)) {
+    return state;
+  }
+  if (state.phase === "stopped") {
     return state;
   }
   if (input.status === "canceled" || input.status === "already_terminal") {
@@ -141,9 +170,22 @@ export function receiveRunStopFailure(
     readonly runId: string;
     readonly requestId: string;
     readonly reason?: RunStopFailureReason;
+    readonly attemptSeq?: number;
   },
 ): RunStopRetryState {
-  if (!matchesStopRequest(state, input.roomKey, input.runId, input.requestId)) {
+  if (state.phase !== "stopping") {
+    return state;
+  }
+  const expectedSeq = input.attemptSeq ?? state.attemptSeq;
+  if (
+    !matchesStopAttempt(
+      state,
+      input.roomKey,
+      input.runId,
+      input.requestId,
+      expectedSeq,
+    )
+  ) {
     return state;
   }
   return {
@@ -161,12 +203,22 @@ export function receiveRunStopTimeout(
     readonly requestId: string;
     readonly nowMs: number;
     readonly timeoutMs?: number;
+    readonly attemptSeq?: number;
   },
 ): RunStopRetryState {
-  if (!matchesStopRequest(state, input.roomKey, input.runId, input.requestId)) {
+  if (state.phase !== "stopping" || state.startedAtMs === null) {
     return state;
   }
-  if (state.phase !== "stopping" || state.startedAtMs === null) {
+  const expectedSeq = input.attemptSeq ?? state.attemptSeq;
+  if (
+    !matchesStopAttempt(
+      state,
+      input.roomKey,
+      input.runId,
+      input.requestId,
+      expectedSeq,
+    )
+  ) {
     return state;
   }
   const threshold = input.timeoutMs ?? RUN_STOP_TIMEOUT_MS;

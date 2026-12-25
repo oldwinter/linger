@@ -197,6 +197,8 @@ public final class LingerAppStore {
     public var runWatchBusyByRunId: [String: Bool] = [:]
     public var runWatchErrorByRunId: [String: String] = [:]
     public var runStopRetryState: RunStopRetryState = RunStopRetryState()
+    public private(set) var runStopVisitEpoch: UInt64 = 0
+    var runStopAttemptCounter: UInt64 = 0
     var runStopTimeoutTask: Task<Void, Never>?
     public var liveTerminalBusySessionIds: Set<String> = []
     public var liveSnoozeTargetDecision: PendingDecisionDTO? {
