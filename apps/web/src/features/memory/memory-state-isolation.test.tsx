@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
@@ -294,20 +295,27 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("MeetingStoryPage resets selected line on meeting switch", async () => {
+  it("MeetingStoryPage loads cleanly under React.StrictMode and isolates rapid meeting switches", async () => {
     globalThis.localStorage?.clear?.();
     const runtime = createTestTeamHubRuntime();
     const meetings = [meetingA, meetingB];
     runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => ({
       items: query.get("kind") === "meeting" ? meetings : [],
     }));
+    let slowNextMeetingA = false;
+    const delayedMeetingA = deferred<TeamHubMemoryEntry>();
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/memory/{entryId}",
-      ({ params }) =>
-        meetings.find((item) => item.id === params.entryId) ?? meetingA,
+      async ({ params }) => {
+        if (params.entryId === "meeting_a" && slowNextMeetingA) {
+          return await delayedMeetingA.promise;
+        }
+        return meetings.find((item) => item.id === params.entryId) ?? meetingA;
+      },
     );
 
+    const queryClient = createClient();
     const router = createMemoryRouter(
       [
         {
@@ -323,14 +331,22 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     );
 
     render(
-      <QueryClientProvider client={createClient()}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <RouterProvider router={router} />
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>,
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
     );
 
-    const tellButtons = await screen.findAllByRole("button", {
+    // (a) Initial load under StrictMode succeeds with zero Query data undefined error.
+    expect(
+      await screen.findByText("You decided: Ship release A."),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const tellButtons = screen.getAllByRole("button", {
       name: "This is the part I would tell",
     });
     fireEvent.click(tellButtons[0]!);
@@ -338,12 +354,12 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
       screen.getByRole("heading", { name: "The part you would tell" }),
     ).toBeVisible();
 
+    // (b) Rapidly switch A -> B -> A (slow) -> B and resolve slow A late; never errors or bleeds A into B.
     await act(async () => {
       await router.navigate(
         "/t/tenant-northstar/library/meeting-story?entry=meeting_b",
       );
     });
-
     expect(
       await screen.findByText(
         "You decided: Isolate tenant state in all pages.",
@@ -352,5 +368,32 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     expect(
       screen.queryByRole("heading", { name: "The part you would tell" }),
     ).not.toBeInTheDocument();
+
+    queryClient.removeQueries({
+      queryKey: ["teamhub", "tenant-northstar", "personal-memory", "meeting_a"],
+    });
+    slowNextMeetingA = true;
+    await act(async () => {
+      await router.navigate(
+        "/t/tenant-northstar/library/meeting-story?entry=meeting_a",
+      );
+      await router.navigate(
+        "/t/tenant-northstar/library/meeting-story?entry=meeting_b",
+      );
+    });
+    await act(async () => {
+      delayedMeetingA.resolve(meetingA);
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText(
+        "You decided: Isolate tenant state in all pages.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("You decided: Ship release A."),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

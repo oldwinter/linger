@@ -43,33 +43,23 @@ function MeetingStoryPageContent({
   const locale = formatLocale(language);
   const scopeKey = `${tenantId}\0${entryId}`;
   const activeScopeRef = useRef(scopeKey);
-  const seqRef = useRef(0);
   useEffect(() => {
     activeScopeRef.current = scopeKey;
-    seqRef.current += 1;
     return () => {
       activeScopeRef.current = "";
-      seqRef.current += 1;
     };
   }, [scopeKey]);
   const meetings = useMeetings(tenantId);
   const listed = meetings.data?.find((entry) => entry.id === entryId);
   const selected = useQuery({
     enabled: listed !== undefined,
-    queryFn: async ({ signal }) => {
-      const reqScope = scopeKey;
-      const reqSeq = ++seqRef.current;
-      const entry = await teamHubData(
+    queryFn: ({ signal }) =>
+      teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/memory/{entryId}", {
           params: { path: { tenantId, entryId: listed?.id ?? "" } },
           signal,
         }),
-      );
-      if (activeScopeRef.current !== reqScope || seqRef.current !== reqSeq) {
-        return undefined;
-      }
-      return entry;
-    },
+      ),
     queryKey: ["teamhub", tenantId, "personal-memory", listed?.id, "story"],
   });
   const toldPart = useMeetingToldPart(entryId, entryId.length > 0);

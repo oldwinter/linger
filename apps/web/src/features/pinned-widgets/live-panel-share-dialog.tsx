@@ -72,7 +72,9 @@ function LivePanelShareDialogContent({
 
   const scopeKey = `${tenantId}\0${widget.id}`;
   const activeScopeRef = useRef(scopeKey);
-  const seqRef = useRef(0);
+  const scopeSeqRef = useRef(0);
+  const publishSeqRef = useRef(0);
+  const revokeSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
 
   const [title, setTitle] = useState(widget.title);
@@ -94,10 +96,10 @@ function LivePanelShareDialogContent({
 
   useEffect(() => {
     activeScopeRef.current = scopeKey;
-    seqRef.current += 1;
+    scopeSeqRef.current += 1;
     return () => {
       activeScopeRef.current = "";
-      seqRef.current += 1;
+      scopeSeqRef.current += 1;
       publishPendingRef.current = false;
       revokePendingRef.current = false;
       if (copyTimerRef.current !== null) {
@@ -115,9 +117,12 @@ function LivePanelShareDialogContent({
   async function handlePublish(localOnly: boolean) {
     if (publishPendingRef.current || busy) return;
     const reqScope = scopeKey;
-    const reqSeq = ++seqRef.current;
+    const reqScopeSeq = scopeSeqRef.current;
+    const reqPublishSeq = ++publishSeqRef.current;
     const isStale = () =>
-      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== reqScopeSeq ||
+      publishSeqRef.current !== reqPublishSeq;
     const targetTenantId = tenantId;
     const targetWidgetId = widget.id;
     publishPendingRef.current = true;
@@ -141,19 +146,19 @@ function LivePanelShareDialogContent({
         },
       );
 
-      if (isStale()) return;
-
       if (outcome.blocked) {
+        if (isStale()) return;
         setSecretBlocked(outcome.response);
         return;
       }
 
-      setFreshShare(outcome.data.share);
       await queryClient.invalidateQueries({
         queryKey: livePanelSharesQueryKey(targetTenantId, targetWidgetId),
       });
 
       if (isStale()) return;
+
+      setFreshShare(outcome.data.share);
 
       if (localOnly && outcome.data.companion_files?.length) {
         const downloaded = await downloadLocalGardenBundle({
@@ -196,9 +201,12 @@ function LivePanelShareDialogContent({
   async function handleRevoke(shareId: string) {
     if (revokePendingRef.current || revokingId) return;
     const reqScope = scopeKey;
-    const reqSeq = ++seqRef.current;
+    const reqScopeSeq = scopeSeqRef.current;
+    const reqRevokeSeq = ++revokeSeqRef.current;
     const isStale = () =>
-      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== reqScopeSeq ||
+      revokeSeqRef.current !== reqRevokeSeq;
     const targetTenantId = tenantId;
     const targetWidgetId = widget.id;
     revokePendingRef.current = true;
@@ -211,13 +219,11 @@ function LivePanelShareDialogContent({
         targetWidgetId,
         shareId,
       );
-      if (isStale()) return;
-      if (freshShare?.id === shareId) {
-        setFreshShare(null);
-      }
       await queryClient.invalidateQueries({
         queryKey: livePanelSharesQueryKey(targetTenantId, targetWidgetId),
       });
+      if (isStale()) return;
+      setFreshShare((current) => (current?.id === shareId ? null : current));
     } catch {
       if (isStale()) return;
       setErrorMessage(t(m.errorGeneric));

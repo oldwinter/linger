@@ -98,6 +98,9 @@ function AskMeetingPageContent({
       setAskError(true);
     },
     onSuccess: async (_data, variables) => {
+      await queryClient.invalidateQueries({
+        queryKey: meetingQuestionsKey(variables.captureId),
+      });
       if (
         activeScopeRef.current !== variables.reqScope ||
         seqRef.current !== variables.reqSeq
@@ -106,9 +109,6 @@ function AskMeetingPageContent({
       }
       setAskError(false);
       setQuestion("");
-      await queryClient.invalidateQueries({
-        queryKey: meetingQuestionsKey(variables.captureId),
-      });
     },
   });
   const questionId = useId();

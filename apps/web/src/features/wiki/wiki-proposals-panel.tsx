@@ -266,6 +266,15 @@ function WikiProposalsPanelContent({
       ),
     onError: (error, { reqScope, reqSeq, targetTenantId }) => {
       if (
+        error instanceof TeamHubError &&
+        error.status === 409 &&
+        error.code !== "ANNOTATION_LIMIT_REACHED"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
+        });
+      }
+      if (
         activeScopeRef.current !== reqScope ||
         scopeSeqRef.current !== reqSeq
       ) {
@@ -278,9 +287,6 @@ function WikiProposalsPanelContent({
           return;
         }
         setErrorMessage(t(m.proposalsConflictError));
-        void queryClient.invalidateQueries({
-          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
-        });
         return;
       }
       setErrorMessage(t(m.proposalsDecisionFailed));
@@ -318,6 +324,17 @@ function WikiProposalsPanelContent({
       result,
       { decision, proposal, reqScope, reqSeq, targetTenantId },
     ) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "annotations"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki"],
+        }),
+      ]);
       if (
         activeScopeRef.current !== reqScope ||
         scopeSeqRef.current !== reqSeq
@@ -350,17 +367,6 @@ function WikiProposalsPanelContent({
       } else {
         setNotice(t(m.proposalsRejectedNotice, { title }));
       }
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", targetTenantId, "personal-wiki", "annotations"],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", targetTenantId, "personal-wiki"],
-        }),
-      ]);
     },
   });
 

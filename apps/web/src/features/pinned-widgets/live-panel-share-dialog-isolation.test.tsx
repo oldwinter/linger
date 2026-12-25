@@ -11,9 +11,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
+import { livePanelsMessages as m } from "./live-panels.messages";
 import type { PinnedWidget } from "./pinned-widgets-api";
 
 function deferred<T>() {
@@ -174,5 +177,175 @@ describe("LivePanelShareDialog cross-tenant, cross-panel, and reopen isolation",
     expect(
       screen.queryByTestId("live-panel-fresh-share-link"),
     ).not.toBeInTheDocument();
+  });
+
+  it("allows overlapping publish and revoke requests to resolve in either order without deadlocking controls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const widget = makeWidget(
+      "panel_concurrent",
+      "tenant-a",
+      "Ops Pulse",
+      "Live metrics",
+    );
+
+    let activeShares = [
+      {
+        allow_team_live_refresh: true,
+        created_at: "2026-12-20T09:00:00Z",
+        description: "Initial share 1",
+        id: "sh_existing_1",
+        share_token: "existing_token_001",
+        share_url: "/s/panel/existing_token_001",
+        title: "Existing Share 1",
+        updated_at: "2026-12-20T09:00:00Z",
+        widget_id: widget.id,
+      },
+      {
+        allow_team_live_refresh: true,
+        created_at: "2026-12-20T10:00:00Z",
+        description: "Initial share 2",
+        id: "sh_existing_2",
+        share_token: "existing_token_002",
+        share_url: "/s/panel/existing_token_002",
+        title: "Existing Share 2",
+        updated_at: "2026-12-20T10:00:00Z",
+        widget_id: widget.id,
+      },
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares",
+      () => ({ items: activeShares }),
+    );
+
+    const publishGates = [
+      deferred<Record<string, unknown>>(),
+      deferred<Record<string, unknown>>(),
+    ];
+    let publishIndex = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares",
+      async () => await publishGates[publishIndex++]!.promise,
+    );
+
+    const revokeGates = [
+      deferred<Record<string, unknown>>(),
+      deferred<Record<string, unknown>>(),
+    ];
+    let revokeIndex = 0;
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares/{shareId}",
+      async ({ params }) => {
+        const result = await revokeGates[revokeIndex++]!.promise;
+        activeShares = activeShares.filter((s) => s.id !== params.shareId);
+        return result;
+      },
+    );
+
+    const queryClient = createClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider initialState={{ available: true, enabled: false }}>
+            <MemoryRouter>
+              <LivePanelShareDialog
+                onClose={vi.fn()}
+                open
+                tenantId="tenant-a"
+                widget={widget}
+              />
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const revokeLabel = translate(m.shareRevoke);
+    const closeButtons = () =>
+      screen.getAllByRole("button", { name: translate(commonMessages.close) });
+    const submitBtn = () => screen.getByTestId("live-panel-share-submit");
+
+    // Wait for both existing shares to render.
+    const initialRevokes = await screen.findAllByRole("button", {
+      name: revokeLabel,
+    });
+    expect(initialRevokes).toHaveLength(2);
+
+    // Order 1: start Publish, then start Revoke while Publish is in flight; resolve Publish first, then Revoke.
+    fireEvent.click(submitBtn());
+    fireEvent.click(initialRevokes[0]!);
+    expect(submitBtn()).toBeDisabled();
+
+    await act(async () => {
+      publishGates[0]!.resolve({
+        share: {
+          allow_team_live_refresh: true,
+          created_at: "2026-12-25T10:00:00Z",
+          description: "",
+          id: "sh_new_1",
+          share_token: "new_token_001",
+          share_url: "/s/panel/new_token_001",
+          title: "Ops Pulse",
+          updated_at: "2026-12-25T10:00:00Z",
+          widget_id: widget.id,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(submitBtn()).toBeEnabled());
+    expect(closeButtons().every((btn) => !btn.hasAttribute("disabled"))).toBe(
+      true,
+    );
+
+    await act(async () => {
+      revokeGates[0]!.resolve({ ok: true });
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: revokeLabel })).toHaveLength(
+        1,
+      ),
+    );
+    const remainingRevoke = screen.getByRole("button", { name: revokeLabel });
+    expect(remainingRevoke).toBeEnabled();
+
+    // Order 2: start Revoke first, then start Publish while Revoke is in flight; resolve Revoke first, then Publish.
+    fireEvent.click(remainingRevoke);
+    fireEvent.click(submitBtn());
+    expect(submitBtn()).toBeDisabled();
+
+    await act(async () => {
+      revokeGates[1]!.resolve({ ok: true });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      publishGates[1]!.resolve({
+        share: {
+          allow_team_live_refresh: true,
+          created_at: "2026-12-25T10:05:00Z",
+          description: "",
+          id: "sh_new_2",
+          share_token: "new_token_002",
+          share_url: "/s/panel/new_token_002",
+          title: "Ops Pulse",
+          updated_at: "2026-12-25T10:05:00Z",
+          widget_id: widget.id,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(submitBtn()).toBeEnabled());
+    expect(closeButtons().every((btn) => !btn.hasAttribute("disabled"))).toBe(
+      true,
+    );
+    expect(screen.getByTestId("live-panel-fresh-share-link")).toHaveTextContent(
+      "new_token_002",
+    );
   });
 });

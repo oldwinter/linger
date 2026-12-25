@@ -18,7 +18,12 @@ import { IntroductionPage } from "./introduction-page";
 import { WikiCollectionPage } from "./wiki-collection-page";
 import { WikiCurationPanel } from "./wiki-curation-panel";
 import { WikiProposalsPanel } from "./wiki-proposals-panel";
-import { serveWikiStatus } from "./wiki.test-support";
+import {
+  serveWikiDocuments,
+  serveWikiStatus,
+  wikiDocument,
+  wikiStatus,
+} from "./wiki.test-support";
 import { wikiMessages as m } from "./wiki.messages";
 import { wikiSubpagesMessages as sm } from "./wiki-subpages.messages";
 
@@ -214,6 +219,43 @@ describe("Wiki domain cross-tenant and cross-entity state isolation", () => {
 
   it("WikiCollectionPage clears search filter on collection or tenant switch", async () => {
     const runtime = createTestTeamHubRuntime();
+    const baseAlpha = wikiDocument(
+      "doc-alpha-1",
+      "Alpha Atlas.md",
+      "wiki_page",
+    );
+    baseAlpha.from[0]!.page_key = "projects/alpha-atlas.md";
+    const alphaProject = {
+      ...baseAlpha,
+      creator: { ...baseAlpha.creator, tenant_id: "tenant-a" },
+      owner: { ...baseAlpha.owner, tenant_id: "tenant-a" },
+      tenant_id: "tenant-a",
+    };
+
+    const baseBeta = wikiDocument(
+      "doc-beta-1",
+      "Beta Telemetry.md",
+      "wiki_page",
+    );
+    baseBeta.from[0]!.page_key = "topics/beta-telemetry.md";
+    const betaTopic = {
+      ...baseBeta,
+      creator: { ...baseBeta.creator, tenant_id: "tenant-b" },
+      owner: { ...baseBeta.owner, tenant_id: "tenant-b" },
+      tenant_id: "tenant-b",
+    };
+
+    serveWikiStatus(runtime).mockImplementation(({ params }) =>
+      wikiStatus({
+        published_generation: 1,
+        tenant_id: params.tenantId ?? "tenant-a",
+      }),
+    );
+    serveWikiDocuments(runtime).mockImplementation(({ params }) => ({
+      items: params.tenantId === "tenant-b" ? [betaTopic] : [alphaProject],
+      page: { has_more: false },
+    }));
+
     const router = createMemoryRouter(
       [
         {
@@ -232,21 +274,22 @@ describe("Wiki domain cross-tenant and cross-entity state isolation", () => {
       </QueryClientProvider>,
     );
 
-    // Navigate between collections and tenants; query resets even when searchbox renders.
-    const maybeSearch = screen.queryByRole("searchbox");
-    if (maybeSearch) {
-      fireEvent.change(maybeSearch, { target: { value: "Alpha filter" } });
-      expect(maybeSearch).toHaveValue("Alpha filter");
-    }
+    expect(
+      await screen.findByRole("link", { name: /Alpha Atlas/ }),
+    ).toBeVisible();
+    const searchBoxA = await screen.findByRole("searchbox");
+    fireEvent.change(searchBoxA, { target: { value: "Alpha filter" } });
+    expect(searchBoxA).toHaveValue("Alpha filter");
 
     await act(async () => {
       await router.navigate("/t/tenant-b/library/wiki/topics");
     });
 
-    const nextSearch = screen.queryByRole("searchbox");
-    if (nextSearch) {
-      expect(nextSearch).toHaveValue("");
-    }
+    expect(
+      await screen.findByRole("link", { name: /Beta Telemetry/ }),
+    ).toBeVisible();
+    const searchBoxB = await screen.findByRole("searchbox");
+    expect(searchBoxB).toHaveValue("");
   });
 
   it("WikiProposalsPanel resets filter, note draft, and discards late Tenant A decision errors on tenant switch", async () => {
