@@ -158,33 +158,57 @@ function inlinePlainText(
   text: string,
   transformInline?: (segment: string) => string,
 ) {
-  // Parts cycle through prose, a code span's backticks and its literal content.
-  return text
-    .split(/(`+)(.+?)\1/)
-    .map((part, index) => {
-      if (index % 3 === 1) return "";
-      if (index % 3 === 2) return part;
-      const escaped: string[] = [];
-      let next = part
-        .replace(
-          /\\([!-/:-@[-`{-~])/g,
-          (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
-        )
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
-        .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1");
-      if (transformInline) {
-        next = transformInline(next);
-      }
-      return next
-        .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
-        .replace(/\*(\S(?:.*?\S)?)\*/g, "$1")
-        .replace(
-          /(^|[^\p{L}\p{N}_])(___|__|_)(\S(?:.*?\S)?)\2(?![\p{L}\p{N}_])/gu,
-          "$1$3",
-        )
-        .replace(/\uE000(\d+)\uE001/g, (_, at: string) => escaped[Number(at)]!);
-    })
-    .join("");
+  // Protect code spans before any other inline syntax is stripped. A dynamic
+  // marker keeps user-provided private-use characters from being interpreted
+  // as one of our placeholders.
+  const marker = placeholderMarker(text);
+  const code: string[] = [];
+  const escaped: string[] = [];
+  let next = text.replace(
+    /(`+)(.+?)\1/g,
+    (_, _ticks: string, content: string) => {
+      return `${marker}c${code.push(content) - 1}${marker}`;
+    },
+  );
+
+  next = next
+    .replace(
+      /\\([!-/:-@[-`{-~])/g,
+      (_, char: string) => `${marker}e${escaped.push(char) - 1}${marker}`,
+    )
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
+    .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1");
+  if (transformInline) {
+    next = transformInline(next);
+  }
+  next = next
+    .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(/\*(\S(?:.*?\S)?)\*/g, "$1")
+    .replace(
+      /(^|[^\p{L}\p{N}_])(___|__|_)(\S(?:.*?\S)?)\2(?![\p{L}\p{N}_])/gu,
+      "$1$3",
+    );
+
+  return next.replace(
+    new RegExp(
+      `${escapeRegExp(marker)}([ce])(\\d+)${escapeRegExp(marker)}`,
+      "g",
+    ),
+    (_, kind: "c" | "e", at: string) =>
+      kind === "c" ? code[Number(at)]! : escaped[Number(at)]!,
+  );
+}
+
+function placeholderMarker(text: string): string {
+  // Repeating a private-use character until the full marker is absent handles
+  // input containing arbitrary private-use characters while staying compact.
+  let marker = "\uE002";
+  while (text.includes(marker)) marker += "\uE002";
+  return marker;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
