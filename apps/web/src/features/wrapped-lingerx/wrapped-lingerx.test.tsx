@@ -742,6 +742,9 @@ describe("WrappedLingerxPage & entry components", () => {
       { id: "mobile_app", label: "Mobile App", active: true },
       { id: "dingtalk", label: "DingTalk", active: true },
       { id: "unknown_channel", label: "Custom Channel", active: true },
+      { id: "constructor", label: "Constructor Channel", active: true },
+      { id: "toString", label: "ToString Channel", active: true },
+      { id: "valueOf", label: "ValueOf Channel", active: true },
     ];
     renderWrappedPage({ summaryResponse: summary });
 
@@ -760,6 +763,9 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(within(act3).getAllByText(zhText.act3ChannelMobile)).toHaveLength(2);
     expect(within(act3).getByText(zhText.act3ChannelDingTalk)).toBeVisible();
     expect(within(act3).getByText("Custom Channel")).toBeVisible();
+    expect(within(act3).getByText("Constructor Channel")).toBeVisible();
+    expect(within(act3).getByText("ToString Channel")).toBeVisible();
+    expect(within(act3).getByText("ValueOf Channel")).toBeVisible();
 
     fireEvent.click(screen.getByTestId("wrapped-pill-5"));
     const act5 = screen.getByTestId("wrapped-stage-summary");

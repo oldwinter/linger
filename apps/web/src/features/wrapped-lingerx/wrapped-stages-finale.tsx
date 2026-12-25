@@ -97,10 +97,11 @@ export function Act3LocalAutonomyStage({
   readonly privacy: boolean;
 }) {
   const t = useT();
-  const channelLabel = (id: string, fallback: string): string =>
-    CHANNEL_LABEL_MESSAGES[channelMessageId(id)]
-      ? t(CHANNEL_LABEL_MESSAGES[channelMessageId(id)])
-      : fallback;
+  const channelLabel = (id: string, fallback: string): string => {
+    const messageId = channelMessageId(id);
+    if (!Object.hasOwn(CHANNEL_LABEL_MESSAGES, messageId)) return fallback;
+    return t(CHANNEL_LABEL_MESSAGES[messageId]);
+  };
   const la = summary.localAutonomy;
   const kg = la.knowledgeGrowth;
   const stampLabel =

@@ -133,7 +133,7 @@
 /* Electron macOS uses hiddenInset, so the native traffic lights occupy the
    first 38px of the full-height WebView. Keep every Wrapped act below that
    strip while browsers and compact layouts retain the existing viewport. */
-:root[data-desktop-chrome="inset"] .lxw-stage {
+:root[data-desktop-chrome="inset"] .lxw-root:not(.has-sample-strip) .lxw-stage {
   top: var(--desktop-inset-top, 38px);
   height: calc(100% - var(--desktop-inset-top, 38px));
 }
