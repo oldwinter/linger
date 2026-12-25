@@ -916,14 +916,17 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 		current = session.Models.CurrentModelID
 	}
 	var fallback effortCatalog
-	for _, level := range antigravityConfigOptionValues(session.ConfigOptions, "thought_level") {
-		if ValidEffortToken(level) {
-			fallback.add(level, "")
-		}
-	}
 	fallbackDefault := ""
 	if thought := antigravityConfigOption(session.ConfigOptions, "thought_level"); thought != nil {
-		fallbackDefault = strings.TrimSpace(thought.CurrentValue)
+		if strings.TrimSpace(thought.ID) != "" {
+			for _, choice := range thought.flattenedChoices() {
+				level := strings.TrimSpace(choice.Value)
+				if ValidEffortToken(level) {
+					fallback.add(level, strings.TrimSpace(choice.Description))
+				}
+			}
+			fallbackDefault = strings.TrimSpace(thought.CurrentValue)
+		}
 	}
 	for _, family := range families.flattenedChoices() {
 		var efforts effortCatalog
@@ -935,8 +938,8 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 		isCurrent := family.Value == families.CurrentValue
 		defaultEffort := ""
 		if len(efforts.options) == 0 {
-			efforts = fallback
 			if isCurrent {
+				efforts = fallback
 				defaultEffort = fallbackDefault
 			}
 		} else if isCurrent {

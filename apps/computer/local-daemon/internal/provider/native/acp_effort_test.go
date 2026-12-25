@@ -25,10 +25,10 @@ func checkACPEfforts(t *testing.T, got *EffortSupport, wantDefault string, want 
 func TestAntigravityCatalogEffortSources(t *testing.T) {
 	var session acpSession
 	if err := json.Unmarshal([]byte(`{
-		"models":{"currentModelId":"pro-high","availableModels":[{"modelId":"pro-high"},{"modelId":"pro-low"}]},
+		"models":{"currentModelId":"pro-high","availableModels":[{"modelId":"pro-high"},{"modelId":"pro-low"},{"modelId":"claude-sonnet-4"}]},
 		"configOptions":[
 			{"id":"model","currentValue":"pro","options":[
-				{"group":"models","options":[{"value":"pro","name":"Pro"},{"value":"flash","name":"Flash"}]}
+				{"group":"models","options":[{"value":"pro","name":"Pro"},{"value":"claude-sonnet-4","name":"Claude Sonnet 4"}]}
 			]},
 			{"id":"thought_level","currentValue":"medium","options":[
 				{"group":"levels","options":[{"value":"medium"},{"value":"none"},{"value":"medium"},{"value":"bad!"}]}
@@ -39,11 +39,11 @@ func TestAntigravityCatalogEffortSources(t *testing.T) {
 	}
 	models := antigravityCatalog(session, map[string]int{"pro": 64000}).Models
 	if len(models) != 2 || !models[0].Default || models[0].ID != "pro" || models[0].Label != "Pro" ||
-		models[0].ContextWindow != 64000 || models[1].ID != "flash" || models[1].Default {
+		models[0].ContextWindow != 64000 || models[1].ID != "claude-sonnet-4" || models[1].Default {
 		t.Fatalf("unexpected grouped families: %+v", models)
 	}
 	checkACPEfforts(t, models[0].Effort, "high", "low", "high")
-	checkACPEfforts(t, models[1].Effort, "", "medium", "none")
+	checkACPEfforts(t, models[1].Effort, "")
 }
 
 func TestAntigravityCatalogThoughtLevelFallback(t *testing.T) {
@@ -59,7 +59,11 @@ func TestAntigravityCatalogThoughtLevelFallback(t *testing.T) {
 		{"config only", []acpConfigOption{model, thought}, "medium", []string{"none", "medium"}},
 		{"no thought level", []acpConfigOption{model}, "", nil},
 		{"no choices", []acpConfigOption{model, {ID: "thought_level", CurrentValue: "low"}}, "", nil},
-		{"category wins", []acpConfigOption{model, {ID: "thought_level", CurrentValue: "none"}, thought}, "medium", []string{"none", "medium"}},
+		{"declared thought level", []acpConfigOption{model, {ID: "thought_level", Category: "thought_level", CurrentValue: "medium", Options: []acpConfigOptionEntry{{Value: "none"}, {Value: "medium"}}}}, "medium", []string{"none", "medium"}},
+		{"empty group", []acpConfigOption{model, {ID: "thought_level", CurrentValue: "low", Options: []acpConfigOptionEntry{{Group: "levels"}}}}, "", nil},
+		{"unlisted current value", []acpConfigOption{model, {ID: "thought_level", CurrentValue: "ultra", Options: []acpConfigOptionEntry{{Value: "low"}, {Value: "high"}}}}, "", []string{"low", "high"}},
+		{"all invalid choices", []acpConfigOption{model, {ID: "thought_level", CurrentValue: "low", Options: []acpConfigOptionEntry{{Value: "bad!"}}}}, "", nil},
+		{"empty thought ID", []acpConfigOption{model, {Category: "thought_level", CurrentValue: "low", Options: []acpConfigOptionEntry{{Value: "low"}}}}, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			models := antigravityCatalog(acpSession{ConfigOptions: tc.options}, nil).Models
