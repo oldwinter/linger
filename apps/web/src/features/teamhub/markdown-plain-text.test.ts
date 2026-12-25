@@ -92,6 +92,34 @@ describe("markdownPlainText", () => {
       "before \uE002 and inside after",
     );
   });
+
+  it("does not pair emphasis across inline code spans", () => {
+    expect(markdownPlainText("**A** (`x`) **B**")).toBe("A (x) B");
+    expect(markdownPlainText("*A*`x`*B*")).toBe("AxB");
+    expect(markdownPlainText("~~A~~`x`~~B~~")).toBe("AxB");
+    expect(markdownPlainText("__A__`x`__B__")).toBe("AxB");
+    expect(markdownPlainText("**A** and **B**")).toBe("A and B");
+  });
+
+  it("preserves long private-use input and remains linear with many code spans", () => {
+    const input =
+      "\uE000".repeat(12_000) +
+      "\uE001".repeat(12_000) +
+      "\uE002".repeat(12_000) +
+      "`x`".repeat(4_000);
+    const started = performance.now();
+    const plain = markdownPlainText(input);
+    const elapsed = performance.now() - started;
+
+    expect(plain).toBe(
+      "\uE000".repeat(12_000) +
+        "\uE001".repeat(12_000) +
+        "\uE002".repeat(12_000) +
+        "x".repeat(4_000),
+    );
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
   it("returns empty string for null or undefined inputs (#999)", () => {
     expect(markdownPlainText(null)).toBe("");
     expect(markdownPlainText(undefined)).toBe("");
@@ -149,6 +177,15 @@ describe("stripMarkdownForTts", () => {
       "**`old_fn()`** and ~~`new_fn()`~~ with __`snake_case`__ and foo_`bar`_baz";
     expect(stripMarkdownForTts(sample)).toBe(
       "old_fn() and new_fn() with snake_case and foo_bar_baz",
+    );
+  });
+
+  it("keeps code immediately after a collapsed URL", () => {
+    expect(stripMarkdownForTts("See https://example.com/`foo` now")).toBe(
+      "See example.comfoo now",
+    );
+    expect(stripMarkdownForTts("Run https://example.com/`old_fn()`.")).toBe(
+      "Run example.comold_fn().",
     );
   });
 

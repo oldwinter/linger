@@ -3,6 +3,8 @@ import { stripPointChatEnvelopeForPreview } from "./point-chat-envelope";
 const fenceMarker = /^\s{0,3}(`{3,}|~{3,})/;
 const tableDelimiter = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const thematicBreak = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
+const inlinePlaceholder = /\uE000([cep])(\d+)\uE001/g;
+const privateUsePlaceholder = /\uE000p(\d+)\uE001/g;
 // Web-search citation markers an Agent leaves in its text; the timeline shows
 // them as an unavailable source, and previews/speech have no room for them.
 const citationMarker = /\uE200cite\uE202[^\uE200\uE201]*\uE201/gu;
@@ -63,7 +65,7 @@ function stripHtmlComments(text: string): string {
 function sanitizeSpeechInline(text: string): string {
   return text
     .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, " ")
-    .replace(/https?:\/\/[^\s<>)\]]+/gi, collapseBareUrl);
+    .replace(/https?:\/\/[^\s<>)\]\uE000\uE001]+/gi, collapseBareUrl);
 }
 
 function collapseBareUrl(raw: string): string {
@@ -158,23 +160,24 @@ function inlinePlainText(
   text: string,
   transformInline?: (segment: string) => string,
 ) {
-  // Protect code spans before any other inline syntax is stripped. A dynamic
-  // marker keeps user-provided private-use characters from being interpreted
-  // as one of our placeholders.
-  const marker = placeholderMarker(text);
+  // Protect code spans before any other inline syntax is stripped. The fixed
+  // private-use delimiters are escaped first in ordinary text, so user input
+  // containing either delimiter remains distinct from our placeholders.
   const code: string[] = [];
   const escaped: string[] = [];
+  const privateUse: string[] = [];
   let next = text.replace(
-    /(`+)(.+?)\1/g,
-    (_, _ticks: string, content: string) => {
-      return `${marker}c${code.push(content) - 1}${marker}`;
-    },
+    /[\uE000\uE001]/g,
+    (char: string) => `\uE000p${privateUse.push(char) - 1}\uE001`,
   );
+  next = next.replace(/(`+)(.+?)\1/g, (_, _ticks: string, content: string) => {
+    return `\uE000c${code.push(content) - 1}\uE001`;
+  });
 
   next = next
     .replace(
       /\\([!-/:-@[-`{-~])/g,
-      (_, char: string) => `${marker}e${escaped.push(char) - 1}${marker}`,
+      (_, char: string) => `\uE000e${escaped.push(char) - 1}\uE001`,
     )
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
@@ -184,31 +187,30 @@ function inlinePlainText(
     next = transformInline(next);
   }
   next = next
-    .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
-    .replace(/\*(\S(?:.*?\S)?)\*/g, "$1")
+    .replace(/(\*\*\*|\*\*|~~)(\S|\S.*?\S)\1/g, "$2")
+    .replace(/\*(\S|\S.*?\S)\*/g, "$1")
     .replace(
-      /(^|[^\p{L}\p{N}_])(___|__|_)(\S(?:.*?\S)?)\2(?![\p{L}\p{N}_])/gu,
+      /(^|[^\p{L}\p{N}_])(___|__|_)(\S|\S.*?\S)\2(?![\p{L}\p{N}_])/gu,
       "$1$3",
     );
 
   return next.replace(
-    new RegExp(
-      `${escapeRegExp(marker)}([ce])(\\d+)${escapeRegExp(marker)}`,
-      "g",
-    ),
-    (_, kind: "c" | "e", at: string) =>
-      kind === "c" ? code[Number(at)]! : escaped[Number(at)]!,
+    inlinePlaceholder,
+    (_, kind: "c" | "e" | "p", at: string) => {
+      const index = Number(at);
+      if (kind === "c") return restorePrivateUse(code[index]!, privateUse);
+      if (kind === "e") return escaped[index]!;
+      return privateUse[index]!;
+    },
   );
 }
 
-function placeholderMarker(text: string): string {
-  // Repeating a private-use character until the full marker is absent handles
-  // input containing arbitrary private-use characters while staying compact.
-  let marker = "\uE002";
-  while (text.includes(marker)) marker += "\uE002";
-  return marker;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function restorePrivateUse(
+  text: string,
+  privateUse: readonly string[],
+): string {
+  return text.replace(
+    privateUsePlaceholder,
+    (_, at: string) => privateUse[Number(at)]!,
+  );
 }
