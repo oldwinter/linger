@@ -117,23 +117,65 @@ const DEFAULT_VERDICT_LABELS: DecisionVerdictLabels = {
   weightsMissing: "Add a positive weight to compare options",
 };
 
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function stripLoneSurrogates(value: string): string {
+  let result = "";
+  let sliceStart = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      result += value.slice(sliceStart, i);
+      sliceStart = i + 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      result += value.slice(sliceStart, i);
+      sliceStart = i + 1;
+    }
+  }
+  return sliceStart === 0 ? value : result + value.slice(sliceStart);
+}
+
 /**
- * Single-pass O(n) Unicode code-point-safe truncation so non-BMP characters
- * (such as emoji) are never split into dangling UTF-16 surrogate halves.
+ * Single-pass O(n) fail-closed Unicode truncation: strips unpaired UTF-16
+ * surrogates and slices on full grapheme clusters (falling back to code points
+ * when `Intl.Segmenter` is unavailable) so ZWJ sequences, variation-selector
+ * emoji, and regional flags are never split.
  */
 export function truncateCodePoints(
   text: string,
   maxCodePoints: number,
 ): string {
-  if (maxCodePoints <= 0) return "";
+  if (!text || Number.isNaN(maxCodePoints)) return "";
+  const limit = Math.floor(maxCodePoints);
+  if (limit <= 0) return "";
+  const sanitized = stripLoneSurrogates(text);
+  if (!Number.isFinite(limit)) return sanitized;
   let count = 0;
   let endIndex = 0;
-  for (const ch of text) {
-    if (count >= maxCodePoints) break;
-    count += 1;
-    endIndex += ch.length;
+  if (GRAPHEME_SEGMENTER) {
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(sanitized)) {
+      if (count >= limit) break;
+      count += 1;
+      endIndex += segment.length;
+    }
+  } else {
+    for (const ch of sanitized) {
+      if (count >= limit) break;
+      count += 1;
+      endIndex += ch.length;
+    }
   }
-  return endIndex >= text.length ? text : text.slice(0, endIndex);
+  return endIndex >= sanitized.length
+    ? sanitized
+    : sanitized.slice(0, endIndex);
 }
 
 export function createLocalId(prefix: string): string {

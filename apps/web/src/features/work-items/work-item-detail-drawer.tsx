@@ -519,7 +519,12 @@ export function WorkItemDetailDrawer({
           ? document.activeElement
           : null;
       if (event.shiftKey) {
-        if (!active || !drawer.contains(active) || active === first) {
+        if (
+          !active ||
+          !drawer.contains(active) ||
+          active === first ||
+          active === drawer
+        ) {
           event.preventDefault();
           last.focus();
         }

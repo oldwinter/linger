@@ -202,20 +202,49 @@ describe("decision draft evaluation", () => {
     expect(result.evaluations[0]?.missingSources).toBe(2);
   });
 
-  it("truncates non-BMP emoji titles by Unicode code points without splitting surrogate pairs", () => {
+  it("truncates non-BMP emoji titles safely by grapheme clusters, fails closed on invalid limits, and strips lone surrogates", () => {
     const emojiTitle = `${"🚀📌✅🛡️".repeat(20)}tail`;
     const truncated = truncateCodePoints(emojiTitle, 64);
+    const segmenter = new Intl.Segmenter(undefined, {
+      granularity: "grapheme",
+    });
 
-    expect([...truncated]).toHaveLength(64);
+    expect([...segmenter.segment(truncated)]).toHaveLength(64);
+    expect(truncated.endsWith("🛡️")).toBe(true);
     expect(() => encodeURIComponent(truncated)).not.toThrow();
     expect(truncated).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
     expect(truncated).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+
+    // Fail-closed limit handling (NaN, fractional < 1, negative, -Infinity, +Infinity).
+    expect(truncateCodePoints("hello", Number.NaN)).toBe("");
+    expect(truncateCodePoints("hello", 0.5)).toBe("");
+    expect(truncateCodePoints("hello", -5)).toBe("");
+    expect(truncateCodePoints("hello", Number.NEGATIVE_INFINITY)).toBe("");
+    expect(truncateCodePoints("hello", 1.9)).toBe("h");
+    expect(truncateCodePoints("hello", Number.POSITIVE_INFINITY)).toBe("hello");
+
+    // Grapheme cluster preservation (ZWJ family, variation selector, regional flags).
+    expect(truncateCodePoints("👨‍👩‍👧‍👦family", 1)).toBe("👨‍👩‍👧‍👦");
+    expect(truncateCodePoints("🛡️shield", 1)).toBe("🛡️");
+    expect(truncateCodePoints("🇺🇸🇨🇳", 1)).toBe("🇺🇸");
+    expect(truncateCodePoints("🇺🇸🇨🇳", 2)).toBe("🇺🇸🇨🇳");
+
+    // Lone UTF-16 surrogate sanitization across finite and +Infinity limits.
+    const sanitizedFinite = truncateCodePoints("\uD800abc", 10);
+    const sanitizedInfinite = truncateCodePoints(
+      "\uD800abc\uDC00",
+      Number.POSITIVE_INFINITY,
+    );
+    expect(sanitizedFinite).toBe("abc");
+    expect(sanitizedInfinite).toBe("abc");
+    expect(() => encodeURIComponent(sanitizedFinite)).not.toThrow();
+    expect(() => encodeURIComponent(sanitizedInfinite)).not.toThrow();
 
     const draft = createInitialDecisionDraft({
       content: `${"🚀".repeat(63)}📌✅🛡️`,
       sourceLabel: "Mobile audit",
     });
-    expect([...draft.title]).toHaveLength(64);
+    expect([...segmenter.segment(draft.title)]).toHaveLength(64);
     expect(draft.title.endsWith("📌")).toBe(true);
     expect(() => encodeURIComponent(draft.title)).not.toThrow();
   });

@@ -298,6 +298,19 @@ describe("WorkItemDetailDrawer < lg overlay ergonomics", () => {
     fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(last);
 
+    // Shift+Tab from the root drawer container (tabIndex={-1}) must wrap to last without escaping.
+    drawer.focus();
+    expect(document.activeElement).toBe(drawer);
+    const rootShiftTab = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Tab",
+      shiftKey: true,
+    });
+    window.dispatchEvent(rootShiftTab);
+    expect(rootShiftTab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(last);
+
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
 
