@@ -68,6 +68,10 @@ import type { CodeToken } from "./code-block-highlight";
 import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
 import { LazyMathMarkdown } from "./chat-ux-lingerx/math-markdown-lazy";
 import { getBaseRemarkParsePlugins } from "./chat-ux-lingerx/math-markdown-parse-plugins";
+import { useCodeBlockWrap } from "./code-table-ux-lingerx/code-wrap-preference";
+import { CodeWrapToggle } from "./code-table-ux-lingerx/code-wrap-toggle";
+import { pickSafeTableCellStyle } from "./code-table-ux-lingerx/table-cell-align";
+import { TableCopyToolbar } from "./code-table-ux-lingerx/table-copy-toolbar";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),
@@ -437,20 +441,13 @@ const markdownComponents: Components = {
     );
   },
   table({ children, node }) {
-    return (
-      <div className="tiptap-table-scroll-wrapper">
-        <BlockQuoteButton kind="table" position={node?.position} />
-        <div className="tiptap-table-scroll-viewport">
-          <table>{children}</table>
-        </div>
-      </div>
-    );
+    return <MarkdownTable position={node?.position}>{children}</MarkdownTable>;
   },
-  td({ children }) {
-    return <td>{children}</td>;
+  td({ children, style }) {
+    return <td style={pickSafeTableCellStyle(style)}>{children}</td>;
   },
-  th({ children }) {
-    return <th>{children}</th>;
+  th({ children, style }) {
+    return <th style={pickSafeTableCellStyle(style)}>{children}</th>;
   },
   ul({ children }) {
     return <ul>{children}</ul>;
@@ -499,6 +496,31 @@ function mapQuoteLines(
       return { block, exact };
     },
   };
+}
+
+function MarkdownTable({
+  children,
+  position,
+}: {
+  children?: ReactNode;
+  position?: QuotePosition;
+}) {
+  const tableRef = useRef<HTMLTableElement>(null);
+  const { quote } = useContext(MarkdownLinksContext);
+  const hasQuoteAction = Boolean(
+    quote && position && quote.resolve(position)?.block.kind === "table",
+  );
+  return (
+    <div className="tiptap-table-scroll-wrapper group/table relative">
+      <BlockQuoteButton kind="table" position={position} />
+      <TableCopyToolbar hasQuoteAction={hasQuoteAction} tableRef={tableRef} />
+      <div
+        className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
+      >
+        <table ref={tableRef}>{children}</table>
+      </div>
+    </div>
+  );
 }
 
 function BlockQuoteButton({
@@ -1162,6 +1184,7 @@ function MarkdownCodeBlock({
   );
   const [expanded, setExpanded] = useState(false);
   const [tokens, setTokens] = useState<readonly CodeToken[] | null>(null);
+  const { isWrapped, toggleWrap } = useCodeBlockWrap();
   const t = useT();
   const copied = copyState === "copied";
   const copyFailed = copyState === "failed";
@@ -1251,11 +1274,11 @@ function MarkdownCodeBlock({
       data-language={language}
     >
       <div className="message-code-header">
-        <div className="message-code-meta">
-          <span className="message-code-lang">
+        <div className="message-code-meta overflow-hidden whitespace-nowrap">
+          <span className="message-code-lang truncate">
             {language ?? t(chatMessages.codeBlockDefaultLabel)}
           </span>
-          <span className="message-code-lines">
+          <span className="message-code-lines shrink-0">
             {t(chatMessages.codeLineCount, { count: lineCount })}
           </span>
         </div>
@@ -1282,6 +1305,13 @@ function MarkdownCodeBlock({
             </button>
           ) : null}
           {!isMermaid && (
+            <CodeWrapToggle
+              collapsible={collapsible}
+              onToggle={toggleWrap}
+              wrapped={isWrapped}
+            />
+          )}
+          {!isMermaid && (
             <CodeDownloadButton code={normalizedCode} language={language} />
           )}
           {copyFailed ? (
@@ -1302,8 +1332,52 @@ function MarkdownCodeBlock({
         </div>
       </div>
       <div className="message-code-body">
-        <pre ref={preRef}>
-          <code className={codeClassName}>
+        <pre
+          className={
+            isWrapped
+              ? "whitespace-pre-wrap break-words"
+              : "whitespace-pre break-normal overflow-x-auto"
+          }
+          data-code-wrap={isWrapped ? "true" : "false"}
+          ref={preRef}
+          style={
+            isWrapped
+              ? {
+                  overflowWrap: "anywhere",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }
+              : {
+                  overflowWrap: "normal",
+                  whiteSpace: "pre",
+                  wordBreak: "normal",
+                }
+          }
+        >
+          <code
+            className={[
+              codeClassName,
+              isWrapped
+                ? "whitespace-pre-wrap break-words"
+                : "whitespace-pre break-normal",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            data-code-wrap={isWrapped ? "true" : "false"}
+            style={
+              isWrapped
+                ? {
+                    overflowWrap: "anywhere",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                  }
+                : {
+                    overflowWrap: "normal",
+                    whiteSpace: "pre",
+                    wordBreak: "normal",
+                  }
+            }
+          >
             {tokens
               ? tokens.map((token, index) =>
                   token.kind === "plain" ? (

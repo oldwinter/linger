@@ -27,6 +27,8 @@ import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
 import { subscribeProfileReviewCards } from "@/features/review-cards/profile-review-cards";
 import { chatUxMessages } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-lingerx.messages";
 import { subscribeChatUxPreferences } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
+import { codeTableUxMessages } from "@/features/rooms/chat/code-table-ux-lingerx/code-table-ux-lingerx.messages";
+import { subscribeCodeWrapPreference } from "@/features/rooms/chat/code-table-ux-lingerx/code-wrap-preference";
 import { subscribeReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
 import { replyTelemetryMessages } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry.messages";
 import { subscribeReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
@@ -79,6 +81,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     readAloudMessages.browserPreferenceLabel,
   "features/rooms/chat/chat-ux-lingerx/chat-ux-preferences.ts":
     chatUxMessages.browserPreferenceLabel,
+  "features/rooms/chat/code-table-ux-lingerx/code-wrap-preference.ts":
+    codeTableUxMessages.browserPreferenceLabel,
   "features/search/command-palette-lingerx/command-palette-pins-storage.ts":
     commandPaletteLingerxMessages.browserPreferenceLabel,
   "features/rooms/sidebar-stream-lingerx/sidebar-stream-storage.ts":
@@ -134,6 +138,7 @@ export function BrowserPreferencesSettings({
       subscribeReplyTelemetryVisibility(refresh),
       subscribeReadAloudRate(refresh),
       subscribeChatUxPreferences(refresh),
+      subscribeCodeWrapPreference(refresh),
       subscribeCommandPalettePins(refresh),
       subscribeSidebarStreamPreferences(refresh),
     ];

@@ -1,0 +1,15 @@
+{
+  "codeTableUxLingerx": {
+    "copyTable": "复制表格",
+    "copiedTable": "已复制",
+    "copyTableFailed": "复制失败",
+    "copyTableAria": "复制为富文本表格",
+    "copiedTableAria": "表格已复制",
+    "copyTableFailedAria": "无法复制表格",
+    "wrapCodeLines": "自动换行",
+    "scrollCodeHorizontally": "横向滚动",
+    "wrapCodeLinesAria": "长代码自动换行",
+    "scrollCodeHorizontallyAria": "切换为横向滚动代码",
+    "browserPreferenceLabel": "代码块自动换行"
+  }
+}
