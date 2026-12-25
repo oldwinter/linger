@@ -14,6 +14,8 @@ type RoomCompactionTarget struct {
 	Window                                                   int64
 }
 
+// RoomCompactionTarget resolves the runtime shown in the room gauge only for
+// the active agent's sponsor, after checking the caller's room access.
 func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, actorID string) (RoomCompactionTarget, error) {
 	var target RoomCompactionTarget
 	room, err := s.AuthorizedRoom(ctx, accountID, roomID)
