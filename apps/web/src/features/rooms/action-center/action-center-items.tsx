@@ -42,6 +42,7 @@ import { SourceJumpLink } from "../source-jump-link";
 import type { TenantRunningTask } from "../use-room-activity";
 import { formatTaskElapsed } from "../working-now";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterLayoutMessages as lm } from "./live-center-layout.messages";
 import {
   needsYouInboxQueryKey,
   type SnoozePresetId,
@@ -98,12 +99,22 @@ function formatTerminalBlockKind(
   }
 }
 
+export function decisionSnoozeTarget(item: TeamHubNeedsYouDecisionItem) {
+  const title = item.card?.title?.trim();
+  const room =
+    item.room_name?.trim() || item.card?.requester?.display_name?.trim();
+  if (title && room && title !== room) return `${title} · ${room}`;
+  return title || room || item.decision_id;
+}
+
 export function SnoozePresetBar({
   disabled,
   onSnooze,
+  targetLabel,
 }: {
   disabled?: boolean;
   onSnooze: (preset: SnoozePresetId) => Promise<void> | void;
+  targetLabel?: string;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -167,6 +178,11 @@ export function SnoozePresetBar({
     return (
       <button
         aria-expanded={false}
+        aria-label={
+          targetLabel
+            ? t(lm.rowAction, { action: t(m.snooze), target: targetLabel })
+            : t(m.snooze)
+        }
         className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
         disabled={disabled}
         onClick={() => setOpen(true)}
@@ -275,6 +291,7 @@ export function InboxDecisionCardRow({
   };
 
   const targetRoom = roomsById?.get(item.room_id);
+  const snoozeTarget = decisionSnoozeTarget(item);
   const roomMessageHref =
     targetRoom?.kind === "thread" &&
     targetRoom.parent_room_id &&
@@ -300,6 +317,10 @@ export function InboxDecisionCardRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {item.snoozed && onUnsnooze ? (
             <button
+              aria-label={t(lm.rowAction, {
+                action: t(m.unsnooze),
+                target: snoozeTarget,
+              })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
@@ -309,7 +330,11 @@ export function InboxDecisionCardRow({
               <span>{t(m.unsnooze)}</span>
             </button>
           ) : onSnooze ? (
-            <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+            <SnoozePresetBar
+              disabled={pending}
+              onSnooze={onSnooze}
+              targetLabel={snoozeTarget}
+            />
           ) : null}
           <SourceJumpLink
             aria-label={t(m.openRoomAria, { name: item.room_name })}
@@ -365,6 +390,8 @@ export function InboxHerdrTerminalRow({
   const [replyError, setReplyError] = useState<string | null>(null);
 
   const displayTitle = item.title || item.name || item.app || item.address;
+  const snoozeTarget =
+    displayTitle?.trim() || item.computer_name?.trim() || item.id;
 
   const submitReply = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -411,6 +438,10 @@ export function InboxHerdrTerminalRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {item.snoozed && onUnsnooze ? (
             <button
+              aria-label={t(lm.rowAction, {
+                action: t(m.unsnooze),
+                target: snoozeTarget,
+              })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
@@ -420,7 +451,11 @@ export function InboxHerdrTerminalRow({
               <span>{t(m.unsnooze)}</span>
             </button>
           ) : onSnooze ? (
-            <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+            <SnoozePresetBar
+              disabled={pending}
+              onSnooze={onSnooze}
+              targetLabel={snoozeTarget}
+            />
           ) : null}
           {onOpenTerminal ? (
             <button
@@ -538,6 +573,8 @@ export function InboxWaitingWorkItemRow({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const { work_item: item } = entry;
+  const title = item.title?.trim();
+  const snoozeTarget = title ? `#${item.number} · ${title}` : `#${item.number}`;
   const canResume =
     item.state === "waiting" && !item.task_execution && Boolean(onResume);
 
@@ -599,6 +636,10 @@ export function InboxWaitingWorkItemRow({
           ) : null}
           {entry.snoozed && onUnsnooze ? (
             <button
+              aria-label={t(lm.rowAction, {
+                action: t(m.unsnooze),
+                target: snoozeTarget,
+              })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
@@ -608,7 +649,11 @@ export function InboxWaitingWorkItemRow({
               <span>{t(m.unsnooze)}</span>
             </button>
           ) : onSnooze ? (
-            <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+            <SnoozePresetBar
+              disabled={pending}
+              onSnooze={onSnooze}
+              targetLabel={snoozeTarget}
+            />
           ) : null}
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">

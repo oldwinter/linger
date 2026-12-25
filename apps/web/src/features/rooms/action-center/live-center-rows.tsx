@@ -51,7 +51,7 @@ import type {
 import { workingDuration } from "../working-duration";
 import { formatTaskElapsed } from "../working-now";
 import { formatLatestActivityStage } from "./action-center-failure-distribution";
-import { SnoozePresetBar } from "./action-center-items";
+import { decisionSnoozeTarget, SnoozePresetBar } from "./action-center-items";
 import { DrawerRoomAvatar, roomDisplayName } from "./action-center-room-avatar";
 import type {
   ActiveRoomEntry,
@@ -803,6 +803,7 @@ export function LiveCenterDecisionCard({
 }) {
   const { t } = useTranslation();
   const requester = decision.card?.requester;
+  const snoozeTarget = decisionSnoozeTarget(decision);
   const href = decisionMessageHref(tenantId, decision, roomsById);
 
   return (
@@ -866,6 +867,10 @@ export function LiveCenterDecisionCard({
         <div className="flex shrink-0 flex-wrap items-center gap-1">
           {decision.snoozed && onUnsnooze ? (
             <button
+              aria-label={t(lm.rowAction, {
+                action: t(m.unsnooze),
+                target: snoozeTarget,
+              })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
@@ -875,7 +880,11 @@ export function LiveCenterDecisionCard({
               <span>{t(m.unsnooze)}</span>
             </button>
           ) : onSnooze ? (
-            <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+            <SnoozePresetBar
+              disabled={pending}
+              onSnooze={onSnooze}
+              targetLabel={snoozeTarget}
+            />
           ) : null}
 
           <SourceJumpLink
@@ -1955,6 +1964,7 @@ export function LiveCenterDueTrackingRow({
   const sourceLink = tenantId
     ? resolveTrackingItemSourceLink(item.source_ref, tenantId, roomsById)
     : null;
+  const snoozeTarget = item.content?.trim() || item.id;
   const dueLabel =
     item.due_text ||
     (item.due_at ? formatDateTime(item.due_at, undefined, locale) : "");
@@ -2049,6 +2059,10 @@ export function LiveCenterDueTrackingRow({
           <div className="flex flex-wrap items-center gap-1.5">
             {item.snoozed && onUnsnooze ? (
               <button
+                aria-label={t(lm.rowAction, {
+                  action: t(m.unsnooze),
+                  target: snoozeTarget,
+                })}
                 className={trackingActionButtonClass}
                 disabled={pending}
                 onClick={() => void onUnsnooze()}
@@ -2058,7 +2072,11 @@ export function LiveCenterDueTrackingRow({
                 <span>{t(m.unsnooze)}</span>
               </button>
             ) : !item.snoozed && onSnooze ? (
-              <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+              <SnoozePresetBar
+                disabled={pending}
+                onSnooze={onSnooze}
+                targetLabel={snoozeTarget}
+              />
             ) : null}
           </div>
           {sourceLink ? (

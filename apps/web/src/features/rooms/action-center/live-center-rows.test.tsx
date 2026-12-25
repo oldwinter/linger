@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { expect, it, vi } from "vitest";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
@@ -6,6 +7,7 @@ import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type { TenantRunningTask } from "../use-room-activity";
+import { InboxWaitingWorkItemRow } from "./action-center-items";
 import { LiveCenterWorkItemRow } from "./live-center-rows";
 
 function createTestWorkItemEntry(
@@ -88,6 +90,41 @@ function createTestWorkItemEntry(
     roomName,
   };
 }
+
+it.each([false, true])(
+  "identifies waiting items by number and title (snoozed=%s)",
+  (snoozed) => {
+    render(
+      <MemoryRouter>
+        {[12, 13].map((number) => (
+          <InboxWaitingWorkItemRow
+            entry={{
+              needs_approval: false,
+              pending_decision_ids: [],
+              snoozed,
+              work_item: {
+                ...createTestWorkItemEntry({ number }).entry.item,
+                state: "waiting",
+              },
+            }}
+            key={number}
+            onNavigate={vi.fn()}
+            onSnooze={vi.fn()}
+            onUnsnooze={vi.fn()}
+            tenantId="tenant"
+          />
+        ))}
+      </MemoryRouter>,
+    );
+    for (const number of [12, 13]) {
+      const name = `${snoozed ? "Unsnooze" : "Snooze"} #${number} · Review`;
+      expect(screen.getByRole("button", { name })).toHaveAttribute(
+        "aria-label",
+        name,
+      );
+    }
+  },
+);
 
 it("uses the available metadata width and exposes full Agent and Room names", () => {
   const { agentName, entry, roomName } = createTestWorkItemEntry();
