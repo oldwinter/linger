@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -38,17 +39,49 @@ func TestNormalizeRuntimeCommandsSanitizesDedupesAndCaps(t *testing.T) {
 		t.Fatalf("got[2] = %+v, want grill-me", got[2])
 	}
 
-	// Verify 200-entry cap preserves first-seen order.
+	// Verify 128-entry cap preserves first-seen order.
 	many := make([]RuntimeCommand, 0, MaxRuntimeCommands+25)
 	for i := range MaxRuntimeCommands + 25 {
 		many = append(many, RuntimeCommand{Name: fmt.Sprintf("cmd-%03d", i)})
 	}
 	capped := NormalizeRuntimeCommands(many)
-	if len(capped) != MaxRuntimeCommands {
-		t.Fatalf("len(capped) = %d, want %d", len(capped), MaxRuntimeCommands)
+	if len(capped) != MaxRuntimeCommands || MaxRuntimeCommands != 128 {
+		t.Fatalf("len(capped) = %d, want %d (128)", len(capped), MaxRuntimeCommands)
 	}
 	if capped[0].Name != "cmd-000" || capped[MaxRuntimeCommands-1].Name != fmt.Sprintf("cmd-%03d", MaxRuntimeCommands-1) {
 		t.Fatalf("capped bounds = (%s, %s)", capped[0].Name, capped[MaxRuntimeCommands-1].Name)
+	}
+
+	// Verify >64-char command name is dropped, >240-rune description and >160-rune hint
+	// are truncated cleanly, and ASCII control chars / ANSI escapes / newlines are stripped.
+	overlongName := strings.Repeat("a", MaxRuntimeCommandNameRunes+1)
+	exactName := strings.Repeat("b", MaxRuntimeCommandNameRunes)
+	dirtyDesc := "Use \x1b[31mred\x1b[0m\x00\x07\x7f\tline1\r\nline2 " + strings.Repeat("d", MaxRuntimeCommandDescriptionRunes+50)
+	dirtyHint := "\x1b]0;title\x07path\x00\x1b[1m\n\t/etc/hosts " + strings.Repeat("h", MaxRuntimeCommandHintRunes+50)
+	hardened := NormalizeRuntimeCommands([]RuntimeCommand{
+		{Name: overlongName, Description: "must be dropped"},
+		{Name: exactName, Description: dirtyDesc, Input: &RuntimeCommandInput{Hint: dirtyHint}},
+	})
+	if len(hardened) != 1 || hardened[0].Name != exactName {
+		t.Fatalf("hardened = %+v, want only exact-length name", hardened)
+	}
+	if utf8.RuneCountInString(hardened[0].Description) > MaxRuntimeCommandDescriptionRunes {
+		t.Fatalf("description runes = %d, want <= %d", utf8.RuneCountInString(hardened[0].Description), MaxRuntimeCommandDescriptionRunes)
+	}
+	if strings.ContainsAny(hardened[0].Description, "\x00\x07\x1b\x7f\r\n\t") {
+		t.Fatalf("description still contains control chars: %q", hardened[0].Description)
+	}
+	if !strings.HasPrefix(hardened[0].Description, "Use red line1 line2 ") {
+		t.Fatalf("description sanitization unexpected: %q", hardened[0].Description)
+	}
+	if hardened[0].Input == nil || utf8.RuneCountInString(hardened[0].Input.Hint) > MaxRuntimeCommandHintRunes {
+		t.Fatalf("hint = %+v, want <= %d runes", hardened[0].Input, MaxRuntimeCommandHintRunes)
+	}
+	if strings.ContainsAny(hardened[0].Input.Hint, "\x00\x07\x1b\x7f\r\n\t") {
+		t.Fatalf("hint still contains control chars: %q", hardened[0].Input.Hint)
+	}
+	if !strings.HasPrefix(hardened[0].Input.Hint, "path /etc/hosts ") {
+		t.Fatalf("hint sanitization unexpected: %q", hardened[0].Input.Hint)
 	}
 }
 
@@ -128,6 +161,30 @@ func TestNormalizeRuntimeDirectivesValidation(t *testing.T) {
 	}
 	if got.PromptBody != "Line 1\n  Line 2" {
 		t.Fatalf("PromptBody = %q, want multiline trimmed body", got.PromptBody)
+	}
+
+	// Leading slash-command smuggling tokens are stripped across spaces/newlines,
+	// while real filesystem paths containing a second '/' (e.g. /etc/hosts) are preserved.
+	smuggled := "  /usage /GOAL\n/plan /etc/hosts check\nline 2  "
+	sanitized, err := NormalizeRuntimeDirectives(&httpapi.RuntimeDirectives{
+		Runtime:    &runtime,
+		Commands:   []string{"goal"},
+		PromptBody: &smuggled,
+	})
+	if err != nil {
+		t.Fatalf("NormalizeRuntimeDirectives smuggled prompt_body: %v", err)
+	}
+	if sanitized.PromptBody != "/etc/hosts check\nline 2" {
+		t.Fatalf("PromptBody = %q, want %q", sanitized.PromptBody, "/etc/hosts check\nline 2")
+	}
+
+	onlySlashes := "/usage /goal"
+	strippedEmpty, err := NormalizeRuntimeDirectives(&httpapi.RuntimeDirectives{
+		Commands:   []string{"goal"},
+		PromptBody: &onlySlashes,
+	})
+	if err != nil || strippedEmpty.PromptBody != "" {
+		t.Fatalf("onlySlashes: got %+v err=%v, want empty PromptBody", strippedEmpty, err)
 	}
 
 	invalidCases := []struct {

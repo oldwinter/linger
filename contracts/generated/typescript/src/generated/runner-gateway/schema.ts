@@ -568,7 +568,7 @@ export const runnerGatewayEnvelopeSchema = {
         },
         available_commands: {
           type: "array",
-          maxItems: 200,
+          maxItems: 128,
           items: {
             $ref: "#/$defs/RuntimeCommand",
           },
@@ -582,7 +582,7 @@ export const runnerGatewayEnvelopeSchema = {
         hint: {
           type: "string",
           minLength: 1,
-          maxLength: 240,
+          maxLength: 160,
         },
       },
     },
@@ -600,7 +600,7 @@ export const runnerGatewayEnvelopeSchema = {
         description: {
           type: "string",
           minLength: 1,
-          maxLength: 500,
+          maxLength: 240,
         },
         input: {
           $ref: "#/$defs/RuntimeCommandInput",

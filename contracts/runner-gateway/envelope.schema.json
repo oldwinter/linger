@@ -564,7 +564,7 @@
         },
         "available_commands": {
           "type": "array",
-          "maxItems": 200,
+          "maxItems": 128,
           "items": {
             "$ref": "#/$defs/RuntimeCommand"
           }
@@ -578,7 +578,7 @@
         "hint": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 240
+          "maxLength": 160
         }
       }
     },
@@ -596,7 +596,7 @@
         "description": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 500
+          "maxLength": 240
         },
         "input": {
           "$ref": "#/$defs/RuntimeCommandInput"

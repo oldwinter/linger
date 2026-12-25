@@ -2894,7 +2894,7 @@ export interface RuntimeDiagnostic {
   managed_services?: ManagedServices;
   health?: RuntimeHealth;
   /**
-   * @maxItems 200
+   * @maxItems 128
    */
   available_commands?: RuntimeCommand[];
 }

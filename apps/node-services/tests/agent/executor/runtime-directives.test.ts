@@ -27,6 +27,7 @@ import {
   acceptedNotificationInput,
   isGoalModeDirectives,
   renderAcceptedNotification,
+  sanitizeRuntimeDirectivePromptBody,
   selectBatchRuntimeDirectives,
 } from "../../../src/agent/prompt/accepted-notification.js";
 import { createAgentLogger } from "../../../src/agent/observability/agent-log.js";
@@ -182,6 +183,9 @@ describe("runtime_directives extraction, passthrough, watchdog, and goal_state",
     expect(rendered.runtimeDirectives).toEqual(msg.runtimeDirectives);
     expect(selectBatchRuntimeDirectives([msg])).toEqual(msg.runtimeDirectives);
     expect(isGoalModeDirectives(msg.runtimeDirectives)).toBe(true);
+    expect(
+      sanitizeRuntimeDirectivePromptBody(" /usage /GOAL\n/etc/hosts check "),
+    ).toBe("/etc/hosts check");
   });
 
   it("forwards runtime_directives from acceptedNotification through RunLoop, local-backend, and RemoteCodexProvider onto run.start and omits when absent", async () => {

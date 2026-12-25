@@ -45,6 +45,30 @@ const RUNTIME_COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const MAX_RUNTIME_DIRECTIVE_COMMANDS = 8;
 const MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS = 50_000;
 
+const isLeadingSlashCommandToken = (token: string): boolean => {
+  if (token.length < 2 || !token.startsWith("/")) return false;
+  const slug = token.slice(1);
+  if (slug.includes("/")) return false;
+  return RUNTIME_COMMAND_NAME_PATTERN.test(slug.toLowerCase());
+};
+
+/**
+ * Trims surrounding whitespace and strips consecutive leading `/<slug>`
+ * slash-command tokens (across spaces/newlines) so `prompt_body` cannot
+ * smuggle extra directives like `/usage`, while preserving real paths such as
+ * `/etc/hosts`.
+ */
+export function sanitizeRuntimeDirectivePromptBody(raw: string): string {
+  let rest = raw.trim();
+  while (rest.startsWith("/")) {
+    const match = /\s/u.exec(rest);
+    const token = match ? rest.slice(0, match.index) : rest;
+    if (!isLeadingSlashCommandToken(token)) break;
+    rest = match ? rest.slice(match.index).trimStart() : "";
+  }
+  return rest;
+}
+
 /**
  * Validates and normalizes structured runtime directives carried on a Message
  * or `acceptedNotification`. Strips at most one leading `/`, lowercases,
@@ -102,12 +126,12 @@ export function normalizeRuntimeDirectives(
         ? record.promptBody
         : undefined;
   if (rawBody !== undefined && !rawBody.includes("\0")) {
-    const trimmed = rawBody.trim();
+    const sanitized = sanitizeRuntimeDirectivePromptBody(rawBody);
     if (
-      trimmed.length > 0 &&
-      [...trimmed].length <= MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS
+      sanitized.length > 0 &&
+      [...sanitized].length <= MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS
     ) {
-      promptBody = trimmed;
+      promptBody = sanitized;
     }
   }
 

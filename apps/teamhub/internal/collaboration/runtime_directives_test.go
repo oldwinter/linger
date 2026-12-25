@@ -48,6 +48,28 @@ func TestNormalizeMessageCreateRequestRuntimeDirectivesAndCancelGoal(t *testing.
 		}
 	})
 
+	t.Run("strips_leading_slash_smuggling_in_prompt_body_preserving_paths", func(t *testing.T) {
+		req := makeBase()
+		body := "/usage\n/GOAL /etc/hosts audit"
+		req.RuntimeDirectives = &httpapi.RuntimeDirectives{
+			Commands:   []string{"goal"},
+			PromptBody: &body,
+		}
+		content, err := NormalizeMessageCreateRequest(req)
+		if err != nil {
+			t.Fatalf("NormalizeMessageCreateRequest: %v", err)
+		}
+		var decoded struct {
+			PromptBody string `json:"prompt_body"`
+		}
+		if err := json.Unmarshal(content.runtimeDirectives, &decoded); err != nil {
+			t.Fatalf("unmarshal encoded directives: %v", err)
+		}
+		if decoded.PromptBody != "/etc/hosts audit" {
+			t.Fatalf("PromptBody = %q, want %q", decoded.PromptBody, "/etc/hosts audit")
+		}
+	})
+
 	t.Run("rejects_usage_and_malformed_directives", func(t *testing.T) {
 		for _, commands := range [][]string{
 			{"usage"},

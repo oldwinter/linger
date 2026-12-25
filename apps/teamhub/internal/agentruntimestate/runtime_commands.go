@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -14,17 +15,17 @@ import (
 
 const (
 	// MaxRuntimeCommands bounds the number of slash commands persisted or
-	// projected per Runtime diagnostic entry.
-	MaxRuntimeCommands = 200
+	// projected per Runtime diagnostic entry, aligned with Local Daemon PR #2260.
+	MaxRuntimeCommands = 128
 	// MaxRuntimeDirectiveCommands bounds the number of slash commands attached
 	// to a single Human Message.
 	MaxRuntimeDirectiveCommands = 8
 	// MaxRuntimeCommandNameRunes bounds a normalized slash command slug.
 	MaxRuntimeCommandNameRunes = 64
 	// MaxRuntimeCommandDescriptionRunes bounds a Runtime command description.
-	MaxRuntimeCommandDescriptionRunes = 500
+	MaxRuntimeCommandDescriptionRunes = 240
 	// MaxRuntimeCommandHintRunes bounds a Runtime command input hint.
-	MaxRuntimeCommandHintRunes = 240
+	MaxRuntimeCommandHintRunes = 160
 	// MaxRuntimeDirectivePromptBodyRunes bounds a RuntimeDirectives prompt body.
 	MaxRuntimeDirectivePromptBodyRunes = 50000
 	// MaxGoalObjectiveRunes bounds the public objective summary carried in GoalState.
@@ -82,20 +83,142 @@ func NormalizeRuntimeCommandName(raw string) (string, bool) {
 	return normalized, true
 }
 
-func trimAndCapRunes(raw string, maxRunes int) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+// stripANSIEscapes removes ANSI CSI, OSC, and 2-byte ESC sequences in O(n).
+func stripANSIEscapes(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\x1b' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			break
+		}
+		next := s[i+1]
+		switch {
+		case next == '[':
+			// CSI sequence: ESC '[' parameter bytes (0x30-0x3F), intermediate bytes (0x20-0x2F), final byte (0x40-0x7E).
+			j := i + 2
+			for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+				j++
+			}
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
+				j++
+			}
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+				j++
+			}
+			i = j
+		case next == ']':
+			// OSC sequence: ESC ']' ... terminated by BEL (0x07) or ST (ESC '\\').
+			j := i + 2
+			for j < len(s) {
+				if s[j] == '\x07' {
+					j++
+					break
+				}
+				if s[j] == '\x1b' && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		case next >= 0x40 && next <= 0x5f:
+			// Two-byte Fe escape sequence.
+			i += 2
+		default:
+			// Bare ESC.
+			i++
+		}
+	}
+	return b.String()
+}
+
+// sanitizeRuntimeCommandText strips ANSI escape sequences and ASCII/Unicode
+// control characters (< 0x20, 0x7f, or unicode.IsControl), collapses
+// newlines/tabs/whitespace to single spaces, and truncates to maxRunes runes.
+func sanitizeRuntimeCommandText(raw string, maxRunes int) string {
+	if maxRunes <= 0 || raw == "" {
 		return ""
 	}
-	if utf8.RuneCountInString(trimmed) <= maxRunes {
-		return trimmed
+	cleaned := stripANSIEscapes(raw)
+	var b strings.Builder
+	runeCount := 0
+	pendingSpace := false
+	for _, r := range cleaned {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r):
+			if runeCount > 0 {
+				pendingSpace = true
+			}
+		case r < 0x20 || r == 0x7f || unicode.IsControl(r):
+			continue
+		default:
+			if pendingSpace {
+				if runeCount+1 >= maxRunes {
+					return b.String()
+				}
+				b.WriteByte(' ')
+				runeCount++
+				pendingSpace = false
+			}
+			if runeCount >= maxRunes {
+				return b.String()
+			}
+			b.WriteRune(r)
+			runeCount++
+		}
 	}
-	runes := []rune(trimmed)
-	return strings.TrimSpace(string(runes[:maxRunes]))
+	return b.String()
+}
+
+// isLeadingSlashCommandToken reports whether token is a slash-command token
+// (`^/[A-Za-z0-9][A-Za-z0-9_-]*$` with no interior `/`). Genuine filesystem
+// paths such as `/etc/hosts` contain a second `/` and return false.
+func isLeadingSlashCommandToken(token string) bool {
+	if len(token) < 2 || token[0] != '/' {
+		return false
+	}
+	if strings.IndexByte(token[1:], '/') >= 0 {
+		return false
+	}
+	normalized := strings.ToLower(token[1:])
+	return len(normalized) <= MaxRuntimeCommandNameRunes && runtimeCommandNamePattern.MatchString(normalized)
+}
+
+// SanitizeRuntimeDirectivePromptBody trims surrounding whitespace and strips
+// any consecutive leading slash-command tokens (separated by spaces or
+// newlines) so prompt_body cannot smuggle extra commands such as `/usage` or
+// an untracked `/goal` onto the byte-0 directive prefix, while preserving
+// genuine filesystem paths like `/etc/hosts` and internal newlines.
+func SanitizeRuntimeDirectivePromptBody(raw string) string {
+	rest := strings.TrimSpace(raw)
+	for len(rest) > 0 && rest[0] == '/' {
+		idx := strings.IndexFunc(rest, unicode.IsSpace)
+		var token, after string
+		if idx < 0 {
+			token = rest
+		} else {
+			token = rest[:idx]
+			after = strings.TrimLeftFunc(rest[idx:], unicode.IsSpace)
+		}
+		if !isLeadingSlashCommandToken(token) {
+			break
+		}
+		rest = after
+	}
+	return rest
 }
 
 // NormalizeRuntimeCommands validates, deduplicates (preserving first-seen order),
-// trims descriptions and input hints, and caps raw commands at MaxRuntimeCommands.
+// sanitizes and bounds descriptions and input hints (stripping ANSI/control
+// chars and collapsing whitespace), and caps raw commands at MaxRuntimeCommands.
 // Invalid entries are dropped; nil is returned when no valid commands remain.
 func NormalizeRuntimeCommands(raw []RuntimeCommand) []RuntimeCommand {
 	if len(raw) == 0 {
@@ -117,10 +240,10 @@ func NormalizeRuntimeCommands(raw []RuntimeCommand) []RuntimeCommand {
 		seen[name] = struct{}{}
 		cmd := RuntimeCommand{
 			Name:        name,
-			Description: trimAndCapRunes(entry.Description, MaxRuntimeCommandDescriptionRunes),
+			Description: sanitizeRuntimeCommandText(entry.Description, MaxRuntimeCommandDescriptionRunes),
 		}
 		if entry.Input != nil {
-			if hint := trimAndCapRunes(entry.Input.Hint, MaxRuntimeCommandHintRunes); hint != "" {
+			if hint := sanitizeRuntimeCommandText(entry.Input.Hint, MaxRuntimeCommandHintRunes); hint != "" {
 				cmd.Input = &RuntimeCommandInput{Hint: hint}
 			}
 		}
@@ -190,7 +313,8 @@ func NormalizeRuntimeDiagnosticsCommands(raw json.RawMessage) ([]byte, error) {
 // RuntimeDirectives. It requires 1..MaxRuntimeDirectiveCommands valid command
 // slugs (stripping at most one leading '/' and lowercasing), defensively
 // blocks "usage" (which hangs agy ACP session/prompt), deduplicates while
-// preserving order, and trims prompt_body (preserving internal newlines).
+// preserving order, trims prompt_body (preserving internal newlines), and
+// strips consecutive leading slash-command tokens while preserving real paths.
 func NormalizeRuntimeDirectives(raw *httpapi.RuntimeDirectives) (*RuntimeDirectives, error) {
 	if raw == nil {
 		return nil, nil
@@ -231,11 +355,11 @@ func NormalizeRuntimeDirectives(raw *httpapi.RuntimeDirectives) (*RuntimeDirecti
 		if !utf8.ValidString(body) || strings.ContainsRune(body, 0) {
 			return nil, ErrInvalidRuntimeDirectives
 		}
-		trimmed := strings.TrimSpace(body)
-		if utf8.RuneCountInString(trimmed) > MaxRuntimeDirectivePromptBodyRunes {
+		sanitized := SanitizeRuntimeDirectivePromptBody(body)
+		if utf8.RuneCountInString(sanitized) > MaxRuntimeDirectivePromptBodyRunes {
 			return nil, ErrInvalidRuntimeDirectives
 		}
-		result.PromptBody = trimmed
+		result.PromptBody = sanitized
 	}
 	return result, nil
 }
@@ -252,7 +376,7 @@ func NormalizeGoalState(raw *GoalState) (*GoalState, error) {
 	if !utf8.ValidString(raw.Objective) || strings.ContainsRune(raw.Objective, 0) {
 		return nil, ErrInvalid
 	}
-	objective := trimAndCapRunes(raw.Objective, MaxGoalObjectiveRunes)
+	objective := sanitizeRuntimeCommandText(raw.Objective, MaxGoalObjectiveRunes)
 	startedAt, err := normalizeOptionalRFC3339(raw.StartedAt)
 	if err != nil {
 		return nil, ErrInvalid
