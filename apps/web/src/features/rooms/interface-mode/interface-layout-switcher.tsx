@@ -357,19 +357,18 @@ export function InterfaceLayoutSwitcher() {
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
-    if (
-      event.key !== "ArrowRight" &&
-      event.key !== "ArrowDown" &&
-      event.key !== "ArrowLeft" &&
-      event.key !== "ArrowUp"
-    ) {
-      return;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % LAYOUT_OPTIONS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + LAYOUT_OPTIONS.length) % LAYOUT_OPTIONS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = LAYOUT_OPTIONS.length - 1;
     }
+    if (nextIndex === null) return;
     event.preventDefault();
-    const delta =
-      event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
-    const nextIndex =
-      (index + delta + LAYOUT_OPTIONS.length) % LAYOUT_OPTIONS.length;
     const nextOption = LAYOUT_OPTIONS[nextIndex];
     if (!nextOption) return;
     mode?.choose(nextOption.mode);
@@ -404,7 +403,7 @@ export function InterfaceLayoutSwitcher() {
             <button
               aria-checked={selected}
               className={cn(
-                "group flex min-w-0 flex-col rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "group flex min-w-0 flex-col rounded-xl border p-3.5 text-left transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 selected
                   ? "border-foreground/35 bg-app-surface shadow-sm"
                   : "border-border/80 bg-app-surface-soft/55 hover:border-foreground/20 hover:bg-app-surface",
@@ -438,7 +437,7 @@ export function InterfaceLayoutSwitcher() {
                 ) : (
                   <span
                     aria-hidden="true"
-                    className="size-4 shrink-0 rounded-full border border-border/90 transition-colors group-hover:border-foreground/40"
+                    className="size-4 shrink-0 rounded-full border border-foreground/30 transition-colors motion-reduce:transition-none group-hover:border-foreground/55"
                   />
                 )}
               </div>

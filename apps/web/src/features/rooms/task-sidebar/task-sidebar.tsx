@@ -573,12 +573,7 @@ export function TaskSidebar({
               >
                 {(
                   tab.kind === "terminals"
-                    ? Boolean(
-                        parkedTerminal ||
-                        hiddenBackgroundTerminals.some(
-                          (candidate) => candidate.id === tabId,
-                        ),
-                      )
+                    ? Boolean(parkedTerminal)
                     : mountedIdSet.has(tabId)
                 ) ? (
                   <PanelTabGuardProvider value={tabId}>

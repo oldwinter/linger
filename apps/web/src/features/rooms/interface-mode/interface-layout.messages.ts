@@ -38,4 +38,7 @@ export const interfaceLayoutMessages = defineMessages("interfaceLayout", {
   workingFolderChangeFailed: "Could not change the folder.",
   workingFolderUpdated: "Working folder updated.",
   onboardingChecklistMenu: "Getting started checklist ({done}/{total})",
+  backToEverydayChat: "Back to Everyday Mode",
+  showAllEngineeringSettings: "Show all Engineering settings",
+  hideAllEngineeringSettings: "Back to Everyday settings",
 });

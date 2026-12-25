@@ -27,10 +27,28 @@ import { ComposerTools, useModeMenu } from "./mode-controls";
 import { useInterfacePreferences } from "./use-interface-preferences";
 import { InterfaceContext } from "./workspace-context";
 
+function ModeMenuTrigger({
+  onObservedItems,
+}: {
+  readonly onObservedItems?: (count: number) => void;
+}) {
+  const menu = useModeMenu();
+  onObservedItems?.(menu.items.length);
+  return (
+    <ActionMenu
+      items={menu.items}
+      label="Room actions"
+      onOpenChange={menu.onOpenChange}
+    />
+  );
+}
+
 function ModeMenuHarness({
   showExplore = true,
+  onObservedItems,
 }: {
   readonly showExplore?: boolean;
+  readonly onObservedItems?: (count: number) => void;
 }) {
   const mode = useInterfacePreferences("mode-submenu-test");
   return (
@@ -50,19 +68,8 @@ function ModeMenuHarness({
         showExplore,
       }}
     >
-      <ModeMenuTrigger />
+      <ModeMenuTrigger onObservedItems={onObservedItems} />
     </InterfaceContext>
-  );
-}
-
-function ModeMenuTrigger() {
-  const menu = useModeMenu();
-  return (
-    <ActionMenu
-      items={menu.items}
-      label="Room actions"
-      onOpenChange={menu.onOpenChange}
-    />
   );
 }
 
@@ -285,10 +292,24 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
   });
 
   it("keeps Room overflow mode menu empty because symmetric layout switching lives in AccountMenu, Cmd+K, and Settings > General", () => {
-    render(<ModeMenuHarness showExplore />);
+    const observedCounts: number[] = [];
+    render(
+      <ModeMenuHarness
+        onObservedItems={(count) => observedCounts.push(count)}
+        showExplore
+      />,
+    );
+    expect(observedCounts.at(-1)).toBe(0);
+
+    const trigger = screen.getByRole("button", { name: "Room actions" });
+    fireEvent.click(trigger);
+
+    expect(screen.queryAllByRole("menuitem")).toHaveLength(0);
     expect(
-      screen.queryByRole("button", { name: "Room actions" }),
-    ).not.toBeNull();
+      screen.queryByRole("menuitem", {
+        name: /Simple|Expert|Everyday|Engineering|Explore/i,
+      }),
+    ).toBeNull();
   });
 
   it("renders single-layer inline zero-jargon launcher without double-modal stacking and supports desktop folder picking", async () => {

@@ -88,6 +88,10 @@ function formatFriendlyPath(rawPath: string): string {
   return normalized;
 }
 
+function sanitizeFolderSegment(value: string): string {
+  return value.replace(/[\\/]+/gu, "-").trim();
+}
+
 function compactFolderLabel(friendlyPath: string): string {
   const trimmed = friendlyPath.replace(/\/+$/u, "");
   const parts = trimmed.split("/").filter(Boolean);
@@ -118,15 +122,20 @@ function useAssistantWorkingFolder({
     staleTime: 30_000,
   });
 
-  const item = summaryQuery.data?.assistants.find(
+  const summaryData = summaryQuery.isSuccess ? summaryQuery.data : undefined;
+  const item = summaryData?.assistants.find(
     (entry) => entry.agentId === trimmedAgentId,
   );
-  const rawPath = item?.allocationUnavailable
+  const fallbackSegment =
+    sanitizeFolderSegment(displayName) || sanitizeFolderSegment(trimmedAgentId);
+  const rawPath = !summaryData
     ? ""
-    : (item?.effectivePath ??
-      (summaryQuery.data?.effectiveDefaultRoot
-        ? `${summaryQuery.data.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${displayName.trim() || trimmedAgentId}`
-        : `~/LingerX/Assistants/${displayName.trim() || trimmedAgentId}`));
+    : item?.allocationUnavailable
+      ? ""
+      : (item?.effectivePath ??
+        (summaryData.effectiveDefaultRoot && fallbackSegment
+          ? `${summaryData.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${fallbackSegment}`
+          : ""));
   const friendlyPath = rawPath ? formatFriendlyPath(rawPath) : "";
   const isCustom = item?.isCustomOverride === true;
 

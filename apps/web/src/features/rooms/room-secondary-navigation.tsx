@@ -3049,14 +3049,17 @@ export function RoomSecondaryNavigation({
                         </div>
                       );
                     })}
-                    <HiddenSectionsNoticeBar
-                      hiddenCount={visibilityResult.effectiveHiddenCount}
-                      onOpenCustomize={openCustomizeSections}
-                    />
+                    {layoutPolicy.showSecondarySidebarAdvancedFilters ? (
+                      <HiddenSectionsNoticeBar
+                        hiddenCount={visibilityResult.effectiveHiddenCount}
+                        onOpenCustomize={openCustomizeSections}
+                      />
+                    ) : null}
                   </>
                 );
               })()}
-              {streamPreferences.viewMode === "default" &&
+              {layoutPolicy.showSecondarySidebarCrewControls &&
+              streamPreferences.viewMode === "default" &&
               filterMode === "all" &&
               (shownChats.length > 0 ||
                 organization.customSections.length > 0) ? (

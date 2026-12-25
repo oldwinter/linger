@@ -1,6 +1,7 @@
 {
   "interfaceLayout": {
     "activeBadge": "当前",
+    "backToEverydayChat": "返回日常模式",
     "engineeringMode": "工程模式",
     "engineeringRouteCta": "一键切换至工程模式",
     "engineeringRouteNotice": "此页面属于工程模式。",
@@ -10,9 +11,11 @@
     "everydayShort": "日常",
     "everydaySummary": "聚焦对话、文档协作与日常自动化，界面安静清爽。",
     "gatewayMode": "网关模式",
+    "hideAllEngineeringSettings": "收起工程设置",
     "onboardingChecklistMenu": "上手清单（{done}/{total}）",
     "sectionDescription": "随时切换，无需重启。草稿、已打开的文档与运行中的任务都会保留。",
     "sectionTitle": "界面布局",
+    "showAllEngineeringSettings": "展开全部工程设置",
     "switchToEngineering": "切换至工程模式",
     "switchToEngineeringFull": "切换至工程模式",
     "switchToEveryday": "切换至日常模式",

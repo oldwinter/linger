@@ -145,7 +145,15 @@ export function RoomTaskSidebarImpl({
   useEffect(() => {
     onActiveTabChange?.(tabState.activeTabId);
   }, [onActiveTabChange, tabState.activeTabId]);
+  const rememberedEngineeringTabIdRef = useRef<string | null>(null);
+  const prevPanelTabRevisionRef = useRef(panelTabRevision);
   useEffect(() => {
+    if (panelTabRevision !== prevPanelTabRevisionRef.current) {
+      prevPanelTabRevisionRef.current = panelTabRevision;
+      if (layoutPolicy.layoutKind === "everyday") {
+        rememberedEngineeringTabIdRef.current = null;
+      }
+    }
     const current = ensureDefaultAgentInfoTab(
       scope,
       directPeer?.kind === "agent" ? directPeer : undefined,
@@ -154,7 +162,7 @@ export function RoomTaskSidebarImpl({
       dismissedTabIdsRef.current.delete(id);
     }
     setTabState(current);
-  }, [directPeer, panelTabRevision, scope]);
+  }, [directPeer, layoutPolicy.layoutKind, panelTabRevision, scope]);
   const resolveActiveMessageTitle = useEffectEvent((messageId: string) => {
     return (
       messages.data.pages
@@ -240,32 +248,36 @@ export function RoomTaskSidebarImpl({
       ),
     [tabs, visibleTabs],
   );
-  const rememberedEngineeringTabIdRef = useRef<string | null>(null);
   const prevLayoutKindRef = useRef(layoutPolicy.layoutKind);
   useEffect(() => {
     if (layoutPolicy.layoutKind === "engineering") {
-      if (
-        prevLayoutKindRef.current === "everyday" &&
-        rememberedEngineeringTabIdRef.current &&
-        tabState.tabs[rememberedEngineeringTabIdRef.current] &&
-        tabState.activeTabId !== rememberedEngineeringTabIdRef.current
-      ) {
+      if (prevLayoutKindRef.current === "everyday") {
         const restoredId = rememberedEngineeringTabIdRef.current;
+        rememberedEngineeringTabIdRef.current = null;
         prevLayoutKindRef.current = "engineering";
-        setTabState(setActivePanelTab(scope, restoredId));
+        if (
+          restoredId &&
+          tabState.tabs[restoredId] &&
+          tabState.activeTabId !== restoredId
+        ) {
+          setTabState(setActivePanelTab(scope, restoredId));
+        }
         return;
-      }
-      if (tabState.activeTabId) {
-        rememberedEngineeringTabIdRef.current = tabState.activeTabId;
       }
       prevLayoutKindRef.current = "engineering";
       return;
     }
 
-    // Switching from Engineering -> Everyday: remember the active Engineering tab
-    // and ensure a valid Everyday fallback tab exists when no allowed tab is open.
-    if (prevLayoutKindRef.current === "engineering" && tabState.activeTabId) {
-      rememberedEngineeringTabIdRef.current = tabState.activeTabId;
+    // Switching from Engineering -> Everyday: only remember the active tab when
+    // it is an engineering-only tab forced to fall back, never shared tabs.
+    if (prevLayoutKindRef.current === "engineering") {
+      const activeTab = tabState.activeTabId
+        ? tabState.tabs[tabState.activeTabId]
+        : undefined;
+      rememberedEngineeringTabIdRef.current =
+        activeTab && !isRightPanelTabAllowed(layoutPolicy, activeTab.kind)
+          ? activeTab.id
+          : null;
     }
     prevLayoutKindRef.current = "everyday";
 
@@ -287,7 +299,7 @@ export function RoomTaskSidebarImpl({
     directPeer,
     effectiveActiveTabId,
     fellBackFromTabId,
-    layoutPolicy.layoutKind,
+    layoutPolicy,
     panelVisible,
     scope,
     tabState.activeTabId,
@@ -321,6 +333,9 @@ export function RoomTaskSidebarImpl({
   }, [actors.items, directPeer, panelTabRevision, scope]);
   function createChoice(choice: PanelCreateChoice) {
     if (!isRightPanelTabAllowed(layoutPolicy, choice)) return;
+    if (layoutPolicy.layoutKind === "everyday") {
+      rememberedEngineeringTabIdRef.current = null;
+    }
     const next = openPanelCreationChoice(
       scope,
       choice,
@@ -349,6 +364,9 @@ export function RoomTaskSidebarImpl({
         openMessage(messageId, messageRoomId ?? roomId);
       }}
       onAgentInfoActivityChange={(actorId, next) => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         const actor = actors.items.find(
           (candidate) => candidate.id === actorId,
         );
@@ -367,6 +385,9 @@ export function RoomTaskSidebarImpl({
         if (next?.messageId) onActiveMessageChange?.(next.messageId);
       }}
       onAgentActivityChange={(actorId, next) => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         const actor = actors.items.find(
           (candidate) => candidate.id === actorId,
         );
@@ -389,6 +410,9 @@ export function RoomTaskSidebarImpl({
           onActiveMessageChange?.(next.messageId);
       }}
       onActiveChange={(tabId, reason) => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         const next = setActivePanelTab(scope, tabId);
         setTabState(next);
         const tab = next.tabs[tabId];

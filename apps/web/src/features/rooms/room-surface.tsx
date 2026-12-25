@@ -1726,6 +1726,7 @@ function RoomHeader({
             />
             {layoutPolicy.showWorkingFolderHeaderEntry &&
             isDirectRoom &&
+            !isDeletedDirectAgent &&
             directAgent?.agent_management_id ? (
               <EverydayWorkingFolderHeaderPill
                 agentManagementId={directAgent.agent_management_id}

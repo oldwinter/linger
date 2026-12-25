@@ -180,8 +180,10 @@ export type SearchResult =
   | { id: string; kind: "scope"; tab: GroupTab };
 
 const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
+  "connectors",
   "mcp",
   "skills",
+  "studio",
   "tools",
 ]);
 
