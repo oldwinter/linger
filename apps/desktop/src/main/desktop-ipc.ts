@@ -1857,6 +1857,15 @@ export class DesktopIpcModule implements Module {
         sendToWindow,
         ctx,
       }),
+      ...(this.#localVaultsHost?.openKitchen
+        ? [
+            ctx.bus.on("point-chat.state-changed", () => {
+              void this.#localVaultsHost?.openKitchen
+                ?.syncPrivacyExclusions()
+                .catch(() => undefined);
+            }),
+          ]
+        : []),
       registerLocalVaultsIpcHandlers(
         handleMainFrame,
         sendToWindow,

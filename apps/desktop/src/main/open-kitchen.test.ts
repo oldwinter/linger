@@ -6,6 +6,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
+import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
 import type { OpenKitchenSnapshot } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
@@ -1302,5 +1303,97 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("syncs #1952 Point & Chat Privacy Shield exclusions on startup, live edits, failure retry, and daemon restart", async () => {
+    let rules: PointChatPrivacyExclusion[] = [
+      { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+    ];
+    let daemonInstanceId = "ht-daemon-1";
+    let stateSeq = 1;
+    let failNextPut = false;
+    const putPayloads: unknown[] = [];
+
+    const bridge = new OpenKitchenBridge({
+      getPrivacyExclusions: () => rules,
+      requestDaemon: async (method, reqPath, body) => {
+        if (
+          method === "PUT" &&
+          reqPath === "/open-kitchen/human-takeover/privacy-exclusions"
+        ) {
+          if (failNextPut) {
+            failNextPut = false;
+            throw new Error("daemon restarting");
+          }
+          putPayloads.push(body);
+          return {
+            status: 200,
+            body: { ok: true, data: { count: rules.length } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: daemonInstanceId,
+              state_seq: stateSeq++,
+              sessions: [],
+              updated_at: "2026-12-25T14:10:00Z",
+            },
+          },
+        };
+      },
+    });
+
+    // 1. Initial getState triggers automatic startup sync to daemon.
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toEqual([
+      {
+        exclusions: [
+          { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        ],
+      },
+    ]);
+
+    // 2. Repeated getState with unchanged rules is deduplicated.
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toHaveLength(1);
+
+    // 3. Transient failure does not poison cache and retries cleanly.
+    rules = [
+      { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+      { id: "r2", pattern: "*Salary*", policy: "no_screenshot" },
+    ];
+    failNextPut = true;
+    expect(await bridge.syncPrivacyExclusions()).toBe(false);
+    expect(putPayloads).toHaveLength(1);
+
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toHaveLength(2);
+    expect(putPayloads[1]).toEqual({
+      exclusions: [
+        { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        { id: "r2", pattern: "*Salary*", policy: "no_screenshot" },
+      ],
+    });
+
+    // 4. Daemon restart (new daemonInstanceId) invalidates cached sync and
+    // re-pushes active Privacy Shield rules automatically.
+    daemonInstanceId = "ht-daemon-2";
+    stateSeq = 1;
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toHaveLength(3);
+    expect(putPayloads[2]).toEqual(putPayloads[1]);
+
+    // 5. Clearing all exclusions pushes an empty list so daemon drops stale rules.
+    rules = [];
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toHaveLength(4);
+    expect(putPayloads[3]).toEqual({ exclusions: [] });
   });
 });

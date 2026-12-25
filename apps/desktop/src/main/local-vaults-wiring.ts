@@ -310,6 +310,7 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     resolveStateDirectory: resolveDaemonStateDir,
     platform: process.platform,
+    getPrivacyExclusions: () => config.get().pointChat?.privacyExclusions ?? [],
     ...(optionalPacks
       ? {
           resolveComputerUsePackState: async () => {
@@ -498,6 +499,7 @@ export function createDesktopLocalVaultsHost(options: {
     },
     markDaemonReady: () => {
       deepLinkRouter.markDaemonReady();
+      void openKitchen.syncPrivacyExclusions().catch(() => undefined);
       void resourceManager.getHealth().catch(() => undefined);
     },
     createCredentialVault: (safeStorage) =>

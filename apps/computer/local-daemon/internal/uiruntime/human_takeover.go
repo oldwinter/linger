@@ -355,6 +355,7 @@ type HumanTakeoverController struct {
 	// Co-driving takeover demonstration capsule state (guarded by mu).
 	privacyExclusions     []PrivacyExclusionRule
 	pauseCaptures         map[string]*pauseCaptureSlot
+	awaitingFreshObs      map[string]*awaitingFreshObsSlot
 	pendingCapsule        *pendingCapsuleRecord
 	roomPendingCapsules   map[string]*pendingCapsuleRecord
 	lastCapsuleOutcome    *TakeoverCapsuleOutcome
@@ -2933,6 +2934,7 @@ func (c *HumanTakeoverController) Close() {
 	c.pendingCapsule = nil
 	clear(c.roomPendingCapsules)
 	clear(c.pauseCaptures)
+	clear(c.awaitingFreshObs)
 	c.closeMonitorReadyLocked()
 	c.status = HumanTakeoverStatusIdle
 	c.pauseID = ""

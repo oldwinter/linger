@@ -1,6 +1,7 @@
 package uiruntime
 
 import (
+	"net/url"
 	"path"
 	"regexp"
 	"strings"
@@ -85,6 +86,11 @@ var (
 		"keychain access",
 		"\u94a5\u5319\u4e32\u8bbf\u95ee",
 		"com.apple.passwords",
+		"com.apple.securityagent",
+		"com.apple.coreauthui",
+		"com.apple.localauthentication",
+		"securityagent",
+		"coreauthui",
 		"com.enpass",
 		"enpass",
 		"com.nordpass",
@@ -213,7 +219,7 @@ func EvaluateTakeoverSnapshotPrivacy(
 	if isSensitiveAppIdentity(snap.AppBundleID, snap.AppName) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "sensitive_app"}
 	}
-	if matchesPrivacyExclusionRules(snap.AppBundleID, snap.AppName, snap.WindowTitle, exclusions) {
+	if matchesPrivacyExclusionRules(snap.AppBundleID, snap.AppName, snap.WindowTitle, snap.BrowserURL, exclusions) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "privacy_shield_exclusion"}
 	}
 	if matchesAnyPattern(snap.WindowTitle, takeoverPrivateWindowPatterns) ||
@@ -275,6 +281,28 @@ func EvaluateTakeoverTextPrivacy(text string) TakeoverPrivacyDecision {
 	return TakeoverPrivacyDecision{}
 }
 
+// evaluateTakeoverSummaryTextPrivacy re-checks synthesized or persisted hint
+// summary text across all high-risk categories (secrets, PAN, OTP, secure
+// field labels, payment/banking, and private browsing).
+func evaluateTakeoverSummaryTextPrivacy(text string) TakeoverPrivacyDecision {
+	if d := EvaluateTakeoverTextPrivacy(text); d.Sensitive {
+		return d
+	}
+	if matchesAnyPattern(text, takeoverOTPPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "otp_verification_window"}
+	}
+	if matchesAnyPattern(text, takeoverSecureFieldLabelPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "secure_field_label"}
+	}
+	if matchesAnyPattern(text, takeoverPaymentBankingPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "payment_or_banking"}
+	}
+	if matchesAnyPattern(text, takeoverPrivateWindowPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "private_window"}
+	}
+	return TakeoverPrivacyDecision{}
+}
+
 func isSecureAXRole(role string) bool {
 	low := strings.ToLower(strings.TrimSpace(role))
 	if low == "" {
@@ -309,14 +337,22 @@ func isSensitiveAppIdentity(bundleID, appName string) bool {
 	return false
 }
 
-func matchesPrivacyExclusionRules(bundleID, appName, windowTitle string, rules []PrivacyExclusionRule) bool {
+func matchesPrivacyExclusionRules(bundleID, appName, windowTitle, browserURL string, rules []PrivacyExclusionRule) bool {
 	if len(rules) == 0 {
 		return false
 	}
-	fields := []string{
-		strings.ToLower(strings.TrimSpace(bundleID)),
-		strings.ToLower(strings.TrimSpace(appName)),
-		strings.ToLower(strings.TrimSpace(windowTitle)),
+	fields := make([]string, 0, 5)
+	for _, raw := range []string{bundleID, appName, windowTitle, browserURL} {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			fields = append(fields, low)
+		}
+	}
+	if rawURL := strings.TrimSpace(browserURL); rawURL != "" {
+		if parsed, err := url.Parse(rawURL); err == nil {
+			if host := strings.ToLower(strings.TrimSpace(parsed.Hostname())); host != "" {
+				fields = append(fields, host)
+			}
+		}
 	}
 	for _, rule := range rules {
 		pat := strings.ToLower(strings.TrimSpace(rule.Pattern))
@@ -325,9 +361,6 @@ func matchesPrivacyExclusionRules(bundleID, appName, windowTitle string, rules [
 		}
 		// Any policy (block_all, no_screenshot, or unspecified) fails closed.
 		for _, f := range fields {
-			if f == "" {
-				continue
-			}
 			if matchCaseInsensitivePattern(pat, f) {
 				return true
 			}

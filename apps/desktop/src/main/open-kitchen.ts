@@ -24,6 +24,7 @@ import type {
   OpenKitchenTakeoverInput,
 } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
+import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import {
   type DaemonControlHttpResult,
@@ -88,6 +89,7 @@ export interface OpenKitchenBridgeOptions {
     OptionalPackState | undefined
   >;
   readonly isAirgapEnabled?: () => boolean;
+  readonly getPrivacyExclusions?: () => readonly PointChatPrivacyExclusion[];
 }
 
 interface RawEnvelope {
@@ -558,6 +560,9 @@ export class OpenKitchenBridge {
   #lastSnapshot: OpenKitchenSnapshot | undefined;
   #connectionEpoch = 0;
   #appliedVersion = 0;
+  #syncedPrivacyExclusionsSig: string | undefined;
+  #privacySyncChain: Promise<boolean> = Promise.resolve(true);
+  #privacySyncSeq = 0;
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
@@ -645,6 +650,7 @@ export class OpenKitchenBridge {
         this.#retiredDaemonInstanceIds.add(this.#lastDaemonInstanceId);
         this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
         this.#lastStateSeq = snapshot.stateSeq;
+        this.#syncedPrivacyExclusionsSig = undefined;
       } else if (this.#lastDaemonInstanceId === snapshot.daemonInstanceId) {
         const isStale = options?.strictGreater
           ? snapshot.stateSeq <= this.#lastStateSeq
@@ -660,12 +666,16 @@ export class OpenKitchenBridge {
     }
     this.#appliedVersion += 1;
     this.#lastSnapshot = snapshot;
+    if (this.#options.getPrivacyExclusions) {
+      void this.syncPrivacyExclusions().catch(() => undefined);
+    }
     return true;
   }
 
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
     this.#appliedVersion += 1;
+    this.#syncedPrivacyExclusionsSig = undefined;
     if (!this.#sseActive || !this.#sseDeliver) return;
     const enrichment = this.#syncEnrichment();
     const disconnectedSnapshot: OpenKitchenSnapshot = {
@@ -1043,6 +1053,65 @@ export class OpenKitchenBridge {
   }
 
   /**
+   * Pushes the user's #1952 Point & Chat Privacy Shield exclusion rules to the
+   * Local Daemon's human-takeover privacy fuse. Deduplicates identical rule
+   * sets and re-syncs automatically across daemon restarts or live changes.
+   */
+  async syncPrivacyExclusions(
+    exclusions?: readonly PointChatPrivacyExclusion[],
+  ): Promise<boolean> {
+    const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
+    const wire = rawList
+      .filter(
+        (item) =>
+          typeof item.pattern === "string" && item.pattern.trim().length > 0,
+      )
+      .map((item) => ({
+        id: item.id,
+        pattern: item.pattern.trim(),
+        policy: item.policy,
+      }));
+    const sig = JSON.stringify(wire);
+    if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
+      return this.#privacySyncChain;
+    }
+    const seq = ++this.#privacySyncSeq;
+
+    const run = this.#privacySyncChain
+      .catch(() => false)
+      .then(async (): Promise<boolean> => {
+        // Coalesce superseded updates so older rule sets never overwrite newer
+        // ones on the daemon.
+        if (seq !== this.#privacySyncSeq) {
+          return true;
+        }
+        if (this.#syncedPrivacyExclusionsSig === sig) {
+          return true;
+        }
+        try {
+          const res = await this.#options.requestDaemon(
+            "PUT",
+            "/open-kitchen/human-takeover/privacy-exclusions",
+            { exclusions: wire },
+          );
+          const env = asRecord(res.body) as RawEnvelope | null;
+          if (res.status >= 200 && res.status < 300 && env?.ok) {
+            if (seq === this.#privacySyncSeq) {
+              this.#syncedPrivacyExclusionsSig = sig;
+            }
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      });
+
+    this.#privacySyncChain = run;
+    return run;
+  }
+
+  /**
    * Starts streaming SSE events from the Local Daemon control socket into the
    * renderer while at least one viewer is subscribed.
    */
@@ -1096,6 +1165,10 @@ export class OpenKitchenBridge {
           return;
         }
         this.#sseAttempt = 0;
+        if (this.#options.getPrivacyExclusions) {
+          this.#syncedPrivacyExclusionsSig = undefined;
+          void this.syncPrivacyExclusions().catch(() => undefined);
+        }
         let buffer = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {

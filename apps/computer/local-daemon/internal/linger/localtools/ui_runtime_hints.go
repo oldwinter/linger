@@ -24,7 +24,7 @@ func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.
 		if u.humanTakeoverOp != nil {
 			opID = u.humanTakeoverOp.humanTakeoverOpID()
 		}
-		u.manager.recordObservedTakeoverBoundary(opID, uiruntime.TakeoverBoundarySnapshot{
+		boundary := uiruntime.TakeoverBoundarySnapshot{
 			AppBundleID:      canonicalID,
 			AppName:          appName,
 			WindowTitle:      windowTitle,
@@ -33,7 +33,11 @@ func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.
 			HasSecureElement: isSecureFocused,
 			IsPrivateWindow:  isPrivate,
 			BrowserURL:       browserURL,
-		})
+		}
+		u.manager.recordObservedTakeoverBoundary(opID, boundary)
+		if u.humanTakeover != nil && opID != "" {
+			u.humanTakeover.CompleteTakeoverCapsuleWithObservation(opID, boundary)
+		}
 	}
 
 	if canonicalID == "" {

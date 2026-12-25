@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +67,18 @@ type cuaHintsDiskFile struct {
 	Hints   []CUAHintEntry `json:"hints"`
 }
 
+// cuaHintsPathLocks serializes concurrent CUAHintsStore instances pointing at
+// the same canonical workspace directory across HTTP handlers and CUA recall.
+var cuaHintsPathLocks sync.Map // map[string]*sync.Mutex
+
+func lockCUAHintsWorkspace(workspaceDir string) func() {
+	key := filepath.Clean(strings.TrimSpace(workspaceDir))
+	muAny, _ := cuaHintsPathLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // CUAHintsStore manages explicit persistence, 50-entry LRU eviction, deletion,
 // and window-scoped recall of .linger-cua-hints.json inside one workspace
 // directory. It never writes silently on reads or empty lookups.
@@ -73,7 +86,6 @@ type CUAHintsStore struct {
 	workspaceDir string
 	filePath     string
 	now          func() time.Time
-	mu           sync.Mutex
 }
 
 // NewCUAHintsStore constructs a hints store rooted at workspaceDir.
@@ -102,8 +114,8 @@ func (s *CUAHintsStore) List() ([]CUAHintEntry, error) {
 	if s == nil || s.filePath == "" {
 		return nil, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := lockCUAHintsWorkspace(s.workspaceDir)
+	defer unlock()
 	return s.loadLocked()
 }
 
@@ -130,15 +142,12 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 	if d := EvaluateTakeoverSnapshotPrivacy(probe, exclusions); d.Sensitive {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
-	if d := EvaluateTakeoverTextPrivacy(hint); d.Sensitive {
-		return CUAHintEntry{}, ErrCUAHintSensitive
-	}
-	if matchesAnyPattern(hint, takeoverOTPPatterns) || matchesAnyPattern(hint, takeoverSecureFieldLabelPatterns) {
+	if d := evaluateTakeoverSummaryTextPrivacy(hint); d.Sensitive {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := lockCUAHintsWorkspace(s.workspaceDir)
+	defer unlock()
 
 	existing, err := s.loadLocked()
 	if err != nil {
@@ -203,8 +212,8 @@ func (s *CUAHintsStore) Delete(hintID string) (bool, error) {
 	if targetID == "" {
 		return false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := lockCUAHintsWorkspace(s.workspaceDir)
+	defer unlock()
 	existing, err := s.loadLocked()
 	if err != nil || len(existing) == 0 {
 		return false, err
@@ -233,13 +242,31 @@ func (s *CUAHintsStore) ClearAll() error {
 	if s == nil || s.filePath == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.rejectSymlinkFileLocked(); err != nil {
+	unlock := lockCUAHintsWorkspace(s.workspaceDir)
+	defer unlock()
+	if err := s.ensureNonSymlinkWorkspaceDirLocked(false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
+	}
+	root, err := os.OpenRoot(s.workspaceDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	fi, statErr := root.Lstat(CUAHintsFileName)
+	_ = root.Close()
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return statErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return ErrCUAHintUnsafePath
 	}
 	return s.saveLocked(nil)
 }
@@ -274,8 +301,8 @@ func (s *CUAHintsStore) MatchForWindow(
 		limit = MaxInjectedCUAHints
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := lockCUAHintsWorkspace(s.workspaceDir)
+	defer unlock()
 	existing, err := s.loadLocked()
 	if err != nil || len(existing) == 0 {
 		return nil
@@ -390,30 +417,31 @@ func sanitizePromptIsolatedHint(raw string) string {
 	return strings.TrimSpace(r.Replace(cleaned))
 }
 
-func (s *CUAHintsStore) rejectSymlinkFileLocked() error {
+func (s *CUAHintsStore) ensureNonSymlinkWorkspaceDirLocked(createIfMissing bool) error {
 	if s.workspaceDir == "" || s.filePath == "" {
 		return ErrCUAHintUnsafePath
 	}
-	if info, err := os.Lstat(s.workspaceDir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return ErrCUAHintUnsafePath
+	info, err := os.Lstat(s.workspaceDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || !createIfMissing {
+			return err
+		}
+		if mkErr := os.MkdirAll(s.workspaceDir, 0o700); mkErr != nil {
+			return mkErr
+		}
+		info, err = os.Lstat(s.workspaceDir)
+		if err != nil {
+			return err
 		}
 	}
-	fi, err := os.Lstat(s.filePath)
-	if err != nil {
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return ErrCUAHintUnsafePath
-	}
-	if fi.Size() > MaxCUAHintsFileBytes {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return ErrCUAHintUnsafePath
 	}
 	return nil
 }
 
 func (s *CUAHintsStore) loadLocked() ([]CUAHintEntry, error) {
-	if err := s.rejectSymlinkFileLocked(); err != nil {
+	if err := s.ensureNonSymlinkWorkspaceDirLocked(false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
@@ -428,11 +456,34 @@ func (s *CUAHintsStore) loadLocked() ([]CUAHintEntry, error) {
 	}
 	defer root.Close()
 
-	raw, err := root.ReadFile(CUAHintsFileName)
+	fi, err := root.Lstat(CUAHintsFileName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > MaxCUAHintsFileBytes {
+		return nil, ErrCUAHintUnsafePath
+	}
+	f, err := root.Open(CUAHintsFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || openedInfo.Size() > MaxCUAHintsFileBytes {
+		return nil, ErrCUAHintUnsafePath
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, MaxCUAHintsFileBytes+1))
+	if err != nil {
 		return nil, err
 	}
 	if len(raw) > MaxCUAHintsFileBytes {
@@ -457,12 +508,23 @@ func (s *CUAHintsStore) loadLocked() ([]CUAHintEntry, error) {
 }
 
 func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
-	if err := os.MkdirAll(s.workspaceDir, 0o700); err != nil {
+	if err := s.ensureNonSymlinkWorkspaceDirLocked(true); err != nil {
 		return err
 	}
-	if err := s.rejectSymlinkFileLocked(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	root, err := os.OpenRoot(s.workspaceDir)
+	if err != nil {
 		return err
 	}
+	defer root.Close()
+
+	if fi, statErr := root.Lstat(CUAHintsFileName); statErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return ErrCUAHintUnsafePath
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+
 	if entries == nil {
 		entries = []CUAHintEntry{}
 	}
@@ -477,15 +539,15 @@ func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
 	}
 	payload = append(payload, '\n')
 
-	tmp, err := os.CreateTemp(s.workspaceDir, ".linger-cua-hints-*.tmp")
+	tmpName := ".linger-cua-hints-" + rand.Text() + ".tmp"
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
@@ -503,7 +565,7 @@ func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, s.filePath); err != nil {
+	if err := root.Rename(tmpName, CUAHintsFileName); err != nil {
 		return err
 	}
 	cleanup = false
