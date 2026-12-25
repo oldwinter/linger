@@ -13,7 +13,11 @@ import type { AgentId } from "../../executor/types.js";
 import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
-import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import {
+  ModelCallError,
+  schemaProblem,
+  type ModelCall,
+} from "../../../runtime-model-call.js";
 import { sanitizeStructuredOutput } from "../../../structured-output-sanitize.js";
 import {
   ExhaustedCheckpoints,
@@ -63,6 +67,7 @@ import {
 } from "./dream-schedule.js";
 export type { AgentMemoryDreamConfig, DreamRunSummary, DreamTriggerReason };
 import {
+  ProtectedRuleViolationError,
   purifyExtractedMemory,
   type ApplyMemoryLineOpsResult,
   type BlockedResurrection,
@@ -2518,7 +2523,8 @@ export class AgentMemoryCoordinator {
         });
       };
       let output: Record<string, unknown>;
-      let lastCandidate: Record<string, unknown> | undefined;
+      let lastProtectedCandidate: Record<string, unknown> | undefined;
+      let lastProtectedProblem: string | undefined;
       let salvagedDream:
         | ReturnType<typeof salvageDreamProtectedOps>
         | undefined;
@@ -2531,10 +2537,28 @@ export class AgentMemoryCoordinator {
       ): Record<string, unknown> => {
         const cached = dreamSanitizedCache.get(raw);
         if (cached) return cached;
+        // Every new attempt entering `normalize` invalidates any prior
+        // attempt's protected-rule candidate so a later schema/parse failure
+        // can never silently commit an earlier attempt.
+        lastProtectedCandidate = undefined;
+        lastProtectedProblem = undefined;
         const cleaned = this.#sanitizeStageOutput(agentId, "dream", raw);
         dreamSanitizedCache.set(raw, cleaned);
         dreamSanitizedCache.set(cleaned, cleaned);
         return cleaned;
+      };
+      const matchesFinalProtectedRejection = (message: string): boolean => {
+        if (!lastProtectedProblem) return false;
+        if (
+          message === lastProtectedProblem ||
+          message.endsWith(`: ${lastProtectedProblem}`)
+        ) {
+          return true;
+        }
+        return (
+          lastProtectedProblem.length > 1_000 &&
+          message.includes(lastProtectedProblem.slice(0, 1_000))
+        );
       };
       try {
         ({ output } = await this.options.modelCall.call({
@@ -2550,11 +2574,17 @@ export class AgentMemoryCoordinator {
           normalize: sanitizeDreamOnce,
           validate: (candidate) => {
             const sanitized = sanitizeDreamOnce(candidate);
-            lastCandidate = sanitized;
+            lastProtectedCandidate = undefined;
+            lastProtectedProblem = undefined;
             try {
               checked(sanitized);
               return undefined;
             } catch (error) {
+              if (error instanceof ProtectedRuleViolationError) {
+                lastProtectedCandidate = sanitized;
+                lastProtectedProblem = error.message;
+                return error.message;
+              }
               if (error instanceof InvalidMemoryOutputError) {
                 return error.message;
               }
@@ -2595,33 +2625,43 @@ export class AgentMemoryCoordinator {
             continue;
           }
         }
-        if (
-          error instanceof InvalidMemoryOutputError ||
-          (error instanceof ModelCallError && error.kind === "invalid_output")
-        ) {
+        const finalAttemptEligibleForProtectedSalvage =
+          lastProtectedCandidate !== undefined &&
+          schemaProblem(outputSchema, lastProtectedCandidate) === undefined &&
+          (error instanceof ProtectedRuleViolationError ||
+            (error instanceof ModelCallError &&
+              error.kind === "invalid_output" &&
+              matchesFinalProtectedRejection(error.message)));
+        if (finalAttemptEligibleForProtectedSalvage) {
           salvagedDream = salvageDreamProtectedOps({
             previous: document.memory,
-            candidate: lastCandidate,
+            candidate: lastProtectedCandidate,
             expectedMemorySha256: shell.base_memory_sha256,
             nowMs: this.#now(),
           });
         }
-        if (!salvagedDream || !lastCandidate) {
+        if (!salvagedDream || !lastProtectedCandidate) {
           throw error;
         }
-        output = lastCandidate;
+        output = lastProtectedCandidate;
+        const skippedRefs = [
+          ...new Set(
+            salvagedDream.ops.skippedProtectedOps.flatMap((item) => item.refs),
+          ),
+        ];
+        const skippedKinds = [
+          ...new Set(
+            salvagedDream.ops.skippedProtectedOps.flatMap((item) => item.kinds),
+          ),
+        ];
         logger.log("info", "agent_memory.dream_protected_ops_skipped", {
           agentId,
           reason,
           skippedCount: salvagedDream.ops.skippedProtectedOps.length,
-          skippedKinds: [
-            ...new Set(
-              salvagedDream.ops.skippedProtectedOps.map((item) => item.kind),
-            ),
-          ],
-          skippedRefs: salvagedDream.ops.skippedProtectedOps.map(
-            (item) => item.ref,
-          ),
+          skippedOpsCount: salvagedDream.ops.skippedProtectedOps.length,
+          skippedRefCount: skippedRefs.length,
+          skippedKinds,
+          skippedRefs,
           survivingOpsCount:
             salvagedDream.ops.mergeAndRetireCount +
             salvagedDream.ops.demoteCount,

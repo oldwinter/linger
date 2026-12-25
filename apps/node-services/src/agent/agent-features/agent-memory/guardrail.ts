@@ -41,7 +41,7 @@ export interface SilentDeleteEvent {
   readonly restoredHeadings: readonly string[];
 }
 
-/** Targets explicitly authorized for deletion via a `forget` operation. */
+/** Targets explicitly authorized for deletion via a `forget` or ops operation. */
 export interface ExplicitForgetOptions {
   /** Global line targets authorized across any section when section scope is omitted. */
   readonly forgottenLines?: readonly string[] | ReadonlySet<string>;
@@ -49,6 +49,12 @@ export interface ExplicitForgetOptions {
   readonly forgottenSectionLines?:
     | readonly ScopedForgottenLine[]
     | ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * Counted section-scoped exact-line authorizations (e.g. from line-hash
+   * `ops`): each entry authorizes removing at most one occurrence matching the
+   * exact leading indentation and bullet marker in that section.
+   */
+  readonly authorizedExactSectionLines?: readonly ScopedForgottenLine[];
   readonly forgottenHeadings?: readonly string[] | ReadonlySet<string>;
 }
 
@@ -117,8 +123,47 @@ function collectDurableLines(lines: readonly string[]): string[] {
   return durable;
 }
 
-function canonicalGuardrailLineKey(line: string): string {
-  return normalizeMemoryLine(line).replace(/^\* /u, "- ");
+/**
+ * Exact indentation- and bullet-preserving key used for deletion authorization
+ * so authorizing removal of a top-level `- Rule` never extends to an indented
+ * child `* Rule` or `- Rule` line.
+ */
+function exactIndentedLineKey(line: string): string {
+  const match = /^([ \t]*)(.*)$/u.exec(line.replace(/\r$/u, ""));
+  const indent = match?.[1] ?? "";
+  const rest = (match?.[2] ?? "").trim().replace(/\s+/gu, " ");
+  return rest ? `${indent}${rest}` : "";
+}
+
+/**
+ * Bullet-style equivalence key used only for baseline-vs-candidate presence
+ * checks: preserves leading indentation and treats `* ` and `- ` unordered
+ * list bullets at the SAME indentation level as equivalent without touching
+ * `**bold**` or distinct indentation levels.
+ */
+function bulletEquivalenceKey(line: string): string {
+  const exact = exactIndentedLineKey(line);
+  return exact ? exact.replace(/^([ \t]*)\* /u, "$1- ") : "";
+}
+
+function toCountedScopedLineMap(
+  values: readonly ScopedForgottenLine[] | undefined,
+  keyFn: (line: string) => string = exactIndentedLineKey,
+): Map<string, Map<string, number>> {
+  const scoped = new Map<string, Map<string, number>>();
+  if (!values) return scoped;
+  for (const entry of values) {
+    const section = normalizeSectionHeading(entry.section);
+    const line = keyFn(entry.line);
+    if (!line) continue;
+    let bucket = scoped.get(section);
+    if (!bucket) {
+      bucket = new Map<string, number>();
+      scoped.set(section, bucket);
+    }
+    bucket.set(line, (bucket.get(line) ?? 0) + 1);
+  }
+  return scoped;
 }
 
 function toNormalizedSet(
@@ -208,11 +253,15 @@ export function reconcileSilentMemoryDeletions(
   }
   const forgottenLines = toNormalizedSet(
     options?.forgottenLines,
-    canonicalGuardrailLineKey,
+    exactIndentedLineKey,
   );
   const forgottenSectionLines = toScopedLineMap(
     options?.forgottenSectionLines,
-    canonicalGuardrailLineKey,
+    exactIndentedLineKey,
+  );
+  const authorizedExactSectionLines = toCountedScopedLineMap(
+    options?.authorizedExactSectionLines,
+    exactIndentedLineKey,
   );
   const forgottenHeadings = toHeadingSet(options?.forgottenHeadings);
 
@@ -232,7 +281,7 @@ export function reconcileSilentMemoryDeletions(
       sectionRemainingCounts.set(sectionHeading, bucket);
     }
     for (const line of collectDurableLines(lines)) {
-      const key = canonicalGuardrailLineKey(line);
+      const key = bulletEquivalenceKey(line);
       bucket.set(key, (bucket.get(key) ?? 0) + 1);
     }
   };
@@ -246,17 +295,23 @@ export function reconcileSilentMemoryDeletions(
   const unmatchedBaseline: {
     readonly sectionHeading: string;
     readonly rawLine: string;
-    readonly key: string;
+    readonly presenceKey: string;
+    readonly exactKey: string;
   }[] = [];
   const checkSameSection = (sectionHeading: string, rawLine: string): void => {
-    const key = canonicalGuardrailLineKey(rawLine);
+    const presenceKey = bulletEquivalenceKey(rawLine);
     const bucket = sectionRemainingCounts.get(sectionHeading);
-    const remaining = bucket?.get(key) ?? 0;
+    const remaining = bucket?.get(presenceKey) ?? 0;
     if (remaining > 0) {
-      bucket!.set(key, remaining - 1);
+      bucket!.set(presenceKey, remaining - 1);
       return;
     }
-    unmatchedBaseline.push({ sectionHeading, rawLine, key });
+    unmatchedBaseline.push({
+      sectionHeading,
+      rawLine,
+      presenceKey,
+      exactKey: exactIndentedLineKey(rawLine),
+    });
   };
   for (const line of collectDurableLines(baseline.preamble)) {
     checkSameSection("", line);
@@ -288,14 +343,25 @@ export function reconcileSilentMemoryDeletions(
 
   // Pass 2: for lines missing from their original section, allow cross-section
   // moves or explicit section-scoped/global/heading forgets; restore everything else.
-  for (const { sectionHeading, rawLine, key } of unmatchedBaseline) {
-    const movedRemaining = crossSectionPool.get(key) ?? 0;
+  for (const {
+    sectionHeading,
+    rawLine,
+    presenceKey,
+    exactKey,
+  } of unmatchedBaseline) {
+    const movedRemaining = crossSectionPool.get(presenceKey) ?? 0;
     if (movedRemaining > 0) {
-      crossSectionPool.set(key, movedRemaining - 1);
+      crossSectionPool.set(presenceKey, movedRemaining - 1);
       continue;
     }
-    if (forgottenLines.has(key)) continue;
-    if (forgottenSectionLines.get(sectionHeading)?.has(key)) continue;
+    if (forgottenLines.has(exactKey)) continue;
+    if (forgottenSectionLines.get(sectionHeading)?.has(exactKey)) continue;
+    const exactBucket = authorizedExactSectionLines.get(sectionHeading);
+    const exactRemaining = exactBucket?.get(exactKey) ?? 0;
+    if (exactRemaining > 0) {
+      exactBucket!.set(exactKey, exactRemaining - 1);
+      continue;
+    }
     if (sectionHeading && forgottenHeadings.has(sectionHeading)) continue;
 
     restoredEntries.push({ section: sectionHeading, line: rawLine });

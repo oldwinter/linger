@@ -15,7 +15,9 @@ import {
   isEphemeralStatusLine,
   isProtectedPermanentMemoryLine,
   makeRetiredMemoryEntry,
+  MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
   memoryLineSimilarity,
+  ProtectedRuleViolationError,
   purifyExtractedMemory,
   salvageEphemeralStatusLines,
   verifyProtectedRulesPreserved,
@@ -1584,5 +1586,325 @@ describe("14-day retired-line anti-resurrection guard", () => {
         ),
       ),
     ).toBe(false);
+  });
+
+  it("blocks NFKC full-width rewrites, inline double-space collapse, ordinary-keep substitution of protected drops, and unauthorized duplicate drops (P1-1)", () => {
+    const fullWidthRule = "- [pinned] Keep \uff21.txt untouched.";
+    const doubleSpaceRule = "- [pinned] Preserve `\u03b1  \u03b2` literally.";
+    const dupRule = "- [permanent] Never skip verification.";
+    const doc = [
+      "## Standing Rules",
+      "",
+      fullWidthRule,
+      doubleSpaceRule,
+      dupRule,
+      dupRule,
+      "",
+      "## Notes",
+      "",
+      "- Ordinary note alpha.",
+      "- Ordinary note beta.",
+      "- Ordinary note gamma.",
+      "- Ordinary note delta.",
+      "- Ordinary note epsilon.",
+      "- Ordinary note zeta.",
+      "- Ordinary note eta.",
+      "- Ordinary note theta.",
+      "",
+    ].join("\n");
+
+    const ann = annotateMemoryLines(doc, { markProtected: true });
+    const fullWidthRef = ann.lines.find(
+      (l) => l.rawLine === fullWidthRule,
+    )!.ref;
+    const doubleSpaceRef = ann.lines.find(
+      (l) => l.rawLine === doubleSpaceRule,
+    )!.ref;
+    const dupRefs = ann.lines
+      .filter((l) => l.rawLine === dupRule)
+      .map((l) => l.ref);
+    const ordinaryAlpha = ann.lines.find((l) =>
+      l.rawLine.includes("Ordinary note alpha."),
+    )!.ref;
+    const ordinaryBeta = ann.lines.find((l) =>
+      l.rawLine.includes("Ordinary note beta."),
+    )!.ref;
+
+    // 1. NFKC rewrite of full-width A -> ASCII A via merged_text must fail in strict mode and skip in skip mode.
+    const nfkcRewriteOp = {
+      op: "merge",
+      keep: fullWidthRef,
+      drop: [ordinaryAlpha],
+      merged_text: "- [pinned] Keep A.txt untouched.",
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [nfkcRewriteOp], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+    const skippedNfkc = applyMemoryLineOps(doc, [nfkcRewriteOp], {
+      expectedMemorySha256: ann.memorySha256,
+      nowMs: NOW,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+    });
+    expect(skippedNfkc.skippedProtectedOps).toHaveLength(1);
+    expect(skippedNfkc.markdown).toContain(fullWidthRule);
+    expect(skippedNfkc.markdown).not.toContain("Keep A.txt");
+
+    // 2. Ordinary keep + non-null merged_text attempting to replace protected double-space drop must be rejected.
+    const ordinaryKeepReplaceProtected = {
+      op: "merge",
+      keep: ordinaryBeta,
+      drop: [doubleSpaceRef],
+      merged_text: "- [pinned] Preserve `\u03b1 \u03b2` literally.",
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [ordinaryKeepReplaceProtected], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+    const skippedSpace = applyMemoryLineOps(
+      doc,
+      [ordinaryKeepReplaceProtected],
+      {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+        onProtectedViolation: "skip",
+      },
+    );
+    expect(skippedSpace.skippedProtectedOps).toHaveLength(1);
+    expect(skippedSpace.markdown).toContain(doubleSpaceRule);
+
+    // 3. Even exact-text merged_text on an ordinary keep cannot drop a protected line.
+    const ordinaryKeepExactReplace = {
+      op: "merge",
+      keep: ordinaryBeta,
+      drop: [doubleSpaceRef],
+      merged_text: doubleSpaceRule,
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [ordinaryKeepExactReplace], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+
+    // 4. verifyProtectedRulesPreserved rejects NFKC folding, double-space collapse, and unauthorized duplicate count drop.
+    expect(
+      verifyProtectedRulesPreserved(doc, doc.replace("\uff21.txt", "A.txt")),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace("`\u03b1  \u03b2`", "`\u03b1 \u03b2`"),
+      ),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(doc, doc.replace(`${dupRule}\n`, "")),
+    ).toBe(false);
+
+    // Authorized exact same-section duplicate merge with merged_text=null passes post-condition.
+    const deduped = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: dupRefs[0]!,
+          drop: [dupRefs[1]!],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        deduped.markdown,
+        deduped.authorizedProtectedDrops,
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects [PROTECTED] and [L<n>#<hash>] prompt-prefix leakage in merged_text, enforces UTF-8 byte caps on multibyte journals/retired entries, keeps Dream prompt lean, and reports overflow + multi-drop telemetry accurately (P1-4, P2-1, P2-2, P3-1, P3-2)", () => {
+    // P2-2: Dream instructions + output schema must stay well under 3,050 UTF-8 bytes
+    // so an 8K small model shrinking to 4,096 B still has generous room for refs.
+    const dreamOverhead =
+      Buffer.byteLength(memoryDreamInstructions(), "utf8") +
+      Buffer.byteLength(
+        JSON.stringify(memoryOutputSchema("consolidate")),
+        "utf8",
+      );
+    expect(dreamOverhead).toBeLessThanOrEqual(3_050);
+
+    // P1-4: 400 three-byte UTF-8 chars (1,200 bytes, < 1,000 UTF-16 code units)
+    // and 800 three-byte UTF-8 chars (2,400 bytes, < 2,000 UTF-16 code units)
+    // must strictly obey TeamHub's 1000-byte journal and 2000-byte retired UTF-8 limits.
+    const longMultibyteNote = `- 2026-12-24 ${"\u4e2d".repeat(400)}`;
+    const veryLongMultibyteNote = `- 2026-12-24 ${"\u4e2d".repeat(800)}`;
+    expect(longMultibyteNote.length).toBeLessThan(1_000);
+    expect(Buffer.byteLength(longMultibyteNote, "utf8")).toBeGreaterThan(1_000);
+
+    const mbDoc = [
+      "## Notes",
+      "",
+      longMultibyteNote,
+      "- Ordinary note A.",
+      "- Ordinary note B.",
+      "",
+      "## Rules",
+      "",
+      ...Array.from(
+        { length: 10 },
+        (_, i) => `- [permanent] Standing invariant ${i}.`,
+      ),
+      "",
+    ].join("\n");
+    const mbAnn = annotateMemoryLines(mbDoc, { markProtected: true });
+    const mbNoteRef = mbAnn.lines[0]!.ref;
+    const noteARef = mbAnn.lines[1]!.ref;
+    const noteBRef = mbAnn.lines[2]!.ref;
+    const ruleRefs = mbAnn.lines.slice(3).map((l) => l.ref);
+
+    const demotedMb = applyMemoryLineOps(
+      mbDoc,
+      [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: mbNoteRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      {
+        expectedMemorySha256: mbAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(demotedMb.demotedJournals).toHaveLength(1);
+    expect(
+      Buffer.byteLength(demotedMb.demotedJournals[0]!.entryLine, "utf8"),
+    ).toBeLessThanOrEqual(MAX_SALVAGED_JOURNAL_ENTRY_BYTES);
+
+    const retiredMb = makeRetiredMemoryEntry(
+      veryLongMultibyteNote,
+      "salvaged",
+      NOW,
+    );
+    expect(
+      Buffer.byteLength(retiredMb.normalized_text, "utf8"),
+    ).toBeLessThanOrEqual(2_000);
+
+    // P2-1: Echoing [PROTECTED] or [L<n>#<hash>] into merged_text throws a structural
+    // error in BOTH strict mode and skip mode.
+    for (const leaked of [
+      "[PROTECTED] - Ordinary note merged.",
+      "- [PROTECTED] Ordinary note merged.",
+      `${noteARef.startsWith("[") ? noteARef : `[${noteARef}]`} - Ordinary note merged.`,
+    ]) {
+      const leakOp = {
+        op: "merge",
+        keep: noteARef,
+        drop: [noteBRef],
+        merged_text: leaked,
+        target: null,
+        reason: null,
+        month_key: null,
+      };
+      for (const mode of ["throw", "skip"] as const) {
+        expect(() =>
+          applyMemoryLineOps(mbDoc, [leakOp], {
+            expectedMemorySha256: mbAnn.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+            onProtectedViolation: mode,
+          }),
+        ).toThrow(/prompt annotation prefixes/iu);
+      }
+    }
+
+    // P3-1: > 8 protected violations reports exact omitted count instead of silently dropping.
+    let overflowError: unknown;
+    try {
+      applyMemoryLineOps(
+        mbDoc,
+        ruleRefs.map((target) => ({
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target,
+          reason: null,
+          month_key: "2026-12",
+        })),
+        {
+          expectedMemorySha256: mbAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      );
+    } catch (error) {
+      overflowError = error;
+    }
+    expect(overflowError).toBeInstanceOf(ProtectedRuleViolationError);
+    expect((overflowError as Error).message).toContain(
+      "(+2 more protected-rule violations omitted)",
+    );
+
+    // P3-2: Single merge op dropping 2 protected lines counts as 1 skipped op with 2 refs.
+    const multiDropSkipped = applyMemoryLineOps(
+      mbDoc,
+      [
+        {
+          op: "merge",
+          keep: noteARef,
+          drop: [ruleRefs[0]!, ruleRefs[1]!],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: mbAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+        onProtectedViolation: "skip",
+      },
+    );
+    expect(multiDropSkipped.skippedProtectedOps).toHaveLength(1);
+    expect(multiDropSkipped.skippedProtectedOps[0]!.refs).toEqual([
+      ruleRefs[0]!,
+      ruleRefs[1]!,
+    ]);
+    expect(multiDropSkipped.skippedProtectedOps[0]!.kinds).toEqual([
+      "merge_drop",
+    ]);
   });
 });

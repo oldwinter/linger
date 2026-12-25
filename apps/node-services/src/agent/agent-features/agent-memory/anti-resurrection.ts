@@ -248,6 +248,27 @@ export function activeRetiredEntries(
   });
 }
 
+/** Maximum UTF-8 byte length accepted by TeamHub for retired_entries[].normalized_text. */
+export const MAX_RETIRED_ENTRY_TEXT_BYTES = 2_000;
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(value.slice(0, mid), "utf8") <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  let end = low;
+  if (end > 0) {
+    const lastCode = value.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 /** Builds a 14-day retired-entry record for persistence in TeamHub. */
 export function makeRetiredMemoryEntry(
   line: string,
@@ -256,7 +277,10 @@ export function makeRetiredMemoryEntry(
 ): RetiredMemoryEntry {
   const normalized = normalizeMemoryLine(line);
   return {
-    normalized_text: normalized.slice(0, 2000),
+    normalized_text: truncateUtf8Bytes(
+      normalized,
+      MAX_RETIRED_ENTRY_TEXT_BYTES,
+    ),
     fingerprint: memoryLineFingerprint(normalized),
     reason,
     retired_at: new Date(nowMs).toISOString(),

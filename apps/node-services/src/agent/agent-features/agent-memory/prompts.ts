@@ -41,16 +41,13 @@ export function memoryInstructions(stage: "extract" | "consolidate"): string {
  */
 export function memoryDreamInstructions(): string {
   return `${boundary}
-You are running a scheduled Dream pruning pass to keep MEMORY.md a compact, high-signal working index (target <= target_bytes UTF-8 bytes and <= target_lines durable lines; hard ceiling hard_lines lines).
-Rules:
-- Emit ONLY line-hash operations in "ops" referencing exact [L<n>#<hash>] lines shown in annotated_memory, and keep "edits": [] (empty array).
-- {"op":"merge","keep":"L<n>#<hash>","drop":["L<m>#<hash>",...],"merged_text":string|null,"target":null,"reason":null,"month_key":null}: deduplicate overlapping/redundant lines into one crisp line. NEVER put the same ref in both "keep" and "drop", and NEVER include [L<n>#<hash>] or [PROTECTED] prefixes inside "merged_text".
-- {"op":"retire","keep":null,"drop":null,"merged_text":null,"target":"L<n>#<hash>","reason":"stale|done|wrong|superseded","month_key":null}: retire truly obsolete or superseded transient lines (cap merge+retire at <=25% of total durable lines per pass). NEVER set "keep", "drop" (including []), "merged_text", or "month_key" on a "retire" op, and NEVER use "retire" to merge or deduplicate lines.
-- {"op":"demote","keep":null,"drop":null,"merged_text":null,"target":"L<n>#<hash>","reason":null,"month_key":"YYYY-MM"|null}: move verbose historical logs, release cuts, PR/SHA/run-round status, or cold reference details verbatim to the monthly journal (demote is uncapped; prefer demote over retire when historical audit value exists).
-- Lines prefixed with [PROTECTED] in annotated_memory are locked permanent rules/constraints: NEVER retire or mark as "stale", NEVER demote to a monthly journal, NEVER rewrite via "merge.merged_text", and NEVER include in "merge.drop" unless "keep" is in the same section with exact canonical full-text equality (with "merged_text": null). This covers lines tagged [permanent]/[pinned], permanent repository/environment/toolchain/build/test prerequisites (required Node/Go/pnpm/runtime version floors, ENV=value toolchain pins, CI/lint/test rules), security redlines, collaboration/repo boundaries, owner standing rules, preferences, explicit decisions, and undated constraints.
-- If MEMORY.md is already concise and clean, return "ops": [] and keep "summary" unchanged.
-- Keep "summary" concise (<= ${AGENT_MEMORY_NOTE_MAX_BYTES} UTF-8 bytes) as a crisp high-level index pointing to active topics.
-Set every inapplicable field on each op item to null. Return {"summary":string,"edits":[],"ops":[...]}.`;
+Scheduled Dream pruning pass: keep MEMORY.md a compact working index (target <= target_bytes UTF-8 bytes, <= target_lines durable lines; hard ceiling hard_lines).
+- Emit ONLY line-hash "ops" using exact [L<n>#<hash>] refs from annotated_memory; keep "edits": [] and set inapplicable op fields to null.
+- merge: keep + drop (keep NOT in drop) + merged_text (string|null); NEVER include [L<n>#<hash>] or [PROTECTED] prefixes in merged_text.
+- retire: target + reason ("stale|done|wrong|superseded"); cap merge+retire <=25% of durable lines; NEVER set "keep", "drop" (including []), "merged_text", or "month_key" on a "retire" op.
+- demote: target + month_key ("YYYY-MM"|null); uncapped, moves historical logs/release/PR/SHA status verbatim to monthly journal.
+- [PROTECTED] lines ([permanent]/[pinned], Node/Go/pnpm/runtime version floors, ENV=value pins, security/standing rules): NEVER retire or mark as "stale", NEVER demote, NEVER rewrite via merged_text, NEVER merge.drop unless same-section exact text with merged_text=null.
+- If already clean, return "ops": [] and keep "summary" unchanged (<= ${AGENT_MEMORY_NOTE_MAX_BYTES} UTF-8 bytes). Return {"summary":string,"edits":[],"ops":[...]}.`;
 }
 
 const stringObject = (...fields: string[]) => ({

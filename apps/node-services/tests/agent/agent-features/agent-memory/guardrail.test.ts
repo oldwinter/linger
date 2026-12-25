@@ -462,4 +462,102 @@ describe("Agent memory anti-silent-delete guardrail", () => {
       restoredRealDelete.markdown.match(/Prefer concise diffs\./gu),
     ).toHaveLength(1);
   });
+
+  it("preserves indentation hierarchy and never expands top-level deletion authorization to nested child bullets or extra duplicate copies (P1-3)", () => {
+    const nestedBaseline = [
+      "# Agent memory",
+      "",
+      "## Checks",
+      "",
+      "- Always run checks.",
+      "  * Always run checks.",
+      "- Keep **bold** formatting.",
+      "",
+    ].join("\n");
+
+    // 1. Authorizing removal of ONLY top-level `- Always run checks.` via
+    //    `forgottenSectionLines` must still restore omitted nested `  * Always run checks.`.
+    const candidateDroppedBoth = applyMemoryEdits(nestedBaseline, [
+      {
+        op: "replace",
+        heading: "Checks",
+        content: "- Keep **bold** formatting.",
+      },
+    ]);
+    const guardedScoped = reconcileSilentMemoryDeletions(
+      nestedBaseline,
+      candidateDroppedBoth,
+      {
+        forgottenSectionLines: [
+          { section: "Checks", line: "- Always run checks." },
+        ],
+      },
+    );
+    expect(guardedScoped.restored).toBe(true);
+    expect(guardedScoped.restoredEntries).toEqual([
+      { section: "Checks", line: "  * Always run checks." },
+    ]);
+    expect(guardedScoped.restoredHeadings).toEqual(["Checks"]);
+    expect(guardedScoped.markdown).toContain("  * Always run checks.");
+    expect(
+      guardedScoped.markdown.split("\n").includes("- Always run checks."),
+    ).toBe(false);
+
+    // 2. Authorizing removal of 1 exact top-level line via `authorizedExactSectionLines`
+    //    must restore both nested child bullets AND any 2nd identical top-level copy.
+    const dupBaseline = [
+      "# Agent memory",
+      "",
+      "## Checks",
+      "",
+      "- Always run checks.",
+      "- Always run checks.",
+      "  * Always run checks.",
+      "",
+    ].join("\n");
+    const candidateEmpty = applyMemoryEdits(dupBaseline, [
+      { op: "replace", heading: "Checks", content: "- New note." },
+    ]);
+    const guardedCounted = reconcileSilentMemoryDeletions(
+      dupBaseline,
+      candidateEmpty,
+      {
+        authorizedExactSectionLines: [
+          { section: "Checks", line: "- Always run checks." },
+        ],
+      },
+    );
+    expect(guardedCounted.restored).toBe(true);
+    expect(guardedCounted.restoredEntries).toEqual([
+      { section: "Checks", line: "- Always run checks." },
+      { section: "Checks", line: "  * Always run checks." },
+    ]);
+
+    // 3. `**bold**` and indentation changes (`  - Item` -> `- Item`) are not falsely equated.
+    const indentAndBoldBaseline = [
+      "# Agent memory",
+      "",
+      "## Notes",
+      "",
+      "**Important note**",
+      "  * Indented child item.",
+      "",
+    ].join("\n");
+    const alteredIndentAndBold = applyMemoryEdits(indentAndBoldBaseline, [
+      {
+        op: "replace",
+        heading: "Notes",
+        content: "- Important note\n- Indented child item.",
+      },
+    ]);
+    const guardedStrict = reconcileSilentMemoryDeletions(
+      indentAndBoldBaseline,
+      alteredIndentAndBold,
+    );
+    expect(guardedStrict.restored).toBe(true);
+    expect(guardedStrict.restoredEntries).toEqual([
+      { section: "Notes", line: "**Important note**" },
+      { section: "Notes", line: "  * Indented child item." },
+    ]);
+  });
 });

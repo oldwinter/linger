@@ -25,8 +25,31 @@ export {
 /** Maximum status lines salvaged deterministically in one Stage-0 pass. */
 export const MAX_SALVAGED_LINES_PER_PASS = 1_000;
 
+/** Maximum UTF-8 byte length accepted by TeamHub for salvaged_journals[].entry_line. */
+export const MAX_SALVAGED_JOURNAL_ENTRY_BYTES = 1_000;
+
 /** Maximum share of durable lines removable via merge + retire in one pass. */
 export const MAX_OPS_MERGE_RETIRE_RATIO = 0.25;
+
+/**
+ * Thrown by strict `applyMemoryLineOps` when every structural check passed
+ * and the ONLY validation failure(s) were protected permanent rule violations.
+ */
+export class ProtectedRuleViolationError extends InvalidMemoryOutputError {
+  readonly violations: readonly ProtectedMemoryOpViolation[];
+
+  constructor(
+    message: string,
+    violations: readonly ProtectedMemoryOpViolation[],
+  ) {
+    super(message);
+    this.name = "ProtectedRuleViolationError";
+    this.violations = violations;
+  }
+}
+
+const PROMPT_LINE_REF_PREFIX = /^\[L[1-9]\d*#[a-f0-9]{4}\](?:\s|$)/u;
+const PROMPT_PROTECTED_PREFIX = /^(?:[-*]\s+)?\[PROTECTED\](?:\s|$)/u;
 
 const HEADING = /^## +(.*\S)\s*$/u;
 const DOC_TITLE = /^# +\S/u;
@@ -140,6 +163,8 @@ export interface ProtectedMemoryOpViolation {
   readonly op: "merge" | "retire" | "demote";
   readonly kind: ProtectedMemoryOpViolationKind;
   readonly ref: string;
+  readonly refs: readonly string[];
+  readonly kinds: readonly ProtectedMemoryOpViolationKind[];
   readonly message: string;
 }
 
@@ -192,6 +217,7 @@ export interface ApplyMemoryLineOpsResult {
   readonly mergeAndRetireCount: number;
   readonly demoteCount: number;
   readonly skippedProtectedOps: readonly ProtectedMemoryOpViolation[];
+  readonly authorizedProtectedDrops: ReadonlyMap<string, number>;
 }
 
 function isDurableLine(line: string, inFence: boolean): boolean {
@@ -235,12 +261,15 @@ export function isProtectedPermanentMemoryLine(line: string): boolean {
   );
 }
 
-function canonicalProtectedPermanentLine(line: string): string {
-  return line
-    .normalize("NFKC")
-    .trim()
-    .replace(/^[-*]\s+/u, "")
-    .replace(/\s+/gu, " ");
+/**
+ * Exact body key for protected permanent rule comparison: preserves leading
+ * indentation, exact Unicode code points (NO NFKC folding), and exact internal
+ * spacing (NO whitespace collapsing), permitting ONLY equivalent single
+ * unordered list bullets (`* ` vs `- `) at the same indentation level.
+ */
+function exactProtectedRuleBody(rawLine: string): string {
+  const withoutCr = rawLine.replace(/\r$/u, "");
+  return withoutCr.replace(/^([ \t]*)\* /u, "$1- ");
 }
 
 function extractProtectedStructuralTokenSet(line: string): Set<string> {
@@ -269,11 +298,11 @@ function equalStringSets(
 }
 
 /**
- * Reports whether `targetLine` is a strict canonical equivalent of a protected
- * permanent `sourceLine` (forbidding free rewrites, polarity inversions such
- * as `Never` -> `Always`, and version-pin tampering such as `1.26.5` ->
- * `1.26.50` or `10.5.3` -> `10.5.30`). Only exact normalized full-text and
- * exact structural pin equality qualify for Dream `merge` deduplication.
+ * Reports whether `targetLine` is an exact protected-rule equivalent of
+ * `sourceLine` without NFKC folding, internal whitespace collapsing, polarity
+ * inversions (`Never` -> `Always`), or version-pin tampering (`1.26.5` ->
+ * `1.26.50`). Only exact text (at most differing by same-indent `* ` vs `- `
+ * unordered bullet marker) and exact structural pin token sets qualify.
  */
 export function preservesProtectedRuleSemantics(
   sourceLine: string,
@@ -281,8 +310,7 @@ export function preservesProtectedRuleSemantics(
 ): boolean {
   if (!isProtectedPermanentMemoryLine(targetLine)) return false;
   if (
-    canonicalProtectedPermanentLine(sourceLine) !==
-    canonicalProtectedPermanentLine(targetLine)
+    exactProtectedRuleBody(sourceLine) !== exactProtectedRuleBody(targetLine)
   ) {
     return false;
   }
@@ -293,16 +321,18 @@ export function preservesProtectedRuleSemantics(
 }
 
 /**
- * Verifies the post-condition that every distinct protected permanent rule
- * (scoped by section, canonical full text, and structural pin token set) from
- * `beforeMarkdown` remains present in the same section of `afterMarkdown`.
+ * Verifies the post-condition that every protected permanent rule line in
+ * `beforeMarkdown` survives in the same section of `afterMarkdown` with exact
+ * raw text (no NFKC folding, no whitespace collapsing) and exact multiplicity,
+ * accounting only for explicitly authorized same-section duplicate merges.
  */
 export function verifyProtectedRulesPreserved(
   beforeMarkdown: string,
   afterMarkdown: string,
+  authorizedProtectedDrops?: ReadonlyMap<string, number>,
 ): boolean {
-  const collectProtectedKeys = (markdown: string): Set<string> => {
-    const keys = new Set<string>();
+  const countProtectedLines = (markdown: string): Map<string, number> => {
+    const counts = new Map<string, number>();
     let fence: string | undefined;
     let section = "";
     for (const line of markdown.split("\n")) {
@@ -315,22 +345,21 @@ export function verifyProtectedRulesPreserved(
         continue;
       }
       if (!isDurableLine(line, false)) continue;
-      const normalized = normalizeMemoryLine(line);
-      if (!isProtectedPermanentMemoryLine(normalized)) continue;
-      const canonical = canonicalProtectedPermanentLine(normalized);
-      const tokens = [...extractProtectedStructuralTokenSet(normalized)]
-        .sort()
-        .join("\u0001");
-      keys.add(`${section}\u0000${canonical}\u0000${tokens}`);
+      if (!isProtectedPermanentMemoryLine(normalizeMemoryLine(line))) continue;
+      const key = `${section}\u0000${line.replace(/\r$/u, "")}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
-    return keys;
+    return counts;
   };
 
-  const beforeKeys = collectProtectedKeys(beforeMarkdown);
-  if (beforeKeys.size === 0) return true;
-  const afterKeys = collectProtectedKeys(afterMarkdown);
-  for (const key of beforeKeys) {
-    if (!afterKeys.has(key)) return false;
+  const beforeCounts = countProtectedLines(beforeMarkdown);
+  if (beforeCounts.size === 0) return true;
+  const afterCounts = countProtectedLines(afterMarkdown);
+  for (const [key, beforeCount] of beforeCounts.entries()) {
+    const authorizedDrops = authorizedProtectedDrops?.get(key) ?? 0;
+    const minRequired = Math.max(0, beforeCount - authorizedDrops);
+    const afterCount = afterCounts.get(key) ?? 0;
+    if (afterCount < minRequired) return false;
   }
   return true;
 }
@@ -372,10 +401,24 @@ function formatSalvagedJournalLine(line: string, fallbackDate: string): string {
     const strippedBullet = collapsed.replace(/^[-*]\s+/u, "");
     formatted = `- ${fallbackDate} ${strippedBullet}`;
   }
-  if (formatted.length > 1000) {
-    return `${formatted.slice(0, 997)}...`;
+  if (utf8Length(formatted) <= MAX_SALVAGED_JOURNAL_ENTRY_BYTES) {
+    return formatted;
   }
-  return formatted;
+  const suffix = "...";
+  const budget = MAX_SALVAGED_JOURNAL_ENTRY_BYTES - utf8Length(suffix);
+  let low = 0;
+  let high = formatted.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (utf8Length(formatted.slice(0, mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  let end = low;
+  if (end > 0) {
+    const lastCode = formatted.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  }
+  return `${formatted.slice(0, end)}${suffix}`;
 }
 
 /**
@@ -753,6 +796,7 @@ export function applyMemoryLineOps(
       mergeAndRetireCount: 0,
       demoteCount: 0,
       skippedProtectedOps: [],
+      authorizedProtectedDrops: new Map(),
     };
   }
   if (!Array.isArray(ops)) {
@@ -767,6 +811,7 @@ export function applyMemoryLineOps(
       mergeAndRetireCount: 0,
       demoteCount: 0,
       skippedProtectedOps: [],
+      authorizedProtectedDrops: new Map(),
     };
   }
   const annotated = annotateMemoryLines(markdown);
@@ -803,7 +848,9 @@ export function applyMemoryLineOps(
     readonly line: string;
   }[] = [];
   const skippedProtectedOps: ProtectedMemoryOpViolation[] = [];
+  const strictProtectedViolations: ProtectedMemoryOpViolation[] = [];
   const protectedViolationMessages: string[] = [];
+  const authorizedProtectedDrops = new Map<string, number>();
 
   let mergeAndRetireCount = 0;
   let demoteCount = 0;
@@ -843,7 +890,6 @@ export function applyMemoryLineOps(
         );
       }
       let cleanedMergedText: string | undefined;
-      let resultingKeepLine = keepEntry.normalizedLine;
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
@@ -861,8 +907,16 @@ export function applyMemoryLineOps(
             `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
+        if (
+          PROMPT_LINE_REF_PREFIX.test(cleaned) ||
+          (PROMPT_PROTECTED_PREFIX.test(cleaned) &&
+            !PROMPT_PROTECTED_PREFIX.test(keepEntry.rawLine.trim()))
+        ) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: merge.merged_text must not include prompt annotation prefixes ([L<n>#<hash>] or [PROTECTED]): ${keepEntry.ref}`,
+          );
+        }
         cleanedMergedText = cleaned;
-        resultingKeepLine = normalizeMemoryLine(cleaned);
       }
       const dropEntries: AnnotatedMemoryLine[] = [];
       const seenDropInOp = new Set<number>();
@@ -882,19 +936,18 @@ export function applyMemoryLineOps(
         dropEntries.push(dropEntry);
       }
 
-      const opProtectedViolations: ProtectedMemoryOpViolation[] = [];
-      if (
-        protectPermanent &&
+      const keepRawWithoutCr = keepEntry.rawLine.replace(/\r$/u, "");
+      const keepRewritten =
         cleanedMergedText !== undefined &&
-        keepEntry.protected &&
-        !preservesProtectedRuleSemantics(
-          keepEntry.normalizedLine,
-          resultingKeepLine,
-        )
-      ) {
-        opProtectedViolations.push({
-          opIndex,
-          op: "merge",
+        cleanedMergedText !== keepRawWithoutCr;
+
+      const opProtectedDetails: {
+        readonly kind: ProtectedMemoryOpViolationKind;
+        readonly ref: string;
+        readonly message: string;
+      }[] = [];
+      if (protectPermanent && keepEntry.protected && keepRewritten) {
+        opProtectedDetails.push({
           kind: "merge_rewrite",
           ref: keepEntry.ref,
           message: `ops[${opIndex}]: Dream cannot rewrite protected permanent rule (${keepEntry.ref}) in merge.merged_text without preserving its protection markers, version pins, and core rule semantics`,
@@ -904,15 +957,15 @@ export function applyMemoryLineOps(
         if (
           protectPermanent &&
           dropEntry.protected &&
-          (dropEntry.section !== keepEntry.section ||
+          (!keepEntry.protected ||
+            keepRewritten ||
+            dropEntry.section !== keepEntry.section ||
             !preservesProtectedRuleSemantics(
-              dropEntry.normalizedLine,
-              resultingKeepLine,
+              dropEntry.rawLine,
+              keepEntry.rawLine,
             ))
         ) {
-          opProtectedViolations.push({
-            opIndex,
-            op: "merge",
+          opProtectedDetails.push({
             kind: "merge_drop",
             ref: dropEntry.ref,
             message: `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless keep is in the same section with exact canonical full-text equality`,
@@ -920,17 +973,27 @@ export function applyMemoryLineOps(
         }
       }
 
-      if (opProtectedViolations.length > 0) {
+      if (opProtectedDetails.length > 0) {
         claim(keepEntry, "merge.keep");
         for (const dropEntry of dropEntries) {
           claim(dropEntry, "merge.drop");
         }
+        const opViolation: ProtectedMemoryOpViolation = {
+          opIndex,
+          op: "merge",
+          kind: opProtectedDetails[0]!.kind,
+          ref: opProtectedDetails[0]!.ref,
+          refs: [...new Set(opProtectedDetails.map((item) => item.ref))],
+          kinds: [...new Set(opProtectedDetails.map((item) => item.kind))],
+          message: opProtectedDetails.map((item) => item.message).join("; "),
+        };
         if (onProtectedViolation === "skip") {
-          skippedProtectedOps.push(opProtectedViolations[0]!);
+          skippedProtectedOps.push(opViolation);
           continue;
         }
-        for (const violation of opProtectedViolations) {
-          protectedViolationMessages.push(violation.message);
+        strictProtectedViolations.push(opViolation);
+        for (const detail of opProtectedDetails) {
+          protectedViolationMessages.push(detail.message);
         }
         continue;
       }
@@ -938,7 +1001,7 @@ export function applyMemoryLineOps(
       claim(keepEntry, "merge.keep");
       if (
         cleanedMergedText !== undefined &&
-        resultingKeepLine !== keepEntry.normalizedLine
+        cleanedMergedText !== keepRawWithoutCr
       ) {
         replacements.set(keepEntry.lineNumber, cleanedMergedText);
         authorizedRemovedSectionLines.push({
@@ -954,6 +1017,13 @@ export function applyMemoryLineOps(
           section: dropEntry.section,
           line: dropEntry.rawLine,
         });
+        if (protectPermanent && dropEntry.protected) {
+          const dropKey = `${dropEntry.section}\u0000${dropEntry.rawLine.replace(/\r$/u, "")}`;
+          authorizedProtectedDrops.set(
+            dropKey,
+            (authorizedProtectedDrops.get(dropKey) ?? 0) + 1,
+          );
+        }
       }
       continue;
     }
@@ -999,6 +1069,8 @@ export function applyMemoryLineOps(
           op: "retire",
           kind: "retire",
           ref: targetEntry.ref,
+          refs: [targetEntry.ref],
+          kinds: ["retire"],
           message: `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate equivalent redundant rules, or omit this op)`,
         };
         claim(targetEntry, "retire.target");
@@ -1006,6 +1078,7 @@ export function applyMemoryLineOps(
           skippedProtectedOps.push(violation);
           continue;
         }
+        strictProtectedViolations.push(violation);
         protectedViolationMessages.push(violation.message);
         continue;
       }
@@ -1067,6 +1140,8 @@ export function applyMemoryLineOps(
           op: "demote",
           kind: "demote",
           ref: targetEntry.ref,
+          refs: [targetEntry.ref],
+          kinds: ["demote"],
           message: `ops[${opIndex}]: Dream cannot demote protected permanent rule/constraint (${targetEntry.ref}) to a monthly journal — keep permanent toolchain, environment, security, and standing policy lines in MEMORY.md`,
         };
         claim(targetEntry, "demote.target");
@@ -1074,6 +1149,7 @@ export function applyMemoryLineOps(
           skippedProtectedOps.push(violation);
           continue;
         }
+        strictProtectedViolations.push(violation);
         protectedViolationMessages.push(violation.message);
         continue;
       }
@@ -1106,9 +1182,13 @@ export function applyMemoryLineOps(
   }
 
   if (protectedViolationMessages.length > 0) {
-    throw new InvalidMemoryOutputError(
-      protectedViolationMessages.slice(0, 8).join("; "),
-    );
+    const shown = protectedViolationMessages.slice(0, 8);
+    const omittedCount = protectedViolationMessages.length - shown.length;
+    const summary =
+      omittedCount > 0
+        ? `${shown.join("; ")}; (+${omittedCount} more protected-rule violations omitted)`
+        : shown.join("; ");
+    throw new ProtectedRuleViolationError(summary, strictProtectedViolations);
   }
 
   // Enforce the <= 25% merge+retire cap per pass (demote is uncapped).
@@ -1141,6 +1221,7 @@ export function applyMemoryLineOps(
     mergeAndRetireCount,
     demoteCount,
     skippedProtectedOps,
+    authorizedProtectedDrops,
   };
 }
 

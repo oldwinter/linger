@@ -3,9 +3,10 @@ import {
   AgentMemoryCoordinator,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
-import type {
-  MemoryClient,
-  MemoryDocument,
+import {
+  createMemoryClient,
+  type MemoryClient,
+  type MemoryDocument,
 } from "../../../../src/agent/agent-features/agent-memory/client.js";
 import {
   AgentMemoryDreamScheduler,
@@ -15,9 +16,11 @@ import {
 import { buildBoundedAnnotatedMemory } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import { encodeExecutionContextRef } from "../../../../src/agent/executor/context-ref.js";
 import {
+  createRuntimeModelCall,
   ModelCallError,
   type ModelCall,
   type ModelCallRequest,
+  type RuntimeModelGateway,
 } from "../../../../src/runtime-model-call.js";
 import type { TeamHubRuntimeStateClient } from "../../../../src/agent/executor/teamhub-runtime-state-client.js";
 import { modelCallPolicies } from "../../../../src/model-tasks.js";
@@ -983,6 +986,520 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
         expect.objectContaining({ agentId: "A", maxConsecutiveFailures: 2 }),
       );
     } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("never commits stale attempt-1 protected candidates when final attempt fails JSON/schema/unknown-ref under real createRuntimeModelCall (P1-2)", async () => {
+    const cases: readonly {
+      readonly name: string;
+      readonly secondText: string;
+    }[] = [
+      { name: "invalid JSON", secondText: "{broken json" },
+      { name: "empty response", secondText: "" },
+      {
+        name: "missing ops field",
+        secondText: JSON.stringify({ summary: "Missing ops", edits: [] }),
+      },
+      {
+        name: "extra schema field",
+        secondText: JSON.stringify({
+          summary: "Extra field",
+          edits: [],
+          ops: [],
+          unexpected: true,
+        }),
+      },
+      {
+        name: "unknown ref in validate",
+        secondText: JSON.stringify({
+          summary: "Unknown ref",
+          edits: [],
+          ops: [
+            {
+              op: "demote",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: "L9999#dead",
+              reason: null,
+              month_key: "2026-12",
+            },
+          ],
+        }),
+      },
+    ];
+
+    for (const scenario of cases) {
+      let clock = new Date(2026, 11, 20, 10, 0, 0).getTime();
+      const bloated = makeBloatedMemory(220, 200);
+      const documents = new Map<string, MemoryDocument>([
+        [
+          "A",
+          {
+            revision: 4,
+            summary: "Bloated baseline",
+            memory: bloated,
+            sessions: {},
+            cursors: {},
+          },
+        ],
+      ]);
+      const commitSpy = vi.fn(
+        async (id: string, doc: MemoryDocument): Promise<MemoryDocument> => {
+          const next = structuredClone({ ...doc, revision: doc.revision + 1 });
+          documents.set(id, next);
+          return next;
+        },
+      );
+      const memory: MemoryClient = {
+        read: vi.fn(async (id: string) => structuredClone(documents.get(id)!)),
+        commit: commitSpy,
+      };
+
+      let invokeCount = 0;
+      const gateway: RuntimeModelGateway = {
+        supportsModelInvoke: () => true,
+        runtimeModels: () => [],
+        acquireModelCall: async () => ({
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+          release: () => {},
+        }),
+        invokeModel: async (_computerId, { input }) => {
+          invokeCount += 1;
+          const isFirstAttemptOfPass = invokeCount % ATTEMPTS === 1;
+          if (isFirstAttemptOfPass) {
+            const parsed = JSON.parse(input) as { annotated_memory: string };
+            const lines = parsed.annotated_memory.split("\n");
+            const protectedRef = lines
+              .find((l) => l.includes("[PROTECTED]"))!
+              .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+            const ordinaryRef = lines
+              .find((l) => l.includes("entry-0:"))!
+              .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+            return {
+              outcome: "completed",
+              duration_ms: 5,
+              model: "codex",
+              text: JSON.stringify({
+                summary: "Attempt 1 mixed batch",
+                edits: [],
+                ops: [
+                  {
+                    op: "demote",
+                    keep: null,
+                    drop: null,
+                    merged_text: null,
+                    target: ordinaryRef,
+                    reason: null,
+                    month_key: "2026-12",
+                  },
+                  {
+                    op: "retire",
+                    keep: null,
+                    drop: null,
+                    merged_text: null,
+                    target: protectedRef,
+                    reason: "stale",
+                    month_key: null,
+                  },
+                ],
+              }),
+            };
+          }
+          return {
+            outcome: "completed",
+            duration_ms: 5,
+            model: "codex",
+            text: scenario.secondText,
+          };
+        },
+      };
+
+      const logger = { log: vi.fn() };
+      const modelCall = createRuntimeModelCall({
+        gateway,
+        placements: async () => [
+          {
+            ...OWNER,
+            agentId: "A",
+            computerId: "computer-1",
+            runtimeType: "codex",
+          },
+        ],
+        logger,
+        now: () => clock,
+      });
+
+      const coordinator = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "codex",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [
+            {
+              ref: {
+                kind: "meta" as const,
+                agent_id: "A",
+                room_id: "room-A",
+              },
+              context_key: encodeExecutionContextRef({
+                kind: "meta",
+                agentId: "A",
+                roomId: "room-A",
+              }),
+              next_input_sequence: "1",
+            },
+          ],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory,
+        modelCall,
+        logger,
+        canReadHistory: () => false,
+        now: () => clock,
+        dream: { maxConsecutiveFailures: 2, bloatCooldownMs: 0 },
+      });
+
+      try {
+        await coordinator.reconcile(); // observe bloated
+        await coordinator.reconcile(); // pass 1 fails
+        clock += 2 * 60_000;
+        await coordinator.reconcile(); // pass 2 fails -> trips circuit breaker
+
+        expect(
+          commitSpy,
+          `expected 0 commits for ${scenario.name}`,
+        ).not.toHaveBeenCalled();
+        expect(documents.get("A")!.memory).toBe(bloated);
+        expect(logger.log).toHaveBeenCalledWith(
+          "warn",
+          "agent_memory.dream_circuit_broken",
+          expect.objectContaining({ agentId: "A", maxConsecutiveFailures: 2 }),
+        );
+      } finally {
+        await coordinator.close();
+      }
+    }
+  });
+
+  it("keeps 8K small-model Dream operational after adaptive shrink to 4,096 B and reports multi-drop skippedOpsCount accurately (P2-2, P3-2)", async () => {
+    const start = new Date(2026, 11, 20, 10, 0, 0).getTime();
+    const f = createDreamFixture({
+      startNow: start,
+      contextWindow: () => 8_192,
+      dream: { maxConsecutiveFailures: 2, bloatCooldownMs: 0 },
+    });
+    const memory = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Keep secrets out of logs.",
+      "- [permanent] Always verify tests.",
+      "",
+      "## Work Log",
+      "",
+      ...Array.from(
+        { length: 210 },
+        (_, i) => `- 2026-12-10 log-${i}: concise historical record ${i}`,
+      ),
+      "",
+    ].join("\n");
+    f.documents.set("A", {
+      revision: 2,
+      summary: "Short summary",
+      memory,
+      sessions: {},
+      cursors: {},
+    });
+
+    let callCount = 0;
+    let refsAfterShrink = 0;
+    f.respond.mockImplementation(async (req) => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new ModelCallError("invalid_request", "context_too_long");
+      }
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      refsAfterShrink = refs.length;
+      return {
+        summary: "Short summary",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refs[0]!,
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+
+    try {
+      await f.coordinator.reconcile(); // observe bloated
+      await f.coordinator.reconcile(); // call 1 shrinks to 4096 B, call 2 still gets multiple refs & succeeds!
+      expect(callCount).toBe(2);
+      expect(refsAfterShrink).toBeGreaterThanOrEqual(5);
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.dream_completed",
+        expect.objectContaining({ agentId: "A", demotedCount: 1 }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+
+    // Also verify multi-drop single merge op reports skippedOpsCount=1 and skippedRefCount=2.
+    const f2 = createDreamFixture({
+      startNow: start,
+      dream: { maxConsecutiveFailures: 2, bloatCooldownMs: 0 },
+    });
+    f2.documents.set("A", {
+      revision: 1,
+      summary: "Multi-drop check",
+      memory: [
+        "## Standing Rules",
+        "",
+        "- [permanent] Rule alpha.",
+        "- [permanent] Rule beta.",
+        "",
+        "## Notes",
+        "",
+        "- Ordinary note 1.",
+        "- Ordinary note 2.",
+        "",
+      ].join("\n"),
+      sessions: {},
+      cursors: {},
+    });
+    f2.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const lines = parsed.annotated_memory.split("\n");
+      const refFor = (needle: string): string =>
+        lines
+          .find((l) => l.includes(needle))!
+          .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      return {
+        summary: "Multi-drop check",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: refFor("Ordinary note 1."),
+            drop: [refFor("Rule alpha."), refFor("Rule beta.")],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("Ordinary note 2."),
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+    try {
+      const started = f2.coordinator.tidy("A");
+      expect(started.status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f2.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_protected_ops_skipped",
+          expect.objectContaining({
+            agentId: "A",
+            skippedOpsCount: 1,
+            skippedCount: 1,
+            skippedRefCount: 2,
+            survivingOpsCount: 1,
+          }),
+        ),
+      );
+      expect(f2.documents.get("A")!.memory).toContain(
+        "- [permanent] Rule alpha.",
+      );
+      expect(f2.documents.get("A")!.memory).toContain(
+        "- [permanent] Rule beta.",
+      );
+      expect(f2.documents.get("A")!.memory).not.toContain("- Ordinary note 2.");
+    } finally {
+      await f2.coordinator.close();
+    }
+  });
+
+  it("commits long multibyte demoted journals through real createMemoryClient without tripping TeamHub 1000-byte UTF-8 limit or losing journals (P1-4)", async () => {
+    const start = new Date(2026, 11, 20, 12, 0, 0).getTime();
+    const longMultibyteLine = `- 2026-12-20 ${"\u4e2d".repeat(400)}`; // 1,213 UTF-8 bytes
+    let stored: MemoryDocument = {
+      revision: 3,
+      summary: "Multibyte notes",
+      memory: [
+        "## Standing Rules",
+        "",
+        "- [permanent] Keep secrets private.",
+        "",
+        "## Notes",
+        "",
+        longMultibyteLine,
+        "",
+      ].join("\n"),
+      sessions: {},
+      cursors: {},
+    };
+    const committedJournals: { month_key: string; entry_line: string }[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_url, init) => {
+        if (!init?.method || init.method === "GET") {
+          return Response.json(stored);
+        }
+        const body = JSON.parse(
+          typeof init.body === "string" ? init.body : "{}",
+        ) as MemoryDocument;
+        // Enforce TeamHub's exact Go validAgentMemory UTF-8 byte limits.
+        for (const item of body.salvaged_journals ?? []) {
+          if (Buffer.byteLength(item.entry_line, "utf8") > 1_000) {
+            return Response.json(
+              {
+                error: {
+                  code: "INVALID_REQUEST",
+                  message: "Invalid Agent memory limits",
+                },
+              },
+              { status: 400 },
+            );
+          }
+        }
+        for (const item of body.retired_entries ?? []) {
+          if (Buffer.byteLength(item.normalized_text, "utf8") > 2_000) {
+            return Response.json(
+              {
+                error: {
+                  code: "INVALID_REQUEST",
+                  message: "Invalid Agent memory limits",
+                },
+              },
+              { status: 400 },
+            );
+          }
+        }
+        committedJournals.push(...(body.salvaged_journals ?? []));
+        stored = { ...body, revision: body.revision + 1 };
+        return Response.json(stored);
+      });
+
+    const realClient = createMemoryClient({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "token-1",
+    });
+    const f = createDreamFixture({ startNow: start });
+    const coordinator = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: realClient,
+      modelCall: stubModelCall({
+        call: async (req) => {
+          const parsed = JSON.parse(req.input) as { annotated_memory: string };
+          const lines = parsed.annotated_memory.split("\n");
+          const protectedRef = lines
+            .find((l) => l.includes("Keep secrets private"))!
+            .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+          const longRef = lines
+            .find((l) => l.includes("2026-12-20"))!
+            .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+          const output = {
+            summary: "Multibyte notes",
+            edits: [],
+            ops: [
+              {
+                op: "demote",
+                keep: null,
+                drop: null,
+                merged_text: null,
+                target: longRef,
+                reason: null,
+                month_key: "2026-12",
+              },
+              {
+                op: "retire",
+                keep: null,
+                drop: null,
+                merged_text: null,
+                target: protectedRef,
+                reason: "stale",
+                month_key: null,
+              },
+            ],
+          };
+          const problem = await req.validate?.(output);
+          if (problem !== undefined) {
+            throw new ModelCallError("invalid_output", problem);
+          }
+          return { output, model: "codex" };
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => false,
+      now: () => start,
+    });
+
+    try {
+      const started = coordinator.tidy("A");
+      expect(started.status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_completed",
+          expect.objectContaining({ agentId: "A", demotedCount: 1 }),
+        ),
+      );
+      expect(committedJournals).toHaveLength(1);
+      expect(
+        Buffer.byteLength(committedJournals[0]!.entry_line, "utf8"),
+      ).toBeLessThanOrEqual(1_000);
+      expect(stored.memory).toContain("- [permanent] Keep secrets private.");
+      expect(stored.memory).not.toContain(longMultibyteLine);
+    } finally {
+      fetchSpy.mockRestore();
+      await coordinator.close();
       await f.coordinator.close();
     }
   });

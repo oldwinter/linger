@@ -122,4 +122,50 @@ describe("createMemoryClient rolling-deploy pending.target retry", () => {
     ).rejects.toThrow("Agent memory request failed (400)");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("never silently strips salvaged_journals or retired_entries on HTTP 400 validation errors (P1-4)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "INVALID_REQUEST",
+            message: "Invalid Agent memory limits",
+          },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    const client = createMemoryClient({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "token-1",
+    });
+
+    await expect(
+      client.commit("agent-1", {
+        revision: 3,
+        summary: "Pruned",
+        memory: "## Notes\n",
+        cursors: {},
+        sessions: {},
+        salvaged_journals: [
+          {
+            month_key: "2026-12",
+            entry_line: "- 2026-12-20 Demoted line",
+            occurred_at: "2026-12-20T00:00:00.000Z",
+          },
+        ],
+        retired_entries: [
+          {
+            normalized_text: "- 2026-12-20 Demoted line",
+            fingerprint: "a".repeat(64),
+            reason: "salvaged",
+            retired_at: "2026-12-20T00:00:00.000Z",
+            expires_at: "2027-01-03T00:00:00.000Z",
+          },
+        ],
+      }),
+    ).rejects.toThrow("Agent memory request failed (400)");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
 });

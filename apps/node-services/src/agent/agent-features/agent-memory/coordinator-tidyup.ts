@@ -1354,7 +1354,13 @@ export function verifyDreamCandidate(options: {
     nowMs,
     protectPermanentRules: true,
   });
-  if (!verifyProtectedRulesPreserved(previous, appliedOps.markdown)) {
+  if (
+    !verifyProtectedRulesPreserved(
+      previous,
+      appliedOps.markdown,
+      appliedOps.authorizedProtectedDrops,
+    )
+  ) {
     throw new InvalidMemoryOutputError(
       "Dream pruning pass failed protected permanent rule preservation check",
     );
@@ -1412,7 +1418,13 @@ export function salvageDreamProtectedOps(options: {
     if (appliedOps.skippedProtectedOps.length === 0) {
       return undefined;
     }
-    if (!verifyProtectedRulesPreserved(previous, appliedOps.markdown)) {
+    if (
+      !verifyProtectedRulesPreserved(
+        previous,
+        appliedOps.markdown,
+        appliedOps.authorizedProtectedDrops,
+      )
+    ) {
       return undefined;
     }
     if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
@@ -1455,7 +1467,7 @@ export function buildConsolidateCommitExtras(options: {
       : undefined;
   const demotedJournals =
     opsResult && opsResult.demotedJournals.length > 0
-      ? opsResult.demotedJournals.map((entry) => ({
+      ? opsResult.demotedJournals.slice(0, 1_000).map((entry) => ({
           month_key: entry.monthKey,
           entry_line: entry.entryLine,
           occurred_at: new Date(nowMs).toISOString(),
@@ -1525,27 +1537,20 @@ function combineExplicitForgetOptions(
   fromOps: readonly ScopedForgottenLine[],
 ): ExplicitForgetOptions {
   if (fromOps.length === 0) return fromEdits;
-  const existingScoped: ScopedForgottenLine[] = [];
-  if (fromEdits.forgottenSectionLines) {
-    if (isScopedLineMap(fromEdits.forgottenSectionLines)) {
-      for (const [
-        section,
-        lines,
-      ] of fromEdits.forgottenSectionLines.entries()) {
-        for (const line of lines) existingScoped.push({ section, line });
-      }
-    } else {
-      existingScoped.push(...fromEdits.forgottenSectionLines);
-    }
-  }
   return {
     ...(fromEdits.forgottenLines
       ? { forgottenLines: fromEdits.forgottenLines }
       : {}),
+    ...(fromEdits.forgottenSectionLines
+      ? { forgottenSectionLines: fromEdits.forgottenSectionLines }
+      : {}),
     ...(fromEdits.forgottenHeadings
       ? { forgottenHeadings: fromEdits.forgottenHeadings }
       : {}),
-    forgottenSectionLines: [...existingScoped, ...fromOps],
+    authorizedExactSectionLines: [
+      ...(fromEdits.authorizedExactSectionLines ?? []),
+      ...fromOps,
+    ],
   };
 }
 
