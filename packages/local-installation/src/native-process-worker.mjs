@@ -296,12 +296,20 @@ try {
       }),
       exited: new Promise((resolve) => {
         resolveExited = resolve;
-        child.once("error", () => finishExited({ code: null, signal: null }));
+        child.once("error", () =>
+          finishExited({ code: null, signal: null, exitedAt: Date.now() }),
+        );
         child.once("exit", (code, signal) => {
-          exitResult = { code, signal };
+          exitResult = { code, signal, exitedAt: Date.now() };
           scheduleDrainAfterExit();
         });
-        child.once("close", (code, signal) => finishExited({ code, signal }));
+        child.once("close", (code, signal) =>
+          finishExited({
+            code,
+            signal,
+            exitedAt: exitResult?.exitedAt ?? Date.now(),
+          }),
+        );
       }),
     };
     if (restricted) {
@@ -424,20 +432,22 @@ try {
     let resetting;
     if (spaceBlocked && policy) {
       resetTimer = setTimeout(() => {
-        if (diskFullAt === undefined) {
+        if (!run.hasExited() && diskFullAt === undefined) {
           spaceBlocked = false;
           resetting = resetSpaceMarker();
         }
       }, policy.armAfterMs);
       resetTimer.unref();
     }
-    const { code, signal } = await run.exited;
+    const { code, signal, exitedAt } = await run.exited;
     clearTimeout(resetTimer);
     if (resetting) await resetting;
     if (stopPoll) clearInterval(stopPoll);
     if (stopDone) await stopDone;
     for (const stream of streams) stream.flush();
-    const now = Date.now();
+    // Anchor uptime, first-run arming, and crash-window timestamps to the
+    // child's actual exit time rather than post-exit stdio drain completion.
+    const exitTime = exitedAt ?? Date.now();
     // A disk-full query hours ago must not explain an unrelated exit.
     const diskFull =
       code !== 0 &&
@@ -445,7 +455,7 @@ try {
       !stopObserved &&
       !stopRequested() &&
       diskFullAt !== undefined &&
-      now - diskFullAt <= (policy?.windowMs ?? 60_000);
+      exitTime - diskFullAt <= (policy?.windowMs ?? 60_000);
     if (diskFull) {
       spaceBlocked = true;
       await renameRetrying(reserve, marker, { timeoutMs: 100 }).catch(() => {});
@@ -453,18 +463,19 @@ try {
       spaceBlocked = false;
       await resetSpaceMarker();
     }
-    const exit = `exited code=${code} signal=${signal} uptime_ms=${now - run.startedAt}${diskFull ? " cause=ENOSPC" : ""}`;
+    const uptimeMs = Math.max(0, exitTime - run.startedAt);
+    const exit = `exited code=${code} signal=${signal} uptime_ms=${uptimeMs}${diskFull ? " cause=ENOSPC" : ""}`;
     // A service that never came up is a startup failure the installer
     // reports; restarts begin once it has run for a while.
-    armed ||= !!policy && now - run.startedAt >= policy.armAfterMs;
+    armed ||= !!policy && uptimeMs >= policy.armAfterMs;
     let reason;
     if (termRequested) reason = "stop_requested";
     else if (!policy) reason = "not_supervised";
     else if (stopObserved || stopRequested()) reason = "stop_requested";
     else if (!armed) reason = "startup";
     else {
-      exits.push(now);
-      while (exits[0] <= now - policy.windowMs) exits.shift();
+      exits.push(exitTime);
+      while (exits[0] <= exitTime - policy.windowMs) exits.shift();
       if (exits.length >= policy.limit) reason = "crash_loop";
     }
     if (reason) {

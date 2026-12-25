@@ -818,7 +818,16 @@ net.connect = function patchedConnect(...args) {
       `
 import http from "node:http";
 import net from "node:net";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const countDnsLookups = () => {
+  try {
+    const raw = readFileSync(${JSON.stringify(dnsLogPath)}, "utf8").trim();
+    return raw ? raw.split("\\n").length : 0;
+  } catch {
+    return 0;
+  }
+};
 
 const proxyUrl = new URL(process.env.HTTPS_PROXY);
 const auth = "Basic " + Buffer.from(proxyUrl.username + ":" + proxyUrl.password).toString("base64");
@@ -887,8 +896,7 @@ const publicHttpMissingAirgap = await sendHttp("http://public.example/search?q=p
 const publicConnectMissingAirgap = await sendConnect("public.example:443", auth, "ping-public");
 const fakeIpWhileTunOff = await sendConnect("www.bing.com:443", auth, "should-block");
 
-// 2. Enable TUN (live toggle) -> wait >1s? No, toggle before caching expires?
-//    Wait: TUN cache is 1000ms, so wait 1100ms after the TUN-OFF probe to observe live flip.
+// 2. Enable TUN (live toggle) and wait past the 1000ms TUN interface cache TTL.
 writeFileSync(${JSON.stringify(tunControlPath)}, "1");
 await new Promise((r) => setTimeout(r, 1100));
 
@@ -915,16 +923,21 @@ const denials = {
   nonStandardPortHttp: (await sendHttp("http://www.bing.com:8080/search", auth)).statusCode,
 };
 
-// 4. Malformed airgap-state.json fails closed (403).
+// 4. Malformed airgap-state.json fails closed (403) before any DNS lookup.
 writeFileSync(${JSON.stringify(airgapStatePath)}, "{corrupt-json");
+const dnsBeforeMalformed = countDnsLookups();
 const malformedAirgap = (await sendConnect("www.bing.com:443", auth)).statusCode;
+const dnsDeltaMalformed = countDnsLookups() - dnsBeforeMalformed;
 
-// 5. Live Airgap toggle: enabled=true -> 403, enabled=false -> 200, missing again -> 200.
+// 5. Live Airgap toggle: enabled=true -> 403 before DNS, enabled=false -> 200, removed/missing -> 200.
 writeFileSync(${JSON.stringify(airgapStatePath)}, JSON.stringify({ version: 1, enabled: true }));
+const dnsBeforeAirgapOn = countDnsLookups();
 const airgapOnStatus = (await sendConnect("www.bing.com:443", auth)).statusCode;
+const dnsDeltaAirgapOn = countDnsLookups() - dnsBeforeAirgapOn;
 writeFileSync(${JSON.stringify(airgapStatePath)}, JSON.stringify({ version: 1, enabled: false }));
 const airgapOffAgain = await sendConnect("www.bing.com:443", auth, "after-airgap-off");
 rmSync(${JSON.stringify(airgapStatePath)}, { force: true });
+const airgapMissingAgain = await sendConnect("www.bing.com:443", auth, "after-airgap-removed");
 
 process.stdout.write(JSON.stringify({
   httpProxyEqualsHttpsProxy: process.env.HTTP_PROXY === process.env.HTTPS_PROXY,
@@ -940,8 +953,11 @@ process.stdout.write(JSON.stringify({
   fakeIpConnectOk,
   denials,
   malformedAirgap,
+  dnsDeltaMalformed,
   airgapOnStatus,
+  dnsDeltaAirgapOn,
   airgapOffAgain,
+  airgapMissingAgain,
 }));
 `,
     );
@@ -1029,10 +1045,16 @@ process.stdout.write(JSON.stringify({
         nonStandardPortHttp: 403,
       },
       malformedAirgap: 403,
+      dnsDeltaMalformed: 0,
       airgapOnStatus: 403,
+      dnsDeltaAirgapOn: 0,
       airgapOffAgain: {
         statusCode: 200,
         echo: "TUNNEL_ECHO:after-airgap-off",
+      },
+      airgapMissingAgain: {
+        statusCode: 200,
+        echo: "TUNNEL_ECHO:after-airgap-removed",
       },
     });
 
@@ -1065,9 +1087,10 @@ process.stdout.write(JSON.stringify({
       { host: "198.18.0.42", port: 80, family: 4, autoSelectFamily: false },
       { host: "198.18.0.42", port: 443, family: 4, autoSelectFamily: false },
       { host: "198.18.0.42", port: 443, family: 4, autoSelectFamily: false },
+      { host: "198.18.0.42", port: 443, family: 4, autoSelectFamily: false },
     ]);
 
-    // Confirm Airgap ON blocked before DNS lookup (only 9 total lookups, none during airgap/malformed).
+    // Confirm invalid/local/literal targets were rejected before DNS lookup.
     const dnsLookups = (await readFile(dnsLogPath, "utf8"))
       .trim()
       .split("\n")
@@ -1076,6 +1099,102 @@ process.stdout.write(JSON.stringify({
     expect(dnsLookups).not.toContain("198.18.0.1");
     expect(dnsLookups).not.toContain("metadata.google.internal");
   });
+
+  it.each(["stdout", "stderr"] as const)(
+    "does not stall child writing 4 MiB to both streams when parent closes only wrapper %s",
+    async (closedStream) => {
+      const dir = await mkdtemp(
+        path.join(os.tmpdir(), `linger-rx-epipe-${closedStream}-`),
+      );
+      tempDirs.push(dir);
+      const bundledWorkerPath = await buildBundledProxyWorker(dir);
+      const writerPath = path.join(dir, "chatty-child.mjs");
+      const chunks = 256;
+      const chunkBytes = 16 * 1024;
+      const totalBytes = chunks * chunkBytes;
+
+      await writeFile(
+        writerPath,
+        `
+const writeAll = (stream, payload) =>
+  new Promise((resolve, reject) => {
+    let i = 0;
+    const pump = () => {
+      while (i < ${chunks}) {
+        i += 1;
+        if (!stream.write(payload)) {
+          stream.once("drain", pump);
+          return;
+        }
+      }
+      stream.write("", resolve);
+    };
+    stream.once("error", reject);
+    pump();
+  });
+
+const outChunk = Buffer.alloc(${chunkBytes}, "o");
+const errChunk = Buffer.alloc(${chunkBytes}, "e");
+await Promise.all([
+  writeAll(process.stdout, outChunk),
+  writeAll(process.stderr, errChunk),
+]);
+process.exit(23);
+`,
+      );
+
+      const wrapper = spawn(
+        process.execPath,
+        [bundledWorkerPath, "--exec", process.execPath, "--", writerPath],
+        {
+          env: {
+            PATH: process.env.PATH,
+            ...(process.platform === "win32"
+              ? { SystemRoot: process.env.SystemRoot }
+              : {}),
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+
+      let survivingBytes = 0;
+      const closeTarget =
+        closedStream === "stdout" ? wrapper.stdout : wrapper.stderr;
+      const keepTarget =
+        closedStream === "stdout" ? wrapper.stderr : wrapper.stdout;
+
+      // Close ONLY one parent pipe reader immediately after spawn while keeping
+      // the sibling reader draining so backpressure on the closed pipe would
+      // stall the child if the wrapper did not switch it to discard-drain.
+      closeTarget.destroy();
+      keepTarget.on("data", (chunk: Buffer) => {
+        survivingBytes += chunk.length;
+      });
+
+      const result = await Promise.race([
+        new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+          (resolve) =>
+            wrapper.once("close", (code, signal) => resolve({ code, signal })),
+        ),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => {
+            try {
+              wrapper.kill("SIGKILL");
+            } catch {
+              // Already exited.
+            }
+            reject(
+              new Error(`Wrapper stalled after closing ${closedStream} reader`),
+            );
+          }, 10_000),
+        ),
+      ]);
+
+      expect(result).toEqual({ code: 23, signal: null });
+      expect(survivingBytes).toBe(totalBytes);
+    },
+    15_000,
+  );
 
   it.each([0, 23])(
     "propagates numeric child exit code %i accurately through the shipped wrapper artifact",
@@ -1182,6 +1301,98 @@ process.stdout.write(JSON.stringify({
         expect(result, stderr).toEqual({ code: null, signal: sig });
 
         // Ensure child process is also gone.
+        await expect
+          .poll(() => {
+            try {
+              process.kill(childPid, 0);
+              return false;
+            } catch {
+              return true;
+            }
+          })
+          .toBe(true);
+      } finally {
+        try {
+          wrapper.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["SIGTERM", 0, { code: null, signal: "SIGTERM" }],
+    ["SIGINT", 0, { code: null, signal: "SIGINT" }],
+    ["SIGTERM", 23, { code: 23, signal: null }],
+    [null, 0, { code: 0, signal: null }],
+  ] as const)(
+    "handles graceful signal-trapping child (signal=%s, childExit=%i) accurately",
+    async (sig, childExitCode, expected) => {
+      const dir = await mkdtemp(
+        path.join(os.tmpdir(), "linger-rx-graceful-sig-"),
+      );
+      tempDirs.push(dir);
+      const bundledWorkerPath = await buildBundledProxyWorker(dir);
+      const childPidFile = path.join(dir, "child.pid");
+      const childScript = path.join(dir, "graceful-child.mjs");
+
+      await writeFile(
+        childScript,
+        `
+import { writeFileSync } from "node:fs";
+
+const onStop = () => process.exit(${childExitCode});
+process.on("SIGTERM", onStop);
+process.on("SIGINT", onStop);
+writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+if (${JSON.stringify(sig)} === null) {
+  setTimeout(() => process.exit(${childExitCode}), 50);
+} else {
+  setInterval(() => {}, 1000);
+}
+`,
+      );
+
+      const wrapper = spawn(
+        process.execPath,
+        [bundledWorkerPath, "--exec", process.execPath, "--", childScript],
+        {
+          env: { PATH: process.env.PATH },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+
+      let stderr = "";
+      wrapper.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
+
+      const exitPromise = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve) =>
+        wrapper.once("close", (code, signal) => resolve({ code, signal })),
+      );
+
+      try {
+        await expect
+          .poll(async () => {
+            const raw = await readFile(childPidFile, "utf8").catch(() => "");
+            const pid = Number.parseInt(raw.trim(), 10);
+            return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
+          })
+          .toBeGreaterThan(0);
+
+        const childPid = Number.parseInt(
+          (await readFile(childPidFile, "utf8")).trim(),
+          10,
+        );
+        if (sig) {
+          process.kill(wrapper.pid!, sig);
+        }
+
+        const result = await exitPromise;
+        expect(result, stderr).toEqual(expected);
+
         await expect
           .poll(() => {
             try {

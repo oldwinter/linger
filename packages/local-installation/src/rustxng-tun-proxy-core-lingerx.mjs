@@ -873,8 +873,14 @@ function writeWrapperState(stateFilePath, state) {
   }
 }
 
-function drainStream(stream) {
-  if (!stream || stream.destroyed || !stream.writableNeedDrain) {
+function drainStream(stream, isBroken) {
+  if (
+    isBroken ||
+    !stream ||
+    stream.destroyed ||
+    stream.writableEnded ||
+    !stream.writable
+  ) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -883,17 +889,51 @@ function drainStream(stream) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      stream.off("drain", finish);
       stream.off("close", finish);
       stream.off("error", finish);
       resolve();
     };
     const timer = setTimeout(finish, PROCESS_STREAM_DRAIN_TIMEOUT_MS);
     timer.unref?.();
-    stream.once("drain", finish);
     stream.once("close", finish);
     stream.once("error", finish);
+    try {
+      // Zero-byte write callback fires only after all queued libuv pipe writes
+      // have been flushed to the OS kernel, even when writableNeedDrain is false.
+      stream.write("", finish);
+    } catch {
+      finish();
+    }
   });
+}
+
+function relayChildStream(childStream, dest) {
+  let discarding = false;
+  const ignoreChildError = () => {};
+  const discardData = () => {};
+  const switchToDiscard = () => {
+    if (discarding) return;
+    discarding = true;
+    childStream.unpipe(dest);
+    if (!childStream.destroyed && !childStream.readableEnded) {
+      childStream.on("data", discardData);
+      childStream.resume();
+    }
+  };
+  const onDestClosedOrError = () => {
+    switchToDiscard();
+  };
+  childStream.on("error", ignoreChildError);
+  dest.on("error", onDestClosedOrError);
+  dest.on("close", onDestClosedOrError);
+  if (dest.destroyed || dest.writableEnded || !dest.writable) {
+    switchToDiscard();
+  } else {
+    childStream.pipe(dest, { end: false });
+  }
+  return {
+    isBroken: () => discarding,
+  };
 }
 
 /**
@@ -941,20 +981,17 @@ export async function runRustXNGTunProxyWrapper(argv) {
   // Never pass inherited stdout/stderr to the child: if this wrapper is killed
   // abruptly (e.g. SIGKILL), a reparented grandchild holding supervisor pipes
   // would otherwise keep the supervisor waiting on `close` instead of cleaning
-  // up and restarting.
+  // up and restarting. If either parent log pipe breaks (EPIPE/close), detach
+  // and drain-discard that child stream independently so the child never stalls
+  // on a full OS pipe buffer.
   const child = spawn(executable, childArgs, {
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
 
-  const ignoreStreamError = () => {};
-  process.stdout.on("error", ignoreStreamError);
-  process.stderr.on("error", ignoreStreamError);
-  child.stdout.on("error", ignoreStreamError);
-  child.stderr.on("error", ignoreStreamError);
-  child.stdout.pipe(process.stdout, { end: false });
-  child.stderr.pipe(process.stderr, { end: false });
+  const stdoutRelay = relayChildStream(child.stdout, process.stdout);
+  const stderrRelay = relayChildStream(child.stderr, process.stderr);
 
   child.once("spawn", () => {
     writeWrapperState(stateFilePath, {
@@ -973,8 +1010,12 @@ export async function runRustXNGTunProxyWrapper(argv) {
     signalHandlers.clear();
   };
 
+  let receivedShutdownSignal = null;
   for (const signal of FORWARDED_SIGNALS) {
     const handler = () => {
+      if (receivedShutdownSignal === null) {
+        receivedShutdownSignal = signal;
+      }
       try {
         child.kill(signal);
       } catch {
@@ -994,14 +1035,19 @@ export async function runRustXNGTunProxyWrapper(argv) {
     removeSignalHandlers();
     await proxy.close().catch(() => {});
     await Promise.all([
-      drainStream(process.stdout),
-      drainStream(process.stderr),
+      drainStream(process.stdout, stdoutRelay.isBroken()),
+      drainStream(process.stderr, stderrRelay.isBroken()),
     ]);
-    process.stdout.off("error", ignoreStreamError);
-    process.stderr.off("error", ignoreStreamError);
 
-    if (signal) {
-      const fallbackCode = signalExitCode(signal);
+    // Real RustXNG traps SIGTERM/SIGINT and exits gracefully with code 0.
+    // Preserve actual child terminating signals and explicit nonzero exit codes,
+    // while propagating the wrapper-directed shutdown signal when the child
+    // exited 0 in response to it.
+    const effectiveSignal =
+      signal ?? (code === 0 ? receivedShutdownSignal : null);
+
+    if (effectiveSignal) {
+      const fallbackCode = signalExitCode(effectiveSignal);
       if (process.platform === "win32") {
         process.exit(fallbackCode);
         return;
@@ -1012,7 +1058,7 @@ export async function runRustXNGTunProxyWrapper(argv) {
         process.exit(fallbackCode);
       }, SIGNAL_RERAISE_FALLBACK_MS);
       try {
-        process.kill(process.pid, signal);
+        process.kill(process.pid, effectiveSignal);
       } catch {
         clearTimeout(fallbackTimer);
         process.exit(fallbackCode);
@@ -1024,9 +1070,13 @@ export async function runRustXNGTunProxyWrapper(argv) {
   };
 
   child.once("error", (error) => {
-    process.stderr.write(
-      `Failed to launch RustXNG under TUN proxy wrapper: ${error.message}\n`,
-    );
+    try {
+      process.stderr.write(
+        `Failed to launch RustXNG under TUN proxy wrapper: ${error.message}\n`,
+      );
+    } catch {
+      // Ignore broken stderr.
+    }
     void finalizeExit(1, null);
   });
 
