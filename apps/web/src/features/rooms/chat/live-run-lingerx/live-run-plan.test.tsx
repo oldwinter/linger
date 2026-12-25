@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -172,6 +172,137 @@ describe("live run plan navigation", () => {
     update(26);
     expect(plan().scrollTop).toBe(0);
     expect(back()).toBeVisible();
+  });
+
+  it.each(["cleared", "finished", "inactive"])(
+    "starts following a new plan after the same run is %s",
+    (previous) => {
+      const update = renderPlan();
+      fireEvent.wheel(plan(), { deltaY: -100 });
+      plan().scrollTop = 40;
+      if (previous === "cleared") update(0, { count: 0 });
+      if (previous === "finished") update(31);
+      if (previous === "inactive") update(22, { status: "aborted" });
+      expect(back()).toBeNull();
+      update(31, { count: 31 });
+      expect(plan().scrollTop).toBe(520);
+      expect(back()).toBeNull();
+    },
+  );
+
+  it("retains review over a pending gap or multiple in-progress steps", () => {
+    const update = renderPlan();
+    fireEvent.wheel(plan(), { deltaY: -100 });
+    plan().scrollTop = 40;
+    update(0);
+    update(20, { second: 22 });
+    update(26);
+    expect(plan().scrollTop).toBe(40);
+    expect(back()).toBeVisible();
+  });
+
+  it("does not pause on a resize clamp before the observer runs", () => {
+    const update = renderPlan();
+    update(30);
+    const list = plan();
+    expect(list.scrollTop).toBe(500);
+    vi.spyOn(list, "scrollHeight", "get").mockReturnValue(400);
+    list.scrollTop = 300;
+    fireEvent.scroll(list);
+    expect(back()).toBeNull();
+    update(3);
+    expect(list.scrollTop).toBe(40);
+  });
+
+  it("reveals a reflowed step only on resize and only when following", () => {
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class extends ResizeObserver {
+        constructor(private readonly callback: ResizeObserverCallback) {
+          super(callback);
+        }
+        override observe(target: Element) {
+          if (target instanceof HTMLOListElement)
+            resize = () => this.callback([], this);
+        }
+      },
+    );
+    const update = renderPlan();
+    const list = plan();
+    const width = vi.spyOn(list, "clientWidth", "get").mockReturnValue(200);
+    act(resize);
+    vi.spyOn(list.children[21]!, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 200, 160, 20),
+    );
+    update(22, { suffix: " growing" });
+    act(resize);
+    expect(list.scrollTop).toBe(340);
+    width.mockReturnValue(160);
+    act(resize);
+    expect(list.scrollTop).toBe(420);
+    fireEvent.wheel(list, { deltaY: -100 });
+    list.scrollTop = 40;
+    width.mockReturnValue(120);
+    act(resize);
+    expect(list.scrollTop).toBe(40);
+  });
+
+  it.each(["PageUp", "Home", "Shift+Space"])(
+    "handles %s without starting a native animation that can undo return",
+    (key) => {
+      renderPlan();
+      const list = plan();
+      list.focus();
+      const space = key === "Shift+Space";
+      expect(
+        fireEvent.keyDown(list, { key: space ? " " : key, shiftKey: space }),
+      ).toBe(false);
+      expect(list.scrollTop).toBeLessThan(340);
+      fireEvent.click(back()!);
+      expect(list.scrollTop).toBe(340);
+      fireEvent.wheel(list, { deltaY: -1 });
+      expect(back()).toBeVisible();
+    },
+  );
+
+  it("leaves modified keyboard shortcuts to the platform", () => {
+    renderPlan();
+    const list = plan();
+    list.focus();
+    for (const key of [
+      { key: " ", ctrlKey: true },
+      { key: "ArrowUp", metaKey: true },
+      { key: "Home", altKey: true },
+    ]) {
+      expect(fireEvent.keyDown(list, key)).toBe(true);
+      expect(back()).toBeNull();
+    }
+    expect(list.scrollTop).toBe(340);
+  });
+
+  it("keeps keyboard navigation working while review is already paused", () => {
+    renderPlan();
+    const list = plan();
+    list.focus();
+    for (const [key, top] of [
+      ["Home", 0],
+      ["ArrowDown", 40],
+      ["PageDown", 127.5],
+      ["ArrowUp", 87.5],
+      ["End", 500],
+    ] as const) {
+      fireEvent.keyDown(list, { key });
+      expect(list.scrollTop).toBe(top);
+      expect(list).toHaveFocus();
+      expect(back()).toBeVisible();
+    }
+  });
+
+  it("allows progress and return controls to wrap in narrow panels", () => {
+    renderPlan();
+    fireEvent.wheel(plan(), { deltaY: -1 });
+    expect(back()!.parentElement).toHaveClass("flex-wrap");
   });
 
   it("resets on a new room or run and leaves short and missing plans alone", () => {

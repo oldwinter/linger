@@ -61,7 +61,7 @@ export function LiveRunCalmProgressStrip({
 
     return (
       <div className="space-y-1.5" data-testid="live-run-calm-progress">
-        <div className="flex items-center justify-between gap-2 text-[11px] leading-4">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] leading-4">
           <span className="truncate font-medium text-app-muted">
             {t(m.progressLabel)}
           </span>

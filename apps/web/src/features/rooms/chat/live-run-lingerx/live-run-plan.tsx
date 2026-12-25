@@ -2,6 +2,7 @@ import { Cancel01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import {
   type ComponentProps,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,15 +17,27 @@ import { steerRunMessages } from "../../steer-run.messages";
 import { liveRunCapsuleMessages as m } from "../live-run-capsule.messages";
 import { LiveRunCalmProgressStrip } from "./live-run-calm-summary";
 
-const scrollKeys = new Set([
-  "ArrowUp",
-  "ArrowDown",
-  "PageUp",
-  "PageDown",
-  "Home",
-  "End",
-  " ",
-]);
+// Move immediately so a native smooth keyboard scroll cannot outlive an
+// explicit return. Keep one eighth of the previous page in view.
+function keyboardTarget(list: HTMLOListElement, event: KeyboardEvent) {
+  const page = list.clientHeight * 0.875;
+  switch (event.key) {
+    case "Home":
+      return 0;
+    case "End":
+      return list.scrollHeight - list.clientHeight;
+    case "ArrowUp":
+      return list.scrollTop - 40;
+    case "ArrowDown":
+      return list.scrollTop + 40;
+    case "PageUp":
+      return list.scrollTop - page;
+    case "PageDown":
+      return list.scrollTop + page;
+    case " ":
+      return list.scrollTop + (event.shiftKey ? -page : page);
+  }
+}
 
 // The wire plan has no step IDs. Only the single active slot identifies
 // progress. Text edits and new event ordinals must not restart following.
@@ -57,10 +70,20 @@ export function LiveRunPlan({
   const t = useT();
   const listRef = useRef<HTMLOListElement>(null);
   const expectedTop = useRef(0);
+  const measuredHeight = useRef(0);
   const [scrollable, setScrollable] = useState(false);
   const [paused, setPaused] = useState(false);
   const current = active ? currentStep(steps) : -1;
   const hasPlan = steps.length > 0;
+  const reviewable =
+    active &&
+    steps.some(
+      ({ status }) => status === "pending" || status === "in_progress",
+    );
+
+  // A cleared or terminal plan ends review, even if a later plan reuses
+  // this run. A pending gap or temporarily shorter plan does not.
+  if (paused && !reviewable) setPaused(false);
 
   function measure() {
     const list = listRef.current;
@@ -71,29 +94,44 @@ export function LiveRunPlan({
     if (!overflow) list?.removeAttribute("tabindex");
     // Changes to list length can clamp scrollTop without a reader action.
     expectedTop.current = list?.scrollTop ?? 0;
+    measuredHeight.current = list?.clientHeight ?? 0;
   }
 
-  useLayoutEffect(measure, [steps]);
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    if (!list || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(list);
-    return () => observer.disconnect();
-  }, [hasPlan]);
-
-  useLayoutEffect(() => {
+  const followCurrent = useEffectEvent(() => {
     const list = listRef.current;
     const row = list?.children[current];
     if (!list || !row || paused || list.scrollHeight <= list.clientHeight)
       return;
     revealStep(list, row);
     expectedTop.current = list.scrollTop;
+  });
+
+  useLayoutEffect(measure, [steps]);
+  useLayoutEffect(() => {
+    followCurrent();
   }, [current, paused]);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    let width = list.clientWidth;
+    const observer = new ResizeObserver(() => {
+      // Ignore initial delivery and height changes already measured while
+      // rendering streamed text. Width changes can reflow preceding rows.
+      const resized =
+        width !== list.clientWidth ||
+        measuredHeight.current !== list.clientHeight;
+      width = list.clientWidth;
+      measure();
+      if (resized) followCurrent();
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [hasPlan]);
 
   useEffect(() => {
     const list = listRef.current;
-    if (!list || paused || !scrollable) return;
+    if (!list || !reviewable || !scrollable) return;
     const checkSelection = () => {
       const selection = document.getSelection();
       if (
@@ -105,7 +143,18 @@ export function LiveRunPlan({
         setPaused(true);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (scrollKeys.has(event.key)) setPaused(true);
+      if (
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.defaultPrevented
+      )
+        return;
+      const top = keyboardTarget(list, event);
+      if (top === undefined) return;
+      event.preventDefault();
+      setPaused(true);
+      list.scrollTop = top;
     };
     list.addEventListener("keydown", onKeyDown);
     document.addEventListener("selectionchange", checkSelection);
@@ -113,10 +162,10 @@ export function LiveRunPlan({
       list.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("selectionchange", checkSelection);
     };
-  }, [paused, scrollable]);
+  }, [reviewable, scrollable]);
 
   function pause() {
-    if (scrollable) setPaused(true);
+    if (scrollable && reviewable) setPaused(true);
   }
 
   return (
@@ -156,7 +205,16 @@ export function LiveRunPlan({
             if (event.target === event.currentTarget) pause();
           }}
           onScroll={(event) => {
-            if (event.currentTarget.scrollTop !== expectedTop.current) pause();
+            const { scrollTop, scrollHeight, clientHeight } =
+              event.currentTarget;
+            if (scrollTop === expectedTop.current) return;
+            // A wider viewport can clamp the old offset before ResizeObserver.
+            const max = scrollHeight - clientHeight;
+            if (expectedTop.current > max && scrollTop >= max - 1) {
+              expectedTop.current = scrollTop;
+              return;
+            }
+            pause();
           }}
         >
           {steps.map((step, index) => (
