@@ -14,6 +14,7 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n/use-translation";
+import { uxMobile390Messages as ux } from "@/i18n/ux-mobile-390.messages";
 
 import {
   createLocalId,
@@ -37,9 +38,9 @@ import {
 import { decisionDraftMessages as m } from "./decision-draft.messages";
 
 const INPUT_CLASS =
-  "w-full rounded-lg border border-input bg-card px-2.5 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "w-full min-w-0 rounded-lg border border-input bg-card px-2.5 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 const SMALL_INPUT_CLASS =
-  "rounded-lg border border-input bg-card px-2 py-1.5 text-sm text-foreground focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "min-w-0 rounded-lg border border-input bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 const SELECT_CLASS = `${SMALL_INPUT_CLASS} min-w-0`;
 
 export function DecisionDraftDialog({
@@ -52,8 +53,27 @@ export function DecisionDraftDialog({
   readonly onClose: () => void;
 }) {
   const t = useT();
+  const verdictLabels = useMemo(
+    () => ({
+      nonePassing: t(ux.verdictNonePassing),
+      noOptions: t(ux.verdictNoOptions),
+      recommended: (optionLabel: string) =>
+        t(ux.verdictRecommended, { option: optionLabel }),
+      tie: t(ux.verdictTie),
+      weightsMissing: t(ux.verdictWeightsMissing),
+    }),
+    [t],
+  );
   const [draft, setDraft] = useState<DecisionDraft>(() =>
-    createInitialDecisionDraft(initialSelection),
+    createInitialDecisionDraft(initialSelection, undefined, {
+      benefitMetric: t(ux.defaultMetricBenefit),
+      costMetric: t(ux.defaultMetricCost),
+      defaultTitle: t(m.title),
+      optionA: t(ux.optionWithLetter, { letter: "A" }),
+      optionB: t(ux.optionWithLetter, { letter: "B" }),
+      question: t(ux.defaultQuestion),
+      sourceLabel: t(ux.defaultSourceLabel),
+    }),
   );
   const [history, setHistory] = useState<readonly DecisionDraft[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<readonly DecisionDraft[]>(() =>
@@ -161,7 +181,7 @@ export function DecisionDraftDialog({
           direction: "higher",
           hardConstraint: false,
           id,
-          label: "New metric",
+          label: t(ux.newMetric),
           threshold: null,
           weight: 0,
         },
@@ -198,7 +218,9 @@ export function DecisionDraftDialog({
             ]),
           ),
           id,
-          label: `Option ${String.fromCharCode(65 + current.options.length)}`,
+          label: t(ux.optionWithLetter, {
+            letter: String.fromCharCode(65 + current.options.length),
+          }),
         },
       ],
     }));
@@ -209,7 +231,7 @@ export function DecisionDraftDialog({
     if (!quote) return;
     const source: DecisionDraftSource = {
       id: createLocalId("source"),
-      label: "Added quote",
+      label: t(ux.addedQuote),
       quote,
     };
     updateDraft((current) => ({
@@ -232,7 +254,7 @@ export function DecisionDraftDialog({
   function saveSnapshot() {
     const snapshot = {
       createdAt: new Date().toISOString(),
-      decisionLabel: decisionLabel(draft, result),
+      decisionLabel: decisionLabel(draft, result, verdictLabels),
       evaluations: result.evaluations,
       id: createLocalId("snapshot"),
       unresolvedItems: draft.unresolvedItems,
@@ -254,7 +276,7 @@ export function DecisionDraftDialog({
 
   return (
     <ModalDialog
-      className="w-[min(96vw,1120px)] px-5"
+      className="w-[min(96vw,1120px)]"
       description={t(m.localOnly)}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -298,10 +320,10 @@ export function DecisionDraftDialog({
       title={t(m.title)}
     >
       <div
-        className="max-h-[72vh] space-y-5 overflow-y-auto px-5 pr-1"
+        className="max-h-[72vh] space-y-5 overflow-y-auto px-4 py-3 sm:px-5"
         data-testid="decision-draft-dialog"
       >
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="space-y-1 text-xs font-medium text-app-muted">
             <span>{t(m.title)}</span>
             <input
@@ -333,14 +355,14 @@ export function DecisionDraftDialog({
         </div>
 
         <section
-          className="rounded-xl border border-border bg-muted/20 p-3"
+          className="rounded-xl border border-border bg-app-surface-soft/50 p-3"
           aria-labelledby="decision-sources-heading"
         >
-          <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold" id="decision-sources-heading">
               {t(m.quoteLabel)}
             </h3>
-            <span className="text-xs text-app-muted">
+            <span className="text-xs tabular-nums text-app-muted">
               {t(
                 draft.sources.length === 1
                   ? m.sourceCountSingular
@@ -367,15 +389,16 @@ export function DecisionDraftDialog({
               />
             ))}
           </div>
-          <div className="mt-3 flex gap-2">
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row">
             <input
               aria-label={t(m.sourceQuotePlaceholder)}
-              className={INPUT_CLASS}
+              className={`${INPUT_CLASS} flex-1`}
               onChange={(event) => setNewSourceQuote(event.target.value)}
               placeholder={t(m.sourceQuotePlaceholder)}
               value={newSourceQuote}
             />
             <Button
+              className="w-full shrink-0 sm:w-auto"
               disabled={!newSourceQuote.trim()}
               onClick={addSource}
               tone="secondary"
@@ -388,7 +411,7 @@ export function DecisionDraftDialog({
 
         {savedDrafts.length > 0 ? (
           <section
-            className="rounded-xl border border-border bg-muted/20 p-3"
+            className="rounded-xl border border-border bg-app-surface-soft/50 p-3"
             aria-labelledby="decision-saved-drafts-heading"
           >
             <h3
@@ -400,10 +423,10 @@ export function DecisionDraftDialog({
             <div className="space-y-2">
               {savedDrafts.slice(0, 5).map((saved) => (
                 <div
-                  className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-card px-3 py-2"
                   key={saved.id}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium">
                       {saved.title || t(m.title)}
                     </div>
@@ -412,6 +435,7 @@ export function DecisionDraftDialog({
                     </div>
                   </div>
                   <Button
+                    className="shrink-0"
                     onClick={() => openSavedDraft(saved)}
                     size="compact"
                     tone="secondary"
@@ -491,7 +515,9 @@ export function DecisionDraftDialog({
                     </td>
                     <td className="px-3 py-2">
                       <Select
-                        aria-label={`Direction ${criterion.id}`}
+                        aria-label={t(ux.directionForMetric, {
+                          metric: criterion.label,
+                        })}
                         className={SELECT_CLASS}
                         onValueChange={(value) =>
                           updateCriterion(criterion.id, {
@@ -541,8 +567,11 @@ export function DecisionDraftDialog({
                     </td>
                     <td className="px-3 py-2 text-right">
                       <button
-                        aria-label={`Remove metric ${criterion.label}`}
-                        className="rounded-md p-1 text-app-muted hover:bg-muted hover:text-foreground"
+                        aria-label={t(ux.removeMetric, {
+                          metric: criterion.label,
+                        })}
+                        className="rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground"
+                        data-voice-risk="never"
                         disabled={draft.criteria.length <= 1}
                         onClick={() =>
                           updateDraft((current) => ({
@@ -562,7 +591,7 @@ export function DecisionDraftDialog({
               </tbody>
             </table>
           </div>
-          <label className="flex items-center gap-2 text-xs text-app-muted">
+          <label className="flex flex-wrap items-center gap-2 text-xs text-app-muted">
             <span>{t(m.minimumScore)}</span>
             <input
               aria-label={t(m.minimumScore)}
@@ -582,7 +611,7 @@ export function DecisionDraftDialog({
               value={draft.minimumScore ?? ""}
             />
             {totalWeight <= 0 ? (
-              <span className="text-amber-700">{t(m.weightWarning)}</span>
+              <span className="text-app-warning">{t(m.weightWarning)}</span>
             ) : null}
           </label>
         </section>
@@ -591,7 +620,7 @@ export function DecisionDraftDialog({
           className="space-y-3"
           aria-labelledby="decision-options-heading"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold" id="decision-options-heading">
               {t(m.optionsAndEvidence)}
             </h3>
@@ -600,19 +629,19 @@ export function DecisionDraftDialog({
               {t(m.addOption)}
             </Button>
           </div>
-          <div className="grid gap-3 xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
             {draft.options.map((option) => {
               const evaluation = evaluations.get(option.id);
               return (
                 <article
-                  className="rounded-xl border border-border bg-card p-3"
+                  className="min-w-0 rounded-xl border border-border bg-card p-3"
                   data-testid={`decision-option-${option.id}`}
                   key={option.id}
                 >
-                  <div className="mb-3 flex items-center gap-2">
+                  <div className="mb-3 flex min-w-0 items-center gap-2">
                     <input
                       aria-label={`${t(m.optionLabel)} ${option.id}`}
-                      className={`${INPUT_CLASS} font-semibold`}
+                      className={`${INPUT_CLASS} flex-1 font-semibold`}
                       onChange={(event) =>
                         updateOption(option.id, { label: event.target.value })
                       }
@@ -620,10 +649,10 @@ export function DecisionDraftDialog({
                     />
                     <span
                       className={cn(
-                        "shrink-0 rounded-full px-2 py-1 text-xs font-medium",
+                        "shrink-0 rounded-full px-2 py-1 text-xs font-medium tabular-nums",
                         evaluation?.gate === "pass"
-                          ? "bg-emerald-100 text-emerald-800"
-                          : "bg-muted text-app-muted",
+                          ? "bg-app-status-success-surface text-app-status-success-text"
+                          : "bg-app-surface-soft text-app-muted",
                       )}
                     >
                       {evaluation?.score === null ||
@@ -632,7 +661,7 @@ export function DecisionDraftDialog({
                         : `${evaluation.score}/100`}
                     </span>
                   </div>
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     {draft.criteria.map((criterion) => {
                       const cell = ensureDecisionCell(
                         option,
@@ -641,18 +670,21 @@ export function DecisionDraftDialog({
                       );
                       return (
                         <div
-                          className="grid grid-cols-[minmax(100px,1fr)_80px_minmax(110px,0.9fr)] gap-2"
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(100px,1fr)_110px_minmax(110px,0.9fr)]"
                           key={criterion.id}
                         >
                           <label
-                            className="sr-only"
+                            className="text-xs font-medium text-app-muted sm:sr-only"
                             htmlFor={`decision-score-${option.id}-${criterion.id}`}
                           >
-                            {criterion.label} score
+                            {t(ux.criterionScore, { metric: criterion.label })}
                           </label>
                           <input
-                            aria-label={`${criterion.label} score for ${option.label}`}
-                            className={SMALL_INPUT_CLASS}
+                            aria-label={t(ux.criterionScoreForOption, {
+                              metric: criterion.label,
+                              option: option.label,
+                            })}
+                            className={`${SMALL_INPUT_CLASS} w-full`}
                             id={`decision-score-${option.id}-${criterion.id}`}
                             max={100}
                             min={0}
@@ -664,13 +696,17 @@ export function DecisionDraftDialog({
                                     : Number(event.target.value),
                               })
                             }
-                            placeholder="Unknown"
+                            placeholder={t(m.evidenceUnknown)}
                             type="number"
                             value={cell.value ?? ""}
                           />
                           <Select
-                            aria-label={`${t(m.evidenceKind)} for ${criterion.label} ${option.label}`}
-                            className={SELECT_CLASS}
+                            aria-label={t(ux.evidenceKindForCell, {
+                              kind: t(m.evidenceKind),
+                              metric: criterion.label,
+                              option: option.label,
+                            })}
+                            className={`${SELECT_CLASS} w-full`}
                             onValueChange={(value) =>
                               updateCell(option.id, criterion.id, {
                                 evidence: value as DecisionEvidenceKind,
@@ -689,8 +725,12 @@ export function DecisionDraftDialog({
                             </SelectItem>
                           </Select>
                           <input
-                            aria-label={`${t(m.sourceId)} for ${criterion.label} ${option.label}`}
-                            className={SMALL_INPUT_CLASS}
+                            aria-label={t(ux.sourceIdForCell, {
+                              metric: criterion.label,
+                              option: option.label,
+                              source: t(m.sourceId),
+                            })}
+                            className={`${SMALL_INPUT_CLASS} w-full`}
                             onChange={(event) =>
                               updateCell(option.id, criterion.id, {
                                 sourceId: event.target.value,
@@ -704,7 +744,7 @@ export function DecisionDraftDialog({
                     })}
                   </div>
                   <div className="mt-3 flex items-center justify-between gap-2 text-xs text-app-muted">
-                    <span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
                       {evaluation?.gate === "hard_constraint"
                         ? t(m.hardConstraintFailed)
                         : evaluation?.gate === "threshold"
@@ -715,7 +755,8 @@ export function DecisionDraftDialog({
                     </span>
                     {draft.options.length > 1 ? (
                       <button
-                        className="rounded-md p-1 text-app-muted hover:bg-muted hover:text-foreground"
+                        className="shrink-0 rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground"
+                        data-voice-risk="never"
                         onClick={() =>
                           updateDraft((current) => ({
                             ...current,
@@ -727,7 +768,9 @@ export function DecisionDraftDialog({
                         type="button"
                       >
                         <Icon icon={Delete02Icon} size={15} />
-                        <span className="sr-only">Remove {option.label}</span>
+                        <span className="sr-only">
+                          {t(ux.removeOption, { option: option.label })}
+                        </span>
                       </button>
                     ) : null}
                   </div>
@@ -737,8 +780,8 @@ export function DecisionDraftDialog({
           </div>
         </section>
 
-        <section className="grid gap-3 lg:grid-cols-[1fr_1fr]">
-          <label className="space-y-1 text-xs font-medium text-app-muted">
+        <section className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_1fr]">
+          <label className="min-w-0 space-y-1 text-xs font-medium text-app-muted">
             <span>{t(m.unresolvedItems)}</span>
             <textarea
               aria-label={t(m.unresolvedItems)}
@@ -753,15 +796,15 @@ export function DecisionDraftDialog({
               value={draft.unresolvedItems}
             />
           </label>
-          <div className="rounded-xl border border-border bg-muted/20 p-3">
+          <div className="min-w-0 rounded-xl border border-border bg-app-surface-soft/50 p-3">
             <div className="mb-2 text-xs font-semibold text-app-muted">
               {t(m.decisionLabel)}
             </div>
-            <div className="text-sm font-medium">
-              {decisionLabel(draft, result)}
+            <div className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
+              {decisionLabel(draft, result, verdictLabels)}
             </div>
             {result.hasTie ? (
-              <p className="mt-1 text-xs text-amber-700">{t(m.tieWarning)}</p>
+              <p className="mt-1 text-xs text-app-warning">{t(m.tieWarning)}</p>
             ) : null}
             {result.evaluations.some(
               (evaluation) => evaluation.unknownCriteria.length > 0,
@@ -772,11 +815,16 @@ export function DecisionDraftDialog({
             ) : null}
             {draft.snapshots.length > 0 ? (
               <div className="mt-3 space-y-1 border-t border-border/70 pt-2 text-xs text-app-muted">
-                <div className="font-semibold">
+                <div className="font-semibold tabular-nums">
                   {t(m.snapshots)} ({draft.snapshots.length})
                 </div>
                 {draft.snapshots.slice(0, 3).map((snapshot) => (
-                  <div key={snapshot.id}>{snapshot.decisionLabel}</div>
+                  <div
+                    className="min-w-0 [overflow-wrap:anywhere]"
+                    key={snapshot.id}
+                  >
+                    {snapshot.decisionLabel}
+                  </div>
                 ))}
               </div>
             ) : null}
@@ -806,15 +854,15 @@ function SourceQuote({
         ? documentDetailPath({ documentId: source.documentId, tenantId })
         : undefined;
   return (
-    <div className="rounded-lg border border-border/70 bg-card px-3 py-2 text-sm">
-      <div className="flex items-center gap-2 text-xs text-app-muted">
-        <span className="font-semibold">
+    <div className="min-w-0 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm">
+      <div className="flex min-w-0 items-center gap-2 text-xs text-app-muted">
+        <span className="min-w-0 truncate font-semibold">
           [{index}] {source.label}
         </span>
         {href ? (
           <Link
-            aria-label={`Open source ${index}`}
-            className="text-app-link"
+            aria-label={t(ux.openSource, { index })}
+            className="shrink-0 text-app-link"
             to={href}
           >
             <Icon icon={Link01Icon} size={14} />
@@ -823,14 +871,14 @@ function SourceQuote({
         <button
           aria-label={`${t(m.removeSource)} ${index}`}
           data-voice-risk="never"
-          className="ml-auto rounded-md p-1 hover:bg-muted hover:text-foreground"
+          className="ml-auto shrink-0 rounded-md p-1 hover:bg-app-surface-soft hover:text-foreground"
           onClick={onRemove}
           type="button"
         >
           <Icon icon={Delete02Icon} size={14} />
         </button>
       </div>
-      <blockquote className="mt-1 whitespace-pre-wrap text-foreground/90">
+      <blockquote className="mt-1 min-w-0 whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
         “{source.quote}”
       </blockquote>
     </div>

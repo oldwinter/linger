@@ -28,7 +28,7 @@ import { QrCodeGraphic } from "./qr-code-graphic";
 
 // The phone gives no sign to this page when it pairs; only the list shows it.
 const pairedPollMs = 2_000;
-const qrSizePx = 320;
+const qrSizePx = 260;
 
 const TAILSCALE_IPV4_RE =
   /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/u;
@@ -154,9 +154,8 @@ export function PhonePairingDialog({
         {code.isPending ? (
           <p
             aria-label={t(m.creatingCode)}
-            className="grid place-items-center text-muted-foreground"
+            className="grid aspect-square w-full max-w-[260px] place-items-center text-muted-foreground"
             role="status"
-            style={{ height: qrSizePx }}
           >
             <Spinner size={20} />
           </p>
@@ -178,10 +177,7 @@ export function PhonePairingDialog({
         ) : (
           <>
             {expired ? (
-              <div
-                className="flex flex-col items-center justify-center gap-3 rounded-lg border border-border text-muted-foreground"
-                style={{ height: qrSizePx, width: qrSizePx }}
-              >
+              <div className="flex aspect-square w-full max-w-[260px] flex-col items-center justify-center gap-3 rounded-lg border border-border p-4 text-center text-muted-foreground">
                 <p>{t(m.expired)}</p>
                 <Button onClick={newCode} tone="primary">
                   {t(m.newCode)}
@@ -189,12 +185,15 @@ export function PhonePairingDialog({
               </div>
             ) : (
               <>
-                <QrCodeGraphic
-                  errorCorrection="L"
-                  label={t(m.qrLabel)}
-                  sizePx={qrSizePx}
-                  value={code.data.pairing_uri}
-                />
+                <div className="aspect-square w-full max-w-[260px]">
+                  <QrCodeGraphic
+                    className="size-full"
+                    errorCorrection="L"
+                    label={t(m.qrLabel)}
+                    sizePx={qrSizePx}
+                    value={code.data.pairing_uri}
+                  />
+                </div>
                 {code.data.pairing_uri ? (
                   <Button
                     data-testid="copy-pairing-uri-button"

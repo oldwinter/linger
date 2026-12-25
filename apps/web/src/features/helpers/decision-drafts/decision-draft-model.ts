@@ -81,6 +81,61 @@ export interface DecisionEvaluationResult {
 
 const MAX_SCORE = 100;
 
+export interface DecisionDraftDefaultLabels {
+  readonly benefitMetric: string;
+  readonly costMetric: string;
+  readonly defaultTitle: string;
+  readonly optionA: string;
+  readonly optionB: string;
+  readonly question: string;
+  readonly sourceLabel: string;
+}
+
+export interface DecisionVerdictLabels {
+  readonly nonePassing: string;
+  readonly noOptions: string;
+  readonly recommended: (optionLabel: string) => string;
+  readonly tie: string;
+  readonly weightsMissing: string;
+}
+
+const DEFAULT_DRAFT_LABELS: DecisionDraftDefaultLabels = {
+  benefitMetric: "Benefit",
+  costMetric: "Cost",
+  defaultTitle: "Decision draft",
+  optionA: "Option A",
+  optionB: "Option B",
+  question: "What should we choose?",
+  sourceLabel: "Room discussion",
+};
+
+const DEFAULT_VERDICT_LABELS: DecisionVerdictLabels = {
+  nonePassing: "No option clears every gate yet",
+  noOptions: "Add an option to compare choices",
+  recommended: (optionLabel) => `Recommended · ${optionLabel}`,
+  tie: "Tie · review the unresolved items",
+  weightsMissing: "Add a positive weight to compare options",
+};
+
+/**
+ * Single-pass O(n) Unicode code-point-safe truncation so non-BMP characters
+ * (such as emoji) are never split into dangling UTF-16 surrogate halves.
+ */
+export function truncateCodePoints(
+  text: string,
+  maxCodePoints: number,
+): string {
+  if (maxCodePoints <= 0) return "";
+  let count = 0;
+  let endIndex = 0;
+  for (const ch of text) {
+    if (count >= maxCodePoints) break;
+    count += 1;
+    endIndex += ch.length;
+  }
+  return endIndex >= text.length ? text : text.slice(0, endIndex);
+}
+
 export function createLocalId(prefix: string): string {
   const cryptoApi = globalThis.crypto;
   if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
@@ -96,9 +151,14 @@ function clampScore(value: number): number {
 export function createInitialDecisionDraft(
   input: DecisionSelectionInput,
   now = new Date().toISOString(),
+  labels?: Partial<DecisionDraftDefaultLabels>,
 ): DecisionDraft {
+  const resolvedLabels: DecisionDraftDefaultLabels = {
+    ...DEFAULT_DRAFT_LABELS,
+    ...labels,
+  };
   const sourceId = createLocalId("source");
-  const sourceLabel = input.sourceLabel.trim() || "Room discussion";
+  const sourceLabel = input.sourceLabel.trim() || resolvedLabels.sourceLabel;
   const quote = input.content.trim();
   const cell = (): DecisionCell => ({
     evidence: "unknown",
@@ -110,7 +170,7 @@ export function createInitialDecisionDraft(
       direction: "lower",
       hardConstraint: false,
       id: createLocalId("metric"),
-      label: "Cost",
+      label: resolvedLabels.costMetric,
       threshold: null,
       weight: 35,
     },
@@ -118,7 +178,7 @@ export function createInitialDecisionDraft(
       direction: "higher",
       hardConstraint: false,
       id: createLocalId("metric"),
-      label: "Benefit",
+      label: resolvedLabels.benefitMetric,
       threshold: null,
       weight: 65,
     },
@@ -127,14 +187,14 @@ export function createInitialDecisionDraft(
     criteria,
     id: createLocalId("decision"),
     minimumScore: 60,
-    options: ["Option A", "Option B"].map((label) => ({
+    options: [resolvedLabels.optionA, resolvedLabels.optionB].map((label) => ({
       cells: Object.fromEntries(
         criteria.map((criterion) => [criterion.id, cell()]),
       ),
       id: createLocalId("option"),
       label,
     })),
-    question: "What should we choose?",
+    question: resolvedLabels.question,
     schemaVersion: 1,
     snapshots: [],
     sources: [
@@ -149,7 +209,7 @@ export function createInitialDecisionDraft(
         quote,
       },
     ],
-    title: quote.slice(0, 64) || "Decision draft",
+    title: truncateCodePoints(quote, 64) || resolvedLabels.defaultTitle,
     unresolvedItems: "",
     updatedAt: now,
   };
@@ -301,14 +361,18 @@ export function evaluateDecisionDraft(
 export function decisionLabel(
   draft: Pick<DecisionDraft, "options">,
   result: DecisionEvaluationResult,
+  labels?: Partial<DecisionVerdictLabels>,
 ): string {
-  if (result.status === "weights_missing")
-    return "Add a positive weight to compare options";
-  if (result.status === "no_options") return "Add an option to compare choices";
-  if (result.hasTie) return "Tie · review the unresolved items";
+  const resolved: DecisionVerdictLabels = {
+    ...DEFAULT_VERDICT_LABELS,
+    ...labels,
+  };
+  if (result.status === "weights_missing") return resolved.weightsMissing;
+  if (result.status === "no_options") return resolved.noOptions;
+  if (result.hasTie) return resolved.tie;
   const option = draft.options.find(
     (candidate) => candidate.id === result.recommendedOptionId,
   );
-  if (option) return `Recommended · ${option.label}`;
-  return "No option clears every gate yet";
+  if (option) return resolved.recommended(option.label);
+  return resolved.nonePassing;
 }

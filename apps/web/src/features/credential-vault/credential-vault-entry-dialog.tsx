@@ -440,7 +440,7 @@ export function CredentialVaultEntryDialog({
                 {t(m.hintTotp)}
               </span>
             </label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <div className="flex flex-col gap-1 text-xs">
                 <span className="font-medium text-foreground">
                   {t(m.labelTotpDigits)}

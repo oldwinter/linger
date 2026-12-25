@@ -537,7 +537,7 @@ export function EnterpriseAuditTab({
         <SettingsRow>
           <div className="flex w-full flex-col gap-3 py-1">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="w-40">
+              <div className="w-full sm:w-40">
                 <Select
                   aria-label={t(m.auditFilterCategoryAria)}
                   onValueChange={setCategoryFilter}
@@ -552,7 +552,7 @@ export function EnterpriseAuditTab({
                   ))}
                 </Select>
               </div>
-              <div className="w-36">
+              <div className="w-full sm:w-36">
                 <Select
                   aria-label={t(m.auditFilterOutcomeAria)}
                   onValueChange={setOutcomeFilter}
@@ -567,7 +567,7 @@ export function EnterpriseAuditTab({
                   ))}
                 </Select>
               </div>
-              <div className="w-44">
+              <div className="w-full sm:w-44">
                 <Select
                   aria-label={t(m.auditFilterBoundaryAria)}
                   onValueChange={setBoundaryFilter}
@@ -591,7 +591,7 @@ export function EnterpriseAuditTab({
               </div>
               <input
                 aria-label={t(m.auditColAction)}
-                className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="h-9 w-full min-w-[12rem] flex-1 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onChange={(event) => {
                   setActionFilter(event.target.value);
                 }}

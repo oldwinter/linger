@@ -121,7 +121,7 @@ export function DesktopPowerAwakeIndicator({
       {open ? (
         <div
           aria-label={popoverTitle}
-          className="absolute right-0 top-full z-50 mt-1.5 w-68 rounded-xl border border-border bg-popover p-3 text-left text-xs text-foreground shadow-lg"
+          className="absolute right-0 top-full z-50 mt-1.5 w-68 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3 text-left text-xs text-foreground shadow-lg"
           data-testid="power-awake-popover"
           id={popoverId}
           role="region"

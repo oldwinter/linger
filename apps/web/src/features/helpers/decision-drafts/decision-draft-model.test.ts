@@ -4,6 +4,7 @@ import {
   createInitialDecisionDraft,
   decisionLabel,
   evaluateDecisionDraft,
+  truncateCodePoints,
   type DecisionDraft,
 } from "./decision-draft-model";
 
@@ -199,5 +200,23 @@ describe("decision draft evaluation", () => {
     const result = evaluateDecisionDraft(draft);
 
     expect(result.evaluations[0]?.missingSources).toBe(2);
+  });
+
+  it("truncates non-BMP emoji titles by Unicode code points without splitting surrogate pairs", () => {
+    const emojiTitle = `${"🚀📌✅🛡️".repeat(20)}tail`;
+    const truncated = truncateCodePoints(emojiTitle, 64);
+
+    expect([...truncated]).toHaveLength(64);
+    expect(() => encodeURIComponent(truncated)).not.toThrow();
+    expect(truncated).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(truncated).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+
+    const draft = createInitialDecisionDraft({
+      content: `${"🚀".repeat(63)}📌✅🛡️`,
+      sourceLabel: "Mobile audit",
+    });
+    expect([...draft.title]).toHaveLength(64);
+    expect(draft.title.endsWith("📌")).toBe(true);
+    expect(() => encodeURIComponent(draft.title)).not.toThrow();
   });
 });

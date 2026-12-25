@@ -516,7 +516,7 @@ export function ExpertProcessTree({
             {/* Hover / Focus-Within Row Actions (absolute overlay: zero column shift & zero resting truncation) */}
             <div
               className={cn(
-                "pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-app-surface/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                "pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-app-surface/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
                 confirmingKill && "pointer-events-auto opacity-100",
               )}
             >
@@ -558,7 +558,7 @@ export function ExpertProcessTree({
                   {canStopOp ? (
                     <button
                       aria-label={t(m.expertActionStopTask)}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                      className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                       data-testid={`stop-op-${node.pid}`}
                       data-voice-risk="never"
                       disabled={busyKey !== null}
@@ -581,7 +581,7 @@ export function ExpertProcessTree({
                     <>
                       <button
                         aria-label={t(m.expertActionTerminate)}
-                        className="inline-flex h-6 cursor-pointer items-center justify-center rounded px-1.5 font-mono text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                        className="inline-flex h-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded px-1.5 font-mono text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         data-testid={`terminate-${node.pid}`}
                         data-voice-risk="never"
                         disabled={busyKey !== null}
@@ -602,7 +602,7 @@ export function ExpertProcessTree({
                       </button>
                       <button
                         aria-label={t(m.expertActionForceKill)}
-                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--app-status-danger-surface)] hover:text-[var(--app-status-danger-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                        className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--app-status-danger-surface)] hover:text-[var(--app-status-danger-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         data-testid={`force-kill-${node.pid}`}
                         data-voice-risk="never"
                         disabled={busyKey !== null}
@@ -622,7 +622,7 @@ export function ExpertProcessTree({
                   ) : null}
                   <button
                     aria-label={t(m.inspectDetails)}
-                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex size-8 min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() =>
                       setInspectedRowId((prev) =>
                         prev === row.id ? null : row.id,

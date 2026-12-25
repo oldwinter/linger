@@ -93,6 +93,50 @@ import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 type DrawerDismissal = "cancel-edit" | "close" | "full-page";
 
+const COMPACT_DRAWER_MEDIA_QUERY = "(max-width: 1023.98px)";
+const DRAWER_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function matchesCompactDrawerViewport(): boolean {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return false;
+  }
+  return window.matchMedia(COMPACT_DRAWER_MEDIA_QUERY).matches;
+}
+
+function captureDrawerOpener(): HTMLElement | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const active = document.activeElement;
+  return active instanceof HTMLElement &&
+    active !== document.body &&
+    active !== document.documentElement
+    ? active
+    : null;
+}
+
+function getDrawerFocusables(root: HTMLElement | null): HTMLElement[] {
+  if (!root) return [];
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE_SELECTOR),
+  ).filter(
+    (element) =>
+      !element.closest("[inert]") &&
+      !element.hasAttribute("disabled") &&
+      element.getAttribute("aria-disabled") !== "true",
+  );
+}
+
 interface WorkItemEditFormHandle {
   getDraftStatus: () => WorkItemDraftStatus;
 }
@@ -293,6 +337,14 @@ export function WorkItemDetailDrawer({
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [dismissal, setDismissal] = useState<DrawerDismissal>();
   const [closeBlocked, setCloseBlocked] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    matchesCompactDrawerViewport(),
+  );
+  const [openerElement] = useState<HTMLElement | null>(() =>
+    captureDrawerOpener(),
+  );
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const restoredFocusRef = useRef(false);
   const dismissalFocus = useRef<HTMLElement | null>(null);
   const editFormRef = useRef<WorkItemEditFormHandle | null>(null);
   const editing = editingItemId === item.id;
@@ -344,6 +396,52 @@ export function WorkItemDetailDrawer({
     });
   }
 
+  function restoreOpenerFocus() {
+    if (restoredFocusRef.current || !matchesCompactDrawerViewport()) return;
+    const opener = openerElement;
+    if (!opener) return;
+    restoredFocusRef.current = true;
+    queueMicrotask(() => {
+      if (
+        opener.isConnected &&
+        !opener.hasAttribute("disabled") &&
+        opener.getAttribute("aria-disabled") !== "true"
+      ) {
+        opener.focus();
+      }
+    });
+  }
+
+  const restoreOpenerFocusOnUnmount = useEffectEvent(() => {
+    restoreOpenerFocus();
+  });
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia(COMPACT_DRAWER_MEDIA_QUERY);
+    const syncViewport = () => setIsCompactViewport(mediaQuery.matches);
+    syncViewport();
+    mediaQuery.addEventListener?.("change", syncViewport);
+    return () => mediaQuery.removeEventListener?.("change", syncViewport);
+  }, []);
+
+  useEffect(() => {
+    if (!isCompactViewport) return;
+    if (document.querySelector("dialog[open]")) return;
+    const drawer = drawerRef.current;
+    if (!drawer) return;
+    if (drawer.contains(document.activeElement)) return;
+    const firstFocusable = getDrawerFocusables(drawer)[0];
+    (firstFocusable ?? drawer).focus();
+  }, [isCompactViewport, item.id]);
+
+  useEffect(() => () => restoreOpenerFocusOnUnmount(), []);
+
   function finishDismissal(action: DrawerDismissal) {
     setDismissal(undefined);
     setCloseBlocked(false);
@@ -360,6 +458,7 @@ export function WorkItemDetailDrawer({
       return;
     }
     finishEditing();
+    restoreOpenerFocus();
     onClose();
   }
 
@@ -388,23 +487,52 @@ export function WorkItemDetailDrawer({
     requestAnimationFrame(() => dismissalFocus.current?.focus());
   }
 
-  const handleEscapeKey = useEffectEvent((event: KeyboardEvent) => {
+  const handleDrawerKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || isImeComposition(event)) {
       return;
     }
-    if (event.key !== "Escape") return;
     if (document.querySelector("dialog[open]")) return;
-    if (editing) {
+    if (event.key === "Escape") {
+      if (editing) {
+        event.preventDefault();
+        requestDismissal("cancel-edit");
+        return;
+      }
       event.preventDefault();
-      requestDismissal("cancel-edit");
+      restoreOpenerFocus();
+      onClose();
       return;
     }
-    onClose();
+    if (event.key === "Tab" && matchesCompactDrawerViewport()) {
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const focusables = getDrawerFocusables(drawer);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (event.shiftKey) {
+        if (!active || !drawer.contains(active) || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || !drawer.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
   });
 
   useEffect(() => {
-    window.addEventListener("keydown", handleEscapeKey);
-    return () => window.removeEventListener("keydown", handleEscapeKey);
+    window.addEventListener("keydown", handleDrawerKeyDown);
+    return () => window.removeEventListener("keydown", handleDrawerKeyDown);
   }, []);
 
   const originRoom = item.origin_room_id
@@ -427,11 +555,16 @@ export function WorkItemDetailDrawer({
     <>
       <aside
         aria-label={t(m.detailTitle)}
-        className="absolute inset-0 z-20 flex min-h-0 w-full flex-col overflow-hidden bg-app-surface lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:shrink-0 lg:border-l lg:border-app-border"
+        aria-modal={isCompactViewport ? true : undefined}
+        className="fixed inset-0 z-40 flex min-h-0 w-full flex-col overflow-hidden bg-app-surface lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:shrink-0 lg:border-l lg:border-app-border"
+        data-compact-overlay={isCompactViewport ? "true" : undefined}
         data-voice-closable
+        ref={drawerRef}
+        role={isCompactViewport ? "dialog" : undefined}
+        tabIndex={isCompactViewport ? -1 : undefined}
       >
-        <header className="shrink-0 space-y-1.5 px-5 py-3">
-          <div className="flex items-center justify-between gap-2">
+        <header className="shrink-0 space-y-1.5 border-b border-app-border/70 px-4 py-3 sm:px-5 lg:border-b-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 {t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
