@@ -20,7 +20,7 @@ import {
   Tick02Icon,
   Ticket02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -390,6 +390,11 @@ function localizeEditionNarration(
 }
 
 export function MomentsPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <MomentsPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   const { language, t } = useTranslation();
   const labs = useExperimentalFeaturesControl();
   const lifeAlchemyEnabled = labs.isEffectiveEnabled("life-alchemy");
@@ -400,7 +405,18 @@ export function MomentsPage() {
     return !requiredLab || labs.isEffectiveEnabled(requiredLab);
   };
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const markSeenSeqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+    };
+  }, [tenantId]);
   const todayStr = dayKey(new Date());
   const [selectedDay, setSelectedDay] = useState<string>(todayStr);
   const [includeHidden, setIncludeHidden] = useState(false);
@@ -460,6 +476,10 @@ export function MomentsPage() {
     action: PersonalMomentFeedbackAction,
     options?: { promoteToRule?: boolean; ruleText?: string },
   ) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setPendingFeedbackKeys((current) => {
       const next = new Set(current);
       next.add(item.key);
@@ -474,6 +494,7 @@ export function MomentsPage() {
         ruleText: options?.ruleText,
         subjectTitle: item.title,
       });
+      if (isScopeStale()) return;
       let confirmation = t(m.feedbackSavedAck);
       let canPromoteRule = false;
       if (res?.applied_rule_text) {
@@ -505,24 +526,35 @@ export function MomentsPage() {
         setPromoteRuleDraft("");
       }
     } catch {
+      if (isScopeStale()) return;
       setFeedbackNotices((current) => ({
         ...current,
         [item.key]: { isError: true, text: t(m.feedbackFailed) },
       }));
     } finally {
-      setPendingFeedbackKeys((current) => {
-        const next = new Set(current);
-        next.delete(item.key);
-        return next;
-      });
+      if (!isScopeStale()) {
+        setPendingFeedbackKeys((current) => {
+          const next = new Set(current);
+          next.delete(item.key);
+          return next;
+        });
+      }
     }
   }
 
   async function handleMarkEditionRead() {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++markSeenSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      markSeenSeqRef.current !== reqSeq;
     setMarkSeenError(null);
     try {
       await markMomentsSeen.mutateAsync();
     } catch {
+      if (isStale()) return;
       const message = t(m.feedbackFailed);
       setMarkSeenError(message);
       showToast({ message, tone: "danger" });
@@ -530,6 +562,13 @@ export function MomentsPage() {
   }
 
   async function handleRefreshEdition() {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++refreshSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      refreshSeqRef.current !== reqSeq;
     setRefreshError(null);
     try {
       await refreshMoments.mutateAsync({
@@ -539,6 +578,7 @@ export function MomentsPage() {
         locale: language,
       });
     } catch {
+      if (isStale()) return;
       const message = t(m.momentsRefreshFailed);
       setRefreshError(message);
       showToast({ message, tone: "danger" });
@@ -633,7 +673,10 @@ export function MomentsPage() {
                   aria-label={t(m.editionPreviousDay)}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onClick={() => {
+                    markSeenSeqRef.current += 1;
+                    refreshSeqRef.current += 1;
                     setMarkSeenError(null);
+                    setRefreshError(null);
                     setSelectedDay((current) => shiftDayKey(current, -1));
                   }}
                   type="button"
@@ -644,7 +687,10 @@ export function MomentsPage() {
                   <button
                     className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => {
+                      markSeenSeqRef.current += 1;
+                      refreshSeqRef.current += 1;
                       setMarkSeenError(null);
+                      setRefreshError(null);
                       setSelectedDay(todayStr);
                     }}
                     type="button"
@@ -657,7 +703,10 @@ export function MomentsPage() {
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                   disabled={isViewingToday}
                   onClick={() => {
+                    markSeenSeqRef.current += 1;
+                    refreshSeqRef.current += 1;
                     setMarkSeenError(null);
+                    setRefreshError(null);
                     setSelectedDay((current) => {
                       const next = shiftDayKey(current, 1);
                       return next > todayStr ? todayStr : next;

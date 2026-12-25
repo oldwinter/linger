@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -18,25 +18,58 @@ import { wikiWritingPages, type WikiWritingPage } from "./wiki-writing-walk";
  * does not skip the page you are reading.
  */
 export function WikiWritingWalk() {
-  const t = useT();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <WikiWritingWalkContent key={tenantId} tenantId={tenantId} />;
+}
+
+function WikiWritingWalkContent({ tenantId }: { readonly tenantId: string }) {
+  const t = useT();
   const refresh = usePersonalWikiRefresh(tenantId);
+  const refreshId = refresh.latestRefreshId ?? "";
+  const scopeKey = `${tenantId}\0${refreshId}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
   const live = useMemo(
     () => wikiWritingPages(refresh.preview),
     [refresh.preview],
   );
-  const [seen, setSeen] = useState<WikiWritingPage[] | null>(null);
-  const [step, setStep] = useState(0);
+  const [walkState, setWalkState] = useState<{
+    pages: WikiWritingPage[];
+    scope: string;
+    step: number;
+  } | null>(null);
   const home = `/t/${encodeURIComponent(tenantId)}/library/wiki?tab=wiki`;
 
-  useEffect(() => {
-    if (seen || live.length === 0) return;
-    setSeen(live);
-  }, [live, seen]);
+  const scopedState = walkState?.scope === scopeKey ? walkState : null;
+  const seen = scopedState ? scopedState.pages : live.length > 0 ? live : null;
+  const step = scopedState ? scopedState.step : 0;
 
   const pages = seen ?? [];
   const current = pages[step];
   const finished = seen !== null && step >= pages.length;
+
+  const updateStep = (delta: number) => {
+    if (activeScopeRef.current !== scopeKey || !seen) return;
+    seqRef.current += 1;
+    setWalkState((prev) => {
+      const base =
+        prev && prev.scope === scopeKey
+          ? prev
+          : { pages: seen, scope: scopeKey, step: 0 };
+      return {
+        ...base,
+        step: Math.max(0, base.step + delta),
+      };
+    });
+  };
 
   return (
     <LibrarySubpageShell
@@ -59,8 +92,9 @@ export function WikiWritingWalk() {
           {refresh.refreshing ? (
             <Button
               onClick={() => {
-                setSeen(null);
-                setStep(0);
+                if (activeScopeRef.current !== scopeKey) return;
+                seqRef.current += 1;
+                setWalkState(null);
               }}
               size="compact"
               tone="secondary"
@@ -103,14 +137,14 @@ export function WikiWritingWalk() {
             </Link>
             <Button
               disabled={step === 0}
-              onClick={() => setStep((value) => value - 1)}
+              onClick={() => updateStep(-1)}
               size="compact"
               tone="ghost"
             >
               {t(m.previous)}
             </Button>
             <Button
-              onClick={() => setStep((value) => value + 1)}
+              onClick={() => updateStep(1)}
               size="compact"
               tone="secondary"
             >

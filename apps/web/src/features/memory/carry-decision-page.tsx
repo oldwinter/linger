@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -27,11 +27,38 @@ import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
 
 /** Posts one meeting decision into a room. The meeting itself stays as it is. */
 export function CarryDecisionPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const entryId = useSearchParams()[0].get("entry");
+  return (
+    <CarryDecisionPageContent
+      entryId={entryId}
+      key={`${tenantId}\0${entryId ?? ""}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function CarryDecisionPageContent({
+  entryId,
+  tenantId,
+}: {
+  readonly entryId: string | null;
+  readonly tenantId: string;
+}) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const entryId = useSearchParams()[0].get("entry");
+  const scopeKey = `${tenantId}\0${entryId ?? ""}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
   const meetings = useMeetings(tenantId);
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const listed = meetings.data?.find((entry) => entry.id === entryId);
@@ -80,27 +107,37 @@ export function CarryDecisionPage() {
 
   async function send() {
     if (!decision || !room || pending) return;
+    const reqScope = scopeKey;
+    const reqSeq = ++seqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+    const targetRoomId = room.id;
+    const targetMessage = decisionMessage(meetingLabel, decision.text);
     setPending(true);
     setError(false);
     try {
       await teamHubData(
         client.api.POST("/v0/rooms/{roomId}/messages", {
           params: {
-            path: { roomId: room.id },
+            path: { roomId: targetRoomId },
             header: idempotencyHeader(createTeamHubIdempotencyKey()),
           },
           body: createTeamHubMessageContent({
             files: [],
             mentions: [],
-            text: decisionMessage(meetingLabel, decision.text),
+            text: targetMessage,
           }),
         }),
       );
-      setSentRoomId(room.id);
+      if (isStale()) return;
+      setSentRoomId(targetRoomId);
     } catch {
+      if (isStale()) return;
       setError(true);
     } finally {
-      setPending(false);
+      if (!isStale()) {
+        setPending(false);
+      }
     }
   }
 

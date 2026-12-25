@@ -20,41 +20,95 @@ import { meetingPath } from "./meeting-routes";
 import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
 import { meetingsTabPath } from "./meetings-panel";
 
+interface AskQuestionVariables {
+  readonly captureId: string;
+  readonly question: string;
+  readonly reqScope: string;
+  readonly reqSeq: number;
+}
+
 export function AskMeetingPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const entryId = useSearchParams()[0].get("entry") ?? "";
+  return (
+    <AskMeetingPageContent
+      entryId={entryId}
+      key={`${tenantId}\0${entryId}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function AskMeetingPageContent({
+  entryId,
+  tenantId,
+}: {
+  readonly entryId: string;
+  readonly tenantId: string;
+}) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const entryId = useSearchParams()[0].get("entry") ?? "";
   const meetings = useMeetings(tenantId);
   const meetingEntries = Array.isArray(meetings.data) ? meetings.data : [];
   const meeting = meetingEntries.find((entry) => entry?.id === entryId);
   const captureId = meeting?.meeting?.capture_id;
+  const scopeKey = `${tenantId}\0${entryId}\0${captureId ?? ""}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
+  const [askError, setAskError] = useState(false);
   const questions = useQuery({
     enabled: Boolean(captureId),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       teamHubData(
         client.api.GET("/v0/voice-captures/{captureSessionId}/questions", {
           params: { path: { captureSessionId: captureId! } },
+          signal,
         }),
       ),
     queryKey: meetingQuestionsKey(captureId ?? ""),
   });
   const ask = useMutation({
-    mutationFn: (question: string) =>
+    mutationFn: ({
+      captureId: targetCaptureId,
+      question,
+    }: AskQuestionVariables) =>
       teamHubData(
         client.api.POST("/v0/voice-captures/{captureSessionId}/questions", {
-          params: { path: { captureSessionId: captureId! } },
+          params: { path: { captureSessionId: targetCaptureId } },
           body: { question },
         }),
       ),
-    onSuccess: async () => {
-      setQuestion("");
-      if (!captureId) return;
+    onError: (_error, variables) => {
+      if (
+        activeScopeRef.current !== variables.reqScope ||
+        seqRef.current !== variables.reqSeq
+      ) {
+        return;
+      }
+      setAskError(true);
+    },
+    onSuccess: async (_data, variables) => {
       await queryClient.invalidateQueries({
-        queryKey: meetingQuestionsKey(captureId),
+        queryKey: meetingQuestionsKey(variables.captureId),
       });
+      if (
+        activeScopeRef.current !== variables.reqScope ||
+        seqRef.current !== variables.reqSeq
+      ) {
+        return;
+      }
+      setAskError(false);
+      setQuestion("");
     },
   });
   const questionId = useId();
@@ -117,8 +171,15 @@ export function AskMeetingPage() {
 
   function submitQuestion() {
     const text = question.trim();
-    if (!text || ask.isPending) return;
-    ask.mutate(text);
+    if (!text || !captureId || ask.isPending) return;
+    setAskError(false);
+    const reqSeq = ++seqRef.current;
+    ask.mutate({
+      captureId,
+      question: text,
+      reqScope: scopeKey,
+      reqSeq,
+    });
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -203,7 +264,7 @@ export function AskMeetingPage() {
         >
           {t(m.askTitle)}
         </Button>
-        {ask.isError ? (
+        {askError ? (
           <p className="mt-3 text-sm text-destructive" role="alert">
             {t(m.questionFailed)}
           </p>

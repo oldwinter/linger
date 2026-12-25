@@ -6,7 +6,7 @@ import {
   PinIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -226,7 +226,11 @@ function SnapshotSummaryCard({
   );
 }
 
-export function RecoveryTimelinePanel({
+export function RecoveryTimelinePanel(props: RecoveryTimelinePanelProps) {
+  return <RecoveryTimelinePanelContent key={props.tenantId} {...props} />;
+}
+
+function RecoveryTimelinePanelContent({
   client,
   deletePending,
   hasMore = false,
@@ -247,8 +251,6 @@ export function RecoveryTimelinePanel({
   triggerFilter,
 }: RecoveryTimelinePanelProps) {
   const { language, t } = useTranslation();
-  const [restoreConfirmId, setRestoreConfirmId] = useState<string | null>(null);
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
   const safeSnapshots = Array.isArray(snapshots)
     ? snapshots.filter((s): s is RecoverySnapshotSummary =>
@@ -260,6 +262,54 @@ export function RecoveryTimelinePanel({
     selectedSnapshotId && safeSnapshots.some((s) => s.id === selectedSnapshotId)
       ? selectedSnapshotId
       : safeSnapshots[0]?.id;
+
+  const selectionScope = `${tenantId}\0${effectiveId ?? ""}\0${triggerFilter}`;
+  const activeScopeRef = useRef(selectionScope);
+  const seqRef = useRef(0);
+  const actionPendingRef = useRef(false);
+  useEffect(() => {
+    activeScopeRef.current = selectionScope;
+    seqRef.current += 1;
+    actionPendingRef.current = false;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+      actionPendingRef.current = false;
+    };
+  }, [selectionScope]);
+
+  const [restoreConfirm, setRestoreConfirm] = useState<{
+    id: string;
+    scope: string;
+  } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    id: string;
+    scope: string;
+  } | null>(null);
+  const restoreConfirmId =
+    restoreConfirm?.scope === selectionScope &&
+    safeSnapshots.some((s) => s.id === restoreConfirm.id)
+      ? restoreConfirm.id
+      : null;
+  const deleteConfirmId =
+    deleteConfirm?.scope === selectionScope &&
+    safeSnapshots.some((s) => s.id === deleteConfirm.id)
+      ? deleteConfirm.id
+      : null;
+
+  async function runScopedAction(action: () => Promise<void>) {
+    if (actionPendingRef.current) return;
+    const reqScope = selectionScope;
+    const reqSeq = ++seqRef.current;
+    actionPendingRef.current = true;
+    try {
+      await action();
+    } finally {
+      if (activeScopeRef.current === reqScope && seqRef.current === reqSeq) {
+        actionPendingRef.current = false;
+      }
+    }
+  }
 
   const selectedSnapshot = safeSnapshots.find((s) => s.id === effectiveId);
   const diffQuery = useRecoverySnapshotDiff(client, tenantId, effectiveId);
@@ -468,7 +518,9 @@ export function RecoveryTimelinePanel({
                         : t(m.snapshotPinAction)
                     }
                     loading={pinPending}
-                    onClick={() => void onTogglePin(selectedSnapshot)}
+                    onClick={() =>
+                      void runScopedAction(() => onTogglePin(selectedSnapshot))
+                    }
                     size="compact"
                     tone="secondary"
                   >
@@ -480,7 +532,12 @@ export function RecoveryTimelinePanel({
                   <Button
                     aria-label={t(m.snapshotDeleteAction)}
                     data-voice-risk="never"
-                    onClick={() => setDeleteConfirmId(selectedSnapshot.id)}
+                    onClick={() =>
+                      setDeleteConfirm({
+                        id: selectedSnapshot.id,
+                        scope: selectionScope,
+                      })
+                    }
                     size="compact"
                     tone="ghost"
                   >
@@ -488,7 +545,12 @@ export function RecoveryTimelinePanel({
                   </Button>
                   <Button
                     loading={restorePending}
-                    onClick={() => setRestoreConfirmId(selectedSnapshot.id)}
+                    onClick={() =>
+                      setRestoreConfirm({
+                        id: selectedSnapshot.id,
+                        scope: selectionScope,
+                      })
+                    }
                     size="compact"
                     tone="primary"
                   >
@@ -580,18 +642,15 @@ export function RecoveryTimelinePanel({
           description={t(m.snapshotRestoreDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
-              <Button
-                onClick={() => setRestoreConfirmId(null)}
-                tone="secondary"
-              >
+              <Button onClick={() => setRestoreConfirm(null)} tone="secondary">
                 {t(m.cancel)}
               </Button>
               <Button
                 loading={restorePending}
                 onClick={() => {
                   const target = restoreConfirmId;
-                  setRestoreConfirmId(null);
-                  void onRestoreSnapshot(target);
+                  setRestoreConfirm(null);
+                  void runScopedAction(() => onRestoreSnapshot(target));
                 }}
                 tone="primary"
               >
@@ -600,7 +659,7 @@ export function RecoveryTimelinePanel({
               </Button>
             </div>
           }
-          onClose={() => setRestoreConfirmId(null)}
+          onClose={() => setRestoreConfirm(null)}
           size="sm"
           title={t(m.snapshotRestoreTitle)}
         >
@@ -619,7 +678,7 @@ export function RecoveryTimelinePanel({
           description={t(m.snapshotDeleteDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
-              <Button onClick={() => setDeleteConfirmId(null)} tone="secondary">
+              <Button onClick={() => setDeleteConfirm(null)} tone="secondary">
                 {t(m.cancel)}
               </Button>
               <Button
@@ -627,8 +686,8 @@ export function RecoveryTimelinePanel({
                 loading={deletePending}
                 onClick={() => {
                   const target = deleteConfirmId;
-                  setDeleteConfirmId(null);
-                  void onDeleteSnapshot(target);
+                  setDeleteConfirm(null);
+                  void runScopedAction(() => onDeleteSnapshot(target));
                 }}
                 tone="danger"
               >
@@ -636,7 +695,7 @@ export function RecoveryTimelinePanel({
               </Button>
             </div>
           }
-          onClose={() => setDeleteConfirmId(null)}
+          onClose={() => setDeleteConfirm(null)}
           size="sm"
           title={t(m.snapshotDeleteTitle)}
         >

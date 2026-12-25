@@ -9,7 +9,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -43,7 +43,20 @@ type ComposerMode =
  * Lets the Human pin authoritative facts, submit correction directives, or
  * hide/archive a page without turning Wiki into a heavy manual editor.
  */
-export function WikiCurationPanel({
+export function WikiCurationPanel(props: {
+  className?: string;
+  pageKey: string;
+  tenantId: string;
+}) {
+  return (
+    <WikiCurationPanelContent
+      key={`${props.tenantId}\0${props.pageKey}`}
+      {...props}
+    />
+  );
+}
+
+function WikiCurationPanelContent({
   className,
   pageKey,
   tenantId,
@@ -55,6 +68,17 @@ export function WikiCurationPanel({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const inRouter = useInRouterContext();
+  const scopeKey = `${tenantId}\0${pageKey}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
   const display = useWikiDisplayState(tenantId);
   const annotations = useWikiPageAnnotations(tenantId, pageKey);
   const proposalsQuery = useQuery(
@@ -82,6 +106,7 @@ export function WikiCurationPanel({
   const hidden = isWikiPageHidden(display.decisions, pageKey);
 
   function openCreate(kind: TeamHubWikiPageAnnotationKind) {
+    seqRef.current += 1;
     setActionError(null);
     setTargetSection("");
     setContent("");
@@ -89,6 +114,7 @@ export function WikiCurationPanel({
   }
 
   function openEdit(annotation: TeamHubWikiPageAnnotation) {
+    seqRef.current += 1;
     setActionError(null);
     setTargetSection(annotation.target_section);
     setContent(annotation.content);
@@ -96,6 +122,7 @@ export function WikiCurationPanel({
   }
 
   function closeComposer() {
+    seqRef.current += 1;
     setActionError(null);
     setComposer(null);
     setTargetSection("");
@@ -110,24 +137,32 @@ export function WikiCurationPanel({
       setActionError(t(m.curationContentRequired));
       return;
     }
+    const reqScope = scopeKey;
+    const reqSeq = ++seqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+    const activeComposer = composer;
+    const trimmedSection = targetSection.trim();
     setActionError(null);
     try {
-      if (composer.mode === "create") {
+      if (activeComposer.mode === "create") {
         await annotations.createAnnotation({
           content: trimmed,
-          kind: composer.kind,
-          targetSection: targetSection.trim(),
+          kind: activeComposer.kind,
+          targetSection: trimmedSection,
         });
       } else {
         await annotations.updateAnnotation({
-          annotationId: composer.annotation.id,
+          annotationId: activeComposer.annotation.id,
           content: trimmed,
-          kind: composer.kind,
-          targetSection: targetSection.trim(),
+          kind: activeComposer.kind,
+          targetSection: trimmedSection,
         });
       }
+      if (isStale()) return;
       closeComposer();
     } catch (error) {
+      if (isStale()) return;
       setActionError(
         error instanceof Error ? error.message : t(m.curationSaveFailed),
       );
@@ -136,10 +171,15 @@ export function WikiCurationPanel({
 
   async function confirmRemoveAnnotation() {
     if (!deletingAnnotation) return;
+    const reqScope = scopeKey;
+    const reqSeq = ++seqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
     const annotationId = deletingAnnotation.id;
     setDeleteError(null);
     try {
       await annotations.deleteAnnotation(annotationId);
+      if (isStale()) return;
       setDeletingAnnotation(null);
       if (
         composer?.mode === "edit" &&
@@ -148,6 +188,7 @@ export function WikiCurationPanel({
         closeComposer();
       }
     } catch (error) {
+      if (isStale()) return;
       setDeleteError(
         error instanceof Error ? error.message : t(m.curationDeleteFailed),
       );
