@@ -1559,14 +1559,14 @@ func changedInstallations(ctx context.Context, diagnostics []RuntimeDiagnostic, 
 			}
 			continue
 		}
-		if diagnostic.Status == "not_installed" {
-			changed = append(changed, diagnostic.Type)
-			continue
-		}
 		if len(diagnostic.candidatePaths) > 0 {
 			if candidateSetChanged(candidates, diagnostic.candidatePaths, diagnostic.candidateInfos) {
 				changed = append(changed, diagnostic.Type)
 			}
+			continue
+		}
+		if diagnostic.Status == "not_installed" {
+			changed = append(changed, diagnostic.Type)
 			continue
 		}
 		canonical := candidates[0].canonical
