@@ -107,14 +107,16 @@ export function SegmentedBar({
   return (
     <div className={cn("w-full", className)} data-segmented-bar="">
       <div className="relative">
-        {hasInteractiveSegments && role === "progressbar" ? (
+        {hasInteractiveSegments ? (
           <div
             aria-label={ariaLabel}
-            aria-valuemax={100}
-            aria-valuemin={0}
-            aria-valuenow={Math.round(valueNow ?? 0)}
+            aria-valuemax={role === "progressbar" ? 100 : undefined}
+            aria-valuemin={role === "progressbar" ? 0 : undefined}
+            aria-valuenow={
+              role === "progressbar" ? Math.round(valueNow ?? 0) : undefined
+            }
             className="sr-only"
-            role="progressbar"
+            role={role}
           />
         ) : null}
         <div

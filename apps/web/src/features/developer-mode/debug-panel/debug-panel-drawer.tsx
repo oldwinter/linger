@@ -829,7 +829,7 @@ export function DebugPanelDrawer() {
     <div
       aria-labelledby={titleId}
       aria-modal="true"
-      className="fixed inset-0 z-50 flex justify-end focus:outline-none"
+      className="fixed inset-0 z-50 flex justify-end"
       data-testid="developer-debug-panel"
       ref={drawerRef}
       role="dialog"

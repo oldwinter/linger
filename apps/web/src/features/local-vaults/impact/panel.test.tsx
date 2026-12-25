@@ -217,20 +217,20 @@ describe("local source review", () => {
     ).toHaveAttribute("href", "/t/tenant/library/wiki/graph?day=2026-12-18");
     expect(screen.getByRole("textbox")).toHaveValue("Verified. " + updated);
     expect(screen.getByText(/Possible match/)).toHaveTextContent("L3");
-    await click("Review later");
+    await click("Defer update for Friday report");
     expect(await screen.findByText("Set aside")).toBeVisible();
     expect(screen.queryByRole("textbox")).toBeNull();
-    await click("Resume review");
-    await click("Lock conclusion");
+    await click("Resume update for Friday report");
+    await click("Lock Friday report");
     expect(await screen.findByRole("textbox")).toHaveAttribute("readonly");
     expect(screen.queryByText("Save local revision")).toBeNull();
-    await click("Unlock conclusion");
-    await click("Save local revision");
+    await click("Unlock Friday report");
+    await click("Accept update for Friday report");
     expect(await screen.findByText("Local revision")).toBeVisible();
     expect((await listCitations(scope))[0]?.current.revision).toBe(
       "Verified. " + updated,
     );
-    await click("Undo last revision");
+    await click("Undo update for Friday report");
     expect(await screen.findByRole("textbox")).toHaveValue(
       "Verified. " + updated,
     );

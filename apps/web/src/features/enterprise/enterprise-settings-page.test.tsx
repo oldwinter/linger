@@ -780,7 +780,7 @@ describe("EnterpriseSettingsPage", () => {
     expect(createTokenHandler).toHaveBeenCalledTimes(1);
 
     // Revoke existing token
-    fireEvent.click(screen.getByRole("button", { name: "Revoke Token" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke token / }));
     expect(
       await screen.findByText("Revoke inference pool token?"),
     ).toBeVisible();
