@@ -1,0 +1,30 @@
+{
+  "issue": 2148,
+  "before": "6ec5e02f37ff4b602faea334bb9e89eb6e774e86",
+  "after": "d1675c5c77869c7f89930004a0be0d5976b4a3ff",
+  "sourceTree": "19f46d41c29d6474bcb5c3164c96b9c3d45e2292",
+  "viewport": [
+    1573,
+    820
+  ],
+  "deviceScaleFactor": 1,
+  "fixture": "Vite build of AboutSettingsPage and EvolutionAtlasPage under BrowserRouter with synthetic desktop bridge, in-memory TeamHub test runtime and clipboard spy. All browser requests served from local files or blocked. No update service.",
+  "capture": "Playwright Chromium, one browser context per locale/theme/phase. First entry and browser Back after the Evolution Atlas route committed. Screenshot cropped to the three affected sections on first entry. Folder values synthetic, repository hint masked. The recording also masks the Atlas repository label. QA banner on recordings reads focused button name and match count from Chromium AX.",
+  "measurements": "Matched each of the 13 buttons to its Chromium Accessibility.getFullAXTree node by backendDOMNodeId. Counted page-wide exact role/name matches with getByRole(button, {name, exact:true}) and checked AX counts independently. Boxes in CSS pixels [left, document top, width, height]. Each keyboard run after return tabs through the existing migration link and alternates Space and Enter. Expected simulated targets checked in order. Troubleshooting remains separate.",
+  "limits": "No native package, OS accessibility, VoiceOver, physical clipboard, file manager, external opener, real update or live account exercised.",
+  "sha256": {
+    "atlas-after.gif": "2b13c66fd54c0abbc6dfd7ede8e99573040b06eddd00ede64cc60ba0eb1dca9d",
+    "atlas-after.mp4": "0ddd55e1d5b99e3e4ef4e85fadd09400ddb43a20fd3cf6e5f876c945226152de",
+    "atlas-before.mp4": "09bcb21a1202c4c1d657bc3f191cb35241adacf0cfe94da452601c7bf6025051",
+    "ax-after.json": "f4e600b551b794a677bfe13f44f86db041e07c8930d1743899f490f3a70b1022",
+    "ax-before.json": "b6a3847d2f9f4dc5864ca0d7987ef6bd39967f37744c4b9d655f4dd46af97975",
+    "en-dark-after.png": "0ca7cff5dfbd5664a65abb366cb6f35adce9eb6aed30b0e497bc245ba680f586",
+    "en-dark-before.png": "0ca7cff5dfbd5664a65abb366cb6f35adce9eb6aed30b0e497bc245ba680f586",
+    "en-light-after.png": "221322689d0e4bd6caf7b0a1bbe4e72096a34a2431d4c821f3f305601f6e2e60",
+    "en-light-before.png": "221322689d0e4bd6caf7b0a1bbe4e72096a34a2431d4c821f3f305601f6e2e60",
+    "zh-CN-dark-after.png": "894bb6bb6ba667939f8b882f1259b124b90e5b9076020323abfe0c8a1553fa8b",
+    "zh-CN-dark-before.png": "894bb6bb6ba667939f8b882f1259b124b90e5b9076020323abfe0c8a1553fa8b",
+    "zh-CN-light-after.png": "1a3727e7e36a11b30fc847988cc05725b813f1b9231e20dc712336b651f3b465",
+    "zh-CN-light-before.png": "1a3727e7e36a11b30fc847988cc05725b813f1b9231e20dc712336b651f3b465"
+  }
+}

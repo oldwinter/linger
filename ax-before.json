@@ -1,0 +1,1636 @@
+{
+  "phase": "before",
+  "js": "cd69caec8dc49948c4ec69e1018210dffe88cb7a09ba0f26e9b55a3bba34eca3",
+  "css": "ecc904336d1b24ff530d7315090eb8a1126529840ac67e0cb971472716f73ce5",
+  "samples": [
+    {
+      "lang": "en",
+      "theme": "light",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:37:17.564Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:37:18.009Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "en-light-before.png",
+        "sha256": "221322689d0e4bd6caf7b0a1bbe4e72096a34a2431d4c821f3f305601f6e2e60"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "en",
+      "theme": "dark",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:37:18.714Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:37:19.175Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "en-dark-before.png",
+        "sha256": "0ca7cff5dfbd5664a65abb366cb6f35adce9eb6aed30b0e497bc245ba680f586"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "zh-CN",
+      "theme": "light",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:37:19.878Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:37:20.393Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "zh-CN-light-before.png",
+        "sha256": "1a3727e7e36a11b30fc847988cc05725b813f1b9231e20dc712336b651f3b465"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "zh-CN",
+      "theme": "dark",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:37:21.197Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:37:21.706Z",
+          "exact": {
+            "open": 9,
+            "copy": 4,
+            "troubleshooting": 1,
+            "unique": 0
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制",
+              "matches": 4,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开",
+              "matches": 9,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "zh-CN-dark-before.png",
+        "sha256": "894bb6bb6ba667939f8b882f1259b124b90e5b9076020323abfe0c8a1553fa8b"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    }
+  ],
+  "chromium": "149.0.7827.55"
+}

@@ -1,0 +1,1636 @@
+{
+  "phase": "after",
+  "js": "8c2a308003db0f3b58971841dabc6d562cf5042f24c99cd26da1b2f4da5a63f9",
+  "css": "ecc904336d1b24ff530d7315090eb8a1126529840ac67e0cb971472716f73ce5",
+  "samples": [
+    {
+      "lang": "en",
+      "theme": "light",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:38:40.796Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy Config folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Config folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Logs folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Logs folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Local data folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Local data folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Updates cache path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Updates cache",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Upstream Linger repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Open Source License (Section 1(b))",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Third-Party & Asset Notices",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open LingerX GitHub repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Releases & downloads",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:38:41.297Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy Config folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Config folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Logs folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Logs folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Local data folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Local data folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Updates cache path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Updates cache",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Upstream Linger repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Open Source License (Section 1(b))",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Third-Party & Asset Notices",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open LingerX GitHub repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Releases & downloads",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "en-light-after.png",
+        "sha256": "221322689d0e4bd6caf7b0a1bbe4e72096a34a2431d4c821f3f305601f6e2e60"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "en",
+      "theme": "dark",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:38:42.016Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy Config folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Config folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Logs folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Logs folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Local data folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Local data folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Updates cache path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Updates cache",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Upstream Linger repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Open Source License (Section 1(b))",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Third-Party & Asset Notices",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open LingerX GitHub repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Releases & downloads",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:38:42.555Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "Copy Config folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Config folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Logs folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Logs folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Local data folder path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Local data folder",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Copy Updates cache path",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Updates cache",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Upstream Linger repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Open Source License (Section 1(b))",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open the Third-Party & Asset Notices",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open LingerX GitHub repository",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "Open Releases & downloads",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1028.84375,
+              1142.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1142.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1227.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1227.34375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1311.84375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1311.84375,
+              71.859375,
+              28
+            ],
+            [
+              1028.84375,
+              1396.34375,
+              70.796875,
+              28
+            ],
+            [
+              1105.640625,
+              1396.34375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1755.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1819.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              1883.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2033.59375,
+              71.859375,
+              28
+            ],
+            [
+              1105.640625,
+              2097.59375,
+              71.859375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "en-dark-after.png",
+        "sha256": "0ca7cff5dfbd5664a65abb366cb6f35adce9eb6aed30b0e497bc245ba680f586"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "zh-CN",
+      "theme": "light",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:38:43.361Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制配置目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开配置目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制日志目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开日志目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制本地数据目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开本地数据目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制更新缓存目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开更新缓存目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开Linger 上游仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开开源协议（条款 1(b)）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开第三方组件与资产声明（NOTICE）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开 LingerX GitHub 仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开发布页与下载",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:38:43.866Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制配置目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开配置目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制日志目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开日志目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制本地数据目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开本地数据目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制更新缓存目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开更新缓存目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开Linger 上游仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开开源协议（条款 1(b)）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开第三方组件与资产声明（NOTICE）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开 LingerX GitHub 仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开发布页与下载",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "zh-CN-light-after.png",
+        "sha256": "1a3727e7e36a11b30fc847988cc05725b813f1b9231e20dc712336b651f3b465"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    },
+    {
+      "lang": "zh-CN",
+      "theme": "dark",
+      "observations": [
+        {
+          "step": "first",
+          "at": "2026-12-25T00:38:44.631Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制配置目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开配置目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制日志目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开日志目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制本地数据目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开本地数据目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制更新缓存目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开更新缓存目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开Linger 上游仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开开源协议（条款 1(b)）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开第三方组件与资产声明（NOTICE）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开 LingerX GitHub 仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开发布页与下载",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        },
+        {
+          "step": "return",
+          "at": "2026-12-25T00:38:45.171Z",
+          "exact": {
+            "open": 0,
+            "copy": 0,
+            "troubleshooting": 1,
+            "unique": 13
+          },
+          "buttons": [
+            {
+              "role": "button",
+              "name": "复制配置目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开配置目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制日志目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开日志目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制本地数据目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开本地数据目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "复制更新缓存目录路径",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开更新缓存目录",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开Linger 上游仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开开源协议（条款 1(b)）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开第三方组件与资产声明（NOTICE）",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开 LingerX GitHub 仓库",
+              "matches": 1,
+              "disabled": false
+            },
+            {
+              "role": "button",
+              "name": "打开发布页与下载",
+              "matches": 1,
+              "disabled": false
+            }
+          ],
+          "boxes": [
+            [
+              1040.53125,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1142.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1227.34375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1311.84375,
+              65.484375,
+              28
+            ],
+            [
+              1040.53125,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1396.34375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1736.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1800.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              1864.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2014.09375,
+              65.484375,
+              28
+            ],
+            [
+              1112.015625,
+              2078.09375,
+              65.484375,
+              28
+            ]
+          ]
+        }
+      ],
+      "capture": {
+        "image": "zh-CN-dark-after.png",
+        "sha256": "894bb6bb6ba667939f8b882f1259b124b90e5b9076020323abfe0c8a1553fa8b"
+      },
+      "keyboard": {
+        "tabOrder": true,
+        "actions": [
+          [
+            "copy",
+            "[CONFIG]"
+          ],
+          [
+            "reveal",
+            "config"
+          ],
+          [
+            "copy",
+            "[LOGS]"
+          ],
+          [
+            "reveal",
+            "logs"
+          ],
+          [
+            "copy",
+            "[LOCAL DATA]"
+          ],
+          [
+            "reveal",
+            "localHome"
+          ],
+          [
+            "copy",
+            "[UPDATE CACHE]"
+          ],
+          [
+            "reveal",
+            "updates"
+          ],
+          [
+            "link",
+            "upstream"
+          ],
+          [
+            "link",
+            "license"
+          ],
+          [
+            "link",
+            "notice"
+          ],
+          [
+            "link",
+            "repo"
+          ],
+          [
+            "link",
+            "releases"
+          ]
+        ]
+      }
+    }
+  ],
+  "chromium": "149.0.7827.55"
+}
