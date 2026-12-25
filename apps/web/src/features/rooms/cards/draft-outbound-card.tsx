@@ -3,10 +3,26 @@ import {
   PencilEdit01Icon,
   SquareLock02Icon,
 } from "@hugeicons/core-free-icons";
-import { useId } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  type EditRecoveryScopeInput,
+  getActiveEditComposerContext,
+  getEditRecoveryEpoch,
+  recordRecoveredEditDraft,
+  subscribeActiveEditComposerContext,
+} from "../chat/edit-recovery-lingerx/edit-target-recovery-store";
+import { useEditTargetLossGuard } from "../chat/edit-recovery-lingerx/use-edit-target-loss-guard";
 import type { VoiceRisk } from "../chat/voice-mode/voice-ui-bridge";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -14,6 +30,62 @@ import { cn } from "@/lib/cn";
 import { cardsMessages } from "./cards.messages";
 import { draftOutboundMessages } from "./draft-outbound-card.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
+
+interface OutboundCardLink {
+  decisionId: string;
+  originalBody: string;
+  originalSubject: string;
+  lastEditedBody: string;
+  lastEditedSubject: string;
+  supportsSubject: boolean;
+  hasUnsavedEdits: boolean;
+  intentionalAction: "toggle_edit" | "send" | "discard" | null;
+  exitEdit?: () => void;
+  markEditorIntentionalExit?: () => void;
+  clearEditorIntentionalExit?: () => void;
+  scope: EditRecoveryScopeInput | null;
+  epoch: number;
+}
+
+const outboundCardLinks = new WeakMap<Element, OutboundCardLink>();
+
+function getOrCreateOutboundCardLink(
+  element: Element | null,
+): OutboundCardLink | null {
+  const cardEl = element?.closest(".card-box") ?? null;
+  if (!cardEl) return null;
+  let link = outboundCardLinks.get(cardEl);
+  if (!link) {
+    link = {
+      decisionId: "",
+      epoch: getEditRecoveryEpoch(),
+      hasUnsavedEdits: false,
+      intentionalAction: null,
+      lastEditedBody: "",
+      lastEditedSubject: "",
+      originalBody: "",
+      originalSubject: "",
+      scope: null,
+      supportsSubject: false,
+    };
+    outboundCardLinks.set(cardEl, link);
+  }
+  return link;
+}
+
+function formatOutboundDraftText(
+  subject: string,
+  body: string,
+  supportsSubject: boolean,
+  originalSubject: string,
+): string {
+  const subjectChanged =
+    supportsSubject && subject.trim() !== originalSubject.trim();
+  if (subjectChanged && subject.trim().length > 0) {
+    return `${subject.trim()}\n\n${body}`;
+  }
+  return body;
+}
 
 export const MAX_DRAFT_BODY_CHARS = 20_000;
 export const MAX_DRAFT_SUBJECT_CHARS = 500;
@@ -73,9 +145,27 @@ export function ApprovalPayloadTrustMeta({
   card: DecisionMessageCard;
 }) {
   const t = useT();
+  const rootRef = useRef<HTMLDivElement>(null);
   const digest = card.payload_digest?.trim() || undefined;
   const editedApplied = Boolean(card.answer?.edited_body_applied);
   const showExpiry = backgroundRemainingMinutes !== undefined;
+
+  useLayoutEffect(() => {
+    const link = getOrCreateOutboundCardLink(rootRef.current);
+    if (!link) return;
+    link.decisionId = card.decision_id;
+    if (typeof card.connector_write?.message?.body === "string") {
+      link.originalBody = card.connector_write.message.body;
+    }
+    if (typeof card.connector_write?.message?.subject === "string") {
+      link.originalSubject = card.connector_write.message.subject;
+    }
+  }, [
+    card.connector_write?.message?.body,
+    card.connector_write?.message?.subject,
+    card.decision_id,
+  ]);
+
   if (!digest && !showExpiry && !editedApplied) return null;
 
   const urgentExpiry = showExpiry && backgroundRemainingMinutes <= 2;
@@ -84,6 +174,7 @@ export function ApprovalPayloadTrustMeta({
     <div
       className="flex flex-wrap items-center gap-1.5 pt-1 pb-1.5"
       data-testid="approval-payload-trust-meta"
+      ref={rootRef}
     >
       {digest ? (
         <span
@@ -139,26 +230,143 @@ export function ApprovalPayloadTrustMeta({
  */
 export function DraftOutboundEditor({
   body,
+  canCompose,
   disabled,
   hasEdits,
   onBodyChange,
+  onExitEdit,
   onReset,
   onSubjectChange,
+  originalBody,
+  originalSubject,
+  recoveryScope,
   subject,
   supportsSubject,
+  targetAvailable = true,
+  targetId,
 }: {
   body: string;
+  canCompose?: boolean;
   disabled: boolean;
   hasEdits: boolean;
   onBodyChange: (value: string) => void;
+  onExitEdit?: () => void;
   onReset: () => void;
   onSubjectChange: (value: string) => void;
+  originalBody?: string;
+  originalSubject?: string;
+  recoveryScope?: EditRecoveryScopeInput;
   subject: string;
   supportsSubject: boolean;
+  targetAvailable?: boolean;
+  targetId?: string;
 }) {
   const t = useT();
   const subjectId = useId();
   const bodyId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  const fallbackTargetId = useId();
+  const [capturedBaseline, setCapturedBaseline] = useState<{
+    body: string;
+    subject: string;
+  }>(() => ({
+    body: originalBody !== undefined ? originalBody : body,
+    subject: originalSubject !== undefined ? originalSubject : subject,
+  }));
+
+  const baselineBody =
+    originalBody !== undefined
+      ? originalBody
+      : !hasEdits
+        ? body
+        : capturedBaseline.body;
+  const baselineSubject =
+    originalSubject !== undefined
+      ? originalSubject
+      : !hasEdits
+        ? subject
+        : capturedBaseline.subject;
+
+  const activeComposer = useSyncExternalStore(
+    subscribeActiveEditComposerContext,
+    getActiveEditComposerContext,
+    getActiveEditComposerContext,
+  );
+  const effectiveScope = recoveryScope ?? activeComposer?.scope ?? null;
+  const effectiveCanCompose = canCompose ?? activeComposer?.canCompose ?? true;
+
+  const baselineText = formatOutboundDraftText(
+    baselineSubject,
+    baselineBody,
+    supportsSubject,
+    baselineSubject,
+  );
+  const editedText = formatOutboundDraftText(
+    subject,
+    body,
+    supportsSubject,
+    baselineSubject,
+  );
+  const originalText =
+    originalBody === undefined && hasEdits && baselineText === editedText
+      ? ""
+      : baselineText;
+
+  const handleForceExitEdit = useCallback(() => {
+    onExitEdit?.();
+    const link = getOrCreateOutboundCardLink(sectionRef.current);
+    link?.exitEdit?.();
+  }, [onExitEdit]);
+
+  const { clearIntentionalExit, markIntentionalExit } = useEditTargetLossGuard({
+    canCompose: effectiveCanCompose,
+    editedText,
+    isEditing: true,
+    onForceExitEdit: handleForceExitEdit,
+    originalText,
+    scope: effectiveScope,
+    targetAvailable,
+    targetId: targetId ?? fallbackTargetId,
+    targetKind: "outbound_draft",
+  });
+
+  useLayoutEffect(() => {
+    const link = getOrCreateOutboundCardLink(sectionRef.current);
+    if (!link) return;
+    if (!link.originalBody) {
+      link.originalBody = baselineBody;
+    }
+    if (!link.originalSubject) {
+      link.originalSubject = baselineSubject;
+    }
+    link.lastEditedBody = body;
+    link.lastEditedSubject = subject;
+    link.supportsSubject = supportsSubject;
+    link.hasUnsavedEdits = hasEdits;
+    link.scope = effectiveScope;
+    link.epoch = getEditRecoveryEpoch();
+    link.markEditorIntentionalExit = markIntentionalExit;
+    link.clearEditorIntentionalExit = clearIntentionalExit;
+    return () => {
+      if (link.markEditorIntentionalExit === markIntentionalExit) {
+        link.markEditorIntentionalExit = undefined;
+      }
+      if (link.clearEditorIntentionalExit === clearIntentionalExit) {
+        link.clearEditorIntentionalExit = undefined;
+      }
+    };
+  }, [
+    baselineBody,
+    baselineSubject,
+    body,
+    clearIntentionalExit,
+    effectiveScope,
+    hasEdits,
+    markIntentionalExit,
+    subject,
+    supportsSubject,
+  ]);
+
   const bodyEmpty = body.trim().length === 0;
 
   return (
@@ -166,6 +374,7 @@ export function DraftOutboundEditor({
       aria-label={t(draftOutboundMessages.draftEditorRegion)}
       className="mt-1.5 mb-1 flex flex-col gap-2.5 rounded-lg border border-app-border bg-app-surface p-3"
       data-testid="draft-outbound-editor"
+      ref={sectionRef}
     >
       {supportsSubject ? (
         <div className="flex flex-col gap-1">
@@ -207,7 +416,19 @@ export function DraftOutboundEditor({
                 className="text-[11px] font-medium text-app-muted underline-offset-2 transition-colors hover:text-app-ink hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-45"
                 data-voice-risk="confirm"
                 disabled={disabled}
-                onClick={onReset}
+                onClick={() => {
+                  const link = getOrCreateOutboundCardLink(sectionRef.current);
+                  if (link) {
+                    link.hasUnsavedEdits = false;
+                    link.lastEditedBody = link.originalBody;
+                    link.lastEditedSubject = link.originalSubject;
+                    setCapturedBaseline({
+                      body: link.originalBody,
+                      subject: link.originalSubject,
+                    });
+                  }
+                  onReset();
+                }}
                 type="button"
               >
                 {t(draftOutboundMessages.resetDraft)}
@@ -266,17 +487,141 @@ export function DraftOutboundActions({
   sendDisabled: boolean;
 }) {
   const t = useT();
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(false);
+  const prevDisabledRef = useRef(disabled);
+  const latestPropsRef = useRef({ editing, hasEdits });
+
+  const activeComposer = useSyncExternalStore(
+    subscribeActiveEditComposerContext,
+    getActiveEditComposerContext,
+    getActiveEditComposerContext,
+  );
+  const activeComposerRef = useRef(activeComposer);
+
+  useLayoutEffect(() => {
+    latestPropsRef.current = { editing, hasEdits };
+    activeComposerRef.current = activeComposer;
+    const link = getOrCreateOutboundCardLink(actionsRef.current);
+    if (!link) return;
+    link.exitEdit = () => {
+      if (latestPropsRef.current.editing) {
+        link.intentionalAction = "toggle_edit";
+        onToggleEdit();
+      }
+    };
+    if (prevDisabledRef.current && !disabled) {
+      link.intentionalAction = null;
+      link.clearEditorIntentionalExit?.();
+    }
+    prevDisabledRef.current = disabled;
+  }, [activeComposer, disabled, editing, hasEdits, onToggleEdit]);
+
+  // Recover edited preview drafts if the card expires or resolves while the
+  // user toggled to Preview mode without clicking Send or Discard.
+  useEffect(() => {
+    mountedRef.current = true;
+    const actionsEl = actionsRef.current;
+    return () => {
+      mountedRef.current = false;
+      const link = getOrCreateOutboundCardLink(actionsEl);
+      if (!link) return;
+      const snapshot = {
+        decisionId: link.decisionId,
+        editing: latestPropsRef.current.editing,
+        epoch: link.epoch,
+        hasEdits: latestPropsRef.current.hasEdits,
+        hasUnsavedEdits: link.hasUnsavedEdits,
+        intentionalAction: link.intentionalAction,
+        lastEditedBody: link.lastEditedBody,
+        lastEditedSubject: link.lastEditedSubject,
+        originalBody: link.originalBody,
+        originalSubject: link.originalSubject,
+        scope: link.scope ?? activeComposerRef.current?.scope ?? null,
+        supportsSubject: link.supportsSubject,
+      };
+      if (
+        snapshot.editing ||
+        !snapshot.hasEdits ||
+        !snapshot.hasUnsavedEdits ||
+        !snapshot.scope ||
+        snapshot.intentionalAction === "send" ||
+        snapshot.intentionalAction === "discard"
+      ) {
+        return;
+      }
+      queueMicrotask(() => {
+        if (mountedRef.current) return;
+        const originalText = formatOutboundDraftText(
+          snapshot.originalSubject,
+          snapshot.originalBody,
+          snapshot.supportsSubject,
+          snapshot.originalSubject,
+        );
+        const editedText = formatOutboundDraftText(
+          snapshot.lastEditedSubject,
+          snapshot.lastEditedBody,
+          snapshot.supportsSubject,
+          snapshot.originalSubject,
+        );
+        recordRecoveredEditDraft(
+          {
+            editedText,
+            originalText,
+            reason: "target_removed",
+            scope: snapshot.scope!,
+            targetId: snapshot.decisionId || "outbound-draft",
+            targetKind: "outbound_draft",
+          },
+          snapshot.epoch,
+        );
+      });
+    };
+  }, []);
+
+  const handleSendClick = () => {
+    const link = getOrCreateOutboundCardLink(actionsRef.current);
+    if (link) {
+      link.intentionalAction = "send";
+      link.markEditorIntentionalExit?.();
+    }
+    onSend();
+  };
+
+  const handleToggleEditClick = () => {
+    const link = getOrCreateOutboundCardLink(actionsRef.current);
+    if (link) {
+      if (editing) {
+        link.intentionalAction = "toggle_edit";
+        link.markEditorIntentionalExit?.();
+      } else {
+        link.intentionalAction = null;
+      }
+    }
+    onToggleEdit();
+  };
+
+  const handleDiscardClick = () => {
+    const link = getOrCreateOutboundCardLink(actionsRef.current);
+    if (link) {
+      link.intentionalAction = "discard";
+      link.markEditorIntentionalExit?.();
+    }
+    onDiscard();
+  };
+
   return (
     <div
       aria-label={t(cardsMessages.approvalActions)}
       className="flex flex-wrap items-center gap-2"
       data-testid="draft-outbound-actions"
+      ref={actionsRef}
       role="group"
     >
       <Button
         data-voice-risk={approveRisk}
         disabled={disabled || sendDisabled}
-        onClick={onSend}
+        onClick={handleSendClick}
         size="large"
         tone="primary"
       >
@@ -289,7 +634,7 @@ export function DraftOutboundActions({
       <Button
         aria-pressed={editing}
         disabled={disabled}
-        onClick={onToggleEdit}
+        onClick={handleToggleEditClick}
         size="large"
         tone="secondary"
       >
@@ -305,7 +650,7 @@ export function DraftOutboundActions({
       <Button
         data-voice-risk={denyRisk}
         disabled={disabled}
-        onClick={onDiscard}
+        onClick={handleDiscardClick}
         size="large"
         tone="ghost"
       >
