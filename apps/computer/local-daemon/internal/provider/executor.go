@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -152,6 +151,9 @@ type OperationSpec struct {
 	// capability-scoped loopback external-gateway proxy lease (never exposing
 	// the upstream gateway's real port to child_env).
 	ExternalGateway *ExternalGatewayBinding
+	// GitGateway optionally binds this Operation to a host-side loopback
+	// scoped Git & GitHub capability lease (never exposing host PAT/SSH/Keychain).
+	GitGateway *GitGatewayBinding
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -570,10 +572,21 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		spec.ExternalGateway = &bound
 		releaseExternalGateway = safeRelease
 	}
+	releaseGitGateway := func() {}
+	if spec.GitGateway != nil && spec.GitGateway.Release != nil {
+		origRelease := spec.GitGateway.Release
+		var once sync.Once
+		safeRelease := func() { once.Do(origRelease) }
+		bound := *spec.GitGateway
+		bound.Release = safeRelease
+		spec.GitGateway = &bound
+		releaseGitGateway = safeRelease
+	}
 	started := false
 	defer func() {
 		if !started {
 			releaseExternalGateway()
+			releaseGitGateway()
 		}
 	}()
 	if emit == nil {
@@ -659,6 +672,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		releaseGatewayOnce.Do(func() {
 			if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
 				spec.ExternalGateway.Release()
+			}
+			if spec.GitGateway != nil && spec.GitGateway.Release != nil {
+				spec.GitGateway.Release()
 			}
 			if dshOverlayPatchPath != "" {
 				_ = os.Remove(dshOverlayPatchPath)
@@ -784,6 +800,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 			environment[key] = operationTemp.Path
 		}
+		// macOS's default shell (/bin/zsh) ignores TMPDIR for here-documents
+		// (<<EOF), here-strings (<<<), and =(...) process substitutions,
+		// defaulting to /tmp/zsh which Seatbelt denies. Route TMPPREFIX into
+		// OperationTemp so zsh scratch files stay inside WritablePaths.
+		deleteCaseInsensitiveKeys(environment, "TMPPREFIX")
+		environment["TMPPREFIX"] = filepath.Join(operationTemp.Path, "zsh")
 		if spec.Provider == "claude" {
 			// Claude Code ignores TMPDIR for its /tmp/claude-<uid> bash scratch
 			// directory unless CLAUDE_CODE_TMPDIR is set; routing it into
@@ -1210,6 +1232,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
+	if spec.GitGateway != nil {
+		if environment == nil {
+			environment = make(map[string]string)
+		}
+		applyGitGatewayEnvironment(environment, spec.GitGateway)
+	}
 	var dshProfileLeaseRelease func() error
 	if dshManagedProfileLease != nil {
 		lease := dshManagedProfileLease
@@ -1968,93 +1996,6 @@ func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[
 		out[k] = v
 	}
 	return out
-}
-
-func operationUsesRunSandbox(kind string) bool {
-	return kind == "run.start" || kind == operationProviderPrepareKind || kind == operationMCPPrepareKind
-}
-
-func buildOperationSandboxPolicy(
-	spec OperationSpec,
-	readOnlySweep bool,
-	hostHome, runtimeHomePath, operationTempPath, sandboxHelper, stateDir, desktopBridgeSocket string,
-	logger *slog.Logger,
-) (*sandbox.Policy, sandbox.ApplyOptions) {
-	// Provider and MCP prepares park resident processes that run.start adopts,
-	// so they must build the identical OS sandbox policy to preserve confinement
-	// parity and prevent prewarming from masking sandbox regressions.
-	if !operationUsesRunSandbox(spec.OperationKind) {
-		return nil, sandbox.ApplyOptions{}
-	}
-	readOnlyPaths := appendManagedRuntimeToolReadOnlyPaths(appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep), spec)
-	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
-		switch spec.Provider {
-		case "codex", "claude", "antigravity":
-			if readOnlySweep {
-				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
-			} else if spec.Provider == "codex" {
-				for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
-					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
-						readOnlyPaths = append(readOnlyPaths, candidate)
-					}
-				}
-			} else if spec.Provider == "claude" {
-				if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
-					readOnlyPaths = append(readOnlyPaths, settings)
-				}
-			}
-		case "pi":
-			if readOnlySweep {
-				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, runtimeHomePath)
-			}
-		case "gemini", "cursor", "opencode", "hermes", "dsh":
-			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
-		}
-	}
-	var writablePaths []string
-	if operationTempPath != "" && filepath.IsAbs(operationTempPath) {
-		writablePaths = append(writablePaths, operationTempPath)
-	}
-	if !readOnlySweep {
-		if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
-			writablePaths = append(writablePaths, spec.WorkingDirectory)
-		}
-		writablePaths = appendWorktreeWritablePaths(writablePaths, spec)
-		if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
-			writablePaths = append(writablePaths, runtimeHomePath)
-		}
-	}
-	if spec.Provider == "pi" {
-		if piAgentDir, ok := cleanAbsoluteSandboxCandidate(lookupEnvCaseInsensitive(spec.Environment, "PI_CODING_AGENT_DIR")); ok {
-			if readOnlySweep || (spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "") {
-				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, piAgentDir)
-			} else {
-				// Pi acquires *.lock directories inside PI_CODING_AGENT_DIR
-				// (auth.json.lock, settings.json.lock, trust.json.lock) even
-				// when reading credentials or settings.
-				writablePaths = appendUniqueSandboxPath(writablePaths, piAgentDir)
-				readOnlyPaths = appendDarwinPiConfigReadOnlyPaths(readOnlyPaths, piAgentDir, false)
-			}
-		}
-	}
-	var helperArgs []string
-	if sandboxHelper != "" {
-		helperArgs = []string{"sandbox-exec"}
-	}
-	basePolicy := sandbox.Policy{
-		ReadOnlySweep: readOnlySweep, ReadOnlyPaths: readOnlyPaths,
-		ReadablePaths: appendContextReadablePaths(spec), WritablePaths: writablePaths,
-		DeniedPaths: sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment), AllowNetworkOutbound: true,
-	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
-	policy := &basePolicy
-	opts := sandbox.ApplyOptions{
-		HelperExecutable:  sandboxHelper,
-		HelperLeadingArgs: helperArgs,
-		// macOS Seatbelt is fail-closed. Linux retains fallback only without its optional helper.
-		RequireEnforcement: runtime.GOOS == "darwin" || sandboxHelper != "",
-		Logger:             logger,
-	}
-	return policy, opts
 }
 
 func deleteCaseInsensitiveKeys(values map[string]string, names ...string) {

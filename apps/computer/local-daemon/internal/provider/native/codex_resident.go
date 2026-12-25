@@ -37,7 +37,7 @@ func (p *codexProcess) residentAttrs() []any {
 }
 
 // codexEnvDigest hashes the filtered child environment (excluding transient
-// temp directory vars TMPDIR/TMP/TEMP/GOTMPDIR) with SHA-256 so external
+// temp directory vars TMPDIR/TMP/TEMP/GOTMPDIR/TMPPREFIX) with SHA-256 so external
 // gateway toggles, capability token rotations, or per-Bot attribution key
 // changes never reuse a stale parked codex app-server. Values are never logged.
 func codexEnvDigest(env map[string]string) string {
@@ -47,7 +47,7 @@ func codexEnvDigest(env map[string]string) string {
 	for _, entry := range entries {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
-		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR", "TMPPREFIX":
 			continue
 		}
 		if process.IsLineageEnvKey(name) {

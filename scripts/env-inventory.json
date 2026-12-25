@@ -179,6 +179,7 @@
         "TEAMHUB_TOKEN",
         "TEAMHUB_TOKEN_FILE",
         "TEAMHUB_URL",
+        "TMPPREFIX",
         "WAYLAND_DISPLAY",
         "WSLENV",
         "WSL_DISTRO_NAME",

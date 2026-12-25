@@ -99,3 +99,35 @@ func TestCodexEnvDigestIgnoresLineageEnvVars(t *testing.T) {
 		t.Fatalf("expected codexEnvDigest to ignore per-operation lineage vars")
 	}
 }
+
+func TestP0ResidentsIgnoreTransientTmpPrefix(t *testing.T) {
+	tempBase := t.TempDir()
+	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"a")
+	opTempB := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"b")
+	prefixA := filepath.Join(opTempA, "zsh")
+	prefixB := filepath.Join(opTempB, "zsh")
+
+	envA := []string{"PATH=/usr/bin", "TMPDIR=" + opTempA, "TMPPREFIX=" + prefixA, "tmpprefix=" + prefixA}
+	envB := []string{"PATH=/usr/bin", "TMPDIR=" + opTempB, "TMPPREFIX=" + prefixB}
+
+	for _, tc := range []struct {
+		name string
+		fn   func([]string) []string
+	}{
+		{name: "claude", fn: claudeShapeEnv},
+		{name: "antigravity", fn: antigravityShapeEnv},
+		{name: "pi", fn: piShapeEnv},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !slices.Equal(tc.fn(envA), tc.fn(envB)) {
+				t.Fatalf("%s shape env drifted across transient TMPPREFIX: %v vs %v", tc.name, tc.fn(envA), tc.fn(envB))
+			}
+		})
+	}
+
+	codexA := map[string]string{"PATH": "/usr/bin", "TMPDIR": opTempA, "TMPPREFIX": prefixA, "tmpprefix": prefixA}
+	codexB := map[string]string{"PATH": "/usr/bin", "TMPDIR": opTempB, "TMPPREFIX": prefixB}
+	if codexEnvDigest(codexA) != codexEnvDigest(codexB) {
+		t.Fatalf("codexEnvDigest drifted across transient TMPPREFIX")
+	}
+}

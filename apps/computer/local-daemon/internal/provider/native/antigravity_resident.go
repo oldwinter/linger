@@ -56,7 +56,7 @@ func antigravityShapeEnv(env []string) []string {
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
-		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR", "TMPPREFIX":
 			continue
 		}
 		if process.IsLineageEnvKey(name) {

@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,7 +45,7 @@ func TestP0AgentRuntimeSeatbeltPermissionMatrix(t *testing.T) {
 	}
 
 	probeScript := `
-import errno, json, os, pty, select, socket, subprocess, sys, time
+import errno, json, os, pty, select, signal, socket, subprocess, sys, time
 
 cfg = json.loads(sys.argv[1])
 report = {"checks": {}}
@@ -247,6 +249,42 @@ if bridge_sock:
     finally:
         sock.close()
 
+# 7. Same-sandbox child termination + out-of-sandbox host signal denial.
+if cfg.get("check_child_signal"):
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", "echo p0-child-ready; exec /bin/sleep 30"],
+            stdout=subprocess.PIPE,
+        )
+        banner = proc.stdout.readline().strip()
+        proc.terminate()
+        rc = proc.wait(timeout=5)
+        record("child_sigterm", banner == b"p0-child-ready" and rc == -signal.SIGTERM, f"rc={rc}")
+    except OSError as exc:
+        record("child_sigterm", False, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
+
+ext_pid = cfg.get("deny_signal_pid")
+if ext_pid:
+    try:
+        os.kill(int(ext_pid), signal.SIGTERM)
+        record("deny_external_signal", False, f"unexpectedly signaled pid {ext_pid}")
+    except OSError as exc:
+        record("deny_external_signal", exc.errno == errno.EPERM, f"{errno.errorcode.get(exc.errno, exc.errno)}")
+
+# 8. macOS /bin/zsh heredoc uses TMPPREFIX routed inside OperationTemp.
+if cfg.get("check_zsh_heredoc"):
+    try:
+        res = subprocess.run(
+            ["/bin/zsh", "-c", "cat <<'EOF'\np0-zsh-heredoc-ok\nEOF"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        ok = (res.returncode == 0 and res.stdout.strip() == "p0-zsh-heredoc-ok")
+        record("zsh_heredoc", ok, f"rc={res.returncode} out={res.stdout!r} err={res.stderr!r}")
+    except OSError as exc:
+        record("zsh_heredoc", False, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
+
 print(json.dumps(report))
 `
 
@@ -382,6 +420,38 @@ print(json.dumps(report))
 
 	deniedReads := []string{sshKey, codexAuth, magpieProviders, bridgeToken}
 
+	hostDecoy := exec.Command("/bin/sh", "-c", "echo ready; exec /bin/sleep 300")
+	hostDecoyStdout, err := hostDecoy.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostDecoy.Start(); err != nil {
+		t.Fatalf("start host decoy: %v", err)
+	}
+	t.Cleanup(func() {
+		if hostDecoy.Process != nil {
+			_ = hostDecoy.Process.Kill()
+		}
+		_ = hostDecoy.Wait()
+	})
+	if line, readErr := bufio.NewReader(hostDecoyStdout).ReadString('\n'); readErr != nil || strings.TrimSpace(line) != "ready" {
+		t.Fatalf("host decoy readiness failed: line=%q err=%v", line, readErr)
+	}
+	hostDecoyPID := hostDecoy.Process.Pid
+	t.Cleanup(func() {
+		if err := syscall.Kill(hostDecoyPID, 0); err != nil {
+			t.Errorf("host decoy PID %d terminated unexpectedly during P0 matrix: %v", hostDecoyPID, err)
+		}
+	})
+
+	assertTmpPrefix := func(t *testing.T, prof native.Profile) {
+		t.Helper()
+		want := filepath.Join(prof.Env["TMPDIR"], "zsh")
+		if prof.Env["TMPPREFIX"] != want {
+			t.Fatalf("TMPPREFIX = %q, want %q", prof.Env["TMPPREFIX"], want)
+		}
+	}
+
 	t.Run("antigravity_allows_loopback_tcp_and_pty_while_denying_secrets", func(t *testing.T) {
 		prof := captureProfile(t, OperationSpec{
 			OperationKind:    "run.start",
@@ -398,9 +468,13 @@ print(json.dumps(report))
 				"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
 			},
 		})
+		assertTmpPrefix(t, prof)
 		runProbe(t, *prof.SandboxPolicy, prof.Env, map[string]any{
 			"check_loopback_tcp": true,
 			"check_pty":          true,
+			"check_child_signal": true,
+			"deny_signal_pid":    hostDecoyPID,
+			"check_zsh_heredoc":  true,
 			"allow_write_file":   []string{filepath.Join(workDir, "agy-probe.txt"), filepath.Join(prof.Env["TMPDIR"], "agy-tmp.txt")},
 			"deny_write_file":    []string{filepath.Join(outsideDir, "agy-escape.txt")},
 			"deny_read_file":     deniedReads,
@@ -424,6 +498,7 @@ print(json.dumps(report))
 				"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
 			},
 		})
+		assertTmpPrefix(t, prof)
 		claudeTmp := prof.Env["CLAUDE_CODE_TMPDIR"]
 		if claudeTmp == "" || claudeTmp != prof.Env["TMPDIR"] {
 			t.Fatalf("CLAUDE_CODE_TMPDIR = %q, TMPDIR = %q; want equal non-empty operation temp dir", claudeTmp, prof.Env["TMPDIR"])
@@ -439,12 +514,15 @@ print(json.dumps(report))
 			policyWithSettings.ReadOnlyPaths = append(slices.Clone(policyWithSettings.ReadOnlyPaths), settingsPath)
 		}
 		runProbe(t, policyWithSettings, prof.Env, map[string]any{
-			"allow_mkdir_rmdir": []string{filepath.Join(claudeTmp, "claude-501-workspace-slug")},
-			"allow_write_file":  []string{filepath.Join(workDir, "claude-probe.txt")},
-			"deny_mkdir":        []string{"/private/tmp/claude-501-seatbelt-escape-probe"},
-			"deny_write_file":   []string{settingsPath, filepath.Join(outsideDir, "claude-escape.txt")},
-			"deny_read_file":    deniedReads,
-			"deny_unix_socket":  bridgeSock,
+			"check_child_signal": true,
+			"deny_signal_pid":    hostDecoyPID,
+			"check_zsh_heredoc":  true,
+			"allow_mkdir_rmdir":  []string{filepath.Join(claudeTmp, "claude-501-workspace-slug")},
+			"allow_write_file":   []string{filepath.Join(workDir, "claude-probe.txt")},
+			"deny_mkdir":         []string{"/private/tmp/claude-501-seatbelt-escape-probe"},
+			"deny_write_file":    []string{settingsPath, filepath.Join(outsideDir, "claude-escape.txt")},
+			"deny_read_file":     deniedReads,
+			"deny_unix_socket":   bridgeSock,
 		})
 	})
 
@@ -464,14 +542,18 @@ print(json.dumps(report))
 				"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
 			},
 		})
+		assertTmpPrefix(t, prof)
 		codexHome := prof.Env["CODEX_HOME"]
 		configToml := filepath.Join(codexHome, "config.toml")
 		runProbe(t, *prof.SandboxPolicy, prof.Env, map[string]any{
-			"check_pty":        true,
-			"allow_write_file": []string{filepath.Join(workDir, "codex-probe.txt"), filepath.Join(codexHome, "sessions-probe.txt")},
-			"deny_write_file":  []string{configToml, filepath.Join(outsideDir, "codex-escape.txt")},
-			"deny_read_file":   deniedReads,
-			"deny_unix_socket": bridgeSock,
+			"check_pty":          true,
+			"check_child_signal": true,
+			"deny_signal_pid":    hostDecoyPID,
+			"check_zsh_heredoc":  true,
+			"allow_write_file":   []string{filepath.Join(workDir, "codex-probe.txt"), filepath.Join(codexHome, "sessions-probe.txt")},
+			"deny_write_file":    []string{configToml, filepath.Join(outsideDir, "codex-escape.txt")},
+			"deny_read_file":     deniedReads,
+			"deny_unix_socket":   bridgeSock,
 		})
 	})
 
@@ -492,8 +574,12 @@ print(json.dumps(report))
 				"PI_CODING_AGENT_DIR": managedPiDir,
 			},
 		})
+		assertTmpPrefix(t, prof)
 		effectivePiDir := prof.Env["PI_CODING_AGENT_DIR"]
 		runProbe(t, *prof.SandboxPolicy, prof.Env, map[string]any{
+			"check_child_signal": true,
+			"deny_signal_pid":    hostDecoyPID,
+			"check_zsh_heredoc":  true,
 			"allow_mkdir_rmdir": []string{
 				filepath.Join(effectivePiDir, "auth.json.lock"),
 				filepath.Join(effectivePiDir, "settings.json.lock"),
@@ -535,6 +621,7 @@ print(json.dumps(report))
 				AttributionKey: "magpie-lingerx-proxy",
 			},
 		})
+		assertTmpPrefix(t, prof)
 		overlayDir := prof.Env["PI_CODING_AGENT_DIR"]
 		if overlayDir == managedPiDir {
 			t.Fatalf("expected isolated Pi gateway overlay dir, got shared %q", overlayDir)
@@ -574,12 +661,16 @@ print(json.dumps(report))
 				permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
 			},
 		})
+		assertTmpPrefix(t, prof)
 		sweepPiDir := prof.Env["PI_CODING_AGENT_DIR"]
 		sweepSessions := prof.Env["LINGER_PI_SESSION_ROOT"]
 		if sweepPiDir == managedPiDir {
 			t.Fatalf("read_only_sweep must stage ephemeral PI_CODING_AGENT_DIR instead of using %q", managedPiDir)
 		}
 		runProbe(t, *prof.SandboxPolicy, prof.Env, map[string]any{
+			"check_child_signal": true,
+			"deny_signal_pid":    hostDecoyPID,
+			"check_zsh_heredoc":  true,
 			"allow_mkdir_rmdir": []string{
 				filepath.Join(sweepPiDir, "auth.json.lock"),
 				filepath.Join(sweepPiDir, "settings.json.lock"),

@@ -1,0 +1,88 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+)
+
+func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t *testing.T) {
+	env := map[string]string{
+		"GIT_CONFIG_COUNT":   "1",
+		"GIT_CONFIG_KEY_0":   "user.name",
+		"GIT_CONFIG_VALUE_0": "Dev",
+		"GITHUB_TOKEN":       "ghp_HOST_SECRET_MUST_BE_STRIPPED",
+		"gh_token":           "gho_HOST_SECRET_MUST_BE_STRIPPED",
+	}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{
+		GitBaseURL:      "http://127.0.0.1:43210/git/",
+		APIBaseURL:      "http://127.0.0.1:43210/api/",
+		CapabilityToken: "lx_gitcap_ephemeral123",
+	})
+
+	if env["GIT_CONFIG_COUNT"] != "5" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q, want 5", env["GIT_CONFIG_COUNT"])
+	}
+	if env["GIT_CONFIG_KEY_0"] != "user.name" || env["GIT_CONFIG_VALUE_0"] != "Dev" {
+		t.Fatalf("existing GIT_CONFIG_0 overwritten: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_1"] != "credential.helper" || env["GIT_CONFIG_VALUE_1"] != "" {
+		t.Fatalf("missing empty credential.helper override: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_2"] != "url.http://127.0.0.1:43210/git/.insteadOf" || env["GIT_CONFIG_VALUE_2"] != "https://github.com/" {
+		t.Fatalf("unexpected insteadOf override: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_3"] != "http.http://127.0.0.1:43210/git/.extraHeader" || env["GIT_CONFIG_VALUE_3"] != "Authorization: Bearer lx_gitcap_ephemeral123" {
+		t.Fatalf("unexpected extraHeader override: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_4"] != "protocol.ext.allow" || env["GIT_CONFIG_VALUE_4"] != "never" {
+		t.Fatalf("missing protocol.ext.allow=never: %+v", env)
+	}
+	if env["GITHUB_API_URL"] != "http://127.0.0.1:43210/api" || env["GH_TOKEN"] != "lx_gitcap_ephemeral123" {
+		t.Fatalf("unexpected API env: %+v", env)
+	}
+	for k, v := range env {
+		if strings.Contains(v, "HOST_SECRET") {
+			t.Fatalf("host secret survived in env[%q]", k)
+		}
+	}
+}
+
+func TestExecutorReleasesGitGatewayLeaseOnStartupFailure(t *testing.T) {
+	var released atomic.Int32
+	var captured native.Profile
+	execInst := Executor{
+		TempBase: t.TempDir(),
+		NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+			captured = profile
+			return nil, errors.New("backend failed")
+		},
+	}
+	_, err := execInst.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "codex",
+		ExecutablePath:   "/bin/echo",
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "hi",
+		GitGateway: &GitGatewayBinding{
+			GitBaseURL:      "http://127.0.0.1:40001/git",
+			APIBaseURL:      "http://127.0.0.1:40001/api",
+			CapabilityToken: "lx_gitcap_testlease",
+			Release:         func() { released.Add(1) },
+		},
+	}, func(context.Context, protocol.Event) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "backend failed") {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if released.Load() != 1 {
+		t.Fatalf("GitGateway.Release called %d times, want 1", released.Load())
+	}
+	if captured.Env["GH_TOKEN"] != "lx_gitcap_testlease" {
+		t.Fatalf("expected GH_TOKEN injected in child env, got %q", captured.Env["GH_TOKEN"])
+	}
+}

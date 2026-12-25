@@ -678,7 +678,8 @@ func modelInvokeEnvironment(source map[string]string, scratch string) map[string
 	for key, value := range source {
 		upper := strings.ToUpper(key)
 		if strings.HasPrefix(upper, "LINGER_") ||
-			strings.HasPrefix(upper, "TEAMHUB_") || strings.HasPrefix(upper, "RUNNER_GATEWAY_") {
+			strings.HasPrefix(upper, "TEAMHUB_") || strings.HasPrefix(upper, "RUNNER_GATEWAY_") ||
+			upper == "TMPPREFIX" || upper == "CLAUDE_CODE_TMPDIR" {
 			continue
 		}
 		environment[key] = value
@@ -686,6 +687,7 @@ func modelInvokeEnvironment(source map[string]string, scratch string) map[string
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR", "CLAUDE_CODE_TMPDIR"} {
 		environment[key] = scratch
 	}
+	environment["TMPPREFIX"] = filepath.Join(scratch, "zsh")
 	return environment
 }
 

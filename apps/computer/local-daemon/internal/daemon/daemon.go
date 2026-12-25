@@ -473,6 +473,9 @@ type Daemon struct {
 	// serviceFeatureRuntimeHealth in its welcome.
 	runtimeHealth   atomic.Bool
 	runtimeCommands atomic.Bool
+	// sandboxPassport holds whether the current Agent Service declared
+	// serviceFeatureSandboxPassport in its welcome.
+	sandboxPassport atomic.Bool
 	// dshRuntime holds whether the current Agent Service declared
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.

@@ -169,3 +169,80 @@ func TestP0PiSandboxPolicyAllowsAgentDirLocksAndReadOnlySweepIsolation(t *testin
 		}
 	})
 }
+
+func TestP0ExecutorAndModelInvokeRouteZshTmpPrefixIntoOperationTemp(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	tempBase := filepath.Join(root, "temp-base")
+	runtimeHomes := filepath.Join(root, "runtime-homes")
+	managedPiDir := filepath.Join(root, "pi-home", ".pi", "agent")
+	for _, dir := range []string{hostHome, workDir, tempBase, runtimeHomes, managedPiDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, providerName := range []string{"antigravity", "claude", "codex", "pi"} {
+		t.Run(providerName, func(t *testing.T) {
+			var captured native.Profile
+			execInst := Executor{
+				TempBase:        tempBase,
+				RuntimeHomeRoot: runtimeHomes,
+				NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+					captured = profile
+					return nil, errors.New("captured")
+				},
+			}
+			env := map[string]string{
+				"HOME":      hostHome,
+				"tmpprefix": "/tmp/stale-zsh",
+			}
+			if providerName == "pi" {
+				env["PI_CODING_AGENT_DIR"] = managedPiDir
+			}
+			_, err := execInst.Start(context.Background(), OperationSpec{
+				OperationKind:    "run.start",
+				Provider:         providerName,
+				ExecutablePath:   "/bin/echo",
+				WorkingDirectory: workDir,
+				Prompt:           "hello",
+				TenantID:         "t1",
+				OwnerActorID:     "u1",
+				AgentID:          "a-" + providerName,
+				ScopeID:          "s-" + providerName,
+				Environment:      env,
+			}, func(context.Context, protocol.Event) error { return nil })
+			if err == nil || !strings.Contains(err.Error(), "captured") {
+				t.Fatalf("Executor.Start(%s) error = %v, want captured sentinel", providerName, err)
+			}
+			opTemp := captured.Env["TMPDIR"]
+			wantPrefix := filepath.Join(opTemp, "zsh")
+			if opTemp == "" || captured.Env["TMPPREFIX"] != wantPrefix {
+				t.Fatalf("%s TMPPREFIX = %q, want %q (TMPDIR=%q)", providerName, captured.Env["TMPPREFIX"], wantPrefix, opTemp)
+			}
+			if _, leaked := captured.Env["tmpprefix"]; leaked {
+				t.Fatalf("%s stale lowercase tmpprefix was not replaced: %+v", providerName, captured.Env)
+			}
+			if captured.SandboxPolicy == nil || !slices.Contains(captured.SandboxPolicy.WritablePaths, filepath.Dir(captured.Env["TMPPREFIX"])) {
+				t.Fatalf("%s SandboxPolicy.WritablePaths missing TMPPREFIX parent %q: %+v", providerName, filepath.Dir(captured.Env["TMPPREFIX"]), captured.SandboxPolicy)
+			}
+		})
+	}
+
+	invokeScratch := filepath.Join(root, "invoke-tmp")
+	invokeEnv := modelInvokeEnvironment(map[string]string{
+		"HOME":               hostHome,
+		"tmpprefix":          "/tmp/stale-zsh",
+		"claude_code_tmpdir": "/tmp/stale-claude",
+	}, invokeScratch)
+	if want := filepath.Join(invokeScratch, "zsh"); invokeEnv["TMPPREFIX"] != want {
+		t.Fatalf("modelInvokeEnvironment TMPPREFIX = %q, want %q", invokeEnv["TMPPREFIX"], want)
+	}
+	if _, leaked := invokeEnv["tmpprefix"]; leaked {
+		t.Fatalf("modelInvokeEnvironment leaked lowercase tmpprefix: %+v", invokeEnv)
+	}
+	if _, leaked := invokeEnv["claude_code_tmpdir"]; leaked {
+		t.Fatalf("modelInvokeEnvironment leaked lowercase claude_code_tmpdir: %+v", invokeEnv)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -33,13 +34,14 @@ const (
 // events. The projection is persisted with a Runtime diagnostic so the status
 // surface can explain what to do next while the original evidence is discarded.
 type RuntimeHealth struct {
-	Overall       string            `json:"overall_state"`
-	Trigger       string            `json:"trigger"`
-	Model         HealthObservation `json:"model"`
-	Communication HealthObservation `json:"communication"`
-	Execution     HealthObservation `json:"execution"`
-	Files         HealthObservation `json:"files"`
-	Permissions   HealthObservation `json:"permissions"`
+	Overall         string            `json:"overall_state"`
+	Trigger         string            `json:"trigger"`
+	Model           HealthObservation `json:"model"`
+	Communication   HealthObservation `json:"communication"`
+	Execution       HealthObservation `json:"execution"`
+	Files           HealthObservation `json:"files"`
+	Permissions     HealthObservation `json:"permissions"`
+	SandboxPassport *sandbox.Passport `json:"sandbox_passport,omitempty"`
 }
 
 // HealthObservation is the sanitized result of one runtime health probe.
@@ -225,13 +227,15 @@ func sanitizedHealthFailureReason(raw string) string {
 // model, opens a TeamHub channel, sends a message, executes a command, or
 // mutates a user workspace.
 func OfflineRuntimeHealth(ctx context.Context, d RuntimeDiagnostic) RuntimeHealth {
+	passport := sandbox.BuildPassport(sandbox.Probe(), nil, false, nil)
 	h := RuntimeHealth{
 		Overall: HealthStateUnknown, Trigger: HealthTriggerAutomatic,
-		Model:         modelAvailabilityProbe(d),
-		Communication: HealthObservation{HealthStateUnknown, "isolated_channel_only", "unknown", "verify_teamhub_channel_readiness"},
-		Execution:     EvaluateAuthorizedExecution(DefaultExecutionCapability, nil),
-		Files:         HealthObservation{HealthStateUnknown, "no_scratch_result", "unknown", "retry_file_boundary_probe"},
-		Permissions:   HealthObservation{HealthStateUnknown, "no_isolation_result", "unknown", "verify_permission_isolation"},
+		Model:           modelAvailabilityProbe(d),
+		Communication:   HealthObservation{HealthStateUnknown, "isolated_channel_only", "unknown", "verify_teamhub_channel_readiness"},
+		Execution:       EvaluateAuthorizedExecution(DefaultExecutionCapability, nil),
+		Files:           HealthObservation{HealthStateUnknown, "no_scratch_result", "unknown", "retry_file_boundary_probe"},
+		Permissions:     HealthObservation{HealthStateUnknown, "no_isolation_result", "unknown", "verify_permission_isolation"},
+		SandboxPassport: &passport,
 	}
 	if ctx.Err() != nil {
 		return h
@@ -333,4 +337,28 @@ func sanitizeHealthTrigger(raw string) string {
 	default:
 		return HealthTriggerAutomatic
 	}
+}
+
+// StripSandboxPassport returns a copy of diagnostics without sandbox_passport
+// inside Health for Agent Services that have not advertised sandbox_passport.
+func StripSandboxPassport(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, item := range observations {
+		if item.Health != nil && item.Health.SandboxPassport != nil {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	out := slices.Clone(observations)
+	for i := range out {
+		if out[i].Health != nil && out[i].Health.SandboxPassport != nil {
+			copied := *out[i].Health
+			copied.SandboxPassport = nil
+			out[i].Health = &copied
+		}
+	}
+	return out, true
 }
