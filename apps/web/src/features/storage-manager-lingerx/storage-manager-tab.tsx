@@ -1650,7 +1650,19 @@ export function StorageManagerTab({
           onClearOverride={(id, name) =>
             void handleClearAssistantOverride(id, name)
           }
+          onConfigureDropInbox={
+            resolvedAssistantWorkspacesApi?.configureDropInbox
+              ? (request) =>
+                  resolvedAssistantWorkspacesApi.configureDropInbox!(request)
+              : undefined
+          }
           onDismissMigrationReceipt={() => setMigrationReceipt(null)}
+          onGetDropInbox={
+            resolvedAssistantWorkspacesApi?.getDropInbox
+              ? (request) =>
+                  resolvedAssistantWorkspacesApi.getDropInbox!(request)
+              : undefined
+          }
           onMigrateLegacy={handleMigrateAssistantLegacy}
           onOpenFolder={(target, id, name, migrationId) =>
             void handleOpenAssistantFolder(target, id, name, migrationId)

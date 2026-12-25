@@ -7,7 +7,7 @@ import {
   FolderOpenIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -28,10 +28,16 @@ import {
   resolveAssistantWorkspaceErrorMessage,
   type AllowedAssistantWorkspaceOpenTarget,
   type AssistantWorkspaceMigrationStatus,
+  type DesktopAssistantDropInboxStatus,
+  type DesktopAssistantDropInboxUpdateRequest,
   type DesktopAssistantWorkspaceItem,
   type DesktopAssistantWorkspacesSummary,
 } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
+
+const LazyDropInboxRulesDialog = lazy(
+  () => import("./drop-inbox-rules-dialog"),
+);
 
 export interface AssistantMigrationReceipt {
   readonly agentId: string;
@@ -97,7 +103,13 @@ export interface StorageAssistantFoldersPanelProps {
   readonly migrationReceipt: AssistantMigrationReceipt | null;
   readonly mode: "simple" | "expert";
   readonly onClearOverride: (agentId: string, displayName: string) => void;
+  readonly onConfigureDropInbox?: (
+    request: DesktopAssistantDropInboxUpdateRequest,
+  ) => Promise<DesktopAssistantDropInboxStatus>;
   readonly onDismissMigrationReceipt: () => void;
+  readonly onGetDropInbox?: (request: {
+    readonly agentId: string;
+  }) => Promise<DesktopAssistantDropInboxStatus>;
   readonly onMigrateLegacy: (
     payload: AssistantMigrationConfirmPayload,
   ) => Promise<void>;
@@ -163,7 +175,9 @@ export function StorageAssistantFoldersPanel({
   migrationReceipt,
   mode,
   onClearOverride,
+  onConfigureDropInbox,
   onDismissMigrationReceipt,
+  onGetDropInbox,
   onMigrateLegacy,
   onOpenFolder,
   onPickDefaultRoot,
@@ -180,12 +194,19 @@ export function StorageAssistantFoldersPanel({
   const [frozenMigrate, setFrozenMigrate] =
     useState<FrozenMigrationTarget | null>(null);
   const [migratingInDialog, setMigratingInDialog] = useState(false);
+  const [dropRulesTarget, setDropRulesTarget] = useState<{
+    readonly row: MergedAssistantRow;
+    readonly tenantId: string;
+  } | null>(null);
 
   // Close any open migration confirmation dialog immediately if tenant changes.
   useEffect(() => {
     setFrozenMigrate(null);
     setMigratingInDialog(false);
   }, [tenantId]);
+
+  const activeDropRulesTarget =
+    dropRulesTarget?.tenantId === tenantId ? dropRulesTarget.row : null;
 
   const mergedRows = useMemo<readonly MergedAssistantRow[]>(() => {
     const byManagementId = new Map<string, DesktopAssistantWorkspaceItem>();
@@ -869,6 +890,19 @@ export function StorageAssistantFoldersPanel({
                         {t(m.assistantOpenFolderAction)}
                       </Button>
                       <Button
+                        data-testid={`assistant-inbox-rules-btn-${row.agentId}`}
+                        disabled={
+                          busyActionKey !== null ||
+                          row.allocationUnavailable ||
+                          daemonOffline
+                        }
+                        onClick={() => setDropRulesTarget({ row, tenantId })}
+                        size="compact"
+                        type="button"
+                      >
+                        {t(m.dropInboxRulesAction)}
+                      </Button>
+                      <Button
                         disabled={busyActionKey !== null}
                         loading={
                           busyActionKey === `override:pick:${row.agentId}`
@@ -1009,6 +1043,29 @@ export function StorageAssistantFoldersPanel({
             </div>
           </div>
         </ModalDialog>
+      ) : null}
+
+      {/* Living Drop-Folder _RULES.md Editor Modal (reuses #2000 MarkdownPreviewEditor) */}
+      {activeDropRulesTarget ? (
+        <Suspense fallback={null}>
+          <LazyDropInboxRulesDialog
+            agentId={activeDropRulesTarget.agentId}
+            displayName={activeDropRulesTarget.displayName}
+            effectivePath={activeDropRulesTarget.effectivePath}
+            key={activeDropRulesTarget.agentId}
+            mode={mode}
+            onClose={() => setDropRulesTarget(null)}
+            onConfigureDropInbox={onConfigureDropInbox}
+            onGetDropInbox={onGetDropInbox}
+            onOpenFolder={() =>
+              onOpenFolder(
+                "assistant_current",
+                activeDropRulesTarget.agentId,
+                activeDropRulesTarget.displayName,
+              )
+            }
+          />
+        </Suspense>
       ) : null}
     </div>
   );

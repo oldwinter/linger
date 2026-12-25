@@ -297,6 +297,27 @@
     "assistantDialogSectionLabel": "文件位置",
     "assistantDialogSectionNote": "仅对新对话与新任务生效，不会中断正在运行的助手。",
     "assistantDialogDefaultLocation": "默认位置",
-    "assistantDialogCustomLocation": "自定义位置"
+    "assistantDialogCustomLocation": "自定义位置",
+
+    "dropInboxRulesAction": "收件箱规则",
+    "dropInboxDialogTitle": "收件箱规则 · {name}",
+    "dropInboxStatusWatching": "正在监听 Inbox/",
+    "dropInboxStatusPaused": "规则已启用（监听暂停）",
+    "dropInboxStatusOff": "未开启（默认关闭）",
+    "dropInboxCounters": "已处理 {processed} · 已跳过 {rejected}",
+    "dropInboxEnableAction": "开启活体收件箱",
+    "dropInboxDisableAction": "暂停监听",
+    "dropInboxPathLabel": "拖拽投喂目录（Inbox）",
+    "dropInboxOutboxPathLabel": "结果交付目录（Outbox）",
+    "dropInboxSafetyNote": "仅监听 Inbox/（绝不监听 Outbox/）；拖入文件自动标为外部未信任输入，绝不绕过写操作审批。",
+    "dropInboxBridgeUnavailableHint": "当前客户端暂未接入实时收件箱规则同步，可直接打开目录查看或编辑 Inbox/_RULES.md。",
+    "dropInboxLoadError": "未能读取收件箱规则，请稍后重试。",
+    "dropInboxSaveError": "未能保存收件箱规则，请稍后重试。",
+    "dropInboxFrontmatterError": "_RULES.md 顶部的 YAML 属性块未闭合，请确认以 --- 开头并结束。",
+    "dropInboxRulesTooLargeError": "_RULES.md 超过 128 KiB 大小上限。",
+    "dropInboxEnabledToast": "已为 {name} 开启活体收件箱。",
+    "dropInboxPausedToast": "已暂停 {name} 的活体收件箱监听。",
+    "dropInboxSavedToast": "已保存收件箱规则到 _RULES.md。",
+    "dropInboxEditorAria": "编辑 {name} 的 Inbox/_RULES.md"
   }
 }
