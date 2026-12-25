@@ -633,18 +633,19 @@ type RuntimeHomePruneReport struct {
 type runtimeHomeCandidate struct {
 	name     string
 	path     string
+	dirInfo  fs.FileInfo
 	lastUsed time.Time
 	bytes    int64
 	active   bool
 }
 
 // InspectRuntimeHomes measures directory counts, active locks, and byte totals
-// under root without removing any directory.
+// under root without removing or trimming any files.
 func InspectRuntimeHomes(root string, providers ...string) (RuntimeHomePruneReport, error) {
-	return PruneRuntimeHomes(root, RuntimeHomePruneOptions{
+	return pruneRuntimeHomes(root, RuntimeHomePruneOptions{
 		Providers: providers,
 		DryRun:    true,
-	}, nil)
+	}, nil, true)
 }
 
 // PruneRuntimeHomes inspects and evicts unlocked, least-recently-used isolated
@@ -652,6 +653,10 @@ func InspectRuntimeHomes(root string, providers ...string) (RuntimeHomePruneRepo
 // Currently active homes (tracked in-process or holding `.runtime_lock`) are
 // never removed, symlinks are never followed, and non-hex entries are ignored.
 func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.Logger) (RuntimeHomePruneReport, error) {
+	return pruneRuntimeHomes(root, opts, logger, false)
+}
+
+func pruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.Logger, inspectOnly bool) (RuntimeHomePruneReport, error) {
 	if !filepath.IsAbs(root) {
 		return RuntimeHomePruneReport{}, errors.New("Runtime home root must be absolute")
 	}
@@ -680,7 +685,7 @@ func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 
 	for _, provider := range providers {
 		providerRoot := filepath.Join(cleanRoot, provider)
-		stats := pruneProviderRuntimeHomes(provider, providerRoot, opts, now, logger)
+		stats := pruneProviderRuntimeHomes(provider, providerRoot, opts, now, logger, inspectOnly)
 		report.Providers = append(report.Providers, stats)
 		report.TotalBeforeDirs += stats.BeforeDirs
 		report.TotalBeforeBytes += stats.BeforeBytes
@@ -775,25 +780,11 @@ func isRuntimeHomeDigestName(name string) bool {
 }
 
 func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
-	latest := dirInfo.ModTime()
-	for _, rel := range []string{
-		runtimeHomeLockFile,
-		runtimeHomeResidentLockFile,
-		runtimeHomeDiagnosticsLogFile,
-		antigravityACPLogFile,
-		"sessions",
-		filepath.Join("gemini", "antigravity-cli", antigravityOAuthTokenFile),
-		filepath.Join("gemini", "antigravity-cli", antigravityUnifiedOAuthTokenFile),
-		filepath.Join("gemini", "antigravity-cli", antigravityUnifiedOAuthSessionFile),
-		filepath.Join("gemini", "antigravity-cli", antigravityAuthSourceFile),
-		filepath.Join("gemini", "antigravity-cli", "conversations"),
-		filepath.Join("gemini", "antigravity-cli", antigravityBrainDirName),
-	} {
-		if info, err := os.Lstat(filepath.Join(homePath, rel)); err == nil && info.ModTime().After(latest) {
-			latest = info.ModTime()
-		}
+	scan, err := scanRuntimeHome(homePath)
+	if err != nil {
+		return dirInfo.ModTime()
 	}
-	return latest
+	return scan.lastUsed
 }
 
 // isLockFileHeld probes whether lockPath exists and is currently locked
@@ -905,6 +896,7 @@ func pruneProviderRuntimeHomes(
 	opts RuntimeHomePruneOptions,
 	now time.Time,
 	logger *slog.Logger,
+	inspectOnly bool,
 ) ProviderRuntimeHomeStats {
 	stats := ProviderRuntimeHomeStats{Provider: provider}
 	info, err := os.Lstat(providerRoot)
@@ -931,15 +923,16 @@ func pruneProviderRuntimeHomes(
 			continue
 		}
 		homePath := filepath.Join(providerRoot, entry.Name())
-		dirInfo, statErr := os.Lstat(homePath)
-		if statErr != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		scan, scanErr := scanRuntimeHome(homePath)
+		if scanErr != nil {
 			continue
 		}
 		candidate := runtimeHomeCandidate{
 			name:     entry.Name(),
 			path:     homePath,
-			lastUsed: runtimeHomeLastUsed(homePath, dirInfo),
-			bytes:    regularFileBytes(homePath),
+			dirInfo:  scan.dirInfo,
+			lastUsed: scan.lastUsed,
+			bytes:    scan.bytes,
 			active:   isRuntimeHomeActive(homePath),
 		}
 		stats.BeforeDirs++
@@ -964,56 +957,88 @@ func pruneProviderRuntimeHomes(
 	stats.AfterDirs = stats.BeforeDirs
 	stats.AfterBytes = stats.BeforeBytes
 
+	if inspectOnly {
+		return stats
+	}
+
 	// Phase 1: trim strictly allowlisted disposable bloat (Codex tracing log
 	// SQLite DBs, Antigravity per-conversation scratch dirs, oversized/stale
-	// logs, and DSH crash-leftover overlay patches) inside unlocked, non-expired
-	// idle homes BEFORE evaluating byte budgets so healthy resumable sessions
-	// are not prematurely evicted by disposable scratch or diagnostic files.
+	// logs, and DSH crash-leftover overlay patches) inside unlocked idle homes
+	// that are not guaranteed to be evicted by age alone (including expired
+	// homes retained via MinKeepPerProvider) BEFORE evaluating byte budgets so
+	// healthy resumable sessions are not prematurely evicted by disposable bloat.
 	stillIdle := make([]runtimeHomeCandidate, 0, len(idle))
-	for _, c := range idle {
+	var protectedRefreshed []runtimeHomeCandidate
+	initialActiveCount := len(active)
+	for idx, c := range idle {
 		age := now.Sub(c.lastUsed)
 		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
-		if !idleExpired && shouldInspectIdleHomeForTrim(provider, age, opts) {
-			var (
-				trimmed   int64
-				activeNow bool
-				trimErr   error
-			)
-			if opts.DryRun {
-				trimmed = measureIdleRuntimeHomeBloat(provider, c.path, age, opts)
-			} else {
-				trimmed, activeNow, trimErr = trimIdleRuntimeHome(provider, c.path, age, c.lastUsed, opts)
-			}
-			if activeNow {
-				stats.ActiveDirs++
-				active = append(active, c)
-				continue
-			}
-			if trimErr != nil && logger != nil {
-				logger.Warn("runtime_homes.trim_failed", "provider", provider, "path", c.path, "error", trimErr)
-			}
-			if trimmed > 0 {
-				if trimmed >= c.bytes {
-					c.bytes = 0
+		slot := initialActiveCount + idx
+		minKeepProtected := opts.MinKeepPerProvider > 0 && slot < opts.MinKeepPerProvider &&
+			(opts.MaxDirsPerProvider <= 0 || slot < opts.MaxDirsPerProvider)
+		if !idleExpired || minKeepProtected {
+			if plan := buildIdleTrimPlan(provider, age, opts); plan.any() {
+				if opts.DryRun {
+					trimmed, _ := measureIdleRuntimeHomeBloat(provider, c.path, age, opts)
+					if trimmed > 0 {
+						c.bytes -= trimmed
+						stats.TrimmedDirs++
+						stats.TrimmedBytes += trimmed
+						stats.FreedBytes += trimmed
+						stats.AfterBytes -= trimmed
+					}
 				} else {
-					c.bytes -= trimmed
-				}
-				stats.TrimmedDirs++
-				stats.TrimmedBytes += trimmed
-				stats.FreedBytes += trimmed
-				if trimmed >= stats.AfterBytes {
-					stats.AfterBytes = 0
-				} else {
-					stats.AfterBytes -= trimmed
+					res, trimErr := trimIdleRuntimeHome(provider, c.path, c.dirInfo, c.lastUsed, now, opts)
+					if res.active {
+						stats.ActiveDirs++
+						active = append(active, c)
+						continue
+					}
+					if res.refreshed {
+						if !res.freshUsed.IsZero() {
+							c.lastUsed = res.freshUsed
+						}
+						if res.freshBytes > 0 {
+							c.bytes = res.freshBytes
+						}
+						// Do not evict a home that received fresh activity after
+						// the sweep's initial snapshot.
+						protectedRefreshed = append(protectedRefreshed, c)
+						continue
+					}
+					if trimErr != nil && logger != nil {
+						logger.Warn("runtime_homes.trim_failed", "provider", provider, "path", c.path, "error", trimErr)
+					}
+					if res.freedBytes > 0 {
+						if res.freedBytes > c.bytes {
+							// Account only confirmed removals within pre-sweep
+							// bytes when a concurrent un-locked write grew the
+							// home without updating activity markers.
+							c.bytes = 0
+						} else {
+							c.bytes -= res.freedBytes
+						}
+						stats.TrimmedDirs++
+						stats.TrimmedBytes += res.freedBytes
+						stats.FreedBytes += res.freedBytes
+						if res.freedBytes > stats.AfterBytes {
+							stats.AfterBytes = 0
+						} else {
+							stats.AfterBytes -= res.freedBytes
+						}
+					}
 				}
 			}
 		}
 		stillIdle = append(stillIdle, c)
 	}
 
-	keptDirs := len(active)
+	keptDirs := len(active) + len(protectedRefreshed)
 	var keptBytes int64
 	for _, c := range active {
+		keptBytes += c.bytes
+	}
+	for _, c := range protectedRefreshed {
 		keptBytes += c.bytes
 	}
 	var evict []runtimeHomeCandidate
@@ -1055,7 +1080,7 @@ func pruneProviderRuntimeHomes(
 			}
 			continue
 		}
-		removed, activeNow, removeErr := evictRuntimeHomeDir(provider, c.path, opts.BeforeRemove)
+		removed, activeNow, removeErr := evictRuntimeHomeDir(provider, c.path, c.dirInfo, c.lastUsed, opts.BeforeRemove)
 		if activeNow {
 			stats.ActiveDirs++
 			continue
@@ -1081,7 +1106,12 @@ func pruneProviderRuntimeHomes(
 	return stats
 }
 
-func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, homePath string) error) (removed bool, active bool, err error) {
+func evictRuntimeHomeDir(
+	provider, homePath string,
+	sampledDirInfo fs.FileInfo,
+	sampledLastUsed time.Time,
+	beforeRemove func(provider, homePath string) error,
+) (removed bool, active bool, err error) {
 	homePath = filepath.Clean(homePath)
 	done := make(chan struct{})
 	runtimeHomeMu.Lock()
@@ -1102,27 +1132,51 @@ func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, 
 		close(done)
 	}()
 
-	info, statErr := os.Lstat(homePath)
-	if errors.Is(statErr, fs.ErrNotExist) {
-		return false, false, nil
+	locks, activeNow, lockErr := acquireMaintenanceHomeLocks(homePath)
+	if activeNow {
+		return false, true, nil
 	}
-	if statErr != nil {
-		return false, false, statErr
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, false, errors.New("Runtime home path is not a real directory")
-	}
-
-	lock, lockErr := acquireVerifiedHomeLock(homePath, runtimeHomeLockFile)
-	if lockErr != nil {
-		if errors.Is(lockErr, os.ErrExist) {
-			return false, true, nil
-		}
-		if errors.Is(lockErr, fs.ErrNotExist) || errors.Is(lockErr, errStaleRuntimeHomeLock) {
-			return false, false, nil
-		}
+	if lockErr != nil || locks == nil {
 		return false, false, lockErr
 	}
+	abortLocks := true
+	defer func() {
+		if abortLocks {
+			locks.release()
+		}
+	}()
+
+	// Re-verify directory identity and freshness under lock BEFORE removing
+	// the home so any interleaved claim that ran between snapshot/Phase 1 and
+	// Phase 2 aborts eviction cleanly without losing new session state.
+	if sampledDirInfo != nil && !os.SameFile(sampledDirInfo, locks.origHomeInfo) {
+		return false, false, nil
+	}
+	if !sampledLastUsed.IsZero() {
+		freshScan := scanRuntimeHomeInRoot(
+			locks.homeRoot,
+			locks.origHomeModTime,
+			locks.runtimeLock.created,
+			locks.residentLock.created,
+		)
+		if freshScan.lastUsed.After(sampledLastUsed) {
+			return false, false, nil
+		}
+	}
+
+	if beforeRemove != nil {
+		if err := beforeRemove(provider, homePath); err != nil {
+			return false, true, nil
+		}
+	}
+
+	// Eviction is committed; take ownership of lock handles and close homeRoot
+	// so directory rename/delete succeeds on both Unix and Windows.
+	abortLocks = false
+	lock := locks.runtimeLock.file
+	resLock := locks.residentLock.file
+	_ = locks.homeRoot.Close()
+
 	lockReleased := false
 	releaseLock := func() {
 		if !lockReleased {
@@ -1132,16 +1186,6 @@ func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, 
 	}
 	defer releaseLock()
 
-	resLock, resLockErr := acquireVerifiedHomeLock(homePath, runtimeHomeResidentLockFile)
-	if resLockErr != nil {
-		if errors.Is(resLockErr, os.ErrExist) {
-			return false, true, nil
-		}
-		if errors.Is(resLockErr, fs.ErrNotExist) || errors.Is(resLockErr, errStaleRuntimeHomeLock) {
-			return false, false, nil
-		}
-		return false, false, resLockErr
-	}
 	resLockReleased := false
 	releaseResLock := func() {
 		if !resLockReleased {
@@ -1150,12 +1194,6 @@ func evictRuntimeHomeDir(provider, homePath string, beforeRemove func(provider, 
 		}
 	}
 	defer releaseResLock()
-
-	if beforeRemove != nil {
-		if err := beforeRemove(provider, homePath); err != nil {
-			return false, true, nil
-		}
-	}
 
 	if runtime.GOOS != "windows" {
 		// Atomically detach homePath from its live path while holding BOTH
