@@ -30,6 +30,7 @@ export interface ConciseActionChip {
 export interface ConciseReplyStructure {
   readonly condensed: boolean;
   readonly leadMarkdown: string;
+  readonly leadSourceStart?: number;
   readonly detailMarkdown: string;
   readonly detailSectionCount: number;
   readonly detailCharCount: number;
@@ -484,8 +485,10 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
     detailParts.push(block.markdown);
   }
 
+  const lead = leadParts.join("\n\n");
   const leadMarkdown =
-    leadParts.join("\n\n").trim() || (visualCards.length > 0 ? "" : trimmed);
+    (nonVisualBlocks[0]?.kind === "code" ? lead.trimEnd() : lead.trim()) ||
+    (visualCards.length > 0 ? "" : trimmed);
   const detailMarkdown = detailParts.join("\n\n").trim();
 
   if (!detailMarkdown && visualCards.length === 0) {
@@ -503,6 +506,7 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
   return {
     condensed: true,
     leadMarkdown,
+    leadSourceStart: nonVisualBlocks[0]?.sourceStart,
     detailMarkdown,
     detailSectionCount: detailParts.length,
     detailCharCount: detailMarkdown.length,

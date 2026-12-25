@@ -283,6 +283,33 @@ interface MessageRowProps {
   workspaceAgentIds: ReadonlySet<string>;
 }
 
+function MessageQuoteProvider({
+  message,
+  stage,
+  body,
+  sourceStart,
+  children,
+}: {
+  message: TeamHubMessage;
+  stage?: MessageRowProps["onQuoteBlock"];
+  body: string;
+  sourceStart?: number;
+  children: React.ReactNode;
+}) {
+  const value = useMemo(
+    () =>
+      stage && sourceStart !== undefined && canQuoteBlocks(message)
+        ? { message, stage, body, sourceStart }
+        : null,
+    [message, stage, body, sourceStart],
+  );
+  return (
+    <BlockQuoteSource.Provider value={value}>
+      {children}
+    </BlockQuoteSource.Provider>
+  );
+}
+
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const { message } = props;
 
@@ -606,9 +633,9 @@ function ConversationMessageRow({
   const bodyBlocks = useMemo(
     () =>
       openingGreeting === undefined
-        ? messageBodyBlocks(safeSegments)
+        ? messageBodyBlocks(safeSegments, message.raw_message)
         : [{ kind: "text" as const, body: openingGreeting }],
-    [openingGreeting, safeSegments],
+    [openingGreeting, safeSegments, message.raw_message],
   );
   const firstProfileBlock = profileDelivery && bodyBlocks[0];
   const profileParts =
@@ -807,14 +834,11 @@ function ConversationMessageRow({
         key={`text:${index}`}
       >
         {context ? <PointChatContextChip context={context} /> : null}
-        <BlockQuoteSource.Provider
-          value={
-            onQuoteBlock &&
-            canQuoteBlocks(message) &&
-            openingGreeting === undefined
-              ? { message, stage: onQuoteBlock, body: cleanBody }
-              : null
-          }
+        <MessageQuoteProvider
+          stage={onQuoteBlock}
+          message={message}
+          body={cleanBody}
+          sourceStart={block.sourceStart}
         >
           <AdaptiveMessageBody
             authorKind={message.author.kind}
@@ -829,7 +853,7 @@ function ConversationMessageRow({
             onQuickFollowUp={onQuickFollowUp}
             segments={segments}
           />
-        </BlockQuoteSource.Provider>
+        </MessageQuoteProvider>
       </div>
     );
   };

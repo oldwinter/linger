@@ -31,7 +31,6 @@ import ReactMarkdown, {
 import "./message-markdown.css";
 
 import { Icon } from "@/components/ui/icon";
-import { showToast } from "@/components/ui/toast-store";
 import type { RoomBlockQuote } from "../room-drafts";
 import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
@@ -135,6 +134,7 @@ export interface MessageSkillReference {
 }
 
 interface MessageMarkdownProps {
+  streaming?: boolean;
   quoteSourceStart?: number;
   variant?: "activity-thought" | "activity-output";
   readOnlyReferences?: boolean;
@@ -222,6 +222,7 @@ export function MessageMarkdown({
 }
 
 const MemoizedMarkdownContent = memo(function MarkdownContent({
+  streaming,
   quoteSourceStart,
   authorKind,
   body,
@@ -305,12 +306,8 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     documentsByUrl,
     skillsByUrl,
     quote:
-      source && authorKind === "agent"
-        ? {
-            ...source,
-            renderedMarkdown,
-            quoteSourceStart,
-          }
+      source && authorKind === "agent" && !streaming
+        ? mapQuoteLines(source, body, renderedMarkdown, quoteSourceStart)
         : undefined,
   };
 
@@ -379,6 +376,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
 });
 
 interface QuoteSource {
+  sourceStart?: number;
   body: string;
   message: TeamHubMessage;
   stage: (quote: RoomBlockQuote) => void;
@@ -387,7 +385,7 @@ interface QuoteSource {
 export const BlockQuoteSource = createContext<QuoteSource | null>(null);
 
 const MarkdownLinksContext = createContext<{
-  quote?: QuoteSource & { renderedMarkdown: string; quoteSourceStart?: number };
+  quote?: ReturnType<typeof mapQuoteLines>;
   authorKind: "agent" | "human";
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
@@ -459,8 +457,47 @@ const markdownComponents: Components = {
 };
 
 interface QuotePosition {
-  start: { offset?: number; column: number };
-  end: { offset?: number };
+  start: { line: number };
+  end: { line: number };
+}
+
+// Inline tokens, heading spacing and Vault citations change columns but never
+// add lines. Map whole lines to their original offsets before those rewrites.
+// Concise cards normalize CRLF and may start partway through a text run.
+function mapQuoteLines(
+  source: QuoteSource,
+  body: string,
+  rendered: string,
+  relativeStart = 0,
+) {
+  const base = (source.sourceStart ?? 0) + relativeStart;
+  const starts = [base];
+  const lines = body.split(/\r\n?|\n/);
+  const original = source.body.slice(relativeStart);
+  for (const match of original.matchAll(/\r\n?|\n/g)) {
+    if (starts.length === lines.length) break;
+    starts.push(base + match.index + match[0].length);
+  }
+  // Structured segments may retain the trailing newline trimmed for display.
+  const aligned =
+    rendered.trimEnd().split(/\r\n?|\n/).length === lines.length &&
+    source.message.raw_message.startsWith(source.body, source.sourceStart ?? 0);
+  return {
+    stage: source.stage,
+    resolve(position: QuotePosition) {
+      const index = position.start.line - 1;
+      const start = starts[index];
+      if (start === undefined) return;
+      const block = sourceBlock(source.message, start);
+      if (!block) return;
+      const exact =
+        aligned &&
+        position.end.line <= lines.length &&
+        lines.slice(index, position.end.line).join("\n").trimEnd() ===
+          block.markdown.replace(/\r\n?/g, "\n").trimEnd();
+      return { block, exact };
+    },
+  };
 }
 
 function BlockQuoteButton({
@@ -472,23 +509,10 @@ function BlockQuoteButton({
 }) {
   const { quote } = useContext(MarkdownLinksContext);
   const t = useT();
-  if (!quote) return null;
-  const { message, renderedMarkdown, quoteSourceStart } = quote;
-  const offset = position?.start.offset;
-  const end = position?.end.offset;
-  const start = offset === undefined ? -1 : offset - position!.start.column + 1;
-  const block = sourceBlock(message, quoteSourceStart ?? start);
-  const exact =
-    block &&
-    block.kind === kind &&
-    quote.body === message.raw_message.trimEnd() &&
-    start >= 0 &&
-    end !== undefined &&
-    (quoteSourceStart === undefined
-      ? renderedMarkdown === message.raw_message.trimEnd()
-      : start === 0 && end === renderedMarkdown.length) &&
-    renderedMarkdown.slice(start, end).replaceAll("\r\n", "\n") ===
-      block.markdown.replaceAll("\r\n", "\n");
+  if (!quote || !position) return null;
+  const resolved = quote.resolve(position);
+  if (!resolved || resolved.block.kind !== kind) return null;
+  const { block, exact } = resolved;
   const quoteActionLabel = t(
     kind === "table"
       ? chatMessages.quoteTable
@@ -504,11 +528,11 @@ function BlockQuoteButton({
       data-voice-risk="confirm"
       aria-label={quoteActionLabel}
       aria-disabled={!exact}
+      disabled={!exact}
       aria-description={!exact ? quoteDisabledReason : undefined}
       title={exact ? quoteActionLabel : quoteDisabledReason}
       onClick={() => {
         if (exact) quote.stage(block);
-        else showToast({ message: quoteDisabledReason, tone: "danger" });
       }}
     >
       <Icon icon={TextQuoteIcon} size={15} />

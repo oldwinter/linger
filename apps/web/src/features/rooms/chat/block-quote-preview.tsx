@@ -58,7 +58,7 @@ export function BlockQuotePreview({
         aria-label={label}
         className="block w-full resize-none overflow-auto bg-transparent font-mono leading-5 focus-visible:outline-app-focus"
         readOnly
-        rows={Math.min(4, quote.markdown.split("\n").length)}
+        rows={Math.min(4, quote.markdown.split(/\r\n?|\n/).length)}
         value={quote.markdown}
         wrap="off"
       />

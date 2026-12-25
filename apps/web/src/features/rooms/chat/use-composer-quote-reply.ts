@@ -104,6 +104,7 @@ export function useComposerBlockQuote({
 }) {
   const t = useT();
   const [quote, setQuote] = useState(options?.initial);
+  const [jumpFailed, setJumpFailed] = useState(false);
   const current = useRef(quote);
   const { setMessageError } = draft;
 
@@ -115,6 +116,9 @@ export function useComposerBlockQuote({
     return source?.kind === value.kind && source.markdown === value.markdown;
   }
 
+  const sourceUnavailable = Boolean(quote && !available(quote));
+  if (jumpFailed && sourceUnavailable) setJumpFailed(false);
+
   function validate(next: RoomBlockQuote) {
     if (!options || disabled || draft.submitting) {
       setMessageError(t(m.quoteNotReady));
@@ -125,7 +129,8 @@ export function useComposerBlockQuote({
       return false;
     }
     if (!available(next)) {
-      setMessageError(t(m.quoteUnavailable));
+      // A staged quote already owns the reactive source alert in its preview.
+      if (!current.current) setMessageError(t(m.quoteUnavailable));
       return false;
     }
     const refs = draft.currentReferences;
@@ -164,26 +169,35 @@ export function useComposerBlockQuote({
   function change(next?: RoomBlockQuote) {
     current.current = next;
     setQuote(next);
+    setJumpFailed(false);
     options?.onChange(next);
     setMessageError(null);
-    draft.textareaRef.current?.focus({ preventScroll: true });
   }
 
   return {
     bodyWithQuote,
     quote,
-    unavailable: Boolean(quote && !available(quote)),
+    unavailable: sourceUnavailable || jumpFailed,
     validate,
     stage(next: RoomBlockQuote) {
       if (current.current) setMessageError(t(m.quoteConflict));
-      else if (validate(next)) change(next);
+      else if (validate(next)) {
+        change(next);
+        draft.textareaRef.current?.focus({ preventScroll: true });
+      }
     },
     remove() {
+      if (!current.current || disabled || draft.submitting) return;
+      change();
+      draft.textareaRef.current?.focus({ preventScroll: true });
+    },
+    clear() {
       if (current.current) change();
     },
     jump() {
-      if (!quote || !available(quote) || !options?.onJump(quote.messageId))
-        setMessageError(t(m.quoteUnavailable));
+      setJumpFailed(
+        Boolean(quote && available(quote) && !options?.onJump(quote.messageId)),
+      );
     },
   };
 }

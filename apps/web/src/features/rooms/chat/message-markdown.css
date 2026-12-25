@@ -280,13 +280,25 @@
 }
 
 .message-markdown .tiptap-table-scroll-wrapper:has(> .message-quote-block) {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
+  align-items: start;
+}
+
+/* Continue the header through the action gutter outside the scroll viewport.
+   Use the header's own line box and padding so the divider stays aligned. */
+.message-markdown
+  .tiptap-table-scroll-wrapper:has(> .message-quote-block)::after {
+  content: "";
+  grid-area: 1 / 2;
+  height: calc(1lh + 2 * var(--table-header-padding) + 1px);
+  background: var(--app-surface-soft);
+  border-bottom: 1px solid var(--app-border);
 }
 
 .tiptap-table-scroll-wrapper > .message-quote-block {
-  flex: none;
-  order: 1;
+  grid-area: 1 / 2;
+  z-index: 1;
   margin: 6px 4px;
   width: 28px;
   height: 28px;
@@ -539,6 +551,7 @@
 }
 
 .message-markdown .tiptap-table-scroll-wrapper {
+  --table-header-padding: 12px;
   box-sizing: border-box;
   width: min(724px, 100%);
   margin: 16px 0;
@@ -586,10 +599,15 @@
   border-right: none;
 }
 
-.message-markdown .tiptap-table-scroll-viewport th {
-  padding: 12px 20px;
+.message-markdown .tiptap-table-scroll-viewport th,
+.message-markdown
+  .tiptap-table-scroll-wrapper:has(> .message-quote-block)::after {
   font-size: 12px;
   line-height: 1.4;
+}
+
+.message-markdown .tiptap-table-scroll-viewport th {
+  padding: var(--table-header-padding) 20px;
   font-weight: 470;
   color: var(--app-muted);
   background: var(--app-surface-soft);

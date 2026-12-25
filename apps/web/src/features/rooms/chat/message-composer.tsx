@@ -1032,7 +1032,9 @@ function MessageComposerView({
         />
         <BlockQuotePreview
           {...controller.blockQuote}
-          disabled={controller.submitting}
+          disabled={
+            controller.disabled || voiceMode.entered || controller.submitting
+          }
         />
         <AttachmentError
           message={attachmentError ?? failedUploadMessage(selectedFiles, t)}

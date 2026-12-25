@@ -188,7 +188,7 @@ export function useComposerSend({
       });
       // Selected material belongs to the one message it was sent with.
       for (const material of materials) voiceMaterials?.remove(material.id);
-      blockQuote.remove();
+      blockQuote.clear();
       setDocumentContexts([]);
       updateBody("", []);
       setAttachmentError(null);
