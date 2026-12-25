@@ -227,6 +227,7 @@ export default function OrganizerDialog({
                 {t(applying ? m.applying : m.working)}
               </span>
               <Button
+                data-voice-risk="never"
                 onClick={() =>
                   void invoke(
                     view
