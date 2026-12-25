@@ -50,8 +50,8 @@ func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenCl
 				a.writeError(c, http.StatusConflict, "HERDR_CORE_ATTACH_UNAVAILABLE", "Computer is offline or does not support herdr-core attach")
 				return
 			case http.StatusUnauthorized, http.StatusForbidden:
-				if claims.Events {
-					a.writeError(c, http.StatusNotImplemented, "HERDR_CORE_UNSUPPORTED", "Relay does not support terminal events")
+				if claims.Events || claims.Conversation {
+					a.writeError(c, http.StatusNotImplemented, "HERDR_CORE_UNSUPPORTED", "Relay does not support terminal event streaming")
 					return
 				}
 				a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ATTACH_REJECTED", "Upstream relay rejected attach token")
@@ -65,6 +65,10 @@ func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenCl
 
 	if claims.Events {
 		a.forwardHerdrCoreEvents(streamCtx, c, upstreamConn, opts)
+		return
+	}
+	if claims.Conversation {
+		a.forwardHerdrCoreConversationStream(streamCtx, c, upstreamConn, opts)
 		return
 	}
 	upgrader := websocket.Upgrader{

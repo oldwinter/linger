@@ -326,7 +326,7 @@ components:
           items:
             type: string
             maxLength: 128
-          description: Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+          description: Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2).
         login_session:
           $ref: "#/components/schemas/HerdrCoreLoginSession"
         pty_usage:
@@ -724,6 +724,9 @@ components:
         - doc_set
         - answer
         - session_repair
+        - conversation
+        - conversation_subagent
+        - image
         - worktree_create
         - worktree_list
         - worktree_status
@@ -1339,3 +1342,195 @@ components:
           items:
             type: string
             maxLength: 4096
+    HerdrCoreConversationAgentV2:
+      type: string
+      enum: [claude, codex, pi, omp, agy, opencode, grok]
+      x-enum-varnames:
+        - HerdrCoreConversationAgentV2Claude
+        - HerdrCoreConversationAgentV2Codex
+        - HerdrCoreConversationAgentV2Pi
+        - HerdrCoreConversationAgentV2Omp
+        - HerdrCoreConversationAgentV2Agy
+        - HerdrCoreConversationAgentV2Opencode
+        - HerdrCoreConversationAgentV2Grok
+      description: Coding-assistant engine backing a v2 transcript timeline.
+    HerdrCoreConversationItemKind:
+      type: string
+      enum: [user, assistant, thinking, tool, notice, teammate, recap]
+      x-enum-varnames:
+        - HerdrCoreConversationItemKindUser
+        - HerdrCoreConversationItemKindAssistant
+        - HerdrCoreConversationItemKindThinking
+        - HerdrCoreConversationItemKindTool
+        - HerdrCoreConversationItemKindNotice
+        - HerdrCoreConversationItemKindTeammate
+        - HerdrCoreConversationItemKindRecap
+    HerdrCoreConversationImageRef:
+      type: object
+      additionalProperties: false
+      required: [name, url, mime]
+      properties:
+        name:
+          type: string
+          pattern: "^[0-9a-f]{32}\\.(png|jpg|jpeg|webp|gif)$"
+          maxLength: 40
+        url:
+          type: string
+          maxLength: 1024
+        mime:
+          type: string
+          enum: [image/png, image/jpeg, image/webp, image/gif]
+    HerdrCoreConversationToolCall:
+      type: object
+      additionalProperties: false
+      required: [id, name, done]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        name:
+          type: string
+          maxLength: 120
+        summary:
+          type: string
+          maxLength: 500
+        input:
+          type: object
+          additionalProperties: true
+        result:
+          type: string
+        is_error:
+          type: boolean
+        done:
+          type: boolean
+        background:
+          type: boolean
+        diff:
+          type: string
+        subagent_id:
+          type: string
+          maxLength: 128
+    HerdrCoreConversationItem:
+      type: object
+      additionalProperties: false
+      required: [id, kind, text]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/HerdrCoreConversationItemKind"
+        time:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+        queued:
+          type: boolean
+        streaming:
+          type: boolean
+        images:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationImageRef"
+        tool:
+          $ref: "#/components/schemas/HerdrCoreConversationToolCall"
+    HerdrCoreConversationTodo:
+      type: object
+      additionalProperties: false
+      required: [content, status]
+      properties:
+        content:
+          type: string
+          maxLength: 500
+        status:
+          type: string
+          maxLength: 64
+        active_form:
+          type: string
+          maxLength: 500
+    HerdrCoreConversationQueuedMessage:
+      type: object
+      additionalProperties: false
+      required: [id, text]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        text:
+          type: string
+          maxLength: 4000
+    HerdrCoreConversationSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          maxLength: 128
+        effort:
+          type: string
+          maxLength: 64
+        permission_mode:
+          type: string
+          maxLength: 64
+        context_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        git_branch:
+          type: string
+          maxLength: 256
+    HerdrCoreConversationPendingSubagent:
+      type: object
+      additionalProperties: false
+      required: [tool_id, running]
+      properties:
+        tool_id:
+          type: string
+          maxLength: 128
+        role:
+          type: string
+          maxLength: 120
+        running:
+          type: boolean
+    HerdrCoreConversationPageResponse:
+      type: object
+      additionalProperties: false
+      required: [supported, start, end, has_more, items]
+      description: Byte-offset paginated coding-assistant transcript response across all 7 engines.
+      properties:
+        supported:
+          type: boolean
+        agent:
+          $ref: "#/components/schemas/HerdrCoreConversationAgentV2"
+        session_id:
+          type: string
+          maxLength: 128
+        start:
+          type: integer
+          format: int64
+          minimum: 0
+        end:
+          type: integer
+          format: int64
+          minimum: 0
+        has_more:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationItem"
+        todos:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationTodo"
+        queued:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationQueuedMessage"
+        settings:
+          $ref: "#/components/schemas/HerdrCoreConversationSettings"
+        pending_subagents:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationPendingSubagent"

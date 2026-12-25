@@ -250,6 +250,34 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	ctx := request.Context()
+	if strings.HasPrefix(request.URL.Path, "/herdr-core/image/") {
+		if request.Method != http.MethodGet {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		controller, ok := s.controller.(interface {
+			ReadHerdrCoreImage(string) ([]byte, string, error)
+		})
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		name := strings.TrimPrefix(request.URL.Path, "/herdr-core/image/")
+		data, mime, err := controller.ReadHerdrCoreImage(name)
+		if err != nil {
+			writeError(writer, http.StatusNotFound, "not_found", "Image not found")
+			return
+		}
+		writer.Header().Set("Content-Type", mime)
+		writer.Header().Set("X-Content-Type-Options", "nosniff")
+		writer.Header().Set("Cache-Control", "private, max-age=3600")
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write(data)
+		return
+	}
 	switch request.URL.Path {
 	case "/herdr-core/conversation":
 		if request.Method != http.MethodGet {
@@ -273,6 +301,137 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		writeResult(writer, controller.TerminalConversation(ctx, query.Get("address"), created), nil)
+	case "/herdr-core/conversation/v2":
+		if request.Method != http.MethodGet {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		controller, ok := s.controller.(interface {
+			TerminalConversationV2(context.Context, string, *int64, *int64, int) (any, error)
+		})
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		query := request.URL.Query()
+		address := strings.TrimSpace(query.Get("address"))
+		if address == "" {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "address is required")
+			return
+		}
+		before, err := parseOptionalInt64Param(query.Get("before"))
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "before must be a non-negative integer")
+			return
+		}
+		since, err := parseOptionalInt64Param(query.Get("since"))
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "since must be a non-negative integer")
+			return
+		}
+		limit := 60
+		if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+			parsedLimit, parseErr := strconv.Atoi(rawLimit)
+			if parseErr != nil || parsedLimit < 1 || parsedLimit > 200 {
+				writeError(writer, http.StatusBadRequest, "invalid_request", "limit must be between 1 and 200")
+				return
+			}
+			limit = parsedLimit
+		}
+		data, callErr := controller.TerminalConversationV2(ctx, address, before, since, limit)
+		writeResult(writer, data, callErr)
+	case "/herdr-core/conversation/subagent":
+		if request.Method != http.MethodGet {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		controller, ok := s.controller.(interface {
+			TerminalSubagentConversation(context.Context, string, string, *int64, int) (any, error)
+		})
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		query := request.URL.Query()
+		address := strings.TrimSpace(query.Get("address"))
+		toolID := strings.TrimSpace(query.Get("tool_id"))
+		if address == "" || toolID == "" {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "address and tool_id are required")
+			return
+		}
+		before, err := parseOptionalInt64Param(query.Get("before"))
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "before must be a non-negative integer")
+			return
+		}
+		limit := 60
+		if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+			parsedLimit, parseErr := strconv.Atoi(rawLimit)
+			if parseErr != nil || parsedLimit < 1 || parsedLimit > 200 {
+				writeError(writer, http.StatusBadRequest, "invalid_request", "limit must be between 1 and 200")
+				return
+			}
+			limit = parsedLimit
+		}
+		data, callErr := controller.TerminalSubagentConversation(ctx, address, toolID, before, limit)
+		writeResult(writer, data, callErr)
+	case "/herdr-core/conversation/stream":
+		if request.Method != http.MethodGet {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		controller, ok := s.controller.(interface {
+			StreamTerminalConversation(context.Context, string, int64, func(string, any) error) error
+		})
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		query := request.URL.Query()
+		address := strings.TrimSpace(query.Get("address"))
+		if address == "" {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "address is required")
+			return
+		}
+		fromPtr, err := parseOptionalInt64Param(query.Get("from"))
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "from must be a non-negative integer")
+			return
+		}
+		var from int64
+		if fromPtr != nil {
+			from = *fromPtr
+		}
+		flusher, canFlush := writer.(http.Flusher)
+		writer.Header().Set("Content-Type", "text/event-stream")
+		writer.Header().Set("Cache-Control", "no-store, no-transform")
+		writer.Header().Set("X-Accel-Buffering", "no")
+		writer.WriteHeader(http.StatusOK)
+		if canFlush {
+			flusher.Flush()
+		}
+		_ = controller.StreamTerminalConversation(ctx, address, from, func(eventType string, payload any) error {
+			encoded, marshalErr := json.Marshal(payload)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if _, writeErr := writer.Write([]byte("event: " + eventType + "\ndata: " + string(encoded) + "\n\n")); writeErr != nil {
+				return writeErr
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+			return nil
+		})
 	case "/status":
 		if request.Method != http.MethodGet {
 			writeMethod(writer)
@@ -823,6 +982,18 @@ func writeResult(writer http.ResponseWriter, data any, err error) {
 
 func writeError(writer http.ResponseWriter, status int, code, message string) {
 	writeJSON(writer, status, map[string]any{"version": 1, "ok": false, "error": map[string]any{"code": code, "message": message}})
+}
+
+func parseOptionalInt64Param(raw string) (*int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parsed, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || parsed < 0 {
+		return nil, errors.New("must be a non-negative integer")
+	}
+	return &parsed, nil
 }
 
 func writeJSON(writer http.ResponseWriter, status int, value any) {

@@ -1,0 +1,435 @@
+package transcript
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/osprobe"
+)
+
+const (
+	defaultPageLimit = 60
+	maxPageLimit     = 200
+)
+
+// ValidToolIDPattern strictly validates tool_id for subagent drill-down (zero path traversal).
+var ValidToolIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// ErrInvalidToolID is returned when a subagent drill-down tool_id fails validation.
+var ErrInvalidToolID = errors.New("invalid tool_id")
+
+// EngineOptions configures the native Go 7-engine Transcript v2 Engine.
+type EngineOptions struct {
+	HomeDir        string
+	AgyHomeDir     string
+	StateDir       string
+	XDGStateHome   string
+	Now            func() time.Time
+	DirCache       *osprobe.DirCache
+	ScanKeep       *ScanKeep
+	ImageStore     *ImageStore
+	RemoteSource   RemoteMirrorSource
+	OpenFilePaths  func(ctx context.Context, pid int32) ([]string, error)
+	InspectProcess func(ctx context.Context, pid int32) (osprobe.ProcessInfo, error)
+}
+
+// Engine coordinates 7-engine discovery, SHA-256 incremental scanning,
+// byte-offset paging, SSE streaming, remote mirroring, and ImageStore storage.
+type Engine struct {
+	homeDir        string
+	agyHomeDir     string
+	stateDir       string
+	now            func() time.Time
+	dirCache       *osprobe.DirCache
+	scanKeep       *ScanKeep
+	images         *ImageStore
+	launches       *LaunchRegistry
+	claims         *ClaimRegistry
+	remoteMirror   *RemoteMirror
+	openFilePaths  func(ctx context.Context, pid int32) ([]string, error)
+	inspectProcess func(ctx context.Context, pid int32) (osprobe.ProcessInfo, error)
+
+	// Instrumentation counters for tests and diagnostics.
+	totalBytesScanned atomic.Int64
+}
+
+// NewEngine constructs a Transcript v2 Engine with zero-fork OS probing and
+// atomic local state persistence under $XDG_STATE_HOME/linger/herdr-core/.
+func NewEngine(opts EngineOptions) *Engine {
+	home := opts.HomeDir
+	if home == "" {
+		if resolved, err := os.UserHomeDir(); err == nil {
+			home = resolved
+		}
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	stateDir := ResolveStateDir(opts.StateDir, home, opts.XDGStateHome)
+	dirCache := opts.DirCache
+	if dirCache == nil {
+		dirCache = osprobe.NewDirCache(osprobe.DirCacheOptions{Now: nowFn})
+	}
+	scanKeep := opts.ScanKeep
+	if scanKeep == nil {
+		scanKeep = NewScanKeep(ScanKeepOptions{StateDir: stateDir, Now: nowFn})
+	}
+	images := opts.ImageStore
+	if images == nil {
+		images = NewImageStore(ImageStoreOptions{
+			RootDir: filepath.Join(stateDir, "images"),
+			Now:     nowFn,
+		})
+	}
+	openFDs := opts.OpenFilePaths
+	if openFDs == nil {
+		openFDs = osprobe.OpenFilePaths
+	}
+	inspectProc := opts.InspectProcess
+	if inspectProc == nil {
+		inspectProc = osprobe.InspectProcess
+	}
+	var mirror *RemoteMirror
+	if opts.RemoteSource != nil {
+		mirror = NewRemoteMirror(stateDir, opts.RemoteSource, nowFn)
+	}
+	agyHome := opts.AgyHomeDir
+	if agyHome == "" && home != "" {
+		agyHome = filepath.Join(home, ".gemini", "antigravity")
+	}
+	return &Engine{
+		homeDir:        home,
+		agyHomeDir:     agyHome,
+		stateDir:       stateDir,
+		now:            nowFn,
+		dirCache:       dirCache,
+		scanKeep:       scanKeep,
+		images:         images,
+		launches:       NewLaunchRegistry(512),
+		claims:         NewClaimRegistry(512),
+		remoteMirror:   mirror,
+		openFilePaths:  openFDs,
+		inspectProcess: inspectProc,
+	}
+}
+
+// ImageStore returns the content-addressed ImageStore owned by this Engine.
+func (e *Engine) ImageStore() *ImageStore {
+	if e == nil {
+		return nil
+	}
+	return e.images
+}
+
+// ScanKeep returns the incremental checkpoint manager owned by this Engine.
+func (e *Engine) ScanKeep() *ScanKeep {
+	if e == nil {
+		return nil
+	}
+	return e.scanKeep
+}
+
+// TotalBytesScanned reports cumulative payload bytes read during line scanning
+// (used to assert Invariant I4 steady-state incremental reads).
+func (e *Engine) TotalBytesScanned() int64 {
+	if e == nil {
+		return 0
+	}
+	return e.totalBytesScanned.Load()
+}
+
+// RecordLaunch stores launch-time session metadata so engines like pi that
+// rewrite process.title remain reliably bound to their launched session.
+func (e *Engine) RecordLaunch(meta LaunchMetadata) {
+	if e == nil {
+		return
+	}
+	e.launches.Record(meta)
+}
+
+// Prune trims caches to the authoritative set of live terminal addresses.
+func (e *Engine) Prune(liveAddresses map[string]struct{}) {
+	if e == nil {
+		return
+	}
+	e.launches.Prune(liveAddresses)
+	e.claims.Prune(liveAddresses)
+	e.remoteMirror.Prune(liveAddresses)
+}
+
+func (e *Engine) discoverRemoteSession(ctx context.Context, term TerminalContext) (*SessionRef, error) {
+	if e.remoteMirror == nil {
+		return nil, nil
+	}
+	return e.remoteMirror.Sync(ctx, term)
+}
+
+// ReadConversation resolves the terminal's coding-assistant transcript across
+// all 7 engines and returns one byte-offset paginated ConversationPage.
+func (e *Engine) ReadConversation(ctx context.Context, term TerminalContext, opts PageOptions) (ConversationPage, error) {
+	if e == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	ref, err := e.DiscoverSession(ctx, term)
+	if err != nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, err
+	}
+	if ref == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	return e.readSessionRef(ctx, ref, term.Cwd, opts)
+}
+
+// ReadSubagent resolves and paginates a child subagent transcript identified by
+// toolID (strictly validated against ValidToolIDPattern — zero path traversal).
+func (e *Engine) ReadSubagent(ctx context.Context, term TerminalContext, toolID string, opts PageOptions) (ConversationPage, error) {
+	if !ValidToolIDPattern.MatchString(toolID) || strings.Contains(toolID, "..") {
+		return ConversationPage{Supported: false, Items: []Item{}}, ErrInvalidToolID
+	}
+	ref, err := e.DiscoverSession(ctx, term)
+	if err != nil || ref == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, err
+	}
+	parentState, _, err := e.loadParsedState(ctx, ref, term.Cwd, opts.ImageURLBase)
+	if err != nil || parentState == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, err
+	}
+	sa := parentState.subagents[toolID]
+	if sa == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	childPath := sa.TranscriptPath
+	if childPath == "" && ref.Agent == AgentAgy && sa.ConversationID != "" && validLooseSessionID(sa.ConversationID) {
+		childPath = filepath.Join(e.agyHomeDir, "brain", sa.ConversationID, ".system_generated", "logs", "transcript.jsonl")
+	}
+	if childPath == "" && ref.Agent == AgentClaude && ref.FullPath != "" {
+		subDir := filepath.Join(filepath.Dir(ref.FullPath), strings.TrimSuffix(filepath.Base(ref.FullPath), ".jsonl"), "subagents")
+		childPath = filepath.Join(subDir, "agent-"+toolID+".jsonl")
+	}
+	if childPath == "" {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	childRef := &SessionRef{
+		Agent:       ref.Agent,
+		SessionID:   firstNonEmptyStr(sa.ConversationID, toolID),
+		RootDir:     filepath.Dir(childPath),
+		RelPath:     filepath.Base(childPath),
+		FullPath:    childPath,
+		AuxFullPath: siblingAgyFullTranscript(filepath.Dir(childPath), filepath.Base(childPath)),
+	}
+	return e.readSessionRef(ctx, childRef, term.Cwd, opts)
+}
+
+func (e *Engine) readSessionRef(ctx context.Context, ref *SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
+	state, fileEnd, err := e.loadParsedState(ctx, ref, cwd, opts.ImageURLBase)
+	if err != nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, err
+	}
+	if state == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	return buildConversationPage(state, ref, fileEnd, opts), nil
+}
+
+func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imageURLBase string) (*parserState, int64, error) {
+	if ref.IsSQLite {
+		switch ref.Agent {
+		case AgentOpenCode:
+			state, end, err := e.readOpenCodeSQLite(ctx, ref, cwd, imageURLBase)
+			if err != nil {
+				return nil, 0, err
+			}
+			state.resolveSubagentStates()
+			return state, end, nil
+		case AgentGrok:
+			state, end, err := e.readGrokSQLite(ctx, ref, imageURLBase)
+			if err != nil {
+				return nil, 0, err
+			}
+			state.resolveSubagentStates()
+			return state, end, nil
+		}
+	}
+
+	f, info, err := OpenRegularUnderRoot(ref.RootDir, ref.RelPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+
+	plan, err := e.scanKeep.Plan(ref.FullPath, f, info)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	state := newParserState(ref.Agent, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images, imageURLBase)
+	if plan.Unchanged && plan.PriorState != nil {
+		state.seedFromCheckpoint(plan.PriorState)
+		state.resolveSubagentStates()
+		return state, plan.FileSize, nil
+	}
+
+	if !plan.Reset && plan.PriorState != nil && plan.ReadFrom > 0 {
+		state.seedFromCheckpoint(plan.PriorState)
+	}
+	if ref.Agent == AgentAgy && ref.AuxFullPath != "" {
+		state.auxFullLines = loadAgyFullTranscriptLines(ref.AuxFullPath)
+	}
+
+	scannedBytes, scanErr := ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
+		state.feedLine(offset, nextOffset, line)
+		return true
+	})
+	if scannedBytes > 0 {
+		e.totalBytesScanned.Add(scannedBytes)
+	}
+	if scanErr != nil {
+		return nil, 0, scanErr
+	}
+
+	if ref.Agent == AgentAgy && ref.SQLiteMetaPath != "" {
+		e.enrichAgySettingsFromSQLiteProtobuf(ctx, ref.SQLiteMetaPath, state.sessionID, state)
+	}
+	state.resolveSubagentStates()
+
+	var settingsPtr *SessionSettings
+	if state.hasSettings {
+		s := state.settings
+		settingsPtr = &s
+	}
+	e.scanKeep.Save(&FileCheckpoint{
+		Path:          ref.FullPath,
+		Agent:         ref.Agent,
+		SessionID:     state.sessionID,
+		Size:          plan.FileSize,
+		Inode:         plan.Inode,
+		ModTimeNS:     plan.ModTimeNS,
+		HeadSHA256:    plan.HeadSHA256,
+		TailSHA256:    plan.TailSHA256,
+		ParsedOffset:  plan.FileSize,
+		Todos:         state.todos,
+		Queued:        state.queued,
+		Settings:      settingsPtr,
+		Subagents:     state.pendingSubagentsSlice(),
+		HasAskUser:    state.pendingAskID != "",
+		AskUserPrompt: state.pendingAskQ,
+		HasActiveGoal: state.hasActiveGoal,
+		items:         state.items,
+	}, false)
+
+	return state, plan.FileSize, nil
+}
+
+func buildConversationPage(state *parserState, ref *SessionRef, fileEnd int64, opts PageOptions) ConversationPage {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = defaultPageLimit
+	}
+	if limit > maxPageLimit {
+		limit = maxPageLimit
+	}
+
+	all := state.items
+	var sliced []Item
+	hasMore := false
+
+	switch {
+	case opts.Since != nil:
+		since := *opts.Since
+		if since < 0 {
+			since = 0
+		}
+		for _, item := range all {
+			if item.ByteOffset >= since {
+				sliced = append(sliced, item)
+			}
+		}
+		if len(sliced) > limit {
+			sliced = sliced[:limit]
+			hasMore = true
+		}
+	case opts.Before != nil:
+		before := *opts.Before
+		if before < 0 {
+			before = 0
+		}
+		var eligible []Item
+		for _, item := range all {
+			if item.ByteOffset < before {
+				eligible = append(eligible, item)
+			}
+		}
+		if len(eligible) > limit {
+			hasMore = true
+			sliced = eligible[len(eligible)-limit:]
+		} else {
+			sliced = eligible
+		}
+	default:
+		if len(all) > limit {
+			hasMore = true
+			sliced = all[len(all)-limit:]
+		} else {
+			sliced = all
+		}
+	}
+
+	if sliced == nil {
+		sliced = []Item{}
+	} else {
+		cp := make([]Item, len(sliced))
+		copy(cp, sliced)
+		sliced = cp
+	}
+
+	var startOff, endOff int64
+	if len(sliced) > 0 {
+		startOff = sliced[0].ByteOffset
+		endOff = sliced[len(sliced)-1].ByteEnd
+		if opts.Before == nil && opts.Since == nil && fileEnd > endOff {
+			endOff = fileEnd
+		}
+	} else {
+		if opts.Before != nil {
+			startOff = *opts.Before
+			endOff = *opts.Before
+		} else if opts.Since != nil {
+			startOff = min(*opts.Since, fileEnd)
+			endOff = fileEnd
+		} else {
+			startOff = 0
+			endOff = fileEnd
+		}
+	}
+
+	var settingsPtr *SessionSettings
+	if state.hasSettings {
+		s := state.settings
+		settingsPtr = &s
+	}
+
+	return ConversationPage{
+		Supported:         true,
+		Agent:             ref.Agent,
+		SessionID:         firstNonEmptyStr(state.sessionID, ref.SessionID),
+		Start:             startOff,
+		End:               endOff,
+		HasMore:           hasMore,
+		Items:             sliced,
+		Todos:             state.todos,
+		Queued:            state.queued,
+		Settings:          settingsPtr,
+		PendingSubagents:  state.pendingSubagentsSlice(),
+		SourcePath:        ref.FullPath,
+		HasPendingAskUser: state.pendingAskID != "",
+		AskUserQuestion:   state.pendingAskQ,
+		HasActiveGoal:     state.hasActiveGoal,
+	}
+}

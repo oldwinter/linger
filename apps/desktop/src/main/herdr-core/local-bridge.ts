@@ -28,6 +28,16 @@ import {
   terminalSendConflict,
 } from "./conversation.js";
 import {
+  FEATURE_HERDR_CORE_CONVERSATION_V2,
+  VALID_IMAGE_NAME_RE,
+  VALID_TOOL_ID_RE,
+  fetchConversationV2FromDaemon,
+  fetchSubagentConversationV2FromDaemon,
+  handleConversationStreamSse,
+  readLocalImageStoreFile,
+  resolveHerdrCoreImagesDir,
+} from "./conversation-v2.js";
+import {
   callHerdrCoreRpc,
   FrameKind,
   HerdrCoreFramedSession,
@@ -126,6 +136,8 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly paneHealthOptions?: PaneHealthEvaluatorOptions;
   readonly sessionRepairerDeps?: SessionRepairerDeps;
   readonly ptyUsageDeps?: PtyUsageDeps;
+  readonly imageStoreDir?: string;
+  readonly conversationStreamIntervalMs?: number;
   readonly log?: Logger;
 }
 
@@ -663,6 +675,17 @@ function parsePositiveInt(
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+function parseOptionalNonNegativeInt(
+  value: string | null,
+): number | undefined | null {
+  if (value === null || value.trim() === "") return undefined;
+  const trimmed = value.trim();
+  if (!/^\d{1,15}$/u.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
 }
 
 function parseWorktreeCreateInput(
@@ -1293,6 +1316,169 @@ export class HerdrCoreLocalBridge {
 
     if (subPath === "/worktrees" || subPath.startsWith("/worktrees/")) {
       await this.#dispatchWorktreeHttp(req, res, subPath, query, extraHeaders);
+      return;
+    }
+
+    if (subPath.startsWith("/image/") && method === "GET") {
+      const rawName = subPath.slice("/image/".length);
+      let decodedName: string;
+      try {
+        decodedName = decodeURIComponent(rawName);
+      } catch {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Invalid image name.",
+          extraHeaders,
+        );
+        return;
+      }
+      if (!VALID_IMAGE_NAME_RE.test(decodedName)) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Invalid image name.",
+          extraHeaders,
+        );
+        return;
+      }
+      const imagesDir = resolveHerdrCoreImagesDir(this.#options.imageStoreDir);
+      const imageResult = await readLocalImageStoreFile(decodedName, imagesDir);
+      if (!imageResult.ok) {
+        writeError(
+          res,
+          imageResult.status,
+          imageResult.code,
+          imageResult.message,
+          extraHeaders,
+        );
+        return;
+      }
+      res.writeHead(200, {
+        ...extraHeaders,
+        "content-type": imageResult.mime,
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=3600",
+        "referrer-policy": "no-referrer",
+        "content-length": imageResult.data.byteLength,
+      });
+      res.end(imageResult.data);
+      return;
+    }
+
+    if (subPath === "/terminal/conversation" && method === "GET") {
+      const address = validateIdentifier(query.get("address"));
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Missing or invalid query parameter: address.",
+          extraHeaders,
+        );
+        return;
+      }
+      const before = parseOptionalNonNegativeInt(query.get("before"));
+      const since = parseOptionalNonNegativeInt(query.get("since"));
+      const limit = parsePositiveInt(query.get("limit"), 60, 1, 200);
+      if (before === null || since === null) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "before and since must be non-negative integers.",
+          extraHeaders,
+        );
+        return;
+      }
+      const page = await fetchConversationV2FromDaemon(
+        {
+          address,
+          ...(before !== undefined ? { before } : {}),
+          ...(since !== undefined ? { since } : {}),
+          limit,
+        },
+        this.#options.requestDaemon,
+      );
+      writeJson(res, 200, page, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/terminal/conversation/subagent" && method === "GET") {
+      const address = validateIdentifier(query.get("address"));
+      const toolId = query.get("tool_id")?.trim() ?? "";
+      if (!address || !VALID_TOOL_ID_RE.test(toolId) || toolId.includes("..")) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Valid address and tool_id query parameters are required.",
+          extraHeaders,
+        );
+        return;
+      }
+      const before = parseOptionalNonNegativeInt(query.get("before"));
+      const limit = parsePositiveInt(query.get("limit"), 60, 1, 200);
+      if (before === null) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "before must be a non-negative integer.",
+          extraHeaders,
+        );
+        return;
+      }
+      const page = await fetchSubagentConversationV2FromDaemon(
+        {
+          address,
+          toolId,
+          ...(before !== undefined ? { before } : {}),
+          limit,
+        },
+        this.#options.requestDaemon,
+      );
+      writeJson(res, 200, page, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/terminal/conversation/stream" && method === "GET") {
+      const address = validateIdentifier(query.get("address"));
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Missing or invalid query parameter: address.",
+          extraHeaders,
+        );
+        return;
+      }
+      const fromOffset = parseOptionalNonNegativeInt(query.get("from"));
+      if (fromOffset === null) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "from must be a non-negative integer.",
+          extraHeaders,
+        );
+        return;
+      }
+      await handleConversationStreamSse({
+        req,
+        res,
+        address,
+        fromOffset: fromOffset ?? 0,
+        extraHeaders,
+        sseStreams: this.#activeSseStreams,
+        requestDaemon: this.#options.requestDaemon,
+        ...(this.#options.conversationStreamIntervalMs !== undefined
+          ? { pollIntervalMs: this.#options.conversationStreamIntervalMs }
+          : {}),
+      });
       return;
     }
 
@@ -2623,6 +2809,7 @@ export class HerdrCoreLocalBridge {
       "herdr_core_v1",
       "herdr_core_viewer_v1",
       FEATURE_HERDR_CORE_PANE_HEALTH_V1,
+      FEATURE_HERDR_CORE_CONVERSATION_V2,
     ] as const;
     const ptyUsage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
       () => null,

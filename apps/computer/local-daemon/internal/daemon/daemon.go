@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/lifecycle"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
@@ -118,6 +119,8 @@ type Options struct {
 	HerdrCoreSessionRepairer *herdrcore.SessionRepairer
 	// HerdrCorePaneHealth overrides the dual-channel pane health evaluator.
 	HerdrCorePaneHealth *herdrcore.PaneHealthEvaluator
+	// HerdrCoreTranscript overrides the native Go 7-engine transcript v2 engine.
+	HerdrCoreTranscript *transcript.Engine
 	// HerdrCorePTYUsage overrides host PTY telemetry sampling in tests.
 	HerdrCorePTYUsage func() (*lifecycle.PTYUsage, error)
 	// HerdrCoreStream overrides the outbound PTY attach WebSocket target; when
@@ -288,6 +291,7 @@ type Daemon struct {
 	herdrCoreDiscover     func() (HerdrCoreClient, bool)
 	herdrCoreRepairer     *herdrcore.SessionRepairer
 	herdrCorePaneHealth   *herdrcore.PaneHealthEvaluator
+	herdrCoreTranscript   *transcript.Engine
 	herdrCorePTYUsage     func() (*lifecycle.PTYUsage, error)
 	herdrCoreStreamTarget HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
@@ -872,6 +876,7 @@ func New(options Options) (*Daemon, error) {
 		herdrCoreDiscover:              options.HerdrCoreDiscover,
 		herdrCoreRepairer:              options.HerdrCoreSessionRepairer,
 		herdrCorePaneHealth:            options.HerdrCorePaneHealth,
+		herdrCoreTranscript:            options.HerdrCoreTranscript,
 		herdrCorePTYUsage:              options.HerdrCorePTYUsage,
 		herdrCoreStreamTarget:          resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
 		gatewayOrigin:                  gatewayHTTPOrigin(options.ControlPlane),
