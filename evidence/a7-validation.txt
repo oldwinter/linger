@@ -74,3 +74,8 @@ No kernel assertions.
 
 ## final rebased feature HEAD
 f30c1dde51b76d0c3df8c8500e15db5c9469656d
+
+## review-gap fix HEAD
+f68c2a0b14a9f6ce21f502f7e067831caaf624d4
+## Desktop tests
+51 passed
