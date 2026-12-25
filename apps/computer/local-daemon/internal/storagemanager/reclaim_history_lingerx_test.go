@@ -824,7 +824,8 @@ func TestProbeNoUpstreamBranchFailsClosed(t *testing.T) {
 	}
 
 	// 1. Local-only repo with multiple local branches and NO remote MUST fail closed.
-	localRepo := filepath.Join(t.TempDir(), "wt_local_only")
+	localStateDir := t.TempDir()
+	localRepo := filepath.Join(localStateDir, "wt_local_only")
 	if err := os.MkdirAll(localRepo, 0o700); err != nil {
 		t.Fatalf("mkdir localRepo: %v", err)
 	}
@@ -837,20 +838,21 @@ func TestProbeNoUpstreamBranchFailsClosed(t *testing.T) {
 	runTestGit(t, localRepo, "checkout", "-b", "feature")
 	runTestGit(t, localRepo, "branch", "main2")
 
-	verdict := verifyCleanGitWorktree(context.Background(), localRepo)
+	verdict := verifyCleanGitWorktree(context.Background(), localRepo, localStateDir)
 	if verdict.Clean {
 		t.Fatalf("local-only repo without remote/upstream MUST fail closed, got %+v", verdict)
 	}
 
 	// 2. Repo with remote bare origin: synced branch & detached HEAD on origin/main are clean; 1 unpushed commit fails closed.
-	_, cloneDir := createSeededGitWorktrees(t, t.TempDir())
+	remoteStateDir := t.TempDir()
+	_, cloneDir := createSeededGitWorktrees(t, remoteStateDir)
 	syncedWT := cloneDir("wt_synced")
-	if v := verifyCleanGitWorktree(context.Background(), syncedWT); !v.Clean {
+	if v := verifyCleanGitWorktree(context.Background(), syncedWT, remoteStateDir); !v.Clean {
 		t.Fatalf("synced remote branch should be clean, got %+v", v)
 	}
 	detachedSynced := cloneDir("wt_detached_synced")
 	runTestGit(t, detachedSynced, "checkout", "--detach", "HEAD")
-	if v := verifyCleanGitWorktree(context.Background(), detachedSynced); !v.Clean {
+	if v := verifyCleanGitWorktree(context.Background(), detachedSynced, remoteStateDir); !v.Clean {
 		t.Fatalf("detached HEAD reachable from origin/main should be clean, got %+v", v)
 	}
 	aheadWT := cloneDir("wt_ahead_1")
@@ -859,7 +861,7 @@ func TestProbeNoUpstreamBranchFailsClosed(t *testing.T) {
 	}
 	runTestGit(t, aheadWT, "add", "ahead.txt")
 	runTestGit(t, aheadWT, "commit", "-m", "unpushed ahead commit")
-	if v := verifyCleanGitWorktree(context.Background(), aheadWT); v.Clean {
+	if v := verifyCleanGitWorktree(context.Background(), aheadWT, remoteStateDir); v.Clean {
 		t.Fatalf("unpushed ahead commit MUST fail closed, got %+v", v)
 	}
 }
@@ -1082,5 +1084,234 @@ func TestProbeExplicitZeroIdleDaysRejected(t *testing.T) {
 	handler.ServeHTTP(recOmittedPreview, httptest.NewRequest(http.MethodGet, "/v1/storage/history-reclaim/preview", nil))
 	if recOmittedPreview.Code != http.StatusOK {
 		t.Fatalf("GET preview omitted idle_days -> status=%d body=%s", recOmittedPreview.Code, recOmittedPreview.Body.String())
+	}
+}
+
+func TestProbeLegacyRegularFileNotSkippedByLockCheck(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	// Seed migrated metadata for the SelectedItemIDs subcase.
+	persisted := persistedAssistantWorkspaces{
+		Version: 1,
+		Assistants: map[string]persistedAssistantEntry{
+			"agent-mig-file": {
+				FolderName:       "MigratedFile",
+				LastMigratedAtMs: now.Add(-48 * time.Hour).UnixMilli(),
+			},
+		},
+	}
+	encoded, _ := json.Marshal(persisted)
+	if err := privatefs.WriteFile(filepath.Join(stateDir, assistantWorkspacesStateFile), encoded, false); err != nil {
+		t.Fatalf("write assistant state: %v", err)
+	}
+
+	// Subcase A: unmigrated legacy view with a direct regular file under playground/ + sibling .previous-context/.
+	hashUnmig := "hash_legacy_regfile_unmig"
+	unmigView := filepath.Join(stateDir, "context-views", hashUnmig)
+	unmigPG := filepath.Join(unmigView, "workspace", "playground")
+	if err := os.MkdirAll(filepath.Join(unmigPG, ".previous-context"), 0o700); err != nil {
+		t.Fatalf("mkdir unmig playground: %v", err)
+	}
+	deliverablePath := filepath.Join(unmigPG, "deliverable.md")
+	if err := os.WriteFile(deliverablePath, bytes.Repeat([]byte("d"), 2048), 0o600); err != nil {
+		t.Fatalf("write deliverable.md: %v", err)
+	}
+	prevUnmigFile := filepath.Join(unmigPG, ".previous-context", "old.md")
+	if err := os.WriteFile(prevUnmigFile, []byte("keep-previous\n"), 0o600); err != nil {
+		t.Fatalf("write .previous-context/old.md: %v", err)
+	}
+	setTreeModTime(t, unmigView, oldTime)
+
+	// Subcase B: migrated legacy view with a direct regular file under playground/ selected via SelectedItemIDs.
+	hashMig := "hash_legacy_regfile_mig"
+	migView := filepath.Join(stateDir, "context-views", hashMig)
+	migPG := filepath.Join(migView, "workspace", "playground")
+	if err := os.MkdirAll(filepath.Join(migPG, ".previous-context"), 0o700); err != nil {
+		t.Fatalf("mkdir mig playground: %v", err)
+	}
+	reportPath := filepath.Join(migPG, "report.md")
+	if err := os.WriteFile(reportPath, bytes.Repeat([]byte("r"), 2048), 0o600); err != nil {
+		t.Fatalf("write report.md: %v", err)
+	}
+	prevMigFile := filepath.Join(migPG, ".previous-context", "keep.md")
+	if err := os.WriteFile(prevMigFile, []byte("keep-mig-previous\n"), 0o600); err != nil {
+		t.Fatalf("write .previous-context/keep.md: %v", err)
+	}
+	setTreeModTime(t, migView, oldTime)
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		Now:            func() time.Time { return now },
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{
+				{
+					ExecutionContextKey:  "ctx-mig-file",
+					AgentID:              "agent-mig-file",
+					WorkspacePath:        filepath.Join(migView, "workspace"),
+					VisibleWorkspacePath: "",
+				},
+			}, nil
+		},
+	})
+
+	// ExplicitItemIDs for unmigrated view + SelectedItemIDs for migrated view.
+	res, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+		Categories:      []CleanupCategory{CategoryContextViewsReclaimable},
+		IdleDays:        14,
+		Mode:            HistoryReclaimModeTrash,
+		SelectedItemIDs: []string{"cv_legacy:" + hashMig},
+		ExplicitItemIDs: []string{"cv_legacy:" + hashUnmig},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHistoryReclaim: %v", err)
+	}
+	if res.TrashedItems+res.QuarantinedItems < 2 {
+		t.Fatalf("expected both legacy regular files reclaimed, got %+v", res)
+	}
+	if res.SkippedActiveItems != 0 {
+		t.Fatalf("regular files under playground/ MUST NOT be skipped by ENOTDIR lock probe, got %+v", res)
+	}
+	for _, moved := range []string{deliverablePath, reportPath} {
+		if _, statErr := os.Lstat(moved); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s moved out of playground/, err=%v", moved, statErr)
+		}
+	}
+	for _, kept := range []string{prevUnmigFile, prevMigFile} {
+		if _, statErr := os.Lstat(kept); statErr != nil {
+			t.Fatalf("sibling .previous-context file %s MUST remain untouched: %v", kept, statErr)
+		}
+	}
+
+	// Confirm deliverable.md actually exists recoverably in Trash or soft quarantine.
+	foundDeliverable := false
+	for _, root := range []string{
+		filepath.Join(homeDir, ".Trash"),
+		filepath.Join(homeDir, ".local", "share", "Trash", "files"),
+		filepath.Join(stateDir, storageQuarantineDirName),
+	} {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && strings.Contains(d.Name(), "deliverable.md") {
+				foundDeliverable = true
+			}
+			return nil
+		})
+	}
+	if !foundDeliverable {
+		t.Fatalf("expected deliverable.md to be recoverable in Trash or storage-quarantine")
+	}
+}
+
+func TestProbeGitFileOutsideStateRootFailsClosed(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	externalRoot := t.TempDir()
+
+	// 1. External bare remote + external clone OUTSIDE StateDirectory, with a linked worktree inside StateDirectory.
+	bareRemote := filepath.Join(externalRoot, "origin.git")
+	runTestGit(t, externalRoot, "init", "--bare", bareRemote)
+
+	extClone := filepath.Join(externalRoot, "external-repo")
+	runTestGit(t, externalRoot, "clone", bareRemote, extClone)
+	if err := os.WriteFile(filepath.Join(extClone, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runTestGit(t, extClone, "add", "README.md")
+	runTestGit(t, extClone, "commit", "-m", "initial")
+	runTestGit(t, extClone, "push", "-u", "origin", "HEAD")
+
+	taskExtDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_ext")
+	if err := os.MkdirAll(taskExtDir, 0o700); err != nil {
+		t.Fatalf("mkdir taskExtDir: %v", err)
+	}
+	wtExt := filepath.Join(taskExtDir, "wt_ext")
+	runTestGit(t, extClone, "worktree", "add", "--detach", wtExt, "HEAD")
+	setTreeModTime(t, taskExtDir, oldTime)
+
+	verdictExt := verifyCleanGitWorktree(context.Background(), wtExt, stateDir)
+	if verdictExt.Clean {
+		t.Fatalf("linked worktree pointing outside StateDirectory MUST fail closed, got %+v", verdictExt)
+	}
+	if verdictExt.Reason != "gitdir_outside_state_root" {
+		t.Fatalf("expected reason gitdir_outside_state_root, got %+v", verdictExt)
+	}
+
+	// Verify stale-cache cleanup skips wt_ext and counts it as SkippedDirtyWorktrees.
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		Now:            func() time.Time { return now },
+	})
+	execRes, err := svc.ExecuteHistoryReclaim(context.Background(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryTaskWorkspacesStaleCaches},
+		IdleDays:   14,
+		Mode:       HistoryReclaimModeTrash,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHistoryReclaim stale caches: %v", err)
+	}
+	if execRes.SkippedDirtyWorktrees < 1 {
+		t.Fatalf("expected SkippedDirtyWorktrees >= 1 for out-of-state .git pointer, got %+v", execRes)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wtExt, "README.md")); statErr != nil {
+		t.Fatalf("wt_ext MUST survive stale-cache cleanup: %v", statErr)
+	}
+
+	// 2. Legitimate in-state linked worktree (parent repo & .git/worktrees/... inside StateDirectory, synced to remote).
+	inStateRepo := filepath.Join(stateDir, "repos", "instate-repo")
+	if err := os.MkdirAll(filepath.Dir(inStateRepo), 0o700); err != nil {
+		t.Fatalf("mkdir inStateRepo parent: %v", err)
+	}
+	runTestGit(t, filepath.Dir(inStateRepo), "clone", bareRemote, inStateRepo)
+	taskInStateDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_instate")
+	if err := os.MkdirAll(taskInStateDir, 0o700); err != nil {
+		t.Fatalf("mkdir taskInStateDir: %v", err)
+	}
+	wtInState := filepath.Join(taskInStateDir, "wt_instate")
+	runTestGit(t, inStateRepo, "worktree", "add", "--detach", wtInState, "HEAD")
+
+	if v := verifyCleanGitWorktree(context.Background(), wtInState, stateDir); !v.Clean {
+		t.Fatalf("legitimate in-state synced linked worktree should be clean, got %+v", v)
+	}
+	// Empty stateRootPath MUST fail closed for any regular .git pointer file.
+	if v := verifyCleanGitWorktree(context.Background(), wtInState, ""); v.Clean {
+		t.Fatalf("empty stateRootPath MUST fail closed for regular .git pointer, got %+v", v)
+	}
+
+	// 3. Crafted .git pointer inside StateDirectory with mismatched or missing back-pointer MUST fail closed.
+	wtCrafted := filepath.Join(taskInStateDir, "wt_crafted")
+	if err := os.MkdirAll(wtCrafted, 0o700); err != nil {
+		t.Fatalf("mkdir wtCrafted: %v", err)
+	}
+	dotGitRaw, err := os.ReadFile(filepath.Join(wtInState, ".git"))
+	if err != nil {
+		t.Fatalf("read wtInState .git: %v", err)
+	}
+	// Point wt_crafted/.git to wt_instate's gitdir (whose back-pointer points to wt_instate/.git, NOT wt_crafted/.git!).
+	if err := os.WriteFile(filepath.Join(wtCrafted, ".git"), dotGitRaw, 0o600); err != nil {
+		t.Fatalf("write wtCrafted .git: %v", err)
+	}
+	if v := verifyCleanGitWorktree(context.Background(), wtCrafted, stateDir); v.Clean {
+		t.Fatalf("crafted .git pointer with mismatched back-pointer MUST fail closed, got %+v", v)
+	}
+
+	// Remove back-pointer gitdir file from wt_instate's worktree metadata -> MUST fail closed.
+	gitdirTarget := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(dotGitRaw)), "gitdir:"))
+	if err := os.Remove(filepath.Join(gitdirTarget, "gitdir")); err != nil {
+		t.Fatalf("remove back-pointer gitdir: %v", err)
+	}
+	if v := verifyCleanGitWorktree(context.Background(), wtInState, stateDir); v.Clean {
+		t.Fatalf("linked worktree with missing back-pointer MUST fail closed, got %+v", v)
 	}
 }

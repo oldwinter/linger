@@ -4,15 +4,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const gitInspectTimeout = 5 * time.Second
+const (
+	gitInspectTimeout      = 5 * time.Second
+	maxGitPointerFileBytes = 4096
+)
 
 type worktreeCleanVerdict struct {
 	Clean  bool
@@ -21,9 +27,9 @@ type worktreeCleanVerdict struct {
 
 // verifyCleanGitWorktree inspects a verified real (non-symlink) wt* directory
 // using bounded non-interactive git checks. It fails CLOSED on any error,
-// dirty tracked/untracked file, stashed work, unpushed commit, or detached
-// unique commit.
-func verifyCleanGitWorktree(ctx context.Context, wtPath string) worktreeCleanVerdict {
+// untrusted/out-of-state .git pointer, dirty tracked/untracked file, stashed
+// work, unpushed commit, or detached unique commit.
+func verifyCleanGitWorktree(ctx context.Context, wtPath string, stateRootPath string) worktreeCleanVerdict {
 	cleaned := filepath.Clean(strings.TrimSpace(wtPath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return worktreeCleanVerdict{Clean: false, Reason: "invalid_path"}
@@ -32,12 +38,16 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string) worktreeCleanVer
 	if err != nil || isSymlinkOrReparse(info) || !info.IsDir() {
 		return worktreeCleanVerdict{Clean: false, Reason: "not_real_directory"}
 	}
-	// Verify .git entry exists and is not a symlink (a real .git file for
-	// linked worktrees or a real .git directory for standalone clones).
+	// Verify .git entry exists, is not a symlink, and if it is a regular
+	// gitdir pointer file, points strictly inside stateRootPath with a valid
+	// mutual back-pointer.
 	dotGitPath := filepath.Join(cleaned, ".git")
 	dotGitInfo, dotGitErr := os.Lstat(dotGitPath)
-	if dotGitErr != nil || isSymlinkOrReparse(dotGitInfo) {
+	if dotGitErr != nil {
 		return worktreeCleanVerdict{Clean: false, Reason: "missing_or_unsafe_git_metadata"}
+	}
+	if ok, reason := verifyGitMetadataConfined(cleaned, dotGitPath, dotGitInfo, stateRootPath); !ok {
+		return worktreeCleanVerdict{Clean: false, Reason: reason}
 	}
 
 	// 1. Confirm git recognizes this exact directory as a work tree.
@@ -100,6 +110,147 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string) worktreeCleanVer
 	}
 
 	return worktreeCleanVerdict{Clean: false, Reason: "no_remote_or_upstream_ref"}
+}
+
+func verifyGitMetadataConfined(wtPath string, dotGitPath string, dotGitInfo os.FileInfo, stateRootPath string) (bool, string) {
+	if isSymlinkOrReparse(dotGitInfo) {
+		return false, "missing_or_unsafe_git_metadata"
+	}
+	if dotGitInfo.IsDir() {
+		// Self-contained clone inside wt*.
+		return true, ""
+	}
+	if !dotGitInfo.Mode().IsRegular() {
+		return false, "missing_or_unsafe_git_metadata"
+	}
+
+	cleanedStateRoot := filepath.Clean(strings.TrimSpace(stateRootPath))
+	if cleanedStateRoot == "" || !filepath.IsAbs(cleanedStateRoot) {
+		return false, "gitdir_outside_state_root"
+	}
+	resolvedStateRoot, err := filepath.EvalSymlinks(cleanedStateRoot)
+	if err != nil || strings.TrimSpace(resolvedStateRoot) == "" {
+		return false, "gitdir_outside_state_root"
+	}
+
+	line, err := readBoundedSingleLine(dotGitPath, dotGitInfo, maxGitPointerFileBytes)
+	if err != nil || !strings.HasPrefix(line, "gitdir:") {
+		return false, "untrusted_gitdir_pointer"
+	}
+	targetRaw := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if targetRaw == "" {
+		return false, "untrusted_gitdir_pointer"
+	}
+	targetPath := targetRaw
+	if !filepath.IsAbs(targetPath) {
+		targetPath = filepath.Join(wtPath, targetPath)
+	}
+	targetPath = filepath.Clean(targetPath)
+
+	resolvedGitDir, err := filepath.EvalSymlinks(targetPath)
+	if err != nil || strings.TrimSpace(resolvedGitDir) == "" {
+		return false, "untrusted_gitdir_pointer"
+	}
+	resolvedGitDirInfo, err := os.Lstat(resolvedGitDir)
+	if err != nil || isSymlinkOrReparse(resolvedGitDirInfo) || !resolvedGitDirInfo.IsDir() {
+		return false, "untrusted_gitdir_pointer"
+	}
+	if !isStrictPathWithin(resolvedStateRoot, resolvedGitDir) {
+		return false, "gitdir_outside_state_root"
+	}
+
+	// Verify mutual worktree ownership: <resolvedGitDir>/gitdir must exist as
+	// a regular non-symlink file resolving back to this exact <wt>/.git file.
+	backPtrPath := filepath.Join(resolvedGitDir, "gitdir")
+	backPtrInfo, err := os.Lstat(backPtrPath)
+	if err != nil || isSymlinkOrReparse(backPtrInfo) || !backPtrInfo.Mode().IsRegular() {
+		return false, "untrusted_gitdir_pointer"
+	}
+	backLine, err := readBoundedSingleLine(backPtrPath, backPtrInfo, maxGitPointerFileBytes)
+	if err != nil || backLine == "" {
+		return false, "untrusted_gitdir_pointer"
+	}
+	backTarget := backLine
+	if !filepath.IsAbs(backTarget) {
+		backTarget = filepath.Join(resolvedGitDir, backTarget)
+	}
+	backTarget = filepath.Clean(backTarget)
+	backTargetInfo, err := os.Lstat(backTarget)
+	if err != nil || isSymlinkOrReparse(backTargetInfo) || !backTargetInfo.Mode().IsRegular() {
+		return false, "untrusted_gitdir_pointer"
+	}
+	if !os.SameFile(dotGitInfo, backTargetInfo) {
+		return false, "untrusted_gitdir_pointer"
+	}
+
+	// If commondir is present (standard linked git worktrees), verify it is
+	// also a regular non-symlink file resolving strictly inside stateRootPath.
+	commonDirPtrPath := filepath.Join(resolvedGitDir, "commondir")
+	if commonInfo, cErr := os.Lstat(commonDirPtrPath); cErr == nil {
+		if isSymlinkOrReparse(commonInfo) || !commonInfo.Mode().IsRegular() {
+			return false, "untrusted_gitdir_pointer"
+		}
+		commonLine, cReadErr := readBoundedSingleLine(commonDirPtrPath, commonInfo, maxGitPointerFileBytes)
+		if cReadErr != nil || commonLine == "" {
+			return false, "untrusted_gitdir_pointer"
+		}
+		commonTarget := commonLine
+		if !filepath.IsAbs(commonTarget) {
+			commonTarget = filepath.Join(resolvedGitDir, commonTarget)
+		}
+		resolvedCommonDir, cEvalErr := filepath.EvalSymlinks(filepath.Clean(commonTarget))
+		if cEvalErr != nil || !isStrictPathWithin(resolvedStateRoot, resolvedCommonDir) {
+			return false, "gitdir_outside_state_root"
+		}
+	} else if !errors.Is(cErr, fs.ErrNotExist) {
+		return false, "untrusted_gitdir_pointer"
+	}
+
+	return true, ""
+}
+
+func readBoundedSingleLine(path string, expectedInfo os.FileInfo, maxBytes int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(expectedInfo, fi) {
+		return "", errors.New("git pointer changed or not a regular file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || int64(len(raw)) > maxBytes || bytes.IndexByte(raw, 0) >= 0 {
+		return "", errors.New("invalid git pointer content")
+	}
+	line := strings.TrimRight(string(raw), "\r\n")
+	if line == "" || strings.ContainsAny(line, "\r\n") {
+		return "", errors.New("empty or multi-line git pointer")
+	}
+	return line, nil
+}
+
+func isStrictPathWithin(parent, child string) bool {
+	p := filepath.Clean(parent)
+	c := filepath.Clean(child)
+	if p == "" || c == "" || !filepath.IsAbs(p) || !filepath.IsAbs(c) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+		c = strings.ToLower(c)
+	}
+	rel, err := filepath.Rel(p, c)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
 
 func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {

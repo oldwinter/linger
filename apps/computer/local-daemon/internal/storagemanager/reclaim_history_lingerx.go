@@ -146,6 +146,16 @@ func (h historyActiveTracker) matchesContextView(viewPath, viewHash, executionCo
 // directoryHasAnyActiveLock checks .runtime_lock, .resident_lock,
 // .operation_lock, and .generation.lock on dirPath and immediate real subdirs.
 func directoryHasAnyActiveLock(dirPath string) bool {
+	rootInfo, lErr := os.Lstat(dirPath)
+	if lErr != nil {
+		return !errors.Is(lErr, fs.ErrNotExist)
+	}
+	if isSymlinkOrReparse(rootInfo) {
+		return true
+	}
+	if !rootInfo.IsDir() {
+		return false
+	}
 	checkOne := func(d string) bool {
 		for _, name := range []string{lockFileRuntime, lockFileResident, lockFileEnvRoot, lockFileGeneration} {
 			if isLockHeld(filepath.Join(d, name)) {
@@ -359,6 +369,7 @@ func (s *Service) scanTaskWorkspacesHistoryPreview(
 					inspectTaskStaleCaches(
 						ctx,
 						taskRoot2,
+						stateDir,
 						entry,
 						idleDaysCount,
 						sub.ModTime.UnixMilli(),
@@ -374,7 +385,7 @@ func (s *Service) scanTaskWorkspacesHistoryPreview(
 			// Even when active/locked, check if wt* worktrees exist for accurate badges.
 			taskRoot2, t2Exists, t2Unsafe, _ := openRealSubroot(tasksRoot, entry.taskName)
 			if t2Exists && !t2Unsafe && taskRoot2 != nil {
-				dirtyWtCount = countDirtyWorktreesInTask(ctx, taskRoot2, entry.fullPath)
+				dirtyWtCount = countDirtyWorktreesInTask(ctx, taskRoot2, entry.fullPath, stateDir)
 				_ = taskRoot2.Close()
 			}
 		}
@@ -424,7 +435,7 @@ func (s *Service) scanTaskWorkspacesHistoryPreview(
 	return incomplete
 }
 
-func countDirtyWorktreesInTask(ctx context.Context, taskRoot *os.Root, taskFullPath string) int {
+func countDirtyWorktreesInTask(ctx context.Context, taskRoot *os.Root, taskFullPath string, stateDir string) int {
 	f, err := taskRoot.Open(".")
 	if err != nil {
 		return 0
@@ -444,7 +455,7 @@ func countDirtyWorktreesInTask(ctx context.Context, taskRoot *os.Root, taskFullP
 		if lErr != nil || isSymlinkOrReparse(info) || !info.IsDir() {
 			continue
 		}
-		if !verifyCleanGitWorktree(ctx, filepath.Join(taskFullPath, name)).Clean {
+		if !verifyCleanGitWorktree(ctx, filepath.Join(taskFullPath, name), stateDir).Clean {
 			dirty++
 		}
 	}
@@ -454,6 +465,7 @@ func countDirtyWorktreesInTask(ctx context.Context, taskRoot *os.Root, taskFullP
 func inspectTaskStaleCaches(
 	ctx context.Context,
 	taskRoot *os.Root,
+	stateDir string,
 	entry taskWorkspacesVisitEntry,
 	idleDaysCount int,
 	updatedAtMs int64,
@@ -462,7 +474,7 @@ func inspectTaskStaleCaches(
 	dirtyWtCount *int,
 	incomplete *bool,
 ) {
-	walkTaskStaleCacheCandidates(ctx, taskRoot, entry.fullPath, "", 0, budget, incomplete, func(relSubPath string, kind string, dirBytes int64) {
+	walkTaskStaleCacheCandidates(ctx, taskRoot, stateDir, entry.fullPath, "", 0, budget, incomplete, func(relSubPath string, kind string, dirBytes int64) {
 		switch kind {
 		case "dirty_worktree":
 			*dirtyWtCount++
@@ -498,6 +510,7 @@ func inspectTaskStaleCaches(
 func walkTaskStaleCacheCandidates(
 	ctx context.Context,
 	dirRoot *os.Root,
+	stateDir string,
 	dirFullPath string,
 	relPrefix string,
 	depth int,
@@ -532,7 +545,7 @@ func walkTaskStaleCacheCandidates(
 
 		// Top-level wt* directories inside a workitem_* are inspected via git.
 		if depth == 0 && strings.HasPrefix(name, worktreeSubdirPrefix) {
-			verdict := verifyCleanGitWorktree(ctx, childFull)
+			verdict := verifyCleanGitWorktree(ctx, childFull, stateDir)
 			if !verdict.Clean {
 				onMatch(childRel, "dirty_worktree", 0)
 				return true
@@ -570,7 +583,7 @@ func walkTaskStaleCacheCandidates(
 			}
 			return true
 		}
-		walkTaskStaleCacheCandidates(ctx, childRoot, childFull, childRel, depth+1, budget, incomplete, onMatch)
+		walkTaskStaleCacheCandidates(ctx, childRoot, stateDir, childFull, childRel, depth+1, budget, incomplete, onMatch)
 		_ = childRoot.Close()
 		return true
 	})
@@ -1178,7 +1191,7 @@ func (s *Service) cleanTaskStaleSubdirs(
 				res.SkippedItems++
 				continue
 			}
-			verdict := verifyCleanGitWorktree(ctx, childFull)
+			verdict := verifyCleanGitWorktree(ctx, childFull, stateDir)
 			if !verdict.Clean {
 				res.SkippedDirtyWorktrees++
 				res.SkippedItems++
@@ -1356,7 +1369,7 @@ func (s *Service) executeTaskWorkspacesArchived(
 			// concurrent op or file write happening right before mutation is caught.
 			active := s.historyActiveSnapshot()
 			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
-			dirtyWt := countDirtyWorktreesInTask(ctx, taskRoot, taskFullPath)
+			dirtyWt := countDirtyWorktreesInTask(ctx, taskRoot, taskFullPath, stateDir)
 			_ = taskRoot.Close()
 
 			if sub.Truncated || sub.Incomplete {
@@ -1702,22 +1715,32 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 		if !isSinglePathSegment(name) || isProtectedName(name) || name == previousContextDirName || strings.HasPrefix(name, orphanedProjectionDirPrefix) {
 			continue
 		}
+		info, lErr := pgRoot.Lstat(name)
+		if lErr != nil {
+			if !errors.Is(lErr, fs.ErrNotExist) {
+				res.SkippedItems++
+			}
+			continue
+		}
+		if isSymlinkOrReparse(info) {
+			continue
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+
 		childFull := filepath.Join(pgFullPath, name)
 
-		// Fresh per-target active, lock, and live mtime check right before mutating.
+		// Fresh per-target active, lock (real dirs only), and live mtime check right before mutating.
 		freshActive := s.historyActiveSnapshot()
 		if freshActive.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) ||
 			directoryHasAnyActiveLock(viewFullPath) ||
-			directoryHasAnyActiveLock(childFull) {
+			(info.IsDir() && directoryHasAnyActiveLock(childFull)) {
 			res.SkippedActiveItems++
 			res.SkippedItems++
 			continue
 		}
 
-		info, lErr := pgRoot.Lstat(name)
-		if lErr != nil || isSymlinkOrReparse(info) {
-			continue
-		}
 		var childBytes int64
 		var childModTime time.Time
 		if info.IsDir() {
@@ -1728,11 +1751,9 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 			}
 			childBytes = sub.Bytes
 			childModTime = sub.ModTime
-		} else if info.Mode().IsRegular() {
+		} else {
 			childBytes = info.Size()
 			childModTime = info.ModTime()
-		} else {
-			continue
 		}
 		if now.Sub(childModTime) < threshold || isWithinGraceWindow(now, childModTime, s.deps.TransientGraceWindow) {
 			res.SkippedActiveItems++
@@ -1865,18 +1886,18 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 	}
 	defer closeParent()
 
+	info, lErr := parentRoot.Lstat(targetName)
+	if lErr != nil || isSymlinkOrReparse(info) || !info.IsDir() {
+		res.SkippedItems++
+		return
+	}
+
 	// Fresh per-target active, lock, and live mtime check right before mutating.
 	freshActive := s.historyActiveSnapshot()
 	if freshActive.matchesContextView(viewFullPath, hashName, snap.ExecutionContextKey, snap.AgentID) ||
 		directoryHasAnyActiveLock(viewFullPath) ||
 		directoryHasAnyActiveLock(targetFullPath) {
 		res.SkippedActiveItems++
-		res.SkippedItems++
-		return
-	}
-
-	info, lErr := parentRoot.Lstat(targetName)
-	if lErr != nil || isSymlinkOrReparse(info) || !info.IsDir() {
 		res.SkippedItems++
 		return
 	}
