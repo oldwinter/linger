@@ -1,0 +1,47 @@
+{
+  "consoleErrors": [],
+  "externalRequestCount": 0,
+  "externalRequests": [],
+  "mobileEnOverflowPx": 0,
+  "mobileZhOverflowPx": 0,
+  "mp4DurationSec": 16.88,
+  "pageErrors": [],
+  "pngMetrics": {
+    "alpha": 255,
+    "height": 632,
+    "hex": "#121316",
+    "width": 1120
+  },
+  "renderStats": [
+    {
+      "index": 0,
+      "scripts": 0,
+      "symbols": 6,
+      "text": "Local-First Delivery PipelineSandboxed infographic rendering with offline iconsT",
+      "uses": 4
+    },
+    {
+      "index": 1,
+      "scripts": 0,
+      "symbols": 2,
+      "text": "Q4 Architecture MilestonesFrom offline runtime isolation to full export parityST",
+      "uses": 0
+    },
+    {
+      "index": 2,
+      "scripts": 0,
+      "symbols": 8,
+      "text": "Sandbox Runtime vs Inline RenderSecurity and offline resilience comparisonVSStri",
+      "uses": 6
+    },
+    {
+      "index": 3,
+      "scripts": 0,
+      "symbols": 0,
+      "text": "Offline Benchmark ThroughputOperations per second across isolated worker tiers92",
+      "uses": 0
+    }
+  ],
+  "svgHasExternalHttp": false,
+  "svgHasScript": false
+}
