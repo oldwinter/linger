@@ -104,6 +104,7 @@ export function ModalDialog({
   returnFocusTo,
   size,
   title,
+  trapFocus = false,
 }: {
   /** Used when no `title` names the dialog; a titled dialog labels itself. */
   ariaLabel?: string;
@@ -127,6 +128,8 @@ export function ModalDialog({
   size?: DialogSize;
   /** Rendering a title opts the dialog into the shared header/body/footer chrome. */
   title?: ReactNode;
+  /** Opt-in explicit JS Tab/Shift+Tab focus trap and fallback Escape handling. */
+  trapFocus?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeFromBackdrop = useEffectEvent(() => onClose());
@@ -294,43 +297,60 @@ export function ModalDialog({
         event.preventDefault();
         (onCancel ?? onClose)();
       }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          if (event.defaultPrevented) return;
-          const dialog = dialogRef.current;
-          if (dialog && typeof dialog.showModal !== "function") {
-            event.preventDefault();
-            (onCancel ?? onClose)();
-          }
-          return;
-        }
-        if (event.key !== "Tab") return;
-        const dialog = dialogRef.current;
-        if (!dialog) return;
-        const focusables = focusableElements(dialog);
-        if (focusables.length === 0) return;
-        const first = focusables[0]!;
-        const last = focusables[focusables.length - 1]!;
-        const active = document.activeElement;
-        if (event.shiftKey) {
-          if (
-            active === first ||
-            active === dialog ||
-            !(active instanceof Node) ||
-            !dialog.contains(active)
-          ) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (
-          active === last ||
-          !(active instanceof Node) ||
-          !dialog.contains(active)
-        ) {
-          event.preventDefault();
-          first.focus();
-        }
-      }}
+      onKeyDown={
+        trapFocus
+          ? (event) => {
+              if (
+                event.nativeEvent.isComposing ||
+                event.keyCode === 229 ||
+                event.defaultPrevented
+              ) {
+                return;
+              }
+              if (event.key === "Escape") {
+                const dialog = dialogRef.current;
+                if (dialog && typeof dialog.showModal !== "function") {
+                  event.preventDefault();
+                  (onCancel ?? onClose)();
+                }
+                return;
+              }
+              if (
+                event.key !== "Tab" ||
+                event.altKey ||
+                event.ctrlKey ||
+                event.metaKey
+              ) {
+                return;
+              }
+              const dialog = dialogRef.current;
+              if (!dialog) return;
+              const focusables = focusableElements(dialog);
+              if (focusables.length === 0) return;
+              const first = focusables[0]!;
+              const last = focusables[focusables.length - 1]!;
+              const active = document.activeElement;
+              if (event.shiftKey) {
+                if (
+                  active === first ||
+                  active === dialog ||
+                  !(active instanceof Node) ||
+                  !dialog.contains(active)
+                ) {
+                  event.preventDefault();
+                  last.focus();
+                }
+              } else if (
+                active === last ||
+                !(active instanceof Node) ||
+                !dialog.contains(active)
+              ) {
+                event.preventDefault();
+                first.focus();
+              }
+            }
+          : undefined
+      }
       ref={dialogRef}
     >
       {standard ? (

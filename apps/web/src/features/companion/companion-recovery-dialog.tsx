@@ -63,9 +63,16 @@ export function CompanionRecoveryDialog({
   const [generated, setGenerated] =
     useState<CompanionRecoveryPhraseResponse | null>(null);
   const [wordsVisible, setWordsVisible] = useState(true);
-  const [wordsRevealedAt, setWordsRevealedAt] = useState<number | null>(null);
+  const [prevWordsVisible, setPrevWordsVisible] = useState(true);
   const [wordsRemainingSeconds, setWordsRemainingSeconds] = useState(30);
   const [wordsAutoHiddenNotice, setWordsAutoHiddenNotice] = useState(false);
+  if (prevWordsVisible !== wordsVisible) {
+    setPrevWordsVisible(wordsVisible);
+    if (wordsVisible) {
+      setWordsRemainingSeconds(30);
+      setWordsAutoHiddenNotice(false);
+    }
+  }
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -118,27 +125,22 @@ export function CompanionRecoveryDialog({
 
   // Auto-hide revealed recovery mnemonic after 30s and clean up timers on hide/close/unmount.
   useEffect(() => {
-    if (!generated || !wordsVisible || wordsRevealedAt === null) return;
-    const deadline = wordsRevealedAt + AUTO_HIDE_RECOVERY_MS;
+    if (!generated || !wordsVisible) return;
+    const deadline = Date.now() + AUTO_HIDE_RECOVERY_MS;
     const updateRemaining = () => {
       const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setWordsRemainingSeconds(remaining);
     };
-    updateRemaining();
-    const hideTimer = window.setTimeout(
-      () => {
-        setWordsVisible(false);
-        setWordsRevealedAt(null);
-        setWordsAutoHiddenNotice(true);
-      },
-      Math.max(0, deadline - Date.now()),
-    );
+    const hideTimer = window.setTimeout(() => {
+      setWordsVisible(false);
+      setWordsAutoHiddenNotice(true);
+    }, AUTO_HIDE_RECOVERY_MS);
     const tickInterval = window.setInterval(updateRemaining, 1_000);
     return () => {
       window.clearTimeout(hideTimer);
       window.clearInterval(tickInterval);
     };
-  }, [generated, wordsRevealedAt, wordsVisible]);
+  }, [generated, wordsVisible]);
 
   const generateMutation = useMutation({
     mutationFn: () =>
@@ -148,7 +150,7 @@ export function CompanionRecoveryDialog({
     onSuccess: (response) => {
       setGenerated(response);
       setWordsVisible(true);
-      setWordsRevealedAt(Date.now());
+      setWordsRemainingSeconds(30);
       setWordsAutoHiddenNotice(false);
       setSaveMessage(null);
       void invalidateCompanionQueries(queryClient, tenantId);
@@ -362,12 +364,7 @@ export function CompanionRecoveryDialog({
                 </CompanionMetaRow>
                 <Button
                   data-voice-risk="never"
-                  onClick={() => {
-                    const nextVisible = !wordsVisible;
-                    setWordsAutoHiddenNotice(false);
-                    setWordsVisible(nextVisible);
-                    setWordsRevealedAt(nextVisible ? Date.now() : null);
-                  }}
+                  onClick={() => setWordsVisible((visible) => !visible)}
                   size="compact"
                   tone="ghost"
                 >

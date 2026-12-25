@@ -82,6 +82,7 @@ export function ConfirmDialog({
       returnFocusTo={returnFocusTo}
       size="sm"
       title={title}
+      trapFocus
     >
       {children}
       {error ? (

@@ -1150,74 +1150,69 @@ export function UnifiedGatewayPage() {
                 <SettingRow
                   description={t(m.apiKeyDescription)}
                   footer={
-                    <div className="mt-2.5 flex flex-col gap-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code
-                          className="min-w-0 flex-1 truncate rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-foreground"
-                          data-testid="unified-gateway-api-key-value"
-                        >
-                          {revealedSecret ?? (status.maskedApiKey || "—")}
-                        </code>
-                        <Button
-                          aria-label={t(
-                            revealedSecret
-                              ? m.apiKeyHideAria
-                              : m.apiKeyShowAria,
-                          )}
-                          data-testid="unified-gateway-api-key-reveal"
-                          data-voice-risk="never"
-                          disabled={
-                            !status.hasApiKey ||
-                            (revealedSecret === null && loadingSecret)
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <code
+                        className="min-w-0 flex-1 truncate rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-foreground"
+                        data-testid="unified-gateway-api-key-value"
+                      >
+                        {revealedSecret ?? (status.maskedApiKey || "—")}
+                      </code>
+                      <Button
+                        aria-label={t(
+                          revealedSecret ? m.apiKeyHideAria : m.apiKeyShowAria,
+                        )}
+                        data-testid="unified-gateway-api-key-reveal"
+                        data-voice-risk="never"
+                        disabled={
+                          !status.hasApiKey ||
+                          (revealedSecret === null && loadingSecret)
+                        }
+                        onClick={() => void handleToggleRevealSecret()}
+                        size="compactIcon"
+                        tone="secondary"
+                      >
+                        <Icon
+                          icon={revealedSecret ? ViewOffSlashIcon : ViewIcon}
+                          size={14}
+                        />
+                      </Button>
+                      <Button
+                        aria-label={t(m.apiKeyCopyAria)}
+                        data-testid="unified-gateway-api-key-copy"
+                        data-voice-risk="never"
+                        disabled={!status.hasApiKey || loadingSecret}
+                        onClick={() => void handleCopyApiKey()}
+                        size="compactIcon"
+                        tone="secondary"
+                      >
+                        <Icon
+                          className={
+                            copiedId === "api-key"
+                              ? "text-app-success"
+                              : undefined
                           }
-                          onClick={() => void handleToggleRevealSecret()}
-                          size="compactIcon"
-                          tone="secondary"
-                        >
-                          <Icon
-                            icon={revealedSecret ? ViewOffSlashIcon : ViewIcon}
-                            size={14}
-                          />
-                        </Button>
-                        <Button
-                          aria-label={t(m.apiKeyCopyAria)}
-                          data-testid="unified-gateway-api-key-copy"
-                          data-voice-risk="never"
-                          disabled={!status.hasApiKey || loadingSecret}
-                          onClick={() => void handleCopyApiKey()}
-                          size="compactIcon"
-                          tone="secondary"
-                        >
-                          <Icon
-                            className={
-                              copiedId === "api-key"
-                                ? "text-app-success"
-                                : undefined
-                            }
-                            icon={
-                              copiedId === "api-key" ? Tick02Icon : Copy01Icon
-                            }
-                            size={14}
-                          />
-                        </Button>
-                        <Button
-                          data-testid="unified-gateway-api-key-reset"
-                          data-voice-risk="never"
-                          disabled={
-                            !status.daemonReachable ||
-                            rotateKeyMutation.isPending
+                          icon={
+                            copiedId === "api-key" ? Tick02Icon : Copy01Icon
                           }
-                          onClick={() => setResetKeyOpen(true)}
-                          size="compact"
-                          tone="secondary"
-                        >
-                          <Icon icon={RefreshIcon} size={13} />
-                          <span>{t(m.apiKeyResetButton)}</span>
-                        </Button>
-                      </div>
+                          size={14}
+                        />
+                      </Button>
+                      <Button
+                        data-testid="unified-gateway-api-key-reset"
+                        data-voice-risk="never"
+                        disabled={
+                          !status.daemonReachable || rotateKeyMutation.isPending
+                        }
+                        onClick={() => setResetKeyOpen(true)}
+                        size="compact"
+                        tone="secondary"
+                      >
+                        <Icon icon={RefreshIcon} size={13} />
+                        <span>{t(m.apiKeyResetButton)}</span>
+                      </Button>
                       {revealedSecret ? (
                         <p
-                          className="text-[11px] tabular-nums text-muted-foreground"
+                          className="w-full text-[11px] tabular-nums text-muted-foreground"
                           data-testid="unified-gateway-api-key-autohide"
                         >
                           {t(uxr.gatewayKeyAutoHideHint, {
@@ -1226,7 +1221,7 @@ export function UnifiedGatewayPage() {
                         </p>
                       ) : secretAutoHiddenNotice ? (
                         <p
-                          className="text-[11px] text-muted-foreground"
+                          className="w-full text-[11px] text-muted-foreground"
                           data-testid="unified-gateway-api-key-autohidden"
                           role="status"
                         >
