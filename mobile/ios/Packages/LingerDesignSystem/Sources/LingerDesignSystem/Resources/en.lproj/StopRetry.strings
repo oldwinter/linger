@@ -1,0 +1,7 @@
+"run_stop_stopping" = "Stopping…";
+"run_stop_not_delivered" = "Stop not confirmed yet";
+"run_stop_timeout_hint" = "No stop confirmation after 8s — you can retry";
+"run_stop_offline_hint" = "Offline — cannot confirm stop yet";
+"run_stop_retry_action" = "Retry stop";
+"run_stop_stopping_a11y" = "Stopping current run";
+"run_stop_retry_a11y" = "Retry stopping current run";

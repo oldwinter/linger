@@ -69,7 +69,9 @@ it("stops only the selected Run and keeps uncertain cancellation distinct from s
   expect(cancel).toHaveBeenCalledTimes(1);
   const requestId = (cancel.mock.calls[0]![0].body as { request_id: string })
     .request_id;
-  fireEvent.click(screen.getByRole("button", { name: "Stop Local's task" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Retry stopping Local's task" }),
+  );
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Stop Local's task" }),

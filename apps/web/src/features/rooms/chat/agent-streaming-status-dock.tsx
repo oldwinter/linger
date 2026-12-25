@@ -102,6 +102,7 @@ import {
 import { liveRunCapsuleMessages } from "./live-run-capsule.messages";
 import type { MessageComposition } from "./message-composer";
 import { AgentRunStopButton } from "./room-run-controls";
+import { clearRoomStopRetryState } from "./stop-retry-lingerx/use-run-stop-retry";
 import {
   useAgentStatusLine,
   type AgentStatusLineContent,
@@ -289,9 +290,26 @@ export type AgentRunStatusView = AgentRuntimeStatusSegment & {
   history: readonly AgentRuntimeStatusSegment[];
 };
 
-export function isLiveAgentRunStatus(runtimeStatus: AgentRunStatusView) {
+function isCompactionActivity(activity: RuntimeActivityPresentation): boolean {
   return (
-    isRunWorking(runtimeStatus.runStatus) &&
+    activity.kind === "recovery" && activity.title === "context_compaction"
+  );
+}
+
+function hasCompactionContinuation(runtimeStatus: AgentRunStatusView): boolean {
+  if (runtimeStatus.activities.some(isCompactionActivity)) return true;
+  return runtimeStatus.history.some((segment) =>
+    segment.activities.some(isCompactionActivity),
+  );
+}
+
+export function isLiveAgentRunStatus(runtimeStatus: AgentRunStatusView) {
+  const activeRun =
+    isRunWorking(runtimeStatus.runStatus) ||
+    (runtimeStatus.runStatus.status === "active" &&
+      hasCompactionContinuation(runtimeStatus));
+  return (
+    activeRun &&
     runtimeStatus.state !== "Canceled" &&
     runtimeStatus.state !== "Completed" &&
     runtimeStatus.state !== "Failed" &&
@@ -1131,6 +1149,20 @@ export function RoomExecutionDock({
       !entry.waitingForDecision &&
       (!entry.runtimeStatus || !isTerminalDockStatus(entry.runtimeStatus)),
   );
+  const scopeKeySignature = scopeKey.join("\u001f");
+  const hasLiveStoppableRun = entries.some(
+    (entry) => entry.runtimeStatus && isLiveAgentRunStatus(entry.runtimeStatus),
+  );
+  useEffect(() => {
+    if (!hasLiveStoppableRun) {
+      clearRoomStopRetryState(queryClient, scopeKeySignature);
+    }
+  }, [hasLiveStoppableRun, queryClient, scopeKeySignature]);
+  useEffect(() => {
+    return () => {
+      clearRoomStopRetryState(queryClient, scopeKeySignature);
+    };
+  }, [queryClient, scopeKeySignature]);
   useRoomRenderTiming("dock", {
     result:
       workingEntries.length || backgroundTasks.length ? "working" : "stopped",
@@ -1978,10 +2010,13 @@ function ForegroundExecutionSection({
       ? m.openAgentStatusActivity
       : m.openAgentsWorkingActivity,
   );
-  const shownEntry = entries.find(
-    (entry) =>
-      entry.key === line.current?.id && entry.runKey === line.current.runKey,
-  );
+  const shownEntry =
+    entries.find(
+      (entry) =>
+        entry.key === line.current?.id && entry.runKey === line.current.runKey,
+    ) ??
+    entries.find((entry) => entry.key === line.current?.id) ??
+    workingEntries[0];
   const shownLiveRun =
     shownEntry?.runtimeStatus && isLiveAgentRunStatus(shownEntry.runtimeStatus)
       ? shownEntry.runtimeStatus.runStatus
