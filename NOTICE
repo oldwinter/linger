@@ -203,3 +203,13 @@ README demo materials
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
     License text: third_party/licenses/alma-MIT.txt
+
+13. herdr-app (herdrdev/herdr-app)
+    Copyright the herdr authors. Apache License 2.0.
+    Source: https://github.com/herdrdev/herdr-app (https://herdr.dev)
+    The one-line desktop installer UX and homepage layout under apps/homepage/
+    are inspired by herdr-app's cross-platform installer workflow. All code in
+    apps/homepage/ (Cloudflare Worker, Ed25519 manifest verifier, POSIX sh and
+    PowerShell installers, and Town-styled landing page) is clean-room written
+    for LingerX without copying upstream source files.
+    License text: third_party/licenses/Apache-2.0.txt
