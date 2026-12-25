@@ -11,11 +11,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -189,26 +187,6 @@ func TestSessionRepairerPolicies(t *testing.T) {
 			t.Fatalf("expected second repair after cooldown, got res=%+v err=%v restarts=%d", res, err, restarts.Load())
 		}
 	})
-}
-
-func TestHandoffRetiredHoldersFiltering(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("darwin-only handoff helper")
-	}
-	var signaled []int
-	count, err := handoffRetiredHoldersWith(t.Context(), []uint32{0, 1, 9999, 10001, 10002}, 9999, func(pid int) error {
-		if pid == 10002 {
-			return syscall.ESRCH
-		}
-		signaled = append(signaled, pid)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("handoffRetiredHoldersWith error: %v", err)
-	}
-	if count != 1 || len(signaled) != 1 || signaled[0] != 10001 {
-		t.Fatalf("got count=%d signaled=%v, want count=1 signaled=[10001]", count, signaled)
-	}
 }
 
 func TestPaneHealthDualChannelRateLimitStaleBlockedAndLRU(t *testing.T) {

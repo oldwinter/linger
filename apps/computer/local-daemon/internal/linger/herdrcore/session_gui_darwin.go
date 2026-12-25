@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const launchctlTimeout = 2 * time.Second
@@ -100,6 +102,7 @@ func runLaunchctlManagerName(ctx context.Context) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, launchctlTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, "/bin/launchctl", "managername")
+	process.Prepare(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("launchctl managername: %w", err)
