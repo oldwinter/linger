@@ -40,9 +40,17 @@ import {
   useConversationEmptyGrace,
   type OptimisticSentBubble,
 } from "./alma-ux-lingerx/conversation-stability";
+import {
+  FileQuoteTray,
+  InteractiveSlashBridgeNotice,
+  serializeFileQuotesWithDraft,
+  type FileQuoteItem,
+} from "./alma-ux-lingerx/file-quote-tray";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card";
+import { PaneHealthBanner } from "./alma-ux-lingerx/pane-health-banner";
 import { parsePrompt } from "./alma-ux-lingerx/prompt-parser";
+import { detectInteractiveSlashCommand } from "./alma-ux-lingerx/session-health-helpers";
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -116,12 +124,22 @@ function getTranscriptSignature(
   return rawText !== undefined ? `text:${rawText}` : undefined;
 }
 
+const EMPTY_STAGED_QUOTES: readonly FileQuoteItem[] = [];
+
 interface TerminalLightViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
   readonly canWrite: boolean;
   readonly onToggleWrite: (stayInConversation: boolean) => void;
   readonly onRefreshList: () => void;
+  readonly draft?: string;
+  readonly onDraftChange?: (value: string) => void;
+  readonly stagedQuotes?: readonly FileQuoteItem[];
+  readonly onRemoveQuote?: (id: string) => void;
+  readonly onClearQuotes?: () => void;
+  readonly onJumpToQuoteSource?: (item: FileQuoteItem) => void;
+  readonly onSwitchToLiveTerminal?: () => void;
+  readonly onReconnect?: () => void;
 }
 
 interface ActionFeedback {
@@ -135,6 +153,14 @@ export const TerminalLightView = memo(function TerminalLightView({
   onRefreshList,
   canWrite,
   onToggleWrite,
+  draft,
+  onDraftChange,
+  stagedQuotes = EMPTY_STAGED_QUOTES,
+  onRemoveQuote,
+  onClearQuotes,
+  onJumpToQuoteSource,
+  onSwitchToLiveTerminal,
+  onReconnect,
 }: TerminalLightViewProps) {
   const t = useT();
   const { active: portalActive, portalContainer } = useHerdrFullscreenPortal();
@@ -158,7 +184,16 @@ export const TerminalLightView = memo(function TerminalLightView({
 
   const [lines, setLines] = useState(120);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [prompt, setPrompt] = useState("");
+  const [internalPrompt, setInternalPrompt] = useState("");
+  const prompt = draft ?? internalPrompt;
+  const setPrompt = (next: string | ((prev: string) => string)) => {
+    const resolved = typeof next === "function" ? next(prompt) : next;
+    if (onDraftChange) {
+      onDraftChange(resolved);
+    } else {
+      setInternalPrompt(resolved);
+    }
+  };
   const [bypassTurnCheck, setBypassTurnCheck] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
@@ -591,10 +626,10 @@ export const TerminalLightView = memo(function TerminalLightView({
 
   function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const text = prompt.trim();
+    const outgoingText = serializeFileQuotesWithDraft(stagedQuotes, prompt);
     if (
       !canWrite ||
-      !text ||
+      !outgoingText ||
       !isLive ||
       replyLocked ||
       busyActionRef.current !== null ||
@@ -604,7 +639,7 @@ export const TerminalLightView = memo(function TerminalLightView({
     }
     const optimistic =
       conversation || assistant
-        ? createOptimisticBubble(text, conversation?.entries ?? [])
+        ? createOptimisticBubble(outgoingText, conversation?.entries ?? [])
         : null;
     if (optimistic) {
       setOptimisticBubbles((prev) => [...prev, optimistic]);
@@ -617,19 +652,20 @@ export const TerminalLightView = memo(function TerminalLightView({
             if (!conversation && !assistantPrompt && bypassTurnCheck) {
               await client.sendPrompt({
                 address: terminal.address,
-                text,
+                text: outgoingText,
                 force: true,
               });
             } else {
-              await answerBlocked(text);
+              await answerBlocked(outgoingText);
             }
           } else {
             await client.sendPrompt({
               address: terminal.address,
-              text,
+              text: outgoingText,
             });
           }
           setPrompt("");
+          onClearQuotes?.();
         } catch (error) {
           if (optimistic) {
             setOptimisticBubbles((prev) =>
@@ -642,6 +678,37 @@ export const TerminalLightView = memo(function TerminalLightView({
       { successText: t(m.sentFeedback, { target: displayName }) },
     );
   }
+
+  function handleSlashSwitchAndSend() {
+    const commandText = prompt.trim();
+    if (
+      !canWrite ||
+      !commandText ||
+      !isLive ||
+      replyLocked ||
+      !onSwitchToLiveTerminal ||
+      busyActionRef.current !== null ||
+      busyAction !== null
+    ) {
+      return;
+    }
+    void runAction("send", async () => {
+      await client.sendPrompt({
+        address: terminal.address,
+        text: commandText,
+      });
+      setPrompt("");
+      onSwitchToLiveTerminal();
+    });
+  }
+
+  const detectedSlashCommand =
+    isLive && (hasConversation || assistant)
+      ? detectInteractiveSlashCommand(prompt)
+      : null;
+  const canSendComposer = Boolean(
+    serializeFileQuotesWithDraft(stagedQuotes, prompt),
+  );
 
   function handleReplyKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     const isComposing = event.nativeEvent.isComposing || event.keyCode === 229;
@@ -960,6 +1027,21 @@ export const TerminalLightView = memo(function TerminalLightView({
         </div>
       </div>
 
+      {/* Pane health banner (disconnected / usage_limit) */}
+      {isLive ? (
+        <PaneHealthBanner
+          health={terminal.health}
+          onReconnect={
+            onReconnect ??
+            onSwitchToLiveTerminal ??
+            (() => {
+              void readQuery.refetch();
+              onRefreshList();
+            })
+          }
+        />
+      ) : null}
+
       {/* Incomplete screen notice */}
       {!conversation &&
       readQuery.data &&
@@ -1255,6 +1337,15 @@ export const TerminalLightView = memo(function TerminalLightView({
         </p>
       ) : null}
 
+      {/* Staged multi-file quote tray (visible whenever quotes are staged) */}
+      {isLive && stagedQuotes.length > 0 && onRemoveQuote ? (
+        <FileQuoteTray
+          items={stagedQuotes}
+          onJumpToSource={onJumpToQuoteSource}
+          onRemove={onRemoveQuote}
+        />
+      ) : null}
+
       {/* Quick approval key bar + prompt/reply sender */}
       {canWrite && isLive ? (
         <div className="flex shrink-0 flex-col gap-2">
@@ -1296,6 +1387,16 @@ export const TerminalLightView = memo(function TerminalLightView({
           ) : null}
 
           <form className="flex flex-col gap-1.5" onSubmit={handleSend}>
+            {detectedSlashCommand && onSwitchToLiveTerminal ? (
+              <InteractiveSlashBridgeNotice
+                canWrite={canWrite}
+                command={detectedSlashCommand}
+                onSwitchAndSend={handleSlashSwitchAndSend}
+                onSwitchToLiveTerminal={onSwitchToLiveTerminal}
+                sendDisabled={replyLocked}
+                sending={busyAction === "send"}
+              />
+            ) : null}
             <div className="flex items-center gap-1.5">
               <input
                 ref={replyRef}
@@ -1310,7 +1411,9 @@ export const TerminalLightView = memo(function TerminalLightView({
               />
               <Button
                 data-voice-risk="never"
-                disabled={!prompt.trim() || busyAction !== null || replyLocked}
+                disabled={
+                  !canSendComposer || busyAction !== null || replyLocked
+                }
                 loading={busyAction === "send"}
                 tone="primary"
                 type="submit"

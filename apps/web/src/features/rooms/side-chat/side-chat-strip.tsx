@@ -80,6 +80,12 @@ const LazySideChatRecapPreviewPanel = lazy(async () => ({
     .SideChatRecapPreviewPanel,
 }));
 
+const LazySideChatVerificationRollup = lazy(async () => ({
+  default: (
+    await import("../verification-rollup-lingerx/verification-rollup-mounts")
+  ).SideChatVerificationRollup,
+}));
+
 interface SideChatStripProps {
   canCreate: boolean;
   creating: boolean;
@@ -827,531 +833,549 @@ export function SideChatStrip({
     ? allItems.find((item) => item.id === activeRecap.target.id)
     : undefined;
 
+  const showVerificationRollup = allItems.length >= 2;
+
   return (
-    <div
-      aria-label={t(
-        isGroup
-          ? sideChatMessages.groupThreadsRegion
-          : sideChatMessages.sideChatsRegion,
-      )}
-      className="@container flex w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-app-surface px-3 py-1.5"
-      data-parent-room-kind={parentRoomKind}
-      data-testid="side-chat-strip"
-      role="region"
-    >
-      {cleanupParent === directRoomId && (
-        <IdleSideChatsDialog
-          activeRoomId={currentRoom.id}
-          tenantId={tenantId}
-          parentId={directRoomId}
-          runningRoomIds={runningRoomIds}
-          onClose={() => setCleanupParent(undefined)}
-        />
-      )}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
-        <div
-          className="sticky left-0 z-10 -my-0.5 flex shrink-0 items-center self-stretch bg-app-surface py-0.5 pr-1.5"
-          data-testid="side-chat-main-pinned"
-        >
-          <button
-            aria-current={!isSideChat ? "page" : undefined}
-            className={cn(
-              "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 pointer-coarse:h-9",
-              !isSideChat
-                ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
-                : "bg-transparent text-app-muted hover:bg-app-hover hover:text-foreground",
-            )}
-            data-pinned="true"
-            data-testid="side-chat-tab-main"
-            onAuxClick={(event) => {
-              if (event.button === 1) {
-                event.preventDefault();
-              }
-            }}
-            onClick={() => {
-              if (isSideChat) {
-                void navigate(roomChatHref(tenantId, directRoomId));
-              }
-            }}
-            onContextMenu={openMainContextMenu}
-            onMouseDown={(event) => {
-              if (event.button === 1) {
-                event.preventDefault();
-              }
-            }}
-            title={t(
-              isGroup
-                ? sideChatMessages.groupMainChatTitle
-                : sideChatMessages.pinnedMainChatTitle,
-              {
-                name: mainChatLabel,
-              },
-            )}
-            type="button"
-          >
-            {isGroup ? (
-              <GroupTabMiniAvatars actors={groupPreviewActors} />
-            ) : (
-              <span
-                aria-hidden="true"
-                className="inline-flex shrink-0 text-app-muted/80"
-                data-testid="side-chat-main-pin-icon"
-              >
-                <Icon icon={PinIcon} size={11} />
-              </span>
-            )}
-            {!isGroup || mainChatRunning ? (
-              <CalmStatusDot
-                halo={mainChatRunning}
-                size="xs"
-                srLabel={
-                  mainChatRunning
-                    ? t(sideChatMessages.runningStatus)
-                    : t(sideChatMessages.idleStatus)
-                }
-                tone={mainChatRunning ? "running" : "idle"}
-              />
-            ) : null}
-            <span className="max-w-36 truncate">
-              {isGroup && mainChatLabel
-                ? mainChatLabel
-                : t(sideChatMessages.mainChatTab)}
-            </span>
-          </button>
-          <span
-            aria-hidden="true"
-            className="ml-1.5 h-4 w-px shrink-0 bg-border/70"
-            data-testid="side-chat-main-divider"
-          />
-        </div>
-
-        {activeItems.map((item) => (
-          <SideChatTabPill
-            active={item.id === currentRoom.id}
-            closing={mutating}
-            directRoomId={directRoomId}
-            displayTitle={resolveSideChatTitle(item)}
-            groupPreviewActors={groupPreviewActors}
-            isGroup={isGroup}
-            item={item}
-            key={item.id}
-            onClose={() => archiveSideChat(item.id)}
-            onContextMenu={(event) =>
-              openSideChatContextMenu(event, item, false)
-            }
-            onSelect={() => {
-              if (item.id !== currentRoom.id) {
-                void navigate(roomChatHref(tenantId, item.id));
-              }
-            }}
-            renaming={renameTargetId === item.id}
-            running={
-              item.run_state === "running" || runningRoomIds.includes(item.id)
-            }
+    <>
+      <div
+        aria-label={t(
+          isGroup
+            ? sideChatMessages.groupThreadsRegion
+            : sideChatMessages.sideChatsRegion,
+        )}
+        className="@container flex w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-app-surface px-3 py-1.5"
+        data-parent-room-kind={parentRoomKind}
+        data-testid="side-chat-strip"
+        role="region"
+      >
+        {cleanupParent === directRoomId && (
+          <IdleSideChatsDialog
+            activeRoomId={currentRoom.id}
             tenantId={tenantId}
+            parentId={directRoomId}
+            runningRoomIds={runningRoomIds}
+            onClose={() => setCleanupParent(undefined)}
           />
-        ))}
-
-        {isSideChat && currentIsArchived && currentSideChat ? (
-          <SideChatTabPill
-            active
-            archived
-            closing={mutating}
-            directRoomId={directRoomId}
-            displayTitle={resolveSideChatTitle(currentSideChat)}
-            groupPreviewActors={groupPreviewActors}
-            isGroup={isGroup}
-            item={currentSideChat}
-            onContextMenu={(event) =>
-              openSideChatContextMenu(event, currentSideChat, true)
-            }
-            onSelect={() => undefined}
-            renaming={renameTargetId === currentSideChat.id}
-            running={
-              currentSideChat.run_state === "running" ||
-              runningRoomIds.includes(currentSideChat.id)
-            }
-            tenantId={tenantId}
-          />
-        ) : null}
-
-        {canCreate ? (
-          <button
-            aria-label={t(
-              isGroup
-                ? sideChatMessages.newGroupThreadAria
-                : sideChatMessages.newSideChatAria,
-            )}
-            className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:size-7 pointer-coarse:size-9"
-            data-testid="side-chat-strip-add"
-            disabled={creating}
-            onClick={onCreateSideChat}
-            title={t(
-              isGroup
-                ? sideChatMessages.newGroupThreadTooltip
-                : sideChatMessages.newSideChatTooltip,
-              {
-                shortcut: sideChatShortcutLabel(),
-              },
-            )}
-            type="button"
+        )}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+          <div
+            className="sticky left-0 z-10 -my-0.5 flex shrink-0 items-center self-stretch bg-app-surface py-0.5 pr-1.5"
+            data-testid="side-chat-main-pinned"
           >
-            <Icon icon={Add01Icon} size={14} />
-          </button>
-        ) : null}
-      </div>
-
-      <div className="flex shrink-0 items-center gap-1">
-        {archivedItems.length > 0 ? (
-          <div className="relative shrink-0" ref={archivedMenuRef}>
             <button
-              aria-expanded={archivedOpen}
-              className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              data-testid="side-chat-archived-toggle"
-              data-voice-risk="never"
-              onClick={() =>
-                dispatch({ kind: "toggle-archived", roomId: currentRoom.id })
-              }
+              aria-current={!isSideChat ? "page" : undefined}
+              className={cn(
+                "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 pointer-coarse:h-9",
+                !isSideChat
+                  ? "bg-primary/12 text-foreground shadow-xs ring-1 ring-primary/25"
+                  : "bg-transparent text-app-muted hover:bg-app-hover hover:text-foreground",
+              )}
+              data-pinned="true"
+              data-testid="side-chat-tab-main"
+              onAuxClick={(event) => {
+                if (event.button === 1) {
+                  event.preventDefault();
+                }
+              }}
+              onClick={() => {
+                if (isSideChat) {
+                  void navigate(roomChatHref(tenantId, directRoomId));
+                }
+              }}
+              onContextMenu={openMainContextMenu}
+              onMouseDown={(event) => {
+                if (event.button === 1) {
+                  event.preventDefault();
+                }
+              }}
+              title={t(
+                isGroup
+                  ? sideChatMessages.groupMainChatTitle
+                  : sideChatMessages.pinnedMainChatTitle,
+                {
+                  name: mainChatLabel,
+                },
+              )}
               type="button"
             >
-              <Icon icon={Clock04Icon} size={13} />
-              <span>
-                {t(sideChatMessages.archivedToggle, {
-                  count: archivedItems.length,
-                })}
-              </span>
-              <Icon icon={ArrowDown01Icon} size={12} />
-            </button>
-            {archivedOpen ? (
-              <div
-                className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-                data-testid="side-chat-archived-menu"
-              >
-                {archivedItems.map((item) => {
-                  const itemTitle = resolveSideChatTitle(item);
-                  return (
-                    <div
-                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
-                      key={item.id}
-                    >
-                      <button
-                        className="min-w-0 flex-1 truncate text-left text-foreground"
-                        onClick={() => {
-                          dispatch({ kind: "close-archived" });
-                          void navigate(roomChatHref(tenantId, item.id));
-                        }}
-                        title={itemTitle}
-                        type="button"
-                      >
-                        {itemTitle}
-                      </button>
-                      <Button
-                        className="!h-6 !rounded-md !px-2 text-2xs"
-                        disabled={mutating}
-                        onClick={() => {
-                          dispatch({ kind: "close-archived" });
-                          restoreSideChat(item.id);
-                        }}
-                        size="compact"
-                        tone="ghost"
-                      >
-                        {t(sideChatMessages.restoreAction)}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        {showRightActions ? (
-          <div
-            className="flex shrink-0 items-center gap-0.5 @2xl:gap-1"
-            data-testid="side-chat-actions"
-          >
-            {activeRename ? (
-              <form
-                className="flex items-center gap-1"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  submitRename();
-                }}
-              >
-                <input
-                  aria-label={t(sideChatMessages.renameTitle)}
-                  className="h-7 w-32 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring @xl:w-40"
-                  data-testid="side-chat-rename-input"
-                  maxLength={120}
-                  onChange={(event) =>
-                    dispatch({
-                      kind: "set-rename-draft",
-                      draft: event.target.value,
-                    })
+              {isGroup ? (
+                <GroupTabMiniAvatars actors={groupPreviewActors} />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="inline-flex shrink-0 text-app-muted/80"
+                  data-testid="side-chat-main-pin-icon"
+                >
+                  <Icon icon={PinIcon} size={11} />
+                </span>
+              )}
+              {!isGroup || mainChatRunning ? (
+                <CalmStatusDot
+                  halo={mainChatRunning}
+                  size="xs"
+                  srLabel={
+                    mainChatRunning
+                      ? t(sideChatMessages.runningStatus)
+                      : t(sideChatMessages.idleStatus)
                   }
-                  onKeyDown={(event) => {
-                    if (
-                      event.nativeEvent.isComposing ||
-                      event.keyCode === 229
-                    ) {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                      }
-                      return;
-                    }
-                    if (event.key === "Escape") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      dispatch({ kind: "cancel-rename" });
-                    }
-                  }}
-                  placeholder={t(sideChatMessages.renamePlaceholder)}
-                  ref={renameInputRef}
-                  value={activeRename.draft}
+                  tone={mainChatRunning ? "running" : "idle"}
                 />
-                <Button
-                  aria-label={t(sideChatMessages.saveAction)}
-                  className="!rounded-lg"
-                  data-testid="side-chat-rename-save"
-                  disabled={updateMutation.isPending}
-                  size="compactIcon"
-                  tone="primary"
-                  type="submit"
+              ) : null}
+              <span className="max-w-36 truncate">
+                {isGroup && mainChatLabel
+                  ? mainChatLabel
+                  : t(sideChatMessages.mainChatTab)}
+              </span>
+            </button>
+            <span
+              aria-hidden="true"
+              className="ml-1.5 h-4 w-px shrink-0 bg-border/70"
+              data-testid="side-chat-main-divider"
+            />
+          </div>
+
+          {activeItems.map((item) => (
+            <SideChatTabPill
+              active={item.id === currentRoom.id}
+              closing={mutating}
+              directRoomId={directRoomId}
+              displayTitle={resolveSideChatTitle(item)}
+              groupPreviewActors={groupPreviewActors}
+              isGroup={isGroup}
+              item={item}
+              key={item.id}
+              onClose={() => archiveSideChat(item.id)}
+              onContextMenu={(event) =>
+                openSideChatContextMenu(event, item, false)
+              }
+              onSelect={() => {
+                if (item.id !== currentRoom.id) {
+                  void navigate(roomChatHref(tenantId, item.id));
+                }
+              }}
+              renaming={renameTargetId === item.id}
+              running={
+                item.run_state === "running" || runningRoomIds.includes(item.id)
+              }
+              tenantId={tenantId}
+            />
+          ))}
+
+          {isSideChat && currentIsArchived && currentSideChat ? (
+            <SideChatTabPill
+              active
+              archived
+              closing={mutating}
+              directRoomId={directRoomId}
+              displayTitle={resolveSideChatTitle(currentSideChat)}
+              groupPreviewActors={groupPreviewActors}
+              isGroup={isGroup}
+              item={currentSideChat}
+              onContextMenu={(event) =>
+                openSideChatContextMenu(event, currentSideChat, true)
+              }
+              onSelect={() => undefined}
+              renaming={renameTargetId === currentSideChat.id}
+              running={
+                currentSideChat.run_state === "running" ||
+                runningRoomIds.includes(currentSideChat.id)
+              }
+              tenantId={tenantId}
+            />
+          ) : null}
+
+          {canCreate ? (
+            <button
+              aria-label={t(
+                isGroup
+                  ? sideChatMessages.newGroupThreadAria
+                  : sideChatMessages.newSideChatAria,
+              )}
+              className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:size-7 pointer-coarse:size-9"
+              data-testid="side-chat-strip-add"
+              disabled={creating}
+              onClick={onCreateSideChat}
+              title={t(
+                isGroup
+                  ? sideChatMessages.newGroupThreadTooltip
+                  : sideChatMessages.newSideChatTooltip,
+                {
+                  shortcut: sideChatShortcutLabel(),
+                },
+              )}
+              type="button"
+            >
+              <Icon icon={Add01Icon} size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {archivedItems.length > 0 ? (
+            <div className="relative shrink-0" ref={archivedMenuRef}>
+              <button
+                aria-expanded={archivedOpen}
+                className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid="side-chat-archived-toggle"
+                data-voice-risk="never"
+                onClick={() =>
+                  dispatch({ kind: "toggle-archived", roomId: currentRoom.id })
+                }
+                type="button"
+              >
+                <Icon icon={Clock04Icon} size={13} />
+                <span>
+                  {t(sideChatMessages.archivedToggle, {
+                    count: archivedItems.length,
+                  })}
+                </span>
+                <Icon icon={ArrowDown01Icon} size={12} />
+              </button>
+              {archivedOpen ? (
+                <div
+                  className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+                  data-testid="side-chat-archived-menu"
                 >
-                  <Icon icon={Tick02Icon} size={13} />
-                </Button>
-                <Button
-                  aria-label={t(sideChatMessages.cancelAction)}
-                  className="!rounded-lg"
-                  onClick={() => dispatch({ kind: "cancel-rename" })}
-                  size="compactIcon"
-                  tone="ghost"
+                  {archivedItems.map((item) => {
+                    const itemTitle = resolveSideChatTitle(item);
+                    return (
+                      <div
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
+                        key={item.id}
+                      >
+                        <button
+                          className="min-w-0 flex-1 truncate text-left text-foreground"
+                          onClick={() => {
+                            dispatch({ kind: "close-archived" });
+                            void navigate(roomChatHref(tenantId, item.id));
+                          }}
+                          title={itemTitle}
+                          type="button"
+                        >
+                          {itemTitle}
+                        </button>
+                        <Button
+                          className="!h-6 !rounded-md !px-2 text-2xs"
+                          disabled={mutating}
+                          onClick={() => {
+                            dispatch({ kind: "close-archived" });
+                            restoreSideChat(item.id);
+                          }}
+                          size="compact"
+                          tone="ghost"
+                        >
+                          {t(sideChatMessages.restoreAction)}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {showRightActions ? (
+            <div
+              className="flex shrink-0 items-center gap-0.5 @2xl:gap-1"
+              data-testid="side-chat-actions"
+            >
+              {activeRename ? (
+                <form
+                  className="flex items-center gap-1"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    submitRename();
+                  }}
                 >
-                  <Icon icon={Cancel01Icon} size={13} />
-                </Button>
-              </form>
-            ) : (
-              <>
-                <Button
-                  aria-label={t(sideChatMessages.renameAction)}
-                  className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
-                  data-testid="side-chat-rename-button"
-                  onClick={() =>
-                    dispatch({
-                      initialDraft: currentSideChatResolvedTitle,
-                      kind: "begin-rename",
-                      roomId: currentRoom.id,
-                      target: {
-                        id: currentRoom.id,
-                        title: currentSideChat?.title ?? currentRoom.name,
-                      },
-                    })
-                  }
-                  size="compact"
-                  title={t(sideChatMessages.renameAction)}
-                  tone="ghost"
-                >
-                  <Icon icon={Edit02Icon} size={13} />
-                  <span className="hidden @3xl:inline">
-                    {t(sideChatMessages.renameAction)}
-                  </span>
-                </Button>
-                {onCompareBranch ? (
+                  <input
+                    aria-label={t(sideChatMessages.renameTitle)}
+                    className="h-7 w-32 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring @xl:w-40"
+                    data-testid="side-chat-rename-input"
+                    maxLength={120}
+                    onChange={(event) =>
+                      dispatch({
+                        kind: "set-rename-draft",
+                        draft: event.target.value,
+                      })
+                    }
+                    onKeyDown={(event) => {
+                      if (
+                        event.nativeEvent.isComposing ||
+                        event.keyCode === 229
+                      ) {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                        }
+                        return;
+                      }
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        dispatch({ kind: "cancel-rename" });
+                      }
+                    }}
+                    placeholder={t(sideChatMessages.renamePlaceholder)}
+                    ref={renameInputRef}
+                    value={activeRename.draft}
+                  />
                   <Button
-                    aria-label={t(sideChatMessages.compareBranch)}
-                    className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
-                    onClick={onCompareBranch}
-                    size="compact"
-                    title={t(sideChatMessages.compareBranch)}
-                    tone="subtle"
+                    aria-label={t(sideChatMessages.saveAction)}
+                    className="!rounded-lg"
+                    data-testid="side-chat-rename-save"
+                    disabled={updateMutation.isPending}
+                    size="compactIcon"
+                    tone="primary"
+                    type="submit"
                   >
-                    <Icon icon={GitBranchIcon} size={13} />
-                    <span className="hidden @sm:inline">
-                      {t(sideChatMessages.compareBranch)}
-                    </span>
+                    <Icon icon={Tick02Icon} size={13} />
                   </Button>
-                ) : (
                   <Button
-                    aria-label={t(sideChatMessages.recapAction)}
-                    className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
-                    data-testid="side-chat-recap-button"
-                    disabled={currentRoom.direct_peer_active === false}
+                    aria-label={t(sideChatMessages.cancelAction)}
+                    className="!rounded-lg"
+                    onClick={() => dispatch({ kind: "cancel-rename" })}
+                    size="compactIcon"
+                    tone="ghost"
+                  >
+                    <Icon icon={Cancel01Icon} size={13} />
+                  </Button>
+                </form>
+              ) : (
+                <>
+                  <Button
+                    aria-label={t(sideChatMessages.renameAction)}
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
+                    data-testid="side-chat-rename-button"
                     onClick={() =>
                       dispatch({
-                        directRoomId,
-                        kind: "open-recap",
-                        openedRoomId: currentRoom.id,
+                        initialDraft: currentSideChatResolvedTitle,
+                        kind: "begin-rename",
+                        roomId: currentRoom.id,
                         target: {
                           id: currentRoom.id,
-                          title: currentSideChatResolvedTitle,
+                          title: currentSideChat?.title ?? currentRoom.name,
                         },
                       })
                     }
                     size="compact"
-                    title={t(sideChatMessages.recapAction)}
+                    title={t(sideChatMessages.renameAction)}
                     tone="ghost"
                   >
-                    <Icon icon={SentIcon} size={13} />
-                    <span className="hidden @2xl:inline">
-                      {t(sideChatMessages.recapAction)}
-                    </span>
-                  </Button>
-                )}
-                {currentIsArchived ? (
-                  <Button
-                    aria-label={t(sideChatMessages.restoreAction)}
-                    className="!h-7 !rounded-lg !px-1.5 text-xs @lg:!px-2"
-                    data-testid="side-chat-restore-button"
-                    disabled={mutating}
-                    onClick={() => restoreSideChat(currentRoom.id)}
-                    size="compact"
-                    title={t(sideChatMessages.restoreAction)}
-                    tone="subtle"
-                  >
-                    <Icon icon={ArrowTurnBackwardIcon} size={13} />
-                    <span className="hidden @lg:inline">
-                      {t(sideChatMessages.restoreAction)}
-                    </span>
-                  </Button>
-                ) : (
-                  <Button
-                    aria-label={t(sideChatMessages.archiveAction)}
-                    className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
-                    data-testid="side-chat-archive-button"
-                    data-voice-risk="never"
-                    disabled={mutating}
-                    onClick={() => archiveSideChat(currentRoom.id)}
-                    size="compact"
-                    title={t(sideChatMessages.archiveAction)}
-                    tone="ghost"
-                  >
-                    <Icon icon={Archive02Icon} size={13} />
+                    <Icon icon={Edit02Icon} size={13} />
                     <span className="hidden @3xl:inline">
-                      {t(sideChatMessages.archiveAction)}
+                      {t(sideChatMessages.renameAction)}
                     </span>
                   </Button>
-                )}
-              </>
-            )}
-          </div>
+                  {onCompareBranch ? (
+                    <Button
+                      aria-label={t(sideChatMessages.compareBranch)}
+                      className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
+                      onClick={onCompareBranch}
+                      size="compact"
+                      title={t(sideChatMessages.compareBranch)}
+                      tone="subtle"
+                    >
+                      <Icon icon={GitBranchIcon} size={13} />
+                      <span className="hidden @sm:inline">
+                        {t(sideChatMessages.compareBranch)}
+                      </span>
+                    </Button>
+                  ) : (
+                    <Button
+                      aria-label={t(sideChatMessages.recapAction)}
+                      className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
+                      data-testid="side-chat-recap-button"
+                      disabled={currentRoom.direct_peer_active === false}
+                      onClick={() =>
+                        dispatch({
+                          directRoomId,
+                          kind: "open-recap",
+                          openedRoomId: currentRoom.id,
+                          target: {
+                            id: currentRoom.id,
+                            title: currentSideChatResolvedTitle,
+                          },
+                        })
+                      }
+                      size="compact"
+                      title={t(sideChatMessages.recapAction)}
+                      tone="ghost"
+                    >
+                      <Icon icon={SentIcon} size={13} />
+                      <span className="hidden @2xl:inline">
+                        {t(sideChatMessages.recapAction)}
+                      </span>
+                    </Button>
+                  )}
+                  {currentIsArchived ? (
+                    <Button
+                      aria-label={t(sideChatMessages.restoreAction)}
+                      className="!h-7 !rounded-lg !px-1.5 text-xs @lg:!px-2"
+                      data-testid="side-chat-restore-button"
+                      disabled={mutating}
+                      onClick={() => restoreSideChat(currentRoom.id)}
+                      size="compact"
+                      title={t(sideChatMessages.restoreAction)}
+                      tone="subtle"
+                    >
+                      <Icon icon={ArrowTurnBackwardIcon} size={13} />
+                      <span className="hidden @lg:inline">
+                        {t(sideChatMessages.restoreAction)}
+                      </span>
+                    </Button>
+                  ) : (
+                    <Button
+                      aria-label={t(sideChatMessages.archiveAction)}
+                      className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
+                      data-testid="side-chat-archive-button"
+                      data-voice-risk="never"
+                      disabled={mutating}
+                      onClick={() => archiveSideChat(currentRoom.id)}
+                      size="compact"
+                      title={t(sideChatMessages.archiveAction)}
+                      tone="ghost"
+                    >
+                      <Icon icon={Archive02Icon} size={13} />
+                      <span className="hidden @3xl:inline">
+                        {t(sideChatMessages.archiveAction)}
+                      </span>
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
+          ) : null}
+        </div>
+
+        {activeContextMenu ? (
+          <SideChatContextMenu
+            anchor={activeContextMenu.anchor}
+            ariaLabel={
+              activeContextMenu.kind === "main"
+                ? t(sideChatMessages.mainContextMenuAria)
+                : t(sideChatMessages.tabContextMenuAria)
+            }
+            items={buildContextMenuItems(activeContextMenu)}
+            onClose={() => dispatch({ kind: "close-context-menu" })}
+            x={activeContextMenu.x}
+            y={activeContextMenu.y}
+          />
+        ) : null}
+
+        {activeRecap ? (
+          <ModalDialog
+            description={t(sideChatMessages.recapDialogDescription)}
+            footer={
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  data-voice-close=""
+                  disabled={recapSubmittingCurrent}
+                  onClick={() => dispatch({ kind: "close-recap" })}
+                  tone="secondary"
+                >
+                  {t(sideChatMessages.cancelAction)}
+                </Button>
+                <Button
+                  data-testid="side-chat-recap-submit"
+                  data-voice-risk="never"
+                  disabled={recapSubmittingCurrent}
+                  loading={recapSubmittingCurrent}
+                  onClick={() => {
+                    recapMutation.mutate({
+                      archive: activeRecap.archive,
+                      directRoomId: activeRecap.directRoomId,
+                      openedRoomId: activeRecap.openedRoomId,
+                      sideChatId: activeRecap.target.id,
+                      summary: activeRecap.summary,
+                    });
+                  }}
+                  tone="primary"
+                >
+                  {t(sideChatMessages.recapSubmit)}
+                </Button>
+              </div>
+            }
+            onClose={() => dispatch({ kind: "close-recap" })}
+            size="sm"
+            title={t(sideChatMessages.recapDialogTitle)}
+          >
+            <div className="flex flex-col gap-3 px-5 py-4">
+              <p
+                className="truncate text-xs font-medium text-app-muted"
+                data-testid="side-chat-recap-target"
+                title={activeRecap.target.title}
+              >
+                {activeRecap.target.title}
+              </p>
+              <Suspense fallback={null}>
+                <LazySideChatRecapPreviewPanel
+                  draftSummary={activeRecap.summary}
+                  isPending={recapSubmittingCurrent}
+                  latestMessage={recapTargetItem?.latest_message}
+                  mainChatLabel={
+                    mainChatLabel || t(sideChatMessages.mainChatTab)
+                  }
+                  onPrefillDraft={(draft) => {
+                    dispatch({ kind: "set-recap-summary", summary: draft });
+                    recapTextareaRef.current?.focus();
+                  }}
+                  sideChatId={activeRecap.target.id}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+              <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+                <span>{t(sideChatMessages.recapSummaryLabel)}</span>
+                <textarea
+                  className="min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
+                  data-testid="side-chat-recap-textarea"
+                  maxLength={10000}
+                  onChange={(event) =>
+                    dispatch({
+                      kind: "set-recap-summary",
+                      summary: event.target.value,
+                    })
+                  }
+                  placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
+                  ref={recapTextareaRef}
+                  value={activeRecap.summary}
+                />
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                <input
+                  checked={activeRecap.archive}
+                  className="size-4 rounded border-border accent-primary"
+                  data-testid="side-chat-recap-archive-checkbox"
+                  onChange={(event) =>
+                    dispatch({
+                      kind: "set-recap-archive",
+                      archive: event.target.checked,
+                    })
+                  }
+                  type="checkbox"
+                />
+                <span>{t(sideChatMessages.recapArchiveCheckbox)}</span>
+              </label>
+              {activeRecap.error ? (
+                <p className="text-xs text-destructive" role="alert">
+                  {activeRecap.error}
+                </p>
+              ) : null}
+            </div>
+          </ModalDialog>
         ) : null}
       </div>
-
-      {activeContextMenu ? (
-        <SideChatContextMenu
-          anchor={activeContextMenu.anchor}
-          ariaLabel={
-            activeContextMenu.kind === "main"
-              ? t(sideChatMessages.mainContextMenuAria)
-              : t(sideChatMessages.tabContextMenuAria)
-          }
-          items={buildContextMenuItems(activeContextMenu)}
-          onClose={() => dispatch({ kind: "close-context-menu" })}
-          x={activeContextMenu.x}
-          y={activeContextMenu.y}
-        />
+      {showVerificationRollup ? (
+        <Suspense fallback={null}>
+          <LazySideChatVerificationRollup
+            currentRoom={currentRoom}
+            defaultSideChatTitle={defaultTabTitle}
+            directRoomId={directRoomId}
+            runningRoomIds={runningRoomIds}
+            sideChats={allItems}
+            tenantId={tenantId}
+          />
+        </Suspense>
       ) : null}
-
-      {activeRecap ? (
-        <ModalDialog
-          description={t(sideChatMessages.recapDialogDescription)}
-          footer={
-            <div className="flex items-center justify-end gap-2">
-              <Button
-                data-voice-close=""
-                disabled={recapSubmittingCurrent}
-                onClick={() => dispatch({ kind: "close-recap" })}
-                tone="secondary"
-              >
-                {t(sideChatMessages.cancelAction)}
-              </Button>
-              <Button
-                data-testid="side-chat-recap-submit"
-                data-voice-risk="never"
-                disabled={recapSubmittingCurrent}
-                loading={recapSubmittingCurrent}
-                onClick={() => {
-                  recapMutation.mutate({
-                    archive: activeRecap.archive,
-                    directRoomId: activeRecap.directRoomId,
-                    openedRoomId: activeRecap.openedRoomId,
-                    sideChatId: activeRecap.target.id,
-                    summary: activeRecap.summary,
-                  });
-                }}
-                tone="primary"
-              >
-                {t(sideChatMessages.recapSubmit)}
-              </Button>
-            </div>
-          }
-          onClose={() => dispatch({ kind: "close-recap" })}
-          size="sm"
-          title={t(sideChatMessages.recapDialogTitle)}
-        >
-          <div className="flex flex-col gap-3 px-5 py-4">
-            <p
-              className="truncate text-xs font-medium text-app-muted"
-              data-testid="side-chat-recap-target"
-              title={activeRecap.target.title}
-            >
-              {activeRecap.target.title}
-            </p>
-            <Suspense fallback={null}>
-              <LazySideChatRecapPreviewPanel
-                draftSummary={activeRecap.summary}
-                isPending={recapSubmittingCurrent}
-                latestMessage={recapTargetItem?.latest_message}
-                mainChatLabel={mainChatLabel || t(sideChatMessages.mainChatTab)}
-                onPrefillDraft={(draft) => {
-                  dispatch({ kind: "set-recap-summary", summary: draft });
-                  recapTextareaRef.current?.focus();
-                }}
-                sideChatId={activeRecap.target.id}
-                tenantId={tenantId}
-              />
-            </Suspense>
-            <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-              <span>{t(sideChatMessages.recapSummaryLabel)}</span>
-              <textarea
-                className="min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
-                data-testid="side-chat-recap-textarea"
-                maxLength={10000}
-                onChange={(event) =>
-                  dispatch({
-                    kind: "set-recap-summary",
-                    summary: event.target.value,
-                  })
-                }
-                placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
-                ref={recapTextareaRef}
-                value={activeRecap.summary}
-              />
-            </label>
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-              <input
-                checked={activeRecap.archive}
-                className="size-4 rounded border-border accent-primary"
-                data-testid="side-chat-recap-archive-checkbox"
-                onChange={(event) =>
-                  dispatch({
-                    kind: "set-recap-archive",
-                    archive: event.target.checked,
-                  })
-                }
-                type="checkbox"
-              />
-              <span>{t(sideChatMessages.recapArchiveCheckbox)}</span>
-            </label>
-            {activeRecap.error ? (
-              <p className="text-xs text-destructive" role="alert">
-                {activeRecap.error}
-              </p>
-            ) : null}
-          </div>
-        </ModalDialog>
-      ) : null}
-    </div>
+    </>
   );
 }
 

@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import {
   TeamHubError,
@@ -20,6 +21,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import {
   type AutoReviewClient,
@@ -114,7 +116,16 @@ export interface AutoreviewConsoleSectionProps {
 const WRAPPABLE_STATUS_PILL_CLASSES =
   "[&>.town-badge]:h-auto! [&>.town-badge]:min-h-[22px]! [&>.town-badge]:min-w-0! [&>.town-badge]:max-w-full! [&>.town-badge]:shrink! [&>.town-badge]:py-0.5! [&>.town-badge]:whitespace-normal! [&>.town-badge]:break-words!";
 
-export function AutoreviewConsoleSection({
+export function AutoreviewConsoleSection(props: AutoreviewConsoleSectionProps) {
+  return (
+    <AutoreviewConsoleSectionBody
+      key={`${props.tenantId}:${props.computerId}`}
+      {...props}
+    />
+  );
+}
+
+function AutoreviewConsoleSectionBody({
   client: clientOverride,
   computerId,
   tenantId,
@@ -328,7 +339,20 @@ export function AutoreviewConsoleSection({
   }
 
   if (!overview) {
-    return null;
+    return (
+      <section
+        aria-busy="true"
+        aria-label={t(uxr.autoreviewLoadingLabel)}
+        className="flex min-h-48 min-w-0 flex-col gap-3 rounded-2xl border border-border bg-app-surface p-5"
+        data-testid="autoreview-console-loading"
+        role="status"
+      >
+        <span className="sr-only">{t(uxr.autoreviewLoadingLabel)}</span>
+        <Skeleton className="h-5 w-48 rounded-lg" />
+        <Skeleton className="h-16 w-full rounded-xl" />
+        <Skeleton className="h-20 w-full rounded-xl" />
+      </section>
+    );
   }
 
   const entLock = overview.enterprise_lock;

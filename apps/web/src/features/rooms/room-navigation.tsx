@@ -98,6 +98,10 @@ import {
   useChatListToggleFocusBridge,
   useChatListToggleShortcut,
 } from "./chat-list-toggle-focus-bridge";
+import {
+  resolveInterfaceLayoutPolicy,
+  resolvePrimaryNavForPolicy,
+} from "./interface-mode/layout-policy";
 import { PRIMARY_NAV_PRESENTATION } from "./primary-navigation/primary-nav-icons";
 import {
   resolveContextualRailTools,
@@ -309,20 +313,20 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/rooms`) ||
     effectivePathname.startsWith(`${encodedTenantPrefix}/rooms`);
   const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
-  // When hosted inside RoomShell in Expert mode, off-room Live Center opens
-  // navigate back to /rooms/* and render inline in the secondary sidebar rather
-  // than flashing the full-screen overlay drawer while the route transitions,
-  // unless an in-place overlay presentation was explicitly requested.
+  const layoutPolicy = useMemo(
+    () => resolveInterfaceLayoutPolicy(simpleChat ? "simple" : "expert"),
+    [simpleChat],
+  );
+  // Both Everyday and Engineering modes host the inline Action Center drawer
+  // inside the left secondary sidebar on /rooms/* unless an explicit overlay
+  // presentation was requested.
   const forceOverlayActionCenter = Boolean(
     effectiveActionCenterTabRequest?.overlay,
   );
   const usesInlineActionCenterOnRooms =
-    !simpleChat && Boolean(onOpenActionCenter) && !forceOverlayActionCenter;
+    Boolean(onOpenActionCenter) && !forceOverlayActionCenter;
   const inlineActionCenter =
-    actionCenterOpen &&
-    roomNavigationVisible &&
-    !simpleChat &&
-    !forceOverlayActionCenter;
+    actionCenterOpen && roomNavigationVisible && !forceOverlayActionCenter;
   const overlayActionCenter =
     actionCenterOpen && !inlineActionCenter && !usesInlineActionCenterOnRooms;
   const prefetchLiveCenter = useCallback(() => {
@@ -344,7 +348,7 @@ export function RoomNavigation({
   ]);
   const openActionCenter = useCallback(
     (tab?: ActionCenterTab) => {
-      if (simpleChat || (!roomNavigationVisible && !onOpenActionCenter)) {
+      if (!roomNavigationVisible && !onOpenActionCenter) {
         onCloseMobile();
       } else {
         expandLeftSidebar();
@@ -366,7 +370,6 @@ export function RoomNavigation({
       onCloseMobile,
       onOpenActionCenter,
       roomNavigationVisible,
-      simpleChat,
     ],
   );
   useEffect(() => {
@@ -587,7 +590,7 @@ export function RoomNavigation({
     const visible = (id: PrimaryNavItemId) =>
       labs.isNavItemVisible(id) &&
       !isNavItemDisabledByCoreModules(id, coreModules.disabledSet);
-    return {
+    const engineeringZones = {
       hiddenItems: resolved.hiddenItems.filter(visible),
       primaryItems: resolved.primaryItems.filter(visible),
       temporaryActiveItem:
@@ -596,7 +599,19 @@ export function RoomNavigation({
           : null,
       utilityItems: resolved.utilityItems.filter(visible),
     };
-  }, [activeRouteItemId, coreModules.disabledSet, labs, navPreferences]);
+    return resolvePrimaryNavForPolicy(
+      layoutPolicy,
+      engineeringZones,
+      visible,
+      activeRouteItemId,
+    );
+  }, [
+    activeRouteItemId,
+    coreModules.disabledSet,
+    labs,
+    layoutPolicy,
+    navPreferences,
+  ]);
 
   // Stay subscribed across every signed-in route so the primary rail badge
   // never goes blind outside /rooms, throttling slightly while off /rooms.
@@ -838,6 +853,7 @@ export function RoomNavigation({
 
   const actionCenterInMore = navZones.hiddenItems.includes("action-center");
   const terminalInMore =
+    layoutPolicy.showEngineeringNavItems &&
     coreModules.isEnabled("terminal-workspace") &&
     !actionCenterSummary.activeTerminals.length;
   const moreMenuItems = useMemo<ActionMenuItem[]>(() => {
@@ -909,12 +925,14 @@ export function RoomNavigation({
           items.length > 0 && navZones.hiddenItems.at(-1) !== "connectors",
       });
     }
-    items.push({
-      icon: <Icon icon={Settings01Icon} size={16} />,
-      label: t(navigationMessages.customizeNavigation),
-      onSelect: () => setCustomizerOpen(true),
-      separatorBefore: items.length > 0,
-    });
+    if (layoutPolicy.showPrimaryRailCustomization) {
+      items.push({
+        icon: <Icon icon={Settings01Icon} size={16} />,
+        label: t(navigationMessages.customizeNavigation),
+        onSelect: () => setCustomizerOpen(true),
+        separatorBefore: items.length > 0,
+      });
+    }
     return items;
   }, [
     actionCenterOpen,
@@ -924,6 +942,7 @@ export function RoomNavigation({
     expandLeftSidebar,
     handleActionCenterRailClick,
     inlineActionCenter,
+    layoutPolicy.showPrimaryRailCustomization,
     navZones.hiddenItems,
     navigate,
     onCloseMobile,
@@ -1046,11 +1065,31 @@ export function RoomNavigation({
           hasBackgroundTasks={runningTasks.length > 0}
           key={id}
           onClick={handleActionCenterRailClick}
-          onContextMenu={(event) => handleItemContextMenu(event, id)}
-          onDragEnd={clearRailDrag}
-          onDragOver={(event) => handleItemDragOver(event, id, zone)}
-          onDragStart={(event) => handleItemDragStart(event, id)}
-          onDrop={(event) => handleItemDrop(event, id, zone)}
+          onContextMenu={
+            layoutPolicy.showPrimaryRailCustomization
+              ? (event) => handleItemContextMenu(event, id)
+              : undefined
+          }
+          onDragEnd={
+            layoutPolicy.showPrimaryRailCustomization
+              ? clearRailDrag
+              : undefined
+          }
+          onDragOver={
+            layoutPolicy.showPrimaryRailCustomization
+              ? (event) => handleItemDragOver(event, id, zone)
+              : undefined
+          }
+          onDragStart={
+            layoutPolicy.showPrimaryRailCustomization
+              ? (event) => handleItemDragStart(event, id)
+              : undefined
+          }
+          onDrop={
+            layoutPolicy.showPrimaryRailCustomization
+              ? (event) => handleItemDrop(event, id, zone)
+              : undefined
+          }
           onPrefetch={prefetchLiveCenter}
           ref={actionCenterButtonRef}
           runningCount={actionCenterSummary.runningCount}
@@ -1060,6 +1099,8 @@ export function RoomNavigation({
 
     const to = routeTargetFor(id) ?? `/t/${tenant.id}/rooms`;
     const isMessagesLink = id === "messages";
+    const canCustomize =
+      !options.temporary && layoutPolicy.showPrimaryRailCustomization;
     return (
       <RailLink
         active={
@@ -1069,27 +1110,27 @@ export function RoomNavigation({
         }
         dragging={isDragging}
         dropPosition={dropPosition}
-        draggable={!options.temporary}
+        draggable={canCustomize}
         icon={<RoomRailGlyph icon={presentation.icon} />}
         itemId={id}
         key={options.temporary ? `temp:${id}` : id}
         label={label}
-        onContextMenu={(event) => handleItemContextMenu(event, id)}
-        onDragEnd={options.temporary ? undefined : clearRailDrag}
+        onContextMenu={
+          layoutPolicy.showPrimaryRailCustomization
+            ? (event) => handleItemContextMenu(event, id)
+            : undefined
+        }
+        onDragEnd={canCustomize ? clearRailDrag : undefined}
         onDragOver={
-          options.temporary
-            ? undefined
-            : (event) => handleItemDragOver(event, id, zone)
+          canCustomize
+            ? (event) => handleItemDragOver(event, id, zone)
+            : undefined
         }
         onDragStart={
-          options.temporary
-            ? undefined
-            : (event) => handleItemDragStart(event, id)
+          canCustomize ? (event) => handleItemDragStart(event, id) : undefined
         }
         onDrop={
-          options.temporary
-            ? undefined
-            : (event) => handleItemDrop(event, id, zone)
+          canCustomize ? (event) => handleItemDrop(event, id, zone) : undefined
         }
         onNavigate={(event) => {
           if (isMessagesLink && roomNavigationVisible) {
@@ -1468,7 +1509,8 @@ export function RoomNavigation({
                     temporary: true,
                   })
                 : null}
-              {coreModules.isEnabled("terminal-workspace") ? (
+              {layoutPolicy.showEngineeringNavItems &&
+              coreModules.isEnabled("terminal-workspace") ? (
                 <TerminalRailButton
                   expanded={railExpanded}
                   pending={actionCenterSummary.activeTerminals[0]}

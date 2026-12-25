@@ -523,7 +523,12 @@ export function TtsModelDialogs({
       closeOnBackdrop
       footer={
         <div className="flex justify-end gap-2">
-          <Button onClick={onCloseDelete} size="compact" tone="secondary">
+          <Button
+            data-voice-close=""
+            onClick={onCloseDelete}
+            size="compact"
+            tone="secondary"
+          >
             {t(commonMessages.cancel)}
           </Button>
           <Button

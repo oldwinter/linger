@@ -1,0 +1,38 @@
+{
+  "verificationRollupLingerx": {
+    "regionAria": "多 Agent 验证汇总",
+    "title": "验证汇总",
+    "itemCount": {
+      "other": "{count} 项检查"
+    },
+    "toggleExpandAria": "展开验证汇总详情",
+    "toggleCollapseAria": "收起验证汇总详情",
+    "consensusCount": "共识 {count}",
+    "divergenceCount": "分歧 {count}",
+    "gapCount": "缺口 {count}",
+    "inProgressCount": "进行中 {count}",
+    "statusVerified": "已验证",
+    "statusDiverged": "有分歧",
+    "statusGap": "有缺口",
+    "statusInProgress": "进行中",
+    "sourceKindSideChat": "旁聊",
+    "sourceKindDelegatedTask": "委派任务",
+    "checkedScopeLabel": "查了什么",
+    "conclusionLabel": "结论",
+    "evidenceLabel": "证据",
+    "evidenceSourceMessage": "原对话消息",
+    "evidenceExternalLinkAria": "打开 {name} 的外部证据链接",
+    "emptyConclusionFallback": "暂无记录结论。",
+    "returnToSourceAction": "回到原对话追问",
+    "returnToSourceAria": "回到 {name} 对话追问",
+    "badgeArchived": "已归档",
+    "badgeReadOnly": "只读",
+    "badgeOfflineCached": "离线缓存",
+    "badgeEmptyCache": "仅摘要",
+    "disabledReasonArchived": "该对话已归档，当前仅展示只读缓存摘要。",
+    "disabledReasonReadOnly": "当前对话为只读状态，暂不支持发起追问。",
+    "disabledReasonOffline": "当前处于离线状态，恢复连接前仅展示缓存摘要。",
+    "disabledReasonEmptyCache": "暂无已缓存的原对话消息，暂不可直接追问。",
+    "readOnlySummaryNote": "当前展示该工作区已缓存的只读摘要。"
+  }
+}

@@ -2083,7 +2083,9 @@ describe("Connected apps", () => {
     });
     expect(within(providerSection).getByText("Composio")).toBeVisible();
     expect(
-      within(providerSection).getByRole("button", { name: "Replace key" }),
+      within(providerSection).getByRole("button", {
+        name: "Replace key for Composio",
+      }),
     ).toBeVisible();
 
     // Hidden when filtering to a category tab, Web search, or Webhooks.
@@ -2144,7 +2146,9 @@ describe("Connected apps", () => {
     });
     expect(within(unconfiguredSection).queryByText("Not set")).toBeNull();
     expect(
-      within(unconfiguredSection).getByRole("button", { name: "Add key" }),
+      within(unconfiguredSection).getByRole("button", {
+        name: "Add key for Composio",
+      }),
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("switch", { name: "Connected only" }));

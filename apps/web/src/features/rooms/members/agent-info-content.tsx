@@ -137,6 +137,7 @@ export function AgentInfoContent({
   runtimeContextCard,
   runtimeDetails,
   tenantId,
+  workingFolderCard,
 }: {
   actor: TeamHubActor;
   batchAccountId?: string;
@@ -156,6 +157,7 @@ export function AgentInfoContent({
   dialogs?: ReactNode;
   runtimeContextCard?: ReactNode;
   runtimeDetails?: ReactNode;
+  workingFolderCard?: ReactNode;
   onEditIdentity?: () => void;
   /** Routines are listed per Room, so the Routines tab needs the open Room. */
   roomId?: string;
@@ -310,6 +312,7 @@ export function AgentInfoContent({
         id={`${tabId}-basic`}
         aria-labelledby={`${tabId}-tab-basic`}
       >
+        {workingFolderCard}
         {details}
         {batchAccountId ? (
           <div className={AGENT_INFO_SECTION_INSET_CLASS}>

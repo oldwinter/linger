@@ -13,6 +13,7 @@ import { NavLink } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useCoreModuleEnabled } from "@/features/core-modules";
+import { interfaceLayoutMessages } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -54,7 +55,7 @@ export function SimpleSettingsReturnBar({
         type="button"
       >
         <Icon icon={ArrowLeft02Icon} size={14} />
-        <span>{t(m.settingsBackToSimple)}</span>
+        <span>{t(interfaceLayoutMessages.backToEverydayChat)}</span>
       </button>
       {onboarding && pairing ? (
         <div className="flex items-center gap-1.5" data-desktop-no-drag="">
@@ -160,7 +161,9 @@ export function SimpleSettingsEssentialsNav({
         >
           <Icon icon={expanded ? ArrowUp01Icon : ArrowDown01Icon} size={13} />
           <span>
-            {expanded ? t(m.settingsHideAllExpert) : t(m.settingsShowAllExpert)}
+            {expanded
+              ? t(interfaceLayoutMessages.hideAllEngineeringSettings)
+              : t(interfaceLayoutMessages.showAllEngineeringSettings)}
           </span>
         </button>
       </div>

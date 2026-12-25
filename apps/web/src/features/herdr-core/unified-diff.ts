@@ -211,16 +211,24 @@ export function parseUnifiedDiff(
   return files;
 }
 
+export interface CollectedDiffSnippet {
+  readonly lines: readonly string[];
+  readonly startLine: number | null;
+  readonly endLine: number | null;
+}
+
 /**
  * Collects a bounded slice of diff lines centered on `lineIndex` within the
- * same hunk so line-level review annotations carry enough surrounding context.
+ * same hunk along with the exact min/max line numbers of the collected slice.
  */
-export function collectDiffSnippet(
+export function collectDiffSnippetRange(
   lines: readonly UnifiedDiffLine[],
   lineIndex: number,
   radius = 2,
-): readonly string[] {
-  if (lineIndex < 0 || lineIndex >= lines.length) return [];
+): CollectedDiffSnippet {
+  if (lineIndex < 0 || lineIndex >= lines.length) {
+    return { lines: [], startLine: null, endLine: null };
+  }
   let start = Math.max(0, lineIndex - radius);
   let end = Math.min(lines.length - 1, lineIndex + radius);
 
@@ -237,7 +245,27 @@ export function collectDiffSnippet(
     }
   }
 
-  return lines.slice(start, end + 1).map((entry) => entry.raw);
+  const slice = lines.slice(start, end + 1);
+  const lineNumbers = slice
+    .map((entry) => entry.newLine ?? entry.oldLine)
+    .filter((num): num is number => typeof num === "number" && num > 0);
+  return {
+    lines: slice.map((entry) => entry.raw),
+    startLine: lineNumbers.length > 0 ? Math.min(...lineNumbers) : null,
+    endLine: lineNumbers.length > 0 ? Math.max(...lineNumbers) : null,
+  };
+}
+
+/**
+ * Collects a bounded slice of diff lines centered on `lineIndex` within the
+ * same hunk so line-level review annotations carry enough surrounding context.
+ */
+export function collectDiffSnippet(
+  lines: readonly UnifiedDiffLine[],
+  lineIndex: number,
+  radius = 2,
+): readonly string[] {
+  return collectDiffSnippetRange(lines, lineIndex, radius).lines;
 }
 
 /**

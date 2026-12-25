@@ -1091,7 +1091,7 @@ describe("Account API keys", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(
-      await screen.findByRole("button", { name: "Add key" }),
+      await screen.findByRole("button", { name: "Add key for Composio" }),
     ).toBeVisible();
     expect(screen.queryByText("Not set")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();

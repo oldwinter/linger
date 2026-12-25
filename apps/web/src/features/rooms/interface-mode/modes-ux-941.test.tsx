@@ -23,14 +23,32 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { RoomShell } from "../room-shell";
 import { modeKey, silence } from "./discovery";
-import { ComposerTools, Invitation, useModeMenu } from "./mode-controls";
+import { ComposerTools, useModeMenu } from "./mode-controls";
 import { useInterfacePreferences } from "./use-interface-preferences";
 import { InterfaceContext } from "./workspace-context";
 
+function ModeMenuTrigger({
+  onObservedItems,
+}: {
+  readonly onObservedItems?: (count: number) => void;
+}) {
+  const menu = useModeMenu();
+  onObservedItems?.(menu.items.length);
+  return (
+    <ActionMenu
+      items={menu.items}
+      label="Room actions"
+      onOpenChange={menu.onOpenChange}
+    />
+  );
+}
+
 function ModeMenuHarness({
   showExplore = true,
+  onObservedItems,
 }: {
   readonly showExplore?: boolean;
+  readonly onObservedItems?: (count: number) => void;
 }) {
   const mode = useInterfacePreferences("mode-submenu-test");
   return (
@@ -38,7 +56,6 @@ function ModeMenuHarness({
       value={{
         ...mode,
         ComposerTools,
-        Invitation,
         busy: false,
         createRoom: vi.fn(),
         direct: true,
@@ -51,19 +68,8 @@ function ModeMenuHarness({
         showExplore,
       }}
     >
-      <ModeMenuTrigger />
+      <ModeMenuTrigger onObservedItems={onObservedItems} />
     </InterfaceContext>
-  );
-}
-
-function ModeMenuTrigger() {
-  const menu = useModeMenu();
-  return (
-    <ActionMenu
-      items={menu.items}
-      label="Room actions"
-      onOpenChange={menu.onOpenChange}
-    />
   );
 }
 
@@ -79,7 +85,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
 
-  it("keeps Simple mode on non-chat routes, returns to original chat from Preview, and exits Preview from Settings", async () => {
+  it("keeps Everyday mode on non-chat routes, shows restrained EngineeringRouteBanner on Studio/Apps, and hot-switches cleanly from Settings > General", async () => {
     const runtime = createTestTeamHubRuntime();
     const accountId = runtime.seed.identity.account.id;
     window.localStorage.setItem(
@@ -98,6 +104,10 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
             {
               element: <div data-testid="wiki-page-body">Wiki page</div>,
               path: "library/wiki",
+            },
+            {
+              element: <div data-testid="studio-page-body">Live studio</div>,
+              path: "studio",
             },
             {
               children: [
@@ -135,82 +145,50 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     const shell = container.querySelector<HTMLElement>(".app-shell")!;
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 1a. Navigating to Settings from Simple mode keeps data-interface="simple"
-    // and renders strictly ONE return bar (SettingsLayout's SimpleSettingsReturnBar,
-    // never stacking SimpleNonChatBar above it; #1205).
+    // 1a. Navigating to Settings > General keeps data-interface="simple" and shows
+    // the new Dual-Card Interface Layout Switcher at the top.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/settings/general");
     });
     expect(
-      await screen.findByTestId("simple-settings-return-bar"),
+      await screen.findByTestId("interface-layout-switcher"),
     ).toBeVisible();
-    expect(screen.queryByTestId("simple-non-chat-bar")).toBeNull();
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 1b. Non-settings Simple mode pages (e.g. Wiki) still show SimpleNonChatBar
-    // with Back to chat and Preview Expert mode.
-    await act(async () => {
-      await router.navigate("/t/tenant-northstar/library/wiki");
-    });
-    expect(await screen.findByTestId("simple-non-chat-bar")).toBeVisible();
-    expect(screen.queryByTestId("simple-settings-return-bar")).toBeNull();
-    expect(shell).toHaveAttribute("data-interface", "simple");
-
-    fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
-    await waitFor(() =>
-      expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/rooms/room-all/chat",
-      ),
-    );
-    expect(shell).toHaveAttribute("data-interface", "simple");
-
-    // 2. Enter Preview Expert mode from non-chat bar on Wiki, then click
-    // "Back to Simple" on PreviewBar -> returns to original chat Room in Simple mode.
+    // 1b. Everyday routes like Wiki render with no legacy SimpleNonChatBar.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/library/wiki");
     });
     expect(await screen.findByTestId("wiki-page-body")).toBeVisible();
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Preview Expert mode" }),
-    );
-    expect(shell).toHaveAttribute("data-interface", "preview");
-    expect(
-      screen.getByRole("button", { name: "Back to Simple" }),
-    ).toBeVisible();
-
-    fireEvent.click(screen.getByRole("button", { name: "Back to Simple" }));
-    await waitFor(() =>
-      expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/rooms/room-all/chat",
-      ),
-    );
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
-    expect(screen.queryByRole("button", { name: "Back to Simple" })).toBeNull();
 
-    // 3. Chaos QA regression: while Previewing Expert mode on Settings > General,
-    // choosing "Simple mode" from the Interface mode Select exits preview cleanly.
+    // 2. Direct deep link to Engineering-only Studio route shows the gentle
+    // single-line banner and hot-switches in place when clicked.
     await act(async () => {
-      await router.navigate("/t/tenant-northstar/library/wiki");
+      await router.navigate("/t/tenant-northstar/studio");
     });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Preview Expert mode" }),
+    expect(await screen.findByTestId("studio-page-body")).toBeVisible();
+    expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
+    fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
+    await waitFor(() =>
+      expect(shell).toHaveAttribute("data-interface", "expert"),
     );
-    expect(shell).toHaveAttribute("data-interface", "preview");
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+
+    // 3. Switching back to Everyday Mode via Settings > General dual-card switcher
+    // works immediately with zero restart.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/settings/general");
     });
-    const modeSelect = await screen.findByRole("combobox", {
-      name: "Interface mode",
-    });
-    fireEvent.click(modeSelect);
-    fireEvent.click(await screen.findByRole("option", { name: "Simple mode" }));
+    fireEvent.click(await screen.findByTestId("interface-layout-card-simple"));
     await waitFor(() =>
       expect(shell).toHaveAttribute("data-interface", "simple"),
     );
-    expect(screen.queryByRole("button", { name: "Back to Simple" })).toBeNull();
   });
 
-  it("executes bilingual interface mode and room tool commands via keyboard in Cmd+K and hides toggle-sidebar in Simple mode", async () => {
+  it("executes bilingual Everyday/Engineering commands via keyboard in Cmd+K and preserves Toggle sidebar in Everyday Mode", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/messages/search", () => ({
       items: [],
@@ -236,7 +214,6 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
               <InterfaceContext
                 value={{
                   ComposerTools,
-                  Invitation,
                   busy: false,
                   choose,
                   completed: vi.fn(),
@@ -246,6 +223,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
                   inChat: true,
                   invitation: undefined,
                   invite: vi.fn(),
+                  layoutPolicy: undefined as never,
                   markExplored: vi.fn(),
                   openActions: vi.fn(),
                   openSearch: vi.fn(),
@@ -275,14 +253,14 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     renderSearch(true);
     const input = screen.getByRole("combobox");
 
-    // Bilingual Chinese keyword ("\u4e13\u5bb6\u6a21\u5f0f") matches native command row
+    // Bilingual Chinese keyword ("\u5de5\u7a0b\u6a21\u5f0f") matches native command row
     // and executes via Enter without showing "No results".
     fireEvent.change(input, {
-      target: { value: "\u4e13\u5bb6\u6a21\u5f0f" },
+      target: { value: "\u5de5\u7a0b\u6a21\u5f0f" },
     });
     await waitFor(() => expect(screen.queryByText("Search in")).toBeNull());
     const expertOption = await screen.findByRole("option", {
-      name: /Switch to Expert mode/i,
+      name: /Switch to Engineering Mode/i,
     });
     expect(expertOption).toBeVisible();
     expect(screen.queryByText(/No results/i)).toBeNull();
@@ -290,7 +268,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(choose).toHaveBeenCalledWith("expert");
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Toggle sidebar is hidden in Simple mode.
+    // Toggle sidebar is available in Everyday mode now that the sidebar is persistent.
     cleanup();
     onClose.mockClear();
     renderSearch(true);
@@ -298,45 +276,39 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     fireEvent.change(input2, { target: { value: "Toggle sidebar" } });
     await waitFor(() => expect(screen.queryByText("Search in")).toBeNull());
     expect(
-      screen.queryByRole("option", { name: /Toggle sidebar/i }),
-    ).toBeNull();
+      await screen.findByRole("option", { name: /Toggle sidebar/i }),
+    ).toBeVisible();
 
-    // Room tool command ("Terminals") executes via Enter.
-    fireEvent.change(input2, { target: { value: "Terminals" } });
+    // Engineering-only Terminals room tool command is available in Engineering Mode.
+    cleanup();
+    renderSearch(false);
+    const input3 = screen.getByRole("combobox");
+    fireEvent.change(input3, { target: { value: "Terminals" } });
     expect(
       await screen.findByRole("option", { name: /Terminals/i }),
     ).toBeVisible();
-    fireEvent.keyDown(input2, { key: "Enter" });
+    fireEvent.keyDown(input3, { key: "Enter" });
     expect(setRequest).toHaveBeenCalledWith({ tool: "terminals" });
   });
 
-  it("renders ActionSubmenu trailing checkmarks with aria-checked and avoids duplicate preview items", () => {
-    render(<ModeMenuHarness showExplore />);
-    fireEvent.click(screen.getByRole("button", { name: "Room actions" }));
+  it("keeps Room overflow mode menu empty because symmetric layout switching lives in AccountMenu, Cmd+K, and Settings > General", () => {
+    const observedCounts: number[] = [];
+    render(
+      <ModeMenuHarness
+        onObservedItems={(count) => observedCounts.push(count)}
+        showExplore
+      />,
+    );
+    expect(observedCounts.at(-1)).toBe(0);
 
-    // Simple mode keeps top-level mode controls compact (Interface mode + Settings).
-    expect(screen.getAllByRole("menuitem")).toHaveLength(2);
+    const trigger = screen.getByRole("button", { name: "Room actions" });
+    fireEvent.click(trigger);
 
-    // Open the Interface mode submenu and verify radio semantics, trailing tick,
-    // and single Explore/Preview entry without duplicates.
-    const modeItem = screen.getByRole("menuitem", { name: "Interface mode" });
-    fireEvent.keyDown(modeItem, { key: "ArrowRight" });
-
-    const simpleRadio = screen.getByRole("menuitemradio", {
-      name: "Simple mode",
-    });
-    const expertRadio = screen.getByRole("menuitemradio", {
-      name: "Expert mode",
-    });
-    expect(simpleRadio).toHaveAttribute("aria-checked", "true");
-    expect(expertRadio).toHaveAttribute("aria-checked", "false");
-    expect(simpleRadio.querySelector("svg")).not.toBeNull();
-    expect(expertRadio.querySelector("svg")).toBeNull();
+    expect(screen.queryAllByRole("menuitem")).toHaveLength(0);
     expect(
-      screen.getByRole("menuitem", { name: "Explore the full workspace" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("menuitem", { name: "Preview Expert mode" }),
+      screen.queryByRole("menuitem", {
+        name: /Simple|Expert|Everyday|Engineering|Explore/i,
+      }),
     ).toBeNull();
   });
 

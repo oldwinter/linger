@@ -388,15 +388,15 @@ describe("Room shell Account menu", () => {
     try {
       textarea.focus();
       fireEvent.keyDown(textarea, { key: ".", metaKey: true });
-      expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+      expect(screen.queryByTestId("live-center-panel")).toBeNull();
 
       textarea.blur();
       fireEvent.keyDown(window, { key: ".", metaKey: true });
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
 
       fireEvent.keyDown(window, { key: ".", metaKey: true });
       await waitFor(() =>
-        expect(screen.queryByTestId("action-center-drawer")).toBeNull(),
+        expect(screen.queryByTestId("live-center-panel")).toBeNull(),
       );
     } finally {
       textarea.remove();
@@ -589,7 +589,7 @@ describe("Room shell Account menu", () => {
       const { router } = await renderAccountShell({
         initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
       });
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-all/chat",
       );
@@ -740,7 +740,7 @@ describe("Room shell Account menu", () => {
     const settings = within(menu).getByRole("menuitem", { name: "Settings" });
     await waitFor(() => expect(settings).toHaveFocus());
     expect(
-      within(menu).getByRole("menuitem", { name: "Interface mode" }),
+      within(menu).getByRole("menuitem", { name: "Switch to Engineering" }),
     ).toBeVisible();
     expect(
       within(menu).getByRole("menuitem", { name: "Onboarding Guide" }),

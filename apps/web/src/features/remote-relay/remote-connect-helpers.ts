@@ -39,6 +39,7 @@ export interface WorkspaceState {
   rooms: RoomListItem[];
   selectedRoomId: string | null;
   messages: Message[];
+  messagesError: string | null;
   decisions: NeedsYouDecisionItem[];
   loadingRooms: boolean;
   loadingMessages: boolean;
@@ -51,6 +52,7 @@ export const INITIAL_WORKSPACE: WorkspaceState = {
   rooms: [],
   selectedRoomId: null,
   messages: [],
+  messagesError: null,
   decisions: [],
   loadingRooms: false,
   loadingMessages: false,

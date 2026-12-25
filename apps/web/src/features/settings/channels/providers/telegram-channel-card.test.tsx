@@ -237,8 +237,9 @@ describe("TelegramChannelCard on ChannelsSettingsPage", () => {
       await screen.findByTestId("telegram-pairing-code"),
     ).toHaveTextContent("PQR 456");
 
-    // Disconnect clears binding.
+    // Disconnect clears binding after two-step confirmation.
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect channel" }));
     await waitFor(() =>
       expect(api.DELETE).toHaveBeenCalledWith("/v0/channels/{provider}", {
         params: { path: { provider: "telegram" } },

@@ -1,4 +1,6 @@
 import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Clock01Icon,
   Layers01Icon,
@@ -7,6 +9,7 @@ import {
   PlusSignIcon,
   RefreshIcon,
   Search01Icon,
+  Target02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -17,6 +20,7 @@ import {
   type SetStateAction,
   Suspense,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -56,6 +60,7 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import { uxHubs2165Messages as hubs } from "@/i18n/ux-hubs-2165.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -178,6 +183,8 @@ export function RoutinesPage() {
 
   const [sectionTab, setSectionTab] =
     useState<AutomationsSectionTab>("automations");
+  const [selectionWatchOpen, setSelectionWatchOpen] = useState(false);
+  const selectionWatchPanelId = useId();
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RoutineFilterStatus>("all");
   const [roomFilter, setRoomFilter] = useState<string>("all");
@@ -835,9 +842,6 @@ export function RoutinesPage() {
           </Suspense>
         ) : (
           <>
-            <BrowserSelectionWatchPanel
-              onEnableScheduledAutomation={openSelectionWatchAutomation}
-            />
             {/* Command-palette-style filter bar */}
             {!routinesQuery.isError ? (
               <section
@@ -1103,6 +1107,59 @@ export function RoutinesPage() {
                 </ul>
               </section>
             )}
+
+            {/* On-demand Selected Page Region setup preview (collapsed by default
+                so the real filter bar and automation list stay above the fold). */}
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-town-sm">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-app-surface-soft text-muted-foreground"
+                  >
+                    <Icon icon={Target02Icon} size={14} />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      {t(m.selectionWatchTitle)}
+                    </p>
+                    <p className="mt-0.5 text-2xs leading-4 text-muted-foreground">
+                      {t(hubs.selectionWatchDisclosureHint)}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  aria-controls={selectionWatchPanelId}
+                  aria-expanded={selectionWatchOpen}
+                  data-testid="selection-watch-disclosure-trigger"
+                  onClick={() => setSelectionWatchOpen((open) => !open)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon
+                    icon={
+                      selectionWatchOpen ? ArrowDown01Icon : ArrowRight01Icon
+                    }
+                    size={13}
+                  />
+                  <span>
+                    {t(
+                      selectionWatchOpen
+                        ? hubs.selectionWatchDisclosureFold
+                        : hubs.selectionWatchDisclosureOpen,
+                    )}
+                  </span>
+                </Button>
+              </div>
+              {selectionWatchOpen ? (
+                <div id={selectionWatchPanelId}>
+                  <BrowserSelectionWatchPanel
+                    onEnableScheduledAutomation={openSelectionWatchAutomation}
+                  />
+                </div>
+              ) : null}
+            </div>
           </>
         )}
       </div>
