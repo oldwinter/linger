@@ -557,6 +557,105 @@ describe("UX Wave 6A — P2 Resilience & Security UX Hardening", () => {
       }
     });
 
+    it("keeps TrustNetworkPage ConfirmDialog open and surfaces alert error when destructive action fails", async () => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/trust-network/status",
+        () => ({
+          air_gapped: false,
+          active_peer_count: 1,
+          pending_approval_count: 0,
+          pending_consent_count: 0,
+          active_group_count: 1,
+          relay_url: "https://relay.example",
+          identity: {
+            host_id: "host-a",
+            safety_fingerprint: "fp-a",
+          },
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/trust-network/invites",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/trust-network/peers",
+        () => ({
+          items: [
+            {
+              id: "peer-err-1",
+              display_name: "Casey",
+              peer_host_id: "host-casey",
+              safety_fingerprint: "fp-casey",
+              status: "active",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/trust-network/exchanges",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/trust-network/groups",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/revoke",
+        () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "CONFLICT",
+                message: "Relay revoke rejected: peer sync in progress",
+              },
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 409,
+            },
+          ),
+      );
+
+      render(
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/ten-1/settings/trust-network"]}>
+              <Routes>
+                <Route
+                  element={<TrustNetworkPage />}
+                  path="/t/:tenantId/settings/trust-network"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const revokeTrigger = await screen.findByRole("button", {
+        name: "Revoke trust",
+      });
+      fireEvent.click(revokeTrigger);
+      const dialog = document.querySelector("dialog");
+      expect(dialog).not.toBeNull();
+      const confirmBtn = within(dialog!).getByRole("button", {
+        name: "Revoke trust",
+      });
+      fireEvent.click(confirmBtn);
+
+      const alert = await within(dialog!).findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Relay revoke rejected: peer sync in progress",
+      );
+      expect(document.querySelector("dialog")).not.toBeNull();
+    });
+
     it("gates Enterprise Delete quota behind ConfirmDialog with data-voice-risk='never' and data-voice-close cancel", async () => {
       const runtime = createTestTeamHubRuntime();
       const deleteQuotaSpy = vi.fn();
@@ -992,6 +1091,89 @@ describe("UX Wave 6A — P2 Resilience & Security UX Hardening", () => {
         vi.advanceTimersByTime(30_000);
       });
       expect(screen.queryByTestId("companion-recovery-autohidden")).toBeNull();
+      unmount();
+    });
+
+    it("keeps generated and unlocked Companion recovery mnemonics out of TanStack Query MutationCache", async () => {
+      const runtime = createTestTeamHubRuntime();
+      const generatedWords = Array.from(
+        { length: 24 },
+        (_, idx) => `genword${idx + 1}`,
+      );
+      const unlockWords = Array.from(
+        { length: 24 },
+        (_, idx) => `unlockword${idx + 1}`,
+      );
+      const generatedMnemonic = generatedWords.join(" ");
+      const unlockMnemonic = unlockWords.join(" ");
+
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/companion/recovery-phrase",
+        ({ body }) => {
+          const payload = body as { action?: string };
+          if (payload.action === "unlock") {
+            return {
+              vault_id: "vault-unlock-1",
+              verify_tag: "tag-unlock",
+              mnemonic: unlockMnemonic,
+            };
+          }
+          return {
+            vault_id: "vault-gen-1",
+            verify_tag: "tag-gen",
+            mnemonic: generatedMnemonic,
+          };
+        },
+      );
+
+      const queryClient = makeQueryClient();
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <CompanionRecoveryDialog
+              initialMode="generate"
+              onClose={vi.fn()}
+              tenantId="ten-1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // 1. Generate 24-word phrase and verify UI displays words while MutationCache stores zero plaintext words.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Generate 24-word phrase" }),
+      );
+      expect(
+        await screen.findByTestId("companion-recovery-words"),
+      ).toHaveTextContent("genword1");
+
+      // 2. Switch to Unlock tab, submit 24-word mnemonic, and verify completion.
+      fireEvent.click(
+        screen.getByRole("tab", { name: "Unlock existing vault" }),
+      );
+      const mnemonicTextarea = document.querySelector("textarea")!;
+      fireEvent.change(mnemonicTextarea, { target: { value: unlockMnemonic } });
+      fireEvent.click(screen.getByRole("button", { name: "Unlock vault" }));
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Unlock vault" }),
+        ).toBeNull(),
+      );
+
+      const cacheSnapshot = JSON.stringify(
+        queryClient
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => ({
+            data: mutation.state.data,
+            variables: mutation.state.variables,
+          })),
+      );
+      for (const word of [...generatedWords, ...unlockWords]) {
+        expect(cacheSnapshot).not.toContain(word);
+      }
+
       unmount();
     });
 

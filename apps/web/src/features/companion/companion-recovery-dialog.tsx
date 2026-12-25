@@ -112,13 +112,16 @@ export function CompanionRecoveryDialog({
     [unlockInput],
   );
 
+  const mountedRef = useRef(true);
   const generateInFlightRef = useRef(false);
   const unlockInFlightRef = useRef(false);
   const saveKitInFlightRef = useRef(false);
   const pendingUnlockMnemonicRef = useRef<string | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       pendingUnlockMnemonicRef.current = null;
     };
   }, []);
@@ -142,12 +145,18 @@ export function CompanionRecoveryDialog({
     };
   }, [generated, wordsVisible]);
 
-  const generateMutation = useMutation({
-    mutationFn: () =>
-      initializeCompanionRecoveryPhrase(client, tenantId, {
-        action: "generate",
-      }),
-    onSuccess: (response) => {
+  const generateMutation = useMutation<void, unknown, void>({
+    mutationFn: async () => {
+      // Keep generated plaintext mnemonic strictly in local component state
+      // and return void so TanStack Query MutationCache never retains it.
+      const response = await initializeCompanionRecoveryPhrase(
+        client,
+        tenantId,
+        {
+          action: "generate",
+        },
+      );
+      if (!mountedRef.current) return;
       setGenerated(response);
       setWordsVisible(true);
       setWordsRemainingSeconds(30);
@@ -160,18 +169,29 @@ export function CompanionRecoveryDialog({
     },
   });
 
-  const unlockMutation = useMutation({
-    mutationFn: ({ vaultId }: { readonly vaultId: string }) => {
+  const unlockMutation = useMutation<
+    void,
+    unknown,
+    { readonly vaultId: string }
+  >({
+    mutationFn: async ({ vaultId }) => {
       const mnemonic = pendingUnlockMnemonicRef.current ?? "";
       pendingUnlockMnemonicRef.current = null;
       const trimmedVaultId = vaultId.trim();
-      return initializeCompanionRecoveryPhrase(client, tenantId, {
-        action: "unlock",
-        mnemonic: mnemonic.trim(),
-        ...(trimmedVaultId ? { vault_id: trimmedVaultId } : {}),
-      });
+      try {
+        // Return void so neither request variables nor response payloads can
+        // leave plaintext mnemonic words in TanStack Query MutationCache.
+        await initializeCompanionRecoveryPhrase(client, tenantId, {
+          action: "unlock",
+          mnemonic: mnemonic.trim(),
+          ...(trimmedVaultId ? { vault_id: trimmedVaultId } : {}),
+        });
+      } finally {
+        pendingUnlockMnemonicRef.current = null;
+      }
     },
     onSuccess: () => {
+      if (!mountedRef.current) return;
       setUnlockSuccess(true);
       void invalidateCompanionQueries(queryClient, tenantId);
     },

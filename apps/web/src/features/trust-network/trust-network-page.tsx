@@ -386,16 +386,21 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   async function runLockedAction<T>(
     lockKey: string,
     fn: () => Promise<T>,
-  ): Promise<{ ok: true; value: T } | { ok: false }> {
-    if (pendingActionsRef.current.has(lockKey)) return { ok: false };
+  ): Promise<
+    { ok: true; value: T } | { ok: false; locked?: true; error?: string }
+  > {
+    if (pendingActionsRef.current.has(lockKey)) {
+      return { ok: false, locked: true };
+    }
     pendingActionsRef.current.add(lockKey);
     setFeedback(null);
     try {
       const value = await fn();
       return { ok: true, value };
     } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-      return { ok: false };
+      const message = errorMessage(err);
+      setFeedback({ tone: "danger", text: message });
+      return { ok: false, error: message };
     } finally {
       pendingActionsRef.current.delete(lockKey);
     }
@@ -436,6 +441,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       setPendingConfirm(null);
       setConfirmError(null);
     }
+    return res;
   }
 
   async function handleRedeemInvite(e: FormEvent) {
@@ -483,6 +489,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       setPendingConfirm(null);
       setConfirmError(null);
     }
+    return res;
   }
 
   async function handleApproveExchange(
@@ -580,6 +587,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       setPendingConfirm(null);
       setConfirmError(null);
     }
+    return res;
   }
 
   async function handleCopyInviteCode(code: string) {
@@ -610,16 +618,14 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   async function handleConfirmDestructiveAction() {
     if (!pendingConfirm || confirmPending) return;
     setConfirmError(null);
-    try {
-      if (pendingConfirm.kind === "revoke-peer") {
-        await handleRevokePeer(pendingConfirm.id);
-      } else if (pendingConfirm.kind === "close-group") {
-        await handleCloseGroup(pendingConfirm.id);
-      } else {
-        await handleRevokeInvite(pendingConfirm.id);
-      }
-    } catch (err) {
-      setConfirmError(errorMessage(err));
+    const res =
+      pendingConfirm.kind === "revoke-peer"
+        ? await handleRevokePeer(pendingConfirm.id)
+        : pendingConfirm.kind === "close-group"
+          ? await handleCloseGroup(pendingConfirm.id)
+          : await handleRevokeInvite(pendingConfirm.id);
+    if (!res.ok && res.error) {
+      setConfirmError(res.error);
     }
   }
 

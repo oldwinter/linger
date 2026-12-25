@@ -509,6 +509,7 @@ function WeChatChannelCard({
   disconnecting,
   headerAction,
   loading,
+  onClearActionError,
   onConnect,
   onDisconnect,
   onToggle,
@@ -523,6 +524,7 @@ function WeChatChannelCard({
   disconnecting: boolean;
   headerAction?: ReactNode;
   loading: boolean;
+  onClearActionError: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
   onToggle: (enabled: boolean) => void;
@@ -682,7 +684,10 @@ function WeChatChannelCard({
           data-voice-risk="never"
           disabled={busy}
           loading={disconnecting}
-          onClick={() => setConfirmDisconnectOpen(true)}
+          onClick={() => {
+            onClearActionError();
+            setConfirmDisconnectOpen(true);
+          }}
           size="compact"
           tone="danger"
           type="button"
@@ -701,7 +706,10 @@ function WeChatChannelCard({
             channel: t(channelsMessages.wechatName),
           })}
           error={actionError ? t(channelsMessages.actionFailed) : null}
-          onCancel={() => setConfirmDisconnectOpen(false)}
+          onCancel={() => {
+            onClearActionError();
+            setConfirmDisconnectOpen(false);
+          }}
           onConfirm={onDisconnect}
           pending={disconnecting}
           title={t(uxr.channelDisconnectTitle, {
@@ -1004,6 +1012,7 @@ export function ChannelsSettingsPage() {
                 disconnecting={disconnectMutation.isPending}
                 headerAction={viewChatAction("wechat")}
                 loading={channelsQuery.isPending}
+                onClearActionError={() => setActionError(false)}
                 onConnect={() => setPairingOpen(true)}
                 onDisconnect={() => {
                   if (actionInFlightRef.current) return;

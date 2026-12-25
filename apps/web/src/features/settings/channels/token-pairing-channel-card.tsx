@@ -225,6 +225,12 @@ export function TokenPairingChannelCard({
   }
 
   useEffect(() => {
+    if (!binding) {
+      setConfirmDisconnectOpen(false);
+    }
+  }, [binding]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
