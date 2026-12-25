@@ -41,4 +41,40 @@ export const interfaceLayoutMessages = defineMessages("interfaceLayout", {
   backToEverydayChat: "Back to Everyday Mode",
   showAllEngineeringSettings: "Show all Engineering settings",
   hideAllEngineeringSettings: "Back to Everyday settings",
+  settingsGroupAppearanceAndHabits: "Appearance & Habits",
+  settingsGroupAiAndVoice: "AI & Voice",
+  settingsGroupDevicesFilesPrivacy: "Devices, Files & Privacy",
+  settingsItemVoiceAndSpeech: "Voice & Speech",
+  settingsItemPhoneAndChannels: "Phone & Channels",
+  settingsItemPrivacyAndStorage: "Privacy & Storage",
+  settingsItemAboutAndUpdates: "About & Updates",
+  settingsEngineeringCuePrompt:
+    "Need MCP, terminals, and more engineering settings?",
+  settingsEngineeringCueAction: "Switch to Engineering Mode",
+  settingsEngineeringRouteNotice:
+    "This settings page belongs to Engineering Mode.",
+  phoneAndChannelsTitle: "Phone & Channels",
+  phoneAndChannelsPhoneTab: "Mobile App",
+  phoneAndChannelsChannelsTab: "Message Channels",
+  privacyAndStorageTitle: "Privacy & Storage",
+  privacyAndStorageSubtitle:
+    "Plain-language privacy controls, assistant working folders, and one-click cleanup.",
+  privacyControlsHeading: "Privacy",
+  privacyLocalOnlyTitle: "Local-Only Mode (Airplane)",
+  privacyLocalOnlyDescription:
+    "Keep every conversation and file on this computer with zero external cloud requests.",
+  privacyAirlockRowTitle: "Sensitive Info Protection",
+  privacyAirlockRowDescription:
+    "Automatically mask keys, phone numbers, and private details before cloud requests.",
+  privacyAirlockRowAction: "Manage",
+  everydayContextCleanupHint:
+    "This conversation is getting long. Tidying context keeps replies crisp.",
+  approvalViewDetails: "View details",
+  approvalHideDetails: "Hide details",
+  approvalScopeLabel: "Impact",
+  approvalRunCommandSummary: "Run an action on this computer",
+  approvalFileChangeSummary: "Edit files on this computer",
+  approvalPlainApprove: "Approve",
+  approvalPlainReject: "Reject",
+  composerWorkingFolderAction: "Choose working folder",
 });

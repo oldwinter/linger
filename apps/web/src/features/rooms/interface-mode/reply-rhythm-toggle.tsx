@@ -1,17 +1,20 @@
 import { useT } from "@/i18n/use-translation";
 
+import { resolveLayoutPolicyFromContext } from "./layout-policy";
 import { modeMessages as m } from "./mode.messages";
 import { useInterfaceMode } from "./workspace-context";
 
 /**
- * Quiet segmented pill shown in Simple Mode direct Agent chats to toggle
- * between short-sentence Concise (default) and Detailed expanded replies.
+ * Quiet segmented pill shown in Everyday Mode direct Agent chats to toggle
+ * between natural Detailed reading (default) and condensed Concise replies.
  */
 export function ReplyRhythmToggle() {
   const mode = useInterfaceMode();
   const t = useT();
   if (!mode?.simple || !mode.setReplyRhythm) return null;
-  const rhythm = mode.replyRhythm ?? "concise";
+  const policy = resolveLayoutPolicyFromContext(mode);
+  const rhythm =
+    mode.replyRhythm ?? (policy.defaultNaturalReading ? "detailed" : "concise");
   return (
     <div
       aria-label={t(m.rhythmLabel)}

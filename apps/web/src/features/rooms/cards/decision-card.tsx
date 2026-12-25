@@ -87,6 +87,9 @@ import {
   type RoomCardDecision,
 } from "./room-message-card-contract";
 import { ExpiredApprovalRerequestButton } from "../recovery-lingerx/expired-approval-rerequest-button";
+import { interfaceLayoutMessages as lm } from "../interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useRoomOutletContext } from "../room-connectivity";
 
 export type { DecisionMessageCard };
@@ -312,6 +315,8 @@ function ApprovalDecision({
 }: DecisionCardProps) {
   const translation = useTranslation();
   const { t } = translation;
+  const simplifyApprovalCards =
+    resolveLayoutPolicyFromContext(useInterfaceMode()).simplifyApprovalCards;
   const { insertComposerDraft } = useRoomOutletContext();
   const { now, refreshNow } = useDecisionClock(card);
   const [open, setOpen] = useState(false);
@@ -483,7 +488,23 @@ function ApprovalDecision({
   );
   const words = approvalWords(card, cliActionPresentation);
   // The title heads the box; the row then names what runs without repeating it.
-  const summary = approvalSummary(card, actorDisplayNames, card.title, t);
+  const rawSummary = approvalSummary(card, actorDisplayNames, card.title, t);
+  const summary =
+    simplifyApprovalCards &&
+    card.runtime_permission &&
+    !card.runtime_permission.computer_app
+      ? {
+          ...rawSummary,
+          detail: t(open ? lm.approvalHideDetails : lm.approvalViewDetails),
+          title:
+            card.runtime_permission.title?.trim() &&
+            card.runtime_permission.title.trim() !== card.title.trim()
+              ? card.runtime_permission.title.trim()
+              : card.runtime_permission.patch
+                ? t(lm.approvalFileChangeSummary)
+                : t(lm.approvalRunCommandSummary),
+        }
+      : rawSummary;
   const done = doneLine(state, card, words, translation);
   const screenshot = card.runtime_permission?.screenshot ? (
     <PermissionScreenshot
