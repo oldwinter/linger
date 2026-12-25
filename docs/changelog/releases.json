@@ -19,8 +19,8 @@
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "回看问题，接着写下一条",
-            "summary": "打开「提问目录」跳到之前的问题，再回到刚才的位置。输入 / 选「填空模板」，就能起草邮件、列清单或比较两个选择。填好后由你发送。"
+            "title": "按状态找对话，回看问题再接着写",
+            "summary": "在侧栏按状态查看对话，或在默认视图隐藏不常用的分区。用「提问目录」回看问题再返回原处。输入 / 选「填空模板」，起草邮件、列清单或比较两个选择，填好后再发送。按 Cmd+K 或 Ctrl+K 打开命令面板，置顶常用操作，也能用拼音查找设置。"
           },
           {
             "icon": "cpu",
@@ -31,14 +31,14 @@
           }
         ],
         "fixes": [
-          "常用模型可在本机置顶和排序。遇到部分模型错误时，可换模型并选择是否重发。排队的追问会先暂停，撤回后旧标签页也不会再发。",
+          "常用模型可在本机置顶和排序。遇到部分模型错误时，可换模型并选择是否重发。排队的追问会先暂停，撤回后旧标签页也不会再发。如果还没确认消息是否送达，刷新页面后仍能重试原消息。",
           "回答问题后，提问卡会折叠成回执，点开就能回看。邮件草稿保存前，发送按钮不可用。",
           "在电脑上批量删除资料库文件前，可以逐项核对文件名。选择或权限变了，需要重新确认。删除共享文件会影响原件。",
           "在设置里查看本地模型的平均生成速度。支持的回复还可单独查看首字响应时间。本地模型日志会遮住常见的邮箱地址和个人文件夹路径。",
           "本地模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
-          "Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
-          "macOS 桌面端的「数据与迁移」和「手机」设置改用按钮切换视图，减少辅助工具误改页签状态的风险。",
-          "macOS 上的 Codex 只读巡检使用独立的临时存储，降低巡检在启动时退出的风险。"
+          "Codex 更新后，LingerX 会重新查找启动位置。原服务暂不可用时，会保留会话以便重试。在 macOS 上，Codex 只读巡检使用独立临时存储，降低启动失败的风险。Antigravity 使用钥匙串登录时，不再误用旧文件里的账号。",
+          "macOS 的「数据与迁移」和「手机」改用按钮切换视图，减少辅助工具误操作。桌面面板为窗口按钮留出空间，通知移到状态栏上方。关闭手机配对弹窗时焦点会回到原处，更多面板跟随应用的深色主题。",
+          "退出登录会清除本机的决策草稿、随手记草稿、工作流模板和说话人名称。需要保留的内容，请先另存。切换工作区时，交接面板会读取当前工作区的草稿。"
         ],
         "knownIssues": [
           "在 macOS 上，辅助工具强制设置「数据与迁移」页签的值曾导致应用退出。仍需在正式安装包中复验。",
@@ -61,8 +61,8 @@
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "Revisit a question and draft your next message",
-            "summary": "Use Prompt history to jump to a question and back to where you were. Type / and choose Templates to draft an email, make a checklist or compare two options. Fill in the blanks and send when ready."
+            "title": "Find a conversation and pick up where you left off",
+            "summary": "Group chats by status or hide rarely used sections in the default sidebar. Use Prompt history to revisit a question and return. Type / and choose Templates to draft an email, checklist or comparison. Send when ready. Press Cmd+K or Ctrl+K to pin actions and find settings by pinyin."
           },
           {
             "icon": "cpu",
@@ -73,14 +73,14 @@
           }
         ],
         "fixes": [
-          "Pin and reorder models on this device. After some model errors, switch models with or without resending your question. Queued follow-ups pause, and older tabs no longer send withdrawn messages.",
+          "Pin and reorder models on this device. After some model errors, switch models with or without resending your question. Queued follow-ups pause, and older tabs no longer send withdrawn messages. If delivery is uncertain, Retry uses the original message even after you reload.",
           "Answered questions collapse into receipts you can reopen. Send stays disabled until your email draft is saved.",
           "On your computer, review file names before deleting multiple Library files. Confirm again if your selection or permissions change. Deleting a shared file affects the original.",
           "See average generation speed for local models in Settings and time to first token on supported replies. Local model logs mask common email addresses and home folder paths.",
           "If a local model crashes, LingerX can try to reload it up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
-          "LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
-          "In the macOS desktop app, Data & Migration and Phones use buttons to switch views, reducing the risk of accessibility tools changing tab values by mistake.",
-          "On macOS, read-only Codex checks use isolated temporary storage to reduce the risk of exiting at startup."
+          "After a Codex update, LingerX finds the new location and keeps your session if the service is unavailable. On macOS, isolated storage helps read-only checks start reliably. Old login files no longer override your Antigravity account when you use Keychain.",
+          "On macOS, Data & Migration and Phones use buttons to reduce accidental tab changes by accessibility tools. Desktop panels leave room for window controls and notifications sit above the status bar. Closing the phone pairing dialog restores focus. More panels follow your dark theme.",
+          "Signing out clears local decision drafts, Pocket Notes drafts, workflow templates and speaker names. Save a copy of anything you need first. When you switch workspaces, the handoff panel loads the draft for that workspace."
         ],
         "knownIssues": [
           "On macOS, forcing a tab value through accessibility tools in Data & Migration once closed the app. We still need to retest this in a packaged build.",

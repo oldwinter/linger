@@ -787,13 +787,13 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Fractions and other expressions could appear as raw formatting instructions in the middle of a reply.",
   node_offline_math_v014_after:
     "Inline and display equations render locally. Examples in code blocks stay as written.",
-  node_codex_follow_up_v014_title: "Follow up after a Codex update",
+  node_codex_follow_up_v014_title: "Codex updates and Antigravity sign-in",
   node_codex_follow_up_v014_summary:
-    "LingerX checks for the new Codex installation even when another task is running.",
+    "LingerX finds updated Codex installations and keeps old sign-in files out of Antigravity sessions that use macOS Keychain.",
   node_codex_follow_up_v014_before:
-    "If an update changed where Codex launched from, a follow-up could fail while LingerX waited for other work to finish.",
+    "A follow-up could fail after a Codex update. Antigravity could pick up an old file login even when you used Keychain.",
   node_codex_follow_up_v014_after:
-    "The current turn keeps running. Once the new location is verified, your next message can use it.",
+    "While your current task runs, LingerX checks the new Codex location for your next message. Antigravity uses your macOS Keychain sign-in without copying old login files into the session.",
   node_mobile_outbox_v014_title: "Keep unsent messages queued",
   node_mobile_outbox_v014_summary:
     "On Android, a connection change stops the old connection from sending the next queued message.",
@@ -815,6 +815,34 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Asking for an email, a checklist or a comparison meant writing out the instructions each time.",
   node_draft_templates_v014_after:
     "Type to fill the first blank, then edit the draft. Your assistant only gets it when you send it.",
+  node_sidebar_status_v014_title: "Group conversations by status",
+  node_sidebar_status_v014_summary:
+    "Find conversations that need your attention and keep the current chat visible when you hide a section.",
+  node_sidebar_status_v014_before:
+    "You had to scan several sidebar sections to see which conversations needed a reply.",
+  node_sidebar_status_v014_after:
+    "Choose Group by status to see what needs attention, what is in progress and what is done. In Default sections, hide the groups you rarely use. The collapsed sidebar shows one indicator at a time.",
+  node_command_palette_v014_title: "Pin commands and find settings",
+  node_command_palette_v014_summary:
+    "Keep frequent actions at the top of the command palette and search for settings in Chinese, English or pinyin.",
+  node_command_palette_v014_before:
+    "You had to search again for frequent actions, and some settings were hard to find without their exact names.",
+  node_command_palette_v014_after:
+    "Press Cmd+K on Mac or Ctrl+K on Windows and Linux. Type wangguan to find Unified Gateway, then pin it to see it next time you open the palette.",
+  node_desktop_controls_v014_title: "Keep window controls in reach",
+  node_desktop_controls_v014_summary:
+    "Desktop panels leave room for window controls, and notifications sit above the status bar.",
+  node_desktop_controls_v014_before:
+    "A panel could overlap window buttons. Closing a dialog could leave keyboard focus in the wrong place.",
+  node_desktop_controls_v014_after:
+    "Press Escape in the phone pairing dialog to return to the button that opened it. More panels now follow the dark theme you choose in LingerX.",
+  node_account_isolation_v014_title: "Keep drafts separate on shared devices",
+  node_account_isolation_v014_summary:
+    "Signing out clears local decision drafts, Pocket Notes drafts and workflow templates. Save a copy of anything you want to keep first.",
+  node_account_isolation_v014_before:
+    "Someone using the same browser after you signed out could see drafts you left behind. Switching workspaces could also carry over the previous handoff.",
+  node_account_isolation_v014_after:
+    "When you switch workspaces, the handoff panel loads the right draft and the previous workspace’s token disappears from the dialog. Enterprise settings show errors in the dialog where you can fix them.",
   node_favorite_models_v014_title: "Keep favorite models handy",
   node_favorite_models_v014_summary:
     "Search the model list in chat, pin favorites and put them in your preferred order.",
@@ -828,7 +856,7 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_paused_follow_ups_v014_before:
     "Your next question could go out before you got an answer to the previous one.",
   node_paused_follow_ups_v014_after:
-    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals.",
+    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals. If delivery is uncertain, Retry uses the original message even after you reload.",
   node_mobile_requests_v014_title: "Review requests on your phone",
   node_mobile_requests_v014_summary:
     "See which requests need your attention and which bot sent them.",
