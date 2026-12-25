@@ -355,7 +355,7 @@ export function OpenKitchenViewportCard({
         role="alert"
       >
         <div className="flex items-start gap-2.5">
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-(--app-status-warning-text)">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-card/80 text-(--app-status-warning-text) ring-1 ring-(--app-status-warning-border)/50">
             <Icon icon={AirplaneModeIcon} size={15} />
           </span>
           <div className="min-w-0 flex-1">
@@ -420,12 +420,12 @@ export function OpenKitchenViewportCard({
               className={cn(
                 "size-2 shrink-0 rounded-full transition-colors motion-reduce:transition-none",
                 isTakingOver
-                  ? "bg-emerald-500"
+                  ? "bg-app-success"
                   : isNeedsTakeover
-                    ? "bg-amber-500"
+                    ? "bg-app-warning"
                     : isResuming
                       ? "bg-app-muted"
-                      : "bg-emerald-500",
+                      : "bg-app-success",
               )}
             />
             <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground ring-1 ring-border">
@@ -547,7 +547,7 @@ export function OpenKitchenViewportCard({
                 role="status"
               >
                 <div className="flex items-start gap-2">
-                  <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md bg-amber-500/10 text-(--app-status-warning-text)">
+                  <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md bg-card/80 text-(--app-status-warning-text) ring-1 ring-(--app-status-warning-border)/50">
                     <Icon icon={blockerIcon(session.blocker)} size={12} />
                   </span>
                   <div className="min-w-0 flex-1">

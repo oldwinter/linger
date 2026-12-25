@@ -494,7 +494,6 @@ export function LocalCredentialVaultSection({
                   {t(m.clearAllConfirmAction)}
                 </Button>
                 <Button
-                  data-voice-risk="never"
                   disabled={mutating}
                   onClick={() => setConfirmClearAll(false)}
                   size="compact"
@@ -724,7 +723,6 @@ export function LocalCredentialVaultSection({
                               {t(m.deleteConfirmAction)}
                             </Button>
                             <Button
-                              data-voice-risk="never"
                               disabled={mutating}
                               onClick={() => setConfirmDeleteRef(null)}
                               size="compact"

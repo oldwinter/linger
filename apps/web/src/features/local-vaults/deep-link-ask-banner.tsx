@@ -299,7 +299,6 @@ export function DeepLinkAirgapConfirmBanner({
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button
-              data-voice-risk="never"
               onClick={() => {
                 dismissPendingDeepLinkAirgapConfirmation();
                 onOpenSettings();

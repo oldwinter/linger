@@ -182,6 +182,7 @@ function ReviewCardEditor({
           {t(m.cancel)}
         </Button>
         <Button
+          data-voice-risk="never"
           disabled={!valid}
           onClick={() =>
             onSave({
@@ -258,6 +259,7 @@ function ReviewCardTile({
           </Button>
           <Button
             aria-label={card.status === "paused" ? t(m.resume) : t(m.pause)}
+            data-voice-risk="never"
             onClick={onTogglePause}
             size="icon"
             title={card.status === "paused" ? t(m.resume) : t(m.pause)}
@@ -271,7 +273,7 @@ function ReviewCardTile({
           </Button>
           <Button
             aria-label={t(m.hideCard)}
-            data-voice-close
+            data-voice-risk="never"
             onClick={onHide}
             size="icon"
             title={t(m.hideCard)}
@@ -349,7 +351,7 @@ function ReviewCardTile({
             {card.source.title || t(m.source)}
           </span>
         </button>
-        <span>{formatDue(card, t)}</span>
+        <span className="tabular-nums">{formatDue(card, t)}</span>
       </div>
     </article>
   );
@@ -570,7 +572,7 @@ function ProfileReviewCardsPageBody({ tenantId }: { tenantId: string }) {
                 aria-current={isMacDesktop && selected ? "page" : undefined}
                 aria-selected={isMacDesktop ? undefined : selected}
                 className={cn(
-                  "rounded-lg px-3 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "rounded-lg px-3 py-2 text-sm tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   selected
                     ? "bg-foreground text-background"
                     : "text-muted-foreground hover:bg-muted hover:text-foreground",

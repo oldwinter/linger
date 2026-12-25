@@ -46,6 +46,7 @@ import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -280,6 +281,7 @@ export function RoomChatComposerSection({
 }: RoomChatComposerSectionProps) {
   const t = useT();
   const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const completed = mode?.completed;
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
   const [hasFiles, setHasFiles] = useState(false);
@@ -1840,6 +1842,7 @@ export function RoomChatComposerSection({
                 </Suspense>
                 <Suspense fallback={null}>
                   <ComposerNetwork
+                    hideWhenIdle={!layoutPolicy.showIdleComposerNetworkPill}
                     localInference={privacyChannel.kind === "local"}
                     model={directAgentRegistration?.runtime?.model ?? undefined}
                     client={client}

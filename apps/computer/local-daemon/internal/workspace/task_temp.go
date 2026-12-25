@@ -494,18 +494,3 @@ func PruneTaskTempDirsDetailed(base string, logger *slog.Logger) (TaskTempPruneR
 	}
 	return report, nil
 }
-
-func regularFileBytes(dir string) int64 {
-	var total int64
-	// The size is best effort: entries that cannot be read are left out and
-	// the walk goes on.
-	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, walkErr error) error {
-		if walkErr == nil && entry.Type().IsRegular() {
-			if info, err := entry.Info(); err == nil {
-				total += info.Size()
-			}
-		}
-		return nil
-	})
-	return total
-}

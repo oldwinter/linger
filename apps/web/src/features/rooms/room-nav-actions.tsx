@@ -116,6 +116,7 @@ export interface RoomOrganizationMenuActions {
   onMoveDown: () => void;
   onMoveToSection: (sectionId: string | null) => void;
   onMoveUp: () => void;
+  showCustomSectionMoves?: boolean;
 }
 
 const AgentDeleteDialog = lazy(async () => ({
@@ -519,54 +520,59 @@ function buildOrganizationSubmenuChildren({
   if (renameItem) {
     items.push(renameItem);
   }
-  const sectionItems: ActionMenuItem[] = [
-    ...organization.customSections.map((section, idx) => {
-      const assigned = organization.currentCustomSectionId === section.id;
-      return {
-        disabled: assigned,
-        icon: <Icon icon={assigned ? Tick02Icon : Folder01Icon} size={14} />,
-        id: `section-${section.id}`,
-        label: section.name,
-        onSelect: () => organization.onMoveToSection(section.id),
-        ...(idx === 0
-          ? {
-              sectionLabelBefore: t(roomListMessages.moveToSection),
-              separatorBefore: items.length > 0,
-            }
-          : {}),
-      };
-    }),
-    ...(organization.currentCustomSectionId !== null
-      ? [
+  const sectionItems: ActionMenuItem[] =
+    organization.showCustomSectionMoves === false
+      ? []
+      : [
+          ...organization.customSections.map((section, idx) => {
+            const assigned = organization.currentCustomSectionId === section.id;
+            return {
+              disabled: assigned,
+              icon: (
+                <Icon icon={assigned ? Tick02Icon : Folder01Icon} size={14} />
+              ),
+              id: `section-${section.id}`,
+              label: section.name,
+              onSelect: () => organization.onMoveToSection(section.id),
+              ...(idx === 0
+                ? {
+                    sectionLabelBefore: t(roomListMessages.moveToSection),
+                    separatorBefore: items.length > 0,
+                  }
+                : {}),
+            };
+          }),
+          ...(organization.currentCustomSectionId !== null
+            ? [
+                {
+                  icon: <Icon icon={Cancel01Icon} size={14} />,
+                  id: "section-remove",
+                  label: t(roomListMessages.removeFromSection),
+                  onSelect: () => organization.onMoveToSection(null),
+                  ...(organization.customSections.length === 0
+                    ? {
+                        sectionLabelBefore: t(roomListMessages.moveToSection),
+                        separatorBefore: items.length > 0,
+                      }
+                    : {}),
+                  voiceRisk: "never" as const,
+                },
+              ]
+            : []),
           {
-            icon: <Icon icon={Cancel01Icon} size={14} />,
-            id: "section-remove",
-            label: t(roomListMessages.removeFromSection),
-            onSelect: () => organization.onMoveToSection(null),
-            ...(organization.customSections.length === 0
+            icon: <Icon icon={Add01Icon} size={14} />,
+            id: "section-create",
+            label: t(roomListMessages.newSectionEllipsis),
+            onSelect: organization.onCreateSectionForRoom,
+            ...(organization.customSections.length === 0 &&
+            organization.currentCustomSectionId === null
               ? {
                   sectionLabelBefore: t(roomListMessages.moveToSection),
                   separatorBefore: items.length > 0,
                 }
               : {}),
-            voiceRisk: "never" as const,
           },
-        ]
-      : []),
-    {
-      icon: <Icon icon={Add01Icon} size={14} />,
-      id: "section-create",
-      label: t(roomListMessages.newSectionEllipsis),
-      onSelect: organization.onCreateSectionForRoom,
-      ...(organization.customSections.length === 0 &&
-      organization.currentCustomSectionId === null
-        ? {
-            sectionLabelBefore: t(roomListMessages.moveToSection),
-            separatorBefore: items.length > 0,
-          }
-        : {}),
-    },
-  ];
+        ];
   items.push(...sectionItems);
   items.push(
     {

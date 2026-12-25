@@ -747,18 +747,11 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 		g.recordRelayBlocked("control", hostFromURL(endpoint))
 		return networkactivity.ErrBlocked
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
-	if err != nil {
-		return err
-	}
 	var headers http.Header
 	if tok := strings.TrimSpace(link.authToken); tok != "" {
 		headers = http.Header{"Authorization": []string{"Bearer " + tok}}
 	}
-	conn, response, err := dialer.DialContext(ctx, endpoint, headers)
-	if response != nil && response.Body != nil {
-		_ = response.Body.Close()
-	}
+	conn, err := g.dialRelayEndpoint(ctx, link, endpoint, "control", headers)
 	if err != nil {
 		return err
 	}
@@ -933,15 +926,7 @@ func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, 
 		g.recordRelayBlocked("data", hostFromURL(endpoint))
 		return nil
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
-	if err != nil {
-		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
-		return nil
-	}
-	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
-	if response != nil && response.Body != nil {
-		_ = response.Body.Close()
-	}
+	conn, err := g.dialRelayEndpoint(ctx, link, endpoint, "data", nil)
 	if err != nil {
 		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
@@ -1012,6 +997,70 @@ func relayDialer(publicOnly bool, ledger *networkactivity.Ledger) *websocket.Dia
 	}
 }
 
+func (g *Gateway) dialRelayEndpoint(ctx context.Context, link *relayLink, endpoint, kind string, headers http.Header) (*websocket.Conn, error) {
+	var (
+		guardedMu sync.Mutex
+		guarded   []*airgapGuardedConn
+		handedOff bool
+	)
+	defer func() {
+		if handedOff {
+			return
+		}
+		guardedMu.Lock()
+		conns := guarded
+		guarded = nil
+		guardedMu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	opts := relayDialOptions{
+		publicOnly:  link.publicOnly,
+		spkiPins:    link.spkiPins,
+		endpoint:    endpoint,
+		ledger:      g.activityLedger,
+		kind:        kind,
+		isAirGapped: g.IsAirGapped,
+		onAirGapped: g.onAirGapped,
+		trackGuardedConn: func(c *airgapGuardedConn) {
+			guardedMu.Lock()
+			guarded = append(guarded, c)
+			guardedMu.Unlock()
+		},
+	}
+	if g.relayDialOpts != nil {
+		prevTrack := opts.trackGuardedConn
+		opts = g.relayDialOpts(opts)
+		if opts.trackGuardedConn == nil {
+			opts.trackGuardedConn = prevTrack
+		}
+	}
+	secrets := collectProxySecrets(opts.getenv)
+	dialer, err := relayDialerForLinkWithOptions(ctx, opts)
+	if err != nil {
+		return nil, redactSecretsFromError(err, secrets)
+	}
+	conn, response, err := dialer.DialContext(ctx, endpoint, headers)
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	if err != nil {
+		if g.IsAirGapped() && !errors.Is(err, airgap.ErrBlocked) {
+			return nil, airgap.ErrBlocked
+		}
+		return nil, redactSecretsFromError(err, secrets)
+	}
+	if g.IsAirGapped() {
+		_ = conn.Close()
+		g.recordRelayBlocked(kind, hostFromURL(endpoint))
+		return nil, airgap.ErrBlocked
+	}
+	handedOff = true
+	return conn, nil
+}
+
 func checkRelayDialAddress(address string, publicOnly bool) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -1026,6 +1075,9 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	}
 	if airgap.Enabled() && !netaddr.IsLoopbackIP(addr) {
 		return airgap.ErrBlocked
+	}
+	if isTUNFakeIPAddr(addr) {
+		return fmt.Errorf("%w: %w", errRelayAddress, errRelayTUNFakeIP)
 	}
 	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
 		return errRelayAddress

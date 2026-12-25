@@ -157,7 +157,12 @@ var runtimeDefinitions = []runtimeDefinition{
 	{Type: "pi", Command: "pi", Protocol: "rpc"},
 	{Type: "antigravity", Command: "agy", Protocol: "acp"},
 	{Type: "gemini", Command: "gemini", Protocol: "acp"},
-	{Type: "cursor", Command: "cursor-agent", Protocol: "acp"},
+	// Cursor's installer has also shipped an `agent` compatibility entry. Keep
+	// looking for it after the canonical cursor-agent name, but only admit
+	// Cursor-located entries (including symlinks resolving into a Cursor
+	// installation). An arbitrary `agent` binary or unrelated symlink is a
+	// common non-Cursor tool and must never become a Cursor candidate.
+	{Type: "cursor", Command: "cursor-agent", Protocol: "acp", FallbackCommands: []string{"agent"}},
 	{Type: "opencode", Command: "opencode", Protocol: "acp"},
 	{Type: "hermes", Command: "hermes", Protocol: "acp"},
 	{Type: "dsh", Command: "dsh", Protocol: "acp"},
@@ -175,34 +180,115 @@ func AllRuntimeTypes() []string {
 // ResolveExecutable resolves the highest-priority executable path for kind
 // using the same search and newer-managed promotion order as Runtime discovery.
 func ResolveExecutable(ctx context.Context, kind string, options DiscoveryOptions) (string, error) {
-	for _, definition := range runtimeDefinitions {
-		if definition.Type != kind {
+	definitionIndex := slices.IndexFunc(runtimeDefinitions, func(definition runtimeDefinition) bool {
+		return definition.Type == kind
+	})
+	if definitionIndex < 0 {
+		return "", errors.New("Unsupported runtime type")
+	}
+	definition := runtimeDefinitions[definitionIndex]
+	candidates := resolveExecutableCandidates(ctx, definition.Type, definition.Command, options)
+	if len(candidates) == 0 {
+		return "", errors.New("Runtime executable not found")
+	}
+	budget := options.Timeout
+	if budget <= 0 {
+		budget = discoveryStageBudget
+	}
+	walk, cancel := context.WithTimeout(ctx, candidateWalkBudget(definition.Type, budget))
+	defer cancel()
+	candidates = prioritizeNewerManagedCandidate(walk, definition.Type, candidates, options, budget)
+	if definition.Type == "cursor" {
+		return resolveCursorExecutable(ctx, walk, candidates, options, budget)
+	}
+	selected := candidates[0]
+	for _, candidate := range candidates {
+		if !candidate.versionChecked || (candidate.versionErr == nil && native.RequireVersion(definition.Type, candidate.probedVersion) == nil) {
+			selected = candidate
+			break
+		}
+	}
+	if selected.entry != "" {
+		return selected.entry, nil
+	}
+	return selected.canonical, nil
+}
+
+func resolveCursorExecutable(ctx, walk context.Context, candidates []executableCandidate, options DiscoveryOptions, budget time.Duration) (string, error) {
+	var fallback *executableCandidate
+	for _, candidate := range candidates {
+		explicit := cursorCandidateIsExplicit(candidate, options)
+		if cursorExecutablePathLooksForeign(candidate.entry) || cursorExecutablePathLooksForeign(candidate.canonical) {
+			if explicit {
+				return "", errors.New("Configured Cursor executable is not a supported Cursor CLI binary")
+			}
 			continue
 		}
-		candidates := resolveExecutableCandidates(ctx, definition.Type, definition.Command, options)
-		if len(candidates) == 0 {
-			return "", errors.New("Runtime executable not found")
-		}
-		budget := options.Timeout
-		if budget <= 0 {
-			budget = discoveryStageBudget
-		}
-		walk, cancel := context.WithTimeout(ctx, candidateWalkStages*budget)
-		candidates = prioritizeNewerManagedCandidate(walk, definition.Type, candidates, options, budget)
-		cancel()
-		selected := candidates[0]
-		for _, candidate := range candidates {
-			if !candidate.versionChecked || (candidate.versionErr == nil && native.RequireVersion(definition.Type, candidate.probedVersion) == nil) {
-				selected = candidate
-				break
+		if !candidate.versionChecked {
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
+			if err := walk.Err(); err != nil {
+				return "", err
+			}
+			command := native.NewInvocation(candidate.canonical, nil).WithEnvironment(options.Environment)
+			candidate.probedVersion, candidate.versionErr = discoverCandidateVersion(walk, "cursor", candidate, options, command, budget)
+			candidate.versionChecked = true
 		}
-		if selected.entry != "" {
-			return selected.entry, nil
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-		return selected.canonical, nil
+		if err := walk.Err(); err != nil {
+			return "", err
+		}
+		if candidate.versionErr != nil {
+			if explicit || errors.Is(candidate.versionErr, context.Canceled) {
+				return "", candidate.versionErr
+			}
+			continue
+		}
+		if !cursorExecutableIdentity(candidate, candidate.probedVersion) {
+			if explicit {
+				return "", errors.New("Configured Cursor executable is not a supported Cursor CLI binary")
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := walk.Err(); err != nil {
+			return "", err
+		}
+		if native.RequireVersion("cursor", candidate.probedVersion) == nil {
+			if candidate.entry != "" {
+				return candidate.entry, nil
+			}
+			return candidate.canonical, nil
+		}
+		if explicit {
+			if candidate.entry != "" {
+				return candidate.entry, nil
+			}
+			return candidate.canonical, nil
+		}
+		if fallback == nil {
+			copyCandidate := candidate
+			fallback = &copyCandidate
+		}
 	}
-	return "", errors.New("Unsupported runtime type")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := walk.Err(); err != nil {
+		return "", err
+	}
+	if fallback != nil {
+		if fallback.entry != "" {
+			return fallback.entry, nil
+		}
+		return fallback.canonical, nil
+	}
+	return "", errors.New("Cursor executable not found")
 }
 
 // MergeRuntimeDiagnostics combines base diagnostics with additions, replacing
@@ -308,6 +394,8 @@ type executableCandidate struct {
 	versionErr     error
 }
 
+const maxRuntimeDiscoveryCandidates = 64
+
 func diagnose(ctx context.Context, kind, executable, protocol string, options DiscoveryOptions, budget time.Duration) RuntimeDiagnostic {
 	base := RuntimeDiagnostic{
 		Type:       kind,
@@ -331,10 +419,34 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 	// One deadline bounds the whole walk at a single candidate's worst case, so
 	// a host with several slow candidates cannot multiply startup discovery;
 	// lower-priority fallbacks spend only what earlier candidates left.
-	walk, cancel := context.WithTimeout(ctx, candidateWalkStages*budget)
+	walk, cancel := context.WithTimeout(ctx, candidateWalkBudget(kind, budget))
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, kind, candidates, options, budget)
+	var knownOutdatedCursor *RuntimeDiagnostic
+	if kind == "cursor" {
+		for _, candidate := range candidates {
+			if !candidate.versionChecked || candidate.versionErr != nil {
+				continue
+			}
+			if cursorExecutablePathLooksForeign(candidate.entry) || cursorExecutablePathLooksForeign(candidate.canonical) {
+				continue
+			}
+			if !cursorExecutableIdentity(candidate, candidate.probedVersion) {
+				continue
+			}
+			var old *native.VersionTooOldError
+			if err := native.RequireVersion(kind, candidate.probedVersion); errors.As(err, &old) {
+				diagnostic, _ := diagnoseCandidate(walk, kind, protocol, candidate, options, budget)
+				diagnostic.searchPath = base.searchPath
+				diagnostic.candidatePaths = candidatePaths
+				diagnostic.candidateInfos = candidateInfos
+				knownOutdatedCursor = &diagnostic
+				break
+			}
+		}
+	}
 	var firstFailure *RuntimeDiagnostic
+	firstFailureIsUnverifiedFallbackAgent := false
 	for index, candidate := range candidates {
 		attempt, definitive := diagnoseCandidate(walk, kind, protocol, candidate, options, budget)
 		attempt.searchPath = base.searchPath
@@ -343,9 +455,20 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 		if attempt.Status == "ready" || attempt.Status == "authentication_required" {
 			return attempt
 		}
-		if firstFailure == nil {
-			copyFailure := attempt
-			firstFailure = &copyFailure
+		if kind == "cursor" && cursorCandidateIsExplicit(candidate, options) {
+			return attempt
+		}
+		if !isSkippedNonCursorDiagnostic(attempt) {
+			if firstFailure == nil ||
+				(kind == "cursor" && firstFailureIsUnverifiedFallbackAgent && attempt.Status == "incompatible") {
+				copyFailure := attempt
+				firstFailure = &copyFailure
+				firstFailureIsUnverifiedFallbackAgent = kind == "cursor" &&
+					!cursorCandidateIsExplicit(candidate, options) &&
+					isGenericCursorAgentName(candidate.entry) &&
+					attempt.Status == "error" &&
+					!attempt.authProbeFailed
+			}
 		}
 		// A timeout says nothing about the candidate itself; moving on would
 		// pin a lower-priority copy until a candidate file changes. A walk
@@ -372,7 +495,22 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 			"remaining_candidates", len(candidates)-index-1,
 		)
 	}
-	return *firstFailure
+	if kind == "cursor" && ctx.Err() == nil && knownOutdatedCursor != nil &&
+		(firstFailure == nil || firstFailureIsUnverifiedFallbackAgent) {
+		return *knownOutdatedCursor
+	}
+	if firstFailure != nil {
+		return *firstFailure
+	}
+	base.Status = "not_installed"
+	base.Error = &DiagnosticError{Code: "RUNTIME_NOT_INSTALLED", Message: "Runtime executable not found"}
+	base.candidatePaths = candidatePaths
+	base.candidateInfos = candidateInfos
+	return base
+}
+
+func isSkippedNonCursorDiagnostic(diagnostic RuntimeDiagnostic) bool {
+	return diagnostic.Status == "not_installed" && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_NON_CURSOR_SKIPPED"
 }
 
 // prioritizeNewerManagedCandidate compares a harness-managed candidate against
@@ -386,6 +524,9 @@ func prioritizeNewerManagedCandidate(ctx context.Context, kind string, candidate
 		return c.source == "managed"
 	})
 	if managedIdx <= 0 {
+		return candidates
+	}
+	if kind == "cursor" && cursorCandidateIsExplicit(candidates[0], options) {
 		return candidates
 	}
 	firstHost := -1
@@ -406,7 +547,7 @@ func prioritizeNewerManagedCandidate(ctx context.Context, kind string, candidate
 		if candidate.versionChecked {
 			return candidate.probedVersion, candidate.versionErr
 		}
-		ver, err := discoverRuntimeVersion(ctx, native.NewInvocation(candidate.canonical, nil).WithEnvironment(versionEnv), budget)
+		ver, err := discoverCandidateVersion(ctx, kind, *candidate, options, native.NewInvocation(candidate.canonical, nil).WithEnvironment(versionEnv), budget)
 		candidate.versionChecked = true
 		candidate.versionErr = err
 		if err != nil {
@@ -416,22 +557,43 @@ func prioritizeNewerManagedCandidate(ctx context.Context, kind string, candidate
 		return ver, nil
 	}
 	ordered := slices.Clone(candidates)
+	if kind == "cursor" && (cursorExecutablePathLooksForeign(ordered[managedIdx].entry) || cursorExecutablePathLooksForeign(ordered[managedIdx].canonical)) {
+		return ordered
+	}
 	managedVer, managedErr := probeOne(&ordered[managedIdx])
-	if managedErr != nil || native.RequireVersion(kind, managedVer) != nil {
+	if managedErr != nil || (kind == "cursor" && !cursorExecutableIdentity(ordered[managedIdx], managedVer)) || native.RequireVersion(kind, managedVer) != nil {
 		return ordered
 	}
 	for i := firstHost; i < managedIdx; i++ {
 		if ordered[i].source != "path" && ordered[i].source != "app_bundle" {
 			continue
 		}
+		if kind == "cursor" && cursorCandidateIsExplicit(ordered[i], options) {
+			return ordered
+		}
+		if kind == "cursor" && (cursorExecutablePathLooksForeign(ordered[i].entry) || cursorExecutablePathLooksForeign(ordered[i].canonical)) {
+			continue
+		}
 		hostVer, hostErr := probeOne(&ordered[i])
 		if hostErr != nil {
 			// A timeout/cancel says nothing about the candidate itself; stop
 			// promoting while preserving the cached error so diagnoseCandidate
-			// will not waste a second full timeout on the same binary.
-			if ctx.Err() != nil || errors.Is(hostErr, context.DeadlineExceeded) || errors.Is(hostErr, context.Canceled) {
+			// will not waste a second full timeout on the same binary. For a
+			// non-explicit Cursor candidate that timed out while the enclosing
+			// walk still has budget, keep checking later host binaries because
+			// diagnose skips unverified Cursor timeouts.
+			if ctx.Err() != nil || errors.Is(hostErr, context.Canceled) {
 				return ordered
 			}
+			if errors.Is(hostErr, context.DeadlineExceeded) {
+				if kind != "cursor" || cursorCandidateIsExplicit(ordered[i], options) {
+					return ordered
+				}
+				continue
+			}
+			continue
+		}
+		if kind == "cursor" && !cursorExecutableIdentity(ordered[i], hostVer) {
 			continue
 		}
 		if native.RequireVersion(kind, hostVer) != nil || native.VersionNewer(managedVer, hostVer) {
@@ -589,6 +751,17 @@ func configuredPathMatchesCandidate(configured string, candidate executableCandi
 // version attempts, the protocol phase, and the catalog phase.
 const candidateWalkStages = 4
 
+// cursorCandidateWalkStages leaves enough stages for a timed-out fallback
+// candidate and a later Cursor CLI's version and protocol probes.
+const cursorCandidateWalkStages = 6
+
+func candidateWalkBudget(kind string, budget time.Duration) time.Duration {
+	if kind == "cursor" {
+		return cursorCandidateWalkStages * budget
+	}
+	return candidateWalkStages * budget
+}
+
 // diagnoseCandidate probes one executable. definitive reports a failure that
 // rules this candidate out (execution error, unusable or too-old version,
 // failed handshake), the only failures that let discovery try the next one.
@@ -622,24 +795,45 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		observation.Error = &DiagnosticError{Code: code, Message: message}
 		return observation
 	}
-	version := candidate.probedVersion
+	if kind == "cursor" && (cursorExecutablePathLooksForeign(candidate.entry) || cursorExecutablePathLooksForeign(candidate.canonical)) {
+		if cursorCandidateIsExplicit(candidate, options) {
+			return reject("incompatible", "RUNTIME_INCOMPATIBLE", "Configured Cursor executable is not a supported Cursor CLI binary"), true
+		}
+		return reject("not_installed", "RUNTIME_NON_CURSOR_SKIPPED", "Skipped a non-Cursor executable while searching for Cursor CLI"), true
+	}
+	version, versionErr := candidate.probedVersion, candidate.versionErr
 	if !candidate.versionChecked {
 		versionEnv := options.Environment
 		if kind == "claude" {
 			versionEnv = native.ClaudeEnvironment(options.Environment)
 		}
 		command := native.NewInvocation(candidate.canonical, nil).WithEnvironment(versionEnv)
-		var err error
-		version, err = discoverRuntimeVersion(ctx, command, budget)
-		if err != nil {
-			interrupted := ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		version, versionErr = discoverCandidateVersion(ctx, kind, candidate, options, command, budget)
+	}
+	if versionErr != nil {
+		timedOutOrCanceled := ctx.Err() != nil || errors.Is(versionErr, context.DeadlineExceeded) || errors.Is(versionErr, context.Canceled)
+		if kind == "cursor" {
+			if cursorCandidateIsExplicit(candidate, options) {
+				if timedOutOrCanceled {
+					return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version probe failed"), false
+				}
+				return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version probe failed"), true
+			}
+			if !timedOutOrCanceled && isGenericCursorAgentName(candidate.entry) {
+				return reject("not_installed", "RUNTIME_NON_CURSOR_SKIPPED", "Skipped a non-Cursor executable while searching for Cursor CLI"), true
+			}
+			interrupted := ctx.Err() != nil || errors.Is(versionErr, context.Canceled)
 			return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version probe failed"), !interrupted
 		}
-	} else if candidate.versionErr != nil {
-		interrupted := ctx.Err() != nil || errors.Is(candidate.versionErr, context.DeadlineExceeded) || errors.Is(candidate.versionErr, context.Canceled)
-		return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version probe failed"), !interrupted
+		return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version probe failed"), !timedOutOrCanceled
 	}
 	observation.Version = version
+	if kind == "cursor" && !cursorExecutableIdentity(candidate, version) {
+		if cursorCandidateIsExplicit(candidate, options) {
+			return reject("incompatible", "RUNTIME_INCOMPATIBLE", "Configured Cursor executable is not a supported Cursor CLI binary"), true
+		}
+		return reject("not_installed", "RUNTIME_NON_CURSOR_SKIPPED", "Skipped a non-Cursor executable while searching for Cursor CLI"), true
+	}
 	if kind != "pi" && candidate.source != "configured" {
 		if pinned := strings.TrimSpace(options.PinnedVersions[kind]); pinned != "" && native.VersionNewer(pinned, version) {
 			observation.AvailableVersion = pinned
@@ -711,6 +905,9 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		}
 	}
 
+	if kind == "cursor" && !outcome.protocolVerified && !cursorCandidateIsExplicit(candidate, options) && outcome.timedOut && ctx.Err() == nil {
+		return observation, true
+	}
 	return observation, !outcome.protocolVerified && outcome.Status == "incompatible"
 }
 
@@ -742,6 +939,23 @@ func redactCandidatePath(path string, environment map[string]string) string {
 	return cleaned
 }
 
+// discoverCandidateVersion probes one candidate's --version output. Non-explicit
+// fallback `agent` entries for Cursor get a single bounded attempt so a hanging
+// non-Cursor binary cannot consume two full budgets and starve a valid Cursor
+// CLI later in PATH.
+func discoverCandidateVersion(ctx context.Context, kind string, candidate executableCandidate, options DiscoveryOptions, command native.Invocation, budget time.Duration) (string, error) {
+	if kind == "cursor" && !cursorCandidateIsExplicit(candidate, options) && isGenericCursorAgentName(candidate.entry) {
+		probe, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		version, err := native.ProbeVersion(probe, command)
+		if err == nil && probe.Err() != nil {
+			return "", probe.Err()
+		}
+		return version, err
+	}
+	return discoverRuntimeVersion(ctx, command, budget)
+}
+
 // discoverRuntimeVersion retries a timed-out cold start once, after ProbeVersion
 // has reaped its owned process tree. Each attempt has a fresh budget; the caller
 // context bounds the entire discovery. Execution and cleanup errors are final.
@@ -749,6 +963,9 @@ func discoverRuntimeVersion(ctx context.Context, command native.Invocation, budg
 	for attempt := 0; ; attempt++ {
 		probe, cancel := context.WithTimeout(ctx, budget)
 		version, err := native.ProbeVersion(probe, command)
+		if err == nil && probe.Err() != nil {
+			version, err = "", probe.Err()
+		}
 		cancel()
 		if err == nil || attempt == 1 || ctx.Err() != nil || !versionProbeTimedOut(err) {
 			return version, err
@@ -1010,22 +1227,197 @@ func candidateKey(canonical string) string {
 	return cleaned
 }
 
+func stripWindowsExecutableExt(base string) string {
+	lower := strings.ToLower(base)
+	for _, ext := range []string{".exe", ".com", ".cmd", ".bat", ".ps1"} {
+		if strings.HasSuffix(lower, ext) {
+			return lower[:len(lower)-len(ext)]
+		}
+	}
+	return lower
+}
+
+func isGenericCursorAgentName(entry string) bool {
+	normalized := strings.ReplaceAll(strings.TrimSpace(entry), "\\", "/")
+	if normalized == "" {
+		return false
+	}
+	base := strings.TrimRight(normalized, "/")
+	if base == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return stripWindowsExecutableExt(base) == "agent"
+}
+
+func isUserHomeSegment(parts []string, index int) bool {
+	if index <= 0 || index >= len(parts)-1 {
+		return false
+	}
+	parent := parts[index-1]
+	if parent != "users" && parent != "home" {
+		return false
+	}
+	if index >= 2 && (parts[index-2] == "users" || parts[index-2] == "home") {
+		return false
+	}
+	return true
+}
+
+func cursorPathIdentifiesCursor(path string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/"))
+	if normalized == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' })
+	for i, part := range parts {
+		// Never treat an OS user-home directory segment (/Users/<user>/...,
+		// /home/<user>/..., C:\Users\<user>\...) as Cursor installation evidence.
+		if isUserHomeSegment(parts, i) {
+			continue
+		}
+		stem := stripWindowsExecutableExt(part)
+		if stem == "cursor" || stem == ".cursor" || stem == "cursor.app" ||
+			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
+			return true
+		}
+	}
+	return false
+}
+
+func cursorAgentEntryEligible(entry, canonical string) bool {
+	if cursorExecutablePathLooksForeign(entry) || cursorExecutablePathLooksForeign(canonical) {
+		return false
+	}
+	return cursorPathIdentifiesCursor(entry) || cursorPathIdentifiesCursor(canonical)
+}
+
+func cursorExecutablePathLooksForeign(path string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/"))
+	if normalized == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' })
+	if len(parts) == 0 {
+		return false
+	}
+	baseStem := stripWindowsExecutableExt(parts[len(parts)-1])
+	if baseStem == "grok" || strings.HasPrefix(baseStem, "grok-") || baseStem == "agent-host" || strings.HasPrefix(baseStem, "agent-host-") {
+		return true
+	}
+	for i, part := range parts[:len(parts)-1] {
+		if part == ".grok" || part == "agent-host" || strings.HasPrefix(part, "agent-host-") {
+			return true
+		}
+		// Skip user home directory names such as /home/grok/... or
+		// /Users/grok/... so a username matching a foreign CLI never triggers a
+		// false positive on a genuine Cursor installation.
+		if isUserHomeSegment(parts, i) {
+			continue
+		}
+		if strings.HasPrefix(part, "grok-") {
+			return true
+		}
+	}
+	return false
+}
+
+func cursorCandidateIsExplicit(candidate executableCandidate, options DiscoveryOptions) bool {
+	if candidate.source == "configured" {
+		return true
+	}
+	override := strings.TrimSpace(options.ConfiguredPaths["cursor"])
+	return override != "" && configuredPathMatchesCandidate(override, candidate)
+}
+
+// cursorExecutableIdentity accepts every version shape currently emitted by
+// Cursor CLI, including bare calendar versions and cursor-agent-prefixed
+// versions. A version from a clearly foreign banner is rejected before the
+// generic minimum-version check so an incompatible Grok shim cannot masquerade
+// as an outdated Cursor installation.
+func cursorExecutableIdentity(candidate executableCandidate, version string) bool {
+	if cursorExecutablePathLooksForeign(candidate.entry) || cursorExecutablePathLooksForeign(candidate.canonical) {
+		return false
+	}
+	trimmed := strings.TrimSpace(version)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"grok ", "grok-cli", "xai grok", "agent-host ", "claude ", "gemini ", "opencode ", "hermes "} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	if strings.Contains(lower, "cursor") {
+		return true
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	versionToken := strings.TrimPrefix(fields[0], "v")
+	versionPart := versionToken
+	if cut := strings.IndexAny(versionPart, "-+"); cut >= 0 {
+		versionPart = versionPart[:cut]
+	}
+	parts := strings.Split(versionPart, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	// Bare numeric output is the format used by Cursor's calendar releases.
+	// A generic `agent` entry (including Windows executable extensions) is
+	// accepted only when its entry or resolved install path identifies Cursor.
+	if isGenericCursorAgentName(candidate.entry) {
+		return cursorPathIdentifiesCursor(candidate.entry) || cursorPathIdentifiesCursor(candidate.canonical)
+	}
+	return true
+}
+
 func resolveExecutableCandidates(_ context.Context, kind, name string, options DiscoveryOptions) []executableCandidate {
 	seen := make(map[string]struct{})
 	var candidates []executableCandidate
-	add := func(entry, source string) {
+	hostSearchCount := 0
+	add := func(entry, source string, explicit bool) {
 		if entry == "" {
+			return
+		}
+		isHostSearch := !explicit && (source == "path" || source == "app_bundle")
+		if isHostSearch && hostSearchCount >= maxRuntimeDiscoveryCandidates {
 			return
 		}
 		canonical, err := canonicalExecutable(entry)
 		if err != nil {
 			return
 		}
+		if kind == "cursor" && !explicit {
+			if cursorExecutablePathLooksForeign(entry) || cursorExecutablePathLooksForeign(canonical) {
+				return
+			}
+			if isGenericCursorAgentName(entry) && !cursorAgentEntryEligible(entry, canonical) {
+				return
+			}
+		}
 		key := candidateKey(canonical)
 		if _, ok := seen[key]; ok {
 			return
 		}
 		seen[key] = struct{}{}
+		if isHostSearch {
+			hostSearchCount++
+		}
 		candidates = append(candidates, executableCandidate{
 			entry:     entry,
 			canonical: canonical,
@@ -1036,18 +1428,18 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 	// models and BYOK; never discover user-installed Pi binaries from PATH.
 	if kind == "pi" {
 		if selected := options.ConfiguredPaths[kind]; selected != "" {
-			add(selected, "configured")
+			add(selected, "configured", true)
 			if options.ManagedPaths[kind] == "" && options.BundledPaths[kind] == "" {
 				return candidates
 			}
 		}
-		add(options.ManagedPaths[kind], "managed")
-		add(options.BundledPaths[kind], "bundled")
+		add(options.ManagedPaths[kind], "managed", false)
+		add(options.BundledPaths[kind], "bundled", false)
 		return candidates
 	}
 	env := platformEnvironment(options.Environment)
-	pathValue := env["PATH"]
-	if pathValue == "" {
+	pathValue, hasPath := env["PATH"]
+	if (kind != "cursor" && pathValue == "") || (kind == "cursor" && !hasPath) {
 		pathValue = os.Getenv("PATH")
 	}
 	pathCandidates := executableCandidates(name, pathValue, env)
@@ -1071,24 +1463,27 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 		// DeepSeek Harness Desktop bundled CLI before generic PATH entries.
 		if selected := options.ConfiguredPaths[kind]; selected != "" {
 			source := configuredCandidateSource(selected, pathCandidates, appBundleCandidates)
-			add(selected, source)
+			add(selected, source, true)
 			if source == "configured" && options.ManagedPaths[kind] == "" && options.BundledPaths[kind] == "" {
 				return candidates
 			}
 		}
 		for _, candidate := range appBundleCandidates {
-			add(candidate, "app_bundle")
+			add(candidate, "app_bundle", false)
 		}
 		for _, candidate := range pathCandidates {
-			add(candidate, "path")
+			add(candidate, "path", false)
 		}
-		add(options.ManagedPaths[kind], "managed")
-		add(options.BundledPaths[kind], "bundled")
+		add(options.ManagedPaths[kind], "managed", false)
+		add(options.BundledPaths[kind], "bundled", false)
 		return candidates
 	}
 	if selected := options.ConfiguredPaths[kind]; selected != "" {
 		source := configuredCandidateSource(selected, pathCandidates, appBundleCandidates)
-		add(selected, source)
+		if kind == "cursor" {
+			source = "configured"
+		}
+		add(selected, source, true)
 		if source == "configured" && options.ManagedPaths[kind] == "" && options.BundledPaths[kind] == "" {
 			// An explicit configured path outside host PATH/app bundles without
 			// managed or bundled fallbacks stays exclusive so discovery does not
@@ -1097,13 +1492,13 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 		}
 	}
 	for _, candidate := range pathCandidates {
-		add(candidate, "path")
+		add(candidate, "path", false)
 	}
 	for _, candidate := range appBundleCandidates {
-		add(candidate, "app_bundle")
+		add(candidate, "app_bundle", false)
 	}
-	add(options.ManagedPaths[kind], "managed")
-	add(options.BundledPaths[kind], "bundled")
+	add(options.ManagedPaths[kind], "managed", false)
+	add(options.BundledPaths[kind], "bundled", false)
 	return candidates
 }
 
