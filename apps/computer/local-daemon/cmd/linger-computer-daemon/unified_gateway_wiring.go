@@ -8,15 +8,20 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/unifiedgateway"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 type piSpecLookup interface {
@@ -27,6 +32,9 @@ type localModelsCatalogAdapter struct {
 	library        *localmodels.Library
 	omlxBackend    func() *localmodels.OMLXBackend
 	localModelsDir string
+	speech         unifiedgateway.SpeechProvider
+	tts            unifiedgateway.TTSProvider
+	images         unifiedgateway.ImageProvider
 }
 
 func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgateway.ModelInfo {
@@ -301,6 +309,281 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 		return fmt.Errorf("%s: %s", refusal.Code, refusal.Detail)
 	}
 	return nil
+}
+
+func (a *localModelsCatalogAdapter) CatalogSnapshot(ctx context.Context, refresh bool) unifiedgateway.CatalogSnapshot {
+	if a == nil {
+		return unifiedgateway.CatalogSnapshot{
+			Available:         false,
+			UnavailableReason: "local_models_unavailable",
+			Models:            []unifiedgateway.CatalogModelEntry{},
+		}
+	}
+	var snap *wire.LocalModelsSnapshot
+	if a.library != nil {
+		snap = a.library.Snapshot()
+		if snap == nil || refresh {
+			refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			refreshed := a.library.Refresh(refreshCtx)
+			cancel()
+			snap = &refreshed
+		}
+	}
+	entries := make([]unifiedgateway.CatalogModelEntry, 0, 16)
+	seen := make(map[string]struct{})
+	available := false
+	unavailableReason := ""
+	if snap != nil {
+		available = snap.Available
+		if !snap.Available && snap.Reason != nil {
+			unavailableReason = strings.TrimSpace(snap.Reason.Code)
+		}
+		for _, m := range snap.Models {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			info := buildGatewayModelInfo(m, a.library)
+			var dl *unifiedgateway.CatalogModelDownload
+			if m.Download != nil {
+				pct := 0
+				if m.Download.TotalBytes > 0 {
+					pct = int((m.Download.DoneBytes * 100) / m.Download.TotalBytes)
+					if pct > 100 {
+						pct = 100
+					}
+				}
+				dl = &unifiedgateway.CatalogModelDownload{
+					Step:           m.Download.Step,
+					DoneBytes:      m.Download.DoneBytes,
+					TotalBytes:     m.Download.TotalBytes,
+					BytesPerSecond: m.Download.BytesPerSecond,
+					Percent:        pct,
+				}
+			}
+			var modelErr *unifiedgateway.CatalogModelError
+			if m.Error != nil {
+				modelErr = &unifiedgateway.CatalogModelError{
+					Code:   m.Error.Code,
+					Detail: m.Error.Detail,
+				}
+			}
+			bestForHost := m.BestForHost != nil && *m.BestForHost
+			entries = append(entries, unifiedgateway.CatalogModelEntry{
+				ID:            info.ID,
+				Name:          info.Name,
+				Description:   strings.TrimSpace(m.Description),
+				Kind:          info.EffectiveKind(),
+				Capabilities:  info.EffectiveCapabilities(),
+				State:         m.State,
+				Installed:     info.Installed,
+				Engine:        info.Engine,
+				Quant:         strings.TrimSpace(m.Quant),
+				QuantFidelity: strings.TrimSpace(m.QuantFidelity),
+				ContextTokens: info.ContextTokens,
+				DownloadBytes: m.DownloadBytes,
+				MemoryBytes:   m.MemoryBytes,
+				VRAMBytes:     info.VRAMBytes,
+				Fit:           strings.TrimSpace(m.Fit),
+				Downloadable:  m.Availability.Downloadable,
+				Recommended:   m.Recommended,
+				BestForHost:   bestForHost,
+				Vision:        info.Vision,
+				Reasoning:     info.Reasoning,
+				Download:      dl,
+				Error:         modelErr,
+			})
+		}
+	}
+	appendAux := func(list []unifiedgateway.ModelInfo) {
+		for _, m := range list {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			available = true
+			entries = append(entries, unifiedgateway.CatalogModelEntry{
+				ID:            id,
+				Name:          m.Name,
+				Kind:          m.EffectiveKind(),
+				Capabilities:  m.EffectiveCapabilities(),
+				State:         m.State,
+				Installed:     m.Installed,
+				Engine:        m.Engine,
+				ContextTokens: m.ContextTokens,
+				DownloadBytes: m.SizeBytes,
+				VRAMBytes:     m.VRAMBytes,
+				Downloadable:  false,
+				Vision:        m.Vision,
+				Reasoning:     m.Reasoning,
+			})
+		}
+	}
+	appendAux(a.embeddingModels())
+	if a.speech != nil {
+		appendAux(a.speech.ListSpeechModels(ctx))
+	}
+	if a.tts != nil {
+		appendAux(a.tts.ListTTSModels(ctx))
+	}
+	if a.images != nil {
+		appendAux(a.images.ListImageModels(ctx))
+	}
+	return unifiedgateway.CatalogSnapshot{
+		Available:         available,
+		UnavailableReason: unavailableReason,
+		Models:            entries,
+	}
+}
+
+func (a *localModelsCatalogAdapter) DownloadModel(ctx context.Context, modelID string) error {
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "download", modelID)
+		return &unifiedgateway.GatewayError{
+			Code:    "AIRGAP_BLOCKED",
+			Message: "Air-Gapped Mode is active: downloading local models from the internet is blocked.",
+			Status:  http.StatusForbidden,
+		}
+	}
+	if a == nil || a.library == nil {
+		return &unifiedgateway.GatewayError{
+			Code:    "LIBRARY_UNAVAILABLE",
+			Message: "Local model library is unavailable on this computer.",
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	refusal, answered := a.library.Act(ctx, localmodels.Action{
+		Name:  localmodels.ActionDownload,
+		Model: modelID,
+	}, deadline)
+	if !answered {
+		return &unifiedgateway.GatewayError{
+			Code:    "DOWNLOAD_START_TIMEOUT",
+			Message: "Timed out waiting for local model download to start.",
+			Status:  http.StatusGatewayTimeout,
+		}
+	}
+	if refusal != nil {
+		return mapLibraryRefusalError(refusal)
+	}
+	host := resolveModelDownloadHost(a.library.Snapshot(), modelID)
+	networkactivity.Device.RecordTransfer(
+		networkactivity.Scope{},
+		networkactivity.SourceModel,
+		"download",
+		host,
+		0,
+		0,
+		true,
+		"partial",
+	)
+	return nil
+}
+
+func (a *localModelsCatalogAdapter) CancelModelDownload(ctx context.Context, modelID string) error {
+	if a == nil || a.library == nil {
+		return &unifiedgateway.GatewayError{
+			Code:    "LIBRARY_UNAVAILABLE",
+			Message: "Local model library is unavailable on this computer.",
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	refusal, answered := a.library.Act(ctx, localmodels.Action{
+		Name:  localmodels.ActionCancel,
+		Model: modelID,
+	}, deadline)
+	if !answered {
+		return &unifiedgateway.GatewayError{
+			Code:    "CANCEL_TIMEOUT",
+			Message: "Timed out waiting for download cancellation.",
+			Status:  http.StatusGatewayTimeout,
+		}
+	}
+	if refusal != nil {
+		return mapLibraryRefusalError(refusal)
+	}
+	return nil
+}
+
+func (a *localModelsCatalogAdapter) RemoveModel(ctx context.Context, modelID string) error {
+	if a == nil || a.library == nil {
+		return &unifiedgateway.GatewayError{
+			Code:    "LIBRARY_UNAVAILABLE",
+			Message: "Local model library is unavailable on this computer.",
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	refusal, answered := a.library.Act(ctx, localmodels.Action{
+		Name:  localmodels.ActionRemove,
+		Model: modelID,
+	}, deadline)
+	if !answered {
+		return &unifiedgateway.GatewayError{
+			Code:    "REMOVE_TIMEOUT",
+			Message: "Timed out waiting for local model removal.",
+			Status:  http.StatusGatewayTimeout,
+		}
+	}
+	if refusal != nil {
+		return mapLibraryRefusalError(refusal)
+	}
+	return nil
+}
+
+func mapLibraryRefusalError(refusal *wire.LocalModelActionRefusal) error {
+	status := http.StatusBadRequest
+	switch refusal.Code {
+	case localmodels.CodeToolNotInstalled:
+		status = http.StatusServiceUnavailable
+	case localmodels.CodeModelBusy:
+		status = http.StatusConflict
+	}
+	msg := strings.TrimSpace(refusal.Detail)
+	if msg == "" {
+		msg = refusal.Code
+	}
+	return &unifiedgateway.GatewayError{
+		Code:    refusal.Code,
+		Message: msg,
+		Status:  status,
+	}
+}
+
+func resolveModelDownloadHost(snap *wire.LocalModelsSnapshot, modelID string) string {
+	if snap != nil {
+		for _, m := range snap.Models {
+			if strings.TrimSpace(m.ID) == modelID {
+				if parsed, err := url.Parse(strings.TrimSpace(m.SourceURL)); err == nil && parsed.Hostname() != "" {
+					return parsed.Hostname()
+				}
+				if m.Download != nil && strings.EqualFold(strings.TrimSpace(m.Download.Source), "modelscope") {
+					return "modelscope.cn"
+				}
+				break
+			}
+		}
+	}
+	return "huggingface.co"
 }
 
 type speechGatewayAdapter struct {
@@ -737,6 +1020,118 @@ func readRegularSecretFile(path string) string {
 	return strings.TrimSpace(string(raw))
 }
 
+type imageGatewayAdapter struct {
+	media *daemon.LocalMediaService
+}
+
+func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgateway.ModelInfo {
+	if a == nil || a.media == nil {
+		return nil
+	}
+	st := a.media.ImageStatus()
+	out := make([]unifiedgateway.ModelInfo, 0, len(st.Presets))
+	for _, preset := range st.Presets {
+		installed := st.Attached || st.PresetAvailability[preset.ID]
+		if !installed {
+			continue
+		}
+		state := "idle"
+		var vram uint64
+		if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
+			state = "loaded"
+			vram = preset.EstimatedPeakBytes
+		}
+		out = append(out, unifiedgateway.ModelInfo{
+			ID:             preset.ID,
+			Name:           preset.Name,
+			Kind:           unifiedgateway.ModelKindImageGeneration,
+			Capabilities:   []string{unifiedgateway.CapabilityImageGeneration},
+			State:          state,
+			Engine:         "mflux",
+			SizeBytes:      preset.EstimatedDiskBytes,
+			VRAMBytes:      vram,
+			MaxConcurrency: 1,
+			Installed:      true,
+		})
+	}
+	return out
+}
+
+func (a *imageGatewayAdapter) GenerateImages(ctx context.Context, req unifiedgateway.ImageGenerateInput) (unifiedgateway.ImageGenerateOutput, error) {
+	if a == nil || a.media == nil {
+		return unifiedgateway.ImageGenerateOutput{}, &unifiedgateway.GatewayError{
+			Code:    "image_generation_unavailable",
+			Message: "Local image generation engine is unavailable.",
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	n := req.N
+	if n <= 0 {
+		n = 1
+	}
+	items := make([]unifiedgateway.ImageGenerateItem, 0, n)
+	var created int64
+	for i := 0; i < n; i++ {
+		if ctx.Err() != nil {
+			return unifiedgateway.ImageGenerateOutput{}, ctx.Err()
+		}
+		res, err := a.media.GenerateImage(ctx, multimodal.ImageGenerateRequest{
+			Model:  req.ModelID,
+			Prompt: req.Prompt,
+			Width:  req.Width,
+			Height: req.Height,
+		})
+		if err != nil {
+			return unifiedgateway.ImageGenerateOutput{}, mapImageGatewayErr(err)
+		}
+		if created == 0 && !res.CreatedAt.IsZero() {
+			created = res.CreatedAt.Unix()
+		}
+		items = append(items, unifiedgateway.ImageGenerateItem{
+			B64JSON: base64.StdEncoding.EncodeToString(res.ImageBytes),
+		})
+	}
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	return unifiedgateway.ImageGenerateOutput{
+		Created: created,
+		Model:   req.ModelID,
+		Data:    items,
+	}, nil
+}
+
+func mapImageGatewayErr(err error) error {
+	switch {
+	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
+		return &unifiedgateway.GatewayError{
+			Code:    "image_engine_not_installed",
+			Message: err.Error(),
+			Status:  http.StatusServiceUnavailable,
+		}
+	case errors.Is(err, multimodal.ErrUnknownImagePreset):
+		return &unifiedgateway.GatewayError{
+			Code:    "model_not_found",
+			Message: err.Error(),
+			Status:  http.StatusNotFound,
+		}
+	case errors.Is(err, multimodal.ErrInvalidImageRequest):
+		return &unifiedgateway.GatewayError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Status:  http.StatusBadRequest,
+		}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	default:
+		return &unifiedgateway.GatewayError{
+			Code:    "image_generation_failed",
+			Message: "Local image generation failed.",
+			Status:  http.StatusBadGateway,
+		}
+	}
+}
+
 func newDaemonUnifiedGateway(
 	stateDir string,
 	localModels *localmodels.Library,
@@ -744,12 +1139,8 @@ func newDaemonUnifiedGateway(
 	localModelsDir string,
 	localSpeech *localmodels.SpeechLibrary,
 	localTts *localmodels.TtsLibrary,
+	localMedia *daemon.LocalMediaService,
 ) (*unifiedgateway.Service, http.Handler) {
-	catalog := &localModelsCatalogAdapter{
-		library:        localModels,
-		omlxBackend:    omlxBackend,
-		localModelsDir: localModelsDir,
-	}
 	var speechProvider unifiedgateway.SpeechProvider
 	if localSpeech != nil {
 		speechProvider = &speechGatewayAdapter{speech: localSpeech}
@@ -758,12 +1149,26 @@ func newDaemonUnifiedGateway(
 	if localTts != nil {
 		ttsProvider = &ttsGatewayAdapter{tts: localTts}
 	}
+	var imageProvider unifiedgateway.ImageProvider
+	if localMedia != nil {
+		imageProvider = &imageGatewayAdapter{media: localMedia}
+	}
+	catalog := &localModelsCatalogAdapter{
+		library:        localModels,
+		omlxBackend:    omlxBackend,
+		localModelsDir: localModelsDir,
+		speech:         speechProvider,
+		tts:            ttsProvider,
+		images:         imageProvider,
+	}
 	svc, err := unifiedgateway.NewService(unifiedgateway.Options{
 		StateDirectory: stateDir,
 		Catalog:        catalog,
 		Speech:         speechProvider,
 		TTS:            ttsProvider,
+		Images:         imageProvider,
 		Lifecycle:      catalog,
+		LibraryManager: catalog,
 		OnIdleUnloadTTLChanged: func(ttlSec int) {
 			if localModels != nil {
 				localModels.SetIdleUnloadTTL(time.Duration(ttlSec) * time.Second)

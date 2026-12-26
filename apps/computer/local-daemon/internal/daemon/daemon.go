@@ -213,6 +213,9 @@ type Options struct {
 	AudioProvider *multimodal.AudioProvider
 	// InitialMode starts the Daemon in "full" (default) or "gateway_only".
 	InitialMode string
+	// StandaloneGatewayOnly locks the Daemon into zero-TeamHub gateway_only
+	// mode where no Runner Gateway ControlPlane is configured.
+	StandaloneGatewayOnly bool
 	// OnModeChange is invoked synchronously on reversible full <-> gateway_only
 	// transitions so the host process can suspend/resume non-model watchers.
 	OnModeChange func(mode string)
@@ -704,6 +707,7 @@ type Daemon struct {
 	modeTransitionMu      sync.Mutex
 	modeMu                sync.Mutex
 	mode                  string
+	standaloneGatewayOnly bool
 	modeChanged           chan struct{}
 	runCtx                context.Context
 	connCancel            context.CancelFunc
@@ -738,7 +742,7 @@ type activeOperation struct {
 }
 
 func New(options Options) (*Daemon, error) {
-	if options.ControlPlane == nil {
+	if options.ControlPlane == nil && !options.StandaloneGatewayOnly {
 		return nil, errors.New("daemon requires a control plane")
 	}
 	if options.IdentityStore == nil {
@@ -779,6 +783,9 @@ func New(options Options) (*Daemon, error) {
 	initialMode, modeErr := NormalizeDaemonMode(options.InitialMode)
 	if modeErr != nil {
 		return nil, modeErr
+	}
+	if options.StandaloneGatewayOnly {
+		initialMode = DaemonModeGatewayOnly
 	}
 	initialGatewayState := "connecting"
 	if initialMode == DaemonModeGatewayOnly {
@@ -855,6 +862,7 @@ func New(options Options) (*Daemon, error) {
 		locallyStopped:                 make(map[string]bool),
 		welcomedEpochs:                 make(map[uint64]bool),
 		mode:                           initialMode,
+		standaloneGatewayOnly:          options.StandaloneGatewayOnly,
 		modeChanged:                    make(chan struct{}, 1),
 		automationPrefEnabled:          true,
 		onModeChange:                   options.OnModeChange,

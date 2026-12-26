@@ -45,7 +45,9 @@ type Options struct {
 	Catalog                ModelCatalog
 	Speech                 SpeechProvider
 	TTS                    TTSProvider
+	Images                 ImageProvider
 	Lifecycle              ModelLifecycleController
+	LibraryManager         ModelLibraryManager
 	OnIdleUnloadTTLChanged func(ttlSec int)
 	NetworkActivitySnap    func() []networkactivity.Event
 	NetworkActivityClear   func()
@@ -60,6 +62,12 @@ type Options struct {
 	ClientReadTimeout      time.Duration
 	ClientWriteTimeout     time.Duration
 	LANRefreshInterval     time.Duration
+	ResponsesMaxEntries    int
+	ResponsesMaxEntryBytes int
+	ResponsesMaxTotalBytes int
+	ResponsesTTL           time.Duration
+	ResponsesMaxChainDepth int
+	ImageGenerationTimeout time.Duration
 	Now                    func() time.Time
 }
 
@@ -72,6 +80,7 @@ type EndpointURLs struct {
 	OpenAIEmbeddings    string `json:"openai_embeddings"`
 	AudioTranscriptions string `json:"audio_transcriptions"`
 	AudioSpeech         string `json:"audio_speech"`
+	ImagesGenerations   string `json:"images_generations"`
 	Models              string `json:"models"`
 }
 
@@ -181,7 +190,11 @@ type Service struct {
 	catalog                ModelCatalog
 	speech                 SpeechProvider
 	tts                    TTSProvider
+	images                 ImageProvider
 	lifecycle              ModelLifecycleController
+	libraryManager         ModelLibraryManager
+	responsesStore         *responsesStore
+	imageGenerationTimeout time.Duration
 	onIdleUnloadTTLChanged func(ttlSec int)
 	networkActivitySnap    func() []networkactivity.Event
 	networkActivityClear   func()
@@ -313,13 +326,30 @@ func NewService(opts Options) (*Service, error) {
 			lifecycleCtrl = lc
 		}
 	}
+	libraryMgr := opts.LibraryManager
+	if libraryMgr == nil && opts.Catalog != nil {
+		if lm, ok := opts.Catalog.(ModelLibraryManager); ok {
+			libraryMgr = lm
+		}
+	}
+	respStore := newResponsesStore(responsesStoreOptions{
+		maxEntries:    opts.ResponsesMaxEntries,
+		maxEntryBytes: opts.ResponsesMaxEntryBytes,
+		maxTotalBytes: opts.ResponsesMaxTotalBytes,
+		ttl:           opts.ResponsesTTL,
+		maxChainDepth: opts.ResponsesMaxChainDepth,
+	})
 
 	s := &Service{
 		stateDir:               strings.TrimSpace(opts.StateDirectory),
 		catalog:                opts.Catalog,
 		speech:                 opts.Speech,
 		tts:                    opts.TTS,
+		images:                 opts.Images,
 		lifecycle:              lifecycleCtrl,
+		libraryManager:         libraryMgr,
+		responsesStore:         respStore,
+		imageGenerationTimeout: opts.ImageGenerationTimeout,
 		onIdleUnloadTTLChanged: opts.OnIdleUnloadTTLChanged,
 		networkActivitySnap:    netSnapFn,
 		networkActivityClear:   netClearFn,
@@ -400,6 +430,12 @@ func (s *Service) SecretAPIKeyWithVersion() (string, string, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.secret.APIKey, s.secret.RotatedAt, s.keyVersion
+}
+
+func (s *Service) currentKeyVersion() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keyVersion
 }
 
 func (s *Service) isAirgapActive() bool {
@@ -509,6 +545,7 @@ func (s *Service) revokeLANOnSecretFailure(err error) {
 	s.airgapMu.Unlock()
 
 	closeBoundServersImmediately(toKill)
+	s.responsesStore.Clear()
 	if err != nil {
 		s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
 	}
@@ -705,6 +742,7 @@ func (s *Service) Stop(ctx context.Context) (StatusSnapshot, error) {
 	// If Close() already arrived, cancel immediately instead of gracefully draining!
 	shutdownBoundServers(drainCtx, append(detachedLoop, detachedLAN...), wasClosedBeforeDrain)
 	s.removeDrainingLAN(detachedLAN)
+	s.responsesStore.Clear()
 
 	s.mu.Lock()
 	s.activeDrainCancel = nil
@@ -784,6 +822,7 @@ func (s *Service) Close(ctx context.Context) {
 	allDetached = append(allDetached, detachedLAN...)
 	allDetached = append(allDetached, remainingDraining...)
 	shutdownBoundServers(ctx, allDetached, true)
+	s.responsesStore.Clear()
 	s.lifecycleMu.Unlock()
 
 	s.refreshWG.Wait()
@@ -852,6 +891,7 @@ func (s *Service) GracefulClose(ctx context.Context) {
 		allDetached = append(allDetached, lanAll...)
 		shutdownBoundServers(ctx, allDetached, false)
 	}
+	s.responsesStore.Clear()
 	s.lifecycleMu.Unlock()
 
 	s.refreshWG.Wait()
@@ -1266,6 +1306,7 @@ func (s *Service) RotateAPIKeyWithVersion() (string, string, uint64, error) {
 	s.keyVersion++
 	ver := s.keyVersion
 	s.mu.Unlock()
+	s.responsesStore.Clear()
 	return sec.APIKey, sec.RotatedAt, ver, nil
 }
 
@@ -1304,6 +1345,7 @@ func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version 
 
 		// Immediately cancel BaseContext and close all running + draining LAN sockets.
 		closeBoundServersImmediately(toKill)
+		s.responsesStore.Clear()
 		return
 	}
 
@@ -1845,7 +1887,99 @@ func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
 	if s.tts != nil {
 		appendUnique(s.tts.ListTTSModels(ctx))
 	}
+	if s.images != nil {
+		appendUnique(s.images.ListImageModels(ctx))
+	}
 	return out
+}
+
+// Catalog returns the full local model catalog (installed, downloading, and
+// downloadable models) with current gateway exposure flags for zero-DB
+// standalone Gateway Console management.
+func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
+	cfg := s.Config()
+	if s.libraryManager != nil {
+		snap := s.libraryManager.CatalogSnapshot(ctx, refresh)
+		for i := range snap.Models {
+			snap.Models[i].Exposed = cfg.IsModelExposed(snap.Models[i].ID)
+		}
+		if snap.Models == nil {
+			snap.Models = []CatalogModelEntry{}
+		}
+		return snap
+	}
+	installed := s.listAllModels(ctx)
+	entries := make([]CatalogModelEntry, 0, len(installed))
+	for _, m := range installed {
+		if !isValidCatalogModel(m) {
+			continue
+		}
+		entries = append(entries, CatalogModelEntry{
+			ID:            m.ID,
+			Name:          m.Name,
+			Kind:          m.EffectiveKind(),
+			Capabilities:  m.EffectiveCapabilities(),
+			State:         m.State,
+			Installed:     m.Installed,
+			Engine:        m.Engine,
+			ContextTokens: m.ContextTokens,
+			DownloadBytes: m.SizeBytes,
+			VRAMBytes:     m.VRAMBytes,
+			Downloadable:  false,
+			Vision:        m.Vision,
+			Reasoning:     m.Reasoning,
+			Exposed:       cfg.IsModelExposed(m.ID),
+		})
+	}
+	return CatalogSnapshot{
+		Available: true,
+		Models:    entries,
+	}
+}
+
+// DownloadModel initiates a local model download over control.sock with zero
+// TeamHub dependency, honoring Air-Gapped Mode and networkactivity accounting.
+func (s *Service) DownloadModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	if s.isAirgapActive() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "download", id)
+		return &GatewayError{
+			Code:    "AIRGAP_BLOCKED",
+			Message: "Air-Gapped Mode is active: downloading local models from the internet is blocked.",
+			Status:  403,
+		}
+	}
+	if s.libraryManager == nil {
+		return &GatewayError{Code: "LIBRARY_UNAVAILABLE", Message: "Local model download manager is unavailable.", Status: 503}
+	}
+	return s.libraryManager.DownloadModel(ctx, id)
+}
+
+// CancelModelDownload cancels an in-progress local model download over control.sock.
+func (s *Service) CancelModelDownload(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	if s.libraryManager == nil {
+		return &GatewayError{Code: "LIBRARY_UNAVAILABLE", Message: "Local model download manager is unavailable.", Status: 503}
+	}
+	return s.libraryManager.CancelModelDownload(ctx, id)
+}
+
+// RemoveModel deletes an installed local model from disk over control.sock.
+func (s *Service) RemoveModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	if s.libraryManager == nil {
+		return &GatewayError{Code: "LIBRARY_UNAVAILABLE", Message: "Local model download manager is unavailable.", Status: 503}
+	}
+	return s.libraryManager.RemoveModel(ctx, id)
 }
 
 // Models returns valid installed models (canonical ID <= 160 bytes) with
@@ -2086,6 +2220,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 			OpenAIEmbeddings:    baseURL + "/embeddings",
 			AudioTranscriptions: baseURL + "/audio/transcriptions",
 			AudioSpeech:         baseURL + "/audio/speech",
+			ImagesGenerations:   baseURL + "/images/generations",
 			Models:              baseURL + "/models",
 		},
 		LANEnabled:                    cfg.LANEnabled,

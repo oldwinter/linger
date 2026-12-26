@@ -356,3 +356,43 @@ func TestDaemonEarlySetModeBeforeRunDoesNotStartFullSubsystems(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestDaemonStandaloneGatewayOnlyBootsWithoutControlPlaneAndRejectsFullMode(t *testing.T) {
+	d, err := New(Options{
+		ControlPlane:          nil,
+		StandaloneGatewayOnly: true,
+		IdentityStore:         transport.IdentityFileStore{Path: filepath.Join(t.TempDir(), "daemon-identity.json")},
+		ComputerID:            "standalone-gateway",
+		DisplayName:           "LingerX Gateway",
+		OperationResolver:     noopOperationResolver{},
+		Ledger:                NewMemoryLedger(),
+		Registrations:         registration.NewMemoryStore(),
+		Assignments:           assignment.NewMemoryStore(),
+		StateDirectory:        t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New standalone: %v", err)
+	}
+	if !d.StandaloneGatewayOnly() {
+		t.Fatal("expected StandaloneGatewayOnly() == true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	time.Sleep(100 * time.Millisecond)
+	status := d.ModeStatus()
+	if status.Mode != DaemonModeGatewayOnly || status.GatewayState != GatewayStateGatewayOnly || !status.StandaloneGatewayOnly {
+		t.Fatalf("unexpected standalone ModeStatus: %+v", status)
+	}
+	if _, switchErr := d.SetMode(ctx, DaemonModeFull); switchErr == nil {
+		t.Fatal("expected SetMode(full) to be rejected in standalone_gateway_only mode")
+	}
+	if d.WorldRadioGatewayURL() != "" || d.AtlasVideosGatewayURL() != "" {
+		t.Fatal("expected full-mode auxiliary gateways inactive in standalone_gateway_only mode")
+	}
+
+	cancel()
+	<-done
+}
