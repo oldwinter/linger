@@ -13,7 +13,26 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+type syntheticCanceledWrapper struct {
+	inner error
+}
+
+func (w syntheticCanceledWrapper) Error() string { return "synthetic canceled wrapper" }
+
+func (w syntheticCanceledWrapper) Unwrap() error { return w.inner }
+
+func (w syntheticCanceledWrapper) Is(target error) bool {
+	return errors.Is(target, context.Canceled)
+}
+
+type incomparableValueError struct {
+	detail any
+}
+
+func (incomparableValueError) Error() string { return "incomparable value error" }
 
 func TestInternalErrorOnlySuppressesCanceledRequest(t *testing.T) {
 	testCanceledRequestErrorBoundary(t, func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) })
@@ -112,5 +131,228 @@ func TestRequestContextDoesNotLogCanceledRequestAsHTTP200(t *testing.T) {
 	}
 	if strings.Count(logs.String(), `"outcome":"request_canceled"`) != 2 || strings.Contains(logs.String(), `"status":200`) {
 		t.Fatalf("cancellation logged as success: %s", logs.String())
+	}
+}
+
+func TestRequestCancellationEdgeCasesAcrossHandlers(t *testing.T) {
+	pgConnFailure := &pgconn.PgError{Code: "08006", Message: "connection failure"}
+	streamReset := errors.New("stream reset by phone")
+	singleChildResetJoin := errors.Join(streamReset, nil)
+	nestedSingleChildResetJoin := errors.Join(errors.Join(streamReset, nil), nil)
+	customDeadline := errors.New("custom deadline sentinel")
+	singleChildDeadlineJoin := errors.Join(customDeadline, nil)
+	incomparableErr := incomparableValueError{detail: []string{"x"}}
+
+	type handlerSpec struct {
+		name              string
+		call              func(a *App, c *gin.Context, err error)
+		wantFailureStatus int
+		wantPGStatus      int
+		wantDeadline504   bool
+	}
+	handlers := []handlerSpec{
+		{
+			name:              "internalError",
+			call:              func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) },
+			wantFailureStatus: http.StatusInternalServerError,
+			wantPGStatus:      http.StatusServiceUnavailable,
+		},
+		{
+			name: "writeAgentRuntimeStateError",
+			call: func(a *App, c *gin.Context, err error) {
+				if !a.writeAgentRuntimeStateError(c, "touch Local Computer", err) {
+					t.Fatal("error not handled")
+				}
+			},
+			wantFailureStatus: http.StatusInternalServerError,
+			wantPGStatus:      http.StatusServiceUnavailable,
+		},
+		{
+			name:              "writeSystemTelemetryFailure",
+			call:              func(a *App, c *gin.Context, err error) { a.writeSystemTelemetryFailure(c, "computer_1", err) },
+			wantFailureStatus: http.StatusBadGateway,
+			wantPGStatus:      http.StatusBadGateway,
+			wantDeadline504:   true,
+		},
+	}
+
+	type edgeCase struct {
+		name      string
+		makeCtx   func(t *testing.T) context.Context
+		err       error
+		wantQuiet bool
+		wantPG    bool
+		want504   bool
+	}
+
+	cases := []edgeCase{
+		{
+			name: "WithCancelCause DeadlineExceeded with HTTP2 context.Canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(context.DeadlineExceeded)
+				return ctx
+			},
+			err:     fmt.Errorf("probe: %w", context.Canceled),
+			want504: true,
+		},
+		{
+			name: "WithCancelCause wrapped DeadlineExceeded with HTTP2 context.Canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(fmt.Errorf("budget: %w", context.DeadlineExceeded))
+				return ctx
+			},
+			err:     fmt.Errorf("probe: %w", context.Canceled),
+			want504: true,
+		},
+		{
+			name: "WithCancelCause DeadlineExceeded with HTTP1 context.DeadlineExceeded",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(context.DeadlineExceeded)
+				return ctx
+			},
+			err:     fmt.Errorf("probe: %w", context.DeadlineExceeded),
+			want504: true,
+		},
+		{
+			name: "synthetic Is(Canceled) wrapper around pgconn 08006",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx
+			},
+			err:    syntheticCanceledWrapper{inner: pgConnFailure},
+			wantPG: true,
+		},
+		{
+			name: "wrapped join containing synthetic Is(Canceled) wrapper around pgconn 08006",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx
+			},
+			err:    fmt.Errorf("query: %w", errors.Join(context.Canceled, syntheticCanceledWrapper{inner: pgConnFailure})),
+			wantPG: true,
+		},
+		{
+			name: "synthetic Is(Canceled) leaf with nil unwrap",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx
+			},
+			err:       syntheticCanceledWrapper{inner: nil},
+			wantQuiet: true,
+		},
+		{
+			name: "incomparable value error as WithCancelCause does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(incomparableErr)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", incomparableErr),
+		},
+		{
+			name: "incomparable value error as WithTimeoutCause does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeoutCause(t.Context(), -time.Second, incomparableErr)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", incomparableErr),
+		},
+		{
+			name: "single-child errors.Join(reset, nil) cause with wrapped join error",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(singleChildResetJoin)
+				return ctx
+			},
+			err:       fmt.Errorf("probe: %w", singleChildResetJoin),
+			wantQuiet: true,
+		},
+		{
+			name: "single-child errors.Join(reset, nil) cause with unwrapped reset error",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(singleChildResetJoin)
+				return ctx
+			},
+			err:       fmt.Errorf("probe: %w", streamReset),
+			wantQuiet: true,
+		},
+		{
+			name: "nested single-child join cause matches",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(nestedSingleChildResetJoin)
+				return ctx
+			},
+			err:       fmt.Errorf("probe: %w", streamReset),
+			wantQuiet: true,
+		},
+		{
+			name: "single-child join cause rejects multi-child mixed error",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(singleChildResetJoin)
+				return ctx
+			},
+			err: errors.Join(streamReset, errors.New("probe boom")),
+		},
+		{
+			name: "single-child WithTimeoutCause errors.Join(deadline, nil) maps deadline",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeoutCause(t.Context(), -time.Second, singleChildDeadlineJoin)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			err:     fmt.Errorf("probe: %w", singleChildDeadlineJoin),
+			want504: true,
+		},
+	}
+
+	for _, h := range handlers {
+		t.Run(h.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var logs bytes.Buffer
+					a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+					response := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(response)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v0/test", nil).WithContext(tc.makeCtx(t))
+					c.Set("request_id", "req-edge-test")
+
+					h.call(a, c, tc.err)
+
+					if tc.wantQuiet {
+						if c.Writer.Written() || !c.IsAborted() || !c.GetBool("request_canceled") {
+							t.Fatalf("expected quiet request_canceled, got status=%d written=%v aborted=%v canceled=%v body=%s",
+								response.Code, c.Writer.Written(), c.IsAborted(), c.GetBool("request_canceled"), response.Body.String())
+						}
+						if !strings.Contains(logs.String(), `"outcome":"request_canceled"`) {
+							t.Fatalf("missing request_canceled log: %s", logs.String())
+						}
+						return
+					}
+
+					if c.GetBool("request_canceled") {
+						t.Fatalf("failure unexpectedly suppressed as request_canceled: logs=%s", logs.String())
+					}
+					wantStatus := h.wantFailureStatus
+					if tc.wantPG {
+						wantStatus = h.wantPGStatus
+					} else if tc.want504 && h.wantDeadline504 {
+						wantStatus = http.StatusGatewayTimeout
+					}
+					if response.Code != wantStatus {
+						t.Fatalf("status = %d, want %d; body=%s logs=%s", response.Code, wantStatus, response.Body.String(), logs.String())
+					}
+				})
+			}
+		})
 	}
 }

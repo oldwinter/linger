@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -139,6 +140,10 @@ func TestSystemTelemetryFailureCancellationAndMapping(t *testing.T) {
 	customResetCause := errors.New("stream reset by phone")
 	wrappedCustomCause := fmt.Errorf("mobile session closed: %w", io.EOF)
 	customDeadlineCause := errors.New("request deadline budget exceeded")
+	singleChildResetJoin := errors.Join(customResetCause, nil)
+	singleChildDeadlineJoin := errors.Join(customDeadlineCause, nil)
+	incomparableCause := incomparableValueError{detail: []string{"x"}}
+	pgConnErr := &pgconn.PgError{Code: "08006", Message: "connection failure"}
 
 	wrapProbe := func(cause error) error {
 		return fmt.Errorf("system telemetry probe: %w", &url.Error{
@@ -339,10 +344,115 @@ func TestSystemTelemetryFailureCancellationAndMapping(t *testing.T) {
 			wantLogMsg:      "system_telemetry.timeout",
 		},
 		{
-			name:            "WithCancelCause DeadlineExceeded still maps 504",
+			name:            "WithCancelCause DeadlineExceeded with HTTP1 DeadlineExceeded maps 504",
 			requestCanceled: true,
 			cancelCause:     context.DeadlineExceeded,
 			err:             context.DeadlineExceeded,
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+		{
+			name:            "WithCancelCause DeadlineExceeded with HTTP2 Canceled maps 504",
+			requestCanceled: true,
+			cancelCause:     context.DeadlineExceeded,
+			err:             wrappedProbeCancel,
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+		{
+			name:            "WithCancelCause wrapped DeadlineExceeded with HTTP2 Canceled maps 504",
+			requestCanceled: true,
+			cancelCause:     fmt.Errorf("budget: %w", context.DeadlineExceeded),
+			err:             wrappedProbeCancel,
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+		{
+			name:            "WithCancelCause DeadlineExceeded with mixed error maps 502",
+			requestCanceled: true,
+			cancelCause:     context.DeadlineExceeded,
+			err:             errors.Join(context.Canceled, errors.New("probe boom")),
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:         "live request mixed DeadlineExceeded and probe failure maps 502",
+			err:          errors.Join(context.DeadlineExceeded, errors.New("probe boom")),
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:            "synthetic Is(Canceled) wrapper around pgconn error stays 502",
+			requestCanceled: true,
+			err:             syntheticCanceledWrapper{inner: pgConnErr},
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:            "incomparable value error as WithCancelCause stays 502 without panic",
+			requestCanceled: true,
+			cancelCause:     incomparableCause,
+			err:             wrapProbe(incomparableCause),
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:            "incomparable value error as WithTimeoutCause stays 502 without panic",
+			requestDeadline: true,
+			deadlineCause:   incomparableCause,
+			err:             wrapProbe(incomparableCause),
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:            "single-child errors.Join(reset, nil) cancel cause matches wrapped join",
+			requestCanceled: true,
+			cancelCause:     singleChildResetJoin,
+			err:             wrapProbe(singleChildResetJoin),
+			wantCanceled:    true,
+			wantLogLevel:    "INFO",
+			wantLogMsg:      "system_telemetry.canceled",
+		},
+		{
+			name:            "single-child errors.Join(reset, nil) cancel cause matches inner reset",
+			requestCanceled: true,
+			cancelCause:     singleChildResetJoin,
+			err:             wrapProbe(customResetCause),
+			wantCanceled:    true,
+			wantLogLevel:    "INFO",
+			wantLogMsg:      "system_telemetry.canceled",
+		},
+		{
+			name:            "single-child errors.Join(deadline, nil) timeout cause maps 504",
+			requestDeadline: true,
+			deadlineCause:   singleChildDeadlineJoin,
+			err:             wrapProbe(singleChildDeadlineJoin),
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+		{
+			name:            "single-child errors.Join(deadline, nil) timeout cause matches inner sentinel",
+			requestDeadline: true,
+			deadlineCause:   singleChildDeadlineJoin,
+			err:             wrapProbe(customDeadlineCause),
 			wantStatus:      http.StatusGatewayTimeout,
 			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
 			wantLogLevel:    "WARN",
@@ -701,6 +811,110 @@ func TestSystemTelemetryClientCancellationHTTPRequestLog(t *testing.T) {
 			t.Fatalf("expected WARN system_telemetry.timeout and HTTP 504 log, got: %s", logs.String())
 		}
 	})
+
+	for _, proto := range []struct {
+		name  string
+		http2 bool
+	}{
+		{name: "HTTP/1.1", http2: false},
+		{name: "HTTP/2", http2: true},
+	} {
+		t.Run("WithCancelCause(DeadlineExceeded) on in-flight "+proto.name+" probe returns 504", func(t *testing.T) {
+			probeStarted := make(chan int, 1)
+			releaseUpstream := make(chan struct{})
+			var startOnce sync.Once
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				startOnce.Do(func() { probeStarted <- r.ProtoMajor })
+				select {
+				case <-r.Context().Done():
+				case <-releaseUpstream:
+				}
+			}))
+			if proto.http2 {
+				upstream.EnableHTTP2 = true
+				upstream.StartTLS()
+			} else {
+				upstream.Start()
+			}
+			defer upstream.Close()
+			defer close(releaseUpstream)
+
+			gateway, err := roomagent.NewHTTPGateway(upstream.URL, "secret-token", upstream.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var logs bytes.Buffer
+			application := &App{
+				logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
+				localComputers: gateway,
+				localComputerGetter: func(_ context.Context, _ string) (agentruntimestate.LocalComputer, error) {
+					return onlineComputer, nil
+				},
+			}
+			engine := newEngine(application)
+
+			reqCtx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v0/tenants/tenant_1/local-computers/computer_1/system-telemetry", nil).WithContext(reqCtx)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				engine.ServeHTTP(recorder, req)
+			}()
+
+			select {
+			case protoMajor := <-probeStarted:
+				wantProto := 1
+				if proto.http2 {
+					wantProto = 2
+				}
+				if protoMajor != wantProto {
+					cancel(context.DeadlineExceeded)
+					t.Fatalf("negotiated HTTP/%d, want HTTP/%d", protoMajor, wantProto)
+				}
+				cancel(context.DeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for system telemetry probe to start")
+			}
+
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for deadline-canceled handler to return")
+			}
+
+			if recorder.Code != http.StatusGatewayTimeout {
+				t.Fatalf("status = %d, want 504; body=%s logs=%s", recorder.Code, recorder.Body.String(), logs.String())
+			}
+			var body httpapi.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode response %s: %v", recorder.Body.String(), err)
+			}
+			if body.Error.Code != string(httpapi.SystemTelemetryErrorCodeTimeout) {
+				t.Fatalf("error code = %s, want SYSTEM_TELEMETRY_TIMEOUT", body.Error.Code)
+			}
+
+			entries := parseLogEntries(t, logs.String())
+			var sawTimeoutWarn, sawHTTP504 bool
+			for _, entry := range entries {
+				if entry["outcome"] == "request_canceled" {
+					t.Fatalf("WithCancelCause(DeadlineExceeded) on %s misclassified as request_canceled: %v", proto.name, entry)
+				}
+				if entry["level"] == "WARN" && entry["msg"] == "system_telemetry.timeout" {
+					sawTimeoutWarn = true
+				}
+				if entry["msg"] == "http request" && entry["status"] == float64(http.StatusGatewayTimeout) {
+					sawHTTP504 = true
+				}
+			}
+			if !sawTimeoutWarn || !sawHTTP504 {
+				t.Fatalf("expected WARN system_telemetry.timeout and HTTP 504 log on %s, got: %s", proto.name, logs.String())
+			}
+		})
+	}
 
 	t.Run("upstream cancel while client request stays active still returns 502 and warns", func(t *testing.T) {
 		var logs bytes.Buffer

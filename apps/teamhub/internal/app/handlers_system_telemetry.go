@@ -248,7 +248,7 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 	}
 	var refusal *roomagent.SystemTelemetryError
 	switch {
-	case errors.Is(err, context.DeadlineExceeded) || isRequestDeadlineError(reqCtx, err):
+	case isRequestDeadlineError(reqCtx, err):
 		a.log().Warn("system_telemetry.timeout", "computer_id", computerID)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
 	case errors.As(err, &refusal):
