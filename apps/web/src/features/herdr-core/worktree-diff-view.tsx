@@ -957,7 +957,7 @@ export function WorktreeDiffStepInView({
           statusData.branch &&
           worktreePath &&
           typeof client.checkLanded === "function" &&
-          (status === null || hasWave3BFeature(status)) ? (
+          hasWave3BFeature(status) ? (
             <Suspense fallback={null}>
               <LazyWorktreeLandedBadge
                 address={terminal.address}

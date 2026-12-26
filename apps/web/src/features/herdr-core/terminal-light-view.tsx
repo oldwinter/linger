@@ -416,7 +416,7 @@ export const TerminalLightView = memo(function TerminalLightView({
     (statusWord === "done" || statusWord === "idle") &&
     typeof client.suggestReplies === "function",
   );
-  const quickReplyTurnKey = `${terminal.address}:${String(terminal.turn ?? 0)}:${String(v2.items.length)}`;
+  const quickReplyTurnKey = `${terminal.address}:${String(terminal.created_ms ?? "")}:${String(terminal.turn ?? 0)}:${String(v2.items.length)}`;
   const rewindCapable =
     hasRewindFeature(status) && typeof client.listRewindPoints === "function";
   const branchCapable =
@@ -1409,7 +1409,9 @@ export const TerminalLightView = memo(function TerminalLightView({
       {isLive ? (
         <PaneHealthBanner
           address={terminal.address}
+          canWrite={canWrite}
           client={client}
+          createdMs={terminal.created_ms}
           health={terminal.health}
           onReconnect={
             onReconnect ??
@@ -1429,6 +1431,7 @@ export const TerminalLightView = memo(function TerminalLightView({
           <LazyRecapStrip
             address={terminal.address}
             client={client}
+            createdMs={terminal.created_ms}
             enabled={showRecapStrip}
           />
         </Suspense>
@@ -1952,6 +1955,7 @@ export const TerminalLightView = memo(function TerminalLightView({
               <LazyQuickReplyChips
                 address={terminal.address}
                 client={client}
+                createdMs={terminal.created_ms}
                 enabled={showQuickReplies}
                 onFillDraft={(replyText) => {
                   setPrompt(replyText);
@@ -2116,8 +2120,10 @@ export const TerminalLightView = memo(function TerminalLightView({
               setScheduledSendState({ open: false, triggerEl: null })
             }
             onQueueCountChange={setScheduledSendCount}
-            onScheduled={() => {
-              setPrompt("");
+            onScheduled={(item) => {
+              if (item.text.trim() === prompt.trim()) {
+                setPrompt("");
+              }
               onRefreshList();
             }}
             open

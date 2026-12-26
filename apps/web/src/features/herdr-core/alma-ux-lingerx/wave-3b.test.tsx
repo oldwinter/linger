@@ -1349,3 +1349,594 @@ describe("Wave 3B: Capability checks & strict 1:1 i18n parity", () => {
     );
   });
 });
+
+describe("Wave 3B: Gate Round 2 Regressions (P1-1..P1-4, P2-1..P2-3)", () => {
+  it("[P1-1] clears optimistic mode to null on failure (non-sticky), preserves concurrent SSE permission_mode in cache rollback, and resets on created_ms change", async () => {
+    const reqDeferred = rejectableDeferred<HerdrCorePermissionModeResponse>();
+    const setPermissionMode = vi.fn(() => reqDeferred.promise);
+    const listModels = vi.fn(async () => ({
+      agent: "claude",
+      models: [
+        {
+          id: "claude-opus-4-6",
+          display_name: "Claude Opus 4.6",
+          agent: "claude",
+          efforts: ["low", "high"],
+          default_effort: "high",
+        },
+      ],
+      cached: false,
+      stale: false,
+      fetched_at: "2026-12-26T10:00:00Z",
+    }));
+
+    const t1 = sampleTerminal({
+      address: "t1",
+      created_ms: 1_000,
+    });
+    const client = createMockClient({ setPermissionMode, listModels });
+    const { Wrapper, queryClient } = createWrapper({ simple: false });
+    const terminalsKey = [
+      "herdr-core",
+      "terminals",
+      client.computerId,
+      client.transportMode,
+      false,
+    ] as const;
+
+    queryClient.setQueryData<HerdrCoreTerminalsResponse>(terminalsKey, {
+      terminals: [t1],
+      machines: [],
+    });
+
+    const { rerender } = render(
+      <Wrapper>
+        <PermissionModePill
+          canWrite
+          client={client}
+          simple={false}
+          terminal={t1}
+        />
+        <AgentModelCatalogPill
+          client={client}
+          currentModel="claude-opus-4-6"
+          simple={false}
+          terminal={t1}
+        />
+      </Wrapper>,
+    );
+
+    // Open permission menu and switch to auto while terminal.permission_mode is undefined.
+    fireEvent.click(screen.getByTestId("herdr-permission-mode-pill"));
+    fireEvent.click(screen.getByTestId("herdr-permission-mode-option-auto"));
+
+    // Concurrent SSE updates permission_mode to "bypass" in cache while POST is in flight.
+    queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+      terminalsKey,
+      (curr) =>
+        curr
+          ? {
+              ...curr,
+              terminals: curr.terminals.map((item) =>
+                item.address === "t1"
+                  ? { ...item, permission_mode: "bypass" }
+                  : item,
+              ),
+            }
+          : curr,
+    );
+
+    await act(async () => {
+      reqDeferred.reject(new Error("network failed"));
+      await Promise.resolve();
+    });
+
+    // Functional cache rollback MUST NOT overwrite SSE's concurrent "bypass" value.
+    const cached =
+      queryClient.getQueryData<HerdrCoreTerminalsResponse>(terminalsKey);
+    expect(cached?.terminals[0]?.permission_mode).toBe("bypass");
+
+    // Non-sticky: when parent propagates SSE's updated terminal prop, pill reflects "bypass".
+    const sseUpdated = sampleTerminal({
+      address: "t1",
+      created_ms: 1_000,
+      permission_mode: "bypass",
+    });
+    rerender(
+      <Wrapper>
+        <PermissionModePill
+          canWrite
+          client={client}
+          simple={false}
+          terminal={sseUpdated}
+        />
+        <AgentModelCatalogPill
+          client={client}
+          currentModel="claude-opus-4-6"
+          simple={false}
+          terminal={sseUpdated}
+        />
+      </Wrapper>,
+    );
+    expect(
+      screen
+        .getByTestId("herdr-permission-mode-pill")
+        .getAttribute("data-permission-mode"),
+    ).toBe("bypass");
+
+    // Open both popovers, then change created_ms -> both popovers close & reset cleanly.
+    fireEvent.click(screen.getByTestId("herdr-permission-mode-pill"));
+    expect(screen.getByTestId("herdr-permission-mode-menu")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("herdr-model-catalog-pill"));
+    await screen.findByTestId("herdr-model-catalog-popover");
+
+    const restarted = sampleTerminal({
+      address: "t1",
+      created_ms: 2_000,
+      permission_mode: "ask",
+    });
+    rerender(
+      <Wrapper>
+        <PermissionModePill
+          canWrite
+          client={client}
+          simple={false}
+          terminal={restarted}
+        />
+        <AgentModelCatalogPill
+          client={client}
+          currentModel="claude-opus-4-6"
+          simple={false}
+          terminal={restarted}
+        />
+      </Wrapper>,
+    );
+    expect(screen.queryByTestId("herdr-permission-mode-menu")).toBeNull();
+    expect(screen.queryByTestId("herdr-model-catalog-popover")).toBeNull();
+  });
+
+  it("[P1-2] aborts in-flight RecapStrip POST refresh on switch/unmount, scopes away tracking by created_ms, and stops QuickReplyChips re-firing after 404/403 until session changes", async () => {
+    const refreshDeferred = rejectableDeferred<HerdrCoreRecapResponse>();
+    let refreshSignal: AbortSignal | undefined;
+    const getRecap = vi.fn(
+      async (
+        _query: { readonly address: string; readonly away_seconds?: number },
+        _signal?: AbortSignal,
+      ) => ({
+        address: "t1",
+        eligible: true,
+        summary: "Initial summary.",
+        away_seconds: 0,
+        generated_at: "2026-12-26T10:00:00Z",
+      }),
+    );
+    const generateRecap = vi.fn((_input, signal?: AbortSignal) => {
+      refreshSignal = signal;
+      return refreshDeferred.promise;
+    });
+
+    const recapClient = createMockClient({ getRecap, generateRecap });
+    const { Wrapper } = createWrapper({ simple: true });
+
+    const { rerender } = render(
+      <Wrapper>
+        <RecapStrip
+          address="t1"
+          client={recapClient}
+          createdMs={1_000}
+          enabled
+        />
+      </Wrapper>,
+    );
+
+    await screen.findByTestId("herdr-recap-strip");
+    fireEvent.click(screen.getByTestId("herdr-recap-refresh"));
+    expect(generateRecap).toHaveBeenCalledTimes(1);
+    expect(refreshSignal?.aborted).toBe(false);
+
+    // Changing createdMs immediately aborts the in-flight POST /recap and starts fresh with no stale away_seconds.
+    rerender(
+      <Wrapper>
+        <RecapStrip
+          address="t1"
+          client={recapClient}
+          createdMs={2_000}
+          enabled
+        />
+      </Wrapper>,
+    );
+    expect(refreshSignal?.aborted).toBe(true);
+    await waitFor(() => {
+      expect(getRecap).toHaveBeenCalledTimes(2);
+    });
+    expect(getRecap.mock.calls[1]?.[0]).toEqual({ address: "t1" });
+
+    // QuickReplyChips: after 404/403, turnKey changes MUST NOT re-fire POST /replies; only session/createdMs change resets.
+    let replyCalls = 0;
+    const suggestReplies = vi.fn(async () => {
+      replyCalls += 1;
+      if (replyCalls === 1) {
+        throw new HerdrCoreApiError({
+          status: 404,
+          kind: "not_implemented",
+          message: "not implemented",
+        });
+      }
+      return {
+        address: "t1",
+        turn: 1,
+        replies: ["Next step"],
+        generated_at: "2026-12-26T10:05:00Z",
+      };
+    });
+    const repliesClient = createMockClient({ suggestReplies });
+
+    const qr = render(
+      <Wrapper>
+        <QuickReplyChips
+          address="t1"
+          client={repliesClient}
+          createdMs={1_000}
+          enabled
+          onFillDraft={vi.fn()}
+          turnKey="t1:1000:1:2"
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(suggestReplies).toHaveBeenCalledTimes(1);
+    });
+
+    // Mutating turnKey / items.length MUST NOT retry after 404.
+    qr.rerender(
+      <Wrapper>
+        <QuickReplyChips
+          address="t1"
+          client={repliesClient}
+          createdMs={1_000}
+          enabled
+          onFillDraft={vi.fn()}
+          turnKey="t1:1000:2:5"
+        />
+      </Wrapper>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(suggestReplies).toHaveBeenCalledTimes(1);
+
+    // Changing createdMs (new session) resets unsupported and fetches again cleanly.
+    qr.rerender(
+      <Wrapper>
+        <QuickReplyChips
+          address="t1"
+          client={repliesClient}
+          createdMs={2_000}
+          enabled
+          onFillDraft={vi.fn()}
+          turnKey="t1:2000:1:1"
+        />
+      </Wrapper>,
+    );
+    await screen.findByTestId("herdr-quick-reply-chip-0");
+    expect(suggestReplies).toHaveBeenCalledTimes(2);
+  });
+
+  it("[P1-2/P2-3] resets PaneHealthBanner auto-resume on createdMs change and hides write buttons when canWrite is false", async () => {
+    const scheduleResume = vi.fn(async () => ({
+      resume: {
+        address: "t1",
+        resume_cmd: "continue",
+        resume_at: new Date(Date.now() + 600_000).toISOString(),
+        status: "scheduled" as const,
+        created_at: new Date().toISOString(),
+      },
+    }));
+    const deleteScheduledResume = vi.fn(async () => ({ deleted: true }));
+    const client = createMockClient({ scheduleResume, deleteScheduledResume });
+    const { Wrapper } = createWrapper({ simple: true });
+    const resetAt = new Date(Date.now() + 600_000).toISOString();
+
+    // Read-only observe mode (canWrite=false) hides auto-resume write controls.
+    const { rerender } = render(
+      <Wrapper>
+        <PaneHealthBanner
+          address="t1"
+          canWrite={false}
+          client={client}
+          createdMs={1_000}
+          health={{ kind: "usage_limit", window_kind: "5h", reset_at: resetAt }}
+          status={makeStatus(ALL_B3_FEATURES)}
+        />
+      </Wrapper>,
+    );
+    expect(screen.queryByTestId("herdr-usage-auto-resume-bar")).toBeNull();
+
+    // Writable mode shows button; scheduling and then changing createdMs resets state.
+    rerender(
+      <Wrapper>
+        <PaneHealthBanner
+          address="t1"
+          canWrite
+          client={client}
+          createdMs={1_000}
+          health={{ kind: "usage_limit", window_kind: "5h", reset_at: resetAt }}
+          status={makeStatus(ALL_B3_FEATURES)}
+        />
+      </Wrapper>,
+    );
+    fireEvent.click(screen.getByTestId("herdr-usage-auto-resume-btn"));
+    await screen.findByTestId("herdr-usage-auto-resume-status");
+
+    rerender(
+      <Wrapper>
+        <PaneHealthBanner
+          address="t1"
+          canWrite
+          client={client}
+          createdMs={2_000}
+          health={{ kind: "usage_limit", window_kind: "5h", reset_at: resetAt }}
+          status={makeStatus(ALL_B3_FEATURES)}
+        />
+      </Wrapper>,
+    );
+    expect(screen.queryByTestId("herdr-usage-auto-resume-status")).toBeNull();
+    expect(screen.getByTestId("herdr-usage-auto-resume-btn")).toBeTruthy();
+  });
+
+  it("[P1-3] ScheduledSendPopover blocks Enter/submit while loading, closes parent on 404/501, and does not hijack Escape", async () => {
+    const loadDeferred = rejectableDeferred<{
+      items: HerdrCoreScheduledSendItem[];
+    }>();
+    const listScheduledSends = vi.fn(() => loadDeferred.promise);
+    const putScheduledSend = vi.fn(async () => ({
+      item: makeScheduledItem(),
+    }));
+    const onClose = vi.fn();
+
+    const client = createMockClient({ listScheduledSends, putScheduledSend });
+    const { Wrapper } = createWrapper({ simple: true });
+
+    render(
+      <Wrapper>
+        <ScheduledSendPopover
+          address="t1"
+          client={client}
+          initialDraft="Premature submit test"
+          onClose={onClose}
+          open
+          simple
+        />
+      </Wrapper>,
+    );
+
+    // While initial GET is still pending, input is disabled and form submit is blocked.
+    const input = screen.getByTestId<HTMLInputElement>(
+      "herdr-scheduled-send-input",
+    );
+    expect(input.disabled).toBe(true);
+    const form = input.closest("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    expect(putScheduledSend).not.toHaveBeenCalled();
+
+    // Reject initial GET with 404 -> synchronously invokes onClose() and releases Escape listener.
+    await act(async () => {
+      loadDeferred.reject(
+        new HerdrCoreApiError({
+          status: 404,
+          kind: "not_implemented",
+          message: "not found",
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    const outerEscapeSpy = vi.fn();
+    window.addEventListener("keydown", outerEscapeSpy);
+    fireEvent.keyDown(window, { key: "Escape" });
+    window.removeEventListener("keydown", outerEscapeSpy);
+    expect(outerEscapeSpy).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("[P1-4] WorktreeDiffStepInView makes 0 requests to GET /landed when status is null", async () => {
+    const checkLanded = vi.fn(async () => ({
+      repo_root: "/workspace/linger",
+      branch: "feat/w3b",
+      base: "main",
+      branch_oid: "abc",
+      base_oid: "def",
+      landed: true,
+      status: "merged" as const,
+      cached: false,
+      checked_at: "2026-12-26T10:00:00Z",
+    }));
+    const client = createMockClient({
+      checkLanded,
+      getWorktreeStatus: vi.fn(async () => ({
+        worktree: {
+          id: "wt-1",
+          repo_path: "/workspace/linger",
+          path: "/workspace/linger",
+          branch: "feat/w3b",
+          base_ref: "main",
+          dirty_count: 0,
+          is_main: false,
+          managed: true,
+        },
+        is_git: true,
+        branch: "feat/w3b",
+        head_sha: "abc1234",
+        head_subject: "feat: wave 3b",
+        ahead: 0,
+        behind: 0,
+        dirty_count: 0,
+        files: [],
+        diff_path: "",
+        staged: false,
+        diff: "",
+        diff_truncated: false,
+      })),
+    });
+
+    const { Wrapper } = createWrapper({ simple: false });
+    render(
+      <Wrapper>
+        <WorktreeDiffStepInView
+          client={client}
+          isDesktopLocalComputer={false}
+          onRefreshWorkbench={vi.fn()}
+          status={null}
+          terminal={sampleTerminal({ address: "t1", cwd: "/workspace/linger" })}
+        />
+      </Wrapper>,
+    );
+
+    await screen.findByTestId("worktree-branch-badge");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(checkLanded).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("worktree-landed-badge")).toBeNull();
+  });
+
+  it("[P2-1] preserves main composer draft when scheduled send text differs from current prompt", async () => {
+    const putScheduledSend = vi.fn(async (input) => ({
+      item: makeScheduledItem({
+        id: "ss-diff-text",
+        text: input.text,
+      }),
+    }));
+    const client = createMockClient({
+      listScheduledSends: vi.fn(async () => ({ items: [] })),
+      putScheduledSend,
+      getRecap: vi.fn(async () => ({
+        address: "t1",
+        eligible: false,
+        summary: "",
+        away_seconds: 0,
+        generated_at: "",
+      })),
+      suggestReplies: vi.fn(async () => ({
+        address: "t1",
+        turn: 1,
+        replies: [],
+        generated_at: "",
+      })),
+    });
+
+    function DraftHarness() {
+      const [draft, setDraft] = useState("Keep editing this draft");
+      return (
+        <TerminalLightView
+          canWrite
+          client={client}
+          draft={draft}
+          onDraftChange={setDraft}
+          onRefreshList={vi.fn()}
+          onToggleWrite={vi.fn()}
+          status={makeStatus(ALL_B3_FEATURES)}
+          terminal={sampleTerminal({
+            address: "t1",
+            status: { status: "done", msg: "Done" },
+          })}
+        />
+      );
+    }
+
+    const { Wrapper } = createWrapper({ simple: true });
+    render(
+      <Wrapper>
+        <DraftHarness />
+      </Wrapper>,
+    );
+
+    fireEvent.click(screen.getByTestId("herdr-scheduled-send-trigger"));
+    const modalInput = await screen.findByTestId<HTMLInputElement>(
+      "herdr-scheduled-send-input",
+    );
+    await waitFor(() => {
+      expect(modalInput.disabled).toBe(false);
+    });
+    fireEvent.change(modalInput, {
+      target: { value: "Different scheduled message" },
+    });
+    fireEvent.click(screen.getByTestId("herdr-scheduled-send-submit"));
+
+    await screen.findByTestId("herdr-scheduled-send-saved");
+    fireEvent.click(screen.getByTestId("herdr-scheduled-send-close"));
+
+    const composerInput = screen.getByRole<HTMLInputElement>("textbox");
+    expect(composerInput.value).toBe("Keep editing this draft");
+  });
+
+  it("[P2-2] PermissionModePill and AgentModelCatalogPill skip Escape closing while a nested menu or listbox is open", async () => {
+    const client = createMockClient({
+      setPermissionMode: vi.fn(async () => ({
+        address: "t1",
+        mode: "auto" as const,
+        updated_at: "2026-12-26T10:00:00Z",
+      })),
+      listModels: vi.fn(async () => ({
+        agent: "claude",
+        models: [],
+        cached: false,
+        stale: false,
+        fetched_at: "2026-12-26T10:00:00Z",
+      })),
+    });
+    const { Wrapper } = createWrapper({ simple: false });
+
+    const { rerender } = render(
+      <Wrapper>
+        <div role="menu">External Menu</div>
+        <PermissionModePill
+          canWrite
+          client={client}
+          simple={false}
+          terminal={sampleTerminal({ address: "t1" })}
+        />
+        <AgentModelCatalogPill
+          client={client}
+          currentModel="claude-opus-4-6"
+          simple={false}
+          terminal={sampleTerminal({ address: "t1" })}
+        />
+      </Wrapper>,
+    );
+
+    fireEvent.click(screen.getByTestId("herdr-permission-mode-pill"));
+    expect(screen.getByTestId("herdr-permission-mode-menu")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("herdr-permission-mode-menu")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("herdr-permission-mode-menu-close"));
+
+    fireEvent.click(screen.getByTestId("herdr-model-catalog-pill"));
+    await screen.findByTestId("herdr-model-catalog-popover");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("herdr-model-catalog-popover")).toBeTruthy();
+
+    // Once menu is gone, Escape closes cleanly.
+    rerender(
+      <Wrapper>
+        <PermissionModePill
+          canWrite
+          client={client}
+          simple={false}
+          terminal={sampleTerminal({ address: "t1" })}
+        />
+        <AgentModelCatalogPill
+          client={client}
+          currentModel="claude-opus-4-6"
+          simple={false}
+          terminal={sampleTerminal({ address: "t1" })}
+        />
+      </Wrapper>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("herdr-model-catalog-popover")).toBeNull();
+  });
+});

@@ -10,6 +10,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -107,7 +108,11 @@ export function ScheduledSendPopover({
 
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const initialDraftRef = useRef(initialDraft);
-  initialDraftRef.current = initialDraft;
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    initialDraftRef.current = initialDraft;
+    onCloseRef.current = onClose;
+  });
   const hasLoadedRef = useRef(false);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadEpochRef = useRef(0);
@@ -140,7 +145,7 @@ export function ScheduledSendPopover({
 
   // Guarded Escape: closes ONLY this popover without dismissing outer terminal dialogs.
   useEffect(() => {
-    if (!open) return;
+    if (!open || unsupported) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
@@ -155,7 +160,7 @@ export function ScheduledSendPopover({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose, open]);
+  }, [onClose, open, unsupported]);
 
   // Live 1s countdown ticker while popover is open with pending items.
   useEffect(() => {
@@ -191,6 +196,7 @@ export function ScheduledSendPopover({
       setItems([]);
       setUnsupported(true);
       setLoading(false);
+      onCloseRef.current();
       return;
     }
 
@@ -220,6 +226,7 @@ export function ScheduledSendPopover({
           hasLoadedRef.current = true;
           setUnsupported(true);
           setItems([]);
+          onCloseRef.current();
           return;
         }
         setLoadError(
@@ -270,6 +277,9 @@ export function ScheduledSendPopover({
   const handleSubmit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (loading || !hasLoadedRef.current) {
+        return;
+      }
       const trimmedText = messageText.trim();
       if (
         writeBusyRef.current ||
@@ -330,6 +340,7 @@ export function ScheduledSendPopover({
         if (loadEpochRef.current === epoch) {
           if (isUnsupportedEndpointError(error)) {
             setUnsupported(true);
+            onCloseRef.current();
             return;
           }
           setMutationError(
@@ -349,6 +360,7 @@ export function ScheduledSendPopover({
       client,
       customTimeValue,
       loadError,
+      loading,
       messageText,
       onScheduled,
       presetMinutes,
@@ -400,12 +412,9 @@ export function ScheduledSendPopover({
 
   if (!open || unsupported) return null;
 
+  const formLocked = loading || submitting || Boolean(loadError);
   const canSubmit =
-    !loading &&
-    !submitting &&
-    !cancellingId &&
-    !loadError &&
-    messageText.trim().length > 0;
+    !formLocked && !cancellingId && messageText.trim().length > 0;
 
   return (
     <div
@@ -498,7 +507,7 @@ export function ScheduledSendPopover({
                 aria-label={t(ux.scheduledSendDraftLabel)}
                 className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 data-testid="herdr-scheduled-send-input"
-                disabled={submitting}
+                disabled={formLocked}
                 onChange={(event) => {
                   setMessageText(event.target.value);
                   setSavedFeedback(null);
@@ -536,6 +545,7 @@ export function ScheduledSendPopover({
                           : "border-border bg-background text-muted-foreground hover:text-foreground",
                       )}
                       data-testid={`herdr-scheduled-send-preset-${mins}m`}
+                      disabled={formLocked}
                       key={mins}
                       onClick={() => handleSelectPreset(mins)}
                       type="button"
@@ -555,6 +565,7 @@ export function ScheduledSendPopover({
                 aria-label={t(ux.scheduledSendCustomTimeLabel)}
                 className="h-7 rounded-lg border border-border bg-card px-2 font-mono text-xs text-foreground tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 data-testid="herdr-scheduled-send-custom-time"
+                disabled={formLocked}
                 onChange={(event) => {
                   setPresetMinutes(null);
                   setCustomTimeValue(event.target.value);

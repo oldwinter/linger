@@ -25,6 +25,7 @@ export function resetRecapAwayTrackerForTest(): void {
 export interface RecapStripProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
+  readonly createdMs?: number;
   readonly enabled: boolean;
 }
 
@@ -37,6 +38,7 @@ export interface RecapStripProps {
 export const RecapStrip = memo(function RecapStrip({
   client,
   address,
+  createdMs,
   enabled,
 }: RecapStripProps) {
   const t = useT();
@@ -64,7 +66,7 @@ export const RecapStrip = memo(function RecapStrip({
       return;
     }
 
-    const sessionKey = `${client.computerId}:${client.transportMode}:${address}`;
+    const sessionKey = `${client.computerId}:${client.transportMode}:${address}:${String(createdMs ?? "")}`;
     const prevSeenMs = lastViewedAtBySession.get(sessionKey);
     const awaySeconds =
       typeof prevSeenMs === "number"
@@ -115,11 +117,19 @@ export const RecapStrip = memo(function RecapStrip({
     return () => {
       lastViewedAtBySession.set(sessionKey, Date.now());
       epochRef.current += 1;
+      activeControllerRef.current?.abort();
       controller.abort();
       activeControllerRef.current = null;
       refreshBusyRef.current = false;
     };
-  }, [address, client, client.computerId, client.transportMode, enabled]);
+  }, [
+    address,
+    client,
+    client.computerId,
+    client.transportMode,
+    createdMs,
+    enabled,
+  ]);
 
   const handleRefresh = useCallback(async () => {
     if (
@@ -224,6 +234,7 @@ export const RecapStrip = memo(function RecapStrip({
 export interface QuickReplyChipsProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
+  readonly createdMs?: number;
   readonly turnKey: string;
   readonly enabled: boolean;
   readonly onFillDraft: (text: string) => void;
@@ -238,6 +249,7 @@ export interface QuickReplyChipsProps {
 export const QuickReplyChips = memo(function QuickReplyChips({
   client,
   address,
+  createdMs,
   turnKey,
   enabled,
   onFillDraft,
@@ -306,17 +318,26 @@ export const QuickReplyChips = memo(function QuickReplyChips({
     [address, client, enabled],
   );
 
+  // Reset unsupported/non-retryable flag ONLY when target session identity changes,
+  // never on turnKey / v2.items.length changes.
+  useEffect(() => {
+    unsupportedRef.current = false;
+    setUnsupported(false);
+  }, [address, client.computerId, client.transportMode, createdMs]);
+
   useEffect(() => {
     epochRef.current += 1;
     activeControllerRef.current?.abort();
     activeControllerRef.current = null;
     busyRef.current = false;
-    unsupportedRef.current = false;
     setDismissed(false);
     setRefreshing(false);
-    setUnsupported(false);
 
-    if (!enabled || typeof client.suggestReplies !== "function") {
+    if (
+      !enabled ||
+      unsupportedRef.current ||
+      typeof client.suggestReplies !== "function"
+    ) {
       setReplies([]);
       return;
     }
@@ -334,6 +355,7 @@ export const QuickReplyChips = memo(function QuickReplyChips({
     client,
     client.computerId,
     client.transportMode,
+    createdMs,
     enabled,
     fetchReplies,
     turnKey,

@@ -58,6 +58,8 @@ export interface PaneHealthBannerProps {
   readonly health: HerdrCoreTerminalHealth | null | undefined;
   readonly client?: HerdrCoreClient;
   readonly address?: string;
+  readonly createdMs?: number;
+  readonly canWrite?: boolean;
   readonly status?: HerdrCoreStatusResponse | null;
   readonly onReconnect?: () => void;
   readonly reconnecting?: boolean;
@@ -74,6 +76,8 @@ export function PaneHealthBanner({
   health,
   client,
   address,
+  createdMs,
+  canWrite = true,
   status = null,
   onReconnect,
   reconnecting = false,
@@ -114,9 +118,10 @@ export function PaneHealthBanner({
       resumeAbortRef.current = null;
       resumeBusyRef.current = false;
     };
-  }, [address, client?.computerId, client?.transportMode, resetAt]);
+  }, [address, client?.computerId, client?.transportMode, createdMs, resetAt]);
 
   const canAutoResume = Boolean(
+    canWrite &&
     isUsageLimit &&
     !resumeUnsupported &&
     hasWave3BFeature(status) &&

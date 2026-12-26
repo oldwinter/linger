@@ -166,13 +166,16 @@ export function resolveTerminalPermissionMode(
  * Surgically updates ONLY `permission_mode` on the target terminal inside
  * every matching React Query `terminals` cache entry using functional
  * `setQueryData`, preserving all concurrent SSE mutations to other fields or
- * sibling terminals.
+ * sibling terminals. When `options.expectedCurrent` is provided (rollback),
+ * only reverts the entry if its cached `permission_mode` still strictly equals
+ * `expectedCurrent` so concurrent SSE updates are never overwritten.
  */
 export function patchTerminalPermissionModeCache(
   queryClient: QueryClient,
   client: Pick<HerdrCoreClient, "computerId" | "transportMode">,
   address: string,
   mode: HerdrCorePermissionMode | undefined,
+  options?: { readonly expectedCurrent?: HerdrCorePermissionMode },
 ): void {
   const matches = queryClient.getQueriesData<HerdrCoreTerminalsResponse>({
     queryKey: [
@@ -188,6 +191,12 @@ export function patchTerminalPermissionModeCache(
       let changed = false;
       const nextTerminals = curr.terminals.map((item) => {
         if (item.address !== address) return item;
+        if (
+          options?.expectedCurrent !== undefined &&
+          item.permission_mode !== options.expectedCurrent
+        ) {
+          return item;
+        }
         if (item.permission_mode === mode) return item;
         changed = true;
         if (mode === undefined) {

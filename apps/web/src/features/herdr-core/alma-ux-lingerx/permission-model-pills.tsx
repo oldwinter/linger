@@ -145,7 +145,12 @@ export const PermissionModePill = memo(function PermissionModePill({
       activeControllerRef.current = null;
       busyRef.current = false;
     };
-  }, [client.computerId, client.transportMode, terminal.address]);
+  }, [
+    client.computerId,
+    client.transportMode,
+    terminal.address,
+    terminal.created_ms,
+  ]);
 
   // Clear local optimistic override once terminal metadata reflects server truth.
   useEffect(() => {
@@ -180,6 +185,7 @@ export const PermissionModePill = memo(function PermissionModePill({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
+      if (document.querySelector('[role="menu"], [role="listbox"]')) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation?.();
@@ -199,7 +205,6 @@ export const PermissionModePill = memo(function PermissionModePill({
         return;
       }
       const prevMode = optimisticMode ?? terminal.permission_mode;
-      const prevResolved = activeMode;
       const epoch = epochRef.current;
       busyRef.current = true;
       activeControllerRef.current?.abort();
@@ -235,12 +240,13 @@ export const PermissionModePill = memo(function PermissionModePill({
       } catch (error: unknown) {
         if (isAbortError(error)) return;
         if (epochRef.current === epoch) {
-          setOptimisticMode(prevResolved);
+          setOptimisticMode(null);
           patchTerminalPermissionModeCache(
             queryClient,
             client,
             terminal.address,
             prevMode,
+            { expectedCurrent: nextMode },
           );
           if (isUnsupportedEndpointError(error)) {
             setUnsupported(true);
@@ -258,16 +264,7 @@ export const PermissionModePill = memo(function PermissionModePill({
         }
       }
     },
-    [
-      activeMode,
-      client,
-      onError,
-      optimisticMode,
-      queryClient,
-      simple,
-      t,
-      terminal,
-    ],
+    [client, onError, optimisticMode, queryClient, simple, t, terminal],
   );
 
   if (unsupported || typeof client.setPermissionMode !== "function") {
@@ -532,7 +529,7 @@ export const AgentModelCatalogPill = memo(function AgentModelCatalogPill({
   const inferredAgent = inferTerminalAgent(terminal, v2Agent);
   const displayModel = currentModel?.trim() || t(ux.modelCatalogTriggerLabel);
 
-  // Reset on terminal/computer/transport switch.
+  // Reset on terminal/session/computer/transport switch.
   useEffect(() => {
     requestEpochRef.current += 1;
     abortRef.current?.abort();
@@ -542,7 +539,12 @@ export const AgentModelCatalogPill = memo(function AgentModelCatalogPill({
     setErrorText(null);
     setUnsupported(false);
     setLoading(false);
-  }, [client.computerId, client.transportMode, terminal.address]);
+  }, [
+    client.computerId,
+    client.transportMode,
+    terminal.address,
+    terminal.created_ms,
+  ]);
 
   // Restore focus when popover closes or conditionally unmounts.
   useEffect(() => {
@@ -560,6 +562,7 @@ export const AgentModelCatalogPill = memo(function AgentModelCatalogPill({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
+      if (document.querySelector('[role="menu"], [role="listbox"]')) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation?.();
