@@ -467,7 +467,7 @@ func (d *Daemon) herdrCoreArchiveList(ctx context.Context) map[string]any {
 	return uxStructToMap(map[string]any{"entries": entries})
 }
 
-func (st *herdrCoreUXState) indexArchives(entries []ux.ArchiveEntry, past bool) {
+func (s *herdrCoreUXState) indexArchives(entries []ux.ArchiveEntry, past bool) {
 	keep := make(map[string]bool, len(entries))
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
@@ -476,8 +476,8 @@ func (st *herdrCoreUXState) indexArchives(entries []ux.ArchiveEntry, past bool) 
 		}
 		key := "archive:" + entry.ID
 		keep[key] = true
-		if past || !st.search.Has(key) {
-			st.search.Upsert(ux.IndexedSession{
+		if past || !s.search.Has(key) {
+			s.search.Upsert(ux.IndexedSession{
 				SessionKey: "archive:" + entry.ID,
 				ArchiveID:  entry.ID,
 				Address:    entry.Address,
@@ -495,7 +495,7 @@ func (st *herdrCoreUXState) indexArchives(entries []ux.ArchiveEntry, past bool) 
 	if past {
 		prefix = "archive:ps-"
 	}
-	st.search.Prune(prefix, keep)
+	s.search.Prune(prefix, keep)
 }
 
 func (d *Daemon) herdrCoreArchiveCreate(ctx context.Context, arguments json.RawMessage) map[string]any {
