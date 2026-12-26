@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	goosedb "github.com/pressly/goose/v3/database"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/demodata"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -34,15 +36,6 @@ type stableRehearsalDigest struct {
 	GuidelinesCount int
 	SkillsCount     int
 	DataSHA256      string
-}
-
-func openUnmanagedMigrationDB(t *testing.T, databaseURL string) *sql.DB {
-	t.Helper()
-	config, err := pgx.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatalf("parse isolated migration-test database URL: %v", err)
-	}
-	return stdlib.OpenDB(*config)
 }
 
 func rehearsalDatabaseNameFromURL(t *testing.T, rawURL string) string {
@@ -125,7 +118,103 @@ func captureStableRehearsalDigest(ctx context.Context, t *testing.T, db *sql.DB)
 	return digest
 }
 
-func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, targetVersion int64, upgraded bool) {
+type stableHistory struct {
+	versions   []int64
+	gallery    bool
+	directives bool
+	summaries  bool
+}
+
+func checkoutHistory(sources []*goose.Source) stableHistory {
+	var history stableHistory
+	for _, source := range sources {
+		history.versions = append(history.versions, source.Version)
+		switch filepath.Base(source.Path) {
+		case "01044_library_image_gallery.sql":
+			history.gallery = true
+		case "01046_message_runtime_directives.sql":
+			history.directives = true
+		case "01047_activity_group_summaries_lingerx.sql":
+			history.summaries = true
+		}
+	}
+	return history
+}
+
+func (h stableHistory) head() int64 { return h.versions[len(h.versions)-1] }
+
+// Match the checkout's actual prefix, including gaps. A matching maximum alone
+// misses an intermediate migration omitted from the embedded upgrade source.
+func (h stableHistory) assertApplied(ctx context.Context, t *testing.T, db *sql.DB, through int64) {
+	t.Helper()
+	last, found := slices.BinarySearch(h.versions, through)
+	if !found {
+		t.Fatalf("missing checkout migration at checkpoint %d", through)
+	}
+	store, err := goosedb.NewStore(goosedb.DialectPostgres, goose.TableName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.ListMigrations(ctx, db)
+	if err != nil {
+		t.Fatalf("read applied migrations: %v", err)
+	}
+	var got []int64
+	for _, row := range rows {
+		if row.IsApplied && row.Version != 0 {
+			got = append(got, row.Version)
+		}
+	}
+	slices.Sort(got)
+	if want := h.versions[:last+1]; !slices.Equal(got, want) {
+		t.Fatalf("migration inventory mismatch at %d: got %v want %v", through, got, want)
+	}
+}
+
+func assertStableNotification(ctx context.Context, t *testing.T, db *sql.DB, upgraded bool) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const message = ` FROM (SELECT public.agent_inbox_notification_payload(
+	    'input_stable', 'tenant_acme', 'actor_acme_official', 'room:room_rehearsal',
+	    'msg_rehearsal', 1, false, true) #> '{acceptedNotification,messages,0}' AS msg) payload`
+	var ok bool
+	if err := tx.QueryRowContext(ctx, `SELECT msg->>'id' = 'msg_rehearsal'
+	    AND NOT (msg ?| ARRAY['runtimeDirectives', 'cancelGoal'])`+message).Scan(&ok); err != nil || !ok {
+		t.Fatalf("unexpected default notification after migration: %v", err)
+	}
+	if !upgraded {
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE public.messages
+	    SET runtime_directives = '[{"type":"sample"}]', cancel_goal = true
+	    WHERE id = 'msg_rehearsal' AND runtime_directives IS NULL AND NOT cancel_goal`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT msg->'runtimeDirectives' = '[{"type":"sample"}]'::jsonb
+	    AND msg->'cancelGoal' = 'true'::jsonb`+message).Scan(&ok); err != nil || !ok {
+		t.Fatalf("runtime notification fields missing or incorrect: %v", err)
+	}
+}
+
+func assertStableSummary(ctx context.Context, t *testing.T, db *sql.DB, retained bool) {
+	t.Helper()
+	var ok bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT to_regclass('public.idx_activity_group_summaries_room_updated') IS NOT NULL
+		    AND count(*) = CASE WHEN $1::boolean THEN 1 ELSE 0 END
+		    AND count(*) = count(*) FILTER (WHERE tenant_id = 'tenant_acme' AND room_id = 'room_rehearsal'
+		        AND segment_key = 'stable' AND summary_en = 'one' AND summary_zh = 'sample')
+		FROM public.activity_group_summaries
+	`, retained).Scan(&ok); err != nil || !ok {
+		t.Fatalf("activity summary mismatch (retained=%v): %v", retained, err)
+	}
+}
+
+func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, history stableHistory, upgraded bool) {
 	t.Helper()
 	// 01043 deliberately keeps the origin binding across Down. All reversible
 	// tail columns must be gone before reapplying any IF NOT EXISTS statements.
@@ -140,6 +229,8 @@ func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, targe
 		    ('public.agent_local_runs', 'claim_not_before', $1),
 		    ('public.document_versions', 'image_width', $2::boolean),
 		    ('public.document_versions', 'image_height', $2),
+			    ('public.messages', 'runtime_directives', $3::boolean),
+			    ('public.messages', 'cancel_goal', $3),
 		    ('public.system_model_routes', 'runtime_temperature', true),
 		    ('public.trust_a2a_exchanges', 'origin_room_id', true)
 		) AS expected(rel, col, present)
@@ -147,7 +238,7 @@ func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, targe
 		    SELECT 1 FROM pg_attribute
 		    WHERE attrelid = rel::regclass AND attname = col AND NOT attisdropped
 		) <> present
-	`, upgraded, upgraded && targetVersion >= 1044).Scan(&mismatch); err != nil || mismatch != "" {
+	`, upgraded, upgraded && history.gallery, upgraded && history.directives).Scan(&mismatch); err != nil || mismatch != "" {
 		t.Fatalf("tail column mismatch (upgraded=%v): %s err=%v", upgraded, mismatch, err)
 	}
 	var objectsReady bool
@@ -161,13 +252,17 @@ func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, targe
 		       WHERE pronamespace = 'public'::regnamespace AND proname = 'place_agent_inbox_input'
 		         AND (pg_get_functiondef(oid) LIKE '%v_msg_fold_key%') = $1
 		   )
-	`, upgraded, upgraded && targetVersion >= 1044).Scan(&objectsReady); err != nil || !objectsReady {
+	`, upgraded, upgraded && history.gallery).Scan(&objectsReady); err != nil || !objectsReady {
 		t.Fatalf("tail object mismatch (upgraded=%v) err=%v", upgraded, err)
+	}
+	if history.directives {
+		assertStableNotification(ctx, t, db, upgraded)
 	}
 }
 
-func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.DB, expectedRules string, targetVersion int64) {
+func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.DB, expectedRules string, history stableHistory) {
 	t.Helper()
+	targetVersion := history.head()
 	version, err := goose.GetDBVersionContext(ctx, db)
 	if err != nil {
 		t.Fatalf("read upgraded goose version: %v", err)
@@ -186,7 +281,7 @@ func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.D
 		t.Fatalf("synthetic v0.9.0 guidelines/mandate preserved=%v err=%v", preserved, err)
 	}
 
-	assertStableTailSchema(ctx, t, db, targetVersion, true)
+	assertStableTailSchema(ctx, t, db, history, true)
 	var schemaReady bool
 	if err := db.QueryRowContext(ctx, `
 		SELECT to_regclass('public.work_item_acceptance') IS NOT NULL
@@ -212,37 +307,43 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	databaseURL := newEmptyDatabase(t, "stable_v090")
 
 	// Phase 1: Establish exact v0.9.0 stable baseline schema (migration 01015).
-	seedDB := openUnmanagedMigrationDB(t, databaseURL)
+	seedDB := openMigrationTestDatabase(t, databaseURL)
 	seedProvider, err := goose.NewProvider(goose.DialectPostgres, seedDB, os.DirFS(migrationDir))
 	if err != nil {
-		_ = seedDB.Close()
 		t.Fatalf("create goose provider: %v", err)
 	}
 	if _, err := seedProvider.UpTo(ctx, stableV090MigrationVersion); err != nil {
-		_ = seedDB.Close()
 		t.Fatalf("prepare v0.9.0 schema at %d: %v", stableV090MigrationVersion, err)
 	}
 	// Use the checkout's migration inventory, independent of the embedded SQL
 	// applied by migrations.Up. The floor alone cannot prove we reached HEAD.
-	sources := seedProvider.ListSources()
-	targetVersion := sources[len(sources)-1].Version
+	history := checkoutHistory(seedProvider.ListSources())
+	targetVersion := history.head()
 	v090Version, err := goose.GetDBVersionContext(ctx, seedDB)
 	if err != nil || v090Version != stableV090MigrationVersion {
-		_ = seedDB.Close()
 		t.Fatalf("v0.9.0 baseline version=%d want=%d err=%v", v090Version, stableV090MigrationVersion, err)
 	}
 
 	// Phase 2: Seed 100% synthetic, desensitized production-shaped state.
 	if err := demodata.SeedIdentities(ctx, databaseURL); err != nil {
-		_ = seedDB.Close()
 		t.Fatalf("seed synthetic identities at v0.9.0: %v", err)
+	}
+	if history.directives || history.summaries {
+		if _, err := seedDB.ExecContext(ctx, `
+			INSERT INTO public.rooms(id, tenant_id, name, created_by_actor_id)
+			VALUES ('room_rehearsal', 'tenant_acme', 'Synthetic', 'actor_acme_alice');
+			INSERT INTO public.messages(id, tenant_id, room_id, author_actor_id, body, segments)
+			VALUES ('msg_rehearsal', 'tenant_acme', 'room_rehearsal', 'actor_acme_alice',
+			        'sample', '[{"type":"text","content":"sample"}]')
+		`); err != nil {
+			t.Fatalf("seed synthetic room and message: %v", err)
+		}
 	}
 	syntheticRules := `[{"id":"pr_v090rehearsal000000000000000001","text":"Synthetic stable catch-up rehearsal rule.","status":"active","pinned":true,"source":"human","mandate":"create_and_delegate"}]`
 	if _, err := seedDB.ExecContext(ctx, `
 		INSERT INTO public.proactive_guidelines(tenant_id, owner_actor_id, version, rules, deleted_rules, clues)
 		VALUES('tenant_acme', 'actor_acme_alice', 1, $1::jsonb, '[]', '[]')
 	`, syntheticRules); err != nil {
-		_ = seedDB.Close()
 		t.Fatalf("seed synthetic proactive guidelines: %v", err)
 	}
 	if _, err := seedDB.ExecContext(ctx, `
@@ -266,10 +367,10 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 		SET latest_manifest_id = 'manifest_rehearsal-alpha'
 		WHERE skill_id = 'rehearsal_skill_alpha';
 	`); err != nil {
-		_ = seedDB.Close()
 		t.Fatalf("seed synthetic skills fixture: %v", err)
 	}
 
+	history.assertApplied(ctx, t, seedDB, stableV090MigrationVersion)
 	baselineDigest := captureStableRehearsalDigest(ctx, t, seedDB)
 	if err := seedDB.Close(); err != nil {
 		t.Fatalf("close seed connection before pre-upgrade snapshot: %v", err)
@@ -277,8 +378,14 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if baselineDigest.AccountsCount == 0 || baselineDigest.GuidelinesCount != 1 || baselineDigest.SkillsCount != 1 {
 		t.Fatalf("unexpected synthetic v0.9.0 baseline counts: %+v", baselineDigest)
 	}
-	checkData := func(db *sql.DB) {
+	checkState := func(db *sql.DB, through int64, retainedSummary bool) {
 		t.Helper()
+		history.assertApplied(ctx, t, db, through)
+		// The summary is inserted after the snapshot. Down retains it, whereas
+		// upgrading a restored 01015 snapshot must recreate an empty table.
+		if history.summaries && through != stableV090MigrationVersion {
+			assertStableSummary(ctx, t, db, retainedSummary)
+		}
 		if got := captureStableRehearsalDigest(ctx, t, db); got != baselineDigest {
 			t.Fatalf("synthetic data drift: got %+v want %+v", got, baselineDigest)
 		}
@@ -294,12 +401,20 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 		t.Fatalf("upgrade v0.9.0 -> HEAD failed: %v", err)
 	}
 	db := openMigrationTestDatabase(t, databaseURL)
-	checkData(db)
+	checkState(db, targetVersion, false)
+	if history.summaries {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO public.activity_group_summaries(tenant_id, room_id, segment_key, summary_en, summary_zh)
+			VALUES ('tenant_acme','room_rehearsal','stable','one','sample')
+		`); err != nil {
+			t.Fatalf("seed synthetic activity summary: %v", err)
+		}
+	}
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("idempotent repeat migrations.Up failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
-	checkData(db)
+	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, history)
+	checkState(db, targetVersion, true)
 
 	// Phase 5 (Rollback Path A): Verify reversible tail step-down (HEAD -> 1035),
 	// fail-closed forward-only barrier at 01035, and clean forward recovery back to HEAD.
@@ -314,8 +429,8 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if err != nil || tailVersion != stableForwardOnlyBarrier {
 		t.Fatalf("tail rollback version=%d want=%d err=%v", tailVersion, stableForwardOnlyBarrier, err)
 	}
-	assertStableTailSchema(ctx, t, db, targetVersion, false)
-	checkData(db)
+	assertStableTailSchema(ctx, t, db, history, false)
+	checkState(db, stableForwardOnlyBarrier, true)
 	_, err = provider.DownTo(ctx, stableForwardOnlyBarrier-1)
 	var partial *goose.PartialError
 	var pgErr *pgconn.PgError
@@ -326,13 +441,13 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if version, err := provider.GetDBVersion(ctx); err != nil || version != stableForwardOnlyBarrier {
 		t.Fatalf("blocked rollback left version=%d, want %d, err=%v", version, stableForwardOnlyBarrier, err)
 	}
-	assertStableTailSchema(ctx, t, db, targetVersion, false)
-	checkData(db)
+	assertStableTailSchema(ctx, t, db, history, false)
+	checkState(db, stableForwardOnlyBarrier, true)
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("re-upgrade after tail rollback failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
-	checkData(db)
+	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, history)
+	checkState(db, targetVersion, true)
 
 	// Phase 6 (Rollback Path B): Restore pre-upgrade snapshot to a fresh isolated DB,
 	// verify exact v0.9.0 (01015) schema & data parity, then re-upgrade cleanly to HEAD.
@@ -344,26 +459,27 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	}
 	var hasPostUpgradeColumn bool
 	if err := restoredDB.QueryRowContext(ctx, `
-		SELECT EXISTS(
+		SELECT to_regclass('public.activity_group_summaries') IS NOT NULL OR EXISTS(
 			SELECT 1 FROM information_schema.columns
 			WHERE table_schema = 'public'
 			  AND ((table_name = 'trust_a2a_exchanges' AND column_name = 'origin_room_id')
-			    OR (table_name = 'system_model_routes' AND column_name = 'runtime_temperature'))
+			    OR (table_name = 'system_model_routes' AND column_name = 'runtime_temperature')
+			    OR (table_name = 'messages' AND column_name IN ('runtime_directives','cancel_goal')))
 		)
 	`).Scan(&hasPostUpgradeColumn); err != nil || hasPostUpgradeColumn {
 		t.Fatalf("restored v0.9.0 DB unexpectedly retained post-upgrade columns=%v err=%v", hasPostUpgradeColumn, err)
 	}
-	checkData(restoredDB)
+	checkState(restoredDB, stableV090MigrationVersion, false)
 
 	if err := migrations.Up(ctx, restoreURL); err != nil {
 		t.Fatalf("re-upgrade from restored v0.9.0 snapshot failed: %v", err)
 	}
-	checkData(restoredDB)
+	checkState(restoredDB, targetVersion, false)
 	if err := migrations.Up(ctx, restoreURL); err != nil {
 		t.Fatalf("repeat idempotent upgrade after snapshot restore failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, restoredDB, syntheticRules, targetVersion)
-	checkData(restoredDB)
+	assertUpgradedSchemaInvariants(ctx, t, restoredDB, syntheticRules, history)
+	checkState(restoredDB, targetVersion, false)
 	t.Logf("PASS: v0.9.0 (%d) -> HEAD (%d) upgrade, tail rollback/forward-only barrier, snapshot restore rollback, and re-upgrade verified (sha256=%s)",
 		stableV090MigrationVersion, targetVersion, fmt.Sprintf("%.16s", baselineDigest.DataSHA256))
 }

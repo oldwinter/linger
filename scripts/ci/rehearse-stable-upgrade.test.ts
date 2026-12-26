@@ -93,6 +93,24 @@ describe("stable v0.9.0 -> HEAD upgrade & rollback rehearsal (C9-4)", () => {
     });
   });
 
+  it("distinguishes retained changes from a blocking Down across version gaps", () => {
+    const dir = makeTempDir("linger-mig-down-");
+    for (const [file, down] of [
+      ["01015_base.sql", "SELECT 1;"],
+      ["01035_block.sql", "DO $$ BEGIN RAISE EXCEPTION 'blocked'; END $$;"],
+      ["01046_reverse.sql", "ALTER TABLE example DROP COLUMN flag;"],
+      ["01047_retain.sql", "-- forward-only schema evolution\nSELECT 1;"],
+    ] as const) {
+      writeFileSync(
+        path.join(dir, file),
+        `-- +goose Up\nSELECT 1;\n-- +goose Down\n${down}\n`,
+      );
+    }
+    const audit = auditMigrationsSinceV090(dir);
+    expect(audit.forwardOnlyBarriers.map((m) => m.version)).toEqual([1035]);
+    expect(audit.retainedOnDown.map((m) => m.version)).toEqual([1047]);
+  });
+
   it("rejects duplicate or missing baseline migration fixtures", () => {
     const badDir = makeTempDir("linger-mig-audit-");
     writeFileSync(
@@ -280,6 +298,7 @@ describe("stable v0.9.0 -> HEAD upgrade & rollback rehearsal (C9-4)", () => {
     expect(md).toContain("0 tags created, 0 releases published");
     expect(md).toContain("01034_allow_dsh_local_runtime.sql");
     expect(md).toContain("01035_system_model_routes_temperature.sql");
+    expect(md).toMatch(/Retained on Down.*01043_trust_exchange_origin\.sql/);
     expect(renderRehearsalMarkdown(report)).toContain("PASS");
     expect(parseArgs(["--dry-run-only"]).dryRunOnly).toBe(true);
   });

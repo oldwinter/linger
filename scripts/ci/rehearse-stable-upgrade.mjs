@@ -49,7 +49,6 @@ import {
 
 export const V090_MIGRATION_CUTOFF = 1015;
 const MIGRATION_FILE_RE = /^(\d{5})_([a-z0-9_]+)\.sql$/;
-const FORWARD_ONLY_RE = /forward-only/i;
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -217,6 +216,7 @@ export function auditMigrationsSinceV090(
   let hasBaselineCutoff = false;
   const forwardMigrations = [];
   const forwardOnlyBarriers = [];
+  const retainedOnDown = [];
   let latestVersion = 0;
   let latestFile = "";
 
@@ -245,9 +245,17 @@ export function auditMigrationsSinceV090(
     if (version > cutoffVersion) {
       const sqlText = readFileSync(path.join(migrationsDir, file), "utf8");
       const downIndex = sqlText.indexOf("-- +goose Down");
-      const downSection = downIndex >= 0 ? sqlText.slice(downIndex) : "";
       const hasDown = downIndex >= 0;
-      const isForwardOnly = !hasDown || FORWARD_ONLY_RE.test(downSection);
+      // Inventory the two explicit Down forms used in this history. A no-op
+      // retains changes but lets Goose step down. The DB test proves the barrier.
+      const downSQL = hasDown
+        ? sqlText
+            .slice(downIndex)
+            .replace(/^\s*--.*$/gm, "")
+            .trim()
+        : "";
+      const isForwardOnly =
+        !hasDown || /^DO\s+\$\$\s*BEGIN\s+RAISE\s+EXCEPTION\b/i.test(downSQL);
       const record = {
         version,
         file,
@@ -257,6 +265,8 @@ export function auditMigrationsSinceV090(
       forwardMigrations.push(record);
       if (isForwardOnly) {
         forwardOnlyBarriers.push({ version, file });
+      } else if (/^SELECT\s+1\s*;?$/i.test(downSQL)) {
+        retainedOnDown.push({ version, file });
       }
     }
   }
@@ -273,7 +283,9 @@ export function auditMigrationsSinceV090(
     latestFile,
     totalForwardCount: forwardMigrations.length,
     forwardOnlyBarriers,
-    requiresLogicalBackupForFullRollback: forwardOnlyBarriers.length > 0,
+    retainedOnDown,
+    requiresLogicalBackupForFullRollback:
+      forwardOnlyBarriers.length > 0 || retainedOnDown.length > 0,
     migrations: forwardMigrations,
   };
 }
@@ -549,19 +561,16 @@ async function runPostgresUpgradeRollbackRehearsal({
 }
 
 export function renderRehearsalMarkdown(report) {
-  const barriers =
-    report.migrationAudit.forwardOnlyBarriers.length > 0
-      ? report.migrationAudit.forwardOnlyBarriers
-          .map((b) => `\`${b.file}\``)
-          .join(", ")
-      : "none";
+  const files = (entries = []) =>
+    entries.map(({ file }) => `\`${file}\``).join(", ") || "none";
   return [
     "# Stable Channel Upgrade & Rollback Rehearsal",
     "",
     `- **Status**: ${report.ok ? "PASS" : "FAIL"}`,
     `- **Baseline -> Target**: \`v0.9.0\` (schema \`${report.migrationAudit.cutoffVersion}\`) -> \`v${report.channelSimulation.candidateVersion}\` (schema \`${report.migrationAudit.latestVersion}\`, \`${report.migrationAudit.latestFile}\`)`,
     `- **Forward migrations**: ${report.migrationAudit.totalForwardCount}`,
-    `- **Forward-only rollback barriers**: ${barriers}`,
+    `- **Forward-only rollback barriers**: ${files(report.migrationAudit.forwardOnlyBarriers)}`,
+    `- **Retained on Down**: ${files(report.migrationAudit.retainedOnDown)}`,
     `- **Pre-upgrade logical backup required**: ${report.migrationAudit.requiresLogicalBackupForFullRollback ? "yes" : "no"}`,
     `- **Database rehearsal**: ${report.databaseRehearsal.skipped ? "skipped (--dry-run-only)" : `${report.databaseRehearsal.ok ? "PASS" : "FAIL"} (${report.databaseRehearsal.mode}, ${report.databaseRehearsal.durationMs}ms)`}`,
     `- **Channel dry-run policy**: ${report.channelSimulation.ok ? "PASS" : "FAIL"} (holdsBeforeSoak=${report.channelSimulation.checks.holdsBeforeSoak}, blocksIncompleteAssets=${report.channelSimulation.checks.blocksIncompleteAssets}, blocksFailedCi=${report.channelSimulation.checks.blocksFailedCi}, promotesAfterSoak=${report.channelSimulation.checks.promotesAfterSoak})`,
