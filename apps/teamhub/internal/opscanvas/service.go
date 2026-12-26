@@ -216,7 +216,9 @@ func (s *Service) UpdateHandoffWire(ctx context.Context, scope Scope, wireID str
 	if err != nil {
 		return HandoffWireUpdateResult{}, err
 	}
-	return s.handoff.Update(ctx, scope, wireID, input, raw, visible)
+	return s.handoff.Update(ctx, scope, wireID, input, raw, visible, func(innerCtx context.Context, target HandoffEndpoint) (int, error) {
+		return s.countLiveRunningForTarget(innerCtx, scope, target)
+	})
 }
 
 // DeleteHandoffWire applies Cut-to-Cancel to pending runs, leaves already-dispatched
@@ -228,11 +230,9 @@ func (s *Service) DeleteHandoffWire(ctx context.Context, scope Scope, wireID str
 	if err := validateScope(scope); err != nil {
 		return DeleteHandoffWireResult{}, err
 	}
-	raw, visible, err := s.loadVisibleState(ctx, scope)
-	if err != nil {
-		return DeleteHandoffWireResult{}, err
-	}
-	return s.handoff.Delete(ctx, scope, wireID, raw, visible)
+	return s.handoff.Delete(ctx, scope, wireID, func(innerCtx context.Context, target HandoffEndpoint) (int, error) {
+		return s.countLiveRunningForTarget(innerCtx, scope, target)
+	})
 }
 
 // ApproveHandoffWireRun authorizes and dispatches a pending awaiting_approval
@@ -357,45 +357,70 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 	}
 
 	// Evaluate on_complete live handoff wires for the settled agent (and its room when idle),
-	// propagating both wake-message lineage and cross-kind execution aliases in one batch.
+	// resolving lineage strictly through trusted sidecar messageId bindings when inputs are
+	// observed and clearing stale lineage whenever a run terminates without succeeding.
 	if s.handoff != nil && strings.TrimSpace(agentActorID) != "" {
 		if inspector, ok := s.reader.(RunCompletionInspector); ok {
 			settled, runErr := inspector.LatestSettledAgentRun(ctx, tenantID, agentActorID)
 			if runErr != nil {
 				s.logger.WarnContext(ctx, "ops_canvas.handoff_settled_run_lookup_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "error", runErr)
-			} else if settled.Status == "succeeded" && settled.RunID != "" {
-				batch := make([]HandoffTriggerEvent, 0, 2)
-				if !settled.AgentHasActiveRuns {
-					var aliases []string
+			} else if settled.RunID != "" {
+				switch settled.Status {
+				case "succeeded":
+					batch := make([]HandoffTriggerEvent, 0, 2)
+					if !settled.AgentHasActiveRuns {
+						var aliases []string
+						if settled.RoomID != "" {
+							aliases = []string{RoomNodeID(settled.RoomID)}
+						}
+						batch = append(batch, HandoffTriggerEvent{
+							TenantID:             tenantID,
+							Source:               HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: agentActorID},
+							SourceAliases:        aliases,
+							Trigger:              HandoffTriggerOnComplete,
+							SourceEventID:        "agent-run:" + settled.RunID,
+							SourceMessageIDs:     settled.SourceMessageIDs,
+							StrictMessageLineage: settled.InputsObserved,
+						})
+					}
+					if settled.RoomID != "" && !settled.RoomHasActiveRuns {
+						batch = append(batch, HandoffTriggerEvent{
+							TenantID:             tenantID,
+							Source:               HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: settled.RoomID},
+							SourceAliases:        []string{AgentNodeID(agentActorID)},
+							Trigger:              HandoffTriggerOnComplete,
+							SourceEventID:        "room-run:" + settled.RunID,
+							SourceMessageIDs:     settled.SourceMessageIDs,
+							StrictMessageLineage: settled.InputsObserved,
+						})
+					}
+					if len(batch) > 0 {
+						receipts, hErr := s.handoff.TriggerHandoffEvents(ctx, batch)
+						if hErr != nil {
+							s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "room_id", settled.RoomID, "error", hErr)
+						}
+						if len(receipts) > 0 {
+							triggeredAny = true
+						}
+					}
+				case "", "queued", "running":
+					// Not yet terminal.
+				default:
+					// Terminal non-succeeded run (failed/canceled/superseded):
+					// consume matching DispatchedMessages and clear stale ActiveLineage
+					// so a later unrelated human conversation run starts fresh.
+					targetKeys := []string{AgentNodeID(agentActorID)}
 					if settled.RoomID != "" {
-						aliases = []string{RoomNodeID(settled.RoomID)}
+						targetKeys = append(targetKeys, RoomNodeID(settled.RoomID))
 					}
-					batch = append(batch, HandoffTriggerEvent{
-						TenantID:      tenantID,
-						Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: agentActorID},
-						SourceAliases: aliases,
-						Trigger:       HandoffTriggerOnComplete,
-						SourceEventID: "agent-run:" + settled.RunID,
-						Lineage:       settled.HandoffLineage,
-					})
-				}
-				if settled.RoomID != "" && !settled.RoomHasActiveRuns {
-					batch = append(batch, HandoffTriggerEvent{
-						TenantID:      tenantID,
-						Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: settled.RoomID},
-						SourceAliases: []string{AgentNodeID(agentActorID)},
-						Trigger:       HandoffTriggerOnComplete,
-						SourceEventID: "room-run:" + settled.RunID,
-						Lineage:       settled.HandoffLineage,
-					})
-				}
-				if len(batch) > 0 {
-					receipts, hErr := s.handoff.TriggerHandoffEvents(ctx, batch)
-					if hErr != nil {
-						s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "room_id", settled.RoomID, "error", hErr)
-					}
-					if len(receipts) > 0 {
-						triggeredAny = true
+					if clearErr := s.handoff.ClearSettledNonSucceededLineage(tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
+						s.logger.WarnContext(ctx, "ops_canvas.handoff_clear_stale_lineage_failed",
+							"tenant_id", tenantID,
+							"agent_actor_id", agentActorID,
+							"run_id", settled.RunID,
+							"status", settled.Status,
+							"error", clearErr,
+						)
 					}
 				}
 			}
@@ -540,6 +565,20 @@ func (s *Service) OnDecisionSettled(ctx context.Context, tenantID, decisionID, r
 		s.publisher(ctx, tenantID)
 	}
 	return nil
+}
+
+func (s *Service) countLiveRunningForTarget(ctx context.Context, scope Scope, target HandoffEndpoint) (int, error) {
+	if s == nil || s.reader == nil {
+		return 0, ErrUnavailable
+	}
+	if counter, ok := s.reader.(LiveTargetRunCounter); ok {
+		return counter.CountLiveRunningOnTarget(ctx, scope.TenantID, target)
+	}
+	raw, visible, err := s.loadVisibleState(ctx, scope)
+	if err != nil {
+		return 0, err
+	}
+	return countLiveRunningOnEndpoint(raw, visible, target), nil
 }
 
 func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, map[string]Node, error) {

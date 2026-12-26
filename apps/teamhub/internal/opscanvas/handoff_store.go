@@ -61,6 +61,21 @@ type persistedActiveLineage struct {
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
+// persistedDispatchedMessage binds the exact persisted TeamHub message ID
+// emitted by WakeDispatcher.DispatchHandoff to its authoritative handoff
+// lineage, eliminating any prose-based lineage parsing from message bodies.
+type persistedDispatchedMessage struct {
+	AccountID      string    `json:"accountId"`
+	MessageID      string    `json:"messageId"`
+	WireID         string    `json:"wireId"`
+	ChainID        string    `json:"chainId"`
+	HopCount       int       `json:"hopCount"`
+	VisitedNodeIDs []string  `json:"visitedNodeIds"`
+	TargetRoomID   string    `json:"targetRoomId,omitempty"`
+	TargetAgentID  string    `json:"targetAgentId,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
 type persistedDeletedWire struct {
 	WireID         string             `json:"wireId"`
 	AccountID      string             `json:"accountId"`
@@ -69,11 +84,12 @@ type persistedDeletedWire struct {
 }
 
 type persistedHandoffWiresState struct {
-	SchemaVersion     int                      `json:"schemaVersion"`
-	TenantID          string                   `json:"tenantId"`
-	Wires             []persistedHandoffWire   `json:"wires"`
-	ActiveLineage     []persistedActiveLineage `json:"activeLineage,omitempty"`
-	DeletedTombstones []persistedDeletedWire   `json:"deletedTombstones,omitempty"`
+	SchemaVersion      int                          `json:"schemaVersion"`
+	TenantID           string                       `json:"tenantId"`
+	Wires              []persistedHandoffWire       `json:"wires"`
+	ActiveLineage      []persistedActiveLineage     `json:"activeLineage,omitempty"`
+	DispatchedMessages []persistedDispatchedMessage `json:"dispatchedMessages,omitempty"`
+	DeletedTombstones  []persistedDeletedWire       `json:"deletedTombstones,omitempty"`
 }
 
 func (s *sidecarStore) handoffWiresPath(tenantID string) string {
@@ -140,6 +156,15 @@ func (s *sidecarStore) writeHandoffStateUnlocked(tenantID string, state persiste
 		}
 		return state.Wires[i].WireID < state.Wires[j].WireID
 	})
+	if len(state.DispatchedMessages) > MaxDispatchedHandoffMessages {
+		sort.Slice(state.DispatchedMessages, func(i, j int) bool {
+			if !state.DispatchedMessages[i].CreatedAt.Equal(state.DispatchedMessages[j].CreatedAt) {
+				return state.DispatchedMessages[i].CreatedAt.After(state.DispatchedMessages[j].CreatedAt)
+			}
+			return state.DispatchedMessages[i].MessageID > state.DispatchedMessages[j].MessageID
+		})
+		state.DispatchedMessages = state.DispatchedMessages[:MaxDispatchedHandoffMessages]
+	}
 	if len(state.DeletedTombstones) > MaxDeletedWireTombstones {
 		sort.Slice(state.DeletedTombstones, func(i, j int) bool {
 			if !state.DeletedTombstones[i].DeletedAt.Equal(state.DeletedTombstones[j].DeletedAt) {

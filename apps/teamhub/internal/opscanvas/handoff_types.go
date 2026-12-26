@@ -59,6 +59,7 @@ const (
 	MaxHandoffWiresPerTenant       = 500
 	MaxTerminalHandoffRunsRetained = 200
 	MaxDeletedWireTombstones       = 200
+	MaxDispatchedHandoffMessages   = 1000
 	MaxHandoffEndpointIDLength     = 128
 	MaxHandoffReasonRunes          = 240
 	DefaultHandoffLineageTTL       = 24 * time.Hour
@@ -260,20 +261,24 @@ type HandoffWireDecisionResult struct {
 
 // HandoffTriggerEvent represents a source lifecycle completion or approval event.
 type HandoffTriggerEvent struct {
-	TenantID      string
-	Source        HandoffEndpoint
-	SourceAliases []string
-	Trigger       HandoffTrigger
-	SourceEventID string
-	OperationID   string
-	Lineage       *HandoffLineage
-	SourceSummary string
+	TenantID             string
+	Source               HandoffEndpoint
+	SourceAliases        []string
+	Trigger              HandoffTrigger
+	SourceEventID        string
+	OperationID          string
+	Lineage              *HandoffLineage
+	SourceMessageIDs     []string
+	StrictMessageLineage bool
+	SourceSummary        string
 }
 
-// HandoffDispatchReceipt reports the concrete room and agent actors that
-// received an authorized handoff wake so lineage propagation binds both
-// canonical wire targets and their runtime execution aliases.
+// HandoffDispatchReceipt reports the persisted wake message ID alongside the
+// concrete room and agent actors that received an authorized handoff wake so
+// lineage propagation uses trusted structural messageId bindings rather than
+// parsing untrusted message prose.
 type HandoffDispatchReceipt struct {
+	MessageID     string
 	TargetRoomID  string
 	TargetAgentID string
 }
@@ -331,8 +336,8 @@ type HandoffRiskAssessor interface {
 type EnterpriseAutoReviewLockChecker func(ctx context.Context, tenantID, actionCategory string) (locked bool, disableGraduatedAutonomy bool, err error)
 
 // SettledAgentRun describes the latest terminal run observed for an Agent,
-// including any durable handoff lineage extracted from the wake message that
-// triggered the run.
+// including all structured source_message_id values linked to that run via
+// agent_runtime_inputs / agent_local_run_inputs.
 type SettledAgentRun struct {
 	RunID              string
 	RoomID             string
@@ -340,7 +345,8 @@ type SettledAgentRun struct {
 	Status             string
 	AgentHasActiveRuns bool
 	RoomHasActiveRuns  bool
-	HandoffLineage     *HandoffLineage
+	SourceMessageIDs   []string
+	InputsObserved     bool
 }
 
 // RunCompletionInspector is an optional Reader extension that returns the latest
@@ -348,4 +354,11 @@ type SettledAgentRun struct {
 // event IDs from real run IDs without polling.
 type RunCompletionInspector interface {
 	LatestSettledAgentRun(ctx context.Context, tenantID, agentActorID string) (SettledAgentRun, error)
+}
+
+// LiveTargetRunCounter is an optional Reader extension that returns the current
+// count of actively running local executions on a handoff target room or agent
+// so Cut-to-Cancel can refresh live downstream counts after acquiring the wire lock.
+type LiveTargetRunCounter interface {
+	CountLiveRunningOnTarget(ctx context.Context, tenantID string, target HandoffEndpoint) (int, error)
 }

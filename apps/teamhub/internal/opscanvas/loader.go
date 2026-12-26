@@ -201,8 +201,9 @@ LIMIT 1`, tenantID, rawID).Scan(&status)
 
 // LatestSettledAgentRun returns the most recent local run observed for
 // agentActorID inside tenantID alongside live active-run flags for both the
-// agent and that run's room, plus any durable handoff lineage read back from
-// the agent_runtime wake message that triggered the run.
+// agent and that run's room, plus all structured source_message_id values
+// linked to the run via agent_runtime_inputs / agent_local_run_inputs (zero
+// prose parsing).
 func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, agentActorID string) (SettledAgentRun, error) {
 	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
 		return SettledAgentRun{}, nil
@@ -211,7 +212,6 @@ func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, ag
 		out         SettledAgentRun
 		agentActive int64
 		roomActive  int64
-		wakeBody    string
 	)
 	err := r.pool.QueryRow(ctx, `
 WITH latest AS (
@@ -251,13 +251,11 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
            )::bigint
        END,
        coalesce((
-           SELECT m.body
+           SELECT array_agg(DISTINCT inp.source_message_id)
            FROM agent_runtime_inputs inp
-           JOIN messages m
-             ON m.id = inp.source_message_id
-            AND m.tenant_id = $1
-            AND m.message_kind = 'agent_runtime'
            WHERE inp.context_key = (SELECT context_key FROM latest)
+             AND inp.source_message_id IS NOT NULL
+             AND inp.source_message_id <> ''
              AND (
                  inp.local_run_id = (SELECT run_id FROM latest)
                  OR EXISTS (
@@ -268,17 +266,14 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
                        AND link.input_id = inp.input_id
                  )
              )
-             AND m.body LIKE '%[Ops Canvas handoff %'
-           ORDER BY inp.input_sequence DESC
-           LIMIT 1
-       ), '')::text`, tenantID, agentActorID).Scan(
+       ), '{}'::text[])`, tenantID, agentActorID).Scan(
 		&out.RunID,
 		&out.RoomID,
 		&out.TaskID,
 		&out.Status,
 		&agentActive,
 		&roomActive,
-		&wakeBody,
+		&out.SourceMessageIDs,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SettledAgentRun{}, nil
@@ -288,10 +283,43 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
 	}
 	out.AgentHasActiveRuns = agentActive > 0
 	out.RoomHasActiveRuns = roomActive > 0
-	if lineage, ok := parseHandoffLineageFromMessage(wakeBody); ok {
-		out.HandoffLineage = lineage
-	}
+	out.InputsObserved = true
 	return out, nil
+}
+
+// CountLiveRunningOnTarget queries the current number of actively running
+// executions on a handoff target room or agent directly from PostgreSQL so
+// Cut-to-Cancel reports honest post-lock downstream execution counts.
+func (r *postgresReader) CountLiveRunningOnTarget(ctx context.Context, tenantID string, target HandoffEndpoint) (int, error) {
+	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" {
+		return 0, nil
+	}
+	norm := target.Normalize()
+	var count int64
+	switch norm.Kind {
+	case HandoffEndpointKindRoom:
+		err := r.pool.QueryRow(ctx, `
+SELECT count(*)::bigint
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = $1
+  AND run.status = 'running'
+  AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = $2`,
+			tenantID, norm.ID).Scan(&count)
+		return int(count), err
+	case HandoffEndpointKindAgent:
+		err := r.pool.QueryRow(ctx, `
+SELECT count(*)::bigint
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = $1
+  AND ctx.agent_actor_id = $2
+  AND run.status = 'running'`,
+			tenantID, norm.ID).Scan(&count)
+		return int(count), err
+	default:
+		return 0, nil
+	}
 }
 
 type loadedRunRow struct {

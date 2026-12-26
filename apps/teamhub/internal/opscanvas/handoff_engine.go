@@ -348,6 +348,8 @@ func (e *handoffWireEngine) Create(
 	return result, nil
 }
 
+type liveRunningCountFn func(ctx context.Context, target HandoffEndpoint) (int, error)
+
 // Update mutates an owned handoff wire under cross-process locking, re-running
 // tenant-wide alias-aware DAG cycle checks whenever enabling or mutating
 // endpoints, and applying Cut-to-Cancel when transitioning enabled true -> false.
@@ -358,6 +360,7 @@ func (e *handoffWireEngine) Update(
 	input UpdateHandoffWireInput,
 	raw RawState,
 	visibleNodes map[string]Node,
+	refreshLiveRunning liveRunningCountFn,
 ) (HandoffWireUpdateResult, error) {
 	wireID = strings.TrimSpace(wireID)
 	if !validOpaqueID(wireID, 128) {
@@ -506,6 +509,11 @@ func (e *handoffWireEngine) Update(
 		var cancelledPending, untouchedDownstream int
 		if prevEnabled && !candidate.Enabled {
 			liveRunning := countLiveRunningOnEndpoint(raw, visibleNodes, candidate.Target)
+			if refreshLiveRunning != nil {
+				if freshCount, freshErr := refreshLiveRunning(ctx, candidate.Target); freshErr == nil {
+					liveRunning = freshCount
+				}
+			}
 			cancelledPending, untouchedDownstream = cutWirePendingRuns(&candidate, liveRunning, now)
 		}
 		candidate.UpdatedAt = now
@@ -533,13 +541,13 @@ func (e *handoffWireEngine) Update(
 // Delete applies Cut-to-Cancel to all pending queued/awaiting_approval runs on
 // wireID, leaves already-dispatched independent downstream executions untouched,
 // removes the wire, and records a per-account tombstone so stale approval calls
-// fail closed with ErrWireCut.
+// fail closed with ErrWireCut. Live running counts are refreshed strictly AFTER
+// acquiring withWireLock so a dispatch linearized just before Delete is reflected accurately.
 func (e *handoffWireEngine) Delete(
 	ctx context.Context,
 	scope Scope,
 	wireID string,
-	raw RawState,
-	visibleNodes map[string]Node,
+	refreshLiveRunning liveRunningCountFn,
 ) (DeleteHandoffWireResult, error) {
 	wireID = strings.TrimSpace(wireID)
 	if !validOpaqueID(wireID, 128) {
@@ -565,7 +573,12 @@ func (e *handoffWireEngine) Delete(
 
 		now := e.now().UTC()
 		target := state.Wires[idx]
-		liveRunning := countLiveRunningOnEndpoint(raw, visibleNodes, target.Target)
+		liveRunning := 0
+		if refreshLiveRunning != nil {
+			if freshCount, freshErr := refreshLiveRunning(ctx, target.Target); freshErr == nil {
+				liveRunning = freshCount
+			}
+		}
 		cancelledPending, untouchedDownstream := cutWirePendingRuns(&target, liveRunning, now)
 
 		state.Wires = append(state.Wires[:idx], state.Wires[idx+1:]...)
@@ -759,12 +772,41 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 		}
 		now := e.now().UTC()
 		state.ActiveLineage = pruneExpiredActiveLineage(state.ActiveLineage, now, e.lineageTTL)
+		state.DispatchedMessages = pruneExpiredDispatchedMessages(state.DispatchedMessages, now, e.lineageTTL)
 
-		consumedChains := make(map[string]struct{})
+		consumedAccountChains := make(map[string]struct{})
+		consumedTenantChains := make(map[string]struct{})
+		consumedMessageIDs := make(map[string]struct{})
+		clearActiveNodeKeys := make(map[string]struct{})
 
 		for _, event := range validEvents {
 			sourceKey := event.Source.CanonicalNodeID()
 			lookupKeys := buildLineageLookupKeys(sourceKey, event.SourceAliases)
+
+			var (
+				verifiedMsgLineage *HandoffLineage
+				verifiedMsgChains  []string
+			)
+			if event.StrictMessageLineage {
+				if msgLin, msgChains, ok := resolveLineageFromDispatchedMessages(state.DispatchedMessages, event.SourceMessageIDs); ok {
+					verifiedMsgLineage = &msgLin
+					verifiedMsgChains = msgChains
+					for _, mid := range event.SourceMessageIDs {
+						if trimmed := strings.TrimSpace(mid); trimmed != "" {
+							consumedMessageIDs[trimmed] = struct{}{}
+						}
+					}
+					for _, cid := range msgChains {
+						consumedTenantChains[cid] = struct{}{}
+					}
+				} else {
+					// Observed non-handoff run (e.g. unrelated human conversation):
+					// never inherit stale ActiveLineage and clear any stale node keys.
+					for _, key := range lookupKeys {
+						clearActiveNodeKeys[key] = struct{}{}
+					}
+				}
+			}
 
 			for i := range state.Wires {
 				w := &state.Wires[i]
@@ -782,15 +824,48 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					continue
 				}
 
-				// Resolve incoming lineage from explicit wake metadata or persisted active lineage
-				// across both the canonical source key and its execution aliases.
-				lineage, matchedChainID := resolveIncomingLineage(event.Lineage, state.ActiveLineage, w.AccountID, sourceKey, lookupKeys)
-				if matchedChainID != "" {
-					consumedChains[w.AccountID+"\x00"+matchedChainID] = struct{}{}
-				} else if event.Lineage != nil && strings.TrimSpace(event.Lineage.ChainID) != "" {
-					// Also clear any matching ActiveLineage entry for this explicit chain
-					// so a later unrelated human run does not inherit stale alias lineage.
-					consumedChains[w.AccountID+"\x00"+strings.TrimSpace(event.Lineage.ChainID)] = struct{}{}
+				// Resolve incoming lineage:
+				// - explicit event.Lineage (direct API/test caller) takes priority;
+				// - StrictMessageLineage uses ONLY trusted sidecar DispatchedMessages
+				//   bound to the run's structured source_message_id(s) (never prose,
+				//   never stale ActiveLineage fallback);
+				// - otherwise fall back to ActiveLineage across source + aliases.
+				var lineage HandoffLineage
+				switch {
+				case event.Lineage != nil:
+					chainID := strings.TrimSpace(event.Lineage.ChainID)
+					if chainID == "" {
+						chainID = newRandomHexID("hchain")
+					}
+					lineage = HandoffLineage{
+						ChainID:        chainID,
+						HopCount:       max(0, event.Lineage.HopCount),
+						VisitedNodeIDs: append([]string(nil), event.Lineage.VisitedNodeIDs...),
+					}
+					consumedAccountChains[w.AccountID+"\x00"+chainID] = struct{}{}
+				case event.StrictMessageLineage:
+					if verifiedMsgLineage != nil {
+						lineage = HandoffLineage{
+							ChainID:        verifiedMsgLineage.ChainID,
+							HopCount:       verifiedMsgLineage.HopCount,
+							VisitedNodeIDs: append([]string(nil), verifiedMsgLineage.VisitedNodeIDs...),
+						}
+						for _, cid := range verifiedMsgChains {
+							consumedTenantChains[cid] = struct{}{}
+						}
+					} else {
+						lineage = HandoffLineage{
+							ChainID:        newRandomHexID("hchain"),
+							HopCount:       0,
+							VisitedNodeIDs: []string{sourceKey},
+						}
+					}
+				default:
+					var matchedChainID string
+					lineage, matchedChainID = resolveIncomingLineage(nil, state.ActiveLineage, w.AccountID, sourceKey, lookupKeys)
+					if matchedChainID != "" {
+						consumedAccountChains[w.AccountID+"\x00"+matchedChainID] = struct{}{}
+					}
 				}
 				visited := appendUnique(append([]string(nil), lineage.VisitedNodeIDs...), sourceKey)
 				incomingHop := max(0, lineage.HopCount)
@@ -878,10 +953,22 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			}
 		}
 
-		// Consume active lineage entries for chains captured by this settlement
-		// batch so sibling alias entries never leak onto future unrelated runs.
-		if len(consumedChains) > 0 {
-			state.ActiveLineage = consumeActiveLineageChains(state.ActiveLineage, consumedChains)
+		// Consume dispatched message bindings and active lineage entries for chains
+		// captured or cleared by this settlement batch so stale lineage never leaks
+		// onto future unrelated human conversation runs.
+		if len(consumedMessageIDs) > 0 {
+			before := len(state.DispatchedMessages)
+			state.DispatchedMessages = consumeDispatchedMessages(state.DispatchedMessages, consumedMessageIDs)
+			if len(state.DispatchedMessages) != before {
+				mutatedInPhase1 = true
+			}
+		}
+		if len(consumedAccountChains) > 0 || len(consumedTenantChains) > 0 || len(clearActiveNodeKeys) > 0 {
+			before := len(state.ActiveLineage)
+			state.ActiveLineage = consumeActiveLineage(state.ActiveLineage, consumedAccountChains, consumedTenantChains, clearActiveNodeKeys)
+			if len(state.ActiveLineage) != before {
+				mutatedInPhase1 = true
+			}
 		}
 
 		if mutatedInPhase1 {
@@ -1077,8 +1164,8 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				r.ReasonCode = ""
 				r.Message = SanitizeSingleLine(fmt.Sprintf("Dispatched handoff to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
 				r.DispatchedAt = &ts
-				state.ActiveLineage = recordDispatchedLineage(
-					state.ActiveLineage,
+				recordDispatchedLineage(
+					&state,
 					w.AccountID,
 					w.WireID,
 					w.Target,
@@ -1087,6 +1174,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					r.HopCount,
 					r.VisitedNodeIDs,
 					now,
+					e.lineageTTL,
 				)
 			}
 
@@ -1267,8 +1355,8 @@ func (e *handoffWireEngine) ApproveRun(
 			r.ReasonCode = "owner_approved"
 			r.Message = SanitizeSingleLine(fmt.Sprintf("Approved by owner and dispatched to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
 			r.DispatchedAt = &ts
-			state.ActiveLineage = recordDispatchedLineage(
-				state.ActiveLineage,
+			recordDispatchedLineage(
+				&state,
 				w.AccountID,
 				w.WireID,
 				w.Target,
@@ -1277,6 +1365,7 @@ func (e *handoffWireEngine) ApproveRun(
 				r.HopCount,
 				r.VisitedNodeIDs,
 				now,
+				e.lineageTTL,
 			)
 		}
 
@@ -1587,8 +1676,61 @@ func targetLineageKeys(target HandoffEndpoint, receipt HandoffDispatchReceipt) [
 	return keys
 }
 
+// ClearSettledNonSucceededLineage removes any DispatchedMessages and ActiveLineage
+// entries associated with a failed, cancelled, or superseded run so stale handoff
+// lineage never poisons a subsequent unrelated human conversation run.
+func (e *handoffWireEngine) ClearSettledNonSucceededLineage(
+	tenantID string,
+	sourceMessageIDs []string,
+	targetKeys []string,
+) error {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" || (len(sourceMessageIDs) == 0 && len(targetKeys) == 0) {
+		return nil
+	}
+	return e.store.withWireLock(tenantID, func() error {
+		state, err := e.store.readHandoffStateUnlocked(tenantID)
+		if err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		beforeActive := len(state.ActiveLineage)
+		beforeDispatched := len(state.DispatchedMessages)
+		state.ActiveLineage = pruneExpiredActiveLineage(state.ActiveLineage, now, e.lineageTTL)
+		state.DispatchedMessages = pruneExpiredDispatchedMessages(state.DispatchedMessages, now, e.lineageTTL)
+
+		msgSet := make(map[string]struct{}, len(sourceMessageIDs))
+		for _, id := range sourceMessageIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				msgSet[trimmed] = struct{}{}
+			}
+		}
+		tenantChains := make(map[string]struct{})
+		if len(msgSet) > 0 {
+			for _, entry := range state.DispatchedMessages {
+				if _, matched := msgSet[entry.MessageID]; matched && entry.ChainID != "" {
+					tenantChains[entry.ChainID] = struct{}{}
+				}
+			}
+			state.DispatchedMessages = consumeDispatchedMessages(state.DispatchedMessages, msgSet)
+		}
+		nodeKeySet := make(map[string]struct{}, len(targetKeys))
+		for _, key := range targetKeys {
+			if trimmed := strings.TrimSpace(key); trimmed != "" {
+				nodeKeySet[trimmed] = struct{}{}
+			}
+		}
+		state.ActiveLineage = consumeActiveLineage(state.ActiveLineage, nil, tenantChains, nodeKeySet)
+
+		if len(state.ActiveLineage) == beforeActive && len(state.DispatchedMessages) == beforeDispatched {
+			return nil
+		}
+		return e.store.writeHandoffStateUnlocked(tenantID, state)
+	})
+}
+
 func recordDispatchedLineage(
-	entries []persistedActiveLineage,
+	state *persistedHandoffWiresState,
 	accountID, wireID string,
 	target HandoffEndpoint,
 	receipt HandoffDispatchReceipt,
@@ -1596,14 +1738,21 @@ func recordDispatchedLineage(
 	hopCount int,
 	visitedNodeIDs []string,
 	now time.Time,
-) []persistedActiveLineage {
+	ttl time.Duration,
+) {
+	if state == nil {
+		return
+	}
+	state.ActiveLineage = pruneExpiredActiveLineage(state.ActiveLineage, now, ttl)
+	state.DispatchedMessages = pruneExpiredDispatchedMessages(state.DispatchedMessages, now, ttl)
+
 	targetKeys := targetLineageKeys(target, receipt)
 	propagatedVisited := append([]string(nil), visitedNodeIDs...)
 	for _, key := range targetKeys {
 		propagatedVisited = appendUnique(propagatedVisited, key)
 	}
 	for _, key := range targetKeys {
-		entries = upsertActiveLineage(entries, persistedActiveLineage{
+		state.ActiveLineage = upsertActiveLineage(state.ActiveLineage, persistedActiveLineage{
 			AccountID:      accountID,
 			NodeKey:        key,
 			ChainID:        chainID,
@@ -1613,7 +1762,67 @@ func recordDispatchedLineage(
 			UpdatedAt:      now,
 		})
 	}
-	return entries
+	if msgID := strings.TrimSpace(receipt.MessageID); msgID != "" {
+		state.DispatchedMessages = upsertDispatchedMessage(state.DispatchedMessages, persistedDispatchedMessage{
+			AccountID:      accountID,
+			MessageID:      msgID,
+			WireID:         wireID,
+			ChainID:        chainID,
+			HopCount:       hopCount,
+			VisitedNodeIDs: append([]string(nil), propagatedVisited...),
+			TargetRoomID:   strings.TrimSpace(receipt.TargetRoomID),
+			TargetAgentID:  strings.TrimSpace(receipt.TargetAgentID),
+			CreatedAt:      now,
+		})
+	}
+}
+
+func resolveLineageFromDispatchedMessages(
+	dispatched []persistedDispatchedMessage,
+	sourceMessageIDs []string,
+) (HandoffLineage, []string, bool) {
+	if len(dispatched) == 0 || len(sourceMessageIDs) == 0 {
+		return HandoffLineage{}, nil, false
+	}
+	msgSet := make(map[string]struct{}, len(sourceMessageIDs))
+	for _, id := range sourceMessageIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			msgSet[trimmed] = struct{}{}
+		}
+	}
+	if len(msgSet) == 0 {
+		return HandoffLineage{}, nil, false
+	}
+	var (
+		best          *persistedDispatchedMessage
+		matchedChains []string
+		allVisited    []string
+	)
+	for i := range dispatched {
+		entry := &dispatched[i]
+		if _, ok := msgSet[entry.MessageID]; !ok {
+			continue
+		}
+		if best == nil ||
+			entry.HopCount > best.HopCount ||
+			(entry.HopCount == best.HopCount && entry.CreatedAt.After(best.CreatedAt)) {
+			best = entry
+		}
+		if entry.ChainID != "" {
+			matchedChains = appendUnique(matchedChains, entry.ChainID)
+		}
+		for _, v := range entry.VisitedNodeIDs {
+			allVisited = appendUnique(allVisited, v)
+		}
+	}
+	if best == nil {
+		return HandoffLineage{}, nil, false
+	}
+	return HandoffLineage{
+		ChainID:        best.ChainID,
+		HopCount:       max(0, best.HopCount),
+		VisitedNodeIDs: allVisited,
+	}, matchedChains, true
 }
 
 func resolveIncomingLineage(
@@ -1681,6 +1890,19 @@ func pruneExpiredActiveLineage(entries []persistedActiveLineage, now time.Time, 
 	return out
 }
 
+func pruneExpiredDispatchedMessages(entries []persistedDispatchedMessage, now time.Time, ttl time.Duration) []persistedDispatchedMessage {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]persistedDispatchedMessage, 0, len(entries))
+	for _, entry := range entries {
+		if now.Sub(entry.CreatedAt) <= ttl {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 func upsertActiveLineage(entries []persistedActiveLineage, next persistedActiveLineage) []persistedActiveLineage {
 	for i := range entries {
 		if entries[i].AccountID == next.AccountID && entries[i].NodeKey == next.NodeKey {
@@ -1691,14 +1913,55 @@ func upsertActiveLineage(entries []persistedActiveLineage, next persistedActiveL
 	return append(entries, next)
 }
 
-func consumeActiveLineageChains(entries []persistedActiveLineage, consumedChains map[string]struct{}) []persistedActiveLineage {
+func upsertDispatchedMessage(entries []persistedDispatchedMessage, next persistedDispatchedMessage) []persistedDispatchedMessage {
+	for i := range entries {
+		if entries[i].MessageID == next.MessageID {
+			entries[i] = next
+			return entries
+		}
+	}
+	return append(entries, next)
+}
+
+func consumeDispatchedMessages(entries []persistedDispatchedMessage, consumedIDs map[string]struct{}) []persistedDispatchedMessage {
+	if len(entries) == 0 || len(consumedIDs) == 0 {
+		return entries
+	}
+	out := make([]persistedDispatchedMessage, 0, len(entries))
+	for _, entry := range entries {
+		if _, consumed := consumedIDs[entry.MessageID]; consumed {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func consumeActiveLineage(
+	entries []persistedActiveLineage,
+	consumedAccountChains map[string]struct{},
+	consumedTenantChains map[string]struct{},
+	clearNodeKeys map[string]struct{},
+) []persistedActiveLineage {
 	if len(entries) == 0 {
 		return nil
 	}
 	out := make([]persistedActiveLineage, 0, len(entries))
 	for _, entry := range entries {
-		if _, consumed := consumedChains[entry.AccountID+"\x00"+entry.ChainID]; consumed {
-			continue
+		if len(consumedAccountChains) > 0 {
+			if _, consumed := consumedAccountChains[entry.AccountID+"\x00"+entry.ChainID]; consumed {
+				continue
+			}
+		}
+		if len(consumedTenantChains) > 0 {
+			if _, consumed := consumedTenantChains[entry.ChainID]; consumed {
+				continue
+			}
+		}
+		if len(clearNodeKeys) > 0 {
+			if _, cleared := clearNodeKeys[entry.NodeKey]; cleared {
+				continue
+			}
 		}
 		out = append(out, entry)
 	}

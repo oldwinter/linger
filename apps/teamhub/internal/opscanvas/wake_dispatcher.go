@@ -64,7 +64,7 @@ type wakeTx interface {
 	LoadRoomMeta(ctx context.Context, tenantID, roomID string) (wakeRoomMeta, error)
 	IsParticipatingMember(ctx context.Context, tenantID, roomID, actorID string) (bool, error)
 	FindParticipatingRoomAgent(ctx context.Context, tenantID, roomID, directAgentID string) (string, error)
-	PublishAuthorizedAgentWake(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text string) error
+	PublishAuthorizedAgentWake(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text string) (string, error)
 	Invalidate(ctx context.Context, tenantID, resource string) error
 }
 
@@ -187,7 +187,7 @@ func (d *WakeDispatcher) dispatchTask(ctx context.Context, event WakeEvent, task
 					ErrWakeUnauthorized, authorID, meta.AgentActorID, taskID)
 			}
 			wakeBody := formatWakeMessage(event, fmt.Sprintf("Task #%d (%s)", meta.Number, SanitizeSingleLine(meta.Title, 80)))
-			if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, meta.AgentActorID, wakeBody); err != nil {
+			if _, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, meta.AgentActorID, wakeBody); err != nil {
 				return err
 			}
 		} else {
@@ -236,7 +236,7 @@ func (d *WakeDispatcher) dispatchAgent(ctx context.Context, event WakeEvent, age
 			return fmt.Errorf("%w: no authorized direct or shared room for agent %s", ErrWakeTargetUnavailable, agentActorID)
 		}
 
-		if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued agent work")); err != nil {
+		if _, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued agent work")); err != nil {
 			return err
 		}
 		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateAgents); err != nil {
@@ -285,7 +285,7 @@ func (d *WakeDispatcher) dispatchRoom(ctx context.Context, event WakeEvent, room
 			return fmt.Errorf("find participating agent in room %s: %w", roomID, err)
 		}
 		if agentActorID != "" {
-			if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued room handoff")); err != nil {
+			if _, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued room handoff")); err != nil {
 				return err
 			}
 		}
@@ -576,35 +576,35 @@ LIMIT 1`, tenantID, roomID).Scan(&agentActorID)
 
 // PublishAuthorizedAgentWake locks room membership before room mutation,
 // re-verifies that both authorActorID and agentActorID are current active,
-// participating members (and respects /btw ownership), and only then publishes
-// the hidden agent_runtime wake message.
+// participating members (and respects /btw ownership), publishes the hidden
+// agent_runtime wake message, and returns the persisted message ID.
 func (t *pgWakeTx) PublishAuthorizedAgentWake(
 	ctx context.Context,
 	tenantID, roomID, authorActorID, agentActorID, text string,
-) error {
+) (string, error) {
 	if tenantID == "" || roomID == "" || authorActorID == "" || agentActorID == "" {
-		return fmt.Errorf("%w: incomplete wake publication identity", ErrWakeUnauthorized)
+		return "", fmt.Errorf("%w: incomplete wake publication identity", ErrWakeUnauthorized)
 	}
 	meta, err := t.LoadRoomMeta(ctx, tenantID, roomID)
 	if err != nil {
-		return fmt.Errorf("load target room %s: %w", roomID, err)
+		return "", fmt.Errorf("load target room %s: %w", roomID, err)
 	}
 	if !meta.Found || meta.Archived {
-		return fmt.Errorf("%w: target room %s is unavailable or archived", ErrWakeUnauthorized, roomID)
+		return "", fmt.Errorf("%w: target room %s is unavailable or archived", ErrWakeUnauthorized, roomID)
 	}
 	if meta.SideChatKind == "btw" && meta.OwnerHumanID != authorActorID {
-		return fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorActorID, roomID)
+		return "", fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorActorID, roomID)
 	}
 
 	// Lock membership BEFORE room mutation, matching TeamHub's canonical lock
 	// order (agentroomhandoff/service.go) so concurrent removal serializes cleanly.
 	if err := roomcreation.LockMembership(ctx, t.queries, meta.MembershipRoomID); err != nil {
-		return fmt.Errorf("lock wake room membership %s: %w", meta.MembershipRoomID, err)
+		return "", fmt.Errorf("lock wake room membership %s: %w", meta.MembershipRoomID, err)
 	}
 	if activeRoomID, err := t.queries.LockActiveRoomForMutation(ctx, roomID); errors.Is(err, pgx.ErrNoRows) || (err == nil && activeRoomID != roomID) {
-		return fmt.Errorf("%w: room %s is no longer active", ErrWakeUnauthorized, roomID)
+		return "", fmt.Errorf("%w: room %s is no longer active", ErrWakeUnauthorized, roomID)
 	} else if err != nil {
-		return fmt.Errorf("lock wake room %s: %w", roomID, err)
+		return "", fmt.Errorf("lock wake room %s: %w", roomID, err)
 	}
 
 	author, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
@@ -612,13 +612,13 @@ func (t *pgWakeTx) PublishAuthorizedAgentWake(
 		ActorID: authorActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: human actor %s is not an active participating member of room %s", ErrWakeUnauthorized, authorActorID, roomID)
+		return "", fmt.Errorf("%w: human actor %s is not an active participating member of room %s", ErrWakeUnauthorized, authorActorID, roomID)
 	}
 	if err != nil {
-		return fmt.Errorf("verify wake author membership %s: %w", authorActorID, err)
+		return "", fmt.Errorf("verify wake author membership %s: %w", authorActorID, err)
 	}
 	if author.TenantID != tenantID || author.Kind != "human" {
-		return fmt.Errorf("%w: wake author %s tenant or kind mismatch", ErrWakeUnauthorized, authorActorID)
+		return "", fmt.Errorf("%w: wake author %s tenant or kind mismatch", ErrWakeUnauthorized, authorActorID)
 	}
 
 	agent, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
@@ -626,23 +626,23 @@ func (t *pgWakeTx) PublishAuthorizedAgentWake(
 		ActorID: agentActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: agent actor %s is not an active participating member of room %s", ErrWakeUnauthorized, agentActorID, roomID)
+		return "", fmt.Errorf("%w: agent actor %s is not an active participating member of room %s", ErrWakeUnauthorized, agentActorID, roomID)
 	}
 	if err != nil {
-		return fmt.Errorf("verify wake agent membership %s: %w", agentActorID, err)
+		return "", fmt.Errorf("verify wake agent membership %s: %w", agentActorID, err)
 	}
 	if agent.TenantID != tenantID || agent.Kind != "agent" {
-		return fmt.Errorf("%w: wake agent %s tenant or kind mismatch", ErrWakeUnauthorized, agentActorID)
+		return "", fmt.Errorf("%w: wake agent %s tenant or kind mismatch", ErrWakeUnauthorized, agentActorID)
 	}
 
 	var bothParticipating bool
 	if err := t.tx.QueryRow(ctx, `
 SELECT (room_actor_participating($1, $2) AND room_actor_participating($1, $3))::boolean`,
 		roomID, authorActorID, agentActorID).Scan(&bothParticipating); err != nil {
-		return fmt.Errorf("verify room_actor_participating on room %s: %w", roomID, err)
+		return "", fmt.Errorf("verify room_actor_participating on room %s: %w", roomID, err)
 	}
 	if !bothParticipating {
-		return fmt.Errorf("%w: human or agent is no longer participating in room %s", ErrWakeUnauthorized, roomID)
+		return "", fmt.Errorf("%w: human or agent is no longer participating in room %s", ErrWakeUnauthorized, roomID)
 	}
 
 	persisted, err := messagecreation.CardHandoff(ctx, t.queries, messagecreation.Draft{
@@ -652,12 +652,12 @@ SELECT (room_actor_participating($1, $2) AND room_actor_participating($1, $3))::
 		DeliveryMode: "queue",
 	}, agent, text)
 	if err != nil {
-		return fmt.Errorf("persist queue-after wake message: %w", err)
+		return "", fmt.Errorf("persist queue-after wake message: %w", err)
 	}
 	if _, err := messagecreation.Publish(ctx, t.queries, persisted); err != nil {
-		return fmt.Errorf("publish queue-after wake message: %w", err)
+		return "", fmt.Errorf("publish queue-after wake message: %w", err)
 	}
-	return nil
+	return persisted.Message.ID, nil
 }
 
 func (t *pgWakeTx) Invalidate(ctx context.Context, tenantID, resource string) error {

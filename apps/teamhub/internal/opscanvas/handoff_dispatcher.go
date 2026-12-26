@@ -3,23 +3,18 @@ package opscanvas
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
-)
-
-const (
-	handoffHeaderPrefix   = "[Ops Canvas handoff "
-	maxHeaderVisitedNodes = 16
 )
 
 // DispatchHandoff delivers an authorized live handoff wire prompt to its target
 // Room or Agent, reusing WakeDispatcher's live active_room_members,
 // room_actor_participating, /btw ownership, and membership-before-room lock
 // guarantees so revoked members can never hijack delayed handoff delivery.
-// It returns the concrete room and agent actors that received the wake so the
-// handoff engine can bind lineage across cross-kind room/agent execution aliases.
+// It returns the persisted MessageID alongside the concrete target room and
+// agent actors so lineage tracking relies on trusted sidecar messageId bindings
+// rather than parsing untrusted message prose.
 func (d *WakeDispatcher) DispatchHandoff(ctx context.Context, event HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 	if d == nil {
 		return HandoffDispatchReceipt{}, fmt.Errorf("%w: wake dispatcher is nil", ErrUnavailable)
@@ -81,14 +76,16 @@ func (d *WakeDispatcher) dispatchHandoffToRoom(
 			return fmt.Errorf("%w: room %s has no active participating agent for handoff", ErrWakeTargetUnavailable, roomID)
 		}
 
-		body := formatHandoffMessage(event, []string{RoomNodeID(roomID), AgentNodeID(agentActorID)})
-		if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body); err != nil {
+		body := formatHandoffMessage(event)
+		messageID, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body)
+		if err != nil {
 			return err
 		}
 		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateOpsCanvas); err != nil {
 			return fmt.Errorf("invalidate ops canvas on room handoff: %w", err)
 		}
 		receipt = HandoffDispatchReceipt{
+			MessageID:     messageID,
 			TargetRoomID:  roomID,
 			TargetAgentID: agentActorID,
 		}
@@ -120,8 +117,9 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 			return fmt.Errorf("%w: actor %s has no authorized room with agent %s", ErrWakeUnauthorized, authorID, agentActorID)
 		}
 
-		body := formatHandoffMessage(event, []string{RoomNodeID(roomID), AgentNodeID(agentActorID)})
-		if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body); err != nil {
+		body := formatHandoffMessage(event)
+		messageID, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body)
+		if err != nil {
 			return err
 		}
 		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateAgents); err != nil {
@@ -131,6 +129,7 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 			return fmt.Errorf("invalidate ops canvas on agent handoff: %w", err)
 		}
 		receipt = HandoffDispatchReceipt{
+			MessageID:     messageID,
 			TargetRoomID:  roomID,
 			TargetAgentID: agentActorID,
 		}
@@ -139,94 +138,16 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 	return receipt, err
 }
 
-func formatHandoffMessage(event HandoffDispatchEvent, resolvedAliases []string) string {
+func formatHandoffMessage(event HandoffDispatchEvent) string {
 	prompt := SanitizeMultiline(event.Prompt, MaxHandoffPromptRunes)
-	visited := make([]string, 0, len(event.VisitedNodeIDs)+len(resolvedAliases)+2)
-	appendVisited := func(raw string) {
-		sv := SanitizeSingleLine(raw, MaxNodeIDLength)
-		if sv == "" || strings.ContainsAny(sv, " ,[]") || len(visited) >= maxHeaderVisitedNodes {
-			return
-		}
-		visited = appendUnique(visited, sv)
-	}
-	for _, nodeID := range event.VisitedNodeIDs {
-		appendVisited(nodeID)
-	}
-	appendVisited(event.Source.CanonicalNodeID())
-	appendVisited(event.Target.CanonicalNodeID())
-	for _, alias := range resolvedAliases {
-		appendVisited(alias)
-	}
 	return fmt.Sprintf(
-		" %swire=%s chain=%s hop=%d/%d trigger=%s source=%s visited=%s] %s",
-		handoffHeaderPrefix,
+		" [Ops Canvas handoff wire=%s chain=%s hop=%d/%d trigger=%s source=%s] %s",
 		SanitizeSingleLine(event.WireID, 64),
 		SanitizeSingleLine(event.ChainID, 64),
 		event.HopCount,
 		clampHandoffHops(event.MaxHops),
 		event.Trigger,
 		SanitizeSingleLine(event.Source.CanonicalNodeID(), MaxNodeIDLength),
-		strings.Join(visited, ","),
 		prompt,
 	)
-}
-
-// parseHandoffLineageFromMessage extracts durable handoff lineage metadata from
-// an agent_runtime wake message formatted by formatHandoffMessage.
-func parseHandoffLineageFromMessage(body string) (*HandoffLineage, bool) {
-	start := strings.Index(body, handoffHeaderPrefix)
-	if start < 0 {
-		return nil, false
-	}
-	rest := body[start+len(handoffHeaderPrefix):]
-	end := strings.IndexByte(rest, ']')
-	if end <= 0 {
-		return nil, false
-	}
-	header := rest[:end]
-	var (
-		chainID string
-		hop     int
-		source  string
-		visited []string
-	)
-	for _, token := range strings.Fields(header) {
-		k, v, ok := strings.Cut(token, "=")
-		if !ok || v == "" {
-			continue
-		}
-		switch k {
-		case "chain":
-			if validOpaqueID(v, 128) {
-				chainID = v
-			}
-		case "hop":
-			hopPart, _, _ := strings.Cut(v, "/")
-			if parsed, err := strconv.Atoi(hopPart); err == nil && parsed > 0 {
-				hop = parsed
-			}
-		case "source":
-			if validOpaqueID(v, MaxNodeIDLength) {
-				source = v
-			}
-		case "visited":
-			for _, item := range strings.Split(v, ",") {
-				item = strings.TrimSpace(item)
-				if item != "" && validOpaqueID(item, MaxNodeIDLength) && len(visited) < maxHeaderVisitedNodes {
-					visited = appendUnique(visited, item)
-				}
-			}
-		}
-	}
-	if chainID == "" || hop <= 0 {
-		return nil, false
-	}
-	if source != "" {
-		visited = appendUnique(visited, source)
-	}
-	return &HandoffLineage{
-		ChainID:        chainID,
-		HopCount:       hop,
-		VisitedNodeIDs: visited,
-	}, true
 }
