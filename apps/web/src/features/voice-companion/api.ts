@@ -77,6 +77,7 @@ export interface VoiceCompanionClient {
   getChapterAudioUrl(briefingId: string, chapterIndex: number): string;
   transcribeAudio(
     input: AudioTranscribeRequest,
+    signal?: AbortSignal,
   ): Promise<AudioTranscribeResponse>;
   speakDjDrop(input: DjSpeakRequest): Promise<DjSpeakResponse>;
   getMeetingCoachState(
@@ -237,10 +238,11 @@ export function createVoiceCompanionClient(
       }),
     getChapterAudioUrl: (briefingId, chapterIndex) =>
       `${baseUrl}/briefings/${encodeURIComponent(briefingId)}/chapters/${chapterIndex}/audio`,
-    transcribeAudio: (input) =>
+    transcribeAudio: (input, signal) =>
       requestJson<AudioTranscribeResponse>("/audio/transcribe", {
         method: "POST",
         body: input,
+        signal,
       }),
     speakDjDrop: (input) =>
       requestJson<DjSpeakResponse>("/dj/speak", {
