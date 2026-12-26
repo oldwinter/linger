@@ -506,17 +506,23 @@ jobs:
           echo "OK: APK zipalign -c -P 16 4 passed"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
           cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
-          echo "==> Building signed infer_pack_base_arm64 Split APK..."
+          echo "==> Building signed infer_pack_base_arm64 and infer_pack_hexagon_arm64 Split APKs..."
           bash ../scripts/build-android-infer-pack.sh \
+            --pack all \
             --variant release \
             --abi arm64-v8a \
             --base-apk "$apk" \
             --out-dir "$RELEASE_OUT/infer-pack" \
-            --apk-filename "LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
+            --apk-filename "LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk" \
+            --hexagon-apk-filename "LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk"
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 \
             "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
             "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 \
+            "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
+            "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk"
           ls -lh "$RELEASE_OUT/assets" "$RELEASE_OUT/infer-pack"
       - name: Remove temporary Android signing files
         if: always()
@@ -944,6 +950,8 @@ jobs:
             gh release upload "$packs_tag" --repo "$RELEASE_REPO" --clobber \
               "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk" \
               "infer-pack/infer-pack-base-manifest-arm64-v8a.json" \
+              "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk" \
+              "infer-pack/infer-pack-hexagon-manifest-arm64-v8a.json" \
               "infer-pack/SHA256SUMS.txt"
           else
             gh release create "$packs_tag" \
@@ -951,9 +959,11 @@ jobs:
               --prerelease \
               --latest=false \
               --title "LingerX ${RELEASE_VERSION} Companion Packs" \
-              --notes "Signed Android infer_pack_base_arm64 Split APK companion assets for ${RELEASE_TAG}." \
+              --notes "Signed Android infer_pack_base_arm64 and infer_pack_hexagon_arm64 Split APK companion assets for ${RELEASE_TAG}." \
               "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk" \
               "infer-pack/infer-pack-base-manifest-arm64-v8a.json" \
+              "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk" \
+              "infer-pack/infer-pack-hexagon-manifest-arm64-v8a.json" \
               "infer-pack/SHA256SUMS.txt"
           fi
       - name: Clean up infer-pack staging artifacts

@@ -26,16 +26,16 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Generic signed Split APK delivery manager for on-demand Android native runtime packs.
  *
- * Currently delivers:
+ * Delivers:
  * - [NativePackSpec.INFER_PACK_BASE_ARM64] (`split="infer_pack_base_arm64"`, API 29+,
  *   `liblinger_infer.so` + `liblinger_infer_jni.so`)
+ * - [NativePackSpec.INFER_PACK_HEXAGON_ARM64] (`split="infer_pack_hexagon_arm64"`, API 29+,
+ *   Snapdragon-only `libggml-hexagon.so` + signature-bound `assets/htp/libggml-htp-*.so` skels)
  *
- * Reserves clean extension slot for:
- * - [NativePackSpec.INFER_PACK_HEXAGON_ARM64] (`split="infer_pack_hexagon_arm64"`, Phase 2)
- *
- * Uses Android `PackageInstaller` `MODE_INHERIT_EXISTING` so native libraries undergo full
- * SHA-256 + signing-certificate verification and are installed under `u:object_r:apk_data_file:s0`
- * for standard `System.loadLibrary()` loading with zero W^X `filesDir` execution.
+ * Uses Android `PackageInstaller` `MODE_INHERIT_EXISTING` so native libraries and HTP skel assets
+ * undergo full SHA-256 + signing-certificate verification and are installed under
+ * `u:object_r:apk_data_file:s0` for standard `System.loadLibrary()` / `dlopen()` loading with
+ * zero W^X `filesDir` execution.
  */
 class NativePackManager(
     private val appContext: Context,
@@ -94,6 +94,36 @@ class NativePackManager(
             return baseDir
         }
         return null
+    }
+
+    /**
+     * Resolves the installed Split APK file on disk for [spec] when installed via Android Split APK
+     * and verified against the host app's signing certificate and versionCode; returns null otherwise.
+     */
+    fun resolveVerifiedInstalledSplitApkFile(spec: NativePackSpec): File? {
+        if (sdkIntProvider() < spec.minAndroidApi) return null
+        val appInfo = appContext.applicationInfo
+        val splitNames = appInfo.splitNames ?: return null
+        val splitDirs = appInfo.splitSourceDirs ?: return null
+        val idx = splitNames.indexOf(spec.splitName)
+        if (idx < 0 || idx >= splitDirs.size) return null
+        val apkFile = File(splitDirs[idx])
+        if (!apkFile.isFile || apkFile.length() <= 0L) return null
+        return runCatching {
+            val hostIdentity = requireInstalledHostIdentity()
+            val archive = ApkInstaller.archiveInfo(appContext.packageManager, apkFile.absolutePath)
+            val archiveVersionCode = archive?.let { packageVersionCode(it) } ?: -1L
+            val archiveCerts = ApkInstaller.signingDigests(archive)
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = archive?.packageName,
+                archiveVersionCode = archiveVersionCode,
+                archiveCertDigests = archiveCerts,
+                expectedPackageName = appContext.packageName,
+                expectedVersionCode = hostIdentity.versionCode,
+                installedCertDigests = hostIdentity.signingCertDigests,
+            )
+            apkFile
+        }.getOrNull()
     }
 
     fun refreshStatus(packId: NativePackId) {

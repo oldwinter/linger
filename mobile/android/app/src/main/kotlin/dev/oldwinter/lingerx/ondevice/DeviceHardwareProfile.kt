@@ -27,7 +27,7 @@ import java.io.FileOutputStream
 import java.util.Locale
 
 /**
- * Parsed native hardware probe returned by `LingerInferNative.probeHardware(blacklistPath)`.
+ * Parsed native hardware probe returned by `LingerInferNative.probeHardware` / `probeHardwareV3`.
  */
 data class NativeHardwareProbeInfo(
     val cpuIsa: String = "",
@@ -35,6 +35,16 @@ data class NativeHardwareProbeInfo(
     val vulkanAvailable: Boolean = false,
     val vulkanBlacklisted: Boolean = false,
     val recommendedCpuThreads: Int = 0,
+    val activeBackend: String = "",
+    // ABI v3 (v0.3.0) Snapdragon Hexagon HTP telemetry
+    val htpAvailable: Boolean = false,
+    val htpSafeModeTripped: Boolean = false,
+    val htpArchDetected: String = "",
+    val htpSocName: String = "",
+    val htpVtcmMb: Int = 0,
+    val htpHvxCount: Int = 0,
+    val htpDma64Supported: Boolean = false,
+    val htpMultiSessionSupported: Boolean = false,
 )
 
 @Serializable
@@ -168,6 +178,7 @@ object DeviceHardwareInspector {
         context: Context,
         nativeBridge: LingerInferNativeBridge? = null,
         blacklistSentinelPath: String? = null,
+        htpRuntimeDir: String? = null,
     ): DeviceHardwareProfile {
         val appCtx = context.applicationContext
         val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -196,7 +207,9 @@ object DeviceHardwareInspector {
         val nativeProbe = if (nativeBridge != null && Build.VERSION.SDK_INT >= LingerInferNative.MIN_ANDROID_API) {
             runCatching {
                 if (nativeBridge.ensureAvailable().loaded) {
-                    parseNativeHardwareProbe(nativeBridge.probeHardware(blacklistSentinelPath))
+                    parseNativeHardwareProbe(
+                        nativeBridge.probeHardwareV3(blacklistSentinelPath, htpRuntimeDir),
+                    )
                 } else {
                     null
                 }
@@ -298,11 +311,7 @@ object DeviceHardwareInspector {
             )
 
         val hexagonHtp = detectHexagonHtpGeneration(combined)
-        val isQualcomm = hexagonHtp.isNotEmpty() ||
-            combined.contains("qcom") ||
-            combined.contains("qualcomm") ||
-            combined.contains("snapdragon") ||
-            Regex("\\bsm[0-9]{4}\\b").containsMatchIn(combined)
+        val isQualcomm = isQualcommSoc(socModel, hardware, deviceModel)
         val isSnapdragonFlagship = isQualcomm && (
             hexagonHtp.isNotEmpty() ||
                 Regex("\\bsm8[5-9][0-9]{2}\\b").containsMatchIn(combined) ||
@@ -333,6 +342,9 @@ object DeviceHardwareInspector {
             isFlagshipSoc = isDimensityFlagship || isSnapdragonFlagship,
         )
 
+        val nativeHtpArch = nativeProbe?.htpArchDetected?.trim().orEmpty()
+        val effectiveHexagonHtp = nativeHtpArch.ifBlank { hexagonHtp }
+
         return DeviceHardwareProfile(
             totalRamBytes = totalRamBytes.coerceAtLeast(0L),
             availableRamBytes = availableRamBytes.coerceAtLeast(0L),
@@ -349,7 +361,7 @@ object DeviceHardwareInspector {
             thermalStatus = thermalStatus,
             isQualcomm = isQualcomm,
             isSnapdragonFlagship = isSnapdragonFlagship,
-            hexagonHtpGeneration = hexagonHtp,
+            hexagonHtpGeneration = effectiveHexagonHtp,
             dimensityTier = dimensityTier,
             cpuIsaFeatures = orderedIsa,
             hasSme2 = "sme2" in isaSet,
@@ -366,6 +378,14 @@ object DeviceHardwareInspector {
             optimalCpuThreads = recommendedThreads,
             androidApiLevel = androidApiLevel,
             supportsFastGgmlEngine = androidApiLevel >= LingerInferNative.MIN_ANDROID_API,
+            htpAvailable = nativeProbe?.htpAvailable == true,
+            htpSafeModeTripped = nativeProbe?.htpSafeModeTripped == true,
+            htpArchDetected = nativeHtpArch,
+            htpSocName = nativeProbe?.htpSocName?.trim().orEmpty(),
+            htpVtcmMb = (nativeProbe?.htpVtcmMb ?: 0).coerceAtLeast(0),
+            htpHvxCount = (nativeProbe?.htpHvxCount ?: 0).coerceAtLeast(0),
+            htpDma64Supported = nativeProbe?.htpDma64Supported == true,
+            htpMultiSessionSupported = nativeProbe?.htpMultiSessionSupported == true,
         )
     }
 
@@ -414,7 +434,36 @@ object DeviceHardwareInspector {
             vulkanAvailable = readFlag("vulkan_available"),
             vulkanBlacklisted = readFlag("vulkan_blacklisted"),
             recommendedCpuThreads = obj["recommended_cpu_threads"]?.jsonPrimitive?.intOrNull ?: 0,
+            activeBackend = obj["active_backend"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htpAvailable = readFlag("htp_available"),
+            htpSafeModeTripped = readFlag("htp_safe_mode_tripped"),
+            htpArchDetected = obj["htp_arch_detected"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htpSocName = obj["htp_soc_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htpVtcmMb = (obj["htp_vtcm_mb"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
+            htpHvxCount = (obj["htp_hvx_count"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
+            htpDma64Supported = readFlag("htp_dma64_supported"),
+            htpMultiSessionSupported = readFlag("htp_multi_session_supported"),
         )
+    }
+
+    internal fun isQualcommSoc(socModel: String, hardware: String, deviceModel: String = ""): Boolean {
+        val combined = "$socModel $hardware $deviceModel".lowercase(Locale.US)
+        return detectHexagonHtpGeneration(combined).isNotEmpty() ||
+            combined.contains("qcom") ||
+            combined.contains("qualcomm") ||
+            combined.contains("snapdragon") ||
+            Regex("\\bsm[0-9]{4}\\b").containsMatchIn(combined)
+    }
+
+    fun isCurrentDeviceQualcomm(): Boolean {
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { Build.SOC_MODEL.orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+        val hardware = listOf(Build.HARDWARE.orEmpty(), Build.BOARD.orEmpty()).joinToString(" ")
+        val deviceModel = listOf(Build.MANUFACTURER.orEmpty(), Build.MODEL.orEmpty()).joinToString(" ")
+        return isQualcommSoc(socModel, hardware, deviceModel)
     }
 
     internal fun detectHexagonHtpGeneration(combinedLower: String): String = when {
