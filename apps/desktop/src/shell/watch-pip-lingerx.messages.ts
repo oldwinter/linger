@@ -28,6 +28,12 @@ export const watchPipMessages = defineMessages("watchPip", {
   flightModeTitle: "Flight Mode is on",
   flightModeBody: "External browsing is paused while Flight Mode is active.",
   sessionFallbackLabel: "Browser",
+  cuaFallbackLabel: "Desktop App",
+  cuaSourceBadge: "Desktop",
+  cuaInputYieldNotice: "Paused briefly for input…",
+  cuaWatchdogTitle: "Preview delayed",
+  cuaWatchdogBody:
+    "Screen preview timed out. Click Take Over or Open in LingerX to inspect directly.",
   menuAutoShow: "Auto-show when assistant browses",
   menuAlwaysOnTop: "Keep above other apps",
   menuHideInFullscreen: "Hide while another app is full-screen",

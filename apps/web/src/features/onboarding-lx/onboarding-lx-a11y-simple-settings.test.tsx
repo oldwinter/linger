@@ -21,6 +21,7 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { OnboardingLxProvider, useOnboardingLx } from "./context";
+import { StarterCards } from "./starter-cards";
 
 afterEach(() => {
   cleanup();
@@ -76,6 +77,14 @@ function ModalTriggerButton() {
 }
 
 describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and direct Chat loading i18n (#1294)", () => {
+  it("does not add aria-pressed to inline starter cards", () => {
+    render(<StarterCards variant="inline" onFillPrompt={vi.fn()} />);
+
+    expect(
+      screen.getByTestId("onboarding-lx-starter-organize"),
+    ).not.toHaveAttribute("aria-pressed");
+  });
+
   it("isolates background with aria-hidden/inert, moves focus into OnboardingLxModal, traps Tab, and restores focus on close", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({

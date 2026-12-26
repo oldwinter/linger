@@ -175,30 +175,34 @@ func (h *modelStorageHandler) existingRelocator() *DirRelocator {
 	return h.relocator
 }
 
-func (h *modelStorageHandler) getRelocator() *DirRelocator {
+func (h *modelStorageHandler) planRelocation(picked string) (*DirRelocator, string, error) {
+	// Only the tool's <base>/models tree follows a base_directory switch.
+	// An independent backend may also publish a host directory.
+	lib := h.opts.Library
+	base, reported := lib.BaseDir(), lib.ModelsDir()
+	source := filepath.Join(base, "models")
+	if !filepath.IsAbs(base) || !filepath.IsAbs(reported) || !pathsEqual(canonicalizePath(source), canonicalizePath(reported)) {
+		return nil, "", fmt.Errorf("%w: no matching managed models folder", ErrRelocationInvalidPath)
+	}
+	target, _, err := resolveRelocationTarget(source, picked)
+	if err != nil {
+		return nil, "", err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.relocator != nil {
-		return h.relocator
-	}
-	source := ""
-	if h.opts.Library != nil {
-		source = h.opts.Library.ModelsDir()
-	}
-	r := NewDirRelocator(source, func() (bool, string) {
-		if h.opts.Library == nil {
-			return true, "local model library is unavailable"
+		if !pathsEqual(h.relocator.currentSourceDir(), source) {
+			return nil, "", fmt.Errorf("%w: managed models folder changed", ErrRelocationInvalidPath)
 		}
-		return h.opts.Library.BusyForStorageChange()
-	}, func(ctx context.Context, newDir string) error {
-		return h.persistRelocation(ctx, newDir)
-	})
+		return h.relocator, target, nil
+	}
+	r := NewDirRelocator(source, lib.BusyForStorageChange, h.persistRelocation)
 	r.OnSwitched = func(ctx context.Context, newDir string) {
 		h.applyBaseDir(ctx, filepath.Dir(newDir))
 		r.SetSourceDir(newDir)
 	}
 	h.relocator = r
-	return r
+	return r, target, nil
 }
 
 // resolveRelocationTarget maps a user-picked folder to the final models
@@ -453,12 +457,12 @@ func (h *modelStorageHandler) handlePreflight(w http.ResponseWriter, r *http.Req
 		writeModelStorageError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable.")
 		return
 	}
-	finalDir, _, err := resolveRelocationTarget(lib.ModelsDir(), req.TargetDir)
+	relocator, finalDir, err := h.planRelocation(req.TargetDir)
 	if err != nil {
 		writeRelocationError(w, err)
 		return
 	}
-	preflight, err := h.getRelocator().Preflight(r.Context(), finalDir)
+	preflight, err := relocator.Preflight(r.Context(), finalDir)
 	if err != nil {
 		writeRelocationError(w, err)
 		return
@@ -476,12 +480,12 @@ func (h *modelStorageHandler) handleRelocate(w http.ResponseWriter, r *http.Requ
 		writeModelStorageError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable.")
 		return
 	}
-	finalDir, _, err := resolveRelocationTarget(lib.ModelsDir(), req.TargetDir)
+	relocator, finalDir, err := h.planRelocation(req.TargetDir)
 	if err != nil {
 		writeRelocationError(w, err)
 		return
 	}
-	status, err := h.getRelocator().Start(r.Context(), finalDir)
+	status, err := relocator.Start(r.Context(), finalDir)
 	if err != nil {
 		writeRelocationError(w, err)
 		return

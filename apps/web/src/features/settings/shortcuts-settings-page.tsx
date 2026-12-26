@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { towerShortcut } from "@/features/agent-tower-lingerx/shortcut.messages";
 import { useSendShortcutMode } from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -71,6 +72,7 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
+  "Toggle Agent Tower": towerShortcut.toggle,
   "Open Settings": m.actionOpenSettings,
   "Toggle sidebar": m.actionToggleSidebar,
   "Go back or forward": m.actionNavigateHistory,

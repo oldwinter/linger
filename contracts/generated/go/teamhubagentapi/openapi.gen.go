@@ -4853,6 +4853,27 @@ func (e LookAroundSuggestionStatus) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryStatus.
+const (
+	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
+	MeetingSummaryStatusReady       MeetingSummaryStatus = "ready"
+	MeetingSummaryStatusUnavailable MeetingSummaryStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryStatus enum.
+func (e MeetingSummaryStatus) Valid() bool {
+	switch e {
+	case MeetingSummaryStatusPending:
+		return true
+	case MeetingSummaryStatusReady:
+		return true
+	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MemoryForgetScope.
 const (
 	MemoryForgetScopeAgent     MemoryForgetScope = "agent"
@@ -8555,6 +8576,34 @@ type AgentMcpServerScope string
 
 // AgentMcpTransport Transport protocol for an external Agent MCP server.
 type AgentMcpTransport string
+
+// AgentMeetingListRequest defines model for AgentMeetingListRequest.
+type AgentMeetingListRequest struct {
+	Cursor *string `json:"cursor,omitempty"`
+	Limit  *int    `json:"limit,omitempty"`
+}
+
+// AgentMeetingListResponse defines model for AgentMeetingListResponse.
+type AgentMeetingListResponse struct {
+	Items      []AgentMeetingSummary `json:"items"`
+	NextCursor *string               `json:"next_cursor,omitempty"`
+}
+
+// AgentMeetingRegenerateRequest defines model for AgentMeetingRegenerateRequest.
+type AgentMeetingRegenerateRequest struct {
+	CaptureId string `json:"capture_id"`
+}
+
+// AgentMeetingSummary defines model for AgentMeetingSummary.
+type AgentMeetingSummary struct {
+	CanRegenerate bool                 `json:"can_regenerate"`
+	CaptureId     string               `json:"capture_id"`
+	Date          *openapi_types.Date  `json:"date,omitempty"`
+	StartedAt     time.Time            `json:"started_at"`
+	SummaryReady  bool                 `json:"summary_ready"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	Title         string               `json:"title"`
+}
 
 // AgentMessageCommitMultipart defines model for AgentMessageCommitMultipart.
 type AgentMessageCommitMultipart struct {
@@ -13382,6 +13431,15 @@ type MeetingNotesSegment struct {
 	Type    string `json:"type"`
 }
 
+// MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
+type MeetingSummaryRegenerateResult struct {
+	CaptureId     string               `json:"capture_id"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+}
+
+// MeetingSummaryStatus defines model for MeetingSummaryStatus.
+type MeetingSummaryStatus string
+
 // MemoryForgetScope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
 type MemoryForgetScope string
 
@@ -15233,6 +15291,12 @@ type UpdateAgentCliLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdate
 
 // CreateAgentCliLookAroundSuggestionJSONRequestBody defines body for CreateAgentCliLookAroundSuggestion for application/json ContentType.
 type CreateAgentCliLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggestionCreateRequest
+
+// ListAgentMeetingsJSONRequestBody defines body for ListAgentMeetings for application/json ContentType.
+type ListAgentMeetingsJSONRequestBody = AgentMeetingListRequest
+
+// RegenerateAgentMeetingSummaryJSONRequestBody defines body for RegenerateAgentMeetingSummary for application/json ContentType.
+type RegenerateAgentMeetingSummaryJSONRequestBody = AgentMeetingRegenerateRequest
 
 // ForgetAgentMemoryJSONRequestBody defines body for ForgetAgentMemory for application/json ContentType.
 type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest

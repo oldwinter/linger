@@ -93,6 +93,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘.", other: "Ctrl ." },
       },
       {
+        action: "Toggle Agent Tower",
+        keys: { mac: "⌘⇧O", other: "Ctrl Shift O" },
+      },
+      {
         action: "Open Settings",
         keys: { mac: "⌘,", other: "Ctrl ," },
       },

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -489,11 +490,12 @@ type normalizedPresentationEvent struct {
 }
 
 type workingStatusEvent struct {
-	Type       string  `json:"type"`
-	Status     string  `json:"status"`
-	Stage      *string `json:"stage,omitempty"`
-	QueueAhead *int32  `json:"queue_ahead,omitempty"`
-	Title      *string `json:"title,omitempty"`
+	Type       string     `json:"type"`
+	Status     string     `json:"status"`
+	Stage      *string    `json:"stage,omitempty"`
+	QueueAhead *int32     `json:"queue_ahead,omitempty"`
+	Title      *string    `json:"title,omitempty"`
+	GoalState  *GoalState `json:"goal_state,omitempty"`
 }
 
 type stoppedStatusEvent struct {
@@ -502,6 +504,7 @@ type stoppedStatusEvent struct {
 	Status              string                `json:"status"`
 	Outcome             string                `json:"outcome"`
 	Failure             *PublicRuntimeFailure `json:"failure,omitempty"`
+	GoalState           *GoalState            `json:"goal_state,omitempty"`
 }
 
 type planUpdatedEvent struct {
@@ -626,6 +629,13 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 			event.QueueAhead != nil && (event.Status != "queued" || *event.QueueAhead < 0) ||
 			event.Title != nil && ((event.Status != "thinking" && event.Status != "queued") || strings.TrimSpace(*event.Title) == "" || len([]rune(*event.Title)) > 50000) {
 			return normalizedPresentationEvent{}, ErrInvalid
+		}
+		if event.GoalState != nil {
+			normalizedGoal, err := NormalizeGoalState(event.GoalState)
+			if err != nil {
+				return normalizedPresentationEvent{}, ErrInvalid
+			}
+			event.GoalState = normalizedGoal
 		}
 		return normalizedEvent(event.Type, event)
 	case "plan.updated":
@@ -1012,6 +1022,18 @@ func appendStoppedEvent(ctx context.Context, queries *store.Queries, log *runSta
 		return err
 	}
 	event := stoppedStatusEvent{Type: "status.changed", Status: "stopped", Outcome: outcome, Failure: failure, UnconfirmedInputIDs: unconfirmed}
+	if priorPayload, goalErr := queries.GetLatestAgentRuntimeGoalStateEventForRun(ctx, log.run.RunID); goalErr == nil {
+		var envelope struct {
+			GoalState *GoalState `json:"goal_state"`
+		}
+		if json.Unmarshal(priorPayload, &envelope) == nil && envelope.GoalState != nil {
+			if normalized, normErr := NormalizeGoalState(envelope.GoalState); normErr == nil {
+				event.GoalState = ResolveTerminalGoalState(normalized, intent, time.Now().UTC())
+			}
+		}
+	} else if !isNoRows(goalErr) {
+		return goalErr
+	}
 	if log.taskRun() {
 		event.UnconfirmedInputIDs = nil
 	}

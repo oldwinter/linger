@@ -1,0 +1,30 @@
+optimize:
+  post:
+    tags: [Local Computers]
+    operationId: optimizePrompt
+    summary: Refine an unsent draft prompt in place without persisting it.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/prompt-optimize.yaml#/components/schemas/PromptOptimizeRequest"
+    responses:
+      "200":
+        description: Refined prompt text and the model identifier that produced it.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/prompt-optimize.yaml#/components/schemas/PromptOptimizeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

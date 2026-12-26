@@ -25,6 +25,9 @@ export function readVoiceConfig(environment: NodeJS.ProcessEnv): VoiceConfig {
       "node-services-internal",
       environment,
     ),
-    region: environment.SIMPLEX_REGION === "cn" ? "cn" : "global",
+    region:
+      environment.SIMPLEX_REGION?.trim().toLowerCase() === "cn"
+        ? "cn"
+        : "global",
   });
 }

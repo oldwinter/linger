@@ -92,3 +92,14 @@ export function setRelaysEnabled(client: TeamHubClient, enabled: boolean) {
     }),
   );
 }
+
+export function updateManualVirtualNetHosts(
+  client: TeamHubClient,
+  hosts: readonly string[],
+) {
+  return teamHubData(
+    client.api.PATCH("/v0/mobile/relays", {
+      body: { manual_virtual_net_hosts: [...hosts] },
+    }),
+  );
+}

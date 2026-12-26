@@ -948,7 +948,7 @@ func pruneProviderRuntimeHomes(
 		return stats
 	}
 	var active []runtimeHomeCandidate
-	var idle []runtimeHomeCandidate
+	var idle, protectedRefreshed []runtimeHomeCandidate
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
@@ -981,6 +981,8 @@ func pruneProviderRuntimeHomes(
 		if candidate.active {
 			stats.ActiveDirs++
 			active = append(active, candidate)
+		} else if scan.incompleteActivity {
+			protectedRefreshed = append(protectedRefreshed, candidate)
 		} else {
 			idle = append(idle, candidate)
 		}
@@ -1018,7 +1020,6 @@ func pruneProviderRuntimeHomes(
 	// homes retained via MinKeepPerProvider) BEFORE evaluating byte budgets so
 	// healthy resumable sessions are not prematurely evicted by disposable bloat.
 	stillIdle := make([]runtimeHomeCandidate, 0, len(idle))
-	var protectedRefreshed []runtimeHomeCandidate
 	initialActiveCount := len(active)
 	for idx, c := range idle {
 		age := now.Sub(c.lastUsed)
@@ -1233,7 +1234,7 @@ func evictRuntimeHomeDir(
 			locks.runtimeLock.created,
 			locks.residentLock.created,
 		)
-		if !c.lastUsed.IsZero() && freshScan.lastUsed.After(c.lastUsed) {
+		if freshScan.incompleteActivity || (!c.lastUsed.IsZero() && freshScan.lastUsed.After(c.lastUsed)) {
 			return freshScan.bytes, true, evictHomeResult{
 				aborted:         true,
 				hasMeasuredSize: true,

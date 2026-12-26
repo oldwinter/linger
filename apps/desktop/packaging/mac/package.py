@@ -16,8 +16,13 @@ Without --developer-id or --self-signed-cert the app gets an ad-hoc signature
 and macOS asks the user to confirm the first launch and resets TCC permissions
 on every build. --self-signed-cert signs the app and its helpers with a
 persistent self-signed Code Signing certificate (without hardened runtime so
-non-Apple Team ID library validation does not reject bundled frameworks) so
-macOS TCC preserves permissions across updates on machines that use the fork.
+non-Apple Team ID library validation does not reject bundled frameworks or
+native tools) so macOS TCC preserves permissions across updates on machines
+that use the fork. In both non-Developer-ID modes, sign_app() strips any
+inherited CS_RUNTIME / CS_REQUIRE_LV flags from pre-signed Mach-O binaries
+(such as flattened native/postgres and native/voice-tools) before invoking
+rcodesign so rcodesign does not carry hardened runtime forward after dropping
+their upstream Apple Team ID.
 --developer-id signs the app, its helpers and the DMG with that Developer ID
 Application certificate, with the hardened runtime and entitlements.plist.
 --notary-key, the App Store Connect
@@ -107,6 +112,7 @@ CUA_VENDOR_SIGNED = ["cua/cua-driver"]
 WINDOW_SHARE_APP = "LingerWindowShare.app"
 WINDOW_SHARE_BUNDLE_ID = "dev.oldwinter.lingerx.window-share"
 WINDOW_SHARE_EXECUTABLE = "linger-window-share"
+HAPTICS_EXECUTABLE = "linger-haptics"
 
 
 SUBMISSION_ID_RE = re.compile(r"created submission ID:\s*([0-9a-fA-F-]{36})")
@@ -258,6 +264,9 @@ def stage_app(arch, version, electron_version, workdir, cache):
     helper = window_share_binary(arch)
     if os.path.isfile(helper):
         stage_window_share_bundle(computer, helper, version)
+    haptics = haptics_binary(arch)
+    if os.path.isfile(haptics):
+        stage_haptics_helper(computer, haptics)
     computer_tools.copy(resources, target)
     write_icon(resources)
 
@@ -361,6 +370,39 @@ def check_window_share_helper(arch, required=False):
             )
         return
     with open(path, "rb") as source:
+        if not _macho_slices_from_stream(source):
+            sys.exit(f"{path} is not a Mach-O executable")
+
+
+def haptics_binary(arch):
+    staged = os.path.join(DESKTOP, "dist", "computer", f"darwin-{arch}", HAPTICS_EXECUTABLE)
+    if os.path.isfile(staged):
+        return staged
+    override = os.environ.get("LINGER_MACOS_HAPTICS_BIN", "").strip()
+    if override and os.path.isfile(override):
+        return override
+    return staged
+
+
+def stage_haptics_helper(computer_dir, helper_binary):
+    """Copies the standalone AppKit linger-haptics executable into
+    Contents/Resources/computer/ so rcodesign signs it with Hardened Runtime."""
+    dest = os.path.join(computer_dir, HAPTICS_EXECUTABLE)
+    shutil.copy2(helper_binary, dest)
+    os.chmod(dest, 0o755)
+    return dest
+
+
+def check_haptics_helper(arch, required=False):
+    path = haptics_binary(arch)
+    if not os.path.isfile(path):
+        if required:
+            sys.exit(
+                f"dist/ is missing {HAPTICS_EXECUTABLE} for darwin-{arch}; compile "
+                "packaging/mac/linger-haptics.swift on macOS or set LINGER_MACOS_HAPTICS_BIN"
+            )
+        return
+    with open(path, "rb") as source:
         magic = source.read(4)
     if magic not in MACHO_MAGIC:
         sys.exit(f"{path} is not a Mach-O executable")
@@ -375,7 +417,174 @@ def bundled_node(path):
 
 
 FAT_MAGIC = b"\xca\xfe\xba\xbe"
-MACHO_MAGIC = {b"\xcf\xfa\xed\xfe", FAT_MAGIC}
+FAT_CIGAM = b"\xbe\xba\xfe\xca"
+FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"
+FAT_CIGAM_64 = b"\xbf\xba\xfe\xca"
+MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
+MH_MAGIC_32 = b"\xce\xfa\xed\xfe"
+MH_CIGAM_64 = b"\xfe\xed\xfa\xcf"
+MH_CIGAM_32 = b"\xfe\xed\xfa\xce"
+THIN_MACHO_HEADERS = {
+    MH_MAGIC_64: (32, "little"),
+    MH_MAGIC_32: (28, "little"),
+    MH_CIGAM_64: (32, "big"),
+    MH_CIGAM_32: (28, "big"),
+}
+FAT_MACHO_HEADERS = {
+    FAT_MAGIC: (20, "big", False),
+    FAT_CIGAM: (20, "little", False),
+    FAT_MAGIC_64: (32, "big", True),
+    FAT_CIGAM_64: (32, "little", True),
+}
+MACHO_MAGIC = set(THIN_MACHO_HEADERS) | set(FAT_MACHO_HEADERS)
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSMAGIC_BLOBWRAPPER = 0xFADE0B01
+CS_ADHOC = 0x2
+CS_REQUIRE_LV = 0x2000
+CS_RUNTIME = 0x10000
+CS_NON_APPLE_STRIP_FLAGS = CS_RUNTIME | CS_REQUIRE_LV
+CD_VERSION_EXECSEG = 0x20400
+CD_VERSION_RUNTIME = 0x20500
+CS_SCATTER_SIZE = 24
+
+
+def _u32(data, at, endian):
+    return int.from_bytes(data[at:at + 4], endian)
+
+
+def _u64(data, at, endian):
+    return int.from_bytes(data[at:at + 8], endian)
+
+
+def _be32(data, at):
+    return _u32(data, at, "big")
+
+
+def _le32(data, at):
+    return _u32(data, at, "little")
+
+
+def _is_excluded_from_signing(path):
+    return path == CUA_APP or path.startswith(CUA_APP + "/")
+
+
+def _validate_macho_slices(read_at, total):
+    """Returns validated [(start, end), ...] thin Mach-O slice byte ranges.
+
+    Validates thin header length and, for all four FAT variants (32/64-bit,
+    big/little endian), verifies that arch entries stay within file bounds,
+    never overlap, and each has a readable thin Mach-O header and end byte.
+    Non-Mach-O files sharing 0xCAFEBABE (such as Java .class files) or
+    malformed/truncated headers/streams fail closed and return [].
+    """
+    if total < 28:
+        return []
+    header = read_at(0, 32)
+    if len(header) < 4:
+        return []
+    magic = header[:4]
+    thin = THIN_MACHO_HEADERS.get(magic)
+    if thin is not None:
+        header_size = thin[0]
+        if total < header_size or len(header) < header_size:
+            return []
+        if len(read_at(total - 1, 1)) < 1:
+            return []
+        return [(0, total)]
+    fat = FAT_MACHO_HEADERS.get(magic)
+    if fat is None or len(header) < 8:
+        return []
+    entry_size, endian, is_64 = fat
+    nfat = _u32(header, 4, endian)
+    header_end = 8 + entry_size * nfat
+    # Each non-overlapping thin slice needs at least a 28-byte header past header_end.
+    if nfat == 0 or header_end + 28 * nfat > total:
+        return []
+
+    def parse_entry(buf, at):
+        if is_64:
+            start = _u64(buf, at + 8, endian)
+            size = _u64(buf, at + 16, endian)
+        else:
+            start = _u32(buf, at + 8, endian)
+            size = _u32(buf, at + 12, endian)
+        end = start + size
+        if start < header_end or size < 28 or end > total:
+            return None
+        return start, end
+
+    def valid_thin_slice(start, end):
+        size = end - start
+        slice_header = read_at(start, min(32, size))
+        if len(slice_header) < 28:
+            return False
+        slice_info = THIN_MACHO_HEADERS.get(slice_header[:4])
+        if slice_info is None:
+            return False
+        header_size = slice_info[0]
+        if size < header_size or len(slice_header) < header_size:
+            return False
+        return len(read_at(end - 1, 1)) == 1
+
+    # Probe the first entry before reading a large arch table so non-FAT files
+    # fail in O(1) without allocating a large table buffer.
+    first_raw = read_at(8, entry_size)
+    if len(first_raw) < entry_size:
+        return []
+    first = parse_entry(first_raw, 0)
+    if first is None or not valid_thin_slice(first[0], first[1]):
+        return []
+    slices = [first]
+    if nfat > 1:
+        rest_len = entry_size * (nfat - 1)
+        rest = read_at(8 + entry_size, rest_len)
+        if len(rest) < rest_len:
+            return []
+        for index in range(nfat - 1):
+            entry = parse_entry(rest, entry_size * index)
+            if entry is None:
+                return []
+            slices.append(entry)
+    prev_end = header_end
+    for start, end in sorted(slices):
+        if start < prev_end:
+            return []
+        prev_end = end
+    for start, end in slices[1:]:
+        if not valid_thin_slice(start, end):
+            return []
+    return slices
+
+
+def _macho_slices(data):
+    """Yields (start, end) byte ranges of validated thin Mach-O slices in data."""
+    yield from _validate_macho_slices(lambda offset, length: data[offset:offset + length], len(data))
+
+
+def _macho_slices_from_stream(source, total=None):
+    """Returns validated [(start, end), ...] thin Mach-O slices from a seekable binary stream.
+
+    Measures the stream's actual byte length via SEEK_END so results match
+    _macho_slices() even if a caller's stat size is stale; if an explicit total
+    is provided and disagrees with the stream's actual length, fails closed and
+    returns [].
+    """
+    source.seek(0, os.SEEK_END)
+    actual_size = source.tell()
+    if total is not None and total != actual_size:
+        return []
+
+    def read_at(offset, length):
+        source.seek(offset)
+        return source.read(length)
+
+    return _validate_macho_slices(read_at, actual_size)
+
+
+def _is_macho_bytes(data):
+    return bool(_validate_macho_slices(lambda offset, length: data[offset:offset + length], len(data)))
 
 
 def macho_files(app):
@@ -384,47 +593,371 @@ def macho_files(app):
     for root, _, files in os.walk(app):
         for name in files:
             path = os.path.join(root, name)
-            if os.path.islink(path):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             with open(path, "rb") as source:
-                if source.read(4) in MACHO_MAGIC:
+                if _macho_slices_from_stream(source):
                     found.append(os.path.relpath(path, app).replace(os.sep, "/"))
     return sorted(found)
 
 
-def _be32(data, at):
-    return int.from_bytes(data[at:at + 4], "big")
+def _code_directory_min_length(version):
+    """Minimum fixed header length in bytes for a CS_CodeDirectory version."""
+    if version < 0x20000:
+        return None
+    if version >= 0x20600:
+        return 108
+    if version >= 0x20500:
+        return 96
+    if version >= 0x20400:
+        return 88
+    if version >= 0x20300:
+        return 64
+    if version >= 0x20200:
+        return 52
+    if version >= 0x20100:
+        return 48
+    return 44
 
 
-def _le32(data, at):
-    return int.from_bytes(data[at:at + 4], "little")
+def _is_valid_code_directory(data, cd_off, cd_end):
+    """Validates a CS_CodeDirectory blob's version header length and internal payload bounds."""
+    cd_len = cd_end - cd_off
+    if cd_len < 16 or _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
+        return False
+    version = _be32(data, cd_off + 8)
+    min_len = _code_directory_min_length(version)
+    if min_len is None or cd_len < min_len:
+        return False
+    hash_offset = _be32(data, cd_off + 16)
+    ident_offset = _be32(data, cd_off + 20)
+    n_special = _be32(data, cd_off + 24)
+    n_code = _be32(data, cd_off + 28)
+    hash_size = data[cd_off + 36]
+    if ident_offset:
+        if (
+            ident_offset < min_len
+            or ident_offset >= cd_len
+            or data.find(b"\x00", cd_off + ident_offset, cd_end) == -1
+        ):
+            return False
+    if hash_offset:
+        if (n_special or n_code) and hash_size == 0:
+            return False
+        special_bytes = n_special * hash_size
+        code_bytes = n_code * hash_size
+        if (
+            hash_offset < min_len + special_bytes
+            or hash_offset > cd_len
+            or hash_offset + code_bytes > cd_len
+        ):
+            return False
+    elif n_special or n_code:
+        return False
+    if version >= 0x20100:
+        scatter_offset = _be32(data, cd_off + 44)
+        if scatter_offset:
+            if scatter_offset < min_len or scatter_offset >= cd_len:
+                return False
+            pos = scatter_offset
+            while True:
+                if pos + CS_SCATTER_SIZE > cd_len:
+                    return False
+                if _be32(data, cd_off + pos) == 0:
+                    break
+                pos += CS_SCATTER_SIZE
+    if version >= 0x20200:
+        team_offset = _be32(data, cd_off + 48)
+        if team_offset:
+            if (
+                team_offset < min_len
+                or team_offset >= cd_len
+                or data.find(b"\x00", cd_off + team_offset, cd_end) == -1
+            ):
+                return False
+    if version >= 0x20500:
+        pre_encrypt_offset = _be32(data, cd_off + 92)
+        if pre_encrypt_offset:
+            if (
+                hash_size == 0
+                or pre_encrypt_offset < min_len
+                or pre_encrypt_offset >= cd_len
+                or pre_encrypt_offset + n_code * hash_size > cd_len
+            ):
+                return False
+    if version >= 0x20600:
+        linkage_offset = _be32(data, cd_off + 100)
+        linkage_size = _be32(data, cd_off + 104)
+        if linkage_offset or linkage_size:
+            if (
+                linkage_size == 0
+                or linkage_offset < min_len
+                or linkage_offset + linkage_size > cd_len
+            ):
+                return False
+    return True
+
+
+def _is_code_directory_entry(data, slot, blob_off):
+    return (
+        slot == 0
+        or 0x1000 <= slot < 0x1005
+        or _be32(data, blob_off) == CSMAGIC_CODEDIRECTORY
+    )
+
+
+def _parse_slice_signature(data, slice_start, slice_end):
+    """Parses a thin Mach-O slice's load commands and optional LC_CODE_SIGNATURE.
+
+    Returns:
+      (None, None)   when load commands are well-formed and no LC_CODE_SIGNATURE exists.
+      (blobs, None)  when a single well-formed LC_CODE_SIGNATURE SuperBlob exists.
+      (None, reason) when the slice header, load commands, or SuperBlob is malformed.
+    """
+    slice_info = THIN_MACHO_HEADERS.get(data[slice_start:slice_start + 4])
+    if slice_info is None:
+        return None, "invalid thin Mach-O magic"
+    header_size, endian = slice_info
+    alignment = 8 if header_size == 32 else 4
+    if slice_end - slice_start < header_size:
+        return None, "truncated Mach-O header"
+    ncmds = _u32(data, slice_start + 16, endian)
+    sizeofcmds = _u32(data, slice_start + 20, endian)
+    if sizeofcmds % alignment != 0:
+        return None, "malformed load commands (unaligned sizeofcmds)"
+    cmds_start = slice_start + header_size
+    cmds_end = cmds_start + sizeofcmds
+    if cmds_end > slice_end:
+        return None, "malformed load commands (sizeofcmds out of bounds)"
+    cursor = cmds_start
+    sig_range = None
+    for _ in range(ncmds):
+        if cursor + 8 > cmds_end:
+            return None, "malformed load commands"
+        cmd = _u32(data, cursor, endian)
+        cmdsize = _u32(data, cursor + 4, endian)
+        if cmdsize < 8 or cmdsize % alignment != 0 or cursor + cmdsize > cmds_end:
+            return None, "malformed load commands"
+        if cmd == LC_CODE_SIGNATURE:
+            if sig_range is not None:
+                return None, "malformed CodeSignature (duplicate LC_CODE_SIGNATURE)"
+            if cmdsize != 16:
+                return None, "malformed CodeSignature (invalid LC_CODE_SIGNATURE cmdsize)"
+            dataoff = _u32(data, cursor + 8, endian)
+            datasize = _u32(data, cursor + 12, endian)
+            sig_start = slice_start + dataoff
+            sig_end = sig_start + datasize
+            if sig_start < cmds_end or datasize < 12 or sig_end > slice_end:
+                return None, "malformed CodeSignature (out-of-bounds LC_CODE_SIGNATURE)"
+            sig_range = (sig_start, sig_end)
+        cursor += cmdsize
+    if cursor != cmds_end:
+        return None, "malformed load commands (sizeofcmds mismatch)"
+    if sig_range is None:
+        return None, None
+    sig_start, sig_end = sig_range
+    if _be32(data, sig_start) != CSMAGIC_EMBEDDED_SIGNATURE:
+        return None, "malformed CodeSignature (invalid SuperBlob magic)"
+    super_len = _be32(data, sig_start + 4)
+    blob_count = _be32(data, sig_start + 8)
+    index_end = 12 + 8 * blob_count
+    if super_len < 12 or super_len > sig_end - sig_start or index_end > super_len:
+        return None, "malformed CodeSignature (out-of-bounds SuperBlob)"
+    blobs = []
+    for index in range(blob_count):
+        slot = _be32(data, sig_start + 12 + 8 * index)
+        blob_rel = _be32(data, sig_start + 16 + 8 * index)
+        if blob_rel < index_end or blob_rel + 8 > super_len:
+            return None, "malformed CodeSignature (out-of-bounds blob offset)"
+        blob_off = sig_start + blob_rel
+        blob_len = _be32(data, blob_off + 4)
+        if blob_len < 8 or blob_rel + blob_len > super_len:
+            return None, "malformed CodeSignature (out-of-bounds blob length)"
+        blobs.append((slot, blob_off, blob_off + blob_len))
+    return blobs, None
+
+
+def _slice_signature_blobs(data, slice_start, slice_end):
+    """Returns [(slot, blob_off, blob_end), ...] for a thin Mach-O slice's
+    LC_CODE_SIGNATURE superblob, or None if absent or malformed."""
+    blobs, error = _parse_slice_signature(data, slice_start, slice_end)
+    return None if error is not None else blobs
+
+
+def _non_apple_signature_issue(data):
+    """Returns an error description if data is malformed or retains CS_RUNTIME
+    or CS_REQUIRE_LV, or None when every slice is clean (unsigned or validly
+    signed without hardened runtime / library validation)."""
+    slices = list(_macho_slices(data))
+    if not slices:
+        return "malformed Mach-O"
+    for slice_start, slice_end in slices:
+        blobs, error = _parse_slice_signature(data, slice_start, slice_end)
+        if error is not None:
+            return error
+        if blobs is None:
+            continue
+        cd_blobs = [
+            (slot, off, end)
+            for slot, off, end in blobs
+            if _is_code_directory_entry(data, slot, off)
+        ]
+        if not cd_blobs or not any(slot == 0 for slot, _, _ in cd_blobs):
+            return "malformed CodeDirectory (missing primary CodeDirectory)"
+        for _, cd_off, cd_end in cd_blobs:
+            if not _is_valid_code_directory(data, cd_off, cd_end):
+                return "malformed CodeDirectory"
+            if _be32(data, cd_off + 12) & CS_NON_APPLE_STRIP_FLAGS:
+                return "retains hardened runtime or library validation flags"
+    return None
+
+
+def _iter_code_directory_ranges(data):
+    """Yields (start, end) byte ranges of every valid CodeDirectory blob in data."""
+    for slice_start, slice_end in _macho_slices(data):
+        blobs = _slice_signature_blobs(data, slice_start, slice_end)
+        if not blobs:
+            continue
+        for _, blob_off, blob_end in blobs:
+            if _is_valid_code_directory(data, blob_off, blob_end):
+                yield blob_off, blob_end
+
+
+def has_runtime_or_lv_flags(data):
+    """Whether any Mach-O slice in data carries CS_RUNTIME or CS_REQUIRE_LV."""
+    for cd_off, _ in _iter_code_directory_ranges(data):
+        if _be32(data, cd_off + 12) & CS_NON_APPLE_STRIP_FLAGS:
+            return True
+    return False
+
+
+def strip_macho_runtime_flags(data):
+    """Clears CS_RUNTIME, CS_REQUIRE_LV, and hardened-runtime version metadata
+    from embedded CodeDirectory blobs in data.
+
+    rcodesign preserves existing CodeDirectory flags and runtime version when
+    resigning without --code-signature-flags, even after dropping an upstream
+    Apple Team ID for self-signed or ad-hoc signatures. That leaves Mach-O
+    binaries with flags=0x10000(runtime) and TeamIdentifier=not set, causing
+    macOS dyld to abort with Library Validation / Team ID mismatch.
+    """
+    patches = []
+    for cd_off, cd_end in _iter_code_directory_ranges(data):
+        version = _be32(data, cd_off + 8)
+        flags = _be32(data, cd_off + 12)
+        new_flags = flags & ~CS_NON_APPLE_STRIP_FLAGS
+        if new_flags != flags:
+            patches.append((cd_off + 12, new_flags.to_bytes(4, "big")))
+        if version >= CD_VERSION_RUNTIME and cd_end >= cd_off + 92:
+            if _be32(data, cd_off + 88) != 0:
+                patches.append((cd_off + 88, b"\x00\x00\x00\x00"))
+            if version == CD_VERSION_RUNTIME and cd_end >= cd_off + 96 and _be32(data, cd_off + 92) == 0:
+                patches.append((cd_off + 8, CD_VERSION_EXECSEG.to_bytes(4, "big")))
+    if not patches:
+        return data, False
+    buf = bytearray(data)
+    for offset, value in patches:
+        buf[offset:offset + len(value)] = value
+    return bytes(buf), True
+
+
+def _write_file_atomic(path, data):
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".linger-strip-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def strip_app_runtime_flags(app):
+    """Clears inherited CS_RUNTIME / CS_REQUIRE_LV flags from every signable
+    Mach-O in app before non-Developer-ID signing (self-signed or ad-hoc).
+
+    Skips CUA_APP, which rcodesign excludes so it keeps its vendor signature.
+    Returns the list of bundle-relative paths whose Mach-O bytes were updated.
+    """
+    stripped = []
+    for rel in macho_files(app):
+        if _is_excluded_from_signing(rel):
+            continue
+        full = os.path.join(app, *rel.split("/"))
+        with open(full, "rb") as source:
+            original = source.read()
+        updated, changed = strip_macho_runtime_flags(original)
+        if changed:
+            _write_file_atomic(full, updated)
+            stripped.append(rel)
+    return stripped
+
+
+def check_no_hardened_runtime(app, excluded_paths=()):
+    """Exits if any non-excluded Mach-O in app has a malformed signature or
+    retains CS_RUNTIME / CS_REQUIRE_LV after non-Developer-ID signing."""
+    excluded = set(excluded_paths)
+    offending = []
+    for rel in macho_files(app):
+        if _is_excluded_from_signing(rel) or rel in excluded:
+            continue
+        full = os.path.join(app, *rel.split("/"))
+        with open(full, "rb") as source:
+            data = source.read()
+        issue = _non_apple_signature_issue(data)
+        if issue is not None:
+            offending.append((rel, issue))
+    if offending:
+        first_path, first_issue = offending[0]
+        sys.exit(
+            f"non-Developer-ID signed bundle failed signature verification on "
+            f"{len(offending)} Mach-O files (first: {first_path}: {first_issue})"
+        )
 
 
 def developer_id_signed(data):
     """Whether every slice of the Mach-O in data has a certificate signature
     with the hardened runtime, which notarization requires. A linker's ad-hoc
     signature has neither."""
-    if data[:4] == FAT_MAGIC:
-        entries = [8 + 20 * index for index in range(_be32(data, 4))]
-        images = [data[_be32(data, at + 8):_be32(data, at + 8) + _be32(data, at + 12)] for at in entries]
-    else:
-        images = [data]
-    for image in images:
-        if image[:4] != b"\xcf\xfa\xed\xfe":
+    slices = list(_macho_slices(data))
+    if not slices:
+        return False
+    for slice_start, slice_end in slices:
+        blobs = _slice_signature_blobs(data, slice_start, slice_end)
+        if not blobs:
             return False
-        signature, cursor = b"", 32
-        for _ in range(_le32(image, 16)):
-            if _le32(image, cursor) == 0x1D:  # LC_CODE_SIGNATURE
-                start = _le32(image, cursor + 8)
-                signature = image[start:start + _le32(image, cursor + 12)]
-            cursor += _le32(image, cursor + 4)
-        if _be32(signature, 0) != 0xFADE0CC0:  # embedded signature superblob
+        cd_blobs = [
+            (slot, off, end)
+            for slot, off, end in blobs
+            if _is_code_directory_entry(data, slot, off)
+        ]
+        if not cd_blobs or any(
+            not _is_valid_code_directory(data, off, end) for _, off, end in cd_blobs
+        ):
             return False
-        blobs = {_be32(signature, 12 + 8 * index): signature[_be32(signature, 16 + 8 * index):]
-                 for index in range(_be32(signature, 8))}
-        flags = _be32(blobs.get(0, b""), 12)  # the CodeDirectory's flags
-        cms = blobs.get(0x10000, b"")  # the CMS signature blob, empty when ad-hoc
-        if flags & 0x2 or not flags & 0x10000 or _be32(cms, 4) <= 8:
+        cd_range = next(((off, end) for slot, off, end in cd_blobs if slot == 0), None)
+        cms_range = next(
+            (
+                (off, end)
+                for slot, off, end in blobs
+                if slot == 0x10000 and _be32(data, off) == CSMAGIC_BLOBWRAPPER
+            ),
+            None,
+        )
+        if cd_range is None or cms_range is None:
+            return False
+        flags = _be32(data, cd_range[0] + 12)
+        cms_len = _be32(data, cms_range[0] + 4)
+        cms_actual_len = cms_range[1] - cms_range[0]
+        if flags & CS_ADHOC or not (flags & CS_RUNTIME) or cms_len <= 8 or cms_actual_len <= 8:
             return False
     return True
 
@@ -436,7 +969,7 @@ def unsigned_archive_files(archive):
         for member in tar:
             if member.isfile():
                 data = tar.extractfile(member).read()
-                if data[:4] in MACHO_MAGIC and not developer_id_signed(data):
+                if _is_macho_bytes(data) and not developer_id_signed(data):
                     unsigned.append(member.name)
     return unsigned
 
@@ -473,13 +1006,17 @@ def check_flattened_native_signed(app):
         dirnames.sort()
         for name in sorted(files):
             path = os.path.join(root, name)
-            if os.path.islink(path):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             with open(path, "rb") as source:
-                magic = source.read(4)
-                if magic not in MACHO_MAGIC:
+                if not _macho_slices_from_stream(source):
                     continue
-                data = magic + source.read()
+                source.seek(0)
+                data = source.read()
             if not developer_id_signed(data):
                 unsigned.append(os.path.relpath(path, app).replace(os.sep, "/"))
     if unsigned:
@@ -498,10 +1035,17 @@ def signing_scopes(app, path):
     """
     if "@" not in path:
         return [path]
-    with open(os.path.join(app, path), "rb") as source:
-        header = source.read(8)
-    slices = _be32(header, 4) if header[:4] == FAT_MAGIC else 1
-    return [f"{path}@{index}" for index in range(slices)]
+    full = os.path.join(app, *path.split("/"))
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return [f"{path}@0"]
+    if not stat.S_ISREG(st.st_mode):
+        return [f"{path}@0"]
+    with open(full, "rb") as source:
+        slices = _macho_slices_from_stream(source)
+    count = len(slices) if slices else 1
+    return [f"{path}@{index}" for index in range(count)]
 
 
 class Signing:
@@ -548,12 +1092,15 @@ class Signing:
 
     def app_args(self, app, shallow=False):
         # rcodesign applies these per path. The bundled Node.js gets the
-        # entitlements its JIT and native modules need; rcodesign keeps the
-        # hardened runtime flag of its release signature even when ad-hoc.
-        # With a Developer ID every Mach-O also gets the hardened runtime Apple
-        # requires, and the app and its helpers, which run JavaScript too, the
-        # entitlements. --for-notarization refuses a certificate Apple would
-        # reject before the upload.
+        # entitlements its JIT and native modules need under the hardened
+        # runtime. With a Developer ID every Mach-O also gets the hardened
+        # runtime Apple requires, and the app and its helpers, which run
+        # JavaScript too, the entitlements. Without a Developer ID (self-signed
+        # or ad-hoc), sign_app() clears inherited CS_RUNTIME / CS_REQUIRE_LV
+        # flags from pre-signed Mach-O files before running rcodesign so macOS
+        # does not enforce Apple Team ID library validation on binaries whose
+        # TeamIdentifier is unset. --for-notarization refuses a certificate
+        # Apple would reject before the upload.
         entitlements = os.path.join(HERE, "entitlements.plist")
         node_entitlements = os.path.join(HERE, "node-entitlements.plist")
         scoped = []
@@ -577,6 +1124,8 @@ class Signing:
         return [self.rcodesign, "sign", *self._identity(), dmg]
 
     def sign_app(self, app, target):
+        if not self.developer_id:
+            strip_app_runtime_flags(app)
         run(*self.app_args(app))
         # Signing rewrote the bundled Mach-O files; their manifests are
         # resources, which a shallow signature seals again. It signs no
@@ -595,6 +1144,12 @@ class Signing:
                 kept.append(relative)
         computer_tools.refresh_signed(resources, kept=kept)
         run(*self.app_args(app, shallow=True))
+        if not self.developer_id:
+            vendor_kept = {
+                os.path.join(RESOURCES, computer_tools.TOOLS, *relative.split("/")).replace(os.sep, "/")
+                for relative in kept
+            }
+            check_no_hardened_runtime(app, excluded_paths=vendor_kept)
         computer_tools.check(resources, target)
 
     def sign_dmg(self, dmg):
@@ -1109,12 +1664,14 @@ def main():
         or args.notary_key
         or os.environ.get("LINGER_MACOS_WINDOW_SHARE_BIN", "").strip()
     )
+    require_haptics = bool(os.environ.get("LINGER_MACOS_HAPTICS_BIN", "").strip())
     skip_dmg_signing = os.environ.get("LINGER_MACOS_SKIP_DMG_SIGNING", "").strip() == "1"
     for arch in arches:
         if not os.path.exists(daemon_binary(arch)):
             sys.exit(f"dist/ is missing the daemon for darwin-{arch}; run "
                      "`LINGER_DESKTOP_DAEMON_TARGETS=darwin-arm64,darwin-x64 node build.mjs` first")
         check_window_share_helper(arch, required=require_window_share)
+        check_haptics_helper(arch, required=require_haptics)
     for arch in arches:
         if f"darwin-{arch}" in NATIVE_TARGETS:
             check_teamhub(f"darwin-{arch}")

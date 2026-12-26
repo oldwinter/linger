@@ -9,7 +9,11 @@ export interface DesktopTailscaleMeshConfigState {
   readonly customHost?: string;
 }
 
-export type DesktopTailscaleMeshEndpointKind = "custom" | "tailscale" | "lan";
+export type DesktopTailscaleMeshEndpointKind =
+  | "custom"
+  | "tailscale"
+  | "vpn"
+  | "lan";
 
 export interface DesktopTailscaleMeshEndpoint {
   readonly url: string;
@@ -55,6 +59,7 @@ export interface DesktopTailscaleMeshState {
   readonly hubUrls: readonly string[];
   readonly hubEndpoints?: readonly DesktopTailscaleMeshEndpoint[];
   readonly lanAddresses?: readonly string[];
+  readonly vpnAddresses?: readonly string[];
   readonly currentServerUrl?: string;
   readonly hostName: string;
   readonly hasLocalInstance: boolean;
@@ -127,7 +132,12 @@ function normalizeStringArray(value: unknown): string[] {
 function normalizeEndpointKind(
   value: unknown,
 ): DesktopTailscaleMeshEndpointKind | null {
-  if (value === "custom" || value === "tailscale" || value === "lan") {
+  if (
+    value === "custom" ||
+    value === "tailscale" ||
+    value === "vpn" ||
+    value === "lan"
+  ) {
     return value;
   }
   return null;
@@ -233,6 +243,9 @@ export function normalizeDesktopTailscaleMeshState(
     ...(rawEndpoints ? { hubEndpoints: rawEndpoints } : {}),
     ...(Array.isArray(raw.lanAddresses)
       ? { lanAddresses: normalizeStringArray(raw.lanAddresses) }
+      : {}),
+    ...(Array.isArray(raw.vpnAddresses)
+      ? { vpnAddresses: normalizeStringArray(raw.vpnAddresses) }
       : {}),
     ...(typeof raw.currentServerUrl === "string" && raw.currentServerUrl.trim()
       ? { currentServerUrl: raw.currentServerUrl }

@@ -148,6 +148,12 @@ func (l *runStatusLog) publishWithTaskOrigins(ctx context.Context, queries *stor
 	} else if !isNoRows(projErr) {
 		return projErr
 	}
+	var goalState *httpapi.GoalState
+	if goalPayload, goalErr := queries.GetLatestAgentRuntimeGoalStateEventForRun(ctx, run.RunID); goalErr == nil {
+		goalState = ExtractGoalStateFromEventPayload(goalPayload, run.Status, run.FinishedAt)
+	} else if !isNoRows(goalErr) {
+		return goalErr
+	}
 	_, err = roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID: run.TenantID, RoomID: run.StatusRoomID, EventType: "agent_run.status_changed",
 		ActorID: run.AgentActorID, ResourceID: run.RunID,
@@ -159,6 +165,7 @@ func (l *runStatusLog) publishWithTaskOrigins(ctx context.Context, queries *stor
 			AgentActorID: run.AgentActorID, AgentKind: run.AgentKind, AgentDisplayName: run.AgentDisplayName,
 			EventOrdinal: run.EventOrdinal, StopReason: run.StopReason,
 			AttemptCount: OptionalAttemptCount(run.AttemptCount), FinishedAt: run.FinishedAt, Terminal: run.Terminal,
+			GoalState:      goalState,
 			VisibilityKind: run.VisibilityKind, QueueAhead: OptionalQueueAhead(run.QueueAhead), VisibilityTitle: run.VisibilityTitle,
 			RecoveryOrigin: recoveryOrigin, ResumedFromRunID: resumedFromRunID,
 			ResumeAvailable: resumeAvailable, RecoverySuppressionReason: recoverySuppressionReason,
@@ -232,6 +239,7 @@ type RoomRunStatusFields struct {
 	FinishedAt                pgtype.Timestamptz
 	Terminal                  json.RawMessage
 	Usage                     json.RawMessage
+	GoalState                 *httpapi.GoalState
 	VisibilityKind            string
 	QueueAhead                *int32
 	VisibilityTitle           string
@@ -293,6 +301,10 @@ func RoomRunStatus(fields RoomRunStatusFields) httpapi.RoomRunStatus {
 	}
 	if len(fields.Usage) > 0 {
 		status.Usage = SummarizeRunUsageJSON(fields.Usage)
+	}
+	if fields.GoalState != nil {
+		goalCopy := *fields.GoalState
+		status.GoalState = &goalCopy
 	}
 	if fields.RecoveryOrigin != "" {
 		origin := httpapi.RoomRunRecoveryOrigin(fields.RecoveryOrigin)

@@ -126,12 +126,149 @@ export interface SessionAuditSummary {
 export interface PendingAirlockDecision {
   readonly decision_id: string;
   readonly session_id: string;
+  readonly room_id?: string;
+  readonly run_id?: string;
+  readonly task_id?: string;
+  readonly origin_verified?: boolean;
   readonly endpoint: string;
   readonly reason: string;
   readonly entity_counts: Readonly<Partial<Record<EntityCategory, number>>>;
   readonly choices: readonly DecisionChoice[];
   readonly in_flight?: boolean;
   readonly created_at: string;
+}
+
+export type AirlockAutoResumeReason =
+  | "verified_origin"
+  | "in_flight_resumed_directly"
+  | "missing_origin_context"
+  | "denied_or_aborted"
+  | "legacy_no_receipt"
+  | "invalid_receipt";
+
+export interface AirlockDecisionReceipt {
+  readonly decision_id: string;
+  readonly choice: DecisionChoice;
+  readonly in_flight: boolean;
+  readonly room_id?: string;
+  readonly run_id?: string;
+  readonly task_id?: string;
+  readonly session_id?: string;
+  readonly origin_verified: boolean;
+  readonly auto_resume_allowed: boolean;
+  readonly auto_resume_reason: AirlockAutoResumeReason;
+}
+
+const VALID_AUTO_RESUME_REASONS: ReadonlySet<AirlockAutoResumeReason> = new Set(
+  [
+    "verified_origin",
+    "in_flight_resumed_directly",
+    "missing_origin_context",
+    "denied_or_aborted",
+    "legacy_no_receipt",
+    "invalid_receipt",
+  ],
+);
+
+function nonEmptyTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Normalizes a decision-submit response into a fail-closed structured receipt.
+ * Bare HTTP 204 responses, empty payloads, or legacy Daemons missing explicit
+ * `auto_resume_allowed` metadata always resolve to `auto_resume_allowed: false`.
+ */
+export function normalizeAirlockDecisionReceipt(
+  raw: unknown,
+  fallback: {
+    readonly decisionId: string;
+    readonly choice: DecisionChoice;
+  },
+): AirlockDecisionReceipt {
+  const defaultReason: AirlockAutoResumeReason =
+    fallback.choice === "pseudonymize_and_send"
+      ? "legacy_no_receipt"
+      : "denied_or_aborted";
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      decision_id: fallback.decisionId,
+      choice: fallback.choice,
+      in_flight: false,
+      origin_verified: false,
+      auto_resume_allowed: false,
+      auto_resume_reason: defaultReason,
+    };
+  }
+
+  const record = raw as Record<string, unknown>;
+  const returnedDecisionId = nonEmptyTrimmed(record.decision_id);
+  if (returnedDecisionId && returnedDecisionId !== fallback.decisionId) {
+    return {
+      decision_id: fallback.decisionId,
+      choice: fallback.choice,
+      in_flight: false,
+      origin_verified: false,
+      auto_resume_allowed: false,
+      auto_resume_reason: "invalid_receipt",
+    };
+  }
+
+  const inFlight =
+    record.in_flight === true || record.resumed_in_flight === true;
+  const roomId = nonEmptyTrimmed(record.room_id);
+  const runId = nonEmptyTrimmed(record.run_id);
+  const taskId = nonEmptyTrimmed(record.task_id);
+  const sessionId = nonEmptyTrimmed(record.session_id);
+  const originVerified =
+    record.origin_verified === true && Boolean(roomId || runId || taskId);
+  const hasExplicitReceipt = typeof record.auto_resume_allowed === "boolean";
+  const rawReason = nonEmptyTrimmed(record.auto_resume_reason) as
+    | AirlockAutoResumeReason
+    | undefined;
+  const validRawReason =
+    rawReason && VALID_AUTO_RESUME_REASONS.has(rawReason)
+      ? rawReason
+      : undefined;
+
+  let autoResumeAllowed = false;
+  let autoResumeReason: AirlockAutoResumeReason;
+  if (fallback.choice !== "pseudonymize_and_send") {
+    autoResumeReason = "denied_or_aborted";
+  } else if (inFlight) {
+    autoResumeReason = "in_flight_resumed_directly";
+  } else if (!hasExplicitReceipt) {
+    autoResumeReason = "legacy_no_receipt";
+  } else if (
+    record.auto_resume_allowed === true &&
+    originVerified &&
+    Boolean(roomId) &&
+    Boolean(runId) &&
+    Boolean(sessionId)
+  ) {
+    autoResumeAllowed = true;
+    autoResumeReason = "verified_origin";
+  } else {
+    autoResumeReason =
+      validRawReason && validRawReason !== "verified_origin"
+        ? validRawReason
+        : "missing_origin_context";
+  }
+
+  return {
+    decision_id: fallback.decisionId,
+    choice: fallback.choice,
+    in_flight: inFlight,
+    ...(originVerified && roomId ? { room_id: roomId } : {}),
+    ...(originVerified && runId ? { run_id: runId } : {}),
+    ...(originVerified && taskId ? { task_id: taskId } : {}),
+    ...(sessionId ? { session_id: sessionId } : {}),
+    origin_verified: originVerified,
+    auto_resume_allowed: autoResumeAllowed,
+    auto_resume_reason: autoResumeReason,
+  };
 }
 
 export interface AirlockAuditEvent {
@@ -231,7 +368,10 @@ export interface PrivacyRouterClient {
     entries: readonly GlossaryEntry[],
   ): Promise<readonly GlossaryEntry[]>;
   purgeSessionVault(sessionId: string): Promise<void>;
-  submitDecision(decisionId: string, choice: DecisionChoice): Promise<void>;
+  submitDecision(
+    decisionId: string,
+    choice: DecisionChoice,
+  ): Promise<AirlockDecisionReceipt | void>;
   setReferenceModel(modelId: string): Promise<SavingsCockpitSnapshot>;
   compareClassifiers?(text: string): Promise<PrivacyClassifierCompareResponse>;
 }
@@ -375,10 +515,36 @@ export function createPrivacyRouterClient(
       );
     },
     async submitDecision(decisionId: string, choice: DecisionChoice) {
-      await requestJson<void>(`/decisions/${encodeURIComponent(decisionId)}`, {
-        method: "POST",
-        body: JSON.stringify({ choice }),
-      });
+      const response = await fetchFn(
+        `${routeBase}/decisions/${encodeURIComponent(decisionId)}`,
+        {
+          credentials: "include",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ choice }),
+        },
+      );
+      if (!response.ok) {
+        await parseJsonOrThrow<never>(response);
+      }
+      if (response.status === 204) {
+        return normalizeAirlockDecisionReceipt(undefined, {
+          decisionId,
+          choice,
+        });
+      }
+      let raw: unknown = undefined;
+      try {
+        const text = await response.text();
+        if (text.trim().length > 0) {
+          raw = JSON.parse(text) as unknown;
+        }
+      } catch {
+        raw = undefined;
+      }
+      return normalizeAirlockDecisionReceipt(raw, { decisionId, choice });
     },
     setReferenceModel(modelId: string) {
       return requestJson<SavingsCockpitSnapshot>("/savings/reference-model", {

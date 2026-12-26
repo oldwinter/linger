@@ -196,18 +196,42 @@ func TestGalleryInputAndCursorValidation(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("invalid version id err=%v want ErrInvalidInput", err)
 	}
+	if _, err := svc.RestoreGalleryItem(context.Background(), RestoreGalleryItemInput{
+		AccountID: "acc_1", TenantID: "ten_1", DocumentVersionID: "bad id",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore invalid version id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreGalleryItem(context.Background(), RestoreGalleryItemInput{
+		AccountID: "acc_1", TenantID: "../bad", DocumentVersionID: "doc_ver_1",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore invalid tenant id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreAllGallery(context.Background(), RestoreAllGalleryInput{
+		AccountID: "acc_1", TenantID: "../bad",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore-all invalid tenant id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreAllGallery(context.Background(), RestoreAllGalleryInput{
+		AccountID: "", TenantID: "ten_1",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore-all empty account id err=%v want ErrInvalidInput", err)
+	}
 	if _, err := svc.ClearGallery(context.Background(), ClearGalleryInput{
 		AccountID: "acc_1", TenantID: "ten_1", Origin: "bogus",
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("clear invalid origin err=%v want ErrInvalidInput", err)
 	}
 
-	// Cursor generated for one filter/account must fail decode under another.
-	filterA, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "")
+	// Cursor generated for one filter/hidden_only mode/account must fail decode under another.
+	filterA, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	filterB, err := galleryFilterKey("ten_1", GalleryOriginAll, "", "")
+	filterB, err := galleryFilterKey("ten_1", GalleryOriginAll, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filterHidden, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "", new(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +251,98 @@ func TestGalleryInputAndCursorValidation(t *testing.T) {
 	if _, err := decodeCursor(encoded, "gallery", "acc_1", filterB); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("cross-filter cursor err=%v want ErrInvalidInput", err)
 	}
+	if _, err := decodeCursor(encoded, "gallery", "acc_1", filterHidden); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("cross-hidden-mode cursor err=%v want ErrInvalidInput", err)
+	}
 	if _, err := decodeCursor(encoded, "gallery", "acc_2", filterA); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("cross-account cursor err=%v want ErrInvalidInput", err)
+	}
+}
+
+func TestGalleryCursorAcrossRestoreUpgrade(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		origin           GalleryOriginFilter
+		room, query      string
+		legacy, explicit string
+	}{
+		{
+			name: "default", origin: GalleryOriginAll,
+			legacy:   `{"tenant_id":"ten_1","origin":"all","room_id":"","query":""}`,
+			explicit: `{"tenant_id":"ten_1","origin":"all","room_id":"","query":"","hidden_only":false}`,
+		},
+		{
+			name: "filtered", origin: GalleryOriginGenerated, room: "r1", query: "sample",
+			legacy:   `{"tenant_id":"ten_1","origin":"generated","room_id":"r1","query":"sample"}`,
+			explicit: `{"tenant_id":"ten_1","origin":"generated","room_id":"r1","query":"sample","hidden_only":false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := ListGalleryInput{AccountID: "acc_1", TenantID: "ten_1", RoomID: tc.room}
+			key, first, err := galleryPageCursor(input, tc.origin, tc.query)
+			if err != nil || first != nil || key != tc.legacy {
+				t.Fatalf("first visible page: key=%q cursor=%+v err=%v", key, first, err)
+			}
+
+			stamp := time.Unix(100, 0).UTC()
+			encode := func(filter string) string {
+				t.Helper()
+				token, err := encodeCursor(cursorState{
+					Kind: "gallery", PrincipalHash: principalHash(input.AccountID),
+					Filter: filter, Updated: stamp, ID: "v1",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return token
+			}
+			// Old servers compare the entire serialized filter byte for byte.
+			if _, err := decodeCursor(encode(key), "gallery", input.AccountID, tc.legacy); err != nil {
+				t.Fatalf("legacy server rejected the new visible cursor: %v", err)
+			}
+			for _, filter := range []string{tc.legacy, tc.explicit} {
+				input.Cursor = encode(filter)
+				next, cursor, err := galleryPageCursor(input, tc.origin, tc.query)
+				if err != nil || next != tc.legacy || cursor == nil || cursor.ID != "v1" || !cursor.Updated.Equal(stamp) {
+					t.Fatalf("resume %q: key=%q cursor=%+v err=%v", filter, next, cursor, err)
+				}
+				for _, bad := range []struct {
+					field  string
+					change func(*ListGalleryInput)
+				}{
+					{"account", func(in *ListGalleryInput) { in.AccountID = "acc_2" }},
+					{"tenant", func(in *ListGalleryInput) { in.TenantID = "ten_2" }},
+					{"room", func(in *ListGalleryInput) { in.RoomID = "r2" }},
+					{"hidden mode", func(in *ListGalleryInput) { in.HiddenOnly = true }},
+				} {
+					other := input
+					bad.change(&other)
+					if _, _, err := galleryPageCursor(other, tc.origin, tc.query); !errors.Is(err, ErrInvalidInput) {
+						t.Fatalf("changed %s with %q: %v", bad.field, filter, err)
+					}
+				}
+				if _, _, err := galleryPageCursor(input, GalleryOriginUploaded, tc.query); !errors.Is(err, ErrInvalidInput) {
+					t.Fatalf("changed origin with %q: %v", filter, err)
+				}
+				if _, _, err := galleryPageCursor(input, tc.origin, "different"); !errors.Is(err, ErrInvalidInput) {
+					t.Fatalf("changed query with %q: %v", filter, err)
+				}
+			}
+			input.HiddenOnly = true
+			input.Cursor = ""
+			hidden, _, err := galleryPageCursor(input, tc.origin, tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input.Cursor = encode(hidden)
+			if _, cursor, err := galleryPageCursor(input, tc.origin, tc.query); err != nil || cursor == nil {
+				t.Fatalf("hidden cursor rejected in hidden mode: %v", err)
+			}
+			input.HiddenOnly = false
+			if _, _, err := galleryPageCursor(input, tc.origin, tc.query); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("hidden cursor accepted on visible page: %v", err)
+			}
+		})
 	}
 }

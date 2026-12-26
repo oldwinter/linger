@@ -180,8 +180,7 @@ func invocationEnvMap(entries []string) map[string]string {
 }
 
 const (
-	// byorProbeUsageSettle bounds how long ProbeBYORACP waits for an optional
-	// asynchronous usage_update notification right after session/new.
+	// One shared window for asynchronous usage and command updates.
 	byorProbeUsageSettle = 75 * time.Millisecond
 )
 
@@ -499,8 +498,6 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		probeSizeByID     = map[string]int{}
 		probeAnySize      int
 		probeCommandsByID = map[string][]RuntimeCommand{}
-		probeAnyCommands  []RuntimeCommand
-		probeDone         bool
 		probeNotify       = make(chan struct{}, 1)
 		bridgeObserved    *dshBridgeReadyParams
 	)
@@ -545,15 +542,8 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 				probeSizeByID[sid] = size
 			}
 			probeAnySize = size
-			probeDone = true
 		} else if isCmd {
-			if len(cmds) > 0 {
-				if sid != "" {
-					probeCommandsByID[sid] = cmds
-				}
-				probeAnyCommands = cmds
-			}
-			probeDone = true
+			probeCommandsByID[sid] = cmds
 		}
 		probeMu.Unlock()
 		signalProbe()
@@ -606,41 +596,37 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		recordDSHBridgeLiveVerification(inv.Program, effectiveDSHVersion, expectedBridgeNonce, true, obs)
 	}
 
-	// Give CLIs that emit usage_update asynchronously right after session/new a
-	// brief bounded window without stalling silent CLIs.
-	readDiscoveredSize := func() (int, bool) {
+	// A usage update (or a bridge readiness notification) can arrive before
+	// the command snapshot. Only the session's command frame, even an empty
+	// one, settles discovery early. Older adapters may omit the session ID.
+	readCommands := func() ([]RuntimeCommand, bool) {
 		probeMu.Lock()
 		defer probeMu.Unlock()
-		if session.SessionID != "" {
-			if sz := probeSizeByID[session.SessionID]; sz > 0 {
-				return sz, true
-			}
+		commands, ok := probeCommandsByID[session.SessionID]
+		if !ok {
+			commands, ok = probeCommandsByID[""]
 		}
-		if probeAnySize > 0 {
-			return probeAnySize, true
-		}
-		return 0, probeDone
+		return commands, ok
 	}
-	discoveredSize, settled := readDiscoveredSize()
-	if !settled && discoveredSize == 0 {
-		timer := time.NewTimer(byorProbeUsageSettle)
+	timer := time.NewTimer(byorProbeUsageSettle)
+	defer timer.Stop()
+	for {
+		if _, ok := readCommands(); ok {
+			break
+		}
 		select {
 		case <-probeNotify:
+			continue
 		case <-proc.conn.closed:
 		case <-ctx.Done():
 		case <-timer.C:
 		}
-		timer.Stop()
-		discoveredSize, _ = readDiscoveredSize()
+		break
 	}
 
+	discoveredCommands, _ := readCommands()
 	probeMu.Lock()
-	var discoveredCommands []RuntimeCommand
-	if session.SessionID != "" && len(probeCommandsByID[session.SessionID]) > 0 {
-		discoveredCommands = CloneRuntimeCommands(probeCommandsByID[session.SessionID])
-	} else if len(probeAnyCommands) > 0 {
-		discoveredCommands = CloneRuntimeCommands(probeAnyCommands)
-	}
+	discoveredSize := cmp.Or(probeSizeByID[session.SessionID], probeAnySize)
 	probeMu.Unlock()
 
 	return BYORProbeResult{
