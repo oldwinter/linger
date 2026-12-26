@@ -466,3 +466,77 @@ func TestTakeoverCapsule_DefaultPathFreshObservationAndLivePrivacySwitch(t *test
 		t.Fatalf("expected empty boundary for unobserved op (no _latest bleed), got %+v", otherSnap)
 	}
 }
+
+func TestTakeoverReadsRetainedWindowContent(t *testing.T) {
+	raw := json.RawMessage(`{"content":[{"type":"text","text":"Window \"Inventory\"\n  - [17] AXButton \"Refresh\" [enabled]"}]}`)
+	tree := json.RawMessage(`{"structuredContent":{"tree_markdown":"- [0] AXWindow \"Inventory\"\n  - [17] AXButton \"Refresh\" [enabled]"}}`)
+	for _, payload := range []json.RawMessage{raw, tree} {
+		u := &uiExecution{}
+		retained, err := u.retainImages(payload, uiruntime.Call{Namespace: "computer", Method: "get_window_state"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		title, _, _, _ := extractWindowTitleFromToolCall(nil, retained)
+		rows, secure := parseObservedAXElementsFromResult(retained)
+		if title != "Inventory" || secure || len(rows) != 1 || rows[0].Title != "Refresh" {
+			t.Fatalf("lost window observation: %q %+v", title, rows)
+		}
+	}
+}
+
+func TestTakeoverGuideFollowsCurrentWindow(t *testing.T) {
+	dir := t.TempDir()
+	store := uiruntime.NewCUAHintsStore(dir)
+	if _, err := store.Remember(uiruntime.CUAHintEntry{
+		AppBundleID: "com.example.inventory", WindowTitlePattern: "Stock", ConciseHint: "Choose warehouse",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	u := &uiExecution{takeoverHintsWorkspaceDir: dir}
+	u.observeTakeoverWorkspaceHints("com.example.inventory", "Stock")
+	if len(u.pendingTakeoverHints) != 1 {
+		t.Fatal("expected one hint for the first window")
+	}
+	u.observeTakeoverWorkspaceHints("com.example.inventory", "Orders")
+	if u.reloadTakeoverWorkspaceHintsAfterGuide() != "" {
+		t.Fatal("guide replayed hints from the previous window")
+	}
+	u.observeTakeoverWorkspaceHints("com.example.inventory", "Stock")
+	if !strings.Contains(u.reloadTakeoverWorkspaceHintsAfterGuide(), "Choose warehouse") {
+		t.Fatal("guide did not follow the return to Stock")
+	}
+}
+
+func TestTakeoverSettingsReportsIncompleteWorkspaceUpdate(t *testing.T) {
+	dir := t.TempDir()
+	m, err := New(Options{StateDirectory: dir, HumanTakeoverMonitor: noopTakeoverMonitor{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := os.MkdirAll(filepath.Join(m.cuaHintsBaseDir(), "example", uiruntime.CUAHintsFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"clear_all":true}`, `{"hint_id":"hint-1"}`} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", strings.NewReader(body))
+		m.OpenKitchenHTTPHandler().ServeHTTP(rec, req)
+		if rec.Code < 400 || strings.Contains(rec.Body.String(), dir) {
+			t.Fatalf("unexpected workspace failure result: %d %s", rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestTakeoverWorkspaceDoesNotBorrowAnotherRoom(t *testing.T) {
+	other := &operation{htOpID: "other"}
+	other.spec.AgentID = "shared"
+	other.spec.ScopeID = "two"
+	other.spec.WorkingDirectory = t.TempDir()
+	m := &Manager{operations: map[*operation]bool{other: true}, options: Options{StateDirectory: t.TempDir()}}
+	got := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
+		OperationID: "active", RoomID: "one", AgentID: "shared",
+	})
+	if got != filepath.Join(m.cuaHintsBaseDir(), "shared") {
+		t.Fatalf("unexpected workspace: %s", got)
+	}
+}

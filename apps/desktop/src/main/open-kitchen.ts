@@ -568,6 +568,68 @@ export class OpenKitchenBridge {
     this.#options = options;
   }
 
+  /**
+   * Pushes the user's #1952 Point & Chat Privacy Shield exclusion rules to the
+   * Local Daemon's human-takeover privacy fuse. Deduplicates identical rule
+   * sets and re-syncs automatically across daemon restarts or live changes.
+   */
+  async syncPrivacyExclusions(
+    exclusions?: readonly PointChatPrivacyExclusion[],
+  ): Promise<boolean> {
+    const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
+    const wire = rawList
+      .filter(
+        (item) =>
+          typeof item.pattern === "string" && item.pattern.trim().length > 0,
+      )
+      .map((item) => ({
+        id: item.id,
+        pattern: item.pattern.trim(),
+        policy: item.policy,
+      }));
+    const sig = JSON.stringify(wire);
+    if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
+      return this.#privacySyncChain;
+    }
+    // Once another write is queued the last acknowledged value may no longer
+    // be current, even if the next edit restores that exact value.
+    this.#syncedPrivacyExclusionsSig = undefined;
+    const seq = ++this.#privacySyncSeq;
+
+    const run = this.#privacySyncChain
+      .catch(() => false)
+      .then(async (): Promise<boolean> => {
+        // Coalesce superseded updates so older rule sets never overwrite newer
+        // ones on the daemon.
+        if (seq !== this.#privacySyncSeq) {
+          return true;
+        }
+        if (this.#syncedPrivacyExclusionsSig === sig) {
+          return true;
+        }
+        try {
+          const res = await this.#options.requestDaemon(
+            "PUT",
+            "/open-kitchen/human-takeover/privacy-exclusions",
+            { exclusions: wire },
+          );
+          const env = asRecord(res.body) as RawEnvelope | null;
+          if (res.status >= 200 && res.status < 300 && env?.ok) {
+            if (seq === this.#privacySyncSeq) {
+              this.#syncedPrivacyExclusionsSig = sig;
+            }
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      });
+
+    this.#privacySyncChain = run;
+    return run;
+  }
+
   #syncEnrichment(): {
     readonly packState?: OptionalPackState;
     readonly airgapEnabled: boolean;
@@ -674,8 +736,9 @@ export class OpenKitchenBridge {
 
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
-    this.#appliedVersion += 1;
     this.#syncedPrivacyExclusionsSig = undefined;
+    this.#privacySyncSeq += 1;
+    this.#appliedVersion += 1;
     if (!this.#sseActive || !this.#sseDeliver) return;
     const enrichment = this.#syncEnrichment();
     const disconnectedSnapshot: OpenKitchenSnapshot = {
@@ -877,6 +940,7 @@ export class OpenKitchenBridge {
     payload?: Record<string, unknown>,
   ): Promise<OpenKitchenActionResult> {
     const reqEpoch = this.#connectionEpoch;
+    const daemon = this.#lastDaemonInstanceId;
     const reqAppliedVersion = this.#appliedVersion;
     const enrichment = this.#syncEnrichment();
     try {
@@ -885,6 +949,12 @@ export class OpenKitchenBridge {
         `/open-kitchen/human-takeover/${subpath}`,
         payload,
       );
+      if (
+        reqEpoch !== this.#connectionEpoch ||
+        (daemon && daemon !== this.#lastDaemonInstanceId)
+      ) {
+        return { ok: false, code: "DAEMON_REPLACED" };
+      }
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
         const dataObj = asRecord(env.data);
@@ -1050,65 +1120,6 @@ export class OpenKitchenBridge {
         error: cause instanceof Error ? cause.message : String(cause),
       };
     }
-  }
-
-  /**
-   * Pushes the user's #1952 Point & Chat Privacy Shield exclusion rules to the
-   * Local Daemon's human-takeover privacy fuse. Deduplicates identical rule
-   * sets and re-syncs automatically across daemon restarts or live changes.
-   */
-  async syncPrivacyExclusions(
-    exclusions?: readonly PointChatPrivacyExclusion[],
-  ): Promise<boolean> {
-    const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
-    const wire = rawList
-      .filter(
-        (item) =>
-          typeof item.pattern === "string" && item.pattern.trim().length > 0,
-      )
-      .map((item) => ({
-        id: item.id,
-        pattern: item.pattern.trim(),
-        policy: item.policy,
-      }));
-    const sig = JSON.stringify(wire);
-    if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
-      return this.#privacySyncChain;
-    }
-    const seq = ++this.#privacySyncSeq;
-
-    const run = this.#privacySyncChain
-      .catch(() => false)
-      .then(async (): Promise<boolean> => {
-        // Coalesce superseded updates so older rule sets never overwrite newer
-        // ones on the daemon.
-        if (seq !== this.#privacySyncSeq) {
-          return true;
-        }
-        if (this.#syncedPrivacyExclusionsSig === sig) {
-          return true;
-        }
-        try {
-          const res = await this.#options.requestDaemon(
-            "PUT",
-            "/open-kitchen/human-takeover/privacy-exclusions",
-            { exclusions: wire },
-          );
-          const env = asRecord(res.body) as RawEnvelope | null;
-          if (res.status >= 200 && res.status < 300 && env?.ok) {
-            if (seq === this.#privacySyncSeq) {
-              this.#syncedPrivacyExclusionsSig = sig;
-            }
-            return true;
-          }
-          return false;
-        } catch {
-          return false;
-        }
-      });
-
-    this.#privacySyncChain = run;
-    return run;
   }
 
   /**

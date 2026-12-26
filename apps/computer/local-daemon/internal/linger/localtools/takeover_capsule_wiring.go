@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,11 +31,11 @@ var cuaHintsWorkspaceIndexMu sync.Mutex
 var (
 	// Matches concise AX summary lines produced by CUA observations, e.g.
 	// `[12] AXButton "Apply Filter" [enabled]` or `[4] AXSecureTextField "Password"`.
-	observedAXRowPattern = regexp.MustCompile(`^\s*(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]{1,160})"`)
+	observedAXRowPattern = regexp.MustCompile(`^\s*(?:-\s+)?(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]{1,160})"`)
 	// Matches optional bracketed state tags like `[selected]` / `[checked]` / `[expanded]`.
 	observedAXStatePattern = regexp.MustCompile(`\[(selected|checked|unchecked|expanded|collapsed|active|disabled|enabled|focused|secure)\]`)
 	// Matches leading window header like `Window "BI Report"` or `window="BI Report"`.
-	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*window(?:\s+title)?\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
+	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:window(?:\s+title)?|(?:-\s+)?(?:\[\d+\]\s*)?AXWindow)\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
 	// Detects secure/password AX roles even when the element has an empty or
 	// omitted title (e.g. `[4] AXSecureTextField ""` or `[4] AXSecureTextField [focused]`).
 	observedSecureLinePattern = regexp.MustCompile(`(?i)\b(axsecuretextfield|securetextfield|secure_text_field|axpasswordfield|passwordfield)\b|input\[type=["']?password["']?\]|\[secure\]`)
@@ -78,6 +79,12 @@ func isSafeWorkspaceDirPath(dir string) bool {
 	return true
 }
 
+func (m *Manager) takeoverOperations() []*operation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Collect(maps.Keys(m.operations))
+}
+
 func (m *Manager) resolveTakeoverHintsWorkspaceDir(op uiruntime.HumanTakeoverOperation) string {
 	if isSafeWorkspaceDirPath(op.WorkspaceDir) {
 		return filepath.Clean(strings.TrimSpace(op.WorkspaceDir))
@@ -87,31 +94,17 @@ func (m *Manager) resolveTakeoverHintsWorkspaceDir(op uiruntime.HumanTakeoverOpe
 	}
 	// Check active operations for a matching agent/room workspace if omitted.
 	if op.OperationID != "" || op.AgentID != "" || op.RoomID != "" {
-		m.mu.Lock()
-		for candidate := range m.operations {
-			if candidate == nil || candidate.closing {
+		for _, candidate := range m.takeoverOperations() {
+			if candidate == nil || candidate.ended() ||
+				(op.OperationID != "" && candidate.humanTakeoverOpID() != op.OperationID) ||
+				(op.AgentID != "" && strings.TrimSpace(candidate.spec.AgentID) != op.AgentID) ||
+				(op.RoomID != "" && strings.TrimSpace(candidate.spec.ScopeID) != op.RoomID) {
 				continue
 			}
-			if op.OperationID != "" && candidate.humanTakeoverOpID() == op.OperationID {
-				if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
-					m.mu.Unlock()
-					return filepath.Clean(dir)
-				}
-			}
-			if op.AgentID != "" && strings.TrimSpace(candidate.spec.AgentID) == op.AgentID {
-				if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
-					m.mu.Unlock()
-					return filepath.Clean(dir)
-				}
-			}
-			if op.RoomID != "" && strings.TrimSpace(candidate.spec.ScopeID) == op.RoomID {
-				if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
-					m.mu.Unlock()
-					return filepath.Clean(dir)
-				}
+			if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
+				return filepath.Clean(dir)
 			}
 		}
-		m.mu.Unlock()
 	}
 	if strings.TrimSpace(m.options.StateDirectory) == "" {
 		return ""
@@ -267,14 +260,12 @@ func (m *Manager) collectAllTakeoverHintsWorkspaceDirs() []string {
 		dirs = append(dirs, clean)
 	}
 
-	m.mu.Lock()
-	for candidate := range m.operations {
-		if candidate == nil || candidate.closing {
+	for _, candidate := range m.takeoverOperations() {
+		if candidate == nil || candidate.ended() {
 			continue
 		}
 		add(candidate.spec.ContextWorkspaceDir())
 	}
-	m.mu.Unlock()
 
 	if baseDir := m.cuaHintsBaseDir(); baseDir != "" {
 		cuaHintsWorkspaceIndexMu.Lock()
@@ -560,25 +551,27 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			hints   []uiruntime.CUAHintEntry
 		)
 		if agentID == "" && roomID == "" {
-			dirs := m.collectAllTakeoverHintsWorkspaceDirs()
-			if req.ClearAll {
-				for _, dir := range dirs {
-					if err := uiruntime.NewCUAHintsStore(dir).ClearAll(); err != nil {
-						continue
-					}
-					removed = true
+			if !req.ClearAll && strings.TrimSpace(req.HintID) == "" {
+				writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
+				return
+			}
+			var failed bool
+			for _, dir := range m.collectAllTakeoverHintsWorkspaceDirs() {
+				store := uiruntime.NewCUAHintsStore(dir)
+				var ok bool
+				var err error
+				if req.ClearAll {
+					err = store.ClearAll()
+					ok = err == nil
+				} else {
+					ok, err = store.Delete(req.HintID)
 				}
-			} else {
-				if strings.TrimSpace(req.HintID) == "" {
-					writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
-					return
-				}
-				for _, dir := range dirs {
-					ok, err := uiruntime.NewCUAHintsStore(dir).Delete(req.HintID)
-					if err == nil && ok {
-						removed = true
-					}
-				}
+				removed = removed || ok
+				failed = failed || err != nil
+			}
+			if failed && (req.ClearAll || !removed) {
+				writeOpenKitchenError(w, http.StatusInternalServerError, "HINTS_DELETE_FAILED", "Failed to update all CUA hints")
+				return
 			}
 			hints, _ = m.listAggregatedTakeoverHints()
 		} else {
@@ -649,12 +642,15 @@ func extractWindowTitleFromToolCall(callArgs, result json.RawMessage) (title str
 	_ = json.Unmarshal(callArgs, &args)
 
 	var resp struct {
-		WindowTitle string `json:"window_title"`
-		Title       string `json:"title"`
-		AppName     string `json:"app_name"`
-		URL         string `json:"url"`
-		Text        string `json:"text"`
+		WindowTitle string          `json:"window_title"`
+		Title       string          `json:"title"`
+		AppName     string          `json:"app_name"`
+		URL         string          `json:"url"`
+		Text        string          `json:"text"`
+		Content     json.RawMessage `json:"content"`
 		Structured  struct {
+			Tree        string `json:"tree_markdown"`
+			Text        string `json:"text"`
 			WindowTitle string `json:"window_title"`
 			Title       string `json:"title"`
 			AppName     string `json:"app_name"`
@@ -666,8 +662,9 @@ func extractWindowTitleFromToolCall(callArgs, result json.RawMessage) (title str
 	_ = json.Unmarshal(result, &resp)
 
 	title = firstNonEmptyString(resp.Structured.WindowTitle, resp.Structured.Title, resp.WindowTitle, resp.Title, args.WindowTitle, args.Title)
-	if title == "" && resp.Text != "" {
-		if m := observedWindowHeaderPattern.FindStringSubmatch(resp.Text); len(m) > 1 {
+	if title == "" {
+		body := firstNonEmptyString(resp.Structured.Tree, resp.Text, resp.Structured.Text, extractCompactContentText(resp.Content, len(result)))
+		if m := observedWindowHeaderPattern.FindStringSubmatch(body); len(m) > 1 {
 			title = strings.TrimSpace(m[1])
 		}
 	}
@@ -679,8 +676,10 @@ func extractWindowTitleFromToolCall(callArgs, result json.RawMessage) (title str
 
 func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.TakeoverAXElementSummary, bool) {
 	var resp struct {
-		Text       string `json:"text"`
+		Text       string          `json:"text"`
+		Content    json.RawMessage `json:"content"`
 		Structured struct {
+			Tree     string `json:"tree_markdown"`
 			Text     string `json:"text"`
 			IsSecure bool   `json:"is_secure"`
 		} `json:"structuredContent"`
@@ -689,7 +688,7 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 		return nil, false
 	}
 	isSecureFocused := resp.Structured.IsSecure
-	body := firstNonEmptyString(resp.Text, resp.Structured.Text)
+	body := firstNonEmptyString(resp.Structured.Tree, resp.Text, resp.Structured.Text, extractCompactContentText(resp.Content, len(result)))
 	if body == "" {
 		return nil, isSecureFocused
 	}
@@ -718,6 +717,9 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 			continue
 		}
 		role := strings.TrimSpace(m[1])
+		if strings.EqualFold(role, "window") || strings.EqualFold(role, "AXWindow") {
+			continue // The title is already compared separately from controls.
+		}
 		title := strings.TrimSpace(m[2])
 		state := ""
 		if sm := observedAXStatePattern.FindStringSubmatch(line); len(sm) > 1 {

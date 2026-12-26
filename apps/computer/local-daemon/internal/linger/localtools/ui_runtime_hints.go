@@ -64,6 +64,9 @@ func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.
 }
 
 func (u *uiExecution) observeTakeoverWorkspaceHints(canonicalID, windowTitle string) {
+	// Guide replay follows the active window even when it has no new hints.
+	u.lastTakeoverHintBundle = canonicalID
+	u.lastTakeoverHintWindow = windowTitle
 	wsDir := strings.TrimSpace(u.takeoverHintsWorkspaceDir)
 	if wsDir == "" || canonicalID == "" {
 		return
@@ -93,8 +96,6 @@ func (u *uiExecution) observeTakeoverWorkspaceHints(canonicalID, windowTitle str
 		return
 	}
 	u.injectedTakeoverHints[windowKey] = true
-	u.lastTakeoverHintBundle = canonicalID
-	u.lastTakeoverHintWindow = windowTitle
 	u.pendingTakeoverHints = append(u.pendingTakeoverHints, formatted)
 }
 

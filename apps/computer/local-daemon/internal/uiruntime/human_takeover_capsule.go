@@ -87,13 +87,10 @@ type TakeoverSummaryRequest struct {
 }
 
 type pauseCaptureSlot struct {
-	pauseID   string
-	meta      HumanTakeoverOperation
 	done      chan struct{}
 	snap      TakeoverBoundarySnapshot
 	captured  bool
 	sensitive bool
-	finalized bool
 }
 
 type pendingCapsuleRecord struct {
@@ -291,33 +288,29 @@ func (c *HumanTakeoverController) EffectivePrivacyExclusions() []PrivacyExclusio
 	return out
 }
 
-func (c *HumanTakeoverController) scheduleBeforeBoundaryCaptureLocked(pauseID string, meta HumanTakeoverOperation) {
-	if c.boundarySnapshotter == nil || pauseID == "" || c.closed {
+func (c *HumanTakeoverController) cancelCapsuleLocked(lease *activeOpLease) {
+	lease.pauseCapture = nil
+	lease.capsulePauseID = ""
+	if c.activeOpMap[lease.opID] == lease {
+		delete(c.awaitingFreshObs, lease.opID)
+	}
+}
+
+func (c *HumanTakeoverController) capsuleCurrentLocked(opID, pauseID string) bool {
+	lease := c.activeOpMap[opID]
+	return !c.closed && lease != nil && !lease.stopped && lease.capsulePauseID == pauseID
+}
+
+func (c *HumanTakeoverController) scheduleBeforeBoundaryCaptureLocked(lease *activeOpLease) {
+	if c.boundarySnapshotter == nil || c.closed {
 		return
 	}
-	if c.pauseCaptures == nil {
-		c.pauseCaptures = map[string]*pauseCaptureSlot{}
-	}
-	// A new pause supersedes any older deferred post-resume observation slot
-	// for the same operation or room so separate takeovers never mix.
-	c.clearAwaitingFreshObsLocked(meta.OperationID, meta.RoomID, "")
-	if _, exists := c.pauseCaptures[pauseID]; exists {
-		return
-	}
-	// Bound in-memory capture map so abandoned pauses can never leak memory.
-	if len(c.pauseCaptures) >= 64 {
-		for k, v := range c.pauseCaptures {
-			if v.finalized {
-				delete(c.pauseCaptures, k)
-			}
-		}
-	}
-	slot := &pauseCaptureSlot{
-		pauseID: pauseID,
-		meta:    meta,
-		done:    make(chan struct{}),
-	}
-	c.pauseCaptures[pauseID] = slot
+	// One physical input shares a pause ID across rooms, but each lease owns
+	// its own before/after observations and may resume or stop independently.
+	c.cancelCapsuleLocked(lease)
+	meta := lease.meta
+	slot := &pauseCaptureSlot{done: make(chan struct{})}
+	lease.pauseCapture = slot
 	snapshotter := c.boundarySnapshotter
 	baseCtx := c.capsuleCtx
 	c.capsuleWG.Add(1)
@@ -355,27 +348,14 @@ func (c *HumanTakeoverController) collectResumeCaptureJobsLocked(leases []*activ
 	if c.boundarySnapshotter == nil || len(leases) == 0 {
 		return nil
 	}
-	seen := map[string]struct{}{}
 	var jobs []takeoverResumeCaptureJob
 	for _, lease := range leases {
-		if lease == nil || lease.stopped || lease.pauseID == "" {
+		if lease == nil || lease.stopped || lease.pauseID == "" || lease.pauseCapture == nil {
 			continue
 		}
-		if _, dup := seen[lease.pauseID]; dup {
-			continue
-		}
-		seen[lease.pauseID] = struct{}{}
-		var slot *pauseCaptureSlot
-		if c.pauseCaptures != nil {
-			slot = c.pauseCaptures[lease.pauseID]
-			if slot != nil {
-				if slot.finalized {
-					continue
-				}
-				slot.finalized = true
-				delete(c.pauseCaptures, lease.pauseID)
-			}
-		}
+		slot := lease.pauseCapture
+		lease.pauseCapture = nil
+		lease.capsulePauseID = lease.pauseID
 		job := takeoverResumeCaptureJob{
 			pauseID: lease.pauseID,
 			meta:    lease.meta,
@@ -397,6 +377,8 @@ func (c *HumanTakeoverController) collectResumeCaptureJobsLocked(leases []*activ
 			}
 		}
 	}
+	// Register before unlocking so Close cannot finish before jobs start.
+	c.capsuleWG.Add(len(jobs))
 	return jobs
 }
 
@@ -405,11 +387,9 @@ func (c *HumanTakeoverController) launchResumeCaptureJobs(jobs []takeoverResumeC
 		return
 	}
 	for _, job := range jobs {
-		j := job
-		c.capsuleWG.Add(1)
 		go func() {
 			defer c.capsuleWG.Done()
-			c.runResumeCapsuleSynthesis(j)
+			c.runResumeCapsuleSynthesis(job)
 		}()
 	}
 }
@@ -466,7 +446,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 	baseCtx := c.capsuleCtx
 	if baseCtx.Err() != nil {
 		c.mu.Lock()
-		c.clearAwaitingFreshObsLocked(job.meta.OperationID, "", job.pauseID)
+		c.clearAwaitingFreshObsLocked(job.meta.OperationID, job.pauseID)
 		c.mu.Unlock()
 		return
 	}
@@ -490,7 +470,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 	}
 
 	if beforeSensitive {
-		c.recordSensitiveSkipped(job.pauseID, job.meta.RoomID)
+		c.recordSensitiveSkipped(job.pauseID, job.meta)
 		return
 	}
 
@@ -499,7 +479,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 	cancelAfter()
 	if err != nil {
 		c.mu.Lock()
-		c.clearAwaitingFreshObsLocked(job.meta.OperationID, "", job.pauseID)
+		c.clearAwaitingFreshObsLocked(job.meta.OperationID, job.pauseID)
 		c.mu.Unlock()
 		return
 	}
@@ -508,19 +488,19 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 	exclusions := c.EffectivePrivacyExclusions()
 	if hasBefore {
 		if d := EvaluateTakeoverSnapshotPrivacy(&beforeSnap, exclusions); d.Sensitive {
-			c.recordSensitiveSkipped(job.pauseID, job.meta.RoomID)
+			c.recordSensitiveSkipped(job.pauseID, job.meta)
 			return
 		}
 	}
 	if d := EvaluateTakeoverSnapshotPrivacy(&afterSnap, exclusions); d.Sensitive {
-		c.recordSensitiveSkipped(job.pauseID, job.meta.RoomID)
+		c.recordSensitiveSkipped(job.pauseID, job.meta)
 		return
 	}
 
 	req, ok := buildTakeoverSummaryRequest(beforeSnap, hasBefore, afterSnap)
 	if ok {
 		c.mu.Lock()
-		c.clearAwaitingFreshObsLocked(job.meta.OperationID, "", job.pauseID)
+		c.clearAwaitingFreshObsLocked(job.meta.OperationID, job.pauseID)
 		c.mu.Unlock()
 		c.synthesizeAndPublishCapsule(baseCtx, job.pauseID, job.meta, req)
 		return
@@ -569,12 +549,12 @@ func (c *HumanTakeoverController) finalizeCapsuleWithFreshObservation(
 	exclusions := c.EffectivePrivacyExclusions()
 	if slot.hasBefore {
 		if d := EvaluateTakeoverSnapshotPrivacy(&slot.beforeSnap, exclusions); d.Sensitive {
-			c.recordSensitiveSkipped(slot.pauseID, slot.meta.RoomID)
+			c.recordSensitiveSkipped(slot.pauseID, slot.meta)
 			return
 		}
 	}
 	if d := EvaluateTakeoverSnapshotPrivacy(&freshSnap, exclusions); d.Sensitive {
-		c.recordSensitiveSkipped(slot.pauseID, slot.meta.RoomID)
+		c.recordSensitiveSkipped(slot.pauseID, slot.meta)
 		return
 	}
 	req, ok := buildTakeoverSummaryRequest(slot.beforeSnap, slot.hasBefore, freshSnap)
@@ -610,7 +590,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 	// Re-run hard privacy fuse on the generated summary (zero sensitive bytes
 	// may ever escape model output or deterministic diff).
 	if d := evaluateTakeoverSummaryTextPrivacy(summary); d.Sensitive {
-		c.recordSensitiveSkipped(pauseID, meta.RoomID)
+		c.recordSensitiveSkipped(pauseID, meta)
 		return
 	}
 
@@ -652,7 +632,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 	}
 
 	c.mu.Lock()
-	if c.closed {
+	if !c.capsuleCurrentLocked(meta.OperationID, pauseID) || c.capsuleTripsPrivacyLocked(capsule, c.privacyExclusions) {
 		c.mu.Unlock()
 		return
 	}
@@ -681,27 +661,14 @@ func (c *HumanTakeoverController) pruneAwaitingFreshObsLocked(nowMono time.Durat
 	}
 }
 
-func (c *HumanTakeoverController) clearAwaitingFreshObsLocked(opID, roomID, pauseID string) {
-	if len(c.awaitingFreshObs) == 0 {
-		return
-	}
-	opKey := strings.TrimSpace(opID)
-	roomKey := strings.TrimSpace(roomID)
-	for k, slot := range c.awaitingFreshObs {
-		if slot == nil {
-			delete(c.awaitingFreshObs, k)
-			continue
-		}
-		if pauseID != "" && slot.pauseID != pauseID {
-			continue
-		}
-		if (opKey != "" && k == opKey) || (roomKey != "" && slot.meta.RoomID == roomKey) || (opKey == "" && roomKey == "" && pauseID != "") {
-			delete(c.awaitingFreshObs, k)
-		}
+func (c *HumanTakeoverController) clearAwaitingFreshObsLocked(opID, pauseID string) {
+	if slot := c.awaitingFreshObs[opID]; slot != nil && slot.pauseID == pauseID {
+		delete(c.awaitingFreshObs, opID)
 	}
 }
 
-func (c *HumanTakeoverController) recordSensitiveSkipped(pauseID, roomID string) {
+func (c *HumanTakeoverController) recordSensitiveSkipped(pauseID string, meta HumanTakeoverOperation) {
+	roomID := meta.RoomID
 	nowWall := c.clock.NowWall().UTC().Format(time.RFC3339)
 	outcome := &TakeoverCapsuleOutcome{
 		PauseID:          pauseID,
@@ -711,14 +678,16 @@ func (c *HumanTakeoverController) recordSensitiveSkipped(pauseID, roomID string)
 		UpdatedAt:        nowWall,
 	}
 	c.mu.Lock()
-	if c.closed {
+	if !c.capsuleCurrentLocked(meta.OperationID, pauseID) {
 		c.mu.Unlock()
 		return
 	}
 	c.sensitiveSkippedCount++
-	c.pendingCapsule = nil
+	if c.pendingCapsule != nil && c.pendingCapsule.capsule.RoomID == roomID {
+		c.pendingCapsule = nil
+	}
 	c.lastCapsuleOutcome = outcome
-	c.clearAwaitingFreshObsLocked("", roomID, pauseID)
+	c.clearAwaitingFreshObsLocked(meta.OperationID, pauseID)
 	if roomID != "" {
 		delete(c.roomPendingCapsules, roomID)
 		if c.roomCapsuleOutcomes == nil {

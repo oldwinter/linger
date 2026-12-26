@@ -810,3 +810,100 @@ func TestHumanTakeoverCapsule_SecurityHardeningRedTeam(t *testing.T) {
 		t.Fatalf("expected persisted hints after concurrent multi-instance access, len=%d err=%v", len(all), err)
 	}
 }
+
+func TestTakeoverCapturesBelongToTheirLease(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop=%t", cancel), func(t *testing.T) {
+			var resumed atomic.Bool
+			ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+				Monitor: &capsuleNoopInputMonitor{},
+				BoundarySnapshotter: func(_ context.Context, op HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+					title := op.RoomID
+					if resumed.Load() {
+						title += " updated"
+					}
+					return TakeoverBoundarySnapshot{AppBundleID: "com.example.sheet", WindowTitle: title}, nil
+				},
+			})
+			defer ctrl.Close()
+			for _, id := range []string{"alpha", "beta"} {
+				_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{OperationID: id, RoomID: id})
+				defer release()
+			}
+			ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+			if err := ctrl.WaitCapsuleIdle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			resumed.Store(true)
+			if cancel {
+				ctrl.StopControl()
+			} else {
+				ctrl.ResumeNow()
+			}
+			if err := ctrl.WaitCapsuleIdle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			snap := ctrl.Snapshot()
+			for _, id := range []string{"alpha", "beta"} {
+				cap := snap.RoomStates[id].PendingCapsule
+				if cancel {
+					if cap != nil {
+						t.Fatal("stopped lease published a capsule")
+					}
+				} else if cap == nil || cap.WindowTitlePattern != id+"*" {
+					t.Errorf("wrong or missing capsule for %s: %+v", id, cap)
+				}
+			}
+			ctrl.mu.Lock()
+			for _, lease := range ctrl.leasesByToken {
+				if lease.pauseCapture != nil {
+					t.Error("finished pause still holds its boundary snapshot")
+				}
+			}
+			ctrl.mu.Unlock()
+		})
+	}
+}
+
+func TestTakeoverReleasedOperationCannotConsumeNextLeaseObservation(t *testing.T) {
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor: &capsuleNoopInputMonitor{},
+		BoundarySnapshotter: func(context.Context, HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+			return TakeoverBoundarySnapshot{AppBundleID: "com.example.sheet", WindowTitle: "Sheet"}, nil
+		},
+	})
+	defer ctrl.Close()
+	op := HumanTakeoverOperation{OperationID: "reused", RoomID: "room"}
+	_, release := ctrl.AcquireOperationLease(op)
+	ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+	ctrl.ResumeNow()
+	if err := ctrl.WaitCapsuleIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	_, releaseNext := ctrl.AcquireOperationLease(op)
+	defer releaseNext()
+	ctrl.CompleteTakeoverCapsuleWithObservation(op.OperationID, TakeoverBoundarySnapshot{
+		AppBundleID: "com.example.sheet", WindowTitle: "New sheet",
+	})
+	if err := ctrl.WaitCapsuleIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ctrl.Snapshot().PendingCapsule != nil {
+		t.Fatal("new lease completed a released operation's capsule")
+	}
+}
+
+func TestTakeoverReuseCountTracksRecallOnly(t *testing.T) {
+	store := NewCUAHintsStore(t.TempDir())
+	entry := CUAHintEntry{AppBundleID: "com.example.sheet", ConciseHint: "Open panel"}
+	for range 2 {
+		saved, err := store.Remember(entry, nil)
+		if err != nil || saved.UseCount != 0 {
+			t.Fatalf("saving counted as reuse: %d, %v", saved.UseCount, err)
+		}
+	}
+	if hints := store.MatchForWindow(entry.AppBundleID, "", nil, 1, true); len(hints) != 1 || hints[0].UseCount != 1 {
+		t.Fatalf("expected exactly one reuse: %+v", hints)
+	}
+}

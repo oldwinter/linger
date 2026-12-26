@@ -243,6 +243,8 @@ type activeOpLease struct {
 	stopCh           chan struct{}
 	status           HumanTakeoverStatus
 	pauseID          string
+	pauseCapture     *pauseCaptureSlot
+	capsulePauseID   string
 	lastInputKind    InputKind
 	pausedAtWall     time.Time
 	resumeAtMono     time.Duration
@@ -356,7 +358,6 @@ type HumanTakeoverController struct {
 
 	// Co-driving takeover demonstration capsule state (guarded by mu).
 	privacyExclusions     []PrivacyExclusionRule
-	pauseCaptures         map[string]*pauseCaptureSlot
 	awaitingFreshObs      map[string]*awaitingFreshObsSlot
 	pendingCapsule        *pendingCapsuleRecord
 	roomPendingCapsules   map[string]*pendingCapsuleRecord
@@ -675,6 +676,7 @@ func (c *HumanTakeoverController) UpdatePrefs(patch HumanTakeoverPrefsPatch) (Hu
 		needMonitorSync = true
 		var pausedLeases []*activeOpLease
 		for _, lease := range c.leasesByToken {
+			c.cancelCapsuleLocked(lease)
 			if lease.isPaused() {
 				pausedLeases = append(pausedLeases, lease)
 			} else if !lease.stopped {
@@ -873,6 +875,7 @@ func (c *HumanTakeoverController) releaseOperationByToken(leaseToken uint64) {
 		c.mu.Unlock()
 		return
 	}
+	c.cancelCapsuleLocked(lease)
 	delete(c.leasesByToken, leaseToken)
 	// Only remove from activeOpMap if this exact lease is still the current
 	// entry for lease.opID; never clobber a newer generation that reused opID.
@@ -1355,7 +1358,7 @@ func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 			lease.pauseID = wavePauseID
 			lease.pausedAtWall = nowWall
 			lease.lastInputKind = sig.Kind
-			c.scheduleBeforeBoundaryCaptureLocked(wavePauseID, lease.meta)
+			c.scheduleBeforeBoundaryCaptureLocked(lease)
 			if lease.resumeCh == nil {
 				lease.resumeCh = make(chan struct{})
 			}
@@ -1801,6 +1804,7 @@ func (c *HumanTakeoverController) keepControlWithTarget(target HumanTakeoverCont
 					}
 				}
 				if newPauseID != "" {
+					c.cancelCapsuleLocked(lease)
 					lease.pauseID = newPauseID
 					lease.pausedAtWall = nowWall
 				} else if lease.pauseID == "" {
@@ -1883,6 +1887,7 @@ func (c *HumanTakeoverController) stopWithTarget(target HumanTakeoverControlTarg
 		stopRev := c.revision.Add(1)
 		for _, lease := range matched {
 			if !lease.stopped {
+				c.cancelCapsuleLocked(lease)
 				lease.stopped = true
 				lease.status = HumanTakeoverStatusIdle
 				lease.pauseID = ""
@@ -2936,13 +2941,13 @@ func (c *HumanTakeoverController) Close() {
 	}
 	c.pendingCapsule = nil
 	clear(c.roomPendingCapsules)
-	clear(c.pauseCaptures)
 	clear(c.awaitingFreshObs)
 	c.closeMonitorReadyLocked()
 	c.status = HumanTakeoverStatusIdle
 	c.pauseID = ""
 	for _, lease := range c.leasesByToken {
 		if !lease.stopped {
+			c.cancelCapsuleLocked(lease)
 			lease.stopped = true
 			toClose = append(toClose, lease.stopCh)
 		}

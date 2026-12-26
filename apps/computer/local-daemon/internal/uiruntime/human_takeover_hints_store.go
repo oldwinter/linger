@@ -168,7 +168,6 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 	var saved CUAHintEntry
 	if updatedIdx >= 0 {
 		existing[updatedIdx].LastUsedAt = nowStr
-		existing[updatedIdx].UseCount++
 		if appName != "" {
 			existing[updatedIdx].AppName = appName
 		}
@@ -190,7 +189,7 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 			ConciseHint:        hint,
 			CreatedAt:          createdAt,
 			LastUsedAt:         nowStr,
-			UseCount:           max(1, entry.UseCount),
+			UseCount:           max(0, entry.UseCount),
 		}
 		existing = append(existing, saved)
 	}
