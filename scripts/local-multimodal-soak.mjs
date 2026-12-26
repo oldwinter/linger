@@ -2,18 +2,18 @@
 /**
  * C9-2 Repeatable Local Multimodal Gateway 24 GiB Soak & Recovery Harness.
  *
- * Exercises all 5 local Unified Gateway endpoints in continuous mixed rotation:
+ * Exercises available local Unified Gateway endpoints in mixed rotation:
  *   1. POST /v1/chat/completions (streaming SSE + intentional mid-stream cancel)
  *   2. POST /v1/embeddings
  *   3. POST /v1/audio/transcriptions (JSON transcription)
- *   4. POST /v1/audio/speech (wav + streaming pcm)
- *   5. POST /v1/ocr (multipart/form-data + json base64 + raw image/*)
+ *   4. POST /v1/audio/speech (WAVE)
+ *   5. POST /v1/ocr when advertised (multipart/form-data + json base64 + raw image/*)
  *
  * Honesty contract (zero false-green ledgers):
  *   - Every gate reports a tri-state status: "pass" | "fail" | "unmeasured".
  *   - Overall verdict is "PASS" ONLY when every gate is "pass" (0 fail, 0 unmeasured).
- *   - In --mode mock, all 8 gates are genuinely measured with real child processes,
- *     3 SIGKILL/exit-137 recovery cycles, epoch fencing, and 0-orphan verification.
+ *   - Mock recovery requires observed SIGKILL and epoch fencing. The exit-137
+ *     fallback leaves recovery unmeasured. Neither mode establishes OOM counts.
  *   - In --mode live, optional --target-pid measures real daemon/worker process-tree
  *     RSS and optional --corpus-dir measures real OCR CER & ASR WER; any gate without
  *     real observation inputs is explicitly marked "unmeasured" (never fake 0.0000 or PASS).
@@ -2569,12 +2569,12 @@ Options:
   --gateway-url <url>        Live loopback Unified Gateway base URL (e.g. http://127.0.0.1:18789)
   --api-key <key>            Gateway Bearer key (defaults to LINGER_GATEWAY_API_KEY env var)
   --duration-sec <n>         Soak duration in seconds (default: 6 in mock, 14400 [4h] in live)
-  --sigkill-count <n>        Number of SIGKILL crash-recovery injections in mock mode (default: 3 in mock, 0 in live)
+  --sigkill-count <n>        Mock crash-recovery injections, 0 through 3 (default: 3 in mock, 0 in live)
   --target-pid <pid[,pid2]>  Live daemon/worker root PID(s) to measure real process-tree RSS (live mode only)
   --corpus-dir <dir>         Directory with manifest.json + labeled OCR images / ASR wav clips for live CER/WER
   --format <both|json|markdown> Stdout output format (default: both)
-  --json-out <path>          Write sanitized JSON report to path
-  --markdown-out <path>      Write sanitized Markdown ledger to path
+  --json-out <path>          Create a new JSON report under the working or temporary directory
+  --markdown-out <path>      Create a new Markdown ledger under the working or temporary directory
   -h, --help                 Show this help text
 
 Exit codes:
