@@ -34,6 +34,7 @@ type SearchDocument struct {
 
 // IndexedSession holds the in-memory searchable text for one pane or archived session.
 type IndexedSession struct {
+	Revision   string
 	SessionKey string
 	Address    string
 	ArchiveID  string
@@ -147,6 +148,26 @@ func (idx *ChatTextIndex) Has(sessionKey string) bool {
 	defer idx.mu.Unlock()
 	_, ok := idx.entries[strings.TrimSpace(sessionKey)]
 	return ok
+}
+
+// HasRevision checks the current launch and transcript progress before reusing a live index.
+func (idx *ChatTextIndex) HasRevision(key, revision string) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	elem := idx.entries[key]
+	return elem != nil && elem.Value.(IndexedSession).Revision == revision
+}
+
+// Prune removes stale results from one authoritative collection only.
+func (idx *ChatTextIndex) Prune(prefix string, keep map[string]bool) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for key, elem := range idx.entries {
+		if strings.HasPrefix(key, prefix) && !keep[key] {
+			idx.ll.Remove(elem)
+			delete(idx.entries, key)
+		}
+	}
 }
 
 // Len returns the number of indexed sessions currently in memory.
