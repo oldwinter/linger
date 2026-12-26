@@ -235,6 +235,9 @@ export async function recognizeImageViaLocalOcrDetailed(
   if (testOverrideRecognizer) {
     try {
       const text = await testOverrideRecognizer(imageBytes, mimeType);
+      if (options?.signal?.aborted) {
+        return { status: "unavailable", text: null };
+      }
       const trimmed = typeof text === "string" ? text.trim() : "";
       return trimmed.length > 0
         ? { status: "ok", text: trimmed }
@@ -272,6 +275,9 @@ export async function recognizeImageViaLocalOcrDetailed(
       return { status: "unavailable", text: null };
     }
     const parsed: unknown = await response.json();
+    if (options?.signal?.aborted) {
+      return { status: "unavailable", text: null };
+    }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { status: "unavailable", text: null };
     }

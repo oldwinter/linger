@@ -15,6 +15,7 @@ import {
   normalizeDocumentContent,
 } from "../../src/document-normalizer/document-normalizer-core.js";
 import {
+  DocumentNormalizationError,
   PDF_MEDIA_TYPE,
   SVG_MEDIA_TYPE,
   WorkerDocumentNormalizer,
@@ -208,6 +209,48 @@ function buildSparseTextWithImagePdf(
   const suffix = Buffer.from("\nendstream\nendobj\n", "ascii");
   parts.push(prefix, rgbPixels, suffix);
   offset += prefix.length + rgbPixels.length + suffix.length;
+
+  const xrefOffset = offset;
+  let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i += 1) {
+    xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  parts.push(Buffer.from(xref + trailer, "ascii"));
+  return Buffer.concat(parts);
+}
+
+function buildTwoPageScannedPdf(): Uint8Array {
+  const rgbPixels = Buffer.alloc(4 * 4 * 3, 180);
+  const contentStream = "q 100 0 0 100 10 10 cm /Im0 Do Q";
+
+  const header = Buffer.from("%PDF-1.4\n", "ascii");
+  const parts: Buffer[] = [header];
+  const offsets: number[] = [0];
+  let offset = header.length;
+
+  const textObjs = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im0 6 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im0 6 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    `5 0 obj\n<< /Length ${Buffer.byteLength(contentStream)} >>\nstream\n${contentStream}\nendstream\nendobj\n`,
+  ];
+  for (const obj of textObjs) {
+    offsets.push(offset);
+    const buf = Buffer.from(obj, "ascii");
+    parts.push(buf);
+    offset += buf.length;
+  }
+
+  offsets.push(offset);
+  const imgPrefix = Buffer.from(
+    `6 0 obj\n<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${rgbPixels.length} >>\nstream\n`,
+    "ascii",
+  );
+  const imgSuffix = Buffer.from("\nendstream\nendobj\n", "ascii");
+  parts.push(imgPrefix, rgbPixels, imgSuffix);
+  offset += imgPrefix.length + rgbPixels.length + imgSuffix.length;
 
   const xrefOffset = offset;
   let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
@@ -633,6 +676,65 @@ describe("Dimension C: Scanned PDF async OCR & pixel encoder bounds", () => {
     });
     expect(receivedRequest).toBe(true);
     expect(outcome).toEqual({ status: "unavailable", text: null });
+  });
+
+  it("rejects with DOCUMENT_NORMALIZATION_UNAVAILABLE when aborted mid-flight during real scan-en.pdf HTTP OCR", async () => {
+    const scanPdf = await readFile(new URL("scan-en.pdf", localFixturesDir));
+    const abortController = new AbortController();
+    let sawOcrRequest = false;
+    const srv = http.createServer((_req, _res) => {
+      sawOcrRequest = true;
+      // Abort deterministically once the hanging OCR request is in flight.
+      abortController.abort();
+    });
+    servers.push(srv);
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("expected tcp");
+
+    const dir = await mkdtemp(path.join(tmpdir(), "linger-pdf-ocr-abort-"));
+    tempDirs.push(dir);
+    const gwPath = path.join(dir, "gateway.json");
+    await writeFile(
+      gwPath,
+      JSON.stringify({ url: `http://127.0.0.1:${addr.port}`, token: "tok" }),
+      "utf8",
+    );
+    setLocalOcrFallbackTestHooks({ gatewayFile: gwPath });
+
+    const error = await extractPdfMarkdown(scanPdf, {
+      ocrBudgetMs: 10_000,
+      signal: abortController.signal,
+    }).catch((err: unknown) => err);
+
+    expect(sawOcrRequest).toBe(true);
+    expect(error).toBeInstanceOf(DocumentNormalizationError);
+    expect(error).toMatchObject({
+      code: "DOCUMENT_NORMALIZATION_UNAVAILABLE",
+    });
+  });
+
+  it("rejects instead of returning partial text when aborted during OCR on a multi-page scanned PDF", async () => {
+    const twoPagePdf = buildTwoPageScannedPdf();
+    const abortController = new AbortController();
+    let ocrCalls = 0;
+    setLocalOcrFallbackTestHooks({
+      recognizer: async () => {
+        ocrCalls += 1;
+        abortController.abort();
+        return "Partial page 1 text that must not resolve after abort";
+      },
+    });
+
+    await expect(
+      extractPdfMarkdown(twoPagePdf, {
+        ocrBudgetMs: 10_000,
+        signal: abortController.signal,
+      }),
+    ).rejects.toMatchObject({
+      code: "DOCUMENT_NORMALIZATION_UNAVAILABLE",
+    });
+    expect(ocrCalls).toBe(1);
   });
 
   it("rejects short pixel buffers and subarray views in encodeRawPixelsAsPng without throwing or leaking OOB bytes", () => {
