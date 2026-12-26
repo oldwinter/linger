@@ -4,10 +4,25 @@ This document freezes the TeamHub Track B1 wire contract, realtime invalidation 
 
 ## Scope & Guarantees
 
-- **Zero PostgreSQL migrations**: Layout persistence and `queue-after` rules are stored in tenant-isolated local sidecar files (`0700` directories, `0600` files, written via temp file + `fsync` + atomic `rename`) under `<parent(TEAMHUB_ARTIFACT_STORAGE_ROOT)>/ops-canvas/`.
-- **Strict Tenant & Room Authorization**: Every endpoint requires an active Human session (`401 UNAUTHENTICATED` without one) and enforces tenant ownership (`404 NOT_FOUND` across tenant boundaries) plus room membership, `/btw` cabin ownership, and work item visibility boundaries.
-- **Honest Conflict Radar**: `conflicts[]` only reports real observable overlaps among active nodes (`workspace_overlap`, `worktree_overlap`, `branch_overlap`, `resource_lock`). When no real active overlap exists, the server returns `[]` and never fabricates conflicts.
-- **Uncompromising Redaction**: All titles, summaries, group labels, queue notes, resource keys, and `.canvas` exports pass through a hard redaction filter stripping API keys (`sk-*`, `pk-*`, `rk-*`, `hf_*`, `npm_*`, `AKIA*`, `AIza*`), GitHub/GitLab/Slack tokens (`ghp_*`, `github_pat_*`, `glpat-*`, `xoxb-*`), Bearer/Basic/JWT tokens, `Cookie:` / `Set-Cookie:` / `Authorization:` headers, PEM private key blocks (complete or truncated), credentialed URLs, and loopback capability paths.
+- **Zero PostgreSQL migrations & cross-process file locking**: Layout persistence and `queue-after` rules are stored in local sidecar files (`0700` directories, `0600` files, written via temp file + `fsync` + atomic `rename`) under `<parent(TEAMHUB_ARTIFACT_STORAGE_ROOT)>/ops-canvas/`. Read-modify-write cycles (including multi-hop DAG cycle checks) are serialized per file using cross-process advisory file locking (`flock` on POSIX, `LockFileEx` on Windows). B1 sidecar locking guarantees strict serialization on a single host or lock-coherent shared volume; multi-host HA deployments without shared POSIX/Windows file locks are out of scope for B1.
+- **Strict Tenant, Room & Per-Account Authorization**:
+  - Every endpoint requires an active Human session (`401 UNAUTHENTICATED` without one) and enforces tenant ownership (`404 NOT_FOUND` across tenant boundaries) plus room membership, `/btw` cabin ownership, and work item visibility boundaries.
+  - `queue-after` rules record their creating `(accountId, humanActorId)`. `POST /queue-after` verifies caller visibility of both `waitForNodeId` and `queuedNodeId` **before** per-account `(tenantId, accountId, operationId)` idempotency lookup. `GET /snapshot` and `GET /export.canvas` return only rules owned by the signed-in account whose referenced nodes remain visible. `DELETE /queue-after/{ruleId}` enforces owner matching and returns `404 OPS_CANVAS_RULE_NOT_FOUND` to other accounts in the same tenant.
+- **Completable `queue-after` Orchestration & Production Wake Delivery**:
+  - `waitForNodeId` is restricted to completable node kinds: `task`, `agent`, and `automation` (non-completable kinds such as `room`, `side_chat`, and `approval` are rejected with `400 INVALID_REQUEST`).
+  - If `waitForNodeId` is already in terminal `done` state at creation time, the rule dispatches immediately in a single shot instead of stranding in `queued`.
+  - Event-driven completion hooks wire `agentruntimestate.OnAgentLocalWorkSettled`, `workitem.OnWorkItemSettled`, `taskexecution.OnTaskSettled`, and `reminder.OnRoutineRunSettled` (and `NodeSucceeded` honors resolved tasks even after archival).
+  - Production `WakeDispatcher` delivers real downstream wakes (`agent_runtime` handoff messages via `messagecreation.CardHandoff` + `Publish` for tasks/agents/rooms, `reminders.RunNow` for automations, plus durable `realtime.Invalidate`). Rules transition `queued -> ready` before wake execution and only commit `ready -> dispatched` after wake delivery succeeds; transient failures remain `ready` for retry instead of being silently dropped.
+  - `MaxQueueRulesPerTenant` (`1000`) counts active (`queued`/`ready`) rules only (`409 OPS_CANVAS_QUEUE_LIMIT_EXCEEDED`). Completed/cancelled terminal rules are automatically trimmed to the newest `200` audit records on write and never participate in cycle checks or duplicate-edge checks.
+- **Honest Conflict Radar**:
+  - `conflicts[]` only inspects actively **running** executions (`status == "running"`) and live `herdr` terminal leases. `queued`-only runs and `in_progress` tasks without an active running execution or live terminal never produce conflicts.
+  - Task workspace occupancy resolves from the active run's executing Agent rather than blindly attributing to `AssigneeActorIDs[0]`.
+  - `workspace_overlap` matches real `(ComputerID, WorkspaceGrantID)` assignments on active non-isolated runs and real `herdr` terminal `Cwd` ancestor/equal paths; `local_computers.workspace_grants` wire JSON (`{grant_id, label, mode}`) carries no host path and is never speculatively parsed for `path`/`root_path`.
+  - Isolated worktree tasks (`RunSpecV1.worktree.enabled == true`) sharing the same `base_branch` (for example `"main"`) produce **zero** `branch_overlap` or `workspace_overlap` conflicts; `base_branch` is never treated as a mutable working branch.
+  - When no real active overlap exists, the server returns `[]` and never fabricates conflicts.
+- **Uncompromising Whitelist `.canvas` Export & Redaction**:
+  - All snapshot strings, group labels, queue notes, and resource keys pass through hard credential redaction stripping API keys (`sk-*`, `pk-*`, `rk-*`, `hf_*`, `npm_*`, `AKIA*`, `AIza*`), Google OAuth tokens (`ya29.*`), GitHub/GitLab/Slack tokens (`ghp_*`, `github_pat_*`, `glpat-*`, `xoxb-*`), Slack incoming webhooks (`https://hooks.slack.com/services/...`), AWS SigV4 query signatures (`X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`), Bearer/Basic/JWT tokens, `Cookie:` / `Set-Cookie:` / `Authorization:` headers, PEM private key blocks (complete or truncated), credentialed URLs, and loopback capability paths.
+  - `GET /export.canvas` applies a **strict field whitelist**: it emits only sanitized entity kinds, status badges, short redacted titles (fixed safe category templates for approval/question cards), fixed-template minimal summaries, canonical blocker IDs, group frames, and enum edge labels. Raw `question` prompts, error messages, wait reasons, routine run summaries, message bodies, and all local absolute/home filesystem paths (`/Users/...`, `/home/...`, `/tmp/...`, `~/...`, `C:\...`, UNC paths) are never emitted.
 
 ---
 
@@ -15,13 +30,13 @@ This document freezes the TeamHub Track B1 wire contract, realtime invalidation 
 
 All routes are mounted under `teamhub-public` (`contracts/openapi/paths/teamhub-public-ops-canvas-lingerx.yaml`):
 
-| Method   | Path                                                     | Operation ID                | Status Codes                                      | Notes                                                                                                                                                                                            |
-| -------- | -------------------------------------------------------- | --------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET`    | `/v0/tenants/{tenantId}/ops-canvas/snapshot`             | `getOpsCanvasSnapshot`      | `200`, `401`, `404`                               | Unified topology snapshot (`generatedAt`, `revision`, `nodes[]`, `edges[]`, `conflicts[]`, `queueRules[]`, `layout`). `Cache-Control: no-store`.                                                 |
-| `POST`   | `/v0/tenants/{tenantId}/ops-canvas/queue-after`          | `createOpsCanvasQueueAfter` | `201`, `200` (replay), `400`, `401`, `404`, `409` | Idempotent `A -> B` queue-after rule creation with anti-self and multi-hop anti-cycle enforcement.                                                                                               |
-| `DELETE` | `/v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}` | `cancelOpsCanvasQueueAfter` | `200`, `401`, `404`, `409`                        | Cancels an armed rule and returns terminal `status: "cancelled"`. Idempotent on already-cancelled rules.                                                                                         |
-| `PUT`    | `/v0/tenants/{tenantId}/ops-canvas/layout`               | `putOpsCanvasLayout`        | `200`, `400`, `401`, `404`, `413`                 | Persists bounded node coordinates, group frames, viewport, and `viewMode` locally (`0600` atomic write, `512 KiB` HTTP cap, max `2000` nodes / `200` groups).                                    |
-| `GET`    | `/v0/tenants/{tenantId}/ops-canvas/export.canvas`        | `exportOpsCanvasDocument`   | `200`, `401`, `404`                               | Returns redacted [JSON Canvas 1.0](https://jsoncanvas.org/spec/1.0/) (`Content-Type: application/json; charset=utf-8`, `Content-Disposition: attachment; filename="lingerx-ops-canvas.canvas"`). |
+| Method   | Path                                                     | Operation ID                | Status Codes                                             | Notes                                                                                                                                                                                                    |
+| -------- | -------------------------------------------------------- | --------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/v0/tenants/{tenantId}/ops-canvas/snapshot`             | `getOpsCanvasSnapshot`      | `200`, `401`, `404`, `503`                               | Unified topology snapshot (`generatedAt`, `revision`, `nodes[]`, `edges[]`, `conflicts[]`, `queueRules[]`, `layout`). `Cache-Control: no-store`.                                                         |
+| `POST`   | `/v0/tenants/{tenantId}/ops-canvas/queue-after`          | `createOpsCanvasQueueAfter` | `201`, `200` (replay), `400`, `401`, `404`, `409`, `503` | Per-account idempotent `A -> B` queue-after rule creation with visibility-first, completable-kind, anti-self, multi-hop anti-cycle, and active-limit enforcement; dispatches immediately if `A` is done. |
+| `DELETE` | `/v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}` | `cancelOpsCanvasQueueAfter` | `200`, `400`, `401`, `404`, `409`, `503`                 | Cancels an owned queued/ready rule and returns terminal `status: "cancelled"`. Idempotent on already-cancelled owned rules; returns `404` for rules owned by another account.                            |
+| `PUT`    | `/v0/tenants/{tenantId}/ops-canvas/layout`               | `putOpsCanvasLayout`        | `200`, `400`, `401`, `404`, `413`, `503`                 | Persists bounded node coordinates (`nodes` required, duplicate trimmed IDs rejected), group frames, viewport, and `viewMode` locally (`0600` atomic write + file lock, `512 KiB` HTTP cap).              |
+| `GET`    | `/v0/tenants/{tenantId}/ops-canvas/export.canvas`        | `exportOpsCanvasDocument`   | `200`, `401`, `404`, `503`                               | Returns strictly whitelisted, path-and-secret redacted [JSON Canvas 1.0](https://jsoncanvas.org/spec/1.0/) attachment (`lingerx-ops-canvas.canvas`).                                                     |
 
 ### Canonical Node IDs
 
@@ -50,7 +65,7 @@ Clients subscribe to TeamHub's existing SSE stream `GET /v0/events` via `createT
       "id": "ten_01JZOPS000000000000000001"
     }
     ```
-  - Emitted immediately on layout saves, queue-after create/cancel/dispatch transitions, and `agentruntimestate.OnAgentLocalWorkSettled` callbacks.
+  - Emitted immediately on layout saves, queue-after create/cancel/dispatch transitions, and post-commit settlement callbacks (`OnAgentLocalWorkSettled`, `OnWorkItemSettled`, `OnTaskSettled`, `OnRoutineRunSettled`).
 - **Related Live Invalidation Hints to Coalesce-Refetch Snapshot**:
   - `room`, `room-run-status`, `room-background-tasks`, `agents`, `work-items`, `computers`, `herdr-core`, `directory`, plus `stream.resync` on reconnect.
   - Recommended client behavior: debounce/coalesce incoming hints (e.g. `150ms-300ms`) and issue one `GET /v0/tenants/{tenantId}/ops-canvas/snapshot`, comparing `revision` before re-rendering.
@@ -89,20 +104,22 @@ Clients subscribe to TeamHub's existing SSE stream `GET /v0/events` via `createT
 
 All errors use TeamHub's standard envelope `{"error": {"code", "message", "request_id", "details"?}}`. Clients should localize UI copy by `error.code`:
 
-| HTTP  | Error Code                           | When Returned                                                                                       | Structured Details                                                                             |
-| ----- | ------------------------------------ | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `400` | `OPS_CANVAS_SELF_DEPENDENCY`         | `waitForNodeId === queuedNodeId`                                                                    | `details[0] = { field: "queuedNodeId", code: "self_dependency", reason }`                      |
-| `409` | `OPS_CANVAS_DEPENDENCY_CYCLE`        | New edge introduces a cycle (`A -> B -> C -> A`)                                                    | `details[0] = { field: "waitForNodeId", code: "dependency_cycle", reason: "Cycle path: ..." }` |
-| `409` | `IDEMPOTENCY_KEY_REUSED`             | Same `(tenantId, operationId)` reused with different node pair                                      | —                                                                                              |
-| `409` | `OPS_CANVAS_DUPLICATE_QUEUE_RULE`    | Active rule already exists for the same `(waitForNodeId, queuedNodeId)` under another `operationId` | —                                                                                              |
-| `409` | `OPS_CANVAS_RULE_ALREADY_DISPATCHED` | Attempted to cancel a rule whose wake callback already fired                                        | —                                                                                              |
-| `404` | `OPS_CANVAS_NODE_NOT_FOUND`          | `waitForNodeId` or `queuedNodeId` does not exist or is not visible in this tenant                   | —                                                                                              |
-| `404` | `OPS_CANVAS_RULE_NOT_FOUND`          | `ruleId` does not exist in this tenant                                                              | —                                                                                              |
-| `413` | `OPS_CANVAS_PAYLOAD_TOO_LARGE`       | Layout request body exceeds `512 KiB`                                                               | `details[0] = { field: "body", code: "too_large", limit_bytes: 524288, reason }`               |
-| `400` | `OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED`   | Exceeds `2000` nodes, `200` groups, or `500` members per group                                      | —                                                                                              |
-| `400` | `INVALID_REQUEST`                    | Malformed JSON, non-finite coordinates, or out-of-range bounds                                      | —                                                                                              |
-| `401` | `UNAUTHENTICATED`                    | Missing or expired session                                                                          | —                                                                                              |
-| `404` | `NOT_FOUND`                          | Cross-tenant request                                                                                | —                                                                                              |
+| HTTP  | Error Code                           | When Returned                                                                                                      | Structured Details                                                                             |
+| ----- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `400` | `OPS_CANVAS_SELF_DEPENDENCY`         | `waitForNodeId === queuedNodeId`                                                                                   | `details[0] = { field: "queuedNodeId", code: "self_dependency", reason }`                      |
+| `409` | `OPS_CANVAS_DEPENDENCY_CYCLE`        | New edge introduces a cycle (`A -> B -> C -> A`) within the caller's active DAG                                    | `details[0] = { field: "waitForNodeId", code: "dependency_cycle", reason: "Cycle path: ..." }` |
+| `409` | `IDEMPOTENCY_KEY_REUSED`             | Same `(tenantId, accountId, operationId)` reused with different node pair                                          | —                                                                                              |
+| `409` | `OPS_CANVAS_DUPLICATE_QUEUE_RULE`    | Active rule already exists for the same `(waitForNodeId, queuedNodeId)` under another `operationId`                | —                                                                                              |
+| `409` | `OPS_CANVAS_RULE_ALREADY_DISPATCHED` | Attempted to cancel a rule whose wake callback is in flight or already dispatched                                  | —                                                                                              |
+| `409` | `OPS_CANVAS_QUEUE_LIMIT_EXCEEDED`    | Tenant has reached the active (`queued` + `ready`) rule cap (`1000`)                                               | —                                                                                              |
+| `404` | `OPS_CANVAS_NODE_NOT_FOUND`          | `waitForNodeId` or `queuedNodeId` does not exist or is not visible to the caller in this tenant                    | —                                                                                              |
+| `404` | `OPS_CANVAS_RULE_NOT_FOUND`          | `ruleId` does not exist or is not owned by the caller's account in this tenant                                     | —                                                                                              |
+| `413` | `OPS_CANVAS_PAYLOAD_TOO_LARGE`       | Layout request body exceeds `512 KiB`                                                                              | `details[0] = { field: "body", code: "too_large", limit_bytes: 524288, reason }`               |
+| `400` | `OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED`   | Exceeds `2000` nodes, `200` groups, or `500` members per group                                                     | —                                                                                              |
+| `400` | `INVALID_REQUEST`                    | Malformed JSON, missing `nodes`, duplicate trimmed node IDs, non-completable `waitForNodeId`, or out-of-range data | —                                                                                              |
+| `401` | `UNAUTHENTICATED`                    | Missing or expired session                                                                                         | —                                                                                              |
+| `404` | `NOT_FOUND`                          | Cross-tenant request                                                                                               | —                                                                                              |
+| `503` | `OPS_CANVAS_UNAVAILABLE`             | Agent Operations Canvas service is unavailable                                                                     | —                                                                                              |
 
 ---
 
@@ -156,7 +173,7 @@ All errors use TeamHub's standard envelope `{"error": {"code", "message", "reque
       "kind": "task",
       "title": "Implement Ops Canvas Track B1",
       "status": "working",
-      "summary": "In progress on branch oldwinter/lx-ops-canvas-b1",
+      "summary": "In progress",
       "roomId": "room_01JZOPSROOM0000000001",
       "taskId": "wi_01JZOPSTASK0000000001",
       "agentId": "act_01JZOPSAGENT000000001",
@@ -204,9 +221,9 @@ All errors use TeamHub's standard envelope `{"error": {"code", "message", "reque
     {
       "id": "approval:dec_01JZOPSDECISION000001",
       "kind": "approval",
-      "title": "Approve staging rollout",
+      "title": "CLI action confirmation",
       "status": "needs_you",
-      "summary": "Confirm staging deployment after checks pass",
+      "summary": "Awaiting CLI action confirmation",
       "roomId": "room_01JZOPSROOM0000000001",
       "taskId": "wi_01JZOPSTASK0000000002",
       "approvalId": "dec_01JZOPSDECISION000001",
@@ -309,7 +326,7 @@ All errors use TeamHub's standard envelope `{"error": {"code", "message", "reque
       "width": 320,
       "height": 160,
       "color": "5",
-      "text": "## Release War Room\n\n- Kind: `room`\n- Status: `working`\n- Summary: Running (1 active): Verify release candidates"
+      "text": "## Release War Room\n\n- Kind: `room`\n- Status: `working`\n- Summary: Active room execution"
     }
   ],
   "edges": []

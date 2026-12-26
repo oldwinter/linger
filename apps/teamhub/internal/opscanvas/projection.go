@@ -40,10 +40,20 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 		}
 	}
 
-	// Index agents by actor ID for cross-referencing task workspaces and names.
+	// Index agents by actor ID and active run ID, and tasks by ID so active
+	// agent runs inherit worktree isolation from their running task and tasks
+	// resolve occupancy from their actual executing agent (not AssigneeActorIDs[0]).
 	agentsByID := make(map[string]AgentRecord, len(raw.Agents))
+	agentByActiveRunID := make(map[string]AgentRecord, len(raw.Agents))
 	for _, ag := range raw.Agents {
 		agentsByID[ag.ActorID] = ag
+		if ag.ActiveRunID != "" {
+			agentByActiveRunID[ag.ActiveRunID] = ag
+		}
+	}
+	tasksByID := make(map[string]TaskRecord, len(raw.Tasks))
+	for _, tk := range raw.Tasks {
+		tasksByID[tk.ID] = tk
 	}
 
 	// Index pending approvals by room, task, and agent so blockedBy stays accurate.
@@ -180,13 +190,16 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 		case len(blockers) > 0:
 			status = NodeStatusNeedsYou
 			summary = fmt.Sprintf("Awaiting %d approval(s)", len(blockers))
-		case ag.ActiveRunStatus == "running" || ag.ActiveRunStatus == "queued":
+		case ag.ActiveRunStatus == "running":
 			status = NodeStatusWorking
 			if title := SanitizeSingleLine(ag.ActiveRunTitle, 140); title != "" {
 				summary = "Working: " + title
 			} else {
 				summary = "Executing active run"
 			}
+		case ag.ActiveRunStatus == "queued":
+			status = NodeStatusWaiting
+			summary = "Queued for next run"
 		case ag.ActiveRunStatus == "failed" || strings.TrimSpace(ag.LastError) != "":
 			status = NodeStatusError
 			if errMsg := SanitizeSingleLine(ag.LastError, 160); errMsg != "" {
@@ -220,8 +233,9 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 		}
 		nodesByID[nodeID] = node
 
-		if ag.ActiveRunStatus == "running" || ag.ActiveRunStatus == "queued" {
-			occupancy = append(occupancy, OccupancySignal{
+		// Emit real occupancy ONLY for actively running executions (never queued-only).
+		if ag.ActiveRunStatus == "running" {
+			sig := OccupancySignal{
 				NodeID:           nodeID,
 				NodeKind:         NodeKindAgent,
 				Active:           true,
@@ -232,7 +246,15 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 				ComputerID:       ag.ComputerID,
 				WorkspaceGrantID: ag.WorkspaceGrantID,
 				WorkspacePath:    ag.WorkspacePath,
-			})
+			}
+			if ag.ActiveRunTaskID != "" {
+				if runningTask, ok := tasksByID[ag.ActiveRunTaskID]; ok {
+					sig.WorktreeIsolated = runningTask.WorktreeEnabled
+					sig.WorktreeRef = runningTask.WorktreeRef
+					sig.BranchRef = runningTask.BranchRef
+				}
+			}
+			occupancy = append(occupancy, sig)
 		}
 	}
 
@@ -252,9 +274,18 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 		if roomID == "" {
 			roomID = tk.WorkRoomID
 		}
-		primaryAgentID := ""
-		if len(tk.AssigneeActorIDs) > 0 {
-			primaryAgentID = tk.AssigneeActorIDs[0]
+
+		// Resolve the actual executing agent from the active run rather than
+		// blindly assuming AssigneeActorIDs[0].
+		executingAgentID := strings.TrimSpace(tk.ActiveRunAgentID)
+		if executingAgentID == "" && tk.ActiveRunID != "" {
+			if ag, ok := agentByActiveRunID[tk.ActiveRunID]; ok {
+				executingAgentID = ag.ActorID
+			}
+		}
+		displayAgentID := executingAgentID
+		if displayAgentID == "" && len(tk.AssigneeActorIDs) > 0 {
+			displayAgentID = tk.AssigneeActorIDs[0]
 		}
 
 		title := SanitizeSingleLine(tk.Title, MaxTitleRunes)
@@ -274,7 +305,7 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 			Summary:   SanitizeSingleLine(summary, MaxSummaryRunes),
 			RoomID:    roomID,
 			TaskID:    tk.ID,
-			AgentID:   primaryAgentID,
+			AgentID:   displayAgentID,
 			RunID:     tk.ActiveRunID,
 			BlockedBy: sortUnique(blockers),
 			Triggers:  []Trigger{},
@@ -295,12 +326,21 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 			}
 		}
 
-		// Record real observable occupancy only when task is active.
-		isActiveTask := status == NodeStatusWorking
-		if isActiveTask {
+		// Record real observable occupancy ONLY for actively running task
+		// executions or live bound herdr terminals (never queued-only or
+		// in_progress tasks without an active run/terminal). Evaluating this
+		// independently of NodeStatusNeedsYou ensures blocked terminals still
+		// report their real Cwd and terminal locks.
+		hasRunningExecution := strings.EqualFold(strings.TrimSpace(tk.ActiveRunStatus), "running") ||
+			strings.EqualFold(strings.TrimSpace(tk.ExecutionStatus), "running")
+		if hasRunningExecution {
+			occupancyAgentID := executingAgentID
+			if occupancyAgentID == "" && len(tk.AssigneeActorIDs) == 1 {
+				occupancyAgentID = tk.AssigneeActorIDs[0]
+			}
 			var computerID, grantID, wsPath string
-			if primaryAgentID != "" {
-				if ag, ok := agentsByID[primaryAgentID]; ok {
+			if occupancyAgentID != "" {
+				if ag, ok := agentsByID[occupancyAgentID]; ok {
 					computerID = ag.ComputerID
 					grantID = ag.WorkspaceGrantID
 					wsPath = ag.WorkspacePath
@@ -324,7 +364,7 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 				Active:           true,
 				RunID:            tk.ActiveRunID,
 				TaskID:           tk.ID,
-				AgentID:          primaryAgentID,
+				AgentID:          occupancyAgentID,
 				RoomID:           roomID,
 				ComputerID:       computerID,
 				WorkspaceGrantID: grantID,
@@ -334,6 +374,27 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 				BranchRef:        tk.BranchRef,
 				ResourceLocks:    locks,
 			})
+		} else if len(taskTerminals) > 0 {
+			for _, term := range taskTerminals {
+				var locks []string
+				if term.ComputerID != "" && term.Address != "" {
+					locks = append(locks, "terminal:"+term.ComputerID+"/"+term.Address)
+				}
+				if len(locks) == 0 && term.Cwd == "" {
+					continue
+				}
+				occupancy = append(occupancy, OccupancySignal{
+					NodeID:        nodeID,
+					NodeKind:      NodeKindTask,
+					Active:        true,
+					TaskID:        tk.ID,
+					AgentID:       executingAgentID,
+					RoomID:        roomID,
+					ComputerID:    term.ComputerID,
+					WorkspacePath: term.Cwd,
+					ResourceLocks: locks,
+				})
+			}
 		}
 	}
 
@@ -422,13 +483,18 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 	// 5. Approvals (Pending Decisions).
 	for _, ap := range raw.Approvals {
 		nodeID := ApprovalNodeID(ap.DecisionID)
-		title := SanitizeSingleLine(ap.Title, MaxTitleRunes)
-		if title == "" {
-			title = "Pending approval"
+		defaultTitle, defaultSummary := approvalCategoryTemplates(ap.DecisionKind)
+		title := defaultTitle
+		if !strings.EqualFold(strings.TrimSpace(ap.DecisionKind), "question") {
+			if candidate := SanitizeSingleLine(ap.Title, MaxTitleRunes); candidate != "" {
+				title = candidate
+			}
 		}
-		summary := SanitizeSingleLine(ap.Summary, MaxSummaryRunes)
-		if summary == "" {
-			summary = "Awaiting human decision"
+		summary := defaultSummary
+		if !strings.EqualFold(strings.TrimSpace(ap.DecisionKind), "question") {
+			if candidate := SanitizeSingleLine(ap.Summary, MaxSummaryRunes); candidate != "" && !strings.EqualFold(candidate, "decision_requested") {
+				summary = candidate
+			}
 		}
 
 		node := Node{
@@ -489,20 +555,24 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 	}
 	occupancy = append(occupancy, raw.ExtraOccupancy...)
 
-	// 7. Apply active queue-after rules onto edges & blockedBy.
+	// 7. Apply account-owned queue-after rules onto edges & blockedBy, strictly
+	// filtering to rules whose referenced nodes remain visible to this caller.
 	cleanRules := make([]QueueRule, 0, len(rules))
 	for _, rule := range rules {
+		if _, hasA := nodesByID[rule.WaitForNodeID]; !hasA {
+			continue
+		}
+		if _, hasB := nodesByID[rule.QueuedNodeID]; !hasB {
+			continue
+		}
 		copied := cloneQueueRule(rule)
 		copied.Note = SanitizeSingleLine(copied.Note, MaxNoteRunes)
 		cleanRules = append(cleanRules, copied)
 		if copied.Status == QueueRuleStatusQueued || copied.Status == QueueRuleStatusReady {
-			if _, hasA := nodesByID[copied.WaitForNodeID]; hasA {
-				if target, hasB := nodesByID[copied.QueuedNodeID]; hasB {
-					target.BlockedBy = sortUnique(append(target.BlockedBy, copied.WaitForNodeID))
-					nodesByID[copied.QueuedNodeID] = target
-					addEdge(EdgeKindQueuedAfter, copied.WaitForNodeID, copied.QueuedNodeID, "queued after")
-				}
-			}
+			target := nodesByID[copied.QueuedNodeID]
+			target.BlockedBy = sortUnique(append(target.BlockedBy, copied.WaitForNodeID))
+			nodesByID[copied.QueuedNodeID] = target
+			addEdge(EdgeKindQueuedAfter, copied.WaitForNodeID, copied.QueuedNodeID, "queued after")
 		}
 	}
 	sortQueueRules(cleanRules)
@@ -572,7 +642,7 @@ func deriveTaskStatus(tk TaskRecord, hasApproval, hasBlockedTerminal bool) NodeS
 	if hasApproval || hasBlockedTerminal || execStatus == "waiting_for_approval" {
 		return NodeStatusNeedsYou
 	}
-	if runStatus == "running" || runStatus == "queued" || execStatus == "running" || execStatus == "queued" {
+	if runStatus == "running" || execStatus == "running" {
 		return NodeStatusWorking
 	}
 	if state == "resolved" {
@@ -584,10 +654,42 @@ func deriveTaskStatus(tk TaskRecord, hasApproval, hasBlockedTerminal bool) NodeS
 	if runStatus == "failed" || execStatus == "failed" {
 		return NodeStatusError
 	}
+	if runStatus == "queued" || execStatus == "queued" {
+		return NodeStatusWaiting
+	}
 	if state == "in_progress" {
 		return NodeStatusWorking
 	}
 	return NodeStatusWaiting
+}
+
+// approvalCategoryTemplates maps DecisionKind values to minimal-disclosure
+// fixed templates that never expose private prompts, paths, or raw intent enums.
+func approvalCategoryTemplates(decisionKind string) (title, summary string) {
+	switch strings.ToLower(strings.TrimSpace(decisionKind)) {
+	case "question":
+		return "Question awaiting reply", "Waiting for human response"
+	case "runtime_permission":
+		return "Runtime permission approval", "Awaiting runtime permission decision"
+	case "computer_permission":
+		return "Computer permission approval", "Awaiting computer permission decision"
+	case "cli_action_confirmation":
+		return "CLI action confirmation", "Awaiting CLI action confirmation"
+	case "connector_write":
+		return "Connector write approval", "Awaiting external write approval"
+	case "agent_change":
+		return "Agent change approval", "Awaiting agent configuration decision"
+	case "room_creation":
+		return "Room creation approval", "Awaiting room creation decision"
+	case "external_access_request":
+		return "External access approval", "Awaiting external access decision"
+	case "secure_form":
+		return "Secure form awaiting input", "Awaiting human form submission"
+	case "web_site_auth", "connection_auth", "browser_connection", "provider_key", "search_key":
+		return "Connection setup approval", "Awaiting connection authorization"
+	default:
+		return "Pending approval", "Awaiting human approval"
+	}
 }
 
 func deriveTaskSummary(tk TaskRecord, status NodeStatus, approvalCount, terminalCount int) string {

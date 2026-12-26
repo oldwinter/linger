@@ -10476,7 +10476,7 @@ export interface paths {
     };
     /**
      * Read the signed-in Human's tenant-scoped Agent Operations Canvas topology snapshot.
-     * @description Aggregates real observable Rooms, Side Chats, Agents, Tasks, Approvals, and Automations strictly scoped to the authenticated Human's Tenant and Room memberships, alongside honest concurrent occupancy conflicts, active queue-after dependency rules, and persisted canvas layout. Realtime invalidations arrive over GET /v0/events as resource.invalidated with resource ops-canvas.
+     * @description Aggregates real observable Rooms, Side Chats, Agents, Tasks, Approvals, and Automations strictly scoped to the authenticated Human's Tenant and Room memberships, alongside honest concurrent occupancy conflicts (running executions and live herdr terminals only), account-scoped queue-after dependency rules, and persisted canvas layout. Realtime invalidations arrive over GET /v0/events as resource.invalidated with resource ops-canvas.
      */
     get: operations["getOpsCanvasSnapshot"];
     put?: never;
@@ -10500,7 +10500,7 @@ export interface paths {
     put?: never;
     /**
      * Create or idempotently replay a queue-after dependency rule on the Agent Operations Canvas.
-     * @description Queues queuedNodeId to wake once waitForNodeId enters terminal done state. Enforces per-tenant node visibility, rejects self-dependencies (400 OPS_CANVAS_SELF_DEPENDENCY) and multi-hop dependency cycles (409 OPS_CANVAS_DEPENDENCY_CYCLE), and preserves idempotency by (tenantId, operationId).
+     * @description Queues queuedNodeId to wake once waitForNodeId enters terminal done state. Enforces caller visibility of both nodes first, restricts waitForNodeId to completable kinds (task, agent, automation), rejects self-dependencies (400 OPS_CANVAS_SELF_DEPENDENCY), multi-hop dependency cycles (409 OPS_CANVAS_DEPENDENCY_CYCLE), and active queue cap overflow (409 OPS_CANVAS_QUEUE_LIMIT_EXCEEDED), preserves per-account idempotency by (tenantId, accountId, operationId), and immediately dispatches once if waitForNodeId is already done.
      */
     post: operations["createOpsCanvasQueueAfter"];
     delete?: never;
@@ -10523,8 +10523,8 @@ export interface paths {
     put?: never;
     post?: never;
     /**
-     * Cancel an existing queue-after dependency rule.
-     * @description Cancels a queued rule so the queued node will never be woken by this rule, returning terminal status cancelled. Re-cancelling an already cancelled rule is idempotent.
+     * Cancel an existing queue-after dependency rule owned by the caller.
+     * @description Cancels a queued or ready rule owned by the signed-in account so the queued node will never be woken by this rule, returning terminal status cancelled. Re-cancelling an already cancelled rule owned by the same account is idempotent.
      */
     delete: operations["cancelOpsCanvasQueueAfter"];
     options?: never;
@@ -10544,7 +10544,7 @@ export interface paths {
     get?: never;
     /**
      * Persist the signed-in Human's Agent Operations Canvas node and group geometry locally.
-     * @description Validates bounded node coordinates, group geometries, viewport, and view mode preference and persists them atomically to tenant-and-account isolated 0600 local sidecar storage.
+     * @description Validates bounded node coordinates (rejecting missing nodes or duplicate trimmed node IDs), group geometries, viewport, and view mode preference and persists them atomically to tenant-and-account isolated 0600 local sidecar storage guarded by cross-process file locking.
      */
     put: operations["putOpsCanvasLayout"];
     post?: never;
@@ -10565,7 +10565,7 @@ export interface paths {
     };
     /**
      * Export the Agent Operations Canvas as a strictly redacted Obsidian JSON Canvas 1.0 (.canvas) file.
-     * @description Builds a JSON Canvas 1.0 document containing only redacted titles, minimal-disclosure status summaries, group frames, and safe edge labels. Strips API keys, GitHub/Slack/JWT/Bearer tokens, Cookie headers, PEM private keys, and credentialed URLs before emission.
+     * @description Builds a JSON Canvas 1.0 document using a strict field whitelist: only sanitized node kinds, status badges, short redacted titles (fixed templates for approval/question cards), fixed-template minimal summaries, canonical blocker IDs, group frames, and enum edge labels are emitted. Strips API keys, GitHub/GitLab/Slack tokens, Slack incoming webhooks, Google OAuth ya29 tokens, AWS SigV4 query signatures, JWT/Bearer tokens, Cookie headers, PEM private keys, credentialed URLs, and all local absolute or home-directory filesystem paths before emission.
      */
     get: operations["exportOpsCanvasDocument"];
     put?: never;
@@ -50347,6 +50347,7 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   createOpsCanvasQueueAfter: {
@@ -50386,6 +50387,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   cancelOpsCanvasQueueAfter: {
@@ -50409,9 +50411,11 @@ export interface operations {
           "application/json": components["schemas"]["OpsCanvasQueueAfterCancelResponse"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   putOpsCanvasLayout: {
@@ -50442,6 +50446,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   exportOpsCanvasDocument: {
@@ -50468,6 +50473,7 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalMomentsEdition: {

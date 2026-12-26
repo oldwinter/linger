@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -142,7 +143,7 @@ func (r *postgresReader) NodeSucceeded(ctx context.Context, tenantID, nodeID str
 		err := r.pool.QueryRow(ctx, `
 SELECT state, coalesce(resolution, '')::text
 FROM work_items
-WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL`, tenantID, rawID).Scan(&state, &resolution)
+WHERE tenant_id = $1 AND id = $2`, tenantID, rawID).Scan(&state, &resolution)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
@@ -376,7 +377,7 @@ LIMIT $4`
 		if updatedAt.Valid {
 			rec.UpdatedAt = updatedAt.Time.UTC()
 		}
-		rec.WorkspacePath, rec.WorkspaceLabel = resolveWorkspaceGrantMetadata(grantsJSON, rec.WorkspaceGrantID)
+		rec.WorkspaceLabel = resolveWorkspaceGrantLabel(grantsJSON, rec.WorkspaceGrantID)
 		agents = append(agents, rec)
 		agentIDs = append(agentIDs, rec.ActorID)
 		visibleSet[rec.ActorID] = struct{}{}
@@ -695,22 +696,27 @@ func extractInboxRecords(
 		if dec.AlterEgoTaskID != nil {
 			taskID = strings.TrimSpace(*dec.AlterEgoTaskID)
 		}
-		title := strings.TrimSpace(card.Title)
-		if title == "" {
-			title = strings.TrimSpace(card.Intent)
-		}
-		summary := strings.TrimSpace(card.Intent)
-		if summary == "" {
-			summary = "Awaiting human approval"
+		decisionKind := strings.TrimSpace(string(card.Kind))
+		defaultTitle, defaultSummary := approvalCategoryTemplates(decisionKind)
+		title := defaultTitle
+		// Private question prompts live in card.Title and must never be copied
+		// verbatim onto the canvas. Non-question approvals keep a short redacted
+		// title for the live snapshot while .canvas export still applies strict
+		// fixed-template whitelisting.
+		if !strings.EqualFold(decisionKind, "question") {
+			if candidate := strings.TrimSpace(card.Title); candidate != "" {
+				title = candidate
+			}
 		}
 		approvals = append(approvals, ApprovalRecord{
-			DecisionID: dec.DecisionID,
-			Title:      title,
-			Summary:    summary,
-			RoomID:     roomID,
-			TaskID:     taskID,
-			AgentID:    agentID,
-			CreatedAt:  dec.CreatedAt.UTC(),
+			DecisionID:   dec.DecisionID,
+			DecisionKind: decisionKind,
+			Title:        title,
+			Summary:      defaultSummary,
+			RoomID:       roomID,
+			TaskID:       taskID,
+			AgentID:      agentID,
+			CreatedAt:    dec.CreatedAt.UTC(),
 		})
 	}
 
@@ -759,9 +765,10 @@ func attachRunsToEntities(rooms []RoomRecord, agents []AgentRecord, tasks []Task
 	}
 
 	for _, run := range runs {
-		isActive := run.Status == "running" || run.Status == "queued"
+		isRunning := run.Status == "running"
+		isActive := isRunning || run.Status == "queued"
 		if idx, ok := roomIdx[run.RoomID]; ok {
-			if isActive {
+			if isRunning {
 				rooms[idx].ActiveRunCount++
 				if rooms[idx].ActiveRunID == "" {
 					rooms[idx].ActiveRunID = run.RunID
@@ -775,8 +782,15 @@ func attachRunsToEntities(rooms []RoomRecord, agents []AgentRecord, tasks []Task
 			}
 		}
 		if idx, ok := agentIdx[run.AgentActorID]; ok {
-			// runs are sorted newest-first; active run takes priority over terminal runs.
-			if isActive && (agents[idx].ActiveRunStatus != "running" && agents[idx].ActiveRunStatus != "queued") {
+			// runs are sorted newest-first; running takes priority over queued,
+			// which takes priority over terminal runs.
+			if isRunning && agents[idx].ActiveRunStatus != "running" {
+				agents[idx].ActiveRunID = run.RunID
+				agents[idx].ActiveRunRoomID = run.RoomID
+				agents[idx].ActiveRunTaskID = run.TaskID
+				agents[idx].ActiveRunStatus = run.Status
+				agents[idx].ActiveRunTitle = run.VisibilityTitle
+			} else if isActive && agents[idx].ActiveRunStatus != "running" && agents[idx].ActiveRunStatus != "queued" {
 				agents[idx].ActiveRunID = run.RunID
 				agents[idx].ActiveRunRoomID = run.RoomID
 				agents[idx].ActiveRunTaskID = run.TaskID
@@ -796,11 +810,17 @@ func attachRunsToEntities(rooms []RoomRecord, agents []AgentRecord, tasks []Task
 		}
 		if run.TaskID != "" {
 			if idx, ok := taskIdx[run.TaskID]; ok {
-				if isActive && (tasks[idx].ActiveRunStatus != "running" && tasks[idx].ActiveRunStatus != "queued") {
+				if isRunning && tasks[idx].ActiveRunStatus != "running" {
 					tasks[idx].ActiveRunID = run.RunID
+					tasks[idx].ActiveRunAgentID = run.AgentActorID
+					tasks[idx].ActiveRunStatus = run.Status
+				} else if isActive && tasks[idx].ActiveRunStatus != "running" && tasks[idx].ActiveRunStatus != "queued" {
+					tasks[idx].ActiveRunID = run.RunID
+					tasks[idx].ActiveRunAgentID = run.AgentActorID
 					tasks[idx].ActiveRunStatus = run.Status
 				} else if tasks[idx].ActiveRunStatus == "" {
 					tasks[idx].ActiveRunID = run.RunID
+					tasks[idx].ActiveRunAgentID = run.AgentActorID
 					tasks[idx].ActiveRunStatus = run.Status
 				}
 				if run.UpdatedAt.After(tasks[idx].UpdatedAt) {
@@ -811,32 +831,33 @@ func attachRunsToEntities(rooms []RoomRecord, agents []AgentRecord, tasks []Task
 	}
 }
 
-func resolveWorkspaceGrantMetadata(raw []byte, grantID string) (pathVal, label string) {
+// resolveWorkspaceGrantLabel extracts the human-readable grant label from the
+// real local_computers.workspace_grants wire JSON ({grant_id, label, mode}).
+// Host filesystem paths are not present on workspace_grants and are never guessed.
+func resolveWorkspaceGrantLabel(raw []byte, grantID string) string {
 	if len(raw) == 0 || grantID == "" {
-		return "", ""
+		return ""
 	}
 	var grants []struct {
-		GrantID  string `json:"grant_id"`
-		ID       string `json:"id"`
-		Path     string `json:"path"`
-		RootPath string `json:"root_path"`
-		Label    string `json:"label"`
+		GrantID string `json:"grant_id"`
+		Label   string `json:"label"`
+		Mode    string `json:"mode"`
 	}
 	if err := json.Unmarshal(raw, &grants); err != nil {
-		return "", ""
+		return ""
 	}
 	for _, g := range grants {
-		if g.GrantID == grantID || g.ID == grantID {
-			p := strings.TrimSpace(g.Path)
-			if p == "" {
-				p = strings.TrimSpace(g.RootPath)
-			}
-			return p, strings.TrimSpace(g.Label)
+		if g.GrantID == grantID {
+			return strings.TrimSpace(g.Label)
 		}
 	}
-	return "", ""
+	return ""
 }
 
+// extractTaskOccupancyMetadata reads ONLY real persisted task occupancy facts:
+// external_links (worktree, herdr_terminal) and the real RunSpecV1 worktree
+// isolation flag. BaseBranch is intentionally never treated as an active working
+// branch because isolated worktrees branch independently from base_branch.
 func extractTaskOccupancyMetadata(rec *TaskRecord, links []workitem.ExternalLink, latestSpecRaw []byte) {
 	for _, link := range links {
 		switch strings.ToLower(strings.TrimSpace(link.Kind)) {
@@ -856,37 +877,12 @@ func extractTaskOccupancyMetadata(rec *TaskRecord, links []workitem.ExternalLink
 	if len(latestSpecRaw) == 0 {
 		return
 	}
-	var spec struct {
-		Worktree *struct {
-			Enabled    bool   `json:"enabled"`
-			BaseBranch string `json:"base_branch"`
-			Branch     string `json:"branch"`
-			Path       string `json:"path"`
-		} `json:"worktree"`
-		ResourceLocks []string `json:"resource_locks"`
-	}
+	var spec taskexecution.RunSpecV1
 	if err := json.Unmarshal(latestSpecRaw, &spec); err != nil {
 		return
 	}
-	if spec.Worktree != nil {
-		if spec.Worktree.Enabled {
-			rec.WorktreeEnabled = true
-		}
-		if rec.WorktreeRef == "" && strings.TrimSpace(spec.Worktree.Path) != "" {
-			rec.WorktreeRef = strings.TrimSpace(spec.Worktree.Path)
-		}
-		if rec.BranchRef == "" {
-			if b := strings.TrimSpace(spec.Worktree.Branch); b != "" {
-				rec.BranchRef = b
-			} else if b := strings.TrimSpace(spec.Worktree.BaseBranch); b != "" {
-				rec.BranchRef = b
-			}
-		}
-	}
-	for _, lock := range spec.ResourceLocks {
-		if trimmed := strings.TrimSpace(lock); trimmed != "" {
-			rec.ResourceLocks = append(rec.ResourceLocks, trimmed)
-		}
+	if spec.Worktree != nil && spec.Worktree.Enabled {
+		rec.WorktreeEnabled = true
 	}
 }
 

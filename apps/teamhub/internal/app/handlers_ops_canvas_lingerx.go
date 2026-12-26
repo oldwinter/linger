@@ -142,6 +142,11 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		return
 	}
 
+	if req.Nodes == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas layout nodes map is required")
+		return
+	}
+
 	domainLayout := fromPublicOpsCanvasLayoutRequest(req)
 	saved, err := a.opsCanvas.SaveLayout(c.Request.Context(), scope, domainLayout)
 	if err != nil {
@@ -208,6 +213,8 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_DUPLICATE_QUEUE_RULE", err.Error())
 	case errors.Is(err, opscanvas.ErrRuleAlreadyDispatched):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_RULE_ALREADY_DISPATCHED", err.Error())
+	case errors.Is(err, opscanvas.ErrQueueLimitExceeded):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_QUEUE_LIMIT_EXCEEDED", err.Error())
 	case errors.Is(err, opscanvas.ErrNodeNotFound):
 		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_NODE_NOT_FOUND", err.Error())
 	case errors.Is(err, opscanvas.ErrRuleNotFound):

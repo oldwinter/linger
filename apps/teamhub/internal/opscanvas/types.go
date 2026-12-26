@@ -122,26 +122,27 @@ const (
 
 // Hard safety limits protecting local storage and HTTP decoding from abuse.
 const (
-	MaxLayoutBodyBytes     = 512 * 1024 // 512 KiB
-	MaxLayoutNodes         = 2000
-	MaxLayoutGroups        = 200
-	MaxGroupNodeIDs        = 500
-	MaxQueueRulesPerTenant = 1000
-	MaxNodeIDLength        = 200
-	MaxOperationIDLength   = 128
-	MaxNoteRunes           = 500
-	MaxTitleRunes          = 200
-	MaxSummaryRunes        = 240
-	MaxLabelRunes          = 160
-	MaxResourceKeyRunes    = 240
-	MinCoord               = -1_000_000.0
-	MaxCoord               = 1_000_000.0
-	MinNodeSize            = 40.0
-	MaxNodeSize            = 10_000.0
-	MinGroupSize           = 80.0
-	MaxGroupSize           = 20_000.0
-	MinZoom                = 0.05
-	MaxZoom                = 8.0
+	MaxLayoutBodyBytes            = 512 * 1024 // 512 KiB
+	MaxLayoutNodes                = 2000
+	MaxLayoutGroups               = 200
+	MaxGroupNodeIDs               = 500
+	MaxQueueRulesPerTenant        = 1000
+	MaxTerminalQueueRulesRetained = 200
+	MaxNodeIDLength               = 200
+	MaxOperationIDLength          = 128
+	MaxNoteRunes                  = 500
+	MaxTitleRunes                 = 200
+	MaxSummaryRunes               = 240
+	MaxLabelRunes                 = 160
+	MaxResourceKeyRunes           = 240
+	MinCoord                      = -1_000_000.0
+	MaxCoord                      = 1_000_000.0
+	MinNodeSize                   = 40.0
+	MaxNodeSize                   = 10_000.0
+	MinGroupSize                  = 80.0
+	MaxGroupSize                  = 20_000.0
+	MinZoom                       = 0.05
+	MaxZoom                       = 8.0
 )
 
 // Domain sentinel errors mapped to stable HTTP error envelopes by internal/app.
@@ -154,6 +155,7 @@ var (
 	ErrNodeNotFound          = errors.New("referenced ops canvas node was not found in this tenant")
 	ErrRuleNotFound          = errors.New("queue-after rule not found")
 	ErrRuleAlreadyDispatched = errors.New("queue-after rule has already dispatched and cannot be cancelled")
+	ErrQueueLimitExceeded    = errors.New("tenant active queue-after rule limit exceeded")
 	ErrPayloadTooLarge       = errors.New("ops canvas payload exceeds maximum allowed size")
 	ErrLayoutLimitExceeded   = errors.New("ops canvas layout exceeds configured node or group limits")
 	ErrUnavailable           = errors.New("ops canvas service unavailable")
@@ -230,10 +232,13 @@ type Conflict struct {
 	Severity    ConflictSeverity   `json:"severity"`
 }
 
-// QueueRule persists an idempotent A -> B queue-after orchestration rule.
+// QueueRule persists an idempotent A -> B queue-after orchestration rule scoped
+// to its creating account inside a tenant.
 type QueueRule struct {
 	RuleID        string          `json:"ruleId"`
 	TenantID      string          `json:"-"`
+	AccountID     string          `json:"accountId,omitempty"`
+	HumanActorID  string          `json:"humanActorId,omitempty"`
 	OperationID   string          `json:"operationId"`
 	WaitForNodeID string          `json:"waitForNodeId"`
 	QueuedNodeID  string          `json:"queuedNodeId"`
@@ -307,9 +312,11 @@ type QueueAfterResult struct {
 	IdempotentReplay bool
 }
 
-// WakeEvent is emitted once when a queue-after predecessor transitions to done.
+// WakeEvent is emitted when a queue-after predecessor transitions to done.
 type WakeEvent struct {
 	TenantID      string
+	AccountID     string
+	HumanActorID  string
 	RuleID        string
 	OperationID   string
 	WaitForNodeID string
@@ -318,8 +325,10 @@ type WakeEvent struct {
 	TriggeredAt   time.Time
 }
 
-// WakeCallback receives exactly-once wake notifications when a queued node becomes ready.
-type WakeCallback func(ctx context.Context, event WakeEvent)
+// WakeCallback delivers a downstream wake when a queued node becomes ready.
+// Returning a non-nil error leaves the rule in QueueRuleStatusReady instead of
+// consuming it as dispatched, enabling observable failure handling and retries.
+type WakeCallback func(ctx context.Context, event WakeEvent) error
 
 // EventPublisher broadcasts lightweight ops-canvas invalidation hints over realtime.
 type EventPublisher func(ctx context.Context, tenantID string)
@@ -397,6 +406,7 @@ type TaskRecord struct {
 	ExecutionStatus     string
 	ExecutionReasonCode string
 	ActiveRunID         string
+	ActiveRunAgentID    string
 	ActiveRunStatus     string
 	WorktreeEnabled     bool
 	WorktreeRef         string
@@ -408,13 +418,14 @@ type TaskRecord struct {
 
 // ApprovalRecord holds an authorized open human decision blocking execution.
 type ApprovalRecord struct {
-	DecisionID string
-	Title      string
-	Summary    string
-	RoomID     string
-	TaskID     string
-	AgentID    string
-	CreatedAt  time.Time
+	DecisionID   string
+	DecisionKind string
+	Title        string
+	Summary      string
+	RoomID       string
+	TaskID       string
+	AgentID      string
+	CreatedAt    time.Time
 }
 
 // AutomationRecord holds an authorized Room Routine and its latest execution run.
@@ -494,6 +505,17 @@ func ApprovalNodeID(decisionID string) string { return "approval:" + strings.Tri
 func ValidViewMode(mode ViewMode) bool {
 	switch mode {
 	case ViewModeTopology, ViewModeLanes, ViewModeCompact, ViewModeFocus:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsCompletableWaitNodeKind reports whether a node of kind can enter terminal
+// done state and therefore act as waitForNodeId in a queue-after rule.
+func IsCompletableWaitNodeKind(kind NodeKind) bool {
+	switch kind {
+	case NodeKindTask, NodeKindAgent, NodeKindAutomation:
 		return true
 	default:
 		return false

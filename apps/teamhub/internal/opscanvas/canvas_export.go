@@ -40,12 +40,13 @@ type ObsidianCanvasDocument struct {
 }
 
 const (
-	defaultCardWidth  = 320
-	defaultCardHeight = 160
-	defaultColSpacing = 400
-	defaultRowSpacing = 200
-	defaultGroupPad   = 36
-	defaultGroupTop   = 56
+	defaultCardWidth    = 320
+	defaultCardHeight   = 160
+	defaultColSpacing   = 400
+	defaultRowSpacing   = 200
+	defaultGroupPad     = 36
+	defaultGroupTop     = 56
+	maxExportTitleRunes = 120
 )
 
 var exportLaneOrder = []NodeKind{
@@ -66,10 +67,30 @@ var exportLaneTitles = map[NodeKind]string{
 	NodeKindApproval:   "Approvals",
 }
 
+// allowedApprovalExportTitles enumerates the exact safe fixed-template titles
+// permitted for approval nodes in .canvas exports so private question prompts
+// or permission command paths can never leak into exported files.
+var allowedApprovalExportTitles = map[string]struct{}{
+	"Question awaiting reply":      {},
+	"Runtime permission approval":  {},
+	"Computer permission approval": {},
+	"CLI action confirmation":      {},
+	"Connector write approval":     {},
+	"Agent change approval":        {},
+	"Room creation approval":       {},
+	"External access approval":     {},
+	"Secure form awaiting input":   {},
+	"Connection setup approval":    {},
+	"Pending approval":             {},
+}
+
 // ExportJSONCanvas converts a topology Snapshot into a strictly valid,
-// uncompromisingly redacted Obsidian JSON Canvas 1.0 document. Only redacted
-// titles, minimal-disclosure status summaries, group frames, and safe edge
-// labels are emitted.
+// uncompromisingly redacted Obsidian JSON Canvas 1.0 document using a strict
+// field whitelist: ONLY sanitized entity kind, status badge, short redacted
+// title (or fixed approval category template), fixed-template minimal summary,
+// canonical blocker IDs, group frames, and enum edge labels are emitted.
+// Raw question prompts, error messages, wait reasons, routine run summaries,
+// local absolute paths, and secrets are NEVER exported.
 func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 	doc := ObsidianCanvasDocument{
 		Nodes: make([]ObsidianCanvasNode, 0, len(snapshot.Nodes)+len(snapshot.Layout.Groups)),
@@ -83,8 +104,8 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 		laneIndex[kind] = idx
 	}
 
-	// Compute positions for all topology nodes first so auto-groups bound them cleanly.
 	type positionedNode struct {
+		id        string
 		node      Node
 		x, y      int
 		w, h      int
@@ -92,9 +113,10 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 	}
 	placed := make([]positionedNode, 0, len(snapshot.Nodes))
 	nodeIDs := make(map[string]struct{}, len(snapshot.Nodes))
+	rawToSanitizedID := make(map[string]string, len(snapshot.Nodes))
 
 	for _, node := range snapshot.Nodes {
-		id := SanitizeSingleLine(node.ID, MaxNodeIDLength)
+		id := SanitizeExportSingleLine(node.ID, MaxNodeIDLength)
 		if id == "" {
 			continue
 		}
@@ -102,6 +124,7 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 			continue
 		}
 		nodeIDs[id] = struct{}{}
+		rawToSanitizedID[node.ID] = id
 
 		col := laneIndex[node.Kind]
 		row := laneCounts[node.Kind]
@@ -119,6 +142,7 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 			h = clampInt(int(math.Round(geom.Height)), int(MinNodeSize), int(MaxNodeSize))
 		}
 		placed = append(placed, positionedNode{
+			id:        id,
 			node:      node,
 			x:         x,
 			y:         y,
@@ -129,12 +153,15 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 	}
 
 	usedCanvasIDs := make(map[string]struct{}, len(placed)+len(snapshot.Layout.Groups)+len(exportLaneOrder))
+	for id := range nodeIDs {
+		usedCanvasIDs[id] = struct{}{}
+	}
 
 	// 1. Group frames come first in JSON Canvas so Obsidian renders cards above them.
 	if len(snapshot.Layout.Groups) > 0 {
 		for _, g := range snapshot.Layout.Groups {
 			gid := uniqueCanvasID("group:"+g.ID, usedCanvasIDs)
-			label := SanitizeSingleLine(g.Label, MaxTitleRunes)
+			label := SanitizeExportSingleLine(g.Label, MaxTitleRunes)
 			if label == "" {
 				label = "Group"
 			}
@@ -200,16 +227,15 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 				Y:      b.minY - defaultGroupTop,
 				Width:  max(int(MinGroupSize), (b.maxX-b.minX)+defaultGroupPad*2),
 				Height: max(int(MinGroupSize), (b.maxY-b.minY)+defaultGroupTop+defaultGroupPad),
-				Label:  SanitizeSingleLine(label, MaxTitleRunes),
+				Label:  SanitizeExportSingleLine(label, MaxTitleRunes),
 			})
 		}
 	}
 
-	// 2. Text nodes with strictly redacted title + status + minimal-disclosure summary.
+	// 2. Text nodes emitted with consistent sanitized IDs and strict whitelist fields.
 	for _, item := range placed {
-		usedCanvasIDs[item.node.ID] = struct{}{}
 		doc.Nodes = append(doc.Nodes, ObsidianCanvasNode{
-			ID:     item.node.ID,
+			ID:     item.id,
 			Type:   "text",
 			X:      item.x,
 			Y:      item.y,
@@ -220,19 +246,29 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 		})
 	}
 
-	// 3. Safe edges connecting exported node IDs only.
+	// 3. Safe edges connecting exported node IDs only, with fixed enum labels.
 	seenEdges := make(map[string]struct{}, len(snapshot.Edges)+len(snapshot.Conflicts))
-	addEdge := func(id, fromNode, toNode, color, label string) {
-		if _, ok := nodeIDs[fromNode]; !ok {
-			return
+	addEdge := func(id, rawFrom, rawTo, color, label string) {
+		fromNode, okFrom := rawToSanitizedID[rawFrom]
+		if !okFrom {
+			if _, direct := nodeIDs[rawFrom]; direct {
+				fromNode = rawFrom
+			} else {
+				return
+			}
 		}
-		if _, ok := nodeIDs[toNode]; !ok {
-			return
+		toNode, okTo := rawToSanitizedID[rawTo]
+		if !okTo {
+			if _, direct := nodeIDs[rawTo]; direct {
+				toNode = rawTo
+			} else {
+				return
+			}
 		}
 		if fromNode == toNode {
 			return
 		}
-		safeLabel := SanitizeSingleLine(label, MaxLabelRunes)
+		safeLabel := SanitizeExportSingleLine(label, MaxLabelRunes)
 		dedupe := fromNode + "\x00" + toNode + "\x00" + safeLabel
 		if _, dup := seenEdges[dedupe]; dup {
 			return
@@ -252,10 +288,7 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 	}
 
 	for _, edge := range snapshot.Edges {
-		label := edge.Label
-		if label == "" {
-			label = defaultEdgeLabel(edge.Kind)
-		}
+		label := defaultEdgeLabel(edge.Kind)
 		color := ""
 		if edge.Kind == EdgeKindConflict {
 			color = "1"
@@ -267,24 +300,26 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 		addEdge(edge.ID, edge.FromNodeID, edge.ToNodeID, color, label)
 	}
 
-	// Ensure any conflicts not already represented as edges are explicitly linked.
+	// Ensure any conflicts not already represented as edges are explicitly linked
+	// using strictly the ConflictReasonKind enum (never raw ResourceKey paths).
 	for _, cfl := range snapshot.Conflicts {
 		label := fmt.Sprintf("conflict (%s)", cfl.ReasonKind)
 		addEdge("edge:conflict:"+cfl.ConflictID, cfl.NodeA, cfl.NodeB, "1", label)
 	}
 
-	// Final defense-in-depth redaction pass across every emitted text/label field.
+	// Final defense-in-depth redaction pass across every emitted text/label field
+	// (secrets + Slack webhooks + AWS SigV4 + Google OAuth + all local paths).
 	for i := range doc.Nodes {
 		if doc.Nodes[i].Text != "" {
-			doc.Nodes[i].Text = SanitizeMultiline(doc.Nodes[i].Text, 4000)
+			doc.Nodes[i].Text = SanitizeExportMultiline(doc.Nodes[i].Text, 4000)
 		}
 		if doc.Nodes[i].Label != "" {
-			doc.Nodes[i].Label = SanitizeSingleLine(doc.Nodes[i].Label, MaxTitleRunes)
+			doc.Nodes[i].Label = SanitizeExportSingleLine(doc.Nodes[i].Label, MaxTitleRunes)
 		}
 	}
 	for i := range doc.Edges {
 		if doc.Edges[i].Label != "" {
-			doc.Edges[i].Label = SanitizeSingleLine(doc.Edges[i].Label, MaxLabelRunes)
+			doc.Edges[i].Label = SanitizeExportSingleLine(doc.Edges[i].Label, MaxLabelRunes)
 		}
 	}
 
@@ -292,11 +327,8 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 }
 
 func buildRedactedCanvasNodeText(node Node) string {
-	title := SanitizeSingleLine(node.Title, MaxTitleRunes)
-	if title == "" {
-		title = string(node.Kind)
-	}
-	summary := SanitizeSingleLine(node.Summary, MaxSummaryRunes)
+	title := exportWhitelistedTitle(node)
+	summary := exportTemplateSummary(node)
 	var b strings.Builder
 	b.WriteString("## ")
 	b.WriteString(title)
@@ -313,7 +345,7 @@ func buildRedactedCanvasNodeText(node Node) string {
 	if len(node.BlockedBy) > 0 {
 		safeBlockers := make([]string, 0, len(node.BlockedBy))
 		for _, blocker := range node.BlockedBy {
-			if cleaned := SanitizeSingleLine(blocker, MaxNodeIDLength); cleaned != "" {
+			if cleaned := SanitizeExportSingleLine(blocker, MaxNodeIDLength); cleaned != "" {
 				safeBlockers = append(safeBlockers, cleaned)
 			}
 		}
@@ -323,7 +355,102 @@ func buildRedactedCanvasNodeText(node Node) string {
 			b.WriteString(strings.Join(safeBlockers, ", "))
 		}
 	}
-	return SanitizeMultiline(b.String(), 4000)
+	return SanitizeExportMultiline(b.String(), 4000)
+}
+
+func exportWhitelistedTitle(node Node) string {
+	if node.Kind == NodeKindApproval {
+		if _, safe := allowedApprovalExportTitles[node.Title]; safe {
+			return node.Title
+		}
+		return "Pending approval"
+	}
+	title := SanitizeExportSingleLine(node.Title, maxExportTitleRunes)
+	if title == "" {
+		return string(node.Kind)
+	}
+	return title
+}
+
+// exportTemplateSummary derives a fixed minimal-disclosure status template
+// strictly from node kind, status, and blocker count — NEVER copying free-text
+// errors, wait reasons, routine summaries, or private prompts into .canvas files.
+func exportTemplateSummary(node Node) string {
+	if node.Kind == NodeKindApproval {
+		if node.Title == "Question awaiting reply" {
+			return "Waiting for human response"
+		}
+		return "Awaiting human approval"
+	}
+	switch node.Kind {
+	case NodeKindRoom:
+		switch node.Status {
+		case NodeStatusWorking:
+			return "Active room execution"
+		case NodeStatusNeedsYou:
+			return "Waiting for human input"
+		case NodeStatusError:
+			return "Recent run error"
+		case NodeStatusDone:
+			return "Archived"
+		default:
+			return "Idle room"
+		}
+	case NodeKindSideChat:
+		switch node.Status {
+		case NodeStatusWorking:
+			return "Active side chat"
+		case NodeStatusNeedsYou:
+			return "Waiting for human input"
+		case NodeStatusError:
+			return "Recent run error"
+		case NodeStatusDone:
+			return "Archived"
+		default:
+			return "Side chat ready"
+		}
+	case NodeKindAgent:
+		switch node.Status {
+		case NodeStatusWorking:
+			return "Executing active run"
+		case NodeStatusNeedsYou:
+			return "Waiting for approval"
+		case NodeStatusError:
+			return "Latest run failed"
+		case NodeStatusDone:
+			return "Completed latest run"
+		default:
+			return "Idle"
+		}
+	case NodeKindTask:
+		switch node.Status {
+		case NodeStatusWorking:
+			return "Task in progress"
+		case NodeStatusNeedsYou:
+			return "Waiting for human action"
+		case NodeStatusError:
+			return "Task execution failed"
+		case NodeStatusDone:
+			return "Task completed"
+		default:
+			return "Task waiting"
+		}
+	case NodeKindAutomation:
+		switch node.Status {
+		case NodeStatusWorking:
+			return "Automation running"
+		case NodeStatusNeedsYou:
+			return "Waiting for human action"
+		case NodeStatusError:
+			return "Latest automation run failed"
+		case NodeStatusDone:
+			return "Automation completed"
+		default:
+			return "Automation scheduled"
+		}
+	default:
+		return string(node.Status)
+	}
 }
 
 func statusToCanvasColor(status NodeStatus) string {
@@ -375,7 +502,7 @@ func sanitizeCanvasColor(color string) string {
 }
 
 func uniqueCanvasID(candidate string, used map[string]struct{}) string {
-	base := SanitizeSingleLine(candidate, MaxNodeIDLength)
+	base := SanitizeExportSingleLine(candidate, MaxNodeIDLength)
 	if base == "" {
 		base = "item"
 	}

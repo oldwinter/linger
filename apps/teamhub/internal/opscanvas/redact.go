@@ -1,6 +1,7 @@
 package opscanvas
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -8,17 +9,29 @@ import (
 )
 
 const (
-	redactedPlaceholder   = "[REDACTED]"
-	redactedPrivateKeyTag = "[REDACTED PRIVATE KEY]"
-	redactedKeyLabel      = "[REDACTED API KEY]"
-	redactedGitHubTag     = "[REDACTED GITHUB TOKEN]"
-	redactedGitLabTag     = "[REDACTED GITLAB TOKEN]"
-	redactedSlackTag      = "[REDACTED SLACK TOKEN]"
-	redactedStripeTag     = "[REDACTED STRIPE KEY]"
-	redactedAWSTag        = "[REDACTED AWS KEY]"
-	redactedGoogleLabel   = "[REDACTED GOOGLE API KEY]"
-	redactedJWTTag        = "[REDACTED JWT]"
-	redactedTOTPURITag    = "[REDACTED TOTP URI]"
+	redactedPlaceholder     = "[REDACTED]"
+	redactedPathTag         = "[REDACTED PATH]"
+	redactedPrivateKeyTag   = "[REDACTED PRIVATE KEY]"
+	redactedKeyLabel        = "[REDACTED API KEY]"
+	redactedGitHubTag       = "[REDACTED GITHUB TOKEN]"
+	redactedGitLabTag       = "[REDACTED GITLAB TOKEN]"
+	redactedSlackTag        = "[REDACTED SLACK TOKEN]"
+	redactedSlackWebhookTag = "[REDACTED SLACK WEBHOOK]"
+	redactedStripeTag       = "[REDACTED STRIPE KEY]"
+	redactedAWSTag          = "[REDACTED AWS KEY]"
+	redactedGoogleLabel     = "[REDACTED GOOGLE API KEY]"
+	redactedGoogleOAuthTag  = "[REDACTED GOOGLE OAUTH TOKEN]"
+	redactedJWTTag          = "[REDACTED JWT]"
+	redactedTOTPURITag      = "[REDACTED TOTP URI]"
+)
+
+var (
+	slackWebhookURLPattern = regexp.MustCompile(`https?://hooks\.slack(?:-gov)?\.com/services/[A-Za-z0-9/_-]+`)
+	// Export-only local path scrubbing patterns strip macOS/Linux/Windows
+	// absolute paths, home directory paths, and UNC shares.
+	exportWindowsPathPattern = regexp.MustCompile(`(?:[A-Za-z]:[\\/][^\s"'<>)\],;]+|\\\\[A-Za-z0-9._-]+\\[^\s"'<>)\],;]+)`)
+	exportHomePathPattern    = regexp.MustCompile(`(^|[\s"'(\[:=,;])(~[A-Za-z0-9._-]*/[^\s"'<>)\],;]+)`)
+	exportUnixPathPattern    = regexp.MustCompile(`(^|[\s"'(\[:=,;])(/(?:Users|home|tmp|var|etc|opt|root|private|Volumes|mnt|srv|proc|sys|usr|Library|Applications|workspace|workspaces|data|app|Documents|Desktop)(?:/[^\s"'<>)\],;]*)*|/[A-Za-z0-9._~-]+/[A-Za-z0-9._~/@+-]+(?:/[A-Za-z0-9._~/@+-]*)*)`)
 )
 
 type redactSpan struct {
@@ -26,14 +39,16 @@ type redactSpan struct {
 	label      string
 }
 
-// RedactText strips secrets, API keys, GitHub/GitLab/Slack tokens, Bearer/Basic
-// credentials, JWTs, Cookie/Set-Cookie/Authorization headers, PEM private key
-// blocks (complete or truncated), credentialed URLs, otpauth URIs, and loopback
-// capability prefixes without mutating benign labels or paths.
+// RedactText strips secrets, API keys, GitHub/GitLab/Slack tokens, Slack
+// incoming webhooks, Google OAuth access tokens, AWS SigV4 signatures,
+// Bearer/Basic credentials, JWTs, Cookie/Set-Cookie/Authorization headers,
+// PEM private key blocks (complete or truncated), credentialed URLs, otpauth
+// URIs, and loopback capability prefixes.
 func RedactText(input string) string {
 	if input == "" {
 		return ""
 	}
+	input = slackWebhookURLPattern.ReplaceAllString(input, redactedSlackWebhookTag)
 	var spans []redactSpan
 	for i := 0; i < len(input); {
 		if input[i] == '-' {
@@ -220,6 +235,32 @@ func SanitizeMultiline(input string, maxRunes int) string {
 	return cleaned
 }
 
+// RedactExportText applies full secret redaction PLUS strict scrubbing of local
+// filesystem absolute paths, home-directory paths, and Windows/UNC paths so
+// exported .canvas files never disclose host directory layouts or usernames.
+func RedactExportText(input string) string {
+	if input == "" {
+		return ""
+	}
+	out := RedactText(input)
+	out = exportWindowsPathPattern.ReplaceAllString(out, redactedPathTag)
+	out = exportHomePathPattern.ReplaceAllString(out, "${1}"+redactedPathTag)
+	out = exportUnixPathPattern.ReplaceAllString(out, "${1}"+redactedPathTag)
+	return out
+}
+
+// SanitizeExportSingleLine applies export-grade secret and local-path redaction
+// before normalizing whitespace and bounding rune count.
+func SanitizeExportSingleLine(input string, maxRunes int) string {
+	return SanitizeSingleLine(RedactExportText(input), maxRunes)
+}
+
+// SanitizeExportMultiline applies export-grade secret and local-path redaction
+// while preserving line breaks for JSON Canvas text cards.
+func SanitizeExportMultiline(input string, maxRunes int) string {
+	return SanitizeMultiline(RedactExportText(input), maxRunes)
+}
+
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
@@ -254,7 +295,8 @@ func isCredentialFieldName(name string) bool {
 		"magpie_key", "caller_key", "callerkey", "totp_secret", "totp_input",
 		"totp_code", "vault_master_key", "master_key_base64", "x_api_key",
 		"x_auth_token", "session_cookie", "session_token", "access_token",
-		"refresh_token", "api_key", "apikey", "client_secret":
+		"refresh_token", "id_token", "api_key", "apikey", "client_secret",
+		"x_amz_signature", "x_amz_credential", "x_amz_security_token":
 		return true
 	}
 	prefixed := "_" + normalized
@@ -309,6 +351,9 @@ func secretTokenLabel(token string) string {
 	}
 	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
 		return redactedGoogleLabel
+	}
+	if strings.HasPrefix(token, "ya29.") && len(token) >= 16 {
+		return redactedGoogleOAuthTag
 	}
 	if strings.HasPrefix(token, "github_pat_") && len(token) >= 20 {
 		return redactedGitHubTag
@@ -461,7 +506,7 @@ func skipHorizontalSpace(s string, at int) int {
 }
 
 func valueEnd(s string, at int) int {
-	for at < len(s) && !strings.ContainsRune(" \t\r\n,;\"'<>)}]", rune(s[at])) {
+	for at < len(s) && !strings.ContainsRune(" \t\r\n,;\"'<>)}]&", rune(s[at])) {
 		at++
 	}
 	return at

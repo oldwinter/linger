@@ -8,45 +8,57 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type opsCanvasHandlerTestReader struct {
-	raw map[string]opscanvas.RawState
+	raw  map[string]opscanvas.RawState
+	done map[string]bool
 }
 
 func (r *opsCanvasHandlerTestReader) LoadRawState(_ context.Context, scope opscanvas.Scope, _ time.Time) (opscanvas.RawState, error) {
 	return r.raw[scope.TenantID], nil
 }
 
-func (r *opsCanvasHandlerTestReader) NodeSucceeded(_ context.Context, _, _ string) (bool, error) {
-	return false, nil
+func (r *opsCanvasHandlerTestReader) NodeSucceeded(_ context.Context, tenantID, nodeID string) (bool, error) {
+	return r.done[tenantID+"\x00"+nodeID], nil
 }
 
-func newOpsCanvasTestApp(t *testing.T, raw map[string]opscanvas.RawState) (*App, *realtime.Broker) {
+func newOpsCanvasTestApp(t *testing.T, raw map[string]opscanvas.RawState) (*App, *realtime.Broker, *atomic.Int32) {
 	t.Helper()
 	broker := realtime.NewBroker(16)
 	now := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+	var wakeCalls atomic.Int32
 	a := &App{
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		broker: broker,
 	}
 	a.opsCanvas = opscanvas.New(opscanvas.Config{
-		Reader:         &opsCanvasHandlerTestReader{raw: raw},
-		DataRoot:       t.TempDir(),
+		Reader:   &opsCanvasHandlerTestReader{raw: raw},
+		DataRoot: t.TempDir(),
+		WakeCallback: func(_ context.Context, _ opscanvas.WakeEvent) error {
+			wakeCalls.Add(1)
+			return nil
+		},
 		EventPublisher: a.publishOpsCanvasInvalidation,
 		Logger:         a.logger,
 		Now:            func() time.Time { return now },
 	})
-	return a, broker
+	return a, broker, &wakeCalls
 }
 
 func opsCanvasTestContext(
@@ -73,8 +85,132 @@ func opsCanvasTestContext(
 	return c, rec
 }
 
-func TestOpsCanvasHandlersAuthAndTenantIsolation(t *testing.T) {
-	a, _ := newOpsCanvasTestApp(t, map[string]opscanvas.RawState{})
+func TestRegisterOpsCanvasWiresProductionWakeCallbackAndRetryableFailure(t *testing.T) {
+	broker := realtime.NewBroker(16)
+	a := &App{
+		cfg:            config.Config{ArtifactStorageRoot: filepath.Join(t.TempDir(), "artifacts")},
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker:         broker,
+		workItems:      workitem.New(nil),
+		taskExecutions: taskexecution.New(nil),
+		reminders:      reminder.New(nil),
+	}
+
+	// Production composition root wiring MUST install a real non-nil WakeCallback.
+	a.registerOpsCanvas()
+	if a.opsCanvas == nil {
+		t.Fatal("registerOpsCanvas did not initialize a.opsCanvas")
+	}
+	if !a.opsCanvas.HasWakeCallback() {
+		t.Fatal("registerOpsCanvas MUST inject a production WakeCallback")
+	}
+
+	// Verify production wiring with real WakeDispatcher:
+	// 1) When downstream delivery fails (pool == nil), upstream settlement leaves
+	//    the rule in `ready` (NEVER permanently swallowing it as `dispatched`!)
+	//    and broadcasts realtime invalidation.
+	// 2) Once the downstream wake target succeeds, settlement transitions the
+	//    rule `ready -> dispatched` and triggers the downstream wake callback ONCE.
+	now := time.Date(2026, 12, 26, 13, 30, 0, 0, time.UTC)
+	reader := &opsCanvasHandlerTestReader{
+		raw: map[string]opscanvas.RawState{
+			"ten_wire": {
+				Tasks: []opscanvas.TaskRecord{
+					{ID: "t_up", Title: "Upstream", State: "in_progress", ActiveRunStatus: "running", UpdatedAt: now},
+					{ID: "t_down", Title: "Downstream", State: "waiting", UpdatedAt: now},
+				},
+				Automations: []opscanvas.AutomationRecord{
+					{ID: "rtn_down", Name: "Downstream Routine", RoomID: "r1", Enabled: true, UpdatedAt: now},
+				},
+			},
+		},
+		done: map[string]bool{},
+	}
+
+	var downstreamInvoked atomic.Int32
+	var lastRoutineID atomic.Value
+	dispatcher := opscanvas.NewWakeDispatcher(opscanvas.WakeDispatcherConfig{
+		Pool: a.pool, // nil simulates unavailable DB for task wake
+		RoutineRunner: func(_ context.Context, _, _, _, routineID, _ string, _ []byte) error {
+			downstreamInvoked.Add(1)
+			lastRoutineID.Store(routineID)
+			return nil
+		},
+		EventPublisher: a.publishOpsCanvasInvalidation,
+		Logger:         a.logger,
+	})
+	svc := opscanvas.New(opscanvas.Config{
+		Reader:         reader,
+		DataRoot:       filepath.Join(filepath.Dir(a.cfg.ArtifactStorageRoot), "ops-canvas"),
+		WakeCallback:   dispatcher.Dispatch,
+		EventPublisher: a.publishOpsCanvasInvalidation,
+		Logger:         a.logger,
+		Now:            func() time.Time { return now },
+	})
+	a.opsCanvas = svc
+
+	scope := opscanvas.Scope{AccountID: "acc_1", TenantID: "ten_wire", HumanActorID: "human_1"}
+	ctx := context.Background()
+
+	// Rule 1: t_up -> t_down (will fail wake because a.pool == nil -> must stay ready).
+	resTask, err := a.opsCanvas.CreateQueueAfter(ctx, scope, opscanvas.CreateQueueAfterInput{
+		OperationID:   "op-wire-task",
+		WaitForNodeID: "task:t_up",
+		QueuedNodeID:  "task:t_down",
+	})
+	if err != nil {
+		t.Fatalf("CreateQueueAfter task: %v", err)
+	}
+	// Rule 2: t_up -> automation:rtn_down (will succeed via RoutineRunner -> dispatched).
+	resAuto, err := a.opsCanvas.CreateQueueAfter(ctx, scope, opscanvas.CreateQueueAfterInput{
+		OperationID:   "op-wire-auto",
+		WaitForNodeID: "task:t_up",
+		QueuedNodeID:  "automation:rtn_down",
+	})
+	if err != nil {
+		t.Fatalf("CreateQueueAfter automation: %v", err)
+	}
+
+	sub := broker.Subscribe(realtime.HumanEventsTenantTopic("ten_wire"))
+	defer sub.Close()
+
+	// Simulate upstream task resolution via the production hook entry point.
+	if err := a.onOpsCanvasWorkItemSettled(ctx, "ten_wire", "t_up", "resolved", "completed", false); err != nil {
+		t.Fatalf("onOpsCanvasWorkItemSettled: %v", err)
+	}
+
+	if downstreamInvoked.Load() != 1 || lastRoutineID.Load() != "rtn_down" {
+		t.Fatalf("expected production wake dispatcher to invoke rtn_down once, got calls=%d id=%v", downstreamInvoked.Load(), lastRoutineID.Load())
+	}
+
+	snap, err := a.opsCanvas.GetSnapshot(ctx, scope)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	byRuleID := make(map[string]opscanvas.QueueRule, len(snap.QueueRules))
+	for _, r := range snap.QueueRules {
+		byRuleID[r.RuleID] = r
+	}
+	if byRuleID[resTask.Rule.RuleID].Status != opscanvas.QueueRuleStatusReady {
+		t.Fatalf("failed task wake rule status = %q, want ready (not permanently dispatched)", byRuleID[resTask.Rule.RuleID].Status)
+	}
+	if byRuleID[resAuto.Rule.RuleID].Status != opscanvas.QueueRuleStatusDispatched {
+		t.Fatalf("succeeded automation wake rule status = %q, want dispatched", byRuleID[resAuto.Rule.RuleID].Status)
+	}
+
+	select {
+	case ev := <-sub.Events():
+		hint, ok := realtime.InvalidationFromEvent(ev)
+		if !ok || hint.Resource != realtime.InvalidateOpsCanvas {
+			t.Fatalf("unexpected realtime event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ops-canvas invalidation after wake dispatch")
+	}
+}
+
+func TestOpsCanvasHandlersAuthTenantIsolationAndUnavailable(t *testing.T) {
+	a, _, _ := newOpsCanvasTestApp(t, map[string]opscanvas.RawState{})
 	session := localAiTestSessionFor("acc_1", "human_1", "ten_1")
 
 	type endpoint struct {
@@ -126,29 +262,38 @@ func TestOpsCanvasHandlersAuthAndTenantIsolation(t *testing.T) {
 			}
 		})
 	}
+
+	// P3-5: 503 OPS_CANVAS_UNAVAILABLE when service is nil.
+	unavail := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c503, rec503 := opsCanvasTestContext(http.MethodGet, "/v0/tenants/ten_1/ops-canvas/snapshot", nil, gin.Params{{Key: "tenantId", Value: "ten_1"}}, session)
+	unavail.getOpsCanvasSnapshot(c503)
+	if rec503.Code != http.StatusServiceUnavailable || !strings.Contains(rec503.Body.String(), "OPS_CANVAS_UNAVAILABLE") {
+		t.Fatalf("unavailable status=%d body=%s, want 503 OPS_CANVAS_UNAVAILABLE", rec503.Code, rec503.Body.String())
+	}
 }
 
 func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 	now := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
 	syntheticSecret := "sk-" + "proj-SecretToken1234567890abcdef"
-	a, broker := newOpsCanvasTestApp(t, map[string]opscanvas.RawState{
+	a, broker, _ := newOpsCanvasTestApp(t, map[string]opscanvas.RawState{
 		"ten_1": {
 			Rooms: []opscanvas.RoomRecord{
 				{ID: "room_1", Name: "Ops HQ", ActiveRunCount: 1, UpdatedAt: now},
 			},
 			Tasks: []opscanvas.TaskRecord{
-				{ID: "t1", Title: "Deploy " + syntheticSecret, State: "in_progress", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
-				{ID: "t2", Title: "Smoke check", State: "in_progress", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
+				{ID: "t1", Title: "Deploy " + syntheticSecret, State: "in_progress", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
+				{ID: "t2", Title: "Smoke check", State: "in_progress", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
 				{ID: "t3", Title: "Announce", State: "waiting", OriginRoomID: "room_1", UpdatedAt: now},
 			},
 		},
 	})
-	session := localAiTestSessionFor("acc_1", "human_1", "ten_1")
+	sessionA := localAiTestSessionFor("acc_1", "human_1", "ten_1")
+	sessionB := localAiTestSessionFor("acc_2", "human_2", "ten_1")
 	sub := broker.Subscribe(realtime.HumanEventsTenantTopic("ten_1"))
 	defer sub.Close()
 
-	// 1. Snapshot returns 200 with real branch conflict and redacted title.
-	cSnap, recSnap := opsCanvasTestContext(http.MethodGet, "/v0/tenants/ten_1/ops-canvas/snapshot", nil, gin.Params{{Key: "tenantId", Value: "ten_1"}}, session)
+	// 1. Snapshot returns 200 with real active branch conflict and redacted title.
+	cSnap, recSnap := opsCanvasTestContext(http.MethodGet, "/v0/tenants/ten_1/ops-canvas/snapshot", nil, gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA)
 	a.getOpsCanvasSnapshot(cSnap)
 	if recSnap.Code != http.StatusOK {
 		t.Fatalf("snapshot status = %d, want 200 (body=%s)", recSnap.Code, recSnap.Body.String())
@@ -164,13 +309,26 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		t.Fatalf("expected 1 branch_overlap conflict, got %+v", snap.Conflicts)
 	}
 
-	// 2. Queue-after create (201) -> replay (200) -> self-dependency (400) -> cycle (409) -> cancel (200).
+	// 2. Non-completable waitForNodeId (room:room_1) returns 400 INVALID_REQUEST.
+	cBadKind, recBadKind := opsCanvasTestContext(
+		http.MethodPost,
+		"/v0/tenants/ten_1/ops-canvas/queue-after",
+		[]byte(`{"operationId":"op_bad_kind","waitForNodeId":"room:room_1","queuedNodeId":"task:t2"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		sessionA,
+	)
+	a.createOpsCanvasQueueAfter(cBadKind)
+	if recBadKind.Code != http.StatusBadRequest {
+		t.Fatalf("non-completable room wait status = %d, want 400 (body=%s)", recBadKind.Code, recBadKind.Body.String())
+	}
+
+	// 3. Queue-after create (201) -> replay (200) -> self-dependency (400) -> cycle (409) -> cross-account cancel (404) -> owner cancel (200).
 	cQ1, recQ1 := opsCanvasTestContext(
 		http.MethodPost,
 		"/v0/tenants/ten_1/ops-canvas/queue-after",
 		[]byte(`{"operationId":"op_1","waitForNodeId":"task:t1","queuedNodeId":"task:t2","note":"Wait for t1"}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.createOpsCanvasQueueAfter(cQ1)
 	if recQ1.Code != http.StatusCreated {
@@ -195,17 +353,43 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		t.Fatal("timed out waiting for ops-canvas realtime invalidation event")
 	}
 
-	// Idempotent replay returns 200 with same ruleId.
+	// Idempotent replay by owner returns 200 with same ruleId.
 	cQ1Replay, recQ1Replay := opsCanvasTestContext(
 		http.MethodPost,
 		"/v0/tenants/ten_1/ops-canvas/queue-after",
 		[]byte(`{"operationId":"op_1","waitForNodeId":"task:t1","queuedNodeId":"task:t2"}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.createOpsCanvasQueueAfter(cQ1Replay)
 	if recQ1Replay.Code != http.StatusOK {
 		t.Fatalf("queue-after replay status = %d, want 200", recQ1Replay.Code)
+	}
+
+	// Cross-account cancel in same tenant returns 404 OPS_CANVAS_RULE_NOT_FOUND.
+	cCrossCancel, recCrossCancel := opsCanvasTestContext(
+		http.MethodDelete,
+		"/v0/tenants/ten_1/ops-canvas/queue-after/"+qResp.Rule.RuleId,
+		nil,
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "ruleId", Value: qResp.Rule.RuleId}},
+		sessionB,
+	)
+	a.cancelOpsCanvasQueueAfter(cCrossCancel)
+	if recCrossCancel.Code != http.StatusNotFound || !strings.Contains(recCrossCancel.Body.String(), "OPS_CANVAS_RULE_NOT_FOUND") {
+		t.Fatalf("cross-account cancel status=%d body=%s, want 404", recCrossCancel.Code, recCrossCancel.Body.String())
+	}
+
+	// Invalid ruleId on DELETE returns 400 INVALID_REQUEST.
+	cBadRuleID, recBadRuleID := opsCanvasTestContext(
+		http.MethodDelete,
+		"/v0/tenants/ten_1/ops-canvas/queue-after/",
+		nil,
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "ruleId", Value: ""}},
+		sessionA,
+	)
+	a.cancelOpsCanvasQueueAfter(cBadRuleID)
+	if recBadRuleID.Code != http.StatusBadRequest {
+		t.Fatalf("empty ruleId cancel status=%d, want 400", recBadRuleID.Code)
 	}
 
 	// Self-dependency returns 400 OPS_CANVAS_SELF_DEPENDENCY.
@@ -214,20 +398,20 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		"/v0/tenants/ten_1/ops-canvas/queue-after",
 		[]byte(`{"operationId":"op_self","waitForNodeId":"task:t1","queuedNodeId":"task:t1"}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.createOpsCanvasQueueAfter(cSelf)
 	if recSelf.Code != http.StatusBadRequest || !strings.Contains(recSelf.Body.String(), "OPS_CANVAS_SELF_DEPENDENCY") {
 		t.Fatalf("self-dependency status=%d body=%s", recSelf.Code, recSelf.Body.String())
 	}
 
-	// Add t2 -> t3, then try t3 -> t1 => 409 OPS_CANVAS_DEPENDENCY_CYCLE with cycle path detail.
+	// Add t2 -> t3, then try t3 -> t1 => 409 OPS_CANVAS_DEPENDENCY_CYCLE.
 	cQ2, recQ2 := opsCanvasTestContext(
 		http.MethodPost,
 		"/v0/tenants/ten_1/ops-canvas/queue-after",
 		[]byte(`{"operationId":"op_2","waitForNodeId":"task:t2","queuedNodeId":"task:t3"}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.createOpsCanvasQueueAfter(cQ2)
 	if recQ2.Code != http.StatusCreated {
@@ -239,33 +423,58 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		"/v0/tenants/ten_1/ops-canvas/queue-after",
 		[]byte(`{"operationId":"op_cycle","waitForNodeId":"task:t3","queuedNodeId":"task:t1"}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.createOpsCanvasQueueAfter(cCycle)
 	if recCycle.Code != http.StatusConflict || !strings.Contains(recCycle.Body.String(), "OPS_CANVAS_DEPENDENCY_CYCLE") {
 		t.Fatalf("cycle status=%d body=%s", recCycle.Code, recCycle.Body.String())
 	}
 
-	// Cancel t1 -> t2 returns 200 cancelled.
+	// Cancel t1 -> t2 by owner returns 200 cancelled.
 	cCancel, recCancel := opsCanvasTestContext(
 		http.MethodDelete,
 		"/v0/tenants/ten_1/ops-canvas/queue-after/"+qResp.Rule.RuleId,
 		nil,
 		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "ruleId", Value: qResp.Rule.RuleId}},
-		session,
+		sessionA,
 	)
 	a.cancelOpsCanvasQueueAfter(cCancel)
 	if recCancel.Code != http.StatusOK || !strings.Contains(recCancel.Body.String(), `"status":"cancelled"`) {
 		t.Fatalf("cancel status=%d body=%s", recCancel.Code, recCancel.Body.String())
 	}
 
-	// 3. Layout save (200) and oversized payload rejection (413).
+	// 4. Layout validation: missing required `nodes` (P3-5) and duplicate trimmed IDs (P3-4) -> 400.
+	cMissingNodes, recMissingNodes := opsCanvasTestContext(
+		http.MethodPut,
+		"/v0/tenants/ten_1/ops-canvas/layout",
+		[]byte(`{"viewMode":"focus"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		sessionA,
+	)
+	a.putOpsCanvasLayout(cMissingNodes)
+	if recMissingNodes.Code != http.StatusBadRequest {
+		t.Fatalf("missing layout nodes status=%d, want 400 (body=%s)", recMissingNodes.Code, recMissingNodes.Body.String())
+	}
+
+	cDupNodes, recDupNodes := opsCanvasTestContext(
+		http.MethodPut,
+		"/v0/tenants/ten_1/ops-canvas/layout",
+		[]byte(`{"nodes":{"task:t1":{"x":0,"y":0,"width":100,"height":100}," task:t1 ":{"x":10,"y":10,"width":100,"height":100}}}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		sessionA,
+	)
+	a.putOpsCanvasLayout(cDupNodes)
+	if recDupNodes.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate trimmed layout node status=%d, want 400 (body=%s)", recDupNodes.Code, recDupNodes.Body.String())
+	}
+
+	// Valid layout save (200) and oversized payload rejection (413).
 	cLayout, recLayout := opsCanvasTestContext(
 		http.MethodPut,
 		"/v0/tenants/ten_1/ops-canvas/layout",
 		[]byte(`{"viewMode":"focus","nodes":{"task:t1":{"x":100,"y":200,"width":320,"height":160}},"groups":[]}`),
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.putOpsCanvasLayout(cLayout)
 	if recLayout.Code != http.StatusOK || !strings.Contains(recLayout.Body.String(), `"viewMode":"focus"`) {
@@ -279,20 +488,20 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		"/v0/tenants/ten_1/ops-canvas/layout",
 		oversized,
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.putOpsCanvasLayout(cTooBig)
 	if recTooBig.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recTooBig.Body.String(), "OPS_CANVAS_PAYLOAD_TOO_LARGE") {
 		t.Fatalf("oversized layout status=%d want 413 body=%s", recTooBig.Code, recTooBig.Body.String())
 	}
 
-	// 4. .canvas export headers, structure, and redaction.
+	// 5. .canvas export headers, structure, and redaction.
 	cExport, recExport := opsCanvasTestContext(
 		http.MethodGet,
 		"/v0/tenants/ten_1/ops-canvas/export.canvas",
 		nil,
 		gin.Params{{Key: "tenantId", Value: "ten_1"}},
-		session,
+		sessionA,
 	)
 	a.exportOpsCanvasDocument(cExport)
 	if recExport.Code != http.StatusOK {

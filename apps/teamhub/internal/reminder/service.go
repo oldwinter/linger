@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,6 +25,10 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
+// RoutineRunSettledHook reacts after a Room Routine run commits a terminal
+// status transition.
+type RoutineRunSettledHook func(ctx context.Context, tenantID, routineID, status string) error
+
 type Service struct {
 	pool              *pgxpool.Pool
 	instanceID        string
@@ -36,6 +41,7 @@ type Service struct {
 	externalDeliverer ExternalDeliveryDispatcher
 	activityLedger    *networkactivity.Ledger
 	paused            func() bool
+	runSettledHooks   []RoutineRunSettledHook
 
 	cancelMu                 sync.Mutex
 	inFlightCancelTokens     map[string]struct{}
@@ -51,6 +57,36 @@ func New(pool *pgxpool.Pool) *Service {
 		now:                     time.Now,
 		inFlightCancelTokens:    make(map[string]struct{}),
 		inFlightLocalRunCancels: make(map[string]string),
+	}
+}
+
+// OnRoutineRunSettled subscribes a post-commit hook invoked when a Room Routine
+// run commits a terminal status.
+func (s *Service) OnRoutineRunSettled(hook RoutineRunSettledHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.mu.Lock()
+	s.runSettledHooks = append(s.runSettledHooks, hook)
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) {
+	if s == nil || tenantID == "" || routineID == "" {
+		return
+	}
+	s.mu.RLock()
+	hooks := append([]RoutineRunSettledHook(nil), s.runSettledHooks...)
+	s.mu.RUnlock()
+	for _, hook := range hooks {
+		if err := hook(ctx, tenantID, routineID, status); err != nil {
+			slog.WarnContext(ctx, "reminder.routine_run_settled_hook_failed",
+				"tenant_id", tenantID,
+				"routine_id", routineID,
+				"status", status,
+				"error", err,
+			)
+		}
 	}
 }
 

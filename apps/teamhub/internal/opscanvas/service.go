@@ -51,7 +51,7 @@ func New(cfg Config) *Service {
 		reader = newPostgresReader(cfg.Pool, cfg.NeedsYou, logger)
 	}
 	store := newSidecarStore(cfg.DataRoot)
-	queue := newQueueAfterEngine(store, cfg.WakeCallback, cfg.EventPublisher, nowFn)
+	queue := newQueueAfterEngine(store, cfg.WakeCallback, cfg.EventPublisher, logger, nowFn)
 	return &Service{
 		reader:    reader,
 		store:     store,
@@ -62,8 +62,8 @@ func New(cfg Config) *Service {
 	}
 }
 
-// SetWakeCallback registers or replaces the callback invoked exactly once when
-// a queue-after predecessor transitions into terminal done state.
+// SetWakeCallback registers or replaces the callback invoked when a queue-after
+// predecessor transitions into terminal done state.
 func (s *Service) SetWakeCallback(cb WakeCallback) {
 	if s == nil || s.queue == nil {
 		return
@@ -71,9 +71,17 @@ func (s *Service) SetWakeCallback(cb WakeCallback) {
 	s.queue.SetWakeCallback(cb)
 }
 
-// GetSnapshot loads authorized live tenant state, overlays active queue-after
-// rules and persisted layout, detects honest active conflicts, and returns the
-// unified redacted Snapshot.
+// HasWakeCallback reports whether a WakeCallback is currently configured.
+func (s *Service) HasWakeCallback() bool {
+	if s == nil || s.queue == nil {
+		return false
+	}
+	return s.queue.HasWakeCallback()
+}
+
+// GetSnapshot loads authorized live tenant state, overlays the caller's
+// account-scoped queue-after rules and persisted layout, detects honest active
+// conflicts, and returns the unified redacted Snapshot.
 func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error) {
 	if s == nil || s.reader == nil || s.store == nil || s.queue == nil {
 		return Snapshot{}, ErrUnavailable
@@ -86,7 +94,7 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	rules, err := s.queue.ListRules(scope.TenantID)
+	rules, err := s.queue.ListRulesForAccount(scope)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -97,8 +105,10 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	return BuildSnapshot(now, raw, rules, layout), nil
 }
 
-// CreateQueueAfter validates tenant visibility, idempotency, anti-self, and
-// anti-cycle invariants before persisting an armed queue-after rule.
+// CreateQueueAfter validates caller visibility, completable wait node kind,
+// per-account idempotency, anti-self, and anti-cycle invariants before
+// persisting an armed queue-after rule (or immediately dispatching if
+// waitForNodeId is already terminal done).
 func (s *Service) CreateQueueAfter(ctx context.Context, scope Scope, input CreateQueueAfterInput) (QueueAfterResult, error) {
 	if s == nil || s.reader == nil || s.queue == nil {
 		return QueueAfterResult{}, ErrUnavailable
@@ -112,15 +122,15 @@ func (s *Service) CreateQueueAfter(ctx context.Context, scope Scope, input Creat
 		return QueueAfterResult{}, err
 	}
 	snap := BuildSnapshot(now, raw, nil, DefaultLayout(now))
-	visible := make(map[string]struct{}, len(snap.Nodes))
+	visible := make(map[string]Node, len(snap.Nodes))
 	for _, n := range snap.Nodes {
-		visible[n.ID] = struct{}{}
+		visible[n.ID] = n
 	}
-	return s.queue.Create(ctx, scope.TenantID, input, visible)
+	return s.queue.Create(ctx, scope, input, visible)
 }
 
-// CancelQueueAfter cancels a queued rule in scope.TenantID and returns the
-// cancelled rule record.
+// CancelQueueAfter cancels a queued or ready rule owned by scope.AccountID in
+// scope.TenantID and returns the cancelled rule record.
 func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID string) (QueueRule, error) {
 	if s == nil || s.queue == nil {
 		return QueueRule{}, ErrUnavailable
@@ -128,7 +138,7 @@ func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID stri
 	if err := validateScope(scope); err != nil {
 		return QueueRule{}, err
 	}
-	return s.queue.Cancel(ctx, scope.TenantID, ruleID)
+	return s.queue.Cancel(ctx, scope, ruleID)
 }
 
 // SaveLayout validates and atomically persists the caller's canvas layout in
@@ -162,7 +172,7 @@ func (s *Service) ExportCanvas(ctx context.Context, scope Scope) (ObsidianCanvas
 
 // ObserveNodeState delivers an event-driven status observation for nodeID in
 // tenantID; when status is NodeStatusDone, any armed queue-after rules waiting
-// on nodeID trigger their wake callback exactly once.
+// on nodeID trigger their wake callback.
 func (s *Service) ObserveNodeState(ctx context.Context, tenantID, nodeID string, status NodeStatus) ([]WakeEvent, error) {
 	if s == nil || s.queue == nil {
 		return nil, ErrUnavailable
@@ -170,30 +180,39 @@ func (s *Service) ObserveNodeState(ctx context.Context, tenantID, nodeID string,
 	return s.queue.ObserveNodeState(ctx, tenantID, nodeID, status)
 }
 
+// RetryReadyRules re-attempts wake delivery for any rules currently in ready
+// state after a prior transient wake delivery error.
+func (s *Service) RetryReadyRules(ctx context.Context, tenantID string) ([]WakeEvent, error) {
+	if s == nil || s.queue == nil {
+		return nil, ErrUnavailable
+	}
+	return s.queue.RetryReadyRules(ctx, tenantID)
+}
+
 // OnAgentWorkSettled connects directly to agentruntimestate.OnAgentLocalWorkSettled
-// to evaluate armed queue-after rules without introducing any background polling loop.
+// to evaluate armed queue-after rules and retry ready rules without polling.
 func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error {
 	if s == nil || s.queue == nil || s.reader == nil || strings.TrimSpace(tenantID) == "" {
 		return nil
 	}
-	waitedIDs, err := s.queue.ActiveWaitNodeIDs(tenantID)
-	if err != nil {
-		s.logger.Warn("ops_canvas.work_settled_read_failed", "tenant_id", tenantID, "error", err)
-		return nil
-	}
-	if len(waitedIDs) == 0 {
-		// Still broadcast a lightweight canvas invalidation when an agent run settles.
-		if s.publisher != nil {
-			s.publisher(ctx, tenantID)
-		}
-		return nil
+	triggeredAny := false
+
+	// Retry any previously-ready rules whose earlier wake delivery failed transiently.
+	if retried, retryErr := s.queue.RetryReadyRules(ctx, tenantID); retryErr != nil {
+		s.logger.WarnContext(ctx, "ops_canvas.ready_wake_retry_failed", "tenant_id", tenantID, "error", retryErr)
+	} else if len(retried) > 0 {
+		triggeredAny = true
 	}
 
-	var triggeredAny bool
+	waitedIDs, err := s.queue.ActiveWaitNodeIDs(tenantID)
+	if err != nil {
+		s.logger.WarnContext(ctx, "ops_canvas.work_settled_read_failed", "tenant_id", tenantID, "error", err)
+		return nil
+	}
 	for _, nodeID := range waitedIDs {
 		done, checkErr := s.reader.NodeSucceeded(ctx, tenantID, nodeID)
 		if checkErr != nil {
-			s.logger.Warn("ops_canvas.work_settled_check_failed", "tenant_id", tenantID, "node_id", nodeID, "error", checkErr)
+			s.logger.WarnContext(ctx, "ops_canvas.work_settled_check_failed", "tenant_id", tenantID, "node_id", nodeID, "error", checkErr)
 			continue
 		}
 		if !done {
@@ -201,7 +220,7 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 		}
 		wakes, obsErr := s.queue.ObserveNodeState(ctx, tenantID, nodeID, NodeStatusDone)
 		if obsErr != nil {
-			s.logger.Warn("ops_canvas.work_settled_wake_failed", "tenant_id", tenantID, "node_id", nodeID, "error", obsErr)
+			s.logger.WarnContext(ctx, "ops_canvas.work_settled_wake_failed", "tenant_id", tenantID, "node_id", nodeID, "error", obsErr)
 			continue
 		}
 		if len(wakes) > 0 {
@@ -209,6 +228,59 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 		}
 	}
 	if !triggeredAny && s.publisher != nil && strings.TrimSpace(agentActorID) != "" {
+		s.publisher(ctx, tenantID)
+	}
+	return nil
+}
+
+// OnWorkItemSettled reacts to Work Item transitions, acceptance resolutions,
+// archival, and managed Task execution reconciliations.
+func (s *Service) OnWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, _ bool) error {
+	if s == nil || s.queue == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(workItemID) == "" {
+		return nil
+	}
+	triggered := false
+	if strings.EqualFold(strings.TrimSpace(state), "resolved") && !strings.EqualFold(strings.TrimSpace(resolution), "failed") {
+		wakes, err := s.queue.ObserveNodeState(ctx, tenantID, TaskNodeID(workItemID), NodeStatusDone)
+		if err != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.work_item_wake_failed", "tenant_id", tenantID, "work_item_id", workItemID, "error", err)
+		}
+		if len(wakes) > 0 {
+			triggered = true
+		}
+	}
+	if retried, retryErr := s.queue.RetryReadyRules(ctx, tenantID); retryErr != nil {
+		s.logger.WarnContext(ctx, "ops_canvas.ready_wake_retry_failed", "tenant_id", tenantID, "error", retryErr)
+	} else if len(retried) > 0 {
+		triggered = true
+	}
+	if !triggered && s.publisher != nil {
+		s.publisher(ctx, tenantID)
+	}
+	return nil
+}
+
+// OnRoutineRunSettled reacts when a Room Routine run reaches terminal status.
+func (s *Service) OnRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error {
+	if s == nil || s.queue == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(routineID) == "" {
+		return nil
+	}
+	triggered := false
+	if strings.EqualFold(strings.TrimSpace(status), "succeeded") {
+		wakes, err := s.queue.ObserveNodeState(ctx, tenantID, AutomationNodeID(routineID), NodeStatusDone)
+		if err != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.routine_wake_failed", "tenant_id", tenantID, "routine_id", routineID, "error", err)
+		}
+		if len(wakes) > 0 {
+			triggered = true
+		}
+	}
+	if retried, retryErr := s.queue.RetryReadyRules(ctx, tenantID); retryErr != nil {
+		s.logger.WarnContext(ctx, "ops_canvas.ready_wake_retry_failed", "tenant_id", tenantID, "error", retryErr)
+	} else if len(retried) > 0 {
+		triggered = true
+	}
+	if !triggered && s.publisher != nil {
 		s.publisher(ctx, tenantID)
 	}
 	return nil

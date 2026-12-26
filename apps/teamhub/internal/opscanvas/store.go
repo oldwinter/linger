@@ -32,16 +32,61 @@ type persistedQueueRulesEnvelope struct {
 }
 
 // sidecarStore persists per-tenant/account canvas layouts and per-tenant
-// queue-after rules locally with 0700 directory and 0600 atomic file writes.
+// queue-after rules locally with 0700 directory, 0600 atomic file writes, and
+// cross-process file locking (flock on POSIX, LockFileEx on Windows).
 type sidecarStore struct {
-	root string
-	mu   sync.RWMutex
+	root        string
+	mu          sync.RWMutex
+	fileLocksMu sync.Mutex
+	fileLocks   map[string]*sync.Mutex
 }
 
 func newSidecarStore(root string) *sidecarStore {
 	return &sidecarStore{
-		root: strings.TrimSpace(root),
+		root:      strings.TrimSpace(root),
+		fileLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *sidecarStore) pathMutex(key string) *sync.Mutex {
+	s.fileLocksMu.Lock()
+	defer s.fileLocksMu.Unlock()
+	mu, ok := s.fileLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.fileLocks[key] = mu
+	}
+	return mu
+}
+
+// withQueueLock serializes both concurrent goroutines in this process and
+// concurrent TeamHub processes accessing tenantID's queue-after sidecar file.
+func (s *sidecarStore) withQueueLock(tenantID string, fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	mu := s.pathMutex("queue:" + tenantID)
+	mu.Lock()
+	defer mu.Unlock()
+	if s.root == "" {
+		return fn()
+	}
+	return withExclusiveFileLock(s.queueRulesPath(tenantID), fn)
+}
+
+// withLayoutLock serializes writes to a (tenantID, accountID) layout file
+// across goroutines and processes.
+func (s *sidecarStore) withLayoutLock(tenantID, accountID string, fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	mu := s.pathMutex("layout:" + tenantID + "\x00" + accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	if s.root == "" {
+		return fn()
+	}
+	return withExclusiveFileLock(s.layoutPath(tenantID, accountID), fn)
 }
 
 // DefaultLayout returns an empty normalized layout snapshot.
@@ -115,9 +160,9 @@ func (s *sidecarStore) SaveLayout(tenantID, accountID string, input Layout, now 
 	}
 	encoded = append(encoded, '\n')
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded); err != nil {
+	if err := s.withLayoutLock(tenantID, accountID, func() error {
+		return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)
+	}); err != nil {
 		return Layout{}, err
 	}
 	return cloneLayout(normalized), nil
@@ -210,6 +255,9 @@ func ValidateAndNormalizeLayout(input Layout, now time.Time) (Layout, error) {
 		nodeID := strings.TrimSpace(rawID)
 		if !validOpaqueID(nodeID, MaxNodeIDLength) {
 			return Layout{}, fmt.Errorf("%w: invalid layout node id", ErrInvalidInput)
+		}
+		if _, dup := nodes[nodeID]; dup {
+			return Layout{}, fmt.Errorf("%w: duplicate layout node id %q", ErrInvalidInput, nodeID)
 		}
 		if err := validateFiniteRange(geom.X, MinCoord, MaxCoord, "x"); err != nil {
 			return Layout{}, err

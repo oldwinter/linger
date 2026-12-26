@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
 type opsCanvasService interface {
@@ -17,6 +19,9 @@ type opsCanvasService interface {
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error
+	OnWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error
+	OnRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error
+	HasWakeCallback() bool
 }
 
 func (a *App) registerOpsCanvas() {
@@ -28,13 +33,49 @@ func (a *App) registerOpsCanvas() {
 	}
 	dataRoot := filepath.Join(baseDataDir, "ops-canvas")
 
+	wakeDispatcher := opscanvas.NewWakeDispatcher(opscanvas.WakeDispatcherConfig{
+		Pool:           a.pool,
+		RoutineRunner:  a.runOpsCanvasRoutineNow,
+		EventPublisher: a.publishOpsCanvasInvalidation,
+		Logger:         a.logger,
+	})
+
 	a.opsCanvas = opscanvas.New(opscanvas.Config{
 		Pool:           a.pool,
 		NeedsYou:       a.needsYouInbox,
 		DataRoot:       dataRoot,
+		WakeCallback:   wakeDispatcher.Dispatch,
 		EventPublisher: a.publishOpsCanvasInvalidation,
 		Logger:         a.logger,
 	})
+
+	if a.workItems != nil {
+		a.workItems.OnWorkItemSettled(a.onOpsCanvasWorkItemSettled)
+	}
+	if a.taskExecutions != nil {
+		a.taskExecutions.OnTaskSettled(a.onOpsCanvasTaskSettled)
+	}
+	if a.reminders != nil {
+		a.reminders.OnRoutineRunSettled(a.onOpsCanvasRoutineRunSettled)
+	}
+}
+
+func (a *App) runOpsCanvasRoutineNow(
+	ctx context.Context,
+	_, accountID, _, routineID, idempotencyKey string,
+	requestHash []byte,
+) error {
+	if a == nil || a.reminders == nil {
+		return opscanvas.ErrUnavailable
+	}
+	if strings.TrimSpace(accountID) == "" {
+		return opscanvas.ErrInvalidInput
+	}
+	_, err := a.reminders.RunNow(ctx, reminder.HumanCaller(accountID), routineID, idempotencyKey, requestHash)
+	if errors.Is(err, reminder.ErrNotFound) || errors.Is(err, reminder.ErrRoomArchived) {
+		return nil
+	}
+	return err
 }
 
 func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string) {
@@ -67,4 +108,25 @@ func (a *App) onOpsCanvasAgentWorkSettled(ctx context.Context, tenantID, agentAc
 		return nil
 	}
 	return a.opsCanvas.OnAgentWorkSettled(ctx, tenantID, agentActorID)
+}
+
+func (a *App) onOpsCanvasWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error {
+	if a == nil || a.opsCanvas == nil {
+		return nil
+	}
+	return a.opsCanvas.OnWorkItemSettled(ctx, tenantID, workItemID, state, resolution, archived)
+}
+
+func (a *App) onOpsCanvasTaskSettled(ctx context.Context, tenantID, taskID, workItemState, resolution string) error {
+	if a == nil || a.opsCanvas == nil {
+		return nil
+	}
+	return a.opsCanvas.OnWorkItemSettled(ctx, tenantID, taskID, workItemState, resolution, false)
+}
+
+func (a *App) onOpsCanvasRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error {
+	if a == nil || a.opsCanvas == nil {
+		return nil
+	}
+	return a.opsCanvas.OnRoutineRunSettled(ctx, tenantID, routineID, status)
 }
