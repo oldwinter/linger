@@ -683,14 +683,10 @@ export function SideChatStrip({
     },
   });
 
-  // Only direct chats have an alternative archived menu in the Room header.
-  if (
-    closedStack.length === 0 &&
-    !isSideChat &&
-    activeItems.length === 0 &&
-    !(isGroup && archivedItems.length > 0)
-  ) {
-    return null;
+  if (closedStack.length === 0 && !isSideChat && activeItems.length === 0) {
+    // Only direct chats have another restore menu in the Room header.
+    const needsGroupArchiveMenu = isGroup && archivedItems.length > 0;
+    if (!needsGroupArchiveMenu) return null;
   }
 
   function resolveSideChatTitle(
