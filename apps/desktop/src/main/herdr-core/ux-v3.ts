@@ -481,6 +481,7 @@ export class HerdrCoreUxV3Service {
   #loading?: Promise<void>;
   #archiveWrite = Promise.resolve();
   #scheduleWrite = Promise.resolve();
+  readonly #checkpointQueues = new Map<string, Promise<void>>();
   #disposed = false;
 
   #sleepSettings: HerdrCoreSleepSettings = defaultSleepSettings();
@@ -917,11 +918,12 @@ export class HerdrCoreUxV3Service {
       for (const item of resumes) {
         if (item?.address) {
           this.#scheduledResumes.set(item.address, item);
-          if (item.last_fired_at)
-            this.#lastResumeFiredAt.set(
-              item.address,
-              Date.parse(item.last_fired_at),
-            );
+          if (item.last_fired_at) {
+            const parsedFiredAt = Date.parse(item.last_fired_at);
+            if (Number.isFinite(parsedFiredAt)) {
+              this.#lastResumeFiredAt.set(item.address, parsedFiredAt);
+            }
+          }
         }
       }
     }
@@ -2121,6 +2123,23 @@ export class HerdrCoreUxV3Service {
     }
   }
 
+  #withCheckpointLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+    const key = this.#shadowDirForRepo(repoRoot);
+    const prev = this.#checkpointQueues.get(key) ?? Promise.resolve();
+    const result = prev.then(fn);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#checkpointQueues.set(key, tail);
+    void tail.finally(() => {
+      if (this.#checkpointQueues.get(key) === tail) {
+        this.#checkpointQueues.delete(key);
+      }
+    });
+    return result;
+  }
+
   async createCheckpoint(
     repoRoot: string,
     address: string,
@@ -2129,6 +2148,24 @@ export class HerdrCoreUxV3Service {
     isUndoBefore = false,
   ): Promise<HerdrCoreCheckpointPoint> {
     const absRepo = path.resolve(repoRoot);
+    return this.#withCheckpointLock(absRepo, () =>
+      this.#createCheckpointLocked(
+        absRepo,
+        address,
+        messageId,
+        label,
+        isUndoBefore,
+      ),
+    );
+  }
+
+  async #createCheckpointLocked(
+    absRepo: string,
+    address: string,
+    messageId: string,
+    label = "",
+    isUndoBefore = false,
+  ): Promise<HerdrCoreCheckpointPoint> {
     const { shadowDir } = await this.#ensureShadowRepo(absRepo);
     const { treeOid, capturedCount, skippedLarge, skippedUntracked } =
       await this.#snapshotTreeIntoShadow(shadowDir, absRepo);
@@ -2182,7 +2219,20 @@ export class HerdrCoreUxV3Service {
     readonly address: string;
     readonly points: readonly HerdrCoreCheckpointPoint[];
   }> {
-    const shadowDir = this.#shadowDirForRepo(repoRoot);
+    const absRepo = path.resolve(repoRoot);
+    return this.#withCheckpointLock(absRepo, () =>
+      this.#listRewindPointsLocked(absRepo, address),
+    );
+  }
+
+  async #listRewindPointsLocked(
+    absRepo: string,
+    address: string,
+  ): Promise<{
+    readonly address: string;
+    readonly points: readonly HerdrCoreCheckpointPoint[];
+  }> {
+    const shadowDir = this.#shadowDirForRepo(absRepo);
     const points =
       (await readJsonFile<HerdrCoreCheckpointPoint[]>(
         path.join(shadowDir, "points.json"),
@@ -2199,25 +2249,27 @@ export class HerdrCoreUxV3Service {
     messageId: string,
   ): Promise<HerdrCoreRewindPreview | null> {
     const absRepo = path.resolve(repoRoot);
-    const { points } = await this.listRewindPoints(absRepo, address);
-    const target = [...points]
-      .reverse()
-      .find((p) => p.message_id === messageId || p.id === messageId);
-    if (!target) return null;
-    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
-    const { treeOid: currentTree } = await this.#snapshotTreeIntoShadow(
-      shadowDir,
-      absRepo,
-    );
-    const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
-      "diff-tree",
-      "-r",
-      "--numstat",
-      "-z",
-      currentTree,
-      target.tree_oid,
-    ]);
-    return parseNumstatDiff(diffOut, target.id, target.message_id);
+    return this.#withCheckpointLock(absRepo, async () => {
+      const { points } = await this.#listRewindPointsLocked(absRepo, address);
+      const target = [...points]
+        .reverse()
+        .find((p) => p.message_id === messageId || p.id === messageId);
+      if (!target) return null;
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+      const { treeOid: currentTree } = await this.#snapshotTreeIntoShadow(
+        shadowDir,
+        absRepo,
+      );
+      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+        "diff-tree",
+        "-r",
+        "--numstat",
+        "-z",
+        currentTree,
+        target.tree_oid,
+      ]);
+      return parseNumstatDiff(diffOut, target.id, target.message_id);
+    });
   }
 
   async executeRewind(input: {
@@ -2226,7 +2278,6 @@ export class HerdrCoreUxV3Service {
     readonly message_id: string;
     readonly mode: "both" | "conversation" | "code";
   }): Promise<Record<string, unknown> | null> {
-    const nowIso = new Date(this.#now()).toISOString();
     if (input.mode === "conversation") {
       return {
         address: input.address,
@@ -2237,92 +2288,105 @@ export class HerdrCoreUxV3Service {
         lines_removed: 0,
         conversation_cut: true,
         code_restored: false,
-        rewound_at: nowIso,
+        rewound_at: new Date(this.#now()).toISOString(),
       };
     }
 
     const absRepo = path.resolve(input.repo_root);
-    const { points } = await this.listRewindPoints(absRepo, input.address);
-    const target = [...points]
-      .reverse()
-      .find(
-        (p) => p.message_id === input.message_id || p.id === input.message_id,
+    return this.#withCheckpointLock(absRepo, async () => {
+      const nowIso = new Date(this.#now()).toISOString();
+      const { points } = await this.#listRewindPointsLocked(
+        absRepo,
+        input.address,
       );
-    if (!target) return null;
-
-    // Mandatory undo safety: create a REAL "before" checkpoint prior to ANY working tree edit.
-    // If this fails, throw immediately so the working tree stays 100% untouched.
-    const undoPoint = await this.createCheckpoint(
-      absRepo,
-      input.address,
-      `before-${input.message_id}`,
-      "before-rewind",
-      true,
-    );
-
-    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
-    const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
-      "diff-tree",
-      "-r",
-      "--numstat",
-      "-z",
-      undoPoint.tree_oid,
-      target.tree_oid,
-    ]);
-    const diff = parseNumstatDiff(diffOut, target.id, target.message_id);
-
-    // Safely remove files present in undoPoint that did not exist in target.tree_oid,
-    // strictly validating containment inside absRepo (no .., no .git, no symlink escape).
-    const delOut = await runShadowGitAsync(shadowDir, absRepo, [
-      "diff-tree",
-      "-r",
-      "--name-only",
-      "-z",
-      "--diff-filter=D",
-      undoPoint.tree_oid,
-      target.tree_oid,
-    ]);
-    for (const rel of delOut.split("\0")) {
-      if (!rel) continue;
-      const safeFull = await resolveContainedRepoPath(absRepo, rel);
-      if (safeFull) {
-        await rm(safeFull, { force: true });
-      }
-    }
-
-    // Validate all target tree paths before restoring via shadow index ONLY (zero writes to main .git/index!).
-    const targetList = await runShadowGitAsync(shadowDir, absRepo, [
-      "ls-tree",
-      "-r",
-      "--name-only",
-      "-z",
-      target.tree_oid,
-    ]);
-    for (const rel of targetList.split("\0")) {
-      if (!rel) continue;
-      const okPath = await resolveContainedRepoPath(absRepo, rel);
-      if (!okPath) {
-        throw new Error(
-          `Refusing to restore path outside repository root: ${rel}`,
+      const target = [...points]
+        .reverse()
+        .find(
+          (p) => p.message_id === input.message_id || p.id === input.message_id,
         );
+      if (!target) return null;
+
+      // Mandatory undo safety: create a REAL "before" checkpoint prior to ANY working tree edit.
+      // If this fails, throw immediately so the working tree stays 100% untouched.
+      const undoPoint = await this.#createCheckpointLocked(
+        absRepo,
+        input.address,
+        `before-${input.message_id}`,
+        "before-rewind",
+        true,
+      );
+
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+        "diff-tree",
+        "-r",
+        "--numstat",
+        "-z",
+        undoPoint.tree_oid,
+        target.tree_oid,
+      ]);
+      const diff = parseNumstatDiff(diffOut, target.id, target.message_id);
+
+      // Safely remove files present in undoPoint that did not exist in target.tree_oid,
+      // strictly validating containment inside absRepo (no .., no .git, no symlink escape).
+      const delOut = await runShadowGitAsync(shadowDir, absRepo, [
+        "diff-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "--diff-filter=D",
+        undoPoint.tree_oid,
+        target.tree_oid,
+      ]);
+      for (const rel of delOut.split("\0")) {
+        if (!rel) continue;
+        const safeFull = await resolveContainedRepoPath(absRepo, rel);
+        if (safeFull) {
+          await rm(safeFull, { force: true });
+        }
       }
-    }
 
-    await runShadowGitAsync(shadowDir, absRepo, ["read-tree", target.tree_oid]);
-    await runShadowGitAsync(shadowDir, absRepo, ["checkout-index", "-a", "-f"]);
+      // Validate all target tree paths before restoring via shadow index ONLY (zero writes to main .git/index!).
+      const targetList = await runShadowGitAsync(shadowDir, absRepo, [
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        target.tree_oid,
+      ]);
+      for (const rel of targetList.split("\0")) {
+        if (!rel) continue;
+        const okPath = await resolveContainedRepoPath(absRepo, rel);
+        if (!okPath) {
+          throw new Error(
+            `Refusing to restore path outside repository root: ${rel}`,
+          );
+        }
+      }
 
-    return {
-      address: input.address,
-      message_id: input.message_id,
-      mode: input.mode,
-      undo_checkpoint_id: undoPoint.id,
-      affected_files: diff.affected_files,
-      lines_added: diff.lines_added,
-      lines_removed: diff.lines_removed,
-      conversation_cut: input.mode === "both",
-      code_restored: true,
-      rewound_at: nowIso,
-    };
+      await runShadowGitAsync(shadowDir, absRepo, [
+        "read-tree",
+        target.tree_oid,
+      ]);
+      await runShadowGitAsync(shadowDir, absRepo, [
+        "checkout-index",
+        "-a",
+        "-f",
+      ]);
+
+      return {
+        address: input.address,
+        message_id: input.message_id,
+        mode: input.mode,
+        undo_checkpoint_id: undoPoint.id,
+        affected_files: diff.affected_files,
+        lines_added: diff.lines_added,
+        lines_removed: diff.lines_removed,
+        conversation_cut: input.mode === "both",
+        code_restored: true,
+        rewound_at: nowIso,
+      };
+    });
   }
 
   async #ensureShadowRepo(

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -133,8 +134,109 @@ func TestRewindValidatesTargetBeforeUndoAndHandlesUnicode(t *testing.T) {
 
 func TestBranchRequiresAnchor(t *testing.T) {
 	_, err := BuildBranchPlan(BranchRequest{Address: "a", MessageID: "stale", Mode: BranchModeBefore, Items: []transcript.Item{{ID: "current"}}}, time.Now())
-	if err == nil {
-		t.Error("accepted a missing anchor")
+	if !errors.Is(err, ErrBranchAnchorNotFound) {
+		t.Errorf("expected ErrBranchAnchorNotFound for missing anchor, got %v", err)
+	}
+}
+
+func TestRewindRejectsSymlinkEscapeFailClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+
+	repo := initTestGitRepo(t)
+	outside := t.TempDir()
+	outsideTarget := filepath.Join(outside, "target.txt")
+	outsideVictim := filepath.Join(outside, "victim.txt")
+	mustWriteFile(t, outsideTarget, "outside-original\n")
+	mustWriteFile(t, outsideVictim, "outside-victim\n")
+
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(subDir, "target.txt"), "repo-v1\n")
+
+	store := NewShadowCheckpointStore(t.TempDir(), nil)
+	cp, err := store.CreateCheckpoint(t.Context(), repo, "a", "turn-1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a benign file in repo to confirm fail-closed abort does not delete anything before failing.
+	keepFile := filepath.Join(repo, "keep.txt")
+	mustWriteFile(t, keepFile, "still-here\n")
+
+	// Replace intermediate directory sub/ with a symlink pointing outside the repo.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := store.RestoreToMessage(t.Context(), repo, "a", cp.ID); !errors.Is(err, ErrUnsafeCheckpointPath) {
+		t.Fatalf("expected ErrUnsafeCheckpointPath for intermediate symlink, got %v", err)
+	}
+	if raw, err := os.ReadFile(outsideTarget); err != nil || string(raw) != "outside-original\n" {
+		t.Fatalf("outside target file was modified or removed: content=%q err=%v", string(raw), err)
+	}
+	if raw, err := os.ReadFile(outsideVictim); err != nil || string(raw) != "outside-victim\n" {
+		t.Fatalf("outside victim file was modified or removed: content=%q err=%v", string(raw), err)
+	}
+	if raw, err := os.ReadFile(keepFile); err != nil || string(raw) != "still-here\n" {
+		t.Fatalf("benign repo file was mutated on rejected rewind: content=%q err=%v", string(raw), err)
+	}
+
+	// Verify per-component confinement helper also rejects deletion/traversal through symlinks and .git.
+	canonicalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"sub/victim.txt", "../escape.txt", ".git/config", ".GIT/config", "/etc/passwd"} {
+		if _, err := resolveContainedRepoPath(canonicalRepo, bad); !errors.Is(err, ErrUnsafeCheckpointPath) {
+			t.Errorf("resolveContainedRepoPath(%q) = %v, want ErrUnsafeCheckpointPath", bad, err)
+		}
+	}
+
+	// Replace sub/ with a real dir containing a leaf symlink pointing outside the repo.
+	if err := os.Remove(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(subDir, "target.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := store.RestoreToMessage(t.Context(), repo, "a", cp.ID); !errors.Is(err, ErrUnsafeCheckpointPath) {
+		t.Fatalf("expected ErrUnsafeCheckpointPath for leaf symlink, got %v", err)
+	}
+	if raw, err := os.ReadFile(outsideTarget); err != nil || string(raw) != "outside-original\n" {
+		t.Fatalf("outside target file was modified via leaf symlink: content=%q err=%v", string(raw), err)
+	}
+
+	// Remove the leaf symlink and verify normal rewind succeeds cleanly (including through a symlinked repo root).
+	if err := os.Remove(filepath.Join(subDir, "target.txt")); err != nil {
+		t.Fatal(err)
+	}
+	repoAlias := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(repo, repoAlias); err != nil {
+		t.Fatal(err)
+	}
+	cpAlias, err := store.CreateCheckpoint(t.Context(), repoAlias, "a", "turn-alias", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(repo, "sub", "target.txt"), "repo-v2\n")
+	if _, _, _, err := store.RestoreToMessage(t.Context(), repoAlias, "a", cpAlias.ID); err != nil {
+		t.Fatalf("expected symlinked repo root rewind to succeed, got %v", err)
+	}
+	if _, _, _, err := store.RestoreToMessage(t.Context(), repo, "a", cp.ID); err != nil {
+		t.Fatalf("expected clean rewind to succeed after removing symlink, got %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(subDir, "target.txt")); err != nil || string(raw) != "repo-v1\n" {
+		t.Fatalf("expected target.txt restored to repo-v1, got %q err=%v", string(raw), err)
 	}
 }
 

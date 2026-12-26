@@ -6,7 +6,9 @@ import {
   writeFileSync,
   existsSync,
   rmSync,
+  symlinkSync,
 } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -19,6 +21,20 @@ function setup() {
   dirs.push(stateDir);
   const make = () => new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
   return { stateDir, make, service: make() };
+}
+function isolatedDetectorDeps(stateDir: string) {
+  return {
+    platform: process.platform,
+    homeDir: stateDir,
+    env: {
+      HOME: stateDir,
+      XDG_STATE_HOME: stateDir,
+      XDG_CONFIG_HOME: stateDir,
+    },
+    isExecutable: () => false,
+    isSocket: () => false,
+    readFile: () => null,
+  };
 }
 afterEach(() => {
   for (const dir of dirs.splice(0))
@@ -137,17 +153,38 @@ it("keeps the same scheduled PUT idempotent across restart", async () => {
   expect(dispatch).toHaveBeenCalledTimes(1);
 });
 
-it("reports branch launch failure when the core is unavailable", async () => {
+it("reports branch launch failure when the core is unavailable without dialing a socket", async () => {
   const { stateDir } = setup();
+  let dialedSocket = false;
+  let dummyServer: net.Server | undefined;
+  let sockPath: string | undefined;
+  if (process.platform !== "win32") {
+    const sockDir = mkdtempSync(
+      path.join(process.platform === "darwin" ? "/tmp" : tmpdir(), "hc-"),
+    );
+    dirs.push(sockDir);
+    const listenPath = path.join(sockDir, "d.sock");
+    sockPath = listenPath;
+    const server = net.createServer((socket) => {
+      dialedSocket = true;
+      socket.destroy();
+    });
+    dummyServer = server;
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(listenPath, () => resolve());
+    });
+  }
+  const baseDeps = isolatedDetectorDeps(stateDir);
   const bridge = new HerdrCoreLocalBridge({
     uxStateDir: stateDir,
     uxHomeDir: stateDir,
     detectorDeps: {
-      platform: process.platform,
-      env: {},
-      isExecutable: () => false,
-      isSocket: () => false,
-      readFile: () => null,
+      ...baseDeps,
+      env: {
+        ...baseDeps.env,
+        ...(sockPath ? { HC_SOCKET: sockPath } : {}),
+      },
     },
   });
   try {
@@ -160,9 +197,18 @@ it("reports branch launch failure when the core is unavailable", async () => {
       },
       body: JSON.stringify({ address: "a", message_id: "m1", mode: "after" }),
     });
-    expect(response.ok).toBe(false);
+    expect(response.status).toBe(503);
+    const payload = (await response.json()) as {
+      readonly error?: { readonly code?: string };
+    };
+    expect(payload.error?.code).toBe("HERDR_CORE_UNAVAILABLE");
+    expect(dialedSocket).toBe(false);
   } finally {
     await bridge.stop();
+    const server = dummyServer;
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   }
 });
 
@@ -185,13 +231,7 @@ it("pages the read-only archive backwards in bytes over the local bridge", async
   const bridge = new HerdrCoreLocalBridge({
     uxStateDir: stateDir,
     uxHomeDir: stateDir,
-    detectorDeps: {
-      platform: process.platform,
-      env: {},
-      isExecutable: () => false,
-      isSocket: () => false,
-      readFile: () => null,
-    },
+    detectorDeps: isolatedDetectorDeps(stateDir),
   });
   try {
     const port = await bridge.start();
@@ -230,13 +270,7 @@ it("captures a preview from the active conversation for desktop archive requests
   const bridge = new HerdrCoreLocalBridge({
     uxStateDir: stateDir,
     uxHomeDir: stateDir,
-    detectorDeps: {
-      platform: process.platform,
-      env: {},
-      isExecutable: () => false,
-      isSocket: () => false,
-      readFile: () => null,
-    },
+    detectorDeps: isolatedDetectorDeps(stateDir),
     requestDaemon: async () => ({
       status: 200,
       body: {
@@ -273,6 +307,159 @@ it("captures a preview from the active conversation for desktop archive requests
     });
   } finally {
     await bridge.stop();
+  }
+});
+
+it("preserves captured archive metadata over empty request fields and trailing textless tool items", async () => {
+  const { stateDir } = setup();
+  const bridge = new HerdrCoreLocalBridge({
+    uxStateDir: stateDir,
+    uxHomeDir: stateDir,
+    detectorDeps: isolatedDetectorDeps(stateDir),
+    requestDaemon: async () => ({
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          supported: true,
+          agent: "claude",
+          session_id: "s-two",
+          items: [
+            { kind: "user", text: "First prompt" },
+            { kind: "assistant", text: "Latest assistant summary" },
+            { kind: "tool", text: "" },
+            { kind: "tool" },
+          ],
+        },
+      },
+    }),
+  });
+  try {
+    const port = await bridge.start();
+    const headers = {
+      Authorization: `Bearer ${bridge.token()}`,
+      "Content-Type": "application/json",
+    };
+    const url = `http://127.0.0.1:${port}/herdr-core/archive`;
+    const emptyFieldsResult = await (
+      await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          address: "a",
+          title: "Demo",
+          cwd: stateDir,
+          agent: "",
+          session_id: "   ",
+          preview: "",
+        }),
+      })
+    ).json();
+    expect(emptyFieldsResult).toMatchObject({
+      entry: {
+        session_id: "s-two",
+        agent: "claude",
+        preview: "Latest assistant summary",
+      },
+    });
+
+    const explicitPreviewResult = await (
+      await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          address: "b",
+          title: "Override",
+          cwd: stateDir,
+          agent: "",
+          session_id: "",
+          preview: "Caller summary",
+        }),
+      })
+    ).json();
+    expect(explicitPreviewResult).toMatchObject({
+      entry: {
+        session_id: "s-two",
+        agent: "claude",
+        preview: "Caller summary",
+      },
+    });
+  } finally {
+    await bridge.stop();
+  }
+});
+
+it("serializes overlapping checkpoint, preview, and rewind operations without poisoning the queue", async () => {
+  const { service } = setup();
+  const repo = mkdtempSync(path.join(tmpdir(), "linger-ux-race-repo-"));
+  const outside = mkdtempSync(path.join(tmpdir(), "linger-ux-race-outside-"));
+  dirs.push(repo, outside);
+  execFileSync("git", ["init", "-q", repo]);
+  mkdirSync(path.join(repo, "sub"), { recursive: true });
+  writeFileSync(path.join(repo, "sub", "tracked.txt"), "v1\n");
+
+  const created = await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      service.createCheckpoint(repo, "a", `turn-${i}`),
+    ),
+  );
+  expect(created).toHaveLength(5);
+  const listed = await service.listRewindPoints(repo, "a");
+  expect(listed.points).toHaveLength(5);
+  expect(new Set(listed.points.map((p) => p.message_id))).toEqual(
+    new Set(["turn-0", "turn-1", "turn-2", "turn-3", "turn-4"]),
+  );
+
+  // Overlapping preview, rewind, and checkpoint operations on the same repo must not race on shadow.index.
+  writeFileSync(path.join(repo, "sub", "tracked.txt"), "v2\n");
+  writeFileSync(path.join(repo, "extra.txt"), "temp\n");
+  const [preview1, rewound, cpAfter, preview2] = await Promise.all([
+    service.previewRewind(repo, "a", "turn-0"),
+    service.executeRewind({
+      repo_root: repo,
+      address: "a",
+      message_id: "turn-0",
+      mode: "code",
+    }),
+    service.createCheckpoint(repo, "a", "turn-after"),
+    service.previewRewind(repo, "a", "turn-0"),
+  ]);
+  expect(preview1?.affected_files).toBeGreaterThanOrEqual(2);
+  expect(rewound?.code_restored).toBe(true);
+  expect(cpAfter.message_id).toBe("turn-after");
+  expect(preview2?.affected_files).toBe(0);
+  expect(readFileSync(path.join(repo, "sub", "tracked.txt"), "utf8")).toBe(
+    "v1\n",
+  );
+  expect(existsSync(path.join(repo, "extra.txt"))).toBe(false);
+
+  // A rejected rewind in the queue must not poison subsequent queued operations on the same repo.
+  if (process.platform !== "win32") {
+    writeFileSync(path.join(outside, "tracked.txt"), "outside\n");
+    rmSync(path.join(repo, "sub"), { recursive: true, force: true });
+    symlinkSync(outside, path.join(repo, "sub"));
+    await expect(
+      service.executeRewind({
+        repo_root: repo,
+        address: "a",
+        message_id: "turn-0",
+        mode: "code",
+      }),
+    ).rejects.toThrow(/outside repository root/u);
+    rmSync(path.join(repo, "sub"), { force: true });
+    const recovered = await service.executeRewind({
+      repo_root: repo,
+      address: "a",
+      message_id: "turn-0",
+      mode: "code",
+    });
+    expect(recovered?.code_restored).toBe(true);
+    expect(readFileSync(path.join(repo, "sub", "tracked.txt"), "utf8")).toBe(
+      "v1\n",
+    );
+    expect(readFileSync(path.join(outside, "tracked.txt"), "utf8")).toBe(
+      "outside\n",
+    );
   }
 });
 

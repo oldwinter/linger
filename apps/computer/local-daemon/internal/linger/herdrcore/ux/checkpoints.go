@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -35,6 +36,8 @@ var (
 	ErrCheckpointNotFound = errors.New("checkpoint not found")
 	// ErrNotGitRepo indicates the target directory is not a valid Git working tree.
 	ErrNotGitRepo = errors.New("directory is not a git repository")
+	// ErrUnsafeCheckpointPath indicates a rewind path would traverse a symlink or escape the repository root.
+	ErrUnsafeCheckpointPath = errors.New("refusing to touch path outside repository root")
 )
 
 // CheckpointPoint records one shadow Git snapshot bound to a terminal message.
@@ -368,6 +371,23 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, ErrCheckpointNotFound
 	}
 
+	canonicalRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, fmt.Errorf("resolve repository root: %w", err)
+	}
+	canonicalRepo = filepath.Clean(canonicalRepo)
+
+	targetListOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "ls-tree", "-r", "--name-only", "-z", target.TreeOID)
+	if err != nil {
+		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, err
+	}
+	targetPaths := splitNullPaths(string(targetListOut))
+	for _, rel := range targetPaths {
+		if _, err := resolveContainedRepoPath(canonicalRepo, rel); err != nil {
+			return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, err
+		}
+	}
+
 	// Resolve the target before appending the undo point, which can evict it at capacity.
 	undoPoint, err = s.createLocked(ctx, shadowDir, absRepo, address, "before-"+messageID, "before-rewind", true)
 	if err != nil {
@@ -384,11 +404,24 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 	if err != nil {
 		return CheckpointPoint{}, undoPoint, diff, err
 	}
-	for _, rel := range strings.Split(string(delOut), "\x00") {
-		if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
-			continue
+	deletePaths := splitNullPaths(string(delOut))
+	safeDeleteFull := make([]string, 0, len(deletePaths))
+	for _, rel := range deletePaths {
+		safeFull, err := resolveContainedRepoPath(canonicalRepo, rel)
+		if err != nil {
+			return CheckpointPoint{}, undoPoint, diff, err
 		}
-		if err := os.Remove(filepath.Join(absRepo, filepath.FromSlash(rel))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		safeDeleteFull = append(safeDeleteFull, safeFull)
+	}
+	// Re-validate every target tree path right before mutating the working tree.
+	for _, rel := range targetPaths {
+		if _, err := resolveContainedRepoPath(canonicalRepo, rel); err != nil {
+			return CheckpointPoint{}, undoPoint, diff, err
+		}
+	}
+
+	for _, safeFull := range safeDeleteFull {
+		if err := os.Remove(safeFull); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return CheckpointPoint{}, undoPoint, diff, err
 		}
 	}
@@ -401,6 +434,89 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 		return CheckpointPoint{}, undoPoint, diff, err
 	}
 	return target, undoPoint, diff, nil
+}
+
+func splitNullPaths(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, "\x00")
+	out := make([]string, 0, len(parts))
+	for _, rel := range parts {
+		if rel != "" {
+			out = append(out, rel)
+		}
+	}
+	return out
+}
+
+func resolveContainedRepoPath(canonicalRepo, relSlash string) (string, error) {
+	if relSlash == "" || strings.HasPrefix(relSlash, "/") {
+		return "", fmt.Errorf("%w: %s", ErrUnsafeCheckpointPath, relSlash)
+	}
+	normalized := path.Clean(relSlash)
+	if normalized == "" ||
+		normalized == "." ||
+		normalized == ".." ||
+		strings.HasPrefix(normalized, "../") ||
+		strings.HasPrefix(normalized, "/") ||
+		!filepath.IsLocal(filepath.FromSlash(relSlash)) ||
+		!filepath.IsLocal(filepath.FromSlash(normalized)) {
+		return "", fmt.Errorf("%w: %s", ErrUnsafeCheckpointPath, relSlash)
+	}
+
+	parts := strings.Split(relSlash, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") {
+			return "", fmt.Errorf("%w: %s", ErrUnsafeCheckpointPath, relSlash)
+		}
+	}
+
+	cur := canonicalRepo
+	deepestExisting := canonicalRepo
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return "", fmt.Errorf("inspect checkpoint path %s: %w", relSlash, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink component %q in %s", ErrUnsafeCheckpointPath, part, relSlash)
+		}
+		deepestExisting = cur
+		if i < len(parts)-1 && !info.IsDir() {
+			break
+		}
+	}
+
+	fullPath := filepath.Join(canonicalRepo, filepath.FromSlash(relSlash))
+	finalRel, err := filepath.Rel(canonicalRepo, fullPath)
+	if err != nil ||
+		finalRel == "." ||
+		finalRel == ".." ||
+		strings.HasPrefix(finalRel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(finalRel) {
+		return "", fmt.Errorf("%w: %s", ErrUnsafeCheckpointPath, relSlash)
+	}
+
+	resolvedAncestor, err := filepath.EvalSymlinks(deepestExisting)
+	if err != nil {
+		return "", fmt.Errorf("resolve checkpoint ancestor %s: %w", relSlash, err)
+	}
+	resolvedAncestor = filepath.Clean(resolvedAncestor)
+	if resolvedAncestor != canonicalRepo {
+		ancRel, err := filepath.Rel(canonicalRepo, resolvedAncestor)
+		if err != nil ||
+			ancRel == ".." ||
+			strings.HasPrefix(ancRel, ".."+string(filepath.Separator)) ||
+			filepath.IsAbs(ancRel) {
+			return "", fmt.Errorf("%w: %s", ErrUnsafeCheckpointPath, relSlash)
+		}
+	}
+	return fullPath, nil
 }
 
 func (s *ShadowCheckpointStore) snapshotCurrentTreeLocked(ctx context.Context, shadowDir, absRepo string) (string, error) {

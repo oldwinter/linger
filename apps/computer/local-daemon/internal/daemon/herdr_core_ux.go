@@ -19,6 +19,8 @@ import (
 
 const defaultHerdrCoreUXTickInterval = ux.ScheduledSendRecheckInterval
 
+var errHerdrCoreUnavailable = errors.New("herdr-core is not installed on this Computer")
+
 type herdrCoreUXState struct {
 	stateDir     string
 	sleep        *lifecycle.SleepManager
@@ -57,33 +59,9 @@ func (d *Daemon) getHerdrCoreUX() *herdrCoreUXState {
 		if nowFn == nil {
 			nowFn = time.Now
 		}
-		d.herdrCoreUX = &herdrCoreUXState{
+		st := &herdrCoreUXState{
 			stateDir: stateDir,
-			sleep: lifecycle.NewSleepManager(lifecycle.SleepManagerOptions{
-				StateDir: stateDir,
-				Now:      nowFn,
-				Ops: lifecycle.SleepOps{
-					SendGracefulExit: func(opCtx context.Context, address, agent string) error {
-						client := d.resolveHerdrCoreClient(false)
-						if client == nil {
-							return nil
-						}
-						if strings.EqualFold(agent, "claude") || strings.EqualFold(agent, "codex") || strings.EqualFold(agent, "pi") {
-							_, err := client.TerminalSend(opCtx, herdrcore.TerminalSendParams{
-								Terminal: address,
-								Text:     "/exit",
-							})
-							return err
-						}
-						_, err := client.TerminalKeys(opCtx, herdrcore.TerminalKeysParams{
-							Terminal: address,
-							Keys:     []string{"ctrl+d"},
-						})
-						return err
-					},
-				},
-			}),
-			holds: lifecycle.NewParkedHolds(lifecycle.MaxParkedHolds, nowFn),
+			holds:    lifecycle.NewParkedHolds(lifecycle.MaxParkedHolds, nowFn),
 			archive: ux.NewArchiveStore(ux.ArchiveStoreOptions{
 				StateDir:   stateDir,
 				HomeDir:    home,
@@ -101,6 +79,32 @@ func (d *Daemon) getHerdrCoreUX() *herdrCoreUXState {
 			landed:       ux.NewLandedDetector(stateDir, nowFn),
 			viewedCounts: make(map[string]int),
 		}
+		st.sleep = lifecycle.NewSleepManager(lifecycle.SleepManagerOptions{
+			StateDir: stateDir,
+			Now:      nowFn,
+			Ops: lifecycle.SleepOps{
+				IsViewed: st.isViewed,
+				SendGracefulExit: func(opCtx context.Context, address, agent string) error {
+					client := d.resolveHerdrCoreClient(false)
+					if client == nil {
+						return nil
+					}
+					if strings.EqualFold(agent, "claude") || strings.EqualFold(agent, "codex") || strings.EqualFold(agent, "pi") {
+						_, err := client.TerminalSend(opCtx, herdrcore.TerminalSendParams{
+							Terminal: address,
+							Text:     "/exit",
+						})
+						return err
+					}
+					_, err := client.TerminalKeys(opCtx, herdrcore.TerminalKeysParams{
+						Terminal: address,
+						Keys:     []string{"ctrl+d"},
+					})
+					return err
+				},
+			},
+		})
+		d.herdrCoreUX = st
 	}
 	return d.herdrCoreUX
 }
@@ -224,6 +228,9 @@ func (d *Daemon) runHerdrCoreUXTick(ctx context.Context) {
 	if settings.AutoSleepEnabled {
 		summary := st.sleep.EvaluateIdleTick(ctx, sleepCandidates)
 		for _, restAddr := range summary.RestAddresses {
+			if st.isViewed(restAddr) || !st.sleep.IsSleeping(restAddr) {
+				continue
+			}
 			if restCmd, prepErr := st.sleep.PrepareRestShellCommand(restAddr); prepErr == nil {
 				if line := lifecycle.RestShellExecLine(restCmd); line != "" {
 					_, _ = client.TerminalSend(ctx, herdrcore.TerminalSendParams{
@@ -804,17 +811,22 @@ func (d *Daemon) herdrCoreBranchExecute(ctx context.Context, arguments json.RawM
 		return map[string]any{"status": "invalid_arguments", "detail": "address, message_id, and mode (after|before) are required"}
 	}
 
-	var cwd, agent, sid string
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": errHerdrCoreUnavailable.Error()}
+	}
+
+	term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: addr})
+	if err != nil {
+		return herdrCoreErrorResult(err, false)
+	}
+	cwd := term.Cwd
+	var agent, sid string
 	var items []transcript.Item
-	if client := d.resolveHerdrCoreClient(false); client != nil {
-		if term, err := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: addr}); err == nil {
-			cwd = term.Cwd
-			if page, err := d.getHerdrCoreTranscript().ReadConversation(ctx, herdrcore.TerminalContextFromTerminal(term), transcript.PageOptions{Limit: 200}); err == nil && page.Supported {
-				agent = page.Agent
-				sid = page.SessionID
-				items = page.Items
-			}
-		}
+	if page, err := d.getHerdrCoreTranscript().ReadConversation(ctx, herdrcore.TerminalContextFromTerminal(term), transcript.PageOptions{Limit: 200}); err == nil && page.Supported {
+		agent = page.Agent
+		sid = page.SessionID
+		items = page.Items
 	}
 	res, err := ux.ExecuteBranch(ctx, ux.BranchRequest{
 		Address:   addr,
@@ -825,9 +837,9 @@ func (d *Daemon) herdrCoreBranchExecute(ctx context.Context, arguments json.RawM
 		SessionID: sid,
 		Items:     items,
 	}, d.daemonClock(), func(launchCtx context.Context, plan ux.BranchPlan) (string, error) {
-		client := d.resolveHerdrCoreClient(false)
-		if client == nil {
-			return "", errors.New("herdr core unavailable")
+		runClient := d.resolveHerdrCoreClient(false)
+		if runClient == nil {
+			return "", errHerdrCoreUnavailable
 		}
 		params := herdrcore.TerminalRunParams{
 			Labels: plan.Labels,
@@ -836,7 +848,7 @@ func (d *Daemon) herdrCoreBranchExecute(ctx context.Context, arguments json.RawM
 			c := plan.Cwd
 			params.Cwd = &c
 		}
-		runRes, err := client.TerminalRun(launchCtx, params)
+		runRes, err := runClient.TerminalRun(launchCtx, params)
 		if err != nil {
 			return "", err
 		}
@@ -844,6 +856,21 @@ func (d *Daemon) herdrCoreBranchExecute(ctx context.Context, arguments json.RawM
 		return runRes.Terminal.Address, nil
 	})
 	if err != nil {
+		if errors.Is(err, ux.ErrInvalidBranchRequest) {
+			return map[string]any{"status": "invalid_arguments", "detail": err.Error()}
+		}
+		if errors.Is(err, ux.ErrBranchAnchorNotFound) {
+			return map[string]any{"status": "not_found", "detail": err.Error()}
+		}
+		if errors.Is(err, errHerdrCoreUnavailable) {
+			return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": err.Error()}
+		}
+		if lifecycle.IsPTYExhaustedError(err) {
+			return map[string]any{
+				"status": lifecycle.PTYExhaustedCode,
+				"detail": lifecycle.FormatPTYExhaustedMessage(d.readHerdrCorePTYUsage()),
+			}
+		}
 		return herdrCoreErrorResult(err, true)
 	}
 	return structToMap(res)

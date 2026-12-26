@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -571,5 +573,159 @@ func TestHerdrCoreSearchReusedAddress(t *testing.T) {
 	set(20, "amber")
 	if search() != 0 {
 		t.Error("previous session matched at reused address")
+	}
+}
+
+func TestHerdrCoreBranchErrorMapping(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	// 1. Unavailable core must report status="unavailable", not outcome_unknown.
+	dUnavailable := &Daemon{
+		computerID:       "comp-b3-branch-unavail",
+		stateDirectory:   stateDir,
+		herdrCoreStreams: make(map[string]*herdrCoreAttachBridge),
+		herdrCoreTranscript: transcript.NewEngine(transcript.EngineOptions{
+			HomeDir:  home,
+			StateDir: stateDir,
+		}),
+	}
+	dUnavailable.herdrCoreV1.Store(true)
+	unavailRes, _ := dUnavailable.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "branch", json.RawMessage(
+		`{"address":"t1","message_id":"m1","mode":"after"}`,
+	))
+	if unavailRes["status"] != herdrcore.AnswerUnavailable {
+		t.Fatalf("expected status=%q when herdr-core is unavailable, got %#v", herdrcore.AnswerUnavailable, unavailRes)
+	}
+
+	// 2. Missing anchor on a live terminal must report status="not_found", not outcome_unknown.
+	srv := newFakeHerdrCoreServer(t)
+	srv.terminals["t1"] = herdrcore.Terminal{
+		Address:   "t1",
+		State:     herdrcore.TerminalStateLive,
+		Cwd:       home,
+		Title:     "Branch Test",
+		CreatedMS: 1000,
+		Status:    &herdrcore.Status{State: herdrcore.StatusIdle, App: "claude"},
+	}
+	d := &Daemon{
+		computerID:       "comp-b3-branch",
+		stateDirectory:   stateDir,
+		herdrCore:        srv.client(),
+		herdrCoreStreams: make(map[string]*herdrCoreAttachBridge),
+		herdrCoreTranscript: transcript.NewEngine(transcript.EngineOptions{
+			HomeDir:  home,
+			StateDir: stateDir,
+		}),
+	}
+	d.herdrCoreV1.Store(true)
+
+	missingAnchorRes, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "branch", json.RawMessage(
+		`{"address":"t1","message_id":"nonexistent-anchor","mode":"after"}`,
+	))
+	if missingAnchorRes["status"] != "not_found" {
+		t.Fatalf("expected status=not_found for missing branch anchor, got %#v", missingAnchorRes)
+	}
+
+	// 3. Missing source terminal must report status="not_found", not outcome_unknown.
+	missingTermRes, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "branch", json.RawMessage(
+		`{"address":"t-missing","message_id":"m1","mode":"after"}`,
+	))
+	if missingTermRes["status"] != "not_found" {
+		t.Fatalf("expected status=not_found for missing source terminal, got %#v", missingTermRes)
+	}
+
+	// 4. Invalid mode must report status="invalid_arguments", not outcome_unknown.
+	invalidModeRes, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "branch", json.RawMessage(
+		`{"address":"t1","message_id":"m1","mode":"sideways"}`,
+	))
+	if invalidModeRes["status"] != "invalid_arguments" {
+		t.Fatalf("expected status=invalid_arguments for invalid mode, got %#v", invalidModeRes)
+	}
+}
+
+type interceptWriteConn struct {
+	io.ReadWriteCloser
+	onWrite func([]byte)
+}
+
+func (c *interceptWriteConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite(p)
+	}
+	return c.ReadWriteCloser.Write(p)
+}
+
+func TestHerdrCoreSleepAbortsWhenViewerAttachesDuringExit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+
+	now := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	oldStatusMS := uint64(now.Add(-2 * time.Hour).UnixMilli())
+
+	srv := newFakeHerdrCoreServer(t)
+	srv.terminals["t-race"] = herdrcore.Terminal{
+		Address:   "t-race",
+		State:     herdrcore.TerminalStateLive,
+		Cwd:       dir,
+		CreatedMS: oldStatusMS,
+		StatusMS:  &oldStatusMS,
+		Labels:    map[string]string{"herdr.space": "ws-race"},
+		Status:    &herdrcore.Status{State: herdrcore.StatusIdle, App: "claude"},
+	}
+
+	var d *Daemon
+	baseClient := srv.client()
+	wrappedClient := &herdrcore.Client{
+		Dial: func(ctx context.Context) (io.ReadWriteCloser, error) {
+			conn, err := baseClient.Dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &interceptWriteConn{
+				ReadWriteCloser: conn,
+				onWrite: func(p []byte) {
+					if bytes.Contains(p, []byte(`"terminal.send"`)) && bytes.Contains(p, []byte(`"/exit"`)) {
+						d.onHerdrCoreViewerAttach("t-race")
+					}
+				},
+			}, nil
+		},
+	}
+
+	d = &Daemon{
+		computerID:       "comp-b3-sleep-view-race",
+		stateDirectory:   dir,
+		herdrCore:        wrappedClient,
+		herdrCoreStreams: make(map[string]*herdrCoreAttachBridge),
+		now:              func() time.Time { return now },
+	}
+	d.herdrCoreV1.Store(true)
+
+	st := d.getHerdrCoreUX()
+	if _, err := st.sleep.UpdateSettings(lifecycle.SleepSettings{
+		AutoSleepEnabled:        true,
+		IdleTimeoutSeconds:      300,
+		RestShellTimeoutSeconds: 600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d.runHerdrCoreUXTick(t.Context())
+
+	if st.sleep.IsSleeping("t-race") {
+		t.Fatal("expected pane that became viewed during graceful exit RPC not to be marked sleeping")
+	}
+	sentExit := false
+	for _, req := range srv.recordedRequests() {
+		if req.Method == "terminal.send" && req.Params["terminal"] == "t-race" && req.Params["text"] == "/exit" {
+			sentExit = true
+		}
+	}
+	if !sentExit {
+		t.Fatalf("expected graceful exit RPC to be invoked during test, requests=%#v", srv.recordedRequests())
 	}
 }
