@@ -171,6 +171,80 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				"status": s.Status(r.Context()),
 			})
 
+		case "/v1/unified-gateway/catalog":
+			if r.Method != http.MethodGet {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+			writeControlOK(w, s.Catalog(r.Context(), refresh))
+
+		case "/v1/unified-gateway/models/download":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.DownloadModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/models/cancel-download":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.CancelModelDownload(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/models/remove":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.RemoveModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
 		case "/v1/unified-gateway/network-activity":
 			if r.Method != http.MethodGet {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")

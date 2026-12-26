@@ -28,7 +28,10 @@ import {
   workspaceNavRowIdleClass,
 } from "@/features/library/workspace-sidebar-styles";
 import { useLibrarySidebarClose } from "@/features/library/workspace-tree";
-import type { TeamHubDocumentPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubDocument,
+  TeamHubDocumentPage,
+} from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
@@ -151,10 +154,12 @@ export function useWikiDocuments(tenantId: string) {
     string | undefined
   >({
     getNextPageParam: (lastPage, _pages, _pageParam, pageParams) => {
-      const next = lastPage.page.has_more
+      const next = lastPage?.page?.has_more
         ? lastPage.page.next_cursor
         : undefined;
-      return next && !pageParams.includes(next) ? next : undefined;
+      return typeof next === "string" && next && !pageParams.includes(next)
+        ? next
+        : undefined;
     },
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
@@ -166,17 +171,37 @@ export function useWikiDocuments(tenantId: string) {
           },
         }),
       );
+      const items = Array.isArray(page?.items)
+        ? page.items.filter(
+            (item): item is TeamHubDocument =>
+              Boolean(item) && typeof item === "object",
+          )
+        : [];
       if (
-        page.items.some(
+        items.some(
           (item) =>
             item.tenant_id !== tenantId ||
-            item.owner.tenant_id !== tenantId ||
-            item.creator.tenant_id !== tenantId,
+            (item.owner?.tenant_id != null &&
+              item.owner.tenant_id !== tenantId) ||
+            (item.creator?.tenant_id != null &&
+              item.creator.tenant_id !== tenantId),
         )
       ) {
         throw new Error(translate(m.documentsUnavailable));
       }
-      return page;
+      const nextCursor =
+        typeof page?.page?.next_cursor === "string" &&
+        page.page.next_cursor.length > 0
+          ? page.page.next_cursor
+          : undefined;
+      return {
+        ...(page && typeof page === "object" ? page : {}),
+        items,
+        page: {
+          has_more: Boolean(page?.page?.has_more),
+          ...(nextCursor ? { next_cursor: nextCursor } : {}),
+        },
+      };
     },
     queryKey: personalWikiDocumentsQueryKey(tenantId),
     staleTime: 60_000,

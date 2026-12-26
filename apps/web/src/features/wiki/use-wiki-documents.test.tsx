@@ -186,6 +186,72 @@ describe("useWikiDocuments", () => {
 
     expect(pageIds(result.current.data)).toEqual(["current"]);
   });
+
+  it("handles page: null and Go nil-slice items: null without throwing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    serveWikiDocuments(runtime).mockResolvedValueOnce({
+      items: [],
+      page: null,
+    });
+
+    const { result } = renderDocuments(runtime);
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(pageIds(result.current.data)).toEqual([]);
+    expect(result.current.hasNextPage).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("normalizes null items and tolerates null owner/creator on same-tenant documents", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const docWithNullActors = {
+      ...wikiDocument("partial-doc", "Partial page", "wiki_page"),
+      creator: null,
+      owner: null,
+    };
+    serveWikiDocuments(runtime)
+      .mockResolvedValueOnce({
+        items: null,
+        page: null,
+      })
+      .mockResolvedValueOnce({
+        items: [null, docWithNullActors],
+        page: { has_more: false },
+      });
+
+    const { result } = renderDocuments(runtime);
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(pageIds(result.current.data)).toEqual([]);
+
+    await act(() => result.current.refetch());
+    await waitFor(() =>
+      expect(pageIds(result.current.data)).toEqual(["partial-doc"]),
+    );
+    expect(result.current.error).toBeNull();
+  });
+
+  it("still fails closed when owner belongs to another Tenant", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const base = wikiDocument("cross-owner", "Cross owner", "wiki_page");
+    serveWikiDocuments(runtime).mockResolvedValue({
+      items: [
+        {
+          ...base,
+          owner: { ...base.owner, tenant_id: "tenant-other" },
+        },
+      ],
+      page: { has_more: false },
+    });
+
+    const { result } = renderDocuments(runtime);
+
+    await waitFor(() =>
+      expect(result.current.error?.message).toBe(
+        "Wiki Documents are unavailable.",
+      ),
+    );
+  });
 });
 
 function renderDocuments(runtime: TestTeamHubRuntime) {

@@ -3791,9 +3791,13 @@ operations:
     path: /v0/tenants/{tenantId}/personal-pulse/goals
     operation_id: listPersonalGoals
     domain: personal-pulse
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human private Goals command deck UI workflow endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - pulse
+      - goals
+    server_action: get_personal_goals
+    notes: Read-only AnotherMe query mapped to POST /api/agent/v1/personal-pulse/goals/query (operationId queryAgentPersonalGoals); Goal creation, contract editing, and deletion remain strictly human-only.
   - method: POST
     path: /v0/tenants/{tenantId}/personal-pulse/goals
     operation_id: createPersonalGoal
@@ -4042,6 +4046,13 @@ operations:
       - wiki
       - related
     server_action: wiki_related
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback
+    operation_id: rollbackPersonalWikiDocumentVersion
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human one-click UI lossless version rollback workflow for Personal Wiki pages.
   - method: POST
     path: /v0/tenants/{tenantId}/personal-wiki/garden-export
     operation_id: exportPersonalWikiGarden
