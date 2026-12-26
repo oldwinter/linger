@@ -212,6 +212,7 @@ func newDaemonTelemetryCollector(
 	stopFn := func() {
 		if daemonProvider != nil {
 			if localDaemon := daemonProvider(); localDaemon != nil {
+				localDaemon.StopManagedIdleMemorySweeper()
 				if ctrl := localDaemon.LocalAiControl(); ctrl != nil {
 					ctrl.CloseBenchmark()
 				}
@@ -351,4 +352,5 @@ func wireDaemonTelemetryIncidentSinks(collector *systel.Collector, localDaemon *
 	if err := localDaemon.InitLocalHealth(collector); err != nil {
 		slog.Warn("localhealth.init_failed", "error", err)
 	}
+	localDaemon.StartManagedIdleMemorySweeper(context.Background(), 0)
 }

@@ -168,13 +168,14 @@ func (q *Queries) CountRoomOwners(ctx context.Context, roomID string) (int64, er
 
 const createMessage = `-- name: CreateMessage :one
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
-                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner, mention_everyone)
+                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner, mention_everyone, runtime_directives, cancel_goal)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif($10::text,''),'queue'), $9, $11::jsonb, $12, $13, clock_timestamp(),
         $14, coalesce($15::text[],'{}'),
         coalesce($16::jsonb,'[]'::jsonb), $17, $18,
-        $19::boolean, $20::boolean, $21::boolean, $22::boolean, $23::boolean)
+        $19::boolean, $20::boolean, $21::boolean, $22::boolean, $23::boolean,
+        $24::jsonb, $25::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
-          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title, mention_everyone
+          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title, mention_everyone, runtime_directives, cancel_goal
 `
 
 type CreateMessageParams struct {
@@ -201,6 +202,8 @@ type CreateMessageParams struct {
 	ExternalTrigger         bool        `json:"external_trigger"`
 	ExternalNonOwner        bool        `json:"external_non_owner"`
 	MentionEveryone         bool        `json:"mention_everyone"`
+	RuntimeDirectives       []byte      `json:"runtime_directives"`
+	CancelGoal              bool        `json:"cancel_goal"`
 }
 
 type CreateMessageRow struct {
@@ -217,6 +220,8 @@ type CreateMessageRow struct {
 	LocalRunID           pgtype.Text        `json:"local_run_id"`
 	CardTitle            pgtype.Text        `json:"card_title"`
 	MentionEveryone      bool               `json:"mention_everyone"`
+	RuntimeDirectives    []byte             `json:"runtime_directives"`
+	CancelGoal           bool               `json:"cancel_goal"`
 }
 
 // clock_timestamp keeps Messages written in one transaction in write order.
@@ -246,6 +251,8 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		arg.ExternalTrigger,
 		arg.ExternalNonOwner,
 		arg.MentionEveryone,
+		arg.RuntimeDirectives,
+		arg.CancelGoal,
 	)
 	var i CreateMessageRow
 	err := row.Scan(
@@ -262,6 +269,8 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		&i.LocalRunID,
 		&i.CardTitle,
 		&i.MentionEveryone,
+		&i.RuntimeDirectives,
+		&i.CancelGoal,
 	)
 	return i, err
 }
@@ -492,7 +501,7 @@ const getMessageForAccount = `-- name: GetMessageForAccount :one
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone, m.continues,
+       m.reply_to_message_id, m.mention_everyone, m.continues, m.runtime_directives, m.cancel_goal,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -545,6 +554,8 @@ type GetMessageForAccountRow struct {
 	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
 	MentionEveryone      bool               `json:"mention_everyone"`
 	Continues            bool               `json:"continues"`
+	RuntimeDirectives    []byte             `json:"runtime_directives"`
+	CancelGoal           bool               `json:"cancel_goal"`
 	HasCard              bool               `json:"has_card"`
 	AuthorKind           string             `json:"author_kind"`
 	AuthorDisplayName    string             `json:"author_display_name"`
@@ -574,6 +585,8 @@ func (q *Queries) GetMessageForAccount(ctx context.Context, arg GetMessageForAcc
 		&i.ReplyToMessageID,
 		&i.MentionEveryone,
 		&i.Continues,
+		&i.RuntimeDirectives,
+		&i.CancelGoal,
 		&i.HasCard,
 		&i.AuthorKind,
 		&i.AuthorDisplayName,
@@ -1055,7 +1068,7 @@ WITH message_page AS (
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone, m.continues,
+       m.reply_to_message_id, m.mention_everyone, m.continues, m.runtime_directives, m.cancel_goal,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -1092,6 +1105,8 @@ type ListMessagesForRoomAccountRow struct {
 	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
 	MentionEveryone      bool               `json:"mention_everyone"`
 	Continues            bool               `json:"continues"`
+	RuntimeDirectives    []byte             `json:"runtime_directives"`
+	CancelGoal           bool               `json:"cancel_goal"`
 	HasCard              bool               `json:"has_card"`
 	AuthorKind           string             `json:"author_kind"`
 	AuthorDisplayName    string             `json:"author_display_name"`
@@ -1132,6 +1147,8 @@ func (q *Queries) ListMessagesForRoomAccount(ctx context.Context, arg ListMessag
 			&i.ReplyToMessageID,
 			&i.MentionEveryone,
 			&i.Continues,
+			&i.RuntimeDirectives,
+			&i.CancelGoal,
 			&i.HasCard,
 			&i.AuthorKind,
 			&i.AuthorDisplayName,

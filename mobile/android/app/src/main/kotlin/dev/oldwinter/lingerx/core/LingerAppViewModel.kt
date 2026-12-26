@@ -34,11 +34,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
 import java.time.Instant
@@ -86,6 +89,33 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
+    private val runStopCoordinator = RoomRunStopCoordinator(
+        scope = viewModelScope,
+        workspaceScope = workspaceJobs,
+        currentState = { _uiState.value },
+        currentTicket = { hostRequest.get() },
+        dispatchCancel = { cleanRoom, cleanRun, requestId ->
+            CoreBridge.dispatch(
+                "runs.cancel",
+                buildJsonObject {
+                    put("room_id", cleanRoom)
+                    put("run_id", cleanRun)
+                    put("request_id", requestId)
+                },
+            )
+        },
+        onToast = { toast ->
+            val resId = when (toast) {
+                RoomRunStopToast.OFFLINE -> R.string.run_stop_offline_hint
+                RoomRunStopToast.TIMEOUT -> R.string.run_stop_timeout_hint
+                RoomRunStopToast.NOT_DELIVERED -> R.string.run_stop_not_delivered
+                RoomRunStopToast.STOP_REQUESTED -> R.string.runwatch_stop_requested_toast
+            }
+            showToast(appString(resId), isError = toast.isError)
+        },
+    )
+    val runStopRetryState: StateFlow<RunStopRetryState> = runStopCoordinator.state
+
     val voicePack: VoicePackManager = VoicePackManager(application.applicationContext, viewModelScope) { _uiState.value }
     private val voiceClient = VoiceClient(
         disconnect = ::disconnectMedia,
@@ -128,6 +158,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         // without going through the voice screen's Back handler.
         viewModelScope.launch {
             _uiState.collect { current ->
+                reconcileRunStopState(current)
                 val session = current.activeVoiceSession ?: return@collect
                 if (!current.hasVoiceSurface(session)) voiceClient.endCall()
             }
@@ -1632,25 +1663,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("rooms.markRead", buildJsonObject { put("room_id", roomId) }, listOf("core", "rooms"))
     }
 
-    internal fun stopRoomRun(origin: LingerUiState, roomId: String, runId: String, done: () -> Unit) {
-        val ticket = hostRequest.get()
-        workspaceJobs.launch {
-            try {
-                val result = voiceClient.start {
-                    if (ticket != hostRequest.get() || !_uiState.value.canStopRun(origin, roomId, runId)) return@start null
-                    CoreBridge.dispatch("runs.cancel", buildJsonObject {
-                        put("room_id", roomId)
-                        put("run_id", runId)
-                    })
-                } ?: return@launch
-                if (ticket == hostRequest.get() && _uiState.value.canActOn(origin)) {
-                    showToast(appString(if (result.ok) R.string.runwatch_stop_requested_toast else R.string.bot_failed),
-                        isError = !result.ok)
-                }
-            } finally {
-                done()
-            }
-        }
+    internal fun clearRunStopRetryState() {
+        runStopCoordinator.clear()
+    }
+
+    private fun reconcileRunStopState(current: LingerUiState) {
+        runStopCoordinator.reconcile(current)
+    }
+
+    internal fun stopRoomRun(
+        origin: LingerUiState,
+        roomId: String,
+        runId: String,
+        expectedRequestId: String? = null,
+        done: () -> Unit = {},
+    ) {
+        runStopCoordinator.stopRoomRun(
+            origin = origin,
+            roomId = roomId,
+            runId = runId,
+            expectedRequestId = expectedRequestId,
+            done = done,
+        )
     }
 
     fun markAllRoomsRead(origin: LingerUiState) {
@@ -2313,6 +2347,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun revokeHostWork(clearQueued: Boolean = true, keepApproval: Boolean = false) {
         if (!keepApproval) startupHost.set(null)
         pendingPush = null
+        clearRunStopRetryState()
         hostRequest.incrementAndGet()
         lockGeneration.incrementAndGet()
         deepLinks.revoke(clearQueued)
@@ -2863,6 +2898,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         runCatching { onDevice.close() }
+        runStopCoordinator.clear()
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release()
         val prior = pendingStop
         pendingStop = voiceClient.close {

@@ -25,15 +25,19 @@ export function CreateRoutineTargetDialog({
 
   const { directRooms, groupRooms } = useMemo(() => {
     const filtered = normalizedQuery
-      ? rooms.filter((room) =>
-          roomLabelFor(room, room.id).toLowerCase().includes(normalizedQuery),
+      ? rooms.filter(
+          (room) =>
+            roomLabelFor(room, room.id, t)
+              .toLowerCase()
+              .includes(normalizedQuery) ||
+            roomLabelFor(room, room.id).toLowerCase().includes(normalizedQuery),
         )
       : rooms;
     return {
       directRooms: filtered.filter((room) => room.kind === "direct"),
       groupRooms: filtered.filter((room) => room.kind !== "direct"),
     };
-  }, [normalizedQuery, rooms]);
+  }, [normalizedQuery, rooms, t]);
 
   const hasMatches = directRooms.length > 0 || groupRooms.length > 0;
 
@@ -113,7 +117,11 @@ function TargetRoomRow({
   readonly room: TeamHubRoomListItem;
 }) {
   const t = useT();
-  const label = roomLabelFor(room, room.id);
+  const label = roomLabelFor(room, room.id, t);
+  const avatarRoom =
+    room.kind === "direct" && room.direct_peer
+      ? { ...room, direct_peer: { ...room.direct_peer, display_name: label } }
+      : room;
 
   return (
     <li>
@@ -123,7 +131,7 @@ function TargetRoomRow({
         onClick={onSelect}
         type="button"
       >
-        <RoutineRoomAvatar room={room} />
+        <RoutineRoomAvatar room={avatarRoom} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">
             {label}

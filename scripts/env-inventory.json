@@ -17,12 +17,14 @@
   "unlisted": {
     "agent": {
       "owner": "docs",
-      "description": "The agent role uses default logging settings, a 15-minute idle watchdog for silent waiting_background Runs (AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS, bounded 30000..86400000 ms), and enables Agent Memory maintenance unless LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE is set to 1 or true.",
+      "description": "The agent role uses default logging settings, a 15-minute idle watchdog for silent waiting_background Runs (AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS, bounded 30000..86400000 ms), optional LINGER_REARVIEW_DIR override for the local zero-privacy Rearview trail ledger, and enables Agent Memory maintenance unless LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE is set to 1 or true.",
       "names": [
         "AGENT_LOG_DIRECTORY",
         "AGENT_LOG_LEVEL",
         "AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS",
-        "LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE"
+        "LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE",
+        "LINGER_REARVIEW_DIR",
+        "LINGER_SOUL_GROWTH_DIR"
       ]
     },
     "listeners": {
@@ -31,6 +33,7 @@
       "names": [
         "DOCUMENT_RUNTIME_HTTP_ADDRESS",
         "NODE_SERVICES_HTTP_ADDRESS",
+        "TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS",
         "TEAMHUB_HTTP_ADDRESS"
       ]
     },
@@ -422,6 +425,11 @@
         "GOMEMLIMIT",
         "LINGERX_CHILD_RESOURCE_GUARD"
       ]
+    },
+    "daemon-gctune": {
+      "owner": "code-default",
+      "description": "Optional Local Computer Daemon adaptive Go GC pacer escape hatches (internal/gctune): LINGER_DAEMON_GCTUNE=off disables adaptive GC pacing, MaxProcs=4 capping, and idle OS memory return; LINGER_DAEMON_MEMLIMIT overrides the default 256 MiB adaptive base soft memory limit (or off to leave memory limits unmanaged); GOGC is inspected alongside GOMAXPROCS and GOMEMLIMIT so explicit caller Go runtime settings are never overwritten. Not part of .env.",
+      "names": ["GOGC", "LINGER_DAEMON_GCTUNE", "LINGER_DAEMON_MEMLIMIT"]
     }
   }
 }

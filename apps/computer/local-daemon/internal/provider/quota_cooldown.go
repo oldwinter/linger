@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
@@ -92,6 +93,29 @@ type QuotaCooldownTracker struct {
 	observedIdentities   map[string]observedAccountIdentity
 	switchLineages       map[string]credentialSwitchLineage
 	lastAntigravityClear uint64
+	closed               bool
+	nextProbeID          uint64
+	activeProbes         map[uint64]context.CancelFunc
+	probeWG              sync.WaitGroup
+}
+
+// Close cancels any in-flight detached quota refresh probes and waits for
+// their goroutines to exit so daemon shutdown never leaks subprocesses.
+func (t *QuotaCooldownTracker) Close() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.closed = true
+	cancels := make([]context.CancelFunc, 0, len(t.activeProbes))
+	for _, cancel := range t.activeProbes {
+		cancels = append(cancels, cancel)
+	}
+	t.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	t.probeWG.Wait()
 }
 
 // NewQuotaCooldownTracker creates an empty tracker using optional clock `now`.
@@ -230,8 +254,10 @@ func (t *QuotaCooldownTracker) recordEntryLocked(key string, event QuotaLimitEve
 			ParsedResetTime:      entry.parsedResetTime,
 		}
 	}
-	// Every accepted 429 fences pending reads, even if the deadline stays put.
+	// Every accepted 429 fences pending reads and invalidates prior quota
+	// verification, even if the deadline stays put.
 	existing.version++
+	existing.verifiedAt = time.Time{}
 	if now.After(existing.limitedAt) {
 		existing.limitedAt = now
 	}

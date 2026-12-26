@@ -249,6 +249,7 @@ import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
 import { ArchivedRoomsSection } from "./archived-rooms-section";
+import { resolveLayoutPolicyFromContext } from "./interface-mode/layout-policy";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { groupDirectRoomsByPurpose } from "@/features/helpers/profile";
 import {
@@ -433,6 +434,7 @@ export function RoomSecondaryNavigation({
   const [createLocalAgentOpen, setCreateLocalAgentOpen] = useState(false);
   const [filterSortMenuOpen, setFilterSortMenuOpen] = useState(false);
   const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -1483,7 +1485,9 @@ export function RoomSecondaryNavigation({
     () =>
       buildAnotherMeTreeModel({
         activeRoomId,
-        channelRooms,
+        channelRooms: layoutPolicy.showSecondarySidebarChannelTree
+          ? channelRooms
+          : [],
         channelStatusByProvider: channelRuntimeStatus.byProvider,
         failedRoomIds: failedRooms,
         filterMode,
@@ -1491,8 +1495,14 @@ export function RoomSecondaryNavigation({
         runningTasks: visibleAnotherMeRoom
           ? anotherMeRunningTasks
           : EMPTY_RUNNING_TASKS,
-        sideChats: visibleAnotherMeRoom ? anotherMeSideChats : EMPTY_SIDE_CHATS,
-        threads: visibleAnotherMeRoom ? anotherMeThreads : [],
+        sideChats:
+          layoutPolicy.showSecondarySidebarChannelTree && visibleAnotherMeRoom
+            ? anotherMeSideChats
+            : EMPTY_SIDE_CHATS,
+        threads:
+          layoutPolicy.showSecondarySidebarChannelTree && visibleAnotherMeRoom
+            ? anotherMeThreads
+            : [],
       }),
     [
       activeRoomId,
@@ -1503,6 +1513,7 @@ export function RoomSecondaryNavigation({
       channelRuntimeStatus.byProvider,
       failedRooms,
       filterMode,
+      layoutPolicy.showSecondarySidebarChannelTree,
       runningSubItemRoomIds,
       visibleAnotherMeRoom,
     ],
@@ -1756,8 +1767,15 @@ export function RoomSecondaryNavigation({
                     active={visibleAnotherMeRoom.id === activeRoomId}
                     activeRoomId={activeRoomId}
                     archivingSideChatId={archivingSideChatId}
-                    canCreateSideChat={canCreateAnotherMeSideChat}
-                    channelRooms={channelRooms}
+                    canCreateSideChat={
+                      layoutPolicy.showSecondarySidebarChannelTree &&
+                      canCreateAnotherMeSideChat
+                    }
+                    channelRooms={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? channelRooms
+                        : []
+                    }
                     channelStatusByProvider={channelRuntimeStatus.byProvider}
                     clockNow={workingClock.now}
                     computerIdentity={anotherMeComputer}
@@ -1800,15 +1818,24 @@ export function RoomSecondaryNavigation({
                     runningRoomIds={runningSubItemRoomIds}
                     runningTasks={anotherMeRunningTasks}
                     shadowLine={shadowLine}
-                    sideChats={anotherMeSideChats}
+                    sideChats={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? anotherMeSideChats
+                        : EMPTY_SIDE_CHATS
+                    }
                     tenantId={tenant.id}
-                    threads={anotherMeThreads}
+                    threads={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? anotherMeThreads
+                        : []
+                    }
                     treeModel={anotherMeTreeModel}
                     working={runningSubItemRoomIds.has(visibleAnotherMeRoom.id)}
                   />
                 );
               })()
-            ) : channelRooms.length > 0 &&
+            ) : layoutPolicy.showSecondarySidebarChannelTree &&
+              channelRooms.length > 0 &&
               anotherMeTreeModel.visibleSubItemsCount > 0 ? (
               <div data-testid="another-me-subitems">
                 <AnotherMeSubItemsTree
@@ -1839,17 +1866,28 @@ export function RoomSecondaryNavigation({
                 <>
                   <SidebarFilterSortMenu
                     counts={filterCounts}
+                    everyday={!layoutPolicy.showSecondarySidebarAdvancedFilters}
                     filterMode={filterMode}
                     helperGrouping={sidebarHelpers.helperGrouping}
                     hiddenSectionCount={visibilityResult.effectiveHiddenCount}
                     onChangeFilterMode={setFilterMode}
                     onChangeHelperGrouping={
-                      sidebarHelpers.handleHelperGroupingChange
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? sidebarHelpers.handleHelperGroupingChange
+                        : undefined
                     }
                     onChangeSortMode={handleSortModeChange}
-                    onChangeViewMode={setViewMode}
+                    onChangeViewMode={
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? setViewMode
+                        : undefined
+                    }
                     onOpenChange={setFilterSortMenuOpen}
-                    onOpenCustomizeSections={openCustomizeSections}
+                    onOpenCustomizeSections={
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? openCustomizeSections
+                        : undefined
+                    }
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                     viewMode={streamPreferences.viewMode}
@@ -1869,6 +1907,7 @@ export function RoomSecondaryNavigation({
                     </Button>
                   ) : null}
                   <AgentCreateMenu
+                    everyday={!layoutPolicy.showSecondarySidebarCrewControls}
                     onTemporaryChat={() => {
                       onCloseMobile();
                       void navigate(
@@ -1884,10 +1923,13 @@ export function RoomSecondaryNavigation({
                       setCreateLocalAgentOpen(true);
                       onCloseMobile();
                     }}
-                    onCreateSection={() =>
-                      setSectionDialogIntent({ mode: "create" })
+                    onCreateSection={
+                      layoutPolicy.showSecondarySidebarCrewControls
+                        ? () => setSectionDialogIntent({ mode: "create" })
+                        : undefined
                     }
                     onOrganizeCrew={
+                      layoutPolicy.showSecondarySidebarCrewControls &&
                       interfaceMode?.openCrewOrganizer
                         ? () => {
                             interfaceMode.openCrewOrganizer?.({
@@ -2065,6 +2107,8 @@ export function RoomSecondaryNavigation({
                     onMoveToSection: (targetSectionId) =>
                       handleMoveToSection(room, targetSectionId),
                     onMoveUp: () => shiftRow("up"),
+                    showCustomSectionMoves:
+                      layoutPolicy.showSecondarySidebarCrewControls,
                   };
                   const rowDragProps = section
                     ? {
@@ -2435,21 +2479,21 @@ export function RoomSecondaryNavigation({
                     );
                   }
                   const peer = room.direct_peer!;
-                  const name =
-                    typeof peer.display_name === "string"
-                      ? peer.display_name
-                      : "";
                   const displayName = actorDisplayName(peer, t);
                   const isWorking = runningRooms.has(room.id);
                   const agentComputer = layout.identity(peer.id);
                   if (isRenamingRow && renaming.kind === "agent") {
+                    const name =
+                      typeof peer.display_name === "string"
+                        ? peer.display_name
+                        : "";
                     return (
                       <NavRowInlineRename
                         avatar={
                           <ActorAvatar
                             actorId={peer.id}
                             kind={peer.kind}
-                            name={name}
+                            name={displayName}
                             size="nav"
                           />
                         }
@@ -2564,7 +2608,7 @@ export function RoomSecondaryNavigation({
                         {!isDirectCollapsed && roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
-                            roomName={name}
+                            roomName={displayName}
                             tasks={roomTasks}
                           />
                         ) : null}
@@ -2573,7 +2617,7 @@ export function RoomSecondaryNavigation({
                             accountId={accountId}
                             failedRun={directFailedRun}
                             onNavigate={onCloseMobile}
-                            roomName={name}
+                            roomName={displayName}
                             tenantId={tenant.id}
                           />
                         ) : null}
@@ -2596,7 +2640,7 @@ export function RoomSecondaryNavigation({
                             }
                             expanded={isSideChatsExpanded}
                             listId={sideChatListId}
-                            name={name}
+                            name={displayName}
                             onToggle={() => toggleSideChatParent(room.id)}
                             rollup={sideChatRollup}
                             roomId={room.id}
@@ -2614,7 +2658,7 @@ export function RoomSecondaryNavigation({
                             {canCreateForAgent ? (
                               <button
                                 aria-label={t(roomListMessages.newSideChatFor, {
-                                  name,
+                                  name: displayName,
                                 })}
                                 className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 data-testid={`agent-new-side-chat-${room.id}`}
@@ -2725,7 +2769,7 @@ export function RoomSecondaryNavigation({
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
                           draftName={
-                            draftRoomIds.has(room.id) ? name : undefined
+                            draftRoomIds.has(room.id) ? displayName : undefined
                           }
                           duration={durationFor(room.id)}
                           failed={
@@ -2755,7 +2799,7 @@ export function RoomSecondaryNavigation({
                             archiveSideChatMutation.mutate(sideChat)
                           }
                           onNavigate={completeNavigation}
-                          parentName={name}
+                          parentName={displayName}
                           parentRoomId={room.id}
                           relativeNow={relativeNow}
                           runningRoomIds={runningRooms}
@@ -3007,14 +3051,17 @@ export function RoomSecondaryNavigation({
                         </div>
                       );
                     })}
-                    <HiddenSectionsNoticeBar
-                      hiddenCount={visibilityResult.effectiveHiddenCount}
-                      onOpenCustomize={openCustomizeSections}
-                    />
+                    {layoutPolicy.showSecondarySidebarAdvancedFilters ? (
+                      <HiddenSectionsNoticeBar
+                        hiddenCount={visibilityResult.effectiveHiddenCount}
+                        onOpenCustomize={openCustomizeSections}
+                      />
+                    ) : null}
                   </>
                 );
               })()}
-              {streamPreferences.viewMode === "default" &&
+              {layoutPolicy.showSecondarySidebarCrewControls &&
+              streamPreferences.viewMode === "default" &&
               filterMode === "all" &&
               (shownChats.length > 0 ||
                 organization.customSections.length > 0) ? (
@@ -3219,39 +3266,41 @@ function SnoozedRoomsLine({
       {expanded ? (
         <>
           <ul className="mt-0.5 space-y-0.5 pr-2 pb-1 pl-6">
-            {rooms.map((room) => (
-              <li
-                className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
-                key={room.id}
-              >
-                <span className="min-w-0 flex-1 truncate">{room.name}</span>
-                {room.pinned_at ? <RoomPinnedMarker /> : null}
-                {room.pinned_at ? (
-                  // Pinning is the only thing this removes; the Room stays
-                  // snoozed, and Bring back never touches the pin.
+            {rooms.map((room) => {
+              const name =
+                room.kind === "direct"
+                  ? actorDisplayName(room.direct_peer, t) || room.name
+                  : room.name;
+              return (
+                <li
+                  className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
+                  key={room.id}
+                >
+                  <span className="min-w-0 flex-1 truncate">{name}</span>
+                  {room.pinned_at ? <RoomPinnedMarker /> : null}
+                  {room.pinned_at ? (
+                    // Pinning is the only thing this removes; the Room stays
+                    // snoozed, and Bring back never touches the pin.
+                    <button
+                      aria-label={t(roomListMessages.unpinChat, { name })}
+                      className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => onUnpin(room.id)}
+                      type="button"
+                    >
+                      {t(roomListMessages.unpin)}
+                    </button>
+                  ) : null}
                   <button
-                    aria-label={t(roomListMessages.unpinChat, {
-                      name: room.name,
-                    })}
+                    aria-label={t(roomListMessages.bringBackRoom, { name })}
                     className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => onUnpin(room.id)}
+                    onClick={() => onBringBack(room.id)}
                     type="button"
                   >
-                    {t(roomListMessages.unpin)}
+                    {t(roomListMessages.bringBack)}
                   </button>
-                ) : null}
-                <button
-                  aria-label={t(roomListMessages.bringBackRoom, {
-                    name: room.name,
-                  })}
-                  className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => onBringBack(room.id)}
-                  type="button"
-                >
-                  {t(roomListMessages.bringBack)}
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
           {unpinFailed ? (
             <p
@@ -3828,11 +3877,7 @@ function AnotherMeCard({
 }) {
   const t = useT();
   const { resolved: resolvedTheme } = useTheme();
-  const name =
-    typeof room.direct_peer?.display_name === "string" &&
-    room.direct_peer.display_name
-      ? room.direct_peer.display_name
-      : "Another Me";
+  const name = actorDisplayName(room.direct_peer, t) || "Another Me";
   const quiet = useAnotherMeQuiet(accountId);
   const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
   const brand = agentAvatarAppearance(

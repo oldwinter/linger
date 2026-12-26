@@ -11,6 +11,7 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import { personalStyleProfileQueryOptions } from "./style-profile-api";
 import { styleProfileMessages as m } from "./style-profile.messages";
@@ -79,6 +80,25 @@ export function PersonalStyleProfileCard({
           <span>{t(hasProfile ? m.editAction : m.learnAction)}</span>
         </Button>
       </div>
+
+      {styleQuery.isError ? (
+        <div
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+          data-testid="personal-style-profile-error"
+          role="alert"
+        >
+          <span>{t(uxr.styleProfileLoadFailed)}</span>
+          <Button
+            loading={styleQuery.isFetching}
+            onClick={() => void styleQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(uxr.retryAction)}
+          </Button>
+        </div>
+      ) : null}
 
       {studioOpen ? (
         <Suspense fallback={null}>

@@ -19,6 +19,7 @@ import { agentLookAroundMessages as lm } from "@/features/look-around/agent-look
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { openPanelTabAndReveal } from "@/features/rooms/task-sidebar/panel-tab-store";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -83,7 +84,8 @@ export default function AutomationsLookAroundTab({
       return {
         id: actor.id,
         name:
-          safeTargetName(actor.display_name, actor.id) || t(am.unnamedHelper),
+          safeTargetName(actorDisplayName(actor, t), actor.id) ||
+          t(am.unnamedHelper),
         context: creator ? t(am.creator, { name: creator }) : "",
       };
     }),
@@ -159,6 +161,7 @@ function AgentLookAroundFocusCard({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const agentId = agent.actor.id;
+  const displayName = actorDisplayName(agent.actor, t);
   const focusFieldId = useId();
   const focusErrorId = useId();
   const configKey = agentLookAroundConfigQueryKey(tenantId, agentId);
@@ -282,16 +285,16 @@ function AgentLookAroundFocusCard({
           <ActorAvatar
             actorId={agent.actor.id}
             kind={agent.actor.kind}
-            name={agent.actor.display_name}
+            name={displayName}
             size="sm"
           />
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-1.5">
               <h3
                 className="min-w-0 truncate text-sm font-medium text-foreground"
-                title={agent.actor.display_name}
+                title={displayName}
               >
-                {agent.actor.display_name}
+                {displayName}
               </h3>
               {config ? (
                 <span className="shrink-0">

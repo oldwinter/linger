@@ -49,6 +49,7 @@ export interface HandleHerdrCoreEventsSseOptions {
   readonly activeSessions: Set<{ close: () => void }>;
   readonly sseStreams?: Set<{ close: () => void }>;
   readonly paneHealth?: PaneHealthEvaluator;
+  readonly enrichTerminal?: (terminal: HerdrCoreTerminal) => HerdrCoreTerminal;
   readonly readScreen?: PaneScreenReader;
   readonly getTerminal?: (address: string) => Promise<HerdrCoreTerminal | null>;
   readonly snapshotHealthBudgetMs?: number;
@@ -152,6 +153,7 @@ export async function handleHerdrCoreEventsSse({
   activeSessions,
   sseStreams,
   paneHealth,
+  enrichTerminal,
   readScreen,
   getTerminal,
   snapshotHealthBudgetMs = SSE_SNAPSHOT_HEALTH_BUDGET_MS,
@@ -404,7 +406,11 @@ export async function handleHerdrCoreEventsSse({
     terminals: readonly HerdrCoreTerminal[],
   ): Promise<HerdrCoreTerminal[]> => {
     trackedTerminals = new Map(terminals.map((term) => [term.address, term]));
-    if (!paneHealth) return [...terminals];
+    const applyUx = (
+      list: readonly HerdrCoreTerminal[],
+    ): HerdrCoreTerminal[] =>
+      enrichTerminal ? list.map(enrichTerminal) : [...list];
+    if (!paneHealth) return applyUx(terminals);
     if (isUnfiltered) {
       const live = new Set<string>();
       for (const term of terminals) {
@@ -412,13 +418,14 @@ export async function handleHerdrCoreEventsSse({
       }
       paneHealth.prune(live);
     }
-    return evaluateTerminalsBounded({
+    const evaluated = await evaluateTerminalsBounded({
       terminals,
       paneHealth,
       readScreen: effectiveReadScreen,
       totalBudgetMs: snapshotHealthBudgetMs,
       maxConcurrency: SSE_HEALTH_CONCURRENCY,
     });
+    return applyUx(evaluated);
   };
 
   const releaseSyncOrQueuedCredit = (creditBytes: number): void => {

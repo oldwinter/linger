@@ -139,4 +139,42 @@ describe("companion TLS certificate builder", () => {
       "DNS:mac-studio.tail1234.ts.net",
     );
   });
+
+  it("re-signs reusing the same keypair and SPKI fingerprint when manual virtual LAN SANs shrink or are removed", () => {
+    const dir = path.join(tempDirectory(), "companion-san-shrink");
+    const withManual = ensureTlsMaterial(dir, {
+      hostname: "dev-box",
+      extraDnsNames: ["studio.easytier.local", "keep.easytier.local"],
+      extraIpAddresses: ["10.126.126.9", "10.126.126.10"],
+    });
+    const certBefore = new X509Certificate(withManual.certPem);
+    expect(certBefore.subjectAltName).toContain("DNS:studio.easytier.local");
+    expect(certBefore.subjectAltName).toContain("IP Address:10.126.126.9");
+
+    // Remove studio.easytier.local and 10.126.126.9 (strict subset of previous SANs).
+    const shrunk = ensureTlsMaterial(dir, {
+      hostname: "dev-box",
+      extraDnsNames: ["keep.easytier.local"],
+      extraIpAddresses: ["10.126.126.10"],
+    });
+    const certAfter = new X509Certificate(shrunk.certPem);
+
+    expect(shrunk.fingerprint).toBe(withManual.fingerprint);
+    expect(shrunk.shortFingerprint).toBe(withManual.shortFingerprint);
+    expect(shrunk.keyPem).toBe(withManual.keyPem);
+    expect(shrunk.certPem).not.toBe(withManual.certPem);
+    expect(certAfter.verify(certAfter.publicKey)).toBe(true);
+    expect(certAfter.subjectAltName).not.toContain("studio.easytier.local");
+    expect(certAfter.subjectAltName).not.toContain("10.126.126.9");
+    expect(certAfter.subjectAltName).toContain("DNS:keep.easytier.local");
+    expect(certAfter.subjectAltName).toContain("IP Address:10.126.126.10");
+
+    // Re-running with the identical reduced SAN set does not re-sign.
+    const stable = ensureTlsMaterial(dir, {
+      hostname: "dev-box",
+      extraDnsNames: ["keep.easytier.local"],
+      extraIpAddresses: ["10.126.126.10"],
+    });
+    expect(stable.certPem).toBe(shrunk.certPem);
+  });
 });

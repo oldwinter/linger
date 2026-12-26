@@ -66,9 +66,9 @@ export function RoomHeaderIdentityPill({
     agentMenuSections.some((section) => section.items.length > 0),
   );
   return (
-    <div className="flex min-w-0 max-w-full items-center gap-1.5">
+    <div className="flex min-w-[min(110px,100%)] max-w-full items-center gap-1.5">
       <div
-        className="flex h-8 min-w-0 max-w-full items-center overflow-hidden rounded-full bg-app-surface shadow-outline"
+        className="flex h-8 min-w-[min(110px,100%)] max-w-full items-center overflow-hidden rounded-full bg-app-surface shadow-outline"
         data-testid="room-header-identity-capsule"
         title={roomName}
       >

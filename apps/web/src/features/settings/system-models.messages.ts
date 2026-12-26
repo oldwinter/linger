@@ -157,7 +157,9 @@ export const systemModelsMessages = defineMessages("systemModels", {
   computerOfflineLabel: "{name} (offline)",
   runtimeNotReadyLabel: "{name} (not ready)",
   saveAction: "Save",
+  saveLabel: "Save route for {workload}",
   resetAction: "Follow Another Me",
+  resetLabel: "Restore {workload} to Follow Another Me",
   savedNotice: "Saved route for {workload}.",
   saveFailed: "Couldn't save route. Check the selected Computer and try again.",
 

@@ -616,7 +616,9 @@ function VoiceProviderKeyRow({
             />
           }
           label={labelNode ?? details.name}
-          leading={<AppLogo name={details.name} url={logoUrl} />}
+          leading={
+            <AppLogo appKey={provider} name={details.name} url={logoUrl} />
+          }
           selector={selectorNode}
         >
           <a
@@ -635,6 +637,7 @@ function VoiceProviderKeyRow({
         </SettingRow>
       ) : (
         <ProviderKeySettingRow
+          appKey={provider}
           canSave={canSave}
           dataProvider={provider}
           detail={detail}
@@ -723,7 +726,12 @@ function VoiceProviderKeyDialog({
       size="sm"
       title={
         <span className="flex items-center gap-2.5">
-          <AppLogoTile name={details.name} small url={logoUrl} />
+          <AppLogoTile
+            appKey={provider}
+            name={details.name}
+            small
+            url={logoUrl}
+          />
           {t(accountSettingsMessages.providerKey, { provider: details.name })}
         </span>
       }

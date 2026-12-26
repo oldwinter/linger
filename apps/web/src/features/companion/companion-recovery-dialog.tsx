@@ -17,6 +17,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -35,6 +36,7 @@ import {
 export type CompanionRecoveryDialogMode = "generate" | "unlock";
 
 const COPY_FEEDBACK_MS = 1_800;
+const AUTO_HIDE_RECOVERY_MS = 30_000;
 
 /**
  * Displays a one-time 24-word BIP-39 Recovery Kit (with clipboard copy and
@@ -61,6 +63,16 @@ export function CompanionRecoveryDialog({
   const [generated, setGenerated] =
     useState<CompanionRecoveryPhraseResponse | null>(null);
   const [wordsVisible, setWordsVisible] = useState(true);
+  const [prevWordsVisible, setPrevWordsVisible] = useState(true);
+  const [wordsRemainingSeconds, setWordsRemainingSeconds] = useState(30);
+  const [wordsAutoHiddenNotice, setWordsAutoHiddenNotice] = useState(false);
+  if (prevWordsVisible !== wordsVisible) {
+    setPrevWordsVisible(wordsVisible);
+    if (wordsVisible) {
+      setWordsRemainingSeconds(30);
+      setWordsAutoHiddenNotice(false);
+    }
+  }
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -100,18 +112,55 @@ export function CompanionRecoveryDialog({
     [unlockInput],
   );
 
+  const mountedRef = useRef(true);
   const generateInFlightRef = useRef(false);
   const unlockInFlightRef = useRef(false);
   const saveKitInFlightRef = useRef(false);
+  const pendingUnlockMnemonicRef = useRef<string | null>(null);
 
-  const generateMutation = useMutation({
-    mutationFn: () =>
-      initializeCompanionRecoveryPhrase(client, tenantId, {
-        action: "generate",
-      }),
-    onSuccess: (response) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingUnlockMnemonicRef.current = null;
+    };
+  }, []);
+
+  // Auto-hide revealed recovery mnemonic after 30s and clean up timers on hide/close/unmount.
+  useEffect(() => {
+    if (!generated || !wordsVisible) return;
+    const deadline = Date.now() + AUTO_HIDE_RECOVERY_MS;
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setWordsRemainingSeconds(remaining);
+    };
+    const hideTimer = window.setTimeout(() => {
+      setWordsVisible(false);
+      setWordsAutoHiddenNotice(true);
+    }, AUTO_HIDE_RECOVERY_MS);
+    const tickInterval = window.setInterval(updateRemaining, 1_000);
+    return () => {
+      window.clearTimeout(hideTimer);
+      window.clearInterval(tickInterval);
+    };
+  }, [generated, wordsVisible]);
+
+  const generateMutation = useMutation<void, unknown, void>({
+    mutationFn: async () => {
+      // Keep generated plaintext mnemonic strictly in local component state
+      // and return void so TanStack Query MutationCache never retains it.
+      const response = await initializeCompanionRecoveryPhrase(
+        client,
+        tenantId,
+        {
+          action: "generate",
+        },
+      );
+      if (!mountedRef.current) return;
       setGenerated(response);
       setWordsVisible(true);
+      setWordsRemainingSeconds(30);
+      setWordsAutoHiddenNotice(false);
       setSaveMessage(null);
       void invalidateCompanionQueries(queryClient, tenantId);
     },
@@ -120,26 +169,34 @@ export function CompanionRecoveryDialog({
     },
   });
 
-  const unlockMutation = useMutation({
-    mutationFn: ({
-      mnemonic,
-      vaultId,
-    }: {
-      readonly mnemonic: string;
-      readonly vaultId: string;
-    }) => {
+  const unlockMutation = useMutation<
+    void,
+    unknown,
+    { readonly vaultId: string }
+  >({
+    mutationFn: async ({ vaultId }) => {
+      const mnemonic = pendingUnlockMnemonicRef.current ?? "";
+      pendingUnlockMnemonicRef.current = null;
       const trimmedVaultId = vaultId.trim();
-      return initializeCompanionRecoveryPhrase(client, tenantId, {
-        action: "unlock",
-        mnemonic: mnemonic.trim(),
-        ...(trimmedVaultId ? { vault_id: trimmedVaultId } : {}),
-      });
+      try {
+        // Return void so neither request variables nor response payloads can
+        // leave plaintext mnemonic words in TanStack Query MutationCache.
+        await initializeCompanionRecoveryPhrase(client, tenantId, {
+          action: "unlock",
+          mnemonic: mnemonic.trim(),
+          ...(trimmedVaultId ? { vault_id: trimmedVaultId } : {}),
+        });
+      } finally {
+        pendingUnlockMnemonicRef.current = null;
+      }
     },
     onSuccess: () => {
+      if (!mountedRef.current) return;
       setUnlockSuccess(true);
       void invalidateCompanionQueries(queryClient, tenantId);
     },
     onSettled: () => {
+      pendingUnlockMnemonicRef.current = null;
       unlockInFlightRef.current = false;
     },
   });
@@ -197,8 +254,8 @@ export function CompanionRecoveryDialog({
       return;
     }
     unlockInFlightRef.current = true;
+    pendingUnlockMnemonicRef.current = unlockInput;
     unlockMutation.mutate({
-      mnemonic: unlockInput,
       vaultId: unlockVaultId,
     });
   }
@@ -342,6 +399,25 @@ export function CompanionRecoveryDialog({
                   </span>
                 </Button>
               </div>
+
+              {wordsVisible ? (
+                <p
+                  className="text-[11px] tabular-nums text-muted-foreground"
+                  data-testid="companion-recovery-autohide"
+                >
+                  {t(uxr.recoveryAutoHideHint, {
+                    seconds: wordsRemainingSeconds,
+                  })}
+                </p>
+              ) : wordsAutoHiddenNotice ? (
+                <p
+                  className="text-[11px] text-muted-foreground"
+                  data-testid="companion-recovery-autohidden"
+                  role="status"
+                >
+                  {t(uxr.recoveryAutoHiddenNotice)}
+                </p>
+              ) : null}
 
               <ol
                 className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-muted/40 p-3 sm:grid-cols-3"

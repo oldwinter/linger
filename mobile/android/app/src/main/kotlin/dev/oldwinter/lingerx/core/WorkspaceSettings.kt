@@ -16,11 +16,21 @@ internal fun visiblePreferences(
     hasModes: Boolean,
     lockAvailable: Boolean,
     label: (Int) -> String,
-): List<PreferenceItem> = PreferenceItem.entries.filter { item ->
-    when {
-        item == PreferenceItem.MODE && !hasModes -> false
-        item == PreferenceItem.LOCK && !lockAvailable && query.isNotBlank() -> false
-        else -> label(item.label).contains(query.trim(), ignoreCase = true)
+): List<PreferenceItem> {
+    val trimmed = query.trim()
+    return PreferenceItem.entries.filter { item ->
+        when {
+            item == PreferenceItem.MODE && !hasModes -> false
+            item == PreferenceItem.LOCK && !lockAvailable && trimmed.isNotBlank() -> false
+            item == PreferenceItem.MODE && trimmed.isNotBlank() -> listOf(
+                R.string.mode_title,
+                R.string.mode_simple,
+                R.string.mode_expert,
+                R.string.mode_everyday_short,
+                R.string.mode_engineering_short,
+            ).any { label(it).contains(trimmed, ignoreCase = true) }
+            else -> label(item.label).contains(trimmed, ignoreCase = true)
+        }
     }
 }
 

@@ -279,6 +279,35 @@ func TestExternalNonOwnerHoldsGitHubWorkspaceWritesEvenUnderAlwaysAllow(t *testi
 				"body":  "Requested changes",
 			},
 		},
+		{
+			slug: "GITHUB_COMMIT_MULTIPLE_FILES",
+			args: map[string]any{
+				"owner":       "oldwinter",
+				"repo":        "linger",
+				"branch":      "feat/external-request",
+				"max_retries": float64(2),
+				"message":     "External commit",
+				"upserts": []any{
+					map[string]any{"path": "docs/ext.md", "content": "hello"},
+				},
+			},
+		},
+		{
+			slug: "GITHUB_DELETE_A_REFERENCE",
+			args: map[string]any{
+				"owner": "oldwinter",
+				"repo":  "linger",
+				"ref":   "heads/feat/external-request",
+			},
+		},
+		{
+			slug: "GITHUB_DELETE_BRANCH",
+			args: map[string]any{
+				"owner":  "oldwinter",
+				"repo":   "linger",
+				"branch": "feat/external-request",
+			},
+		},
 	}
 
 	for _, tc := range cases {

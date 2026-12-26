@@ -18,16 +18,18 @@ import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useInterfaceMode as useCapsuleInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { Translation } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { getOpenModalDialogs } from "@/lib/modal-presence";
 
+import { isCriticalMemoryAlertVisible } from "./critical-memory-alert-state";
 import { ProcessIcon } from "./process-icon";
 import {
   resolveProcessIcon,
   type ProcessIconKind,
 } from "./process-icon-resolver";
+import { resourceCriticalTopbarMessages as cm } from "./resource-critical-topbar.messages";
 import {
   formatResourceMemory,
   formatShortGigabytes,
@@ -149,6 +151,7 @@ function ResourceCapsulePopover({
   health,
   onClose,
   onReliefDone,
+  onSnooze,
   popoverId,
   popoverRef,
   tenantId,
@@ -158,6 +161,7 @@ function ResourceCapsulePopover({
   readonly health: ResourceHealth;
   readonly onClose: () => void;
   readonly onReliefDone: () => Promise<void>;
+  readonly onSnooze: () => void;
   readonly popoverId: string;
   readonly popoverRef: RefObject<HTMLDivElement | null>;
   readonly tenantId: string;
@@ -212,6 +216,10 @@ function ResourceCapsulePopover({
   const reclaimBytes =
     snapshot?.summary.reclaimableEstimateBytes ??
     health.reclaimableEstimateBytes;
+  const lingerXBytes =
+    snapshot?.summary.totalLingerXMemoryBytes ?? health.totalLingerXMemoryBytes;
+  const swapUsedBytes =
+    snapshot?.host.swapUsedBytes ?? health.hostSwapUsedBytes;
   const isCritical = health.hostMemoryPressure === "critical";
   const isWarning = health.hostMemoryPressure === "warning";
   const isElevated = isCritical || isWarning || health.knownOrphanCount > 0;
@@ -245,7 +253,7 @@ function ResourceCapsulePopover({
       role="dialog"
       style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
     >
-      <div className="flex items-center justify-between gap-2 pb-2">
+      <div className="flex items-center justify-between gap-2 pb-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <Icon
             className="shrink-0 text-muted-foreground"
@@ -273,6 +281,22 @@ function ResourceCapsulePopover({
         <span className="shrink-0 font-mono text-xs font-medium text-muted-foreground tabular-nums">
           {formatShortGigabytes(health.hostRamUsedBytes)} /{" "}
           {formatShortGigabytes(health.hostRamTotalBytes)}
+        </span>
+      </div>
+
+      <div
+        className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pb-2 text-[11px] leading-4 text-muted-foreground tabular-nums"
+        data-testid="popover-memory-breakdown"
+      >
+        <span>
+          {t(cm.popoverLingerXLine, {
+            size: formatResourceMemory(lingerXBytes),
+          })}
+        </span>
+        <span>
+          {t(cm.popoverSwapLine, {
+            used: formatShortGigabytes(swapUsedBytes),
+          })}
         </span>
       </div>
 
@@ -339,7 +363,7 @@ function ResourceCapsulePopover({
         </div>
       ) : null}
 
-      <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-border/60 pt-2.5">
         <Button
           data-testid="popover-one-click-relief"
           data-voice-risk="never"
@@ -358,20 +382,31 @@ function ResourceCapsulePopover({
                 })
               : t(m.oneClickRelief)}
         </Button>
-        <Button
-          data-testid="popover-view-all"
-          onClick={() => {
-            onClose();
-            void navigate(
-              `/t/${encodeURIComponent(tenantId)}/settings/system?tab=resources`,
-            );
-          }}
-          size="compact"
-          tone="ghost"
-        >
-          {t(m.popoverViewAll)}
-          <Icon icon={ArrowRight01Icon} size={13} />
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button
+            data-testid="popover-snooze-alert"
+            data-voice-close=""
+            onClick={onSnooze}
+            size="compact"
+            tone="ghost"
+          >
+            {t(cm.actionSnooze)}
+          </Button>
+          <Button
+            data-testid="popover-view-all"
+            onClick={() => {
+              onClose();
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/settings/system?tab=resources`,
+              );
+            }}
+            size="compact"
+            tone="ghost"
+          >
+            {t(m.popoverViewAll)}
+            <Icon icon={ArrowRight01Icon} size={13} />
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -381,29 +416,39 @@ function ResourceCapsulePopover({
     : content;
 }
 
+/**
+ * Unified Dual-Mode on-demand critical memory topbar alert.
+ *
+ * Returns `null` (zero DOM footprint) during normal, warning, and orphan-only
+ * states in both Everyday and Engineering modes. Mounts ONLY when sustained or
+ * extreme `critical` memory pressure is active (and not snoozed), or while the
+ * popover remains open so the user can finish reading a relief receipt.
+ */
 export function ResourceHealthCapsule({
   className,
   client,
   compact = false,
   defaultOpen = false,
-  modeOverride,
   tenantId,
 }: {
   readonly className?: string;
   readonly client?: WebDesktopResourcesApi;
   readonly compact?: boolean;
   readonly defaultOpen?: boolean;
-  /** Optional Simple/Expert override for unit tests and visual stories. */
+  /** Retained for test compatibility; both Everyday and Engineering share identical critical-only rules. */
   readonly modeOverride?: "simple" | "expert";
   readonly tenantId: string;
 }) {
   const t = useT();
-  const interfaceMode = useCapsuleInterfaceMode();
-  const isSimple = modeOverride
-    ? modeOverride === "simple"
-    : (interfaceMode?.simple ?? true);
   const api = client ?? getDesktopResourcesApi();
-  const { available, health, refresh } = useResourceHealth({
+  const {
+    alertNowMs,
+    alertState,
+    available,
+    health,
+    refresh,
+    snoozeCriticalAlert,
+  } = useResourceHealth({
     client: api,
     enabled: Boolean(api),
   });
@@ -414,6 +459,10 @@ export function ResourceHealthCapsule({
   const popoverId = useId();
 
   const closePopover = useCallback(() => setOpen(false), []);
+  const handleSnooze = useCallback(() => {
+    snoozeCriticalAlert();
+    setOpen(false);
+  }, [snoozeCriticalAlert]);
 
   useEffect(() => {
     if (!open) return;
@@ -428,11 +477,31 @@ export function ResourceHealthCapsule({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
       }
+      // Yield to any top-most stacked modal dialog so Escape closes only the
+      // highest active layer.
+      const stackedModals = getOpenModalDialogs().filter(
+        (modal) => modal !== popoverRef.current,
+      );
+      if (stackedModals.length > 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      queueMicrotask(() => {
+        const opener = triggerRef.current;
+        if (opener?.isConnected && !opener.disabled) {
+          opener.focus();
+        }
+      });
     };
     document.addEventListener("pointerdown", onOutside, true);
     window.addEventListener("keydown", onKeyDown);
@@ -444,38 +513,13 @@ export function ResourceHealthCapsule({
 
   if (!available || !api || !health) return null;
 
-  const isElevated =
-    health.hostMemoryPressure !== "normal" || health.knownOrphanCount > 0;
-
-  // Owner rule: Simple Mode hides the capsule completely when host is healthy
-  // and has 0 orphans, unless the popover is already open so the user can read
-  // relief confirmation before dismissing it.
-  if (isSimple && !isElevated && !open) {
+  const alertVisible = isCriticalMemoryAlertVisible(alertState, alertNowMs);
+  if (!alertVisible && !open) {
     return null;
   }
 
-  const isCritical = health.hostMemoryPressure === "critical";
   const memory = formatShortGigabytes(health.hostRamUsedBytes);
-  const simpleLabel = !isElevated
-    ? t(m.statusHealthy)
-    : health.knownOrphanCount > 0
-      ? t(m.capsuleSimpleLeftovers, { count: health.knownOrphanCount })
-      : t(m.capsuleSimpleHigh);
-  const pressure = t(
-    isCritical
-      ? m.expertPressureCritical
-      : health.hostMemoryPressure === "warning"
-        ? m.expertPressureWarning
-        : m.expertPressureNormal,
-  );
-  const description =
-    health.knownOrphanCount > 0
-      ? t(m.capsuleAriaWithLeftovers, {
-          memory,
-          pressure,
-          count: health.knownOrphanCount,
-        })
-      : t(m.capsuleAriaLabel, { memory, pressure });
+  const description = t(cm.capsuleCriticalAriaLabel, { memory });
 
   return (
     <div
@@ -488,34 +532,23 @@ export function ResourceHealthCapsule({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={description}
-        title={description}
         className={cn(
-          "inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md text-xs transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          compact ? "w-7" : "px-1.5",
-          isCritical
-            ? "text-[var(--app-status-danger-text)]"
-            : isElevated
-              ? "text-[var(--app-status-warning-text)]"
-              : "text-muted-foreground hover:text-foreground",
+          "inline-flex h-7 cursor-pointer items-center justify-center rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+          compact ? "w-7 p-0" : "gap-1.5 px-2.5",
+          resourceStatusToneClass("danger"),
         )}
         data-desktop-no-drag=""
         data-resource-pressure={health.hostMemoryPressure}
         data-testid="resource-health-capsule"
         onClick={() => setOpen((prev) => !prev)}
         ref={triggerRef}
+        title={description}
         type="button"
       >
-        {isElevated ? (
-          <Icon icon={Alert02Icon} size={13} />
-        ) : (
-          <span
-            aria-hidden="true"
-            className="size-1.5 rounded-full bg-[var(--app-status-success-text)]"
-          />
-        )}
+        <Icon className="shrink-0" icon={Alert02Icon} size={13} />
         {!compact && (
           <span className="whitespace-nowrap tabular-nums">
-            {isSimple ? simpleLabel : memory}
+            {t(cm.capsuleCriticalLabel, { memory })}
           </span>
         )}
       </button>
@@ -529,6 +562,7 @@ export function ResourceHealthCapsule({
           onReliefDone={async () => {
             await refresh();
           }}
+          onSnooze={handleSnooze}
           popoverId={popoverId}
           popoverRef={popoverRef}
           tenantId={tenantId}

@@ -118,3 +118,14 @@ export const actionReceiptMessages = defineMessages("actionReceipt", {
     "Action receipts hidden in chat. Re-enable anytime in Settings → System → Network activity or composer Network activity.",
   toastUndo: "Undo",
 });
+
+export const receiptOutcomeMessages = defineMessages("receiptOutcomes", {
+  results: "Step results",
+  failed: "{count} failed",
+  declined: "{count} declined",
+  unconfirmed: "{count} unconfirmed",
+  succeeded: "{count} succeeded",
+  readAttempts: "Read attempts",
+  writeAttempts: "Write / send attempts",
+  noExclusions: "None confirmed",
+});

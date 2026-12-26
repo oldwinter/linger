@@ -56,6 +56,12 @@ export interface MessageActionReceipt {
   readonly roomId: string;
   readonly runId: string;
   readonly totalSteps: number;
+  /** Read/write buckets count attempts. Only confirmed steps may be described as completed. */
+  readonly incompleteSteps?: readonly {
+    readonly status: "failed" | "declined" | "unconfirmed";
+    readonly count: number;
+    readonly samples: readonly string[];
+  }[];
   readonly readItems: readonly ActionReceiptReadItem[];
   readonly writeItems: readonly ActionReceiptWriteItem[];
   readonly externalAppActions: readonly ActionReceiptExternalAppAction[];

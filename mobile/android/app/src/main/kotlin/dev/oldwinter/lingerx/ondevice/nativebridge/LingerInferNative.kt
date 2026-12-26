@@ -1,0 +1,331 @@
+package dev.oldwinter.lingerx.ondevice.nativebridge
+
+import android.os.Build
+import java.io.File
+
+/**
+ * Result of attempting to load `liblinger_infer_jni.so` (and its dependency `liblinger_infer.so`).
+ */
+data class NativeLibraryLoadResult(
+    val loaded: Boolean,
+    val apiSupported: Boolean,
+    val reason: String? = null,
+)
+
+/**
+ * Exact JNI binding matching `oldwinter/linger-infer-android` v0.1.0 (`docs/ABI_AND_JNI.md`
+ * and `jni/linger_infer_jni.cpp`).
+ *
+ * The native artifact targets `min_android_api = 29` (Vulkan 1.1 `libvulkan.so`). All entrypoints
+ * MUST go through [ensureLoaded] which gates `System.loadLibrary` behind
+ * `Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q` so API 26-28 devices never crash with
+ * `UnsatisfiedLinkError`.
+ */
+object LingerInferNative {
+    const val MIN_ANDROID_API: Int = 29 // Build.VERSION_CODES.Q
+    const val EXPECTED_ABI_VERSION: Int = 1
+
+    const val ACCELERATOR_AUTO: Int = 0
+    const val ACCELERATOR_GPU_VULKAN: Int = 1
+    const val ACCELERATOR_CPU: Int = 2
+    const val ACCELERATOR_NPU_HTP: Int = 3
+
+    const val KV_QUANT_F16: Int = 0
+    const val KV_QUANT_Q8_0: Int = 1
+    const val KV_QUANT_Q4_0: Int = 2
+
+    const val THINKING_NONE: Int = 0
+    const val THINKING_LOW: Int = 1
+    const val THINKING_MEDIUM: Int = 2
+    const val THINKING_HIGH: Int = 3
+
+    @Volatile
+    private var loaded: Boolean = false
+
+    @Volatile
+    private var lastFailureReason: String? = null
+
+    private val loadLock = Any()
+
+    fun isSdkSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= MIN_ANDROID_API
+
+    /**
+     * Loads `liblinger_infer_jni.so` safely on Android 10+ (API 29+).
+     * Never throws [UnsatisfiedLinkError]; returns a structured [NativeLibraryLoadResult] instead.
+     */
+    fun ensureLoaded(
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        nativeLibDir: File? = null,
+        loadLibraryFn: (String) -> Unit = { name -> System.loadLibrary(name) },
+        loadPathFn: (String) -> Unit = { path -> System.load(path) },
+    ): NativeLibraryLoadResult {
+        if (!isSdkSupported(sdkInt)) {
+            return NativeLibraryLoadResult(
+                loaded = false,
+                apiSupported = false,
+                reason = "Linger Fast GGML runtime requires Android 10 (API $MIN_ANDROID_API) or newer; current API is $sdkInt.",
+            )
+        }
+        if (loaded) {
+            return NativeLibraryLoadResult(loaded = true, apiSupported = true)
+        }
+        return synchronized(loadLock) {
+            if (loaded) {
+                return@synchronized NativeLibraryLoadResult(loaded = true, apiSupported = true)
+            }
+            val result = try {
+                if (nativeLibDir != null && nativeLibDir.isDirectory) {
+                    val coreSo = File(nativeLibDir, "liblinger_infer.so")
+                    val jniSo = File(nativeLibDir, "liblinger_infer_jni.so")
+                    if (coreSo.isFile && jniSo.isFile) {
+                        loadPathFn(coreSo.absolutePath)
+                        loadPathFn(jniSo.absolutePath)
+                    } else {
+                        loadLibraryFn("linger_infer_jni")
+                    }
+                } else {
+                    loadLibraryFn("linger_infer_jni")
+                }
+                loaded = true
+                lastFailureReason = null
+                NativeLibraryLoadResult(loaded = true, apiSupported = true)
+            } catch (err: UnsatisfiedLinkError) {
+                val msg = err.message ?: "liblinger_infer_jni.so is not installed on this device."
+                lastFailureReason = msg
+                NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Failed to load liblinger_infer_jni.so."
+                lastFailureReason = msg
+                NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
+            }
+            result
+        }
+    }
+
+    internal fun resetLoadedStateForTesting() {
+        synchronized(loadLock) {
+            loaded = false
+            lastFailureReason = null
+        }
+    }
+
+    fun lastLoadError(): String? = lastFailureReason
+
+    @JvmStatic
+    external fun abiVersion(): Int
+
+    @JvmStatic
+    external fun engineVersion(): String
+
+    @JvmStatic
+    external fun probeHardware(blacklistPath: String?): String
+
+    @JvmStatic
+    external fun create(kvCacheDir: String?, blacklistPath: String?): Long
+
+    @JvmStatic
+    external fun loadModel(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        visionResolution: Int,
+    ): Int
+
+    @JvmStatic
+    external fun generateTurn(
+        handle: Long,
+        requestSeq: Long,
+        sessionId: String?,
+        prompt: String,
+        thinking: Int,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int,
+        modelFamily: String?,
+        callback: Callbacks,
+    ): Int
+
+    @JvmStatic
+    external fun cancel(handle: Long, requestSeq: Long): Int
+
+    @JvmStatic
+    external fun setVisionResolution(handle: Long, maxEdge: Int): Int
+
+    @JvmStatic
+    external fun trimMemory(handle: Long, level: Int): Int
+
+    @JvmStatic
+    external fun unload(handle: Long)
+
+    @JvmStatic
+    external fun destroy(handle: Long)
+
+    interface Callbacks {
+        fun onTextChunk(chunk: String)
+        fun onThoughtChunk(chunk: String)
+        fun onHudSample(sampleJson: String)
+    }
+}
+
+/**
+ * Injectable abstraction over [LingerInferNative] so [dev.oldwinter.lingerx.ondevice.LingerFastEngineManager]
+ * and [dev.oldwinter.lingerx.ondevice.DeviceHardwareInspector] can be deterministically unit-tested
+ * on the JVM without loading Android `.so` binaries.
+ */
+interface LingerInferNativeBridge {
+    fun ensureAvailable(): NativeLibraryLoadResult
+    fun abiVersion(): Int
+    fun engineVersion(): String
+    fun probeHardware(blacklistPath: String?): String
+    fun create(kvCacheDir: String?, blacklistPath: String?): Long
+    fun loadModel(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        visionResolution: Int,
+    ): Int
+
+    fun generateTurn(
+        handle: Long,
+        requestSeq: Long,
+        sessionId: String?,
+        prompt: String,
+        thinking: Int,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int,
+        modelFamily: String?,
+        callback: LingerInferNative.Callbacks,
+    ): Int
+
+    fun cancel(handle: Long, requestSeq: Long): Int
+    fun setVisionResolution(handle: Long, maxEdge: Int): Int
+    fun trimMemory(handle: Long, level: Int): Int
+    fun unload(handle: Long)
+    fun destroy(handle: Long)
+}
+
+/**
+ * Production Android implementation backed by [LingerInferNative] with strict API 29 gating.
+ */
+class AndroidLingerInferNativeBridge(
+    private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val nativeLibDirProvider: () -> File? = { null },
+) : LingerInferNativeBridge {
+
+    override fun ensureAvailable(): NativeLibraryLoadResult =
+        LingerInferNative.ensureLoaded(
+            sdkInt = sdkIntProvider(),
+            nativeLibDir = nativeLibDirProvider(),
+        )
+
+    private fun requireLoaded() {
+        val res = ensureAvailable()
+        if (!res.loaded) {
+            throw IllegalStateException(res.reason ?: "Linger Fast GGML native runtime is unavailable.")
+        }
+    }
+
+    override fun abiVersion(): Int {
+        requireLoaded()
+        return LingerInferNative.abiVersion()
+    }
+
+    override fun engineVersion(): String {
+        requireLoaded()
+        return LingerInferNative.engineVersion()
+    }
+
+    override fun probeHardware(blacklistPath: String?): String {
+        requireLoaded()
+        return LingerInferNative.probeHardware(blacklistPath)
+    }
+
+    override fun create(kvCacheDir: String?, blacklistPath: String?): Long {
+        requireLoaded()
+        return LingerInferNative.create(kvCacheDir, blacklistPath)
+    }
+
+    override fun loadModel(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        visionResolution: Int,
+    ): Int {
+        requireLoaded()
+        return LingerInferNative.loadModel(
+            handle = handle,
+            model = model,
+            mmproj = mmproj,
+            context = context,
+            threads = threads,
+            accelerator = accelerator,
+            kvQuant = kvQuant,
+            visionResolution = visionResolution,
+        )
+    }
+
+    override fun generateTurn(
+        handle: Long,
+        requestSeq: Long,
+        sessionId: String?,
+        prompt: String,
+        thinking: Int,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int,
+        modelFamily: String?,
+        callback: LingerInferNative.Callbacks,
+    ): Int {
+        requireLoaded()
+        return LingerInferNative.generateTurn(
+            handle = handle,
+            requestSeq = requestSeq,
+            sessionId = sessionId,
+            prompt = prompt,
+            thinking = thinking,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+            modelFamily = modelFamily,
+            callback = callback,
+        )
+    }
+
+    override fun cancel(handle: Long, requestSeq: Long): Int {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) return -1
+        return runCatching { LingerInferNative.cancel(handle, requestSeq) }.getOrDefault(-1)
+    }
+
+    override fun setVisionResolution(handle: Long, maxEdge: Int): Int {
+        requireLoaded()
+        return LingerInferNative.setVisionResolution(handle, maxEdge)
+    }
+
+    override fun trimMemory(handle: Long, level: Int): Int {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) return 0
+        return runCatching { LingerInferNative.trimMemory(handle, level) }.getOrDefault(0)
+    }
+
+    override fun unload(handle: Long) {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) return
+        runCatching { LingerInferNative.unload(handle) }
+    }
+
+    override fun destroy(handle: Long) {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) return
+        runCatching { LingerInferNative.destroy(handle) }
+    }
+}

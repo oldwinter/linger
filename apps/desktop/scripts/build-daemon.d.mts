@@ -1,4 +1,7 @@
-export const DAEMON_TARGETS: Record<string, { goos: string; goarch: string }>;
+export const DAEMON_TARGETS: Record<
+  string,
+  { goos: string; goarch: string; swiftTarget?: string }
+>;
 export function daemonFileName(target: string): string;
 export function run(
   command: string,
@@ -6,6 +9,10 @@ export function run(
   options?: Record<string, unknown>,
 ): Promise<void>;
 export function buildDaemon(targets: string[]): Promise<void>;
+export function stageHapticsHelper(
+  target: string,
+  go?: { goos: string; goarch: string; swiftTarget?: string },
+): Promise<void>;
 export function buildTeamhubLauncher(
   target: string,
   outputPath: string,

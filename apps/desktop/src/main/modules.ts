@@ -5,8 +5,10 @@ import type {
   ConfiguredUpdateChannel,
   DesktopUpdateOpenPanelPayload,
   DockVisibilityStateSnapshot,
+  HapticsStateSnapshot,
   IMessageStatus,
   PowerAwakeStateSnapshot,
+  WatchPipDesktopState,
 } from "../shared/api.js";
 import type { TeachTaskSessionSnapshot } from "../shared/teach-task.js";
 import type {
@@ -40,6 +42,8 @@ export interface Module {
   // Additional modules this module must stop before during teardown without
   // blocking on them during startup (unknown names are ignored).
   readonly stopDependsOn?: readonly string[];
+  // Optional per-module stop timeout override; defaults to STOP_TIMEOUT_MS.
+  readonly stopTimeoutMs?: number;
   start(ctx: ModuleContext): Promise<void>;
   stop(reason: StopReason): Promise<void>;
 }
@@ -66,6 +70,7 @@ export interface BusEvents {
   "driver-update.changed": [];
   "gateway-mode.changed": [];
   "grants.changed": [];
+  "haptics.changed": [state: HapticsStateSnapshot];
   "hud-island.changed": [];
   // Active account interface mode ("simple" | "expert") synced from the main window.
   "interface-mode.changed": [mode: "simple" | "expert" | null];
@@ -151,6 +156,7 @@ export interface BusEvents {
   "world-radio.state-changed": [state: WorldRadioDesktopState];
   "world-radio.command": [command: WorldRadioCommand];
   "world-radio.power": [event: WorldRadioPowerEvent];
+  "watch-pip.changed": [state: WatchPipDesktopState];
 }
 
 export class EventBus {
@@ -445,9 +451,17 @@ export class ModuleHost {
     for (const layer of this.#stopLayers) {
       const active = layer.filter((m) => this.#started.has(m));
       if (active.length === 0) continue;
-      const layerTimeoutMs = Math.min(STOP_TIMEOUT_MS, remainingMs());
       await Promise.all(
-        active.map((m) => this.#stopModule(m, reason, layerTimeoutMs)),
+        active.map((m) => {
+          const defaultTimeoutMs =
+            m.stopTimeoutMs !== undefined && m.stopTimeoutMs > 0
+              ? m.stopTimeoutMs
+              : STOP_TIMEOUT_MS;
+          const moduleTimeoutMs = hasTotalBudget
+            ? Math.min(defaultTimeoutMs, remainingMs())
+            : defaultTimeoutMs;
+          return this.#stopModule(m, reason, moduleTimeoutMs);
+        }),
       );
     }
   }
@@ -455,7 +469,9 @@ export class ModuleHost {
   async #stopModule(
     m: Module,
     reason: StopReason,
-    timeoutMs = STOP_TIMEOUT_MS,
+    timeoutMs = m.stopTimeoutMs !== undefined && m.stopTimeoutMs > 0
+      ? m.stopTimeoutMs
+      : STOP_TIMEOUT_MS,
   ): Promise<void> {
     const clampedMs = Math.max(0, timeoutMs);
     let run: Promise<void>;

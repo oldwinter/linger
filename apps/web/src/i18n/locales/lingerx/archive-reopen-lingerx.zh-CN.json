@@ -1,0 +1,20 @@
+{
+  "archiveReopenLingerx": {
+    "archivedSearchPlaceholder": "在已归档对话中搜索…",
+    "archivedSearchAria": "搜索已归档对话",
+    "archivedSearchToggle": "筛选列表",
+    "archivedSearchClear": "清除搜索",
+    "archivedSearchNoMatches": "未找到匹配的已归档对话",
+    "archivedSearchOfflineNotice": "离线模式：仅显示本地标题与摘要匹配",
+    "archivedSearchErrorNotice": "消息内容搜索暂不可用，已切换为本地匹配",
+    "archivedSearchSearching": "正在搜索消息内容…",
+    "reopenClosedSideChat": "恢复刚关闭的副对话",
+    "reopenClosedSideChatCommandDetail": "恢复最近关闭的副对话 · {shortcut}",
+    "reopenClosedSideChatTopHint": "最近关闭：{title}",
+    "reopenClosedSideChatNoneHint": "暂无刚关闭的副对话",
+    "reopenClosedSideChatSuccess": "已恢复副对话“{title}”",
+    "reopenClosedSideChatEmpty": "暂无可恢复的刚关闭副对话",
+    "reopenClosedSideChatFailed": "恢复刚关闭的副对话失败。",
+    "stripOverflowMenuAria": "更多副对话选项"
+  }
+}

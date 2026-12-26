@@ -48,7 +48,7 @@ export interface DaemonControlRequestOptions {
 }
 
 export type DaemonControlRequester = (
-  method: "GET" | "POST" | "PUT",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   requestPath: string,
   payload?: unknown,
   options?: DaemonControlRequestOptions,

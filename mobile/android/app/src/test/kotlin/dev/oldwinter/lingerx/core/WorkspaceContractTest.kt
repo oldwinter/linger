@@ -124,6 +124,27 @@ class WorkspaceContractTest {
         assertTrue(denied.data.isEmpty())
     }
 
+    @Test fun reachabilityLossWithRetainedMeUsesOnlyTheStampedCache() {
+        val before = state(live)
+        val gap = live.copy(workspaceVerified = false, workspaceGeneration = 8uL, online = false)
+        val cached = requireNotNull(snapshot(before, gap).merge(before))
+        assertNull(cached.core.identity)
+        assertFalse(cached.restricted)
+        assertTrue(cached.canAccessContent("snapshot"))
+        assertTrue(cached.canAccessContent("media.fetch"))
+        assertFalse(cached.canUseBotOperations())
+        assertFalse(cached.canAccessContent("rooms.decideCard"))
+        assertEquals(listOf(room), cached.roomsScope.rooms)
+        assertEquals(8uL, cached.identityKey().workspaceGeneration)
+        val resumed = requireNotNull(snapshot(cached, live.copy(workspaceGeneration = 9uL)).merge(cached))
+        assertTrue(resumed.canUseBotOperations())
+
+        for (invalid in listOf(gap.copy(workspaceScope = null), gap.copy(workspaceGeneration = null),
+            gap.copy(tenantId = "other"), gap.copy(activeHost = host.copy(accountId = "other")))) {
+            assertFalse(CoreBridgeJson.encodeToJsonElement(invalid).decodeCoreScope().hasWorkspaceOwner())
+        }
+    }
+
     @Test fun trustedOfflineOnlyAllowsCacheAndLocalOutbox() {
         val allowed = listOf("snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.sendMessage",
             "media.fetch", "decisions.screenshot", "search.query")

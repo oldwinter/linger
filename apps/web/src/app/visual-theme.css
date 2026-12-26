@@ -622,13 +622,7 @@
     )
     .app-shell:not(:has(.wr-stage))
     .app-navigation
-    .room-secondary-navigation-list,
-  :root[data-desktop-shell][data-atmosphere="on"]:not([data-theme="dark"]):not(
-      [data-theme-variant="black"]
-    )
-    .app-shell:not(:has(.wr-stage))
-    .app-navigation
-    .live-center-sidebar-surface {
+    :is(.room-secondary-navigation-list, .live-center-sidebar-surface) {
     background: color-mix(in srgb, var(--app-surface) 52%, var(--app-sidebar));
     box-shadow:
       0 0 0 1px rgb(0 0 0 / 3.2%),
@@ -675,13 +669,7 @@
     )
     .app-shell:not(:has(.wr-stage))
     .app-navigation
-    .room-secondary-navigation-list,
-  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
-      [data-theme-variant="black"]
-    )
-    .app-shell:not(:has(.wr-stage))
-    .app-navigation
-    .live-center-sidebar-surface {
+    :is(.room-secondary-navigation-list, .live-center-sidebar-surface) {
     background: color-mix(in srgb, var(--app-sidebar) 88%, var(--app-canvas));
     box-shadow:
       0 0 0 1px rgb(255 255 255 / 4.8%),
@@ -779,13 +767,7 @@
     ):not([data-theme-variant="black"])
     .app-shell:not(:has(.wr-stage))
     .app-web-topbar
-    .app-web-topbar-search,
-  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
-      [data-theme="dark"]
-    ):not([data-theme-variant="black"])
-    .app-shell:not(:has(.wr-stage))
-    .app-web-topbar
-    .app-web-topbar-search-kbd {
+    :is(.app-web-topbar-search, .app-web-topbar-search-kbd) {
     color: hsl(var(--town-secondary-foreground));
   }
 
@@ -793,17 +775,7 @@
       [data-theme="dark"]
     ):not([data-theme-variant="black"])
     .app-shell:not(:has(.wr-stage))
-    .app-navigation,
-  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
-      [data-theme="dark"]
-    ):not([data-theme-variant="black"])
-    .app-shell:not(:has(.wr-stage))
-    .app-primary-navigation,
-  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
-      [data-theme="dark"]
-    ):not([data-theme-variant="black"])
-    .app-shell:not(:has(.wr-stage))
-    .app-secondary-navigation {
+    :is(.app-navigation, .app-primary-navigation, .app-secondary-navigation) {
     background: color-mix(in srgb, var(--app-surface) 74%, var(--app-sidebar));
   }
 }

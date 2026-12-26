@@ -1,0 +1,12 @@
+{
+  "optionalPacksAuditUx": {
+    "durationMilliseconds": "{ms} ms",
+    "durationSeconds": "{seconds} 秒",
+    "durationMinutes": "{minutes} 分钟",
+    "durationMinutesSeconds": "{minutes} 分 {seconds} 秒",
+    "durationHours": "{hours} 小时",
+    "durationHoursMinutes": "{hours} 小时 {minutes} 分钟",
+    "reviewInstallAria": "查看并安装「{packName}」",
+    "cancelInstallAria": "取消安装「{packName}」"
+  }
+}

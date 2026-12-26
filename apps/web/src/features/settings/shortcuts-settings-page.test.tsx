@@ -346,6 +346,36 @@ describe("Shortcuts settings page", () => {
     expect(insertRow?.querySelector("dd")?.textContent).not.toMatch(/\bor\b/i);
   });
 
+  it("renders the live composer queue and focused-writing shortcuts in English and zh-CN", async () => {
+    render(<ShortcutsSettingsPage />);
+    const composer = screen.getByRole("heading", {
+      level: 2,
+      name: "Chat composer",
+    }).parentElement?.parentElement;
+    expect(composer).toHaveTextContent(
+      "Queue the message while an Agent is running",
+    );
+    expect(composer).toHaveTextContent("⌘↵");
+    expect(composer).toHaveTextContent("Ctrl ↵");
+    expect(composer).toHaveTextContent("Expand writing");
+    expect(composer).toHaveTextContent("⌘⇧E");
+    expect(composer).toHaveTextContent("Ctrl Shift E");
+    expect(composer).not.toHaveTextContent("Steer a running Agent immediately");
+
+    await setLanguage("zh-CN");
+    expect(
+      screen.getByText(zhCN.shortcutsSettings.actionQueueRunningAgent),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.shortcutsSettings.actionExpandWriting),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        /\u5728 Agent \u8fd0\u884c\u4e2d\u7acb\u5373\u53d1\u9001\u8f6c\u5411\u6307\u4ee4/,
+      ),
+    ).toBeNull();
+  });
+
   it("remaps, cancels (disables), resets Quick Panel shortcut and updates Quick Ask thinking effort", async () => {
     let current = {
       enabled: true,

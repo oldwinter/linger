@@ -16,11 +16,16 @@ import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import * as clipboard from "@/lib/clipboard";
+import { commonMessages } from "@/i18n/common.messages";
 import { setLanguage, translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
-import type { TenantRunningTask } from "./use-room-activity";
+import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
+import type {
+  TenantFailedRoomRun,
+  TenantRunningTask,
+} from "./use-room-activity";
 import { RoomRunningTasksBadge } from "./working-now-strip";
 
 import {
@@ -1371,7 +1376,9 @@ function renderPinnedNavigation(
     | {
         accountId?: string;
         anotherMeRoomId?: string;
+        failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
         pinUpdate?: (roomId: string, pinned: boolean) => unknown;
+        runningTasks?: readonly TenantRunningTask[];
       } = {},
 ) {
   const options =
@@ -1402,9 +1409,11 @@ function renderPinnedNavigation(
           <RoomSecondaryNavigation
             accountId={options.accountId}
             anotherMeRoomId={options.anotherMeRoomId}
+            failedRoomsByRoomId={options.failedRoomsByRoomId}
             onCloseMobile={() => undefined}
             onCreateRoom={() => undefined}
             rooms={rooms}
+            runningTasks={options.runningTasks}
             tenant={{
               id: "tenant-a",
               name: "Northstar",
@@ -4593,6 +4602,177 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       name,
     };
   }
+
+  it.each(["en", "zh-CN"] as const)(
+    "uses the displayed Agent name for row actions and badges but keeps the stored name for rename in %s",
+    async (language) => {
+      await act(() => setLanguage(language));
+      const agent = makeDirectAgent("specialist", "New Agent");
+      const name =
+        language === "en" ? "New Agent" : zhCN.starterAgent.newAgentName;
+      const peer = agent.direct_peer!;
+      const server = new TeamHubTestServer()
+        .allowUnhandledRoutes()
+        .on("GET", "/v0/me", () => ({ actors: [agent.created_by] }))
+        .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+          items: [
+            {
+              actor: peer,
+              agent_type: "general",
+              configuration_revision: 1,
+              created_by: agent.created_by,
+              status: "active",
+            },
+          ],
+        }))
+        .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+          items: [
+            {
+              created_at: agent.created_at,
+              id: "side",
+              run_state: "idle",
+              side_chat_of_room_id: agent.id,
+              tenant_id: agent.tenant_id,
+              title: "Notes",
+              unread_message_count: 0,
+              updated_at: agent.updated_at,
+            },
+          ],
+        }));
+      const task: TenantRunningTask = {
+        assignee_agent_id: peer.id,
+        origin_room_id: agent.id,
+        started_at: agent.created_at,
+        status: "running",
+        task_id: "task",
+        title: "Review",
+        work_item_id: "work",
+      };
+      const failed: TenantFailedRoomRun = {
+        agent_actor_id: peer.id,
+        agent_display_name: peer.display_name,
+        attempt_count: 1,
+        event_ordinal: 1,
+        failed_at: agent.created_at,
+        room_id: agent.id,
+        run_id: "failed",
+      };
+      renderPinnedNavigation(
+        [{ ...agent, pinned_at: agent.created_at }],
+        server,
+        {
+          failedRoomsByRoomId: new Map([[agent.id, failed]]),
+          runningTasks: [task],
+        },
+      );
+
+      const toggle = await screen.findByTestId(
+        "agent-side-chats-toggle-specialist",
+      );
+      expect(toggle).toHaveAccessibleName(
+        translate(roomList.sideChatsCollapse, { name }),
+      );
+      expect(
+        screen.getByTestId("agent-side-chats-specialist"),
+      ).toHaveAccessibleName(translate(roomList.sideChatsListAria, { name }));
+      expect(
+        screen.getByTestId("agent-new-side-chat-specialist"),
+      ).toHaveAccessibleName(translate(roomList.newSideChatFor, { name }));
+      expect(
+        screen.getByTestId("room-running-tasks-badge"),
+      ).toHaveAccessibleName(
+        translate(roomList.runningTasksBadgeAria, { count: 1, name }),
+      );
+      expect(screen.getByTestId("room-failure-badge")).toHaveAccessibleName(
+        translate(runtimeStatusMessages.failurePopoverAria, { name }),
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: translate(roomList.moreActions, { name }),
+        }),
+      );
+      fireEvent.click(
+        await screen.findByRole("menuitem", {
+          name: translate(roomList.organizePosition),
+        }),
+      );
+      fireEvent.click(
+        await screen.findByRole("menuitem", {
+          name: translate(roomList.rename),
+        }),
+      );
+      const input = screen.getByRole("textbox", {
+        name: translate(roomList.renameChat, { name }),
+      });
+      expect(input).toHaveValue(name);
+      expect(
+        screen.getByRole("img", {
+          name: translate(commonMessages.avatar, { name }),
+        }),
+      ).toBeVisible();
+      fireEvent.change(input, { target: { value: peer.display_name } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input).not.toBeInTheDocument();
+      expect(
+        server.requestsTo("PATCH", "/v0/tenants/{tenantId}/agents/{agentId}"),
+      ).toHaveLength(0);
+    },
+  );
+
+  it("keeps localized Agent names on draft, snoozed pin and Another Me labels", async () => {
+    await act(() => setLanguage("zh-CN"));
+    const name = zhCN.starterAgent.newAgentName;
+    const agent = makeDirectAgent("draft", "New Agent");
+    const pinned = makeDirectAgent("pinned", "Code Reviewer");
+    const anotherMe = makeDirectAgent("another-me", "New Agent");
+    const accountId = "account-a";
+    writeRoomComposerDraft(
+      { accountId, roomId: agent.id, tenantId: agent.tenant_id },
+      {
+        body: "Draft",
+        documentContexts: [],
+        documentReferences: [],
+        mentions: [],
+        skillReferences: [],
+      },
+    );
+    setRoomSnooze(
+      accountId,
+      pinned.id,
+      new Date(Date.now() + ROOM_SNOOZE_HOUR_MS),
+      new Date(),
+    );
+    renderPinnedNavigation(
+      [agent, { ...pinned, pinned_at: pinned.created_at }, anotherMe],
+      undefined,
+      { accountId, anotherMeRoomId: anotherMe.id },
+    );
+    expect(
+      screen.getByRole("img", { name: translate(roomList.draftIn, { name }) }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", {
+        name: translate(roomList.directChatLabel, { name }),
+      }),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomList.snoozedRoomsCount, { count: 1 }),
+      }),
+    );
+    const reviewer = { name: zhCN.starterAgent.reviewName };
+    expect(
+      screen.getByRole("button", {
+        name: translate(roomList.unpinChat, reviewer),
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: translate(roomList.bringBackRoom, reviewer),
+      }),
+    ).toBeVisible();
+  });
 
   it("names same-name Agent links with the localized local label or the teammate and short computer name", async () => {
     const local = makeDirectAgent("mini", "Planner");

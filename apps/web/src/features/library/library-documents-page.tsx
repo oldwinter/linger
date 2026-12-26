@@ -133,6 +133,12 @@ const UnifiedDocumentTimelineDialog = lazy(() =>
   ),
 );
 
+const LibraryGalleryView = lazy(() =>
+  import("./gallery-lingerx/gallery-page").then((module) => ({
+    default: module.LibraryGalleryView,
+  })),
+);
+
 /** The centered Library column fits one row of four Recent cards. */
 const RECENT_CARD_LIMIT = 12;
 
@@ -314,7 +320,7 @@ function LibraryDocumentsPageContent({
 
   // Keyboard shortcuts: Cmd/Ctrl+A selects visible rows; Delete/Backspace opens bulk delete.
   useEffect(() => {
-    if (!organize || tab === "meetings") return;
+    if (!organize || tab === "meetings" || tab === "gallery") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229)
         return;
@@ -404,7 +410,7 @@ function LibraryDocumentsPageContent({
   const recent = useLibraryDocuments(
     tenantId,
     "recent",
-    tab !== "meetings" && !hasRecentlyOpened,
+    tab !== "meetings" && tab !== "gallery" && !hasRecentlyOpened,
   );
   const recentDocuments = filterDocumentTreeItems(
     recent.data?.pages[0]?.items,
@@ -803,7 +809,8 @@ function LibraryDocumentsPageContent({
                 </Link>
               ) : null}
             </nav>
-            {tab === "meetings" ? null : hasRecentlyOpened ? (
+            {tab === "meetings" ||
+            tab === "gallery" ? null : hasRecentlyOpened ? (
               <RecentDocumentsStrip tenantId={tenantId} />
             ) : (
               <RecentDocumentCards
@@ -825,7 +832,10 @@ function LibraryDocumentsPageContent({
               />
               {tab === "meetings" ? (
                 <MeetingsRangeControl tenantId={tenantId} />
-              ) : ownedEmpty || sharedLoading || sharedEmpty ? null : (
+              ) : tab === "gallery" ||
+                ownedEmpty ||
+                sharedLoading ||
+                sharedEmpty ? null : (
                 <LibrarySortSelect onChange={setSortBy} value={sortBy} />
               )}
             </div>
@@ -835,6 +845,19 @@ function LibraryDocumentsPageContent({
                 empty={<LibraryTabIntro kind="meetings" />}
                 tenantId={tenantId}
               />
+            ) : tab === "gallery" ? (
+              <Suspense
+                fallback={
+                  <div
+                    className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground"
+                    role="status"
+                  >
+                    <Spinner size={16} />
+                  </div>
+                }
+              >
+                <LibraryGalleryView tenantId={tenantId} />
+              </Suspense>
             ) : sharedLoading ? null : sharedEmpty ? (
               <LibraryTabIntro kind="shared" />
             ) : (

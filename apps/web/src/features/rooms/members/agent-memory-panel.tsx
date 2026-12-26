@@ -722,6 +722,7 @@ export function AgentMemoryPanel({
               </Button>
             ) : null}
             <Button
+              data-voice-risk="never"
               disabled={!isDirty || saveMutation.isPending}
               onClick={() => {
                 if (memoryWriteInFlightRef.current) return;
@@ -823,6 +824,7 @@ export function AgentMemoryPanel({
                           )}
                         </button>
                         <Button
+                          data-voice-risk="never"
                           disabled={
                             rev.source === "forget" ||
                             (rev.before_memory === rev.after_memory &&

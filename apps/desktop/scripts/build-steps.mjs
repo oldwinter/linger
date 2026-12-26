@@ -143,6 +143,12 @@ export function desktopEsbuildConfigs({
       outfile: "dist/preload/point-chat-card.cjs",
       format: "cjs",
     },
+    {
+      ...common,
+      entryPoints: ["src/preload/watch-pip-lingerx.ts"],
+      outfile: "dist/preload/watch-pip-lingerx.cjs",
+      format: "cjs",
+    },
   ];
 }
 

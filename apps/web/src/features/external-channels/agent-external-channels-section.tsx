@@ -7,7 +7,7 @@ import {
   UserAdd01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
@@ -112,6 +112,18 @@ function AgentExternalChannelsSectionBody({
   const allowAskerSubmittingRef = useRef(false);
   const createBindingSubmittingRef = useRef(false);
   const confirmSubmittingRef = useRef(false);
+  // Keep plaintext signing secret strictly in a short-lived ref instead of
+  // TanStack Query MutationCache variables so secrets never persist in cache.
+  const pendingSigningSecretRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingSigningSecretRef.current = null;
+    };
+  }, []);
 
   // Allowlist form state
   const [showAddAsker, setShowAddAsker] = useState(false);
@@ -231,32 +243,7 @@ function AgentExternalChannelsSectionBody({
     },
   });
 
-  const createBinding = useMutation({
-    mutationFn: (
-      body: components["schemas"]["ExternalChannelBindingCreateRequest"],
-    ) =>
-      teamHubData(
-        client.api.POST(
-          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
-          { params: { path: { tenantId, agentId } }, body },
-        ),
-      ),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: bindingsKey });
-      setBindingWorkspaceId("");
-      setBindingWorkspaceName("");
-      setBindingBotId("");
-      setBindingBotHandle("");
-      setBindingOwnerUser("");
-      setBindingSigningSecret("");
-      setBindingMirrorOwner(true);
-      setBindingError(null);
-      setShowAddBinding(false);
-    },
-    onError: (error) => {
-      setBindingError(errorText(error));
-    },
-  });
+  const [creatingBinding, setCreatingBinding] = useState(false);
 
   const toggleBinding = useMutation({
     mutationFn: ({
@@ -398,40 +385,67 @@ function AgentExternalChannelsSectionBody({
 
   async function handleCreateBindingSubmit(event: FormEvent) {
     event.preventDefault();
-    if (createBindingSubmittingRef.current || createBinding.isPending) return;
+    if (createBindingSubmittingRef.current || creatingBinding) return;
     const workspaceId = bindingWorkspaceId.trim();
     if (!workspaceId) {
       setBindingError(t(m.bindingWorkspaceRequired));
       return;
     }
     createBindingSubmittingRef.current = true;
+    setCreatingBinding(true);
     setBindingError(null);
+    pendingSigningSecretRef.current = bindingSigningSecret.trim() || null;
     try {
-      await createBinding.mutateAsync({
-        provider: bindingProvider,
-        workspace_id: workspaceId,
-        ...(bindingWorkspaceName.trim()
-          ? { workspace_name: bindingWorkspaceName.trim() }
-          : {}),
-        ...(bindingBotId.trim()
-          ? { external_bot_id: bindingBotId.trim() }
-          : {}),
-        ...(bindingBotHandle.trim()
-          ? { external_bot_handle: bindingBotHandle.trim() }
-          : {}),
-        ...(bindingOwnerUser.trim()
-          ? { owner_external_user_id: bindingOwnerUser.trim() }
-          : {}),
-        ...(bindingSigningSecret.trim()
-          ? { signing_secret: bindingSigningSecret.trim() }
-          : {}),
-        mirror_owner_replies: bindingMirrorOwner,
-        enabled: true,
-      });
-    } catch {
-      // Mutation onError populates bindingError.
+      const signingSecret = pendingSigningSecretRef.current;
+      pendingSigningSecretRef.current = null;
+      await teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+          {
+            params: { path: { tenantId, agentId } },
+            body: {
+              provider: bindingProvider,
+              workspace_id: workspaceId,
+              ...(bindingWorkspaceName.trim()
+                ? { workspace_name: bindingWorkspaceName.trim() }
+                : {}),
+              ...(bindingBotId.trim()
+                ? { external_bot_id: bindingBotId.trim() }
+                : {}),
+              ...(bindingBotHandle.trim()
+                ? { external_bot_handle: bindingBotHandle.trim() }
+                : {}),
+              ...(bindingOwnerUser.trim()
+                ? { owner_external_user_id: bindingOwnerUser.trim() }
+                : {}),
+              ...(signingSecret ? { signing_secret: signingSecret } : {}),
+              mirror_owner_replies: bindingMirrorOwner,
+              enabled: true,
+            },
+          },
+        ),
+      );
+      await queryClient.invalidateQueries({ queryKey: bindingsKey });
+      if (!mountedRef.current) return;
+      setBindingWorkspaceId("");
+      setBindingWorkspaceName("");
+      setBindingBotId("");
+      setBindingBotHandle("");
+      setBindingOwnerUser("");
+      setBindingSigningSecret("");
+      setBindingMirrorOwner(true);
+      setBindingError(null);
+      setShowAddBinding(false);
+    } catch (error) {
+      if (mountedRef.current) {
+        setBindingError(errorText(error));
+      }
     } finally {
+      pendingSigningSecretRef.current = null;
       createBindingSubmittingRef.current = false;
+      if (mountedRef.current) {
+        setCreatingBinding(false);
+      }
     }
   }
 
@@ -778,14 +792,12 @@ function AgentExternalChannelsSectionBody({
 
             <div className="flex justify-end gap-2">
               <Button
-                disabled={createBinding.isPending}
+                disabled={creatingBinding}
                 size="compact"
                 tone="primary"
                 type="submit"
               >
-                {createBinding.isPending
-                  ? t(m.savingBinding)
-                  : t(m.saveBinding)}
+                {creatingBinding ? t(m.savingBinding) : t(m.saveBinding)}
               </Button>
             </div>
           </form>

@@ -1,5 +1,5 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useId, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { fieldControlClassName } from "@/components/ui/field";
@@ -23,7 +23,9 @@ export interface WebSearchKeyTarget {
 /**
  * One backend's key field with its Save button on the same line. TeamHub
  * checks the key before keeping it and never returns it, so the field
- * clears once it is saved.
+ * clears once it is saved. Executes directly outside TanStack Query's
+ * MutationCache so plaintext API keys are never persisted in query devtools
+ * or cache state.
  */
 export function WebSearchKeyForm({
   backend,
@@ -38,28 +40,51 @@ export function WebSearchKeyForm({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [apiKey, setApiKey] = useState("");
+  const [isPending, setIsPending] = useState(false);
+  const [submitError, setSubmitError] = useState<Error | null>(null);
   const inputId = useId();
   const saveInFlightRef = useRef(false);
-  const mutation = useMutation({
-    mutationFn: (key: string) =>
-      teamHubData(
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function handleSaveKey(trimmedKey: string) {
+    if (!trimmedKey || isPending || saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
+    setIsPending(true);
+    setSubmitError(null);
+    try {
+      await teamHubData(
         client.api.PUT("/v0/web-search/backends/{backend}/key", {
           params: { path: { backend: backend.id } },
-          body: { api_key: key },
+          body: { api_key: trimmedKey },
         }),
-      ),
-    onSuccess: async () => {
-      setApiKey("");
+      );
+      if (mountedRef.current) {
+        setApiKey("");
+      }
       await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
-    },
-    onSettled: () => {
+    } catch (cause) {
+      if (mountedRef.current) {
+        setSubmitError(
+          cause instanceof Error ? cause : new Error(String(cause)),
+        );
+      }
+    } finally {
       saveInFlightRef.current = false;
-    },
-  });
+      if (mountedRef.current) {
+        setIsPending(false);
+      }
+    }
+  }
+
   const label = t(m.apiKey, { backend: backend.name });
-  const error = mutation.error
-    ? describeKeyError(mutation.error, backend, t)
-    : null;
+  const error = submitError ? describeKeyError(submitError, backend, t) : null;
   const hasHint = Boolean(backend.key_url);
   const hintId = `${inputId}-hint`;
   const errorId = `${inputId}-error`;
@@ -72,10 +97,7 @@ export function WebSearchKeyForm({
       className="flex min-w-0 flex-col gap-1.5"
       onSubmit={(event) => {
         event.preventDefault();
-        const trimmed = apiKey.trim();
-        if (!trimmed || mutation.isPending || saveInFlightRef.current) return;
-        saveInFlightRef.current = true;
-        mutation.mutate(trimmed);
+        void handleSaveKey(apiKey.trim());
       }}
     >
       <label className="text-xs font-medium text-app-body" htmlFor={inputId}>
@@ -87,11 +109,11 @@ export function WebSearchKeyForm({
           aria-invalid={error ? true : undefined}
           autoComplete="off"
           className={cn(fieldControlClassName, "min-w-0 flex-1")}
-          disabled={mutation.isPending}
+          disabled={isPending}
           id={inputId}
           onChange={(event) => {
             setApiKey(event.target.value);
-            if (mutation.error) mutation.reset();
+            if (submitError) setSubmitError(null);
           }}
           spellCheck={false}
           type="password"
@@ -99,15 +121,13 @@ export function WebSearchKeyForm({
         />
         <Button
           disabled={!apiKey.trim()}
-          loading={mutation.isPending}
+          loading={isPending}
           size="large"
           className={submitClassName}
           tone="primary"
           type="submit"
         >
-          {mutation.isPending
-            ? t(m.checkingKey)
-            : (submitLabel ?? t(m.saveKey))}
+          {isPending ? t(m.checkingKey) : (submitLabel ?? t(m.saveKey))}
         </Button>
       </div>
       {error ? (

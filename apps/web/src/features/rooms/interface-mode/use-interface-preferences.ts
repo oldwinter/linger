@@ -2,20 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { desktopOnboardingLx } from "@/app/desktop-shell";
 import {
-  activeDay,
-  completedOperations,
   hasStoredInterfaceMode,
-  localDay,
   modeKey,
   readDiscovery,
-  recommendation,
   silence,
   type AdvancedTool,
   type Discovery,
   type InterfaceMode,
   type RoomTool,
 } from "./discovery";
-
+import { resolveInterfaceLayoutPolicy } from "./layout-policy";
 import {
   useReplyRhythmPreference,
   type ReplyRhythm,
@@ -26,15 +22,12 @@ export type { ReplyRhythm };
 export function useInterfacePreferences(account: string) {
   const desktopApi = desktopOnboardingLx();
   const { replyRhythm, setReplyRhythm } = useReplyRhythmPreference(account);
-  const [accept] = useState(completedOperations);
   const [hasLocalOriginMode] = useState(() => hasStoredInterfaceMode(account));
   const [desktopHydrated, setDesktopHydrated] = useState(
     () => !desktopApi || hasLocalOriginMode,
   );
   const userChoseRef = useRef(false);
   const [state, setState] = useState<Discovery>(() => readDiscovery(account));
-  const [preview, setPreview] = useState(false);
-  const [invitation, setInvitation] = useState<AdvancedTool>();
   const [request, setRequest] = useState<{ tool: RoomTool }>();
 
   useEffect(() => {
@@ -74,7 +67,6 @@ export function useInterfacePreferences(account: string) {
 
   useEffect(() => {
     if (!desktopHydrated) return;
-    // Freeze the migration result before another visit changes the evidence.
     try {
       localStorage.setItem(modeKey(account), JSON.stringify(state));
     } catch {
@@ -83,50 +75,28 @@ export function useInterfacePreferences(account: string) {
   }, [account, desktopHydrated, state]);
 
   useEffect(() => {
-    function activity() {
-      if (document.visibilityState === "hidden") return;
-      const day = localDay();
-      setState((current) => activeDay(current, day));
-    }
     function sync(event: StorageEvent) {
       if (event.key !== modeKey(account) || !event.newValue) return;
-      const next = readDiscovery(account);
-      setState(next);
-      if (next.quiet) {
-        setInvitation(undefined);
-        setPreview(false);
-      }
+      setState(readDiscovery(account));
     }
     window.addEventListener("storage", sync);
-    window.addEventListener("pointerdown", activity, true);
-    window.addEventListener("keydown", activity, true);
     return () => {
       window.removeEventListener("storage", sync);
-      window.removeEventListener("pointerdown", activity, true);
-      window.removeEventListener("keydown", activity, true);
     };
   }, [account]);
 
-  const completed = useCallback(
-    (tool: AdvancedTool, operation: string) => {
-      if (!accept(operation)) return;
-      const day = localDay();
-      setState((current) => activeDay(current, day, tool));
-    },
-    [accept],
-  );
+  const completed = useCallback((_tool: AdvancedTool, _operation: string) => {
+    // Legacy promotion-gate telemetry removed; both modes are peer workspaces.
+  }, []);
+
   const invite = useCallback(() => {
-    const reason = recommendation(state);
-    if (!reason) return;
-    setState(silence("simple"));
-    setInvitation(reason);
-  }, [state]);
+    // Legacy promotion-gate invitation removed.
+  }, []);
+
   const choose = useCallback(
     (mode: InterfaceMode) => {
       userChoseRef.current = true;
       setDesktopHydrated(true);
-      setInvitation(undefined);
-      setPreview(false);
       setRequest(undefined);
       setState(silence(mode));
       if (typeof desktopApi?.updateState === "function") {
@@ -137,45 +107,47 @@ export function useInterfacePreferences(account: string) {
     },
     [desktopApi],
   );
+
   const returnToChat = useCallback(() => {
-    setPreview(false);
     setRequest(undefined);
   }, []);
-  const explore = useCallback((tool?: AdvancedTool) => {
-    setInvitation(undefined);
-    setPreview(true);
-    if (
-      tool &&
-      (typeof window === "undefined" ||
-        window.innerWidth === 0 ||
-        window.innerWidth > 1120)
-    ) {
-      setRequest({ tool });
-    } else {
-      setRequest(undefined);
-    }
-  }, []);
+
+  const explore = useCallback(
+    (tool?: AdvancedTool) => {
+      choose("expert");
+      if (
+        tool &&
+        (typeof window === "undefined" ||
+          window.innerWidth === 0 ||
+          window.innerWidth > 1120)
+      ) {
+        setRequest({ tool });
+      }
+    },
+    [choose],
+  );
+
   const markExplored = useCallback(() => {
-    setState((current) =>
-      current.explored ? current : { ...current, explored: true },
-    );
+    // No-op: promotion gate removed.
   }, []);
+
+  const layoutPolicy = useMemo(
+    () => resolveInterfaceLayoutPolicy(state.mode),
+    [state.mode],
+  );
 
   return useMemo(
     () => ({
-      simple: state.mode === "simple" && !preview,
-      preview,
+      simple: state.mode === "simple",
+      preview: false,
+      layoutPolicy,
       choose,
       explore,
       completed,
       invite,
-      invitation,
-      reason: recommendation(state),
-      showExplore:
-        state.mode === "simple" &&
-        state.days.length >= 5 &&
-        !state.explored &&
-        !preview,
+      invitation: undefined as AdvancedTool | undefined,
+      reason: undefined as AdvancedTool | undefined,
+      showExplore: false,
       markExplored,
       request,
       setRequest,
@@ -184,13 +156,12 @@ export function useInterfacePreferences(account: string) {
       setReplyRhythm,
     }),
     [
-      state,
-      preview,
+      state.mode,
+      layoutPolicy,
       choose,
       explore,
       completed,
       invite,
-      invitation,
       markExplored,
       request,
       returnToChat,

@@ -78,6 +78,7 @@ export default function BatchDialog({
           </div>
         ) : access.data && access.isFetchedAfterMount ? (
           <Workspace
+            key={`${accountId}:${tenantId}:${agentId}`}
             {...scope}
             models={models}
             revision={access.data.revision}
@@ -267,6 +268,7 @@ function Workspace({
       {error ? <p role="alert">{t(m[error])}</p> : null}
       {batch ? (
         <BatchResults
+          key={`results:${batch.revision}:${batch.model}:${batch.rows.length}`}
           batch={batch}
           active={active}
           changed={revision !== batch.revision}
@@ -284,6 +286,9 @@ function Workspace({
         />
       ) : (
         <BatchSetup
+          key={
+            draft ? `setup:draft:${draft.revision}` : `setup:fresh:${revision}`
+          }
           draft={draft}
           models={models}
           revision={revision}

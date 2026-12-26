@@ -5,6 +5,7 @@ import type { AgentLogger } from "../observability/agent-log.js";
 import { randomUUID } from "node:crypto";
 import type { TeamHubRuntimeStateClient } from "./teamhub-runtime-state-client.js";
 import type {
+  GoalState,
   RunActivityContentBlock,
   RunActivityProgress,
   RunActivityStage,
@@ -97,6 +98,7 @@ export type RuntimeStatusUpdate = Readonly<
       readonly stage?: RunActivityStage;
       readonly queueAhead?: number;
       readonly title?: string;
+      readonly goalState?: GoalState;
     }
   | RuntimeUsageUpdatedEvent
 >;
@@ -185,6 +187,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       initialStatus?.status === "queued" &&
       initialStatus.stage === undefined &&
       initialStatus.title === undefined &&
+      initialStatus.goalState === undefined &&
       !(
         "queueAhead" in initialStatus && initialStatus.queueAhead !== undefined
       );
@@ -268,6 +271,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         ({ event }) =>
           "queue_ahead" in event ||
           "progress" in event ||
+          "goal_state" in event ||
           event.type === "usage.updated" ||
           ("stage" in event && event.stage === "yielded"),
       );
@@ -280,6 +284,9 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       });
       // Strip only the newest optional fields first so older TeamHub releases
       // that already accept usage.updated / queue_ahead keep core telemetry.
+      const hasGoalStateField = events.some(
+        ({ event }) => "goal_state" in event,
+      );
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
       );
@@ -315,6 +322,13 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       );
       const legacy = events.flatMap((offered) => {
         const { event } = offered;
+        if (hasGoalStateField) {
+          if ("goal_state" in event) {
+            const { goal_state: _, ...rest } = event;
+            return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
         if (hasYieldedStage) {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
@@ -533,12 +547,14 @@ const toContractEvent = (
         );
       }
     }
+    const goalState = serializeGoalState(update.goalState);
     return {
       type: "status.changed",
       status: update.status,
       ...(update.stage === undefined ? {} : { stage: update.stage }),
       ...(queueAhead === undefined ? {} : { queue_ahead: queueAhead }),
       ...(update.title === undefined ? {} : { title: update.title }),
+      ...(goalState === undefined ? {} : { goal_state: goalState }),
     };
   }
   if (update.type === "activity.started") {
@@ -598,6 +614,39 @@ const toContractEvent = (
       ? {}
       : { explanation: update.explanation }),
     steps: update.steps.map((step) => ({ ...step })),
+  };
+};
+
+const MAX_GOAL_OBJECTIVE_CHARS = 2000;
+
+const serializeGoalState = (
+  goalState: GoalState | undefined,
+):
+  | {
+      status: "active" | "completed" | "cancelled";
+      objective?: string;
+      started_at?: string;
+      updated_at?: string;
+    }
+  | undefined => {
+  if (!goalState) return undefined;
+  if (
+    goalState.status !== "active" &&
+    goalState.status !== "completed" &&
+    goalState.status !== "cancelled"
+  ) {
+    throw new TypeError("Runtime goal_state status is invalid");
+  }
+  const trimmedObjective = goalState.objective?.trim();
+  const objective =
+    trimmedObjective && trimmedObjective.length > 0
+      ? [...trimmedObjective].slice(0, MAX_GOAL_OBJECTIVE_CHARS).join("")
+      : undefined;
+  return {
+    status: goalState.status,
+    ...(objective !== undefined ? { objective } : {}),
+    ...(goalState.started_at ? { started_at: goalState.started_at } : {}),
+    ...(goalState.updated_at ? { updated_at: goalState.updated_at } : {}),
   };
 };
 

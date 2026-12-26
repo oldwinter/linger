@@ -214,6 +214,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer startDaemonGCTune()()
 	environment := initDaemonAirgap(computerconfig.ProcessEnvironment())
 	executable, err := os.Executable()
 	if err != nil {
@@ -1061,15 +1062,26 @@ func run(args []string) (resultErr error) {
 			}
 			return client, true
 		},
-		WindowsGitBash:                daemonWindowsGitBash,
-		LocalModels:                   localModels,
-		LocalModelsStateDir:           localModelsStateDir,
-		DefaultIdleUnloadTTL:          idleUnloadTTL,
-		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:            downloadSourceFile,
-		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
-		DownloadSourceEnv:             baseProviderEnvironment,
-		AntigravityEnv:                currentProviderEnvironment,
+		WindowsGitBash:           daemonWindowsGitBash,
+		LocalModels:              localModels,
+		LocalModelsStateDir:      localModelsStateDir,
+		DefaultIdleUnloadTTL:     idleUnloadTTL,
+		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:       downloadSourceFile,
+		LegacyDownloadSourceFile: legacyDownloadSourceFile,
+		DownloadSourceEnv:        baseProviderEnvironment,
+		AntigravityEnv:           currentProviderEnvironment,
+		AntigravityCLIExecutable: func(ctx context.Context, _ map[string]string) string {
+			installed, ok, err := providerCatalog.Lookup(ctx, "antigravity")
+			if err != nil || !ok {
+				return ""
+			}
+			exe := strings.TrimSpace(installed.ExecutablePath)
+			if exe == "" || localworkspace.IsCustomAntigravityWrapperPath(exe, installed.ExecutableOverride) {
+				return ""
+			}
+			return exe
+		},
 		OnAntigravityRefreshRequested: antigravityRefreshRequester(runtimeRefreshTarget),
 		LocalSpeech:                   localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
@@ -1102,6 +1114,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer registerDaemonIdleMemorySweeper(localDaemon)()
 	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
@@ -1211,7 +1224,9 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
-			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{})
+			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{
+				IsMuted: localDaemon.IsHerdrCoreMuted,
+			})
 			resolveWatchClient := func() *herdrcore.Client {
 				if current := localDaemon.ResolveHerdrCoreWatchClient(); current != nil {
 					return current
@@ -1244,6 +1259,11 @@ func run(args []string) (resultErr error) {
 					return localDaemon.PublishHerdrCoreEvent(emitCtx, event)
 				},
 			)
+		}()
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			localDaemon.StartHerdrCoreUXLoops(subCtx)
 		}()
 		fullSubsystemsWG.Add(1)
 		go func() {
@@ -1345,12 +1365,19 @@ func run(args []string) (resultErr error) {
 			return computerconfig.UpdateLocalModelsBaseDirectory(absoluteConfig, newBaseDir)
 		},
 	})
-	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler)
+	localModelsPresetsHandler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        localModelsStateDir,
+		Library:         localModels,
+		BaseEnv:         environment,
+		OnResetDefaults: localDaemon.ResetLocalModelDefaults,
+	})
+	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler, localModelsPresetsHandler)
 	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, unifiedLocalModelsHandler)
 	if err != nil {
 		return err
 	}
 	defer closeControlServer()
+	storageManager.StartHistoryReclaimAutoHygiene(ctx)
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {
@@ -1366,11 +1393,21 @@ func run(args []string) (resultErr error) {
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts)
 	if desktopBridgeServer != nil {
+		desktopBridgeServer.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		if err := desktopBridgeServer.Start(ctx, desktopStatusSrc, controller.ShutdownWithReason); err != nil {
 			return err
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
+		desktop.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, desktopStatusSrc, desktopStatusInterval)
 	}
@@ -1383,6 +1420,13 @@ func run(args []string) (resultErr error) {
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()
+	if controller.stopManagedServices.Load() && controller.services != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := controller.services.StopAll(stopCtx); err != nil {
+			slog.Warn("managed_services.shutdown_stop_failed", "error", err)
+		}
+		stopCancel()
+	}
 	if controller.stopLocalModels.Load() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), localmodels.DefaultStopAllTimeout)
 		stopOpts := localmodels.StopOptions{
@@ -1466,6 +1510,7 @@ type controlController struct {
 	localModelsStateDir string
 	kitUpdater          *localmodels.KitUpdater
 	stopLocalModels     atomic.Bool
+	stopManagedServices atomic.Bool
 }
 
 func (c *controlController) Status(ctx context.Context) (map[string]any, error) {
@@ -1639,6 +1684,9 @@ func (c *controlController) ShutdownWithReason(reason string) {
 func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
 	if opts.StopLocalModels {
 		c.stopLocalModels.Store(true)
+	}
+	if opts.StopManagedServices {
+		c.stopManagedServices.Store(true)
 	}
 	c.Shutdown()
 }

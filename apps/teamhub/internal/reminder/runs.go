@@ -154,7 +154,7 @@ func finalizeRoutineRunDeliveryTx(
 	delivery deliveryResult,
 	now time.Time,
 	summary string,
-) error {
+) (string, error) {
 	runStatus := RunStatusRunning
 	var finishedAt *time.Time
 	if !delivery.WokeAgent {
@@ -169,7 +169,7 @@ func finalizeRoutineRunDeliveryTx(
 		ID:         run.ID,
 		TenantID:   run.TenantID,
 	})
-	return err
+	return runStatus, err
 }
 
 func hasInvalidRunText(s string) bool {
@@ -720,6 +720,7 @@ func (s *Service) cancelRunPhase1Tx(
 		if cerr := tx.Commit(ctx); cerr != nil {
 			return cancelRunPhase1Outcome{}, cerr
 		}
+		s.notifyRoutineRunSettled(ctx, authority.TenantID, current.ID, lockedLocal.Status)
 		return cancelRunPhase1Outcome{}, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, lockedLocal.Status)
 
 	case "canceled":
@@ -998,6 +999,7 @@ func (s *Service) finalizeExternalCancelTx(
 		if err := tx.Commit(ctx); err != nil {
 			return CancelRunResult{}, err
 		}
+		s.notifyRoutineRunSettled(ctx, phase1.authority.TenantID, phase1.routineID, latestLocal.Status)
 		return CancelRunResult{}, fmt.Errorf("%w: routine run already finished as %s", ErrConflict, latestLocal.Status)
 	}
 

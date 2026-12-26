@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 
 import { parseEnterpriseCustomRules } from "@/features/enterprise/enterprise-discovery";
 import { isLocalClient } from "@/features/teamhub/network-observation";
@@ -86,8 +86,13 @@ export default function AirgapSyncController({
   const runtime = useOptionalTeamHubRuntime();
   const desktopBridge = getDesktopAirgapBridge();
   const setEnabledInFlightRef = useRef(false);
+  const toggleSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const resolvedTenantId = tenantIdProp ?? readTenantIdFromLocation();
+  const activeTenantRef = useRef(resolvedTenantId);
+  useLayoutEffect(() => {
+    activeTenantRef.current = resolvedTenantId;
+  }, [resolvedTenantId]);
   const localHttpAvailable = Boolean(
     runtime && isLocalClient(runtime.client.api),
   );
@@ -196,12 +201,22 @@ export default function AirgapSyncController({
     async (nextEnabled: boolean, triggerSource = "web") => {
       if (setEnabledInFlightRef.current) return;
       setEnabledInFlightRef.current = true;
-      onPatch({ busy: true });
+      const seq = ++toggleSeqRef.current;
+      const expectedTenant = activeTenantRef.current;
+      onPatch({ busy: true, error: null });
       try {
         if (desktopBridge) {
-          applyDesktopPayload(
-            await desktopBridge.setEnabled(nextEnabled, triggerSource),
+          const payload = await desktopBridge.setEnabled(
+            nextEnabled,
+            triggerSource,
           );
+          if (
+            toggleSeqRef.current !== seq ||
+            activeTenantRef.current !== expectedTenant
+          ) {
+            return;
+          }
+          applyDesktopPayload(payload);
           return;
         }
         if (localHttpAvailable && runtime) {
@@ -220,15 +235,33 @@ export default function AirgapSyncController({
               body: { enabled: nextEnabled, source: wireSource },
             }),
           );
-          if (data) onPatch(localAirgapPatch(data));
+          if (
+            toggleSeqRef.current !== seq ||
+            activeTenantRef.current !== expectedTenant
+          ) {
+            return;
+          }
+          if (data) onPatch({ ...localAirgapPatch(data), error: null });
         }
       } catch (error) {
+        if (
+          toggleSeqRef.current !== seq ||
+          activeTenantRef.current !== expectedTenant
+        ) {
+          return;
+        }
         if (
           !nextEnabled &&
           error instanceof TeamHubError &&
           error.code === "POLICY_LOCKED"
         ) {
-          onPatch({ orgPolicyLocked: true, enabled: true });
+          onPatch({ orgPolicyLocked: true, enabled: true, error: null });
+        } else {
+          const detail =
+            error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "AIRGAP_TOGGLE_FAILED";
+          onPatch({ error: detail });
         }
       } finally {
         setEnabledInFlightRef.current = false;
@@ -243,7 +276,8 @@ export default function AirgapSyncController({
   }, [available, onPatch, refresh, setEnabled]);
 
   useEffect(() => {
-    onPatch({ orgPolicyLocked: false });
+    toggleSeqRef.current += 1;
+    onPatch({ orgPolicyLocked: false, error: null });
     if (!available) return;
     if (desktopBridge) {
       void refresh();

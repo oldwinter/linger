@@ -27,6 +27,7 @@ import type {
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import {
   buildReplyTelemetrySegments,
@@ -288,7 +289,9 @@ export function ReplyTelemetryFooter({
       messageId: message.id,
       roomId: message.room_id,
       ...(telemetry.run_id ? { runId: telemetry.run_id } : {}),
-      title: message.raw_message.slice(0, 72) || message.author.display_name,
+      title:
+        sliceUnicodeCodePoints(message.raw_message, 72) ||
+        message.author.display_name,
     });
   };
 
