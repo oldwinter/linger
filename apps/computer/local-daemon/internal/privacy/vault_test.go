@@ -52,14 +52,56 @@ func TestVaultDeterministicSessionScopingAndTTL(t *testing.T) {
 		t.Fatalf("expected sess-a intact after purging sess-b")
 	}
 
-	// Advance clock past TTL and verify eviction.
+	// Verify eviction zeroes session maps and drops SessionCount to 0 without new requests.
 	now = now.Add(11 * time.Minute)
 	evicted := vault.SweepExpired()
 	if evicted != 1 {
 		t.Fatalf("expected 1 evicted session, got %d", evicted)
 	}
+	if vault.SessionCount() != 0 {
+		t.Fatalf("expected SessionCount() == 0 after SweepExpired, got %d", vault.SessionCount())
+	}
 	if _, found := vault.Lookup("sess-a", "{{COMPANY_1}}"); found {
 		t.Fatalf("expected expired placeholder lookup to fail")
+	}
+}
+
+func TestVaultSweepExpiredDefault30MinZeroInboundRequests(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	vault := NewVault(VaultConfig{
+		Clock: func() time.Time { return now },
+	})
+
+	for i := 0; i < 8; i++ {
+		sessID := fmt.Sprintf("idle-sess-%d", i)
+		vault.GetOrCreatePlaceholder(sessID, CategoryAPIKey, fmt.Sprintf("sk-secret-value-%d", i))
+	}
+	if vault.SessionCount() != 8 {
+		t.Fatalf("expected 8 retained sessions, got %d", vault.SessionCount())
+	}
+
+	// Still active at 29m.
+	now = now.Add(29 * time.Minute)
+	if evicted := vault.SweepExpired(); evicted != 0 || vault.SessionCount() != 8 {
+		t.Fatalf("expected 0 evicted at 29m, got evicted=%d count=%d", evicted, vault.SessionCount())
+	}
+
+	// Past default 30m TTL with zero new inbound requests -> deterministically zeroed & deleted.
+	now = now.Add(2 * time.Minute)
+	evicted := vault.SweepExpired()
+	if evicted != 8 {
+		t.Fatalf("expected 8 expired sessions evicted, got %d", evicted)
+	}
+	if vault.SessionCount() != 0 {
+		t.Fatalf("expected SessionCount() == 0 after SweepExpired, got %d", vault.SessionCount())
+	}
+
+	// Nil receiver safety.
+	var nilVault *Vault
+	if nilVault.SweepExpired() != 0 || nilVault.SessionCount() != 0 {
+		t.Fatalf("expected nil Vault SweepExpired/SessionCount to return 0")
 	}
 }
 

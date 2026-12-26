@@ -571,19 +571,79 @@ var orcaSubprocessEnvAllowlist = map[string]struct{}{
 	"ORCA_SOCKET_PATH":  {},
 }
 
-func isAllowedOrcaEnvKey(key string) bool {
+// antigravityUsageSubprocessEnvAllowlist enumerates the minimal non-secret OS,
+// locale, home, proxy, TLS, and storage-pinning environment variables
+// permitted when spawning `agy usage --json`. Provider API keys and Linger
+// control-plane tokens are strictly excluded.
+var antigravityUsageSubprocessEnvAllowlist = map[string]struct{}{
+	"PATH":                             {},
+	"PATHEXT":                          {},
+	"LANG":                             {},
+	"TZ":                               {},
+	"NO_COLOR":                         {},
+	"TERM":                             {},
+	"HOME":                             {},
+	"USER":                             {},
+	"LOGNAME":                          {},
+	"USERNAME":                         {},
+	"USERPROFILE":                      {},
+	"HOMEDRIVE":                        {},
+	"HOMEPATH":                         {},
+	"TMPDIR":                           {},
+	"TMP":                              {},
+	"TEMP":                             {},
+	"XDG_CONFIG_HOME":                  {},
+	"XDG_DATA_HOME":                    {},
+	"XDG_STATE_HOME":                   {},
+	"XDG_CACHE_HOME":                   {},
+	"XDG_RUNTIME_DIR":                  {},
+	"APPDATA":                          {},
+	"LOCALAPPDATA":                     {},
+	"SYSTEMROOT":                       {},
+	"WINDIR":                           {},
+	"SYSTEMDRIVE":                      {},
+	"COMSPEC":                          {},
+	"OS":                               {},
+	"LC_ALL":                           {},
+	"LC_CTYPE":                         {},
+	"LC_MESSAGES":                      {},
+	"LC_TIME":                          {},
+	"LC_NUMERIC":                       {},
+	"LC_COLLATE":                       {},
+	"LC_MONETARY":                      {},
+	"LC_PAPER":                         {},
+	"LC_NAME":                          {},
+	"LC_ADDRESS":                       {},
+	"LC_TELEPHONE":                     {},
+	"LC_MEASUREMENT":                   {},
+	"LC_IDENTIFICATION":                {},
+	"HTTP_PROXY":                       {},
+	"HTTPS_PROXY":                      {},
+	"ALL_PROXY":                        {},
+	"NO_PROXY":                         {},
+	"http_proxy":                       {},
+	"https_proxy":                      {},
+	"all_proxy":                        {},
+	"no_proxy":                         {},
+	"SSL_CERT_FILE":                    {},
+	"SSL_CERT_DIR":                     {},
+	"NODE_EXTRA_CA_CERTS":              {},
+	"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": {},
+}
+
+func isAllowedSubprocessEnvKey(allowlist map[string]struct{}, key string) bool {
 	if runtime.GOOS == "windows" {
 		key = strings.ToUpper(key)
 	}
-	_, ok := orcaSubprocessEnvAllowlist[key]
+	_, ok := allowlist[key]
 	return ok
 }
 
-func buildOrcaSubprocessEnv(env map[string]string) []string {
+func buildAllowedSubprocessEnv(allowlist map[string]struct{}, env map[string]string) []string {
 	if len(env) > 0 {
 		cmdEnv := make([]string, 0, len(env))
 		for k, v := range env {
-			if isAllowedOrcaEnvKey(k) {
+			if isAllowedSubprocessEnvKey(allowlist, k) {
 				cmdEnv = append(cmdEnv, k+"="+v)
 			}
 		}
@@ -593,12 +653,16 @@ func buildOrcaSubprocessEnv(env map[string]string) []string {
 	cmdEnv := make([]string, 0, len(raw))
 	for _, entry := range raw {
 		if idx := strings.IndexByte(entry, '='); idx > 0 {
-			if isAllowedOrcaEnvKey(entry[:idx]) {
+			if isAllowedSubprocessEnvKey(allowlist, entry[:idx]) {
 				cmdEnv = append(cmdEnv, entry)
 			}
 		}
 	}
 	return cmdEnv
+}
+
+func buildOrcaSubprocessEnv(env map[string]string) []string {
+	return buildAllowedSubprocessEnv(orcaSubprocessEnvAllowlist, env)
 }
 
 func defaultRunAntigravityOrcaAccountList(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
@@ -608,10 +672,22 @@ func defaultRunAntigravityOrcaAccountList(ctx context.Context, executable string
 	return RunBoundedOrcaCommand(ctx, executable, []string{"account", "list", "--agent", "antigravity", "--json"}, env)
 }
 
+// RunBoundedAntigravityUsageCommand runs `<executable> usage --json` with a
+// strict non-secret environment allowlist (preserving home, proxy, TLS, and
+// optional file-store pinning while excluding API keys and control-plane
+// tokens), process-group isolation, streaming output caps, and bounded teardown.
+func RunBoundedAntigravityUsageCommand(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
+	return runBoundedSubprocess(ctx, executable, []string{"usage", "--json"}, buildAllowedSubprocessEnv(antigravityUsageSubprocessEnvAllowlist, env))
+}
+
 // RunBoundedOrcaCommand runs an Orca CLI subprocess with a strict minimal
 // non-secret environment allowlist, process-group isolation, streaming
 // stdout/stderr caps, SIGTERM -> SIGKILL teardown, and bounded pipe cleanup.
 func RunBoundedOrcaCommand(ctx context.Context, executable string, args []string, env map[string]string) ([]byte, error) {
+	return runBoundedSubprocess(ctx, executable, args, buildOrcaSubprocessEnv(env))
+}
+
+func runBoundedSubprocess(ctx context.Context, executable string, args []string, cmdEnv []string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -623,7 +699,7 @@ func RunBoundedOrcaCommand(ctx context.Context, executable string, args []string
 
 	cmd := exec.Command(executable, args...)
 	cmd.WaitDelay = antigravityOrcaPipeCleanupDelay
-	cmd.Env = buildOrcaSubprocessEnv(env)
+	cmd.Env = cmdEnv
 	stdout := &boundedOutputWriter{
 		limit:   antigravityOrcaMaxOutputBytes,
 		onLimit: cancelRun,

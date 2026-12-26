@@ -203,6 +203,22 @@ func (m *RemoteMirror) Prune(liveAddresses map[string]struct{}) {
 	m.mu.Unlock()
 }
 
+// LivePaths returns a snapshot of all active local mirror file paths.
+func (m *RemoteMirror) LivePaths() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.entries))
+	for _, entry := range m.entries {
+		if entry != nil && entry.localPath != "" {
+			out = append(out, filepath.Clean(entry.localPath))
+		}
+	}
+	return out
+}
+
 func (m *RemoteMirror) mirrorRoot() string {
 	return filepath.Join(m.stateDir, "remote-mirror")
 }

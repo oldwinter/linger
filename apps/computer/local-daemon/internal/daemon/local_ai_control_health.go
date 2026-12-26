@@ -740,22 +740,7 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 		}
 		dur := time.Duration(sec) * time.Second
 		prevTTL := tunable.IdleUnloadTTL()
-		tunable.SetIdleUnloadTTL(dur)
-		if omlx := tunable.OMLXBackend(); omlx != nil && omlx.IsManaged() {
-			if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
-				if snap := sp.Snapshot(); snap != nil {
-					for _, m := range snap.Models {
-						if m.State == "loaded" && omlx.HandlesModel(m) {
-							if cfgErr := omlx.ConfigureModelIdleTTL(ctx, m.ID, dur); cfgErr != nil {
-								tunable.SetIdleUnloadTTL(prevTTL)
-								return fmt.Errorf("configure oMLX idle TTL for %s: %w", m.ID, cfgErr)
-							}
-						}
-					}
-				}
-			}
-		}
-		return nil
+		return applyOMLXIdleTTLAllLoaded(ctx, d.localModels, tunable, dur, prevTTL, "configure oMLX idle TTL")
 
 	case strings.HasPrefix(knobKey, lh.KnobMaxConcurrencyPrefix):
 		if tunable == nil {

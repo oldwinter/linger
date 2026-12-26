@@ -234,6 +234,7 @@ README demo materials
       apps/web/src/features/library/gallery-lingerx/gallery-lightbox.tsx
       apps/web/src/features/library/gallery-lingerx/use-library-gallery.ts
       apps/web/src/features/library/gallery-lingerx/gallery-lingerx.messages.ts
+      apps/node-services/src/agent/agent-features/soul-growth-lingerx/ (commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
       apps/teamhub/internal/activitysummary/segment_key.go
       apps/teamhub/internal/activitysummary/clean.go
       apps/teamhub/internal/activitysummary/prompt.go

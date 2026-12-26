@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MotionGlobalConfig } from "motion-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
@@ -13,6 +14,7 @@ import { clearRoomDeckPreferences } from "./room-deck/room-deck-preferences";
 import { SurpriseRoomPage } from "./surprise-room-page";
 
 afterEach(() => {
+  MotionGlobalConfig.skipAnimations = true;
   vi.restoreAllMocks();
   clearRoomDeckPreferences();
   window.sessionStorage.clear();
@@ -101,6 +103,55 @@ describe("Surprise me", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     fireEvent.click(await screen.findByRole("button", { name: "Spin" }));
     expect(screen.getByText(/It landed on /)).toBeVisible();
+  });
+
+  it("resets the split-flap card horizontal offset after a non-reduced-motion reveal", async () => {
+    MotionGlobalConfig.skipAnimations = false;
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: false,
+    }));
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const runtime = createTestTeamHubRuntime();
+    const router = createMemoryRouter(
+      [{ element: <SurpriseRoomPage />, path: "/t/:tenantId/surprise" }],
+      { initialEntries: ["/t/tenant-northstar/surprise"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("button", { name: "Spin" });
+    fireEvent.click(screen.getByRole("radio", { name: "Orbital Dial" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Index Deck" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Split-Flap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Spin" }));
+
+    await screen.findByText(/It landed on /);
+    const card = document.querySelector('[data-deck-card-style="split-flap"]');
+    expect(card).not.toBeNull();
+    await waitFor(() =>
+      expect(card?.parentElement?.style.transform).toMatch(
+        /^(none|translateX\(0px\)(?: .*)?)$/u,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Spin again" }));
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-deck-card-style="split-flap"]')
+          ?.parentElement?.style.transform,
+      ).toMatch(/^(none|translateX\(0px\)(?: .*)?)$/u),
+    );
   });
 
   it("switches visual styles, opens Quick Peek on demand, and preserves the recent trail", async () => {

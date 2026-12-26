@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	ttftRingCapacity       = 64
-	recentRequestsCapacity = 24
-	minThroughputWindowMs  = 5.0
+	ttftRingCapacity              = 64
+	recentRequestsCapacity        = 24
+	minThroughputWindowMs         = 5.0
+	defaultTrackerActivityIdleTTL = 24 * time.Hour
 )
 
 // ModelResponseRecord carries structured timing, token, and optional engine
@@ -442,6 +443,41 @@ func (t *Tracker) FinishRequest(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.inFlight, id)
+}
+
+// SweepIdle removes stale keys from lastModelActivity whose last observed
+// activity is at least maxIdle old (defaulting to 24 hours), preserving any
+// model with an active in-flight request, and returns the count removed.
+func (t *Tracker) SweepIdle(maxIdle time.Duration) int {
+	if t == nil {
+		return 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = defaultTrackerActivityIdleTTL
+	}
+	now := t.now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.lastModelActivity) == 0 {
+		return 0
+	}
+	activeModels := make(map[string]struct{}, len(t.inFlight))
+	for _, req := range t.inFlight {
+		if req != nil && req.modelID != "" {
+			activeModels[req.modelID] = struct{}{}
+		}
+	}
+	evicted := 0
+	for modelID, lastAt := range t.lastModelActivity {
+		if _, active := activeModels[modelID]; active {
+			continue
+		}
+		if now.Sub(lastAt) >= maxIdle {
+			delete(t.lastModelActivity, modelID)
+			evicted++
+		}
+	}
+	return evicted
 }
 
 // AddSessionTokens adds externally measured tokens (e.g. llama-server /metrics

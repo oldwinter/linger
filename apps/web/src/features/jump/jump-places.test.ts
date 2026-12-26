@@ -4,6 +4,7 @@ import type {
   TeamHubMemoryEntry,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
+import { loadTranslation } from "@/i18n/language";
 
 import { buildJumpPlaces, filterJumpPlaces } from "./jump-places";
 
@@ -260,5 +261,64 @@ describe("jump places", () => {
       .filter((place) => place.id.startsWith("room-"))
       .map((place) => place.id);
     expect(roomIds).toEqual(["room-room-active"]);
+  });
+
+  it("localizes built-in channel and agent names while retaining English search aliases", async () => {
+    const { t } = await loadTranslation("zh-CN");
+    const localizedPlaces = buildJumpPlaces({
+      meetings: [],
+      rooms: [
+        { ...room("room-wechat", "WeChat"), channel: "wechat" },
+        { ...room("room-feishu", "Feishu / Lark"), channel: "feishu" },
+        {
+          ...room("room-new-agent", "Chat", "direct"),
+          direct_peer: {
+            display_name: "New Agent",
+            id: "actor-agent-peer",
+            kind: "agent" as const,
+            tenant_id: "tenant-northstar",
+          },
+        },
+        {
+          ...room("room-human", "Chat", "direct"),
+          direct_peer: {
+            display_name: "New Agent",
+            id: "actor-human-peer",
+            kind: "human" as const,
+            tenant_id: "tenant-northstar",
+          },
+        },
+        {
+          ...room("room-renamed", "Team inbox"),
+          channel: "wechat",
+        },
+      ],
+      t,
+      tenantId: "tenant-1",
+    });
+    const roomPlace = (id: string) =>
+      localizedPlaces.find((place) => place.id === `room-${id}`)!;
+    expect(roomPlace("room-wechat").title).toBe("\u5fae\u4fe1");
+    expect(roomPlace("room-wechat").keywords).toContain("WeChat");
+    expect(roomPlace("room-feishu").title).toBe("\u98de\u4e66");
+    expect(roomPlace("room-feishu").keywords).toContain("Feishu / Lark");
+    expect(roomPlace("room-new-agent").title).toBe("\u65b0 Agent");
+    expect(roomPlace("room-new-agent").keywords).toContain("New Agent");
+    expect(roomPlace("room-human").title).toBe("New Agent");
+    expect(roomPlace("room-human").keywords).toBeUndefined();
+    expect(roomPlace("room-renamed").title).toBe("Team inbox");
+    expect(roomPlace("room-renamed").keywords).toBeUndefined();
+    expect(
+      filterJumpPlaces(localizedPlaces, "\u5fae\u4fe1").map((p) => p.title),
+    ).toEqual(["\u5fae\u4fe1"]);
+    expect(
+      filterJumpPlaces(localizedPlaces, "WeChat").map((p) => p.title),
+    ).toEqual(["\u5fae\u4fe1"]);
+    expect(
+      filterJumpPlaces(localizedPlaces, "New Agent").map((p) => p.title),
+    ).toEqual(["New Agent", "\u65b0 Agent"]);
+    expect(
+      filterJumpPlaces(localizedPlaces, "\u65b0 Agent").map((p) => p.title),
+    ).toEqual(["\u65b0 Agent"]);
   });
 });
