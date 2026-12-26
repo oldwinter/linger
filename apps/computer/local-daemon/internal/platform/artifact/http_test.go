@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 func TestValidatePublicHTTPSHostRejectsNonPublicAndObfuscatedHosts(t *testing.T) {
@@ -238,23 +240,65 @@ func TestIsFakeIPProxyAddr(t *testing.T) {
 }
 
 func TestFilterDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
-	t.Run("permits_fakeip_for_validated_public_host", func(t *testing.T) {
+	t.Run("permits_fakeip_only_with_validated_public_host_active_tun_and_no_airgap", func(t *testing.T) {
 		ips := []netip.Addr{
 			netip.MustParseAddr("fc00::1234"),
 			netip.MustParseAddr("198.18.167.61"),
 			netip.MustParseAddr("::ffff:198.18.0.95"),
 			netip.MustParseAddr("127.0.0.1"),
 		}
-		got, err := filterDialAddrs("releases.heylinger.com", ips)
+		got, fakeSet, err := filterDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return true }, func() bool { return false })
 		if err != nil {
-			t.Fatalf("filterDialAddrs unexpected error: %v", err)
+			t.Fatalf("filterDialAddrsWithDeps unexpected error: %v", err)
 		}
 		want := []netip.Addr{
 			netip.MustParseAddr("198.18.167.61"),
 			netip.MustParseAddr("198.18.0.95"),
 		}
 		if !slices.Equal(got, want) {
-			t.Fatalf("filterDialAddrs = %v, want %v", got, want)
+			t.Fatalf("filterDialAddrsWithDeps = %v, want %v", got, want)
+		}
+		for _, ip := range want {
+			if _, ok := fakeSet[ip]; !ok {
+				t.Errorf("expected %s in allowedFakeIPs set", ip)
+			}
+		}
+	})
+
+	t.Run("rejects_fakeip_without_active_tun_interface", func(t *testing.T) {
+		ips := []netip.Addr{
+			netip.MustParseAddr("198.18.167.61"),
+			netip.MustParseAddr("::ffff:198.18.0.95"),
+		}
+		got, fakeSet, err := filterDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return false }, func() bool { return false })
+		if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 || len(fakeSet) != 0 {
+			t.Fatalf("filterDialAddrsWithDeps(no TUN) = (%v, %v, %v), want (nil, nil, ErrDisallowedIP)", got, fakeSet, err)
+		}
+	})
+
+	t.Run("rejects_fakeip_when_airgap_enabled_even_with_active_tun", func(t *testing.T) {
+		ips := []netip.Addr{netip.MustParseAddr("198.18.167.61")}
+		got, fakeSet, err := filterDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return true }, func() bool { return true })
+		if !errors.Is(err, airgap.ErrBlocked) || len(got) != 0 || len(fakeSet) != 0 {
+			t.Fatalf("filterDialAddrsWithDeps(airgap) = (%v, %v, %v), want (nil, nil, airgap.ErrBlocked)", got, fakeSet, err)
+		}
+	})
+
+	t.Run("control_pinning_enforces_allowed_fakeips_and_airgap", func(t *testing.T) {
+		pinned := map[netip.Addr]struct{}{netip.MustParseAddr("198.18.167.61"): {}}
+		ctrl := publicArtifactDialControl(pinned, func() bool { return false })
+		if err := ctrl("tcp4", "198.18.167.61:443", nil); err != nil {
+			t.Fatalf("expected pinned FakeIP to pass Control, got %v", err)
+		}
+		if err := ctrl("tcp4", "198.18.167.62:443", nil); !errors.Is(err, netguard.ErrDisallowedIP) {
+			t.Fatalf("expected unpinned FakeIP to fail Control with ErrDisallowedIP, got %v", err)
+		}
+		if err := ctrl("tcp4", "127.0.0.1:443", nil); !errors.Is(err, netguard.ErrDisallowedIP) {
+			t.Fatalf("expected loopback to fail Control with ErrDisallowedIP, got %v", err)
+		}
+		airgapCtrl := publicArtifactDialControl(pinned, func() bool { return true })
+		if err := airgapCtrl("tcp4", "198.18.167.61:443", nil); !errors.Is(err, airgap.ErrBlocked) {
+			t.Fatalf("expected Control under airgap to return airgap.ErrBlocked, got %v", err)
 		}
 	})
 
@@ -281,9 +325,9 @@ func TestFilterDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 			"::ffff:198.18.0.1%eth0",
 		}
 		for _, raw := range disallowed {
-			got, err := filterDialAddrs("releases.heylinger.com", []netip.Addr{netip.MustParseAddr(raw)})
+			got, _, err := filterDialAddrsWithDeps("releases.heylinger.com", []netip.Addr{netip.MustParseAddr(raw)}, func() bool { return true }, func() bool { return false })
 			if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 {
-				t.Errorf("filterDialAddrs(releases.heylinger.com, [%s]) = (%v, %v), want (nil, ErrDisallowedIP)", raw, got, err)
+				t.Errorf("filterDialAddrsWithDeps(releases.heylinger.com, [%s]) = (%v, %v), want (nil, ErrDisallowedIP)", raw, got, err)
 			}
 		}
 	})
@@ -302,9 +346,9 @@ func TestFilterDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 		}
 		fakeIP := []netip.Addr{netip.MustParseAddr("198.18.1.1")}
 		for _, host := range badHosts {
-			got, err := filterDialAddrs(host, fakeIP)
+			got, _, err := filterDialAddrsWithDeps(host, fakeIP, func() bool { return true }, func() bool { return false })
 			if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 {
-				t.Errorf("filterDialAddrs(%q, [198.18.1.1]) = (%v, %v), want (nil, ErrDisallowedIP)", host, got, err)
+				t.Errorf("filterDialAddrsWithDeps(%q, [198.18.1.1]) = (%v, %v), want (nil, ErrDisallowedIP)", host, got, err)
 			}
 		}
 	})
@@ -314,7 +358,7 @@ func TestNewHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	t.Run("permits_dns_resolved_fakeip_for_public_host", func(t *testing.T) {
+	t.Run("permits_dns_resolved_fakeip_for_public_host_when_tun_active", func(t *testing.T) {
 		var dialed []string
 		var peerConns []net.Conn
 		defer func() {
@@ -323,26 +367,30 @@ func TestNewHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 			}
 		}()
 
-		client := newHTTPClientWithDialDeps(
+		client := newHTTPClientWithDeps(
 			nil,
-			func(_ context.Context, _, host string) ([]netip.Addr, error) {
-				switch host {
-				case "releases.heylinger.com":
-					return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
-				case "registry.npmmirror.com":
-					return []netip.Addr{
-						netip.MustParseAddr("fc00::42"),
-						netip.MustParseAddr("198.18.0.95"),
-					}, nil
-				default:
-					return nil, fmt.Errorf("unexpected lookup for %q", host)
-				}
-			},
-			func(_ context.Context, _, address string) (net.Conn, error) {
-				dialed = append(dialed, address)
-				clientConn, serverConn := net.Pipe()
-				peerConns = append(peerConns, serverConn)
-				return clientConn, nil
+			httpDialDeps{
+				lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+					switch host {
+					case "releases.heylinger.com":
+						return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
+					case "registry.npmmirror.com":
+						return []netip.Addr{
+							netip.MustParseAddr("fc00::42"),
+							netip.MustParseAddr("198.18.0.95"),
+						}, nil
+					default:
+						return nil, fmt.Errorf("unexpected lookup for %q", host)
+					}
+				},
+				publicDial: func(_ context.Context, _, address string) (net.Conn, error) {
+					dialed = append(dialed, address)
+					clientConn, serverConn := net.Pipe()
+					peerConns = append(peerConns, serverConn)
+					return clientConn, nil
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
 			},
 		)
 		transport := client.Transport.(*http.Transport)
@@ -366,6 +414,31 @@ func TestNewHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_dns_resolved_fakeip_when_no_tun_interface", func(t *testing.T) {
+		var dialCalled bool
+		client := newHTTPClientWithDeps(
+			nil,
+			httpDialDeps{
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
+				},
+				publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+					dialCalled = true
+					return nil, errors.New("dial must not be called")
+				},
+				hasTUNFakeIP:  func() bool { return false },
+				airgapEnabled: func() bool { return false },
+			},
+		)
+		transport := client.Transport.(*http.Transport)
+		if conn, err := transport.DialContext(ctx, "tcp", "releases.heylinger.com:443"); !errors.Is(err, netguard.ErrDisallowedIP) || conn != nil {
+			t.Fatalf("DialContext(no TUN) = (%v, %v), want (nil, ErrDisallowedIP)", conn, err)
+		}
+		if dialCalled {
+			t.Fatal("publicDial was invoked without active TUN FakeIP interface")
+		}
+	})
+
 	t.Run("rejects_literal_fakeip_disallowed_dns_ips_and_non_public_hosts", func(t *testing.T) {
 		var dialCalled bool
 		var lookupHosts []string
@@ -385,18 +458,22 @@ func TestNewHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 			"internal.local":        {netip.MustParseAddr("198.18.1.1")},
 			"localhost":             {netip.MustParseAddr("198.18.1.1")},
 		}
-		client := newHTTPClientWithDialDeps(
+		client := newHTTPClientWithDeps(
 			nil,
-			func(_ context.Context, _, host string) ([]netip.Addr, error) {
-				lookupHosts = append(lookupHosts, host)
-				if ips, ok := resolvedByHost[host]; ok {
-					return ips, nil
-				}
-				return nil, fmt.Errorf("unexpected lookup for %q", host)
-			},
-			func(_ context.Context, _, _ string) (net.Conn, error) {
-				dialCalled = true
-				return nil, errors.New("dial must not be called")
+			httpDialDeps{
+				lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+					lookupHosts = append(lookupHosts, host)
+					if ips, ok := resolvedByHost[host]; ok {
+						return ips, nil
+					}
+					return nil, fmt.Errorf("unexpected lookup for %q", host)
+				},
+				publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+					dialCalled = true
+					return nil, errors.New("dial must not be called")
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
 			},
 		)
 		transport := client.Transport.(*http.Transport)
@@ -438,4 +515,56 @@ func TestNewHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestNewHTTPClientAirgapBlocksPublicAndProxyDials(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+	_, _ = airgap.SetEnabled(true, "test-airgap-on", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+
+	var lookupCalled, dialCalled bool
+	client := newHTTPClientWithDeps(
+		map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890"},
+		httpDialDeps{
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				lookupCalled = true
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			},
+			publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCalled = true
+				return nil, errors.New("dial must not be called")
+			},
+			hasTUNFakeIP: func() bool { return true },
+		},
+	)
+	transport := client.Transport.(*http.Transport)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://registry.npmjs.org/@openai/codex", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxyURL, proxyErr := transport.Proxy(req); proxyErr != nil || proxyURL != nil {
+		t.Fatalf("expected proxy to be suppressed in Air-Gapped Mode, got (%v, %v)", proxyURL, proxyErr)
+	}
+	if resp, doErr := client.Do(req); !errors.Is(doErr, airgap.ErrBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("client.Do under airgap err = %v, want airgap.ErrBlocked", doErr)
+	}
+	if err := client.CheckRedirect(req, nil); !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("CheckRedirect under airgap err = %v, want airgap.ErrBlocked", err)
+	}
+	if lookupCalled || dialCalled {
+		t.Fatalf("expected zero DNS/dial under airgap, got lookup=%v dial=%v", lookupCalled, dialCalled)
+	}
+	if airgap.BlockedCount() == 0 {
+		t.Fatal("expected airgap.BlockedCount() > 0")
+	}
 }

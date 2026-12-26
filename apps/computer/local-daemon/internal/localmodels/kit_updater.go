@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
@@ -36,6 +37,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -2989,16 +2992,68 @@ type (
 	kitDialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
 )
 
-func newKitHTTPClient(environment map[string]string) *http.Client {
-	publicDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	return newKitHTTPClientWithDialDeps(environment, net.DefaultResolver.LookupNetIP, publicDialer.DialContext)
+type kitDialDeps struct {
+	lookup        kitLookupNetIPFunc
+	publicDial    kitDialContextFunc
+	hasTUNFakeIP  func() bool
+	airgapEnabled func() bool
 }
 
-func newKitHTTPClientWithDialDeps(
+func publicKitDialControl(
+	allowedFakeIPs map[netip.Addr]struct{},
+	airgapEnabled func() bool,
+) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		if airgapEnabled() {
+			return airgap.ErrBlocked
+		}
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return netguard.ErrDisallowedIP
+		}
+		addr := addrPort.Addr()
+		if isPublicIP(addr) && !netguard.IsDisallowedIP(addr) {
+			return nil
+		}
+		if len(allowedFakeIPs) > 0 && netguard.IsTUNFakeIP(addr) {
+			if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
+				return nil
+			}
+		}
+		return netguard.ErrDisallowedIP
+	}
+}
+
+func newKitHTTPClient(environment map[string]string) *http.Client {
+	return newKitHTTPClientWithDeps(environment, kitDialDeps{})
+}
+
+func newKitHTTPClientWithDeps(
 	environment map[string]string,
-	lookupIP kitLookupNetIPFunc,
-	publicDial kitDialContextFunc,
+	deps kitDialDeps,
 ) *http.Client {
+	lookupIP := deps.lookup
+	if lookupIP == nil {
+		lookupIP = net.DefaultResolver.LookupNetIP
+	}
+	hasTUN := deps.hasTUNFakeIP
+	if hasTUN == nil {
+		hasTUN = netguard.HasActiveTUNFakeIPInterface
+	}
+	airgapActive := deps.airgapEnabled
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	basePublicDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   publicKitDialControl(nil, airgapActive),
+	}
+	rawPublicDial := basePublicDialer.DialContext
+	if deps.publicDial != nil {
+		rawPublicDial = deps.publicDial
+	}
+
 	base := netguard.NewHTTPClient(false, false, 0)
 	transport := base.Transport.(*http.Transport).Clone()
 
@@ -3007,6 +3062,9 @@ func newKitHTTPClientWithDialDeps(
 
 	rawProxyFunc := buildKitProxyFunc(environment)
 	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if airgapActive() {
+			return nil, nil
+		}
 		proxyURL, err := rawProxyFunc(req)
 		if err != nil || proxyURL == nil {
 			return proxyURL, err
@@ -3026,6 +3084,10 @@ func newKitHTTPClientWithDialDeps(
 		if err != nil {
 			return nil, err
 		}
+		if airgapActive() {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "app_update", host)
+			return nil, airgap.ErrBlocked
+		}
 		lowerHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 		proxyHostsMu.RLock()
 		_, isProxy := proxyHosts[lowerHost]
@@ -3038,7 +3100,7 @@ func newKitHTTPClientWithDialDeps(
 			if !isPublicIP(ip) || netguard.IsDisallowedIP(ip) {
 				return nil, netguard.ErrDisallowedIP
 			}
-			return publicDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return rawPublicDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 		if err := validatePublicHTTPSHost(lowerHost); err != nil {
 			return nil, netguard.ErrDisallowedIP
@@ -3047,13 +3109,22 @@ func newKitHTTPClientWithDialDeps(
 		if err != nil {
 			return nil, err
 		}
-		allowed, err := filterKitDialAddrs(lowerHost, ips)
+		allowed, allowedFakeIPs, err := filterKitDialAddrsWithDeps(lowerHost, ips, hasTUN, airgapActive)
 		if err != nil {
 			return nil, err
 		}
+		dialFn := rawPublicDial
+		if deps.publicDial == nil && len(allowedFakeIPs) > 0 {
+			perDial := &net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   publicKitDialControl(allowedFakeIPs, airgapActive),
+			}
+			dialFn = perDial.DialContext
+		}
 		var lastErr error
 		for _, ip := range allowed {
-			conn, dialErr := publicDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -3066,6 +3137,14 @@ func newKitHTTPClientWithDialDeps(
 		Transport: transport,
 		Jar:       nil,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if airgapActive() {
+				host := ""
+				if req != nil && req.URL != nil {
+					host = req.URL.Hostname()
+				}
+				airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "app_update", host)
+				return airgap.ErrBlocked
+			}
 			if len(via) >= maxKitRedirects {
 				return errors.New("too many redirects")
 			}
@@ -3089,39 +3168,66 @@ func newKitHTTPClientWithDialDeps(
 	}, transport, true, "updater", "app_update")
 }
 
-// filterKitDialAddrs selects DNS-resolved IP addresses that newKitHTTPClient may
-// dial for a validated public hostname. Public IPs (excluding netguard-disallowed
-// ranges) are always permitted; RFC 2544 TUN FakeIP addresses (198.18.0.0/15) are
-// permitted only when host is a validated non-IP public HTTPS hostname.
-func filterKitDialAddrs(host string, ips []netip.Addr) ([]netip.Addr, error) {
+// filterKitDialAddrsWithDeps selects DNS-resolved IP addresses that
+// newKitHTTPClient may dial for a validated public hostname. Public IPs
+// (excluding netguard-disallowed ranges) are always permitted; RFC 2544 TUN
+// FakeIP addresses (198.18.0.0/15) are permitted only when host is a validated
+// non-IP public HTTPS hostname, Air-Gapped Mode is disabled, and an active TUN
+// FakeIP interface is present.
+func filterKitDialAddrsWithDeps(
+	host string,
+	ips []netip.Addr,
+	hasTUN func() bool,
+	airgapActive func() bool,
+) ([]netip.Addr, map[netip.Addr]struct{}, error) {
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	if airgapActive() {
+		return nil, nil, airgap.ErrBlocked
+	}
+	if hasTUN == nil {
+		hasTUN = netguard.HasActiveTUNFakeIPInterface
+	}
 	lowerHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 	if _, parseErr := netip.ParseAddr(lowerHost); parseErr == nil {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
 	}
 	if err := validatePublicHTTPSHost(lowerHost); err != nil {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
+	}
+	allowTUNFakeIP := !airgapActive() && netguard.IsPublicHostname(lowerHost)
+	var checkedTUN, tunActive bool
+	tunOK := func() bool {
+		if !checkedTUN {
+			checkedTUN = true
+			tunActive = hasTUN()
+		}
+		return tunActive
 	}
 	allowed := make([]netip.Addr, 0, len(ips))
+	var allowedFakeIPs map[netip.Addr]struct{}
 	for _, ip := range ips {
 		if !ip.IsValid() || ip.Zone() != "" {
 			continue
 		}
 		unmapped := ip.Unmap()
-		if isFakeIPProxyAddr(unmapped) {
+		if isPublicIP(unmapped) && !netguard.IsDisallowedIP(unmapped) {
 			allowed = append(allowed, unmapped)
 			continue
 		}
-		if netguard.IsDisallowedIP(unmapped) {
-			continue
-		}
-		if isPublicIP(unmapped) {
+		if allowTUNFakeIP && isFakeIPProxyAddr(unmapped) && tunOK() {
+			if allowedFakeIPs == nil {
+				allowedFakeIPs = make(map[netip.Addr]struct{}, len(ips))
+			}
+			allowedFakeIPs[unmapped] = struct{}{}
 			allowed = append(allowed, unmapped)
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
 	}
-	return allowed, nil
+	return allowed, allowedFakeIPs, nil
 }
 
 func lookupEnvCaseInsensitive(environment map[string]string, canonical string) (string, bool) {

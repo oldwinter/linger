@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Linger pins subscription installers independently of model deployments.
@@ -113,7 +116,7 @@ func (a subscriptionArtifact) install(ctx context.Context, client *http.Client, 
 	for _, source := range urls {
 		a.URL = source
 		err = a.download(ctx, client, archive, progress)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || errors.Is(err, airgap.ErrBlocked) {
 			break
 		}
 		_ = os.Remove(archive)
@@ -223,6 +226,14 @@ func verifySubscriptionVersion(ctx context.Context, executable, version string) 
 }
 
 func (a subscriptionArtifact) download(ctx context.Context, client *http.Client, dest string, progress func(int64, int64)) error {
+	if airgap.Enabled() && airgap.CheckURL(a.URL) != nil {
+		host := ""
+		if parsed, parseErr := url.Parse(a.URL); parseErr == nil {
+			host = parsed.Hostname()
+		}
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "runtime_install", host)
+		return airgap.ErrBlocked
+	}
 	var sum hash.Hash
 	switch a.Algorithm {
 	case "sha256":

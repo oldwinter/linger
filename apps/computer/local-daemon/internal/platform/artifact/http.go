@@ -11,11 +11,14 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -84,17 +87,70 @@ type (
 	dialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
 )
 
-// NewHTTPClient creates a guarded download client that honors configured proxies.
-func NewHTTPClient(environment map[string]string) *http.Client {
-	publicDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	return newHTTPClientWithDialDeps(environment, net.DefaultResolver.LookupNetIP, publicDialer.DialContext)
+type httpDialDeps struct {
+	lookup        lookupNetIPFunc
+	publicDial    dialContextFunc
+	hasTUNFakeIP  func() bool
+	airgapEnabled func() bool
 }
 
-func newHTTPClientWithDialDeps(
+func publicArtifactDialControl(
+	allowedFakeIPs map[netip.Addr]struct{},
+	airgapEnabled func() bool,
+) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		if airgapEnabled() {
+			return airgap.ErrBlocked
+		}
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return netguard.ErrDisallowedIP
+		}
+		addr := addrPort.Addr()
+		if isPublicIP(addr) && !netguard.IsDisallowedIP(addr) {
+			return nil
+		}
+		if len(allowedFakeIPs) > 0 && netguard.IsTUNFakeIP(addr) {
+			if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
+				return nil
+			}
+		}
+		return netguard.ErrDisallowedIP
+	}
+}
+
+// NewHTTPClient creates a guarded download client that honors configured proxies
+// and fails closed under Air-Gapped Mode.
+func NewHTTPClient(environment map[string]string) *http.Client {
+	return newHTTPClientWithDeps(environment, httpDialDeps{})
+}
+
+func newHTTPClientWithDeps(
 	environment map[string]string,
-	lookupIP lookupNetIPFunc,
-	publicDial dialContextFunc,
+	deps httpDialDeps,
 ) *http.Client {
+	lookupIP := deps.lookup
+	if lookupIP == nil {
+		lookupIP = net.DefaultResolver.LookupNetIP
+	}
+	hasTUN := deps.hasTUNFakeIP
+	if hasTUN == nil {
+		hasTUN = netguard.HasActiveTUNFakeIPInterface
+	}
+	airgapActive := deps.airgapEnabled
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	basePublicDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   publicArtifactDialControl(nil, airgapActive),
+	}
+	rawPublicDial := basePublicDialer.DialContext
+	if deps.publicDial != nil {
+		rawPublicDial = deps.publicDial
+	}
+
 	base := netguard.NewHTTPClient(false, false, 0)
 	transport := base.Transport.(*http.Transport).Clone()
 
@@ -103,6 +159,9 @@ func newHTTPClientWithDialDeps(
 
 	rawProxyFunc := buildProxyFunc(environment)
 	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if airgapActive() {
+			return nil, nil
+		}
 		proxyURL, err := rawProxyFunc(req)
 		if err != nil || proxyURL == nil {
 			return proxyURL, err
@@ -122,6 +181,10 @@ func newHTTPClientWithDialDeps(
 		if err != nil {
 			return nil, err
 		}
+		if airgapActive() {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "artifact_download", host)
+			return nil, airgap.ErrBlocked
+		}
 		lowerHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 		proxyHostsMu.RLock()
 		_, isProxy := proxyHosts[lowerHost]
@@ -134,7 +197,7 @@ func newHTTPClientWithDialDeps(
 			if !isPublicIP(ip) || netguard.IsDisallowedIP(ip) {
 				return nil, netguard.ErrDisallowedIP
 			}
-			return publicDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return rawPublicDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 		if err := validatePublicHTTPSHost(lowerHost); err != nil {
 			return nil, netguard.ErrDisallowedIP
@@ -143,13 +206,22 @@ func newHTTPClientWithDialDeps(
 		if err != nil {
 			return nil, err
 		}
-		allowed, err := filterDialAddrs(lowerHost, ips)
+		allowed, allowedFakeIPs, err := filterDialAddrsWithDeps(lowerHost, ips, hasTUN, airgapActive)
 		if err != nil {
 			return nil, err
 		}
+		dialFn := rawPublicDial
+		if deps.publicDial == nil && len(allowedFakeIPs) > 0 {
+			perDial := &net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   publicArtifactDialControl(allowedFakeIPs, airgapActive),
+			}
+			dialFn = perDial.DialContext
+		}
 		var lastErr error
 		for _, ip := range allowed {
-			conn, dialErr := publicDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -157,11 +229,20 @@ func newHTTPClientWithDialDeps(
 		}
 		return nil, lastErr
 	}
+	airgap.RegisterTransport(transport)
 
 	return &http.Client{
 		Transport: transport,
 		Jar:       nil,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if airgapActive() {
+				host := ""
+				if req != nil && req.URL != nil {
+					host = req.URL.Hostname()
+				}
+				airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "artifact_download", host)
+				return airgap.ErrBlocked
+			}
 			if len(via) >= maxRedirects {
 				return errors.New("too many redirects")
 			}
@@ -185,39 +266,66 @@ func newHTTPClientWithDialDeps(
 	}
 }
 
-// filterDialAddrs selects DNS-resolved IP addresses that NewHTTPClient may
-// dial for a validated public hostname. Public IPs (excluding netguard-disallowed
-// ranges) are always permitted; RFC 2544 TUN FakeIP addresses (198.18.0.0/15) are
-// permitted only when host is a validated non-IP public HTTPS hostname.
-func filterDialAddrs(host string, ips []netip.Addr) ([]netip.Addr, error) {
+// filterDialAddrsWithDeps selects DNS-resolved IP addresses that NewHTTPClient
+// may dial for a validated public hostname. Public IPs (excluding
+// netguard-disallowed ranges) are always permitted; RFC 2544 TUN FakeIP
+// addresses (198.18.0.0/15) are permitted only when host is a validated non-IP
+// public HTTPS hostname, Air-Gapped Mode is disabled, and an active TUN FakeIP
+// interface is present.
+func filterDialAddrsWithDeps(
+	host string,
+	ips []netip.Addr,
+	hasTUN func() bool,
+	airgapActive func() bool,
+) ([]netip.Addr, map[netip.Addr]struct{}, error) {
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	if airgapActive() {
+		return nil, nil, airgap.ErrBlocked
+	}
+	if hasTUN == nil {
+		hasTUN = netguard.HasActiveTUNFakeIPInterface
+	}
 	lowerHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 	if _, parseErr := netip.ParseAddr(lowerHost); parseErr == nil {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
 	}
 	if err := validatePublicHTTPSHost(lowerHost); err != nil {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
+	}
+	allowTUNFakeIP := !airgapActive() && netguard.IsPublicHostname(lowerHost)
+	var checkedTUN, tunActive bool
+	tunOK := func() bool {
+		if !checkedTUN {
+			checkedTUN = true
+			tunActive = hasTUN()
+		}
+		return tunActive
 	}
 	allowed := make([]netip.Addr, 0, len(ips))
+	var allowedFakeIPs map[netip.Addr]struct{}
 	for _, ip := range ips {
 		if !ip.IsValid() || ip.Zone() != "" {
 			continue
 		}
 		unmapped := ip.Unmap()
-		if isFakeIPProxyAddr(unmapped) {
+		if isPublicIP(unmapped) && !netguard.IsDisallowedIP(unmapped) {
 			allowed = append(allowed, unmapped)
 			continue
 		}
-		if netguard.IsDisallowedIP(unmapped) {
-			continue
-		}
-		if isPublicIP(unmapped) {
+		if allowTUNFakeIP && isFakeIPProxyAddr(unmapped) && tunOK() {
+			if allowedFakeIPs == nil {
+				allowedFakeIPs = make(map[netip.Addr]struct{}, len(ips))
+			}
+			allowedFakeIPs[unmapped] = struct{}{}
 			allowed = append(allowed, unmapped)
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, netguard.ErrDisallowedIP
+		return nil, nil, netguard.ErrDisallowedIP
 	}
-	return allowed, nil
+	return allowed, allowedFakeIPs, nil
 }
 
 func buildProxyFunc(environment map[string]string) func(*http.Request) (*url.URL, error) {
@@ -410,9 +518,5 @@ func isPublicIP(addr netip.Addr) bool {
 // only for DNS-resolved validated public HTTPS hostnames, never for literal IP
 // URLs, manifests, or redirects.
 func isFakeIPProxyAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return false
-	}
-	ip := addr.Unmap()
-	return ip.Is4() && tunFakeIPv4Prefix.Contains(ip)
+	return netguard.IsTUNFakeIP(addr)
 }

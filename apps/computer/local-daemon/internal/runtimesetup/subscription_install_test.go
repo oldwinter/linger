@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 func TestSubscriptionLock(t *testing.T) {
@@ -213,5 +216,49 @@ func main(){fmt.Println("runtime 1.2.3")}
 				t.Fatal("previous executable not preserved")
 			}
 		})
+	}
+}
+
+func TestSubscriptionInstallAirgapBlocksNonLoopbackAndAllowsLoopback(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+	_, _ = airgap.SetEnabled(true, "test-airgap-on", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+
+	// 1. Public subscription runtime install must fail closed with airgap.ErrBlocked.
+	root := t.TempDir()
+	if err := installSubscriptionRuntime(t.Context(), root, "codex", nil, nil); !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("installSubscriptionRuntime(codex) under airgap err = %v, want airgap.ErrBlocked", err)
+	}
+	if airgap.BlockedCount() == 0 {
+		t.Fatal("expected airgap.BlockedCount() > 0")
+	}
+
+	// 2. Direct loopback download remains allowed under Air-Gapped Mode for local tests.
+	payload := []byte("loopback-runtime-binary")
+	sum := sha256.Sum256(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	item := subscriptionArtifact{
+		URL:       srv.URL + "/runtime.bin",
+		Algorithm: "sha256",
+		Digest:    hex.EncodeToString(sum[:]),
+		MaxBytes:  int64(len(payload)),
+	}
+	dest := filepath.Join(t.TempDir(), "runtime.bin")
+	if err := item.download(t.Context(), srv.Client(), dest, nil); err != nil {
+		t.Fatalf("loopback download under airgap failed: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("loopback download bytes mismatch: err=%v len=%d", err, len(got))
 	}
 }
