@@ -219,18 +219,20 @@ relays:
   patch:
     tags: [Mobile]
     operationId: updateMobileRelays
-    summary: Turn all outbound Relay links on or off without mutating per-node flags.
+    summary: Update deployment-wide outbound Relay switch or host manual virtual LAN addresses.
     description: >-
       Pauses or resumes this computer's outbound Relay links atomically while
-      preserving per-node enabled choices; if every listed node was previously
-      disabled when turning Relay on, re-enables official nodes. Answers 503
+      preserving per-node enabled choices, and/or updates host-configured manual
+      virtual LAN addresses merged ahead of auto-discovered virtual LAN
+      candidates. Answers 403 RELAY_PRIVATE_FROM_PHONE when a Paired Phone or
+      remote client tries to change manual virtual LAN addresses, and 503
       MOBILE_UNAVAILABLE without a secret seed.
     requestBody:
       required: true
       content:
         application/json:
           schema:
-            $ref: "../components/mobile-phones.yaml#/components/schemas/UpdateMobileRelayNodeRequest"
+            $ref: "../components/mobile-phones.yaml#/components/schemas/UpdateMobileRelaysRequest"
     responses:
       "200":
         description: Updated Relay state and node list.
@@ -244,6 +246,8 @@ relays:
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
         }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
       "503":
         description: The Mobile Gateway is not configured on this deployment.
         content:

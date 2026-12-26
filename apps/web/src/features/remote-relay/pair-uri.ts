@@ -53,6 +53,7 @@ export interface ParsedPairUri {
   expiresAt?: string;
   lan: string[];
   tailscale: string[];
+  vpn: string[];
   relays: PairRelayEndpoint[];
 }
 
@@ -72,27 +73,67 @@ interface RawPairPayload {
   relay?: unknown;
   relays?: unknown;
   lan?: unknown;
+  vpn?: unknown;
 }
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._~-]+$/u;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const STRICT_IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/u;
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 const textEncoder = new TextEncoder();
+
+function extractRawAuthorityHost(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep <= 0) return null;
+  let rest = trimmed.slice(schemeSep + 3);
+  const endIdx = rest.search(/[/?#]/u);
+  if (endIdx !== -1) rest = rest.slice(0, endIdx);
+  const atIdx = rest.lastIndexOf("@");
+  if (atIdx !== -1) rest = rest.slice(atIdx + 1);
+  if (!rest) return null;
+  if (rest.startsWith("[")) {
+    const closeIdx = rest.indexOf("]");
+    return closeIdx > 0 ? rest.slice(0, closeIdx + 1) : null;
+  }
+  const colonIdx = rest.indexOf(":");
+  return colonIdx === -1 ? rest : rest.slice(0, colonIdx);
+}
 
 export function isTailscaleHostUrl(rawUrl: string): boolean {
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(rawUrl.trim());
   } catch {
     return false;
   }
-  const hostname = parsed.hostname.toLowerCase();
-  if (hostname.endsWith(".ts.net")) {
-    return true;
+  const rawHost = extractRawAuthorityHost(rawUrl);
+  if (!rawHost) return false;
+  const parsedHost = parsed.hostname.toLowerCase();
+
+  // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48.
+  if (parsedHost.startsWith("[") && parsedHost.endsWith("]")) {
+    const ipv6 = parsedHost.slice(1, -1);
+    return ipv6.startsWith("fd7a:115c:a1e0:");
   }
-  const parts = hostname.split(".");
+
+  // Strip at most one trailing DNS root dot before checking `.ts.net`.
+  const rawLower = rawHost.toLowerCase();
+  const hostname = rawLower.endsWith(".") ? rawLower.slice(0, -1) : rawLower;
+  if (!hostname) return false;
+
+  if (hostname.endsWith(".ts.net")) {
+    const prefix = hostname.slice(0, -".ts.net".length);
+    const labels = prefix.split(".");
+    if (labels.length < 2) return false;
+    return labels.every((label) => DNS_LABEL_RE.test(label));
+  }
+
+  // Strict RFC 6598 CGNAT IPv4 (100.64.0.0/10) without octal/leading-zero octets.
+  const parts = rawLower.split(".");
   if (parts.length !== 4) return false;
   const octets = parts.map((part) => {
-    if (!/^\d{1,3}$/u.test(part)) return -1;
+    if (!STRICT_IPV4_OCTET_RE.test(part)) return -1;
     const n = Number(part);
     return n >= 0 && n <= 255 ? n : -1;
   });
@@ -263,6 +304,7 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
 
   const lan: string[] = [];
   const tailscale: string[] = [];
+  const vpn: string[] = [];
   const seenDirect = new Set<string>();
   if (Array.isArray(payload.lan)) {
     for (const entry of payload.lan) {
@@ -274,6 +316,19 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
         tailscale.push(cleanUrl);
       } else {
         lan.push(cleanUrl);
+      }
+    }
+  }
+  if (Array.isArray(payload.vpn)) {
+    for (const entry of payload.vpn) {
+      if (typeof entry !== "string" || !entry.trim()) continue;
+      const cleanUrl = validateEndpointUrl(entry);
+      if (seenDirect.has(cleanUrl)) continue;
+      seenDirect.add(cleanUrl);
+      if (isTailscaleHostUrl(cleanUrl)) {
+        tailscale.push(cleanUrl);
+      } else {
+        vpn.push(cleanUrl);
       }
     }
   }
@@ -324,10 +379,15 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
     addRelay(payload.relay, "default", "Relay");
   }
 
-  if (relays.length === 0 && lan.length === 0 && tailscale.length === 0) {
+  if (
+    relays.length === 0 &&
+    lan.length === 0 &&
+    tailscale.length === 0 &&
+    vpn.length === 0
+  ) {
     throw new PairUriError(
       "NO_ENDPOINTS",
-      "Pairing URI contains no relay or LAN endpoints",
+      "Pairing URI contains no relay, LAN, or virtual LAN endpoints",
     );
   }
 
@@ -341,6 +401,7 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
     ...(expiresAt ? { expiresAt } : {}),
     lan,
     tailscale,
+    vpn,
     relays,
   };
 }
@@ -352,6 +413,7 @@ export function formatPairUri(
     invite: string;
     expiresAt?: string;
     lan?: readonly string[];
+    vpn?: readonly string[];
     relays?: readonly PairRelayEndpoint[];
   },
   scheme:
@@ -368,7 +430,8 @@ export function formatPairUri(
       : {}),
   }));
   const lan = (input.lan ?? []).map((url) => validateEndpointUrl(url));
-  if (relays.length === 0 && lan.length === 0) {
+  const vpn = (input.vpn ?? []).map((url) => validateEndpointUrl(url));
+  if (relays.length === 0 && lan.length === 0 && vpn.length === 0) {
     throw new PairUriError(
       "NO_ENDPOINTS",
       "Pairing payload requires at least one endpoint",
@@ -383,6 +446,7 @@ export function formatPairUri(
     ...(relays[0] ? { relay: relays[0].url } : {}),
     relays,
     lan,
+    ...(vpn.length > 0 ? { vpn } : {}),
   };
   const encoded = encodeBase64Url(textEncoder.encode(JSON.stringify(payload)));
   return `${scheme}://${PAIRING_HOST}?d=${encoded}`;

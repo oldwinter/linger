@@ -34,7 +34,9 @@ import {
   createAirgapGuardedFetches,
   createDesktopAirgapControllers,
   createWebSessionCookieReader,
+  resolveTeamHubLocalControlToken,
 } from "./airgap-bootstrap.js";
+import { syncManualVirtualNetHostsToTeamHub } from "./companion-vault-keys.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -1504,6 +1506,20 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,
+      syncManualVirtualNetHosts: (hosts, syncRequest) =>
+        syncManualVirtualNetHostsToTeamHub({
+          serverUrl: config.get().serverUrl,
+          readConfig: () => config.get(),
+          hosts,
+          ...(syncRequest?.mode ? { mode: syncRequest.mode } : {}),
+          ...(syncRequest?.hasPendingSync !== undefined
+            ? { hasPendingSync: syncRequest.hasPendingSync }
+            : {}),
+          resolveAuthToken: () =>
+            resolveTeamHubLocalControlToken(home, process.env),
+          resolveSessionCookie: webSessionCookie,
+          log,
+        }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
       ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),

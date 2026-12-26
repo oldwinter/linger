@@ -737,6 +737,25 @@ const desktopCompanionEndpointField = z
   .refine(isValidCompanionEndpointUrl)
   .optional();
 const desktopCompanionAutoSyncField = z.boolean().optional();
+const companionConfigStrict = z.object({
+  manualVirtualNetHosts: z
+    .array(z.string().trim().min(1).max(253))
+    .max(8)
+    .optional(),
+  manualVirtualNetHostsPendingSync: z.boolean().optional(),
+});
+const companionConfigTolerant = z
+  .object({
+    manualVirtualNetHosts: z
+      .array(z.string().trim().min(1).max(253))
+      .max(8)
+      .optional()
+      .catch(undefined),
+    manualVirtualNetHostsPendingSync: z.boolean().optional().catch(undefined),
+  })
+  .optional()
+  .catch(undefined);
+export type CompanionConfig = z.infer<typeof companionConfigStrict>;
 const desktopHideDockOnCloseField = z.boolean().default(false);
 
 const desktopConfigSharedStrictFields = {
@@ -811,6 +830,7 @@ export const strictDesktopConfig = z.object({
   shortcuts: desktopShortcutsStrictField,
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
+  companion: companionConfigStrict.optional(),
   developerMode: developerModeConfigSchema.optional(),
   assistantWorkspaces: assistantWorkspacesConfig.optional(),
   hideDockOnClose: desktopHideDockOnCloseField,
@@ -911,6 +931,9 @@ export const desktopConfig = z.object({
   // itself is owned separately so Companion stays conflict-free.
   companionEndpoint: desktopCompanionEndpointField.catch(undefined),
   companionAutoSync: desktopCompanionAutoSyncField.catch(undefined),
+  // Host-managed manual virtual LAN hosts (EasyTier/ZeroTier/WireGuard/etc.)
+  // synced to TeamHub mobilegateway for direct phone pairing.
+  companion: companionConfigTolerant,
   // LingerX Developer Mode preferences and opt-in loopback CDP port.
   developerMode: developerModeConfigSchema.optional().catch(undefined),
   // LingerX Assistant visible working folder root and per-assistant overrides.
