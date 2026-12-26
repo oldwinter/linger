@@ -189,6 +189,9 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
+	// hosts the cross-platform throttled CUA Watch PiP feed.
+	cuaPip *cuaPipController
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
 	humanTakeover      *uiruntime.HumanTakeoverController
@@ -220,6 +223,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
+	m.cuaPip = newCuaPipController(m)
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
 	htMonitor := options.HumanTakeoverMonitor
@@ -247,6 +251,9 @@ func New(options Options) (*Manager, error) {
 		}
 		if m.openKitchen != nil {
 			m.openKitchen.Close()
+		}
+		if m.cuaPip != nil {
+			m.cuaPip.Close()
 		}
 	}()
 	if options.CredentialVault != nil {
@@ -1527,6 +1534,9 @@ func (m *Manager) Close() error {
 	}
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
+	}
+	if m.cuaPip != nil {
+		m.cuaPip.Close()
 	}
 	m.closeSharedWindowShare()
 	closeMacQueryHelper()
