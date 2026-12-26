@@ -239,6 +239,25 @@ describe("AgentManager HTTP adapter", () => {
     expect(await invalid.text()).not.toContain("private text");
   });
 
+  it("authenticates the prompt optimize route before accepting any draft", async () => {
+    const { address } = await startServer(new RecordingApi());
+    const url = `${address.url}/internal/v1/prompt-optimize`;
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: "secret unsent draft",
+        local_only: false,
+      }),
+    };
+    const unauthorized = await fetch(url, init);
+    expect(unauthorized.status).toBe(401);
+    expect(await unauthorized.text()).not.toContain("secret unsent draft");
+    const invalid = await authorizedFetch(url, init);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).not.toContain("secret unsent draft");
+  });
+
   it("answers a model call as an object or as text", async () => {
     const modelCall: ModelCall = stubModelCall({
       call: vi.fn<ModelCall["call"]>(async () => ({

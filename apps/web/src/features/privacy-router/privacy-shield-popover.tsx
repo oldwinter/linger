@@ -19,6 +19,7 @@ import {
   isPrivacyModeAllowedByOrgFloor,
   type EffectivePrivacyPolicyLock,
 } from "@/features/enterprise/enterprise-discovery";
+import { privacyShieldIsolationMessages } from "@/features/local-jury/privacy-shield-isolation.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { cn } from "@/lib/cn";
@@ -328,6 +329,17 @@ export function PrivacyAirlockControls({
                   data-privacy-decision-reason="true"
                 >
                   {decision.reason}
+                </p>
+              ) : null}
+              {!decision.room_id?.trim() ||
+              decision.origin_verified !== true ? (
+                <p
+                  className="text-[11px] text-app-muted"
+                  data-privacy-decision-unverified-origin="true"
+                >
+                  {t(
+                    privacyShieldIsolationMessages.popoverUnverifiedOriginHint,
+                  )}
                 </p>
               ) : null}
               {onSubmitDecision ? (

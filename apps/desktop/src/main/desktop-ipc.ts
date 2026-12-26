@@ -6,6 +6,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Notification,
   safeStorage,
   shell,
   type IpcMainInvokeEvent,
@@ -64,6 +65,7 @@ import {
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
+import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -2063,6 +2065,32 @@ export class DesktopIpcModule implements Module {
         undefined,
         localServer,
       ),
+      registerRearviewIpcHandlers({
+        handleMainFrame,
+        rejectForbiddenKeys,
+        getRearviewDir: () =>
+          process.env.LINGER_REARVIEW_DIR?.trim() ||
+          path.join(app.getPath("userData"), "rearview"),
+        notifyMilestone: (milestone) => {
+          try {
+            if (
+              typeof Notification?.isSupported === "function" &&
+              Notification.isSupported()
+            ) {
+              const notification = new Notification({
+                title: "Rearview Trail Milestone",
+                body: `Your local execution trail reached ${milestone} entries. Freeze a public snapshot in Settings whenever you want to review it.`,
+                silent: true,
+              });
+              notification.show();
+            }
+          } catch {
+            // Graceful fallback when native notifications are unavailable.
+          }
+        },
+        openPath: (targetPath) => shell.openPath(targetPath),
+        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+      }),
     );
   }
 

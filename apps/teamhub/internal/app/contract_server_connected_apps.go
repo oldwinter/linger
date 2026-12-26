@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -197,8 +200,18 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 				status = http.StatusNotFound
 			case "connection_not_active", "app_not_connected", "provider_auth_failed", "tool_execution_failed":
 				status = http.StatusConflict
+			case "outbound_circuit_open":
+				status = http.StatusTooManyRequests
+				if strings.TrimSpace(message) == "" {
+					message = "Outbound requests to this connected app are temporarily paused by the circuit breaker"
+				}
+				c.Header("Retry-After", strconv.Itoa(retryAfterSecondsHeader(domainError.RetryAfter, true)))
+				c.Header("Cache-Control", "no-store")
 			case "provider_rate_limited":
 				status = http.StatusTooManyRequests
+				if domainError.RetryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfterSecondsHeader(domainError.RetryAfter, false)))
+				}
 			case "provider_unavailable":
 				status = http.StatusServiceUnavailable
 			default:
@@ -220,4 +233,18 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 // app call log.
 func connectorCallContext(c *gin.Context) context.Context {
 	return agentconnectedapps.WithOperationID(c.Request.Context(), c.GetHeader("X-TeamHub-Operation-Id"))
+}
+
+func retryAfterSecondsHeader(wait time.Duration, minimumOne bool) int {
+	if wait <= 0 {
+		if minimumOne {
+			return 1
+		}
+		return 0
+	}
+	maxWait := time.Duration(outboundguard.MaxAllowedCooldownSeconds) * time.Second
+	if wait > maxWait {
+		wait = maxWait
+	}
+	return max(1, int(math.Ceil(wait.Seconds())))
 }

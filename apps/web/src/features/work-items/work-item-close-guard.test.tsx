@@ -182,7 +182,7 @@ describe("Work Item peek close guard and hierarchy (#924)", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("link", { name: /Coordinate Wave 51/ }),
+      await screen.findByRole("link", { name: "Coordinate Wave 51" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Coordinate Wave 51",
@@ -296,7 +296,7 @@ describe("Work Item peek close guard and hierarchy (#924)", () => {
       </QueryClientProvider>,
     );
 
-    const card = await screen.findByRole("link", { name: /Solo active task/ });
+    const card = await screen.findByRole("link", { name: "Solo active task" });
     fireEvent.dragStart(card);
     const doneDropZone = await screen.findByRole("region", { name: "Done" });
     fireEvent.drop(doneDropZone);
@@ -332,7 +332,7 @@ describe("Work Item peek close guard and hierarchy (#924)", () => {
     const banner = await screen.findByTestId("close-guard-banner");
     expect(banner).toHaveTextContent("Pending decision (dec-solo-1)");
     expect(
-      screen.getByRole("link", { name: /Solo active task/ }),
+      screen.getByRole("link", { name: "Solo active task" }),
     ).toBeVisible();
 
     fireEvent.click(
@@ -444,7 +444,7 @@ describe("Work Item peek close guard and hierarchy (#924)", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("link", { name: /Peek Escape guard task/ }),
+      await screen.findByRole("link", { name: "Peek Escape guard task" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Peek Escape guard task",

@@ -401,6 +401,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     home,
     fetch: outboundFetch,
     daemonDirectory,
+    rearviewDirectory:
+      process.env.LINGER_REARVIEW_DIR?.trim() ||
+      path.join(userData, "rearview"),
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
     skipAutoResume: () => config.get().appMode === "gateway",

@@ -58,6 +58,7 @@ export interface GalleryLightboxProps {
   readonly activeIndex: number;
   readonly canAnnotate: boolean;
   readonly hasMore: boolean;
+  readonly isFetchNextPageError: boolean;
   readonly items: readonly TeamHubLibraryGalleryItem[];
   readonly onAnnotateSubmit: (
     item: TeamHubLibraryGalleryItem,
@@ -76,6 +77,7 @@ export function GalleryLightbox({
   activeIndex,
   canAnnotate,
   hasMore,
+  isFetchNextPageError,
   items,
   onAnnotateSubmit,
   onClose,
@@ -114,10 +116,15 @@ export function GalleryLightbox({
 
   // Automatically prefetch the next gallery page when nearing the end.
   useEffect(() => {
-    if (hasMore && items.length > 0 && activeIndex >= items.length - 3) {
+    if (
+      !isFetchNextPageError &&
+      hasMore &&
+      items.length > 0 &&
+      activeIndex >= items.length - 3
+    ) {
       onLoadMore();
     }
-  }, [activeIndex, hasMore, items.length, onLoadMore]);
+  }, [activeIndex, hasMore, isFetchNextPageError, items.length, onLoadMore]);
 
   const canGoPrev = activeIndex > 0;
   const canGoNext = activeIndex < items.length - 1;

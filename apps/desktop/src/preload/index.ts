@@ -49,6 +49,7 @@ import {
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
 import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
+import { REARVIEW_IPC } from "../shared/rearview-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -767,6 +768,16 @@ const api: LingerDesktopApi = {
   wrapped: {
     setWallpaper: (request) =>
       ipcRenderer.invoke(WRAPPED_IPC.setWallpaper, request),
+  },
+  rearview: {
+    status: () => ipcRenderer.invoke(REARVIEW_IPC.status),
+    entries: (request) => ipcRenderer.invoke(REARVIEW_IPC.entries, request),
+    entry: (request) => ipcRenderer.invoke(REARVIEW_IPC.entry, request),
+    stats: () => ipcRenderer.invoke(REARVIEW_IPC.stats),
+    freeze: (request) => ipcRenderer.invoke(REARVIEW_IPC.freeze, request),
+    ack: (request) => ipcRenderer.invoke(REARVIEW_IPC.ack, request),
+    openSnapshotsFolder: (request) =>
+      ipcRenderer.invoke(REARVIEW_IPC.openSnapshotsFolder, request),
   },
   developerMode: {
     getState: () => ipcRenderer.invoke(IPC.developerModeGetState),
