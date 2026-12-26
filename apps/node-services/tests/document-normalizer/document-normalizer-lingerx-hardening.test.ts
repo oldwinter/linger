@@ -261,7 +261,7 @@ describe("SVG unclosed forbidden blocks and scanner hardening", () => {
       '<script data-x="a>b"><text>HIDDEN_DOUBLE</text></script>',
       "<style data-x='a>b'><title>HIDDEN_SINGLE</title></style>",
       "<svg:script><text>HIDDEN_NS</text></svg:script>",
-      '<script>const marker = "<!--";</script>',
+      '<script><![CDATA[const marker = "<!--";]]></script>',
       "<text>SAFE_MIDDLE</text>",
       "<!-- <script> commented out -->",
       "<text>SAFE_END</text>",
@@ -302,6 +302,151 @@ describe("SVG unclosed forbidden blocks and scanner hardening", () => {
     expect(extractSvgTextBlocks(repeatedBody)).toEqual([]);
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it.each([
+    [
+      "XML comment containing </script> inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><!-- </script> --><text>LEAK_COMMENT</text></script></svg>',
+    ],
+    [
+      "XML comment containing </style> inside <style>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><style><!-- </style> --><text>LEAK_STYLE_COMMENT</text></style></svg>',
+    ],
+    [
+      "XML comment containing </metadata> inside <metadata>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><metadata><!-- </metadata> --><title>LEAK_META_COMMENT</title></metadata></svg>',
+    ],
+    [
+      "nested <script> inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><script></script><text>LEAK_NESTED</text></script></svg>',
+    ],
+    [
+      "nested <style> inside <style>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><style><style></style><text>LEAK_NESTED_STYLE</text></style></svg>',
+    ],
+    [
+      "nested <metadata> inside <metadata>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><metadata><metadata></metadata><desc>LEAK_NESTED_META</desc></metadata></svg>',
+    ],
+    [
+      "nested namespaced <svg:script> inside <svg:script>",
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg"><svg:script><svg:script></svg:script><text>LEAK_NESTED_NS</text></svg:script></svg>',
+    ],
+    [
+      "processing instruction containing </script> inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><?pi </script> ?><text>LEAK_PI</text></script></svg>',
+    ],
+    [
+      "CDATA section containing </script> inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><![CDATA[</script>]]><text>LEAK_CDATA</text></script></svg>',
+    ],
+    [
+      "non-ASCII XML namespace prefix on <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:\u00e9="http://www.w3.org/2000/svg"><\u00e9:script><text>LEAK_NS</text></\u00e9:script></svg>',
+    ],
+    [
+      "unterminated comment inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><!-- </script><text>LEAK_UNTERM_COMMENT</text></svg>',
+    ],
+    [
+      "unterminated PI inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><?pi </script><text>LEAK_UNTERM_PI</text></svg>',
+    ],
+    [
+      "unterminated CDATA inside <script>",
+      '<svg xmlns="http://www.w3.org/2000/svg"><script><![CDATA[</script><text>LEAK_UNTERM_CDATA</text></svg>',
+    ],
+  ])("blocks XML-aware forbidden element bypass: %s", (_label, svg) => {
+    expect(extractSvgTextBlocks(svg)).toEqual([]);
+  });
+
+  it("strips top-level DOCTYPE internal subsets and processing instructions without leaking hidden text", () => {
+    const doctypeSvg =
+      '<!DOCTYPE svg [<!ENTITY x "<text>LEAK_DTD</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>';
+    expect(extractSvgTextBlocks(doctypeSvg)).toEqual(["OK"]);
+
+    const doctypeWithCommentSvg =
+      '<!doctype svg [<!-- ]> --><!ENTITY x "<text>LEAK_DTD_2</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>';
+    expect(extractSvgTextBlocks(doctypeWithCommentSvg)).toEqual(["OK"]);
+
+    // Forbidden blocks nested inside <text> must also be stripped / fail closed.
+    expect(
+      extractSvgTextBlocks(
+        "<svg><text>BEFORE<script><!-- </script> -->HIDDEN</script>AFTER</text></svg>",
+      ),
+    ).toEqual(["BEFOREAFTER"]);
+    expect(
+      extractSvgTextBlocks("<svg><text>BEFORE<script>LEAKED</text></svg>"),
+    ).toEqual([]);
+
+    const piSvg =
+      '<?pi <text>LEAK_PI_TOP</text>?><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>';
+    expect(extractSvgTextBlocks(piSvg)).toEqual(["OK"]);
+
+    const xmlDeclSvg =
+      '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"><title>Title</title><text>Body</text></svg>';
+    expect(extractSvgTextBlocks(xmlDeclSvg)).toEqual(["Title", "Body"]);
+
+    // Unterminated DOCTYPE and PI fail closed.
+    expect(() =>
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x "a"><svg><text>LEAK</text></svg>',
+      ),
+    ).toThrow(DocumentNormalizationError);
+    expect(
+      extractSvgTextBlocks("<svg><?pi <text>LEAK_UNTERM_PI_TOP</text></svg>"),
+    ).toEqual([]);
+  });
+
+  it("completes 100 KB adversarial SVG ReDoS payloads in linear time", () => {
+    const payloads: Array<{
+      readonly label: string;
+      readonly input: string;
+      readonly expectInvalid?: boolean;
+    }> = [
+      {
+        label: "100k raw '<' inside <text>",
+        input: `<svg><text>${"<".repeat(100_000)}</text></svg>`,
+      },
+      {
+        label: "14,285 unclosed '<tspan ' inside <text>",
+        input: `<svg><text>${"<tspan ".repeat(14_285)}</text></svg>`,
+      },
+      {
+        label: "100k CDATA placeholder collision underscores",
+        input: `<svg><text>__LINGERX_SVG_CDATA_${"_".repeat(100_000)}</text></svg>`,
+      },
+      {
+        label: "16,666 unclosed '<text>' tags",
+        input: `<svg>${"<text>".repeat(16_666)}</svg>`,
+      },
+      {
+        label: "11,111 unclosed '<![CDATA[' sequences (no svg root)",
+        input: "<![CDATA[".repeat(11_111),
+        expectInvalid: true,
+      },
+      {
+        label: "11,111 unclosed '<![CDATA[' sequences inside <svg>",
+        input: `<svg>${"<![CDATA[".repeat(11_111)}</svg>`,
+      },
+    ];
+
+    for (const payload of payloads) {
+      const start = performance.now();
+      if (payload.expectInvalid) {
+        expect(() => extractSvgTextBlocks(payload.input)).toThrow(
+          DocumentNormalizationError,
+        );
+      } else {
+        const blocks = extractSvgTextBlocks(payload.input);
+        expect(Array.isArray(blocks)).toBe(true);
+      }
+      const elapsedMs = performance.now() - start;
+      expect(elapsedMs, `${payload.label} took ${elapsedMs}ms`).toBeLessThan(
+        500,
+      );
+    }
   });
 });
 
