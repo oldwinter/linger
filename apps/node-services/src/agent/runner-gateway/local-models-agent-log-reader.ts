@@ -38,6 +38,7 @@ interface CachedAgentRequestLog {
 export interface ReadAgentModelRequestsOptions {
   readonly maxConcurrency?: number;
   readonly maxCacheEntries?: number;
+  readonly signal?: AbortSignal;
 }
 
 const agentRequestLogCache = new Map<string, CachedAgentRequestLog>();
@@ -225,17 +226,24 @@ function extractRoomIdFromLogEntry(
 async function readFileTailUtf8(
   filePath: string,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   let handle;
   try {
     const preInfo = await lstat(filePath);
-    if (preInfo.isSymbolicLink() || !preInfo.isFile() || preInfo.size <= 0) {
+    if (
+      signal?.aborted ||
+      preInfo.isSymbolicLink() ||
+      !preInfo.isFile() ||
+      preInfo.size <= 0
+    ) {
       return null;
     }
     const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
     handle = await open(filePath, openFlags);
+    if (signal?.aborted) return null;
     const info = await handle.stat();
-    if (!info.isFile() || info.size <= 0) return null;
+    if (signal?.aborted || !info.isFile() || info.size <= 0) return null;
     const length = Math.min(info.size, maxBytes);
     const start = Math.max(0, info.size - length);
     const buffer = Buffer.allocUnsafe(length);
@@ -259,6 +267,8 @@ export async function readAllAgentModelRequests(
   allowedAgentIds: readonly string[] | undefined,
   options: ReadAgentModelRequestsOptions = {},
 ): Promise<ParsedAgentModelRequest[]> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   if (!logDirectory || !logDirectory.trim()) return [];
   const scopedIds = sanitizeAllowedAgentIds(allowedAgentIds);
   if (scopedIds.length === 0) return [];
@@ -282,13 +292,14 @@ export async function readAllAgentModelRequests(
   let cursor = 0;
 
   const worker = async (): Promise<void> => {
-    while (cursor < scopedIds.length) {
+    while (cursor < scopedIds.length && !signal?.aborted) {
       const index = cursor;
       cursor += 1;
       const agentId = scopedIds[index]!;
       const filePath = join(root, agentId, "events.ndjson");
       try {
         const info = await lstat(filePath);
+        if (signal?.aborted) return;
         if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
           perAgent[index] = [];
           continue;
@@ -307,7 +318,9 @@ export async function readAllAgentModelRequests(
         const tail = await readFileTailUtf8(
           filePath,
           AGENT_REQUESTS_TAIL_BYTES,
+          signal,
         );
+        if (signal?.aborted) return;
         const rows = tail ? parseAgentModelRequests(tail, agentId) : [];
         agentRequestLogCache.delete(filePath);
         while (agentRequestLogCache.size >= maxCacheEntries) {
@@ -328,5 +341,6 @@ export async function readAllAgentModelRequests(
   };
 
   await Promise.all(Array.from({ length: maxConcurrency }, () => worker()));
+  signal?.throwIfAborted();
   return perAgent.flat();
 }
