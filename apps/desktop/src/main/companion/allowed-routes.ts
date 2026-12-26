@@ -170,10 +170,11 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["PATCH", "/v0/work-items/:/comments/:"],
   ["DELETE", "/v0/work-items/:/comments/:"],
   ["GET", "/v0/work-items/:/timeline"],
-  // Native Markdown editing, Feishu Mail setup check, and meeting hiding.
+  // Native Markdown editing, Feishu Mail setup check, and meeting actions.
   ["PUT", "/v0/documents/:/markdown"],
   ["GET", "/v0/external-apps/feishu-mail/setup"],
   ["DELETE", "/v0/tenants/:/me/meetings/:"],
+  ["POST", "/v0/tenants/:/me/meetings/:/summary/regenerate"],
   ["GET", "/v0/tenants/:/inbox/needs-you"],
   ["POST", "/v0/tenants/:/inbox/needs-you/snooze"],
   ["POST", "/v0/tenants/:/inbox/needs-you/unsnooze"],

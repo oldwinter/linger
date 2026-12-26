@@ -146,6 +146,7 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly sessionRepairerDeps?: SessionRepairerDeps;
   readonly ptyUsageDeps?: PtyUsageDeps;
   readonly imageStoreDir?: string;
+  readonly daemonStateDirectory?: string;
   readonly uxStateDir?: string;
   readonly uxHomeDir?: string;
   readonly uxAgyHomeDir?: string;
@@ -1402,7 +1403,17 @@ export class HerdrCoreLocalBridge {
         );
         return;
       }
-      const imagesDir = resolveHerdrCoreImagesDir(this.#options.imageStoreDir);
+      // Match the daemon's withLoginShell precedence. An explicitly empty
+      // XDG_STATE_HOME selects the daemon store even if the shell sets it.
+      const env = this.#options.detectorDeps?.env ?? process.env;
+      const imagesDir = resolveHerdrCoreImagesDir(
+        this.#options.imageStoreDir,
+        {
+          XDG_STATE_HOME:
+            env.XDG_STATE_HOME ?? this.#resolvedLoginShellEnv?.XDG_STATE_HOME,
+        },
+        this.#options.daemonStateDirectory,
+      );
       const imageResult = await readLocalImageStoreFile(decodedName, imagesDir);
       if (!imageResult.ok) {
         writeError(

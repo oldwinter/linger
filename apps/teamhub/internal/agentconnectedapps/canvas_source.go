@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -100,12 +101,15 @@ func (s *Service) SaveMailCanvasDraft(ctx context.Context, token, connectionID, 
 	// Verify connection grant, write policy (rejecting always_ask), and
 	// external non-Owner attribution BEFORE acquiring the draft lease or
 	// invalidating an existing Outlook canvas binding.
-	authorizedTarget, authErr := s.MailCanvasTargetOf(ctx, token, connectionID)
+	authorizedTarget, tenantID, authErr := s.mailCanvasTargetWithTenant(ctx, token, connectionID)
 	if authErr != nil {
 		return composio.GmailDraft{}, authErr
 	}
 	if target != "" && authorizedTarget != target {
 		return composio.GmailDraft{}, ErrInvalid
+	}
+	if err := s.checkMailCanvasOutboundOpen(tenantID, authorizedTarget); err != nil {
+		return composio.GmailDraft{}, err
 	}
 	// Saves of one connection run one at a time, so the binding always names
 	// what the mailbox holds. The lease holds no database connection while
@@ -123,16 +127,22 @@ func (s *Service) SaveMailCanvasDraft(ctx context.Context, token, connectionID, 
 	var draft composio.GmailDraft
 	var err error
 	if target == MailCanvasOutlook {
-		// Invalidate the old binding before a multi-request replacement, so a
-		// partial attachment upload cannot be sent through an earlier confirmation.
-		if draftID != "" {
-			err = store.New(s.pool).UpsertGmailCanvasDraft(ctx, store.UpsertGmailCanvasDraftParams{ConnectionID: connectionID, DraftID: draftID, DocumentID: built.DocumentID, SourceDigest: digestOf(holder)})
-			if err != nil {
-				cancel()
-				return composio.GmailDraft{}, err
-			}
-		}
-		draft, err = s.saveOutlookDraft(upload, token, connectionID, draftID, built.Outlook)
+		draft, err = s.replaceOutlookCanvasDraft(
+			upload,
+			tenantID,
+			draftID,
+			func() error {
+				return store.New(s.pool).UpsertGmailCanvasDraft(ctx, store.UpsertGmailCanvasDraftParams{
+					ConnectionID: connectionID,
+					DraftID:      draftID,
+					DocumentID:   built.DocumentID,
+					SourceDigest: digestOf(holder),
+				})
+			},
+			func(callCtx context.Context) (composio.GmailDraft, error) {
+				return s.saveOutlookDraft(callCtx, token, connectionID, draftID, built.Outlook)
+			},
+		)
 	} else if target == MailCanvasFeishu {
 		raw, decodeErr := base64.URLEncoding.DecodeString(built.Raw)
 		if decodeErr != nil {
@@ -167,6 +177,39 @@ func (s *Service) SaveMailCanvasDraft(ctx context.Context, token, connectionID, 
 		return composio.GmailDraft{}, uncertainExecutionError(err)
 	}
 	return draft, nil
+}
+
+func (s *Service) checkMailCanvasOutboundOpen(tenantID, target string) error {
+	if s == nil || s.outboundGuard == nil {
+		return nil
+	}
+	guardTarget := outboundguard.ConnectorTarget(target, outboundguard.OperationWrite)
+	if guardTarget == "" {
+		return nil
+	}
+	if check := s.outboundGuard.Peek(tenantID, guardTarget); !check.Allowed {
+		return outboundCircuitOpenError(check)
+	}
+	return nil
+}
+
+// replaceOutlookCanvasDraft guards Outlook's multi-request replacement so an
+// open circuit fast-fails BEFORE invalidating the existing canvas binding.
+func (s *Service) replaceOutlookCanvasDraft(
+	ctx context.Context,
+	tenantID, draftID string,
+	invalidateBinding func() error,
+	save func(context.Context) (composio.GmailDraft, error),
+) (composio.GmailDraft, error) {
+	if err := s.checkMailCanvasOutboundOpen(tenantID, MailCanvasOutlook); err != nil {
+		return composio.GmailDraft{}, err
+	}
+	if draftID != "" && invalidateBinding != nil {
+		if err := invalidateBinding(); err != nil {
+			return composio.GmailDraft{}, err
+		}
+	}
+	return save(ctx)
 }
 
 // canvasSend is the canvas a confirmed mail draft send was bound to; both

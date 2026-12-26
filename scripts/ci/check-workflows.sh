@@ -151,6 +151,7 @@ for wf in \
   .github/workflows/p0-agent-runtime-gate.yml \
   .github/workflows/computer-go-race-stress.yml \
   .github/workflows/mobile-ci.yml \
+  .github/workflows/mobile-ios-lighthouse.yml \
   .github/workflows/web-installer.yml \
   .github/workflows/evolution-ratchet.yml; do
   if [[ -f "$wf" ]]; then

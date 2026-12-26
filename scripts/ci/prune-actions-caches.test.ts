@@ -765,6 +765,7 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
       "golangci-lint-Linux-",
       "web-eslint-Linux-",
       "web-tsbuildinfo-Linux-",
+      "formal-tlc-Linux-",
       "desktop-gobuild-darwin-arm64-",
       "desktop-gobuild-linux-x64-",
       "desktop-gobuild-win32-x64-",

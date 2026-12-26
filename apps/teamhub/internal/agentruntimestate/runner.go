@@ -57,7 +57,7 @@ func (s *Service) ConnectLocalComputer(ctx context.Context, input ConnectLocalCo
 	if err != nil {
 		return ConnectLocalComputerResult{}, err
 	}
-	diagnostics, err := canonicalJSONArray(input.RuntimeDiagnostics)
+	diagnostics, err := NormalizeRuntimeDiagnosticsCommands(input.RuntimeDiagnostics)
 	if err != nil {
 		return ConnectLocalComputerResult{}, err
 	}
@@ -146,7 +146,7 @@ func (s *Service) TouchLocalComputer(ctx context.Context, input TouchLocalComput
 		}
 	}
 	if len(input.RuntimeDiagnostics) > 0 {
-		if diagnostics, err = canonicalJSONArray(input.RuntimeDiagnostics); err != nil {
+		if diagnostics, err = NormalizeRuntimeDiagnosticsCommands(input.RuntimeDiagnostics); err != nil {
 			return LocalComputer{}, err
 		}
 	}

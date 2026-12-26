@@ -152,7 +152,9 @@ export class RunnerLocalModelsStaticMetrics<
     const allAgentReqs = await readAllAgentModelRequests(
       this.deps.logDirectory,
       command.allowedAgentIds,
+      { signal: command.signal },
     );
+    command.signal?.throwIfAborted();
     const confirmedKeysByModel = collectConfirmedKeysByModel(
       allAgentReqs,
       knownModelsFromConnection(connection),
@@ -196,7 +198,9 @@ export class RunnerLocalModelsStaticMetrics<
     const allAgentReqs = await readAllAgentModelRequests(
       this.deps.logDirectory,
       allowedAgentIds,
+      { signal: command.signal },
     );
+    command.signal?.throwIfAborted();
 
     let rawModels: readonly LocalModelStaticMetricsRaw[] = [];
     if (
@@ -238,8 +242,15 @@ export class RunnerLocalModelsStaticMetrics<
     }
 
     const engineIndex = buildEngineRowIndex(rawModels);
+    // The Daemon retains only a recent suffix. Pair its newest rows first
+    // across all allowed Agents before narrowing to the requested message.
     const candidates = allAgentReqs
       .filter((row) => isLocalLibraryModelRef(row.modelRaw, rawModels))
+      .sort(
+        (a, b) =>
+          b.timestampMs - a.timestampMs ||
+          (b.sequence ?? 0) - (a.sequence ?? 0),
+      )
       .map((row) => buildRequestMatchCandidate(row, rawModels, engineIndex));
 
     const matched = matchMessageToRequest(candidates, {
@@ -264,6 +275,7 @@ export class RunnerLocalModelsStaticMetrics<
     confirmedKeysByModel: Readonly<Record<string, readonly string[]>>,
     signal?: AbortSignal,
   ): Promise<LocalModelsStaticMetricsSnapshot> {
+    signal?.throwIfAborted();
     const commandId = this.deps.createId();
     const expiresAt = new Date(
       Date.now() + STATIC_METRICS_COMMAND_TIMEOUT_MS,

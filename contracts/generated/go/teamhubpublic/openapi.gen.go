@@ -5225,6 +5225,27 @@ func (e GenerationLanguageRequestLanguage) Valid() bool {
 	}
 }
 
+// Defines values for GoalStateStatus.
+const (
+	GoalStateStatusActive    GoalStateStatus = "active"
+	GoalStateStatusCancelled GoalStateStatus = "cancelled"
+	GoalStateStatusCompleted GoalStateStatus = "completed"
+)
+
+// Valid indicates whether the value is a known member of the GoalStateStatus enum.
+func (e GoalStateStatus) Valid() bool {
+	switch e {
+	case GoalStateStatusActive:
+		return true
+	case GoalStateStatusCancelled:
+		return true
+	case GoalStateStatusCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleAuthMode.
 const (
 	GoogleAuthModeComposio    GoogleAuthMode = "composio"
@@ -10859,6 +10880,27 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryStatus.
+const (
+	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
+	MeetingSummaryStatusReady       MeetingSummaryStatus = "ready"
+	MeetingSummaryStatusUnavailable MeetingSummaryStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryStatus enum.
+func (e MeetingSummaryStatus) Valid() bool {
+	switch e {
+	case MeetingSummaryStatusPending:
+		return true
+	case MeetingSummaryStatusReady:
+		return true
+	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MemoryEntryKind.
 const (
 	MemoryEntryKindDaily   MemoryEntryKind = "daily"
@@ -11417,6 +11459,249 @@ func (e NotionResourceKind) Valid() bool {
 	case NotionResourceKindNotionDatabase:
 		return true
 	case NotionResourceKindNotionPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasEnd.
+const (
+	ObsidianJsonCanvasEndArrow ObsidianJsonCanvasEnd = "arrow"
+	ObsidianJsonCanvasEndNone  ObsidianJsonCanvasEnd = "none"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasEnd enum.
+func (e ObsidianJsonCanvasEnd) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasEndArrow:
+		return true
+	case ObsidianJsonCanvasEndNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasNodeType.
+const (
+	ObsidianJsonCanvasNodeTypeGroup ObsidianJsonCanvasNodeType = "group"
+	ObsidianJsonCanvasNodeTypeText  ObsidianJsonCanvasNodeType = "text"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasNodeType enum.
+func (e ObsidianJsonCanvasNodeType) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasNodeTypeGroup:
+		return true
+	case ObsidianJsonCanvasNodeTypeText:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasSide.
+const (
+	ObsidianJsonCanvasSideBottom ObsidianJsonCanvasSide = "bottom"
+	ObsidianJsonCanvasSideLeft   ObsidianJsonCanvasSide = "left"
+	ObsidianJsonCanvasSideRight  ObsidianJsonCanvasSide = "right"
+	ObsidianJsonCanvasSideTop    ObsidianJsonCanvasSide = "top"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasSide enum.
+func (e ObsidianJsonCanvasSide) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasSideBottom:
+		return true
+	case ObsidianJsonCanvasSideLeft:
+		return true
+	case ObsidianJsonCanvasSideRight:
+		return true
+	case ObsidianJsonCanvasSideTop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasConflictReasonKind.
+const (
+	OpsCanvasConflictReasonBranchOverlap    OpsCanvasConflictReasonKind = "branch_overlap"
+	OpsCanvasConflictReasonResourceLock     OpsCanvasConflictReasonKind = "resource_lock"
+	OpsCanvasConflictReasonWorkspaceOverlap OpsCanvasConflictReasonKind = "workspace_overlap"
+	OpsCanvasConflictReasonWorktreeOverlap  OpsCanvasConflictReasonKind = "worktree_overlap"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasConflictReasonKind enum.
+func (e OpsCanvasConflictReasonKind) Valid() bool {
+	switch e {
+	case OpsCanvasConflictReasonBranchOverlap:
+		return true
+	case OpsCanvasConflictReasonResourceLock:
+		return true
+	case OpsCanvasConflictReasonWorkspaceOverlap:
+		return true
+	case OpsCanvasConflictReasonWorktreeOverlap:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasConflictSeverity.
+const (
+	OpsCanvasConflictSeverityCritical OpsCanvasConflictSeverity = "critical"
+	OpsCanvasConflictSeverityWarning  OpsCanvasConflictSeverity = "warning"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasConflictSeverity enum.
+func (e OpsCanvasConflictSeverity) Valid() bool {
+	switch e {
+	case OpsCanvasConflictSeverityCritical:
+		return true
+	case OpsCanvasConflictSeverityWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasEdgeKind.
+const (
+	OpsCanvasEdgeKindApprovalFor OpsCanvasEdgeKind = "approval_for"
+	OpsCanvasEdgeKindAssignedTo  OpsCanvasEdgeKind = "assigned_to"
+	OpsCanvasEdgeKindBlocks      OpsCanvasEdgeKind = "blocks"
+	OpsCanvasEdgeKindConflict    OpsCanvasEdgeKind = "conflict"
+	OpsCanvasEdgeKindContains    OpsCanvasEdgeKind = "contains"
+	OpsCanvasEdgeKindQueuedAfter OpsCanvasEdgeKind = "queued_after"
+	OpsCanvasEdgeKindSideChatOf  OpsCanvasEdgeKind = "side_chat_of"
+	OpsCanvasEdgeKindTriggers    OpsCanvasEdgeKind = "triggers"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasEdgeKind enum.
+func (e OpsCanvasEdgeKind) Valid() bool {
+	switch e {
+	case OpsCanvasEdgeKindApprovalFor:
+		return true
+	case OpsCanvasEdgeKindAssignedTo:
+		return true
+	case OpsCanvasEdgeKindBlocks:
+		return true
+	case OpsCanvasEdgeKindConflict:
+		return true
+	case OpsCanvasEdgeKindContains:
+		return true
+	case OpsCanvasEdgeKindQueuedAfter:
+		return true
+	case OpsCanvasEdgeKindSideChatOf:
+		return true
+	case OpsCanvasEdgeKindTriggers:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasNodeKind.
+const (
+	OpsCanvasNodeKindAgent      OpsCanvasNodeKind = "agent"
+	OpsCanvasNodeKindApproval   OpsCanvasNodeKind = "approval"
+	OpsCanvasNodeKindAutomation OpsCanvasNodeKind = "automation"
+	OpsCanvasNodeKindRoom       OpsCanvasNodeKind = "room"
+	OpsCanvasNodeKindSideChat   OpsCanvasNodeKind = "side_chat"
+	OpsCanvasNodeKindTask       OpsCanvasNodeKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasNodeKind enum.
+func (e OpsCanvasNodeKind) Valid() bool {
+	switch e {
+	case OpsCanvasNodeKindAgent:
+		return true
+	case OpsCanvasNodeKindApproval:
+		return true
+	case OpsCanvasNodeKindAutomation:
+		return true
+	case OpsCanvasNodeKindRoom:
+		return true
+	case OpsCanvasNodeKindSideChat:
+		return true
+	case OpsCanvasNodeKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasNodeStatus.
+const (
+	OpsCanvasNodeStatusDone     OpsCanvasNodeStatus = "done"
+	OpsCanvasNodeStatusError    OpsCanvasNodeStatus = "error"
+	OpsCanvasNodeStatusNeedsYou OpsCanvasNodeStatus = "needs_you"
+	OpsCanvasNodeStatusWaiting  OpsCanvasNodeStatus = "waiting"
+	OpsCanvasNodeStatusWorking  OpsCanvasNodeStatus = "working"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasNodeStatus enum.
+func (e OpsCanvasNodeStatus) Valid() bool {
+	switch e {
+	case OpsCanvasNodeStatusDone:
+		return true
+	case OpsCanvasNodeStatusError:
+		return true
+	case OpsCanvasNodeStatusNeedsYou:
+		return true
+	case OpsCanvasNodeStatusWaiting:
+		return true
+	case OpsCanvasNodeStatusWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasQueueRuleStatus.
+const (
+	OpsCanvasQueueRuleStatusCancelled  OpsCanvasQueueRuleStatus = "cancelled"
+	OpsCanvasQueueRuleStatusDispatched OpsCanvasQueueRuleStatus = "dispatched"
+	OpsCanvasQueueRuleStatusQueued     OpsCanvasQueueRuleStatus = "queued"
+	OpsCanvasQueueRuleStatusReady      OpsCanvasQueueRuleStatus = "ready"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasQueueRuleStatus enum.
+func (e OpsCanvasQueueRuleStatus) Valid() bool {
+	switch e {
+	case OpsCanvasQueueRuleStatusCancelled:
+		return true
+	case OpsCanvasQueueRuleStatusDispatched:
+		return true
+	case OpsCanvasQueueRuleStatusQueued:
+		return true
+	case OpsCanvasQueueRuleStatusReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasViewMode.
+const (
+	OpsCanvasViewModeCompact  OpsCanvasViewMode = "compact"
+	OpsCanvasViewModeFocus    OpsCanvasViewMode = "focus"
+	OpsCanvasViewModeLanes    OpsCanvasViewMode = "lanes"
+	OpsCanvasViewModeTopology OpsCanvasViewMode = "topology"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasViewMode enum.
+func (e OpsCanvasViewMode) Valid() bool {
+	switch e {
+	case OpsCanvasViewModeCompact:
+		return true
+	case OpsCanvasViewModeFocus:
+		return true
+	case OpsCanvasViewModeLanes:
+		return true
+	case OpsCanvasViewModeTopology:
 		return true
 	default:
 		return false
@@ -12482,6 +12767,24 @@ func (e ProactiveRuleStatus) Valid() bool {
 	case ProactiveRuleStatusActive:
 		return true
 	case ProactiveRuleStatusShadow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PromptOptimizeMode.
+const (
+	PromptOptimizeModeChat  PromptOptimizeMode = "chat"
+	PromptOptimizeModeHerdr PromptOptimizeMode = "herdr"
+)
+
+// Valid indicates whether the value is a known member of the PromptOptimizeMode enum.
+func (e PromptOptimizeMode) Valid() bool {
+	switch e {
+	case PromptOptimizeModeChat:
+		return true
+	case PromptOptimizeModeHerdr:
 		return true
 	default:
 		return false
@@ -17690,6 +17993,57 @@ func (e WrappedArchetypeId) Valid() bool {
 	}
 }
 
+// Defines values for WrappedDeviceKind.
+const (
+	WrappedDeviceKindDesktop WrappedDeviceKind = "desktop"
+	WrappedDeviceKindLaptop  WrappedDeviceKind = "laptop"
+	WrappedDeviceKindMobile  WrappedDeviceKind = "mobile"
+	WrappedDeviceKindServer  WrappedDeviceKind = "server"
+)
+
+// Valid indicates whether the value is a known member of the WrappedDeviceKind enum.
+func (e WrappedDeviceKind) Valid() bool {
+	switch e {
+	case WrappedDeviceKindDesktop:
+		return true
+	case WrappedDeviceKindLaptop:
+		return true
+	case WrappedDeviceKindMobile:
+		return true
+	case WrappedDeviceKindServer:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WrappedModelFamily.
+const (
+	WrappedModelFamilyClaude WrappedModelFamily = "claude"
+	WrappedModelFamilyGemini WrappedModelFamily = "gemini"
+	WrappedModelFamilyLocal  WrappedModelFamily = "local"
+	WrappedModelFamilyOpenai WrappedModelFamily = "openai"
+	WrappedModelFamilyOther  WrappedModelFamily = "other"
+)
+
+// Valid indicates whether the value is a known member of the WrappedModelFamily enum.
+func (e WrappedModelFamily) Valid() bool {
+	switch e {
+	case WrappedModelFamilyClaude:
+		return true
+	case WrappedModelFamilyGemini:
+		return true
+	case WrappedModelFamilyLocal:
+		return true
+	case WrappedModelFamilyOpenai:
+		return true
+	case WrappedModelFamilyOther:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WrappedPaletteId.
 const (
 	WrappedPaletteCobalt  WrappedPaletteId = "cobalt"
@@ -19568,10 +19922,13 @@ type AgentRuntimePresentationOutputCreatedEventSurface string
 // AgentRuntimeStoppedStatusChangedEvent defines model for AgentRuntimeStoppedStatusChangedEvent.
 type AgentRuntimeStoppedStatusChangedEvent struct {
 	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. waiting_background_timeout means the Run remained in waiting_background with no substantive progress beyond its configured idle timeout and was terminated to unblock subsequent queued work. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
-	Failure *AgentRuntimeExecutionFailure                `json:"failure,omitempty"`
-	Outcome AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
-	Status  string                                       `json:"status"`
-	Type    string                                       `json:"type"`
+	Failure *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState                                   `json:"goal_state,omitempty"`
+	Outcome   AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
+	Status    string                                       `json:"status"`
+	Type      string                                       `json:"type"`
 
 	// UnconfirmedInputIds Follow-up inputs whose application to this Run could not be confirmed. Does not change the Run outcome.
 	UnconfirmedInputIds *[]string `json:"unconfirmed_input_ids,omitempty"`
@@ -19657,6 +20014,9 @@ type AgentRuntimeUsageUpdatedEvent struct {
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -21168,14 +21528,16 @@ type CompanionRecoveryPhraseResponse struct {
 
 // CompanionRelayStatusResponse defines model for CompanionRelayStatusResponse.
 type CompanionRelayStatusResponse struct {
-	AirGapped          bool     `json:"air_gapped"`
-	Connected          bool     `json:"connected"`
-	Enabled            bool     `json:"enabled"`
-	LanAddresses       []string `json:"lan_addresses"`
-	RelayUrl           string   `json:"relay_url"`
-	SpkiPins           []string `json:"spki_pins"`
-	StaticPublicKey    string   `json:"static_public_key"`
-	TailscaleAddresses []string `json:"tailscale_addresses"`
+	AirGapped             bool      `json:"air_gapped"`
+	Connected             bool      `json:"connected"`
+	Enabled               bool      `json:"enabled"`
+	LanAddresses          []string  `json:"lan_addresses"`
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+	RelayUrl              string    `json:"relay_url"`
+	SpkiPins              []string  `json:"spki_pins"`
+	StaticPublicKey       string    `json:"static_public_key"`
+	TailscaleAddresses    []string  `json:"tailscale_addresses"`
+	VpnAddresses          *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // CompanionRollbackResponse defines model for CompanionRollbackResponse.
@@ -21649,6 +22011,14 @@ type CreateMobileRelayNodeRequest struct {
 
 	// Url ws or wss origin of a Relay node, such as ws://203.0.113.7:7787. Plain ws is allowed: the session through it is end-to-end encrypted.
 	Url string `json:"url"`
+}
+
+// CreateOpsCanvasQueueAfterRequest defines model for CreateOpsCanvasQueueAfterRequest.
+type CreateOpsCanvasQueueAfterRequest struct {
+	Note          *string `json:"note,omitempty"`
+	OperationId   string  `json:"operationId"`
+	QueuedNodeId  string  `json:"queuedNodeId"`
+	WaitForNodeId string  `json:"waitForNodeId"`
 }
 
 // CreatePersonalGoalRequest defines model for CreatePersonalGoalRequest.
@@ -24755,6 +25125,21 @@ type GitHubRepositoryPage struct {
 	Repositories []GitHubRepository `json:"repositories"`
 }
 
+// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+type GoalState struct {
+	Objective *string `json:"objective,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt *Timestamp      `json:"started_at,omitempty"`
+	Status    GoalStateStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// GoalStateStatus defines model for GoalStateStatus.
+type GoalStateStatus string
+
 // GoogleAuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
 type GoogleAuthMode string
 
@@ -26772,10 +27157,23 @@ type LibraryGalleryOriginFilter string
 
 // LibraryGalleryPage defines model for LibraryGalleryPage.
 type LibraryGalleryPage struct {
-	Items      []LibraryGalleryItem        `json:"items"`
-	Page       PageMeta                    `json:"page"`
-	Rooms      []LibraryGalleryRoomSummary `json:"rooms"`
-	TotalCount int                         `json:"total_count"`
+	HiddenCount *int                        `json:"hidden_count,omitempty"`
+	Items       []LibraryGalleryItem        `json:"items"`
+	Page        PageMeta                    `json:"page"`
+	Rooms       []LibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                         `json:"total_count"`
+}
+
+// LibraryGalleryRestoreAllResult defines model for LibraryGalleryRestoreAllResult.
+type LibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// LibraryGalleryRestoreResult defines model for LibraryGalleryRestoreResult.
+type LibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
 }
 
 // LibraryGalleryRoomSummary defines model for LibraryGalleryRoomSummary.
@@ -27767,6 +28165,9 @@ type LocalComputerPage struct {
 type LocalComputerRuntime struct {
 	// AccountEmail Optional non-secret active login email observed for this Runtime on the Computer.
 	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AvailableCommands Optional slash commands advertised by an ACP Runtime (such as Antigravity) via available_commands_update. Omitted when none were reported.
+	AvailableCommands *[]RuntimeCommand `json:"available_commands,omitempty"`
 
 	// AvailableVersion Newer pinned version available for one-click update on this Computer when strictly higher than the active version.
 	AvailableVersion *string                          `json:"available_version,omitempty"`
@@ -30622,6 +31023,8 @@ type MarkPersonalMomentsSeenResponse struct {
 
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
+	// CanRegenerate True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary.
+	CanRegenerate       *bool     `json:"can_regenerate,omitempty"`
 	CaptureId           string    `json:"capture_id"`
 	RecordingDocumentId string    `json:"recording_document_id"`
 	RecordingFilename   string    `json:"recording_filename"`
@@ -30629,8 +31032,9 @@ type MeetingFiles struct {
 	StartedAt           time.Time `json:"started_at"`
 
 	// SummaryPath Reader-facing Markdown path under timeline/meetings in the personal memory tree.
-	SummaryPath  *string `json:"summary_path,omitempty"`
-	SummaryReady bool    `json:"summary_ready"`
+	SummaryPath   *string               `json:"summary_path,omitempty"`
+	SummaryReady  bool                  `json:"summary_ready"`
+	SummaryStatus *MeetingSummaryStatus `json:"summary_status,omitempty"`
 
 	// Title Generated meeting title from ready quick notes when available.
 	Title                *string `json:"title,omitempty"`
@@ -30647,6 +31051,15 @@ type MeetingNotesSegment struct {
 	Content string `json:"content"`
 	Type    string `json:"type"`
 }
+
+// MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
+type MeetingSummaryRegenerateResult struct {
+	CaptureId     string               `json:"capture_id"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+}
+
+// MeetingSummaryStatus defines model for MeetingSummaryStatus.
+type MeetingSummaryStatus string
 
 // MemberAddedNotice The Message author added this Human or Agent to the Room.
 type MemberAddedNotice struct {
@@ -30693,6 +31106,9 @@ type Message struct {
 	// Attachments Ordered exact immutable Document Versions attached to this Message.
 	Attachments []MessageAttachment `json:"attachments"`
 	Author      ActorRef            `json:"author"`
+
+	// CancelGoal Present and true when a Human steer Message explicitly requests soft-cancelling an active Goal Run so the Agent wraps up gracefully and transitions goal_state to cancelled.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
 
 	// Card A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; all AnotherMe setup kinds use profile_setup.
 	Card *DecisionRequestedMessageCard `json:"card,omitempty"`
@@ -30747,8 +31163,11 @@ type Message struct {
 	RoomSeq *int64 `json:"room_seq,omitempty"`
 
 	// RoutineName Human-only display label for an Agent Message produced by a fired Room Routine. Omitted when provenance or the name is unavailable.
-	RoutineName *string          `json:"routine_name,omitempty"`
-	Segments    []MessageSegment `json:"segments"`
+	RoutineName *string `json:"routine_name,omitempty"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
@@ -30934,6 +31353,9 @@ type MessageCreateRequest struct {
 	// AttachmentUploadIds Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order.
 	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
+	// CancelGoal Optional soft-cancel flag for steer Messages targeting an active Goal Run. Requires delivery_mode='steer'.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
+
 	// ContextDocumentVersionIds Ordered exact Document Versions selected as immutable Agent context. TeamHub derives provenance from each Version, requires the current Human to remain authorized for both the source Room and this target Room, and persists the Versions as Message attachments without downloading or re-uploading their bytes. A later Version of the same Document never changes this selection.
 	ContextDocumentVersionIds *[]Id `json:"context_document_version_ids,omitempty"`
 
@@ -30953,9 +31375,12 @@ type MessageCreateRequest struct {
 	} `json:"expected_membership,omitempty"`
 
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
-	MessageKind *MessageKind     `json:"message_kind,omitempty"`
-	RawMessage  string           `json:"raw_message"`
-	Segments    []MessageSegment `json:"segments"`
+	MessageKind *MessageKind `json:"message_kind,omitempty"`
+	RawMessage  string       `json:"raw_message"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -31198,8 +31623,14 @@ type MobileRelayNodeList struct {
 	// LinksOff TEAMHUB_MOBILE_RELAY_URL is set to off/empty on this computer, or it runs on the public development seed, so it keeps no Relay link whatever the list says.
 	LinksOff bool `json:"links_off"`
 
+	// ManualVirtualNetHosts Host-configured manual virtual LAN IPv4 addresses or hostnames merged ahead of auto-discovered virtual LAN candidates.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+
 	// TailscaleAddresses Shared overlay IPv4 addresses (RFC 6598, 100.64.0.0/10, such as Tailscale) where this computer accepts direct phone connections now.
 	TailscaleAddresses *[]string `json:"tailscale_addresses,omitempty"`
+
+	// VpnAddresses Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird, Nebula, plus host-configured manual virtual LAN addresses) where this computer accepts direct Noise_XK phone connections now.
+	VpnAddresses *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // ModelSourceAffectedAgent One Agent deferred or skipped by a model-source switch.
@@ -31574,6 +32005,47 @@ type NotionResourcePage struct {
 	Resources  []NotionResource `json:"resources"`
 }
 
+// ObsidianJsonCanvasDocument JSON Canvas 1.0 specification document containing only redacted titles, minimal-disclosure status summaries, group frames, and safe edge labels.
+type ObsidianJsonCanvasDocument struct {
+	Edges []ObsidianJsonCanvasEdge `json:"edges"`
+	Nodes []ObsidianJsonCanvasNode `json:"nodes"`
+}
+
+// ObsidianJsonCanvasEdge defines model for ObsidianJsonCanvasEdge.
+type ObsidianJsonCanvasEdge struct {
+	Color    *string                 `json:"color,omitempty"`
+	FromEnd  *ObsidianJsonCanvasEnd  `json:"fromEnd,omitempty"`
+	FromNode string                  `json:"fromNode"`
+	FromSide *ObsidianJsonCanvasSide `json:"fromSide,omitempty"`
+	Id       string                  `json:"id"`
+	Label    *string                 `json:"label,omitempty"`
+	ToEnd    *ObsidianJsonCanvasEnd  `json:"toEnd,omitempty"`
+	ToNode   string                  `json:"toNode"`
+	ToSide   *ObsidianJsonCanvasSide `json:"toSide,omitempty"`
+}
+
+// ObsidianJsonCanvasEnd defines model for ObsidianJsonCanvasEnd.
+type ObsidianJsonCanvasEnd string
+
+// ObsidianJsonCanvasNode defines model for ObsidianJsonCanvasNode.
+type ObsidianJsonCanvasNode struct {
+	Color  *string                    `json:"color,omitempty"`
+	Height int                        `json:"height"`
+	Id     string                     `json:"id"`
+	Label  *string                    `json:"label,omitempty"`
+	Text   *string                    `json:"text,omitempty"`
+	Type   ObsidianJsonCanvasNodeType `json:"type"`
+	Width  int                        `json:"width"`
+	X      int                        `json:"x"`
+	Y      int                        `json:"y"`
+}
+
+// ObsidianJsonCanvasNodeType defines model for ObsidianJsonCanvasNodeType.
+type ObsidianJsonCanvasNodeType string
+
+// ObsidianJsonCanvasSide defines model for ObsidianJsonCanvasSide.
+type ObsidianJsonCanvasSide string
+
 // OffboardEnterpriseMemberRequest defines model for OffboardEnterpriseMemberRequest.
 type OffboardEnterpriseMemberRequest struct {
 	Reason *string `json:"reason,omitempty"`
@@ -31584,6 +32056,186 @@ type OffboardEnterpriseMemberResponse struct {
 	Member                      EnterpriseMember `json:"member"`
 	RevokedInferenceTokensCount int64            `json:"revoked_inference_tokens_count"`
 	RevokedSessionsCount        int64            `json:"revoked_sessions_count"`
+}
+
+// OpsCanvasConflict defines model for OpsCanvasConflict.
+type OpsCanvasConflict struct {
+	ConflictId string `json:"conflictId"`
+	NodeA      string `json:"nodeA"`
+	NodeB      string `json:"nodeB"`
+
+	// ReasonKind Real observable concurrent resource occupancy conflict cause.
+	ReasonKind OpsCanvasConflictReasonKind `json:"reasonKind"`
+
+	// ResourceKey Redacted canonical resource identifier shared by both active nodes.
+	ResourceKey string `json:"resourceKey"`
+
+	// Severity Severity of a detected concurrent occupancy conflict.
+	Severity OpsCanvasConflictSeverity `json:"severity"`
+}
+
+// OpsCanvasConflictReasonKind Real observable concurrent resource occupancy conflict cause.
+type OpsCanvasConflictReasonKind string
+
+// OpsCanvasConflictSeverity Severity of a detected concurrent occupancy conflict.
+type OpsCanvasConflictSeverity string
+
+// OpsCanvasEdge defines model for OpsCanvasEdge.
+type OpsCanvasEdge struct {
+	FromNodeId string `json:"fromNodeId"`
+	Id         string `json:"id"`
+
+	// Kind Directed relationship kind connecting two topology nodes.
+	Kind     OpsCanvasEdgeKind `json:"kind"`
+	Label    *string           `json:"label,omitempty"`
+	ToNodeId string            `json:"toNodeId"`
+}
+
+// OpsCanvasEdgeKind Directed relationship kind connecting two topology nodes.
+type OpsCanvasEdgeKind string
+
+// OpsCanvasGroupGeometry defines model for OpsCanvasGroupGeometry.
+type OpsCanvasGroupGeometry struct {
+	Color   *string   `json:"color,omitempty"`
+	Height  float64   `json:"height"`
+	Id      string    `json:"id"`
+	Label   string    `json:"label"`
+	NodeIds *[]string `json:"nodeIds,omitempty"`
+	Width   float64   `json:"width"`
+	X       float64   `json:"x"`
+	Y       float64   `json:"y"`
+}
+
+// OpsCanvasLayout defines model for OpsCanvasLayout.
+type OpsCanvasLayout struct {
+	Groups    []OpsCanvasGroupGeometry         `json:"groups"`
+	Nodes     map[string]OpsCanvasNodeGeometry `json:"nodes"`
+	UpdatedAt time.Time                        `json:"updatedAt"`
+	Version   int                              `json:"version"`
+
+	// ViewMode Persisted canvas view mode preference.
+	ViewMode OpsCanvasViewMode  `json:"viewMode"`
+	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
+}
+
+// OpsCanvasLayoutUpdateRequest defines model for OpsCanvasLayoutUpdateRequest.
+type OpsCanvasLayoutUpdateRequest struct {
+	Groups  *[]OpsCanvasGroupGeometry        `json:"groups,omitempty"`
+	Nodes   map[string]OpsCanvasNodeGeometry `json:"nodes"`
+	Version *int                             `json:"version,omitempty"`
+
+	// ViewMode Persisted canvas view mode preference.
+	ViewMode *OpsCanvasViewMode `json:"viewMode,omitempty"`
+	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
+}
+
+// OpsCanvasNode defines model for OpsCanvasNode.
+type OpsCanvasNode struct {
+	AgentId      *string  `json:"agentId,omitempty"`
+	ApprovalId   *string  `json:"approvalId,omitempty"`
+	AutomationId *string  `json:"automationId,omitempty"`
+	BlockedBy    []string `json:"blockedBy"`
+
+	// Id Canonical node identifier scoped within the tenant snapshot (for example room:<id>, task:<id>).
+	Id string `json:"id"`
+
+	// Kind Topology node category represented on the Agent Operations Canvas.
+	Kind         OpsCanvasNodeKind `json:"kind"`
+	ParentRoomId *string           `json:"parentRoomId,omitempty"`
+	RoomId       *string           `json:"roomId,omitempty"`
+	RunId        *string           `json:"runId,omitempty"`
+
+	// Status Real observable lifecycle status of a topology node.
+	Status OpsCanvasNodeStatus `json:"status"`
+
+	// Summary Minimal-disclosure redacted single-line status summary.
+	Summary string  `json:"summary"`
+	TaskId  *string `json:"taskId,omitempty"`
+
+	// Title Redacted display title for the node.
+	Title     string             `json:"title"`
+	Triggers  []OpsCanvasTrigger `json:"triggers"`
+	UpdatedAt time.Time          `json:"updatedAt"`
+}
+
+// OpsCanvasNodeGeometry defines model for OpsCanvasNodeGeometry.
+type OpsCanvasNodeGeometry struct {
+	Height float64 `json:"height"`
+	Width  float64 `json:"width"`
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+}
+
+// OpsCanvasNodeKind Topology node category represented on the Agent Operations Canvas.
+type OpsCanvasNodeKind string
+
+// OpsCanvasNodeStatus Real observable lifecycle status of a topology node.
+type OpsCanvasNodeStatus string
+
+// OpsCanvasQueueAfterCancelResponse defines model for OpsCanvasQueueAfterCancelResponse.
+type OpsCanvasQueueAfterCancelResponse struct {
+	CancelledAt time.Time          `json:"cancelledAt"`
+	Rule        OpsCanvasQueueRule `json:"rule"`
+	RuleId      string             `json:"ruleId"`
+
+	// Status Lifecycle status of an idempotent queue-after dependency rule.
+	Status OpsCanvasQueueRuleStatus `json:"status"`
+}
+
+// OpsCanvasQueueAfterMutationResponse defines model for OpsCanvasQueueAfterMutationResponse.
+type OpsCanvasQueueAfterMutationResponse struct {
+	IdempotentReplay bool               `json:"idempotentReplay"`
+	Rule             OpsCanvasQueueRule `json:"rule"`
+}
+
+// OpsCanvasQueueRule defines model for OpsCanvasQueueRule.
+type OpsCanvasQueueRule struct {
+	CancelledAt  *time.Time `json:"cancelledAt,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	Note         *string    `json:"note,omitempty"`
+	OperationId  string     `json:"operationId"`
+	QueuedNodeId string     `json:"queuedNodeId"`
+	RuleId       string     `json:"ruleId"`
+
+	// Status Lifecycle status of an idempotent queue-after dependency rule.
+	Status        OpsCanvasQueueRuleStatus `json:"status"`
+	TriggeredAt   *time.Time               `json:"triggeredAt,omitempty"`
+	UpdatedAt     time.Time                `json:"updatedAt"`
+	WaitForNodeId string                   `json:"waitForNodeId"`
+}
+
+// OpsCanvasQueueRuleStatus Lifecycle status of an idempotent queue-after dependency rule.
+type OpsCanvasQueueRuleStatus string
+
+// OpsCanvasSnapshotResponse defines model for OpsCanvasSnapshotResponse.
+type OpsCanvasSnapshotResponse struct {
+	Conflicts   []OpsCanvasConflict  `json:"conflicts"`
+	Edges       []OpsCanvasEdge      `json:"edges"`
+	GeneratedAt time.Time            `json:"generatedAt"`
+	Layout      OpsCanvasLayout      `json:"layout"`
+	Nodes       []OpsCanvasNode      `json:"nodes"`
+	QueueRules  []OpsCanvasQueueRule `json:"queueRules"`
+	Revision    string               `json:"revision"`
+}
+
+// OpsCanvasTrigger defines model for OpsCanvasTrigger.
+type OpsCanvasTrigger struct {
+	DeliveryTarget *string `json:"deliveryTarget,omitempty"`
+
+	// Source Redacted trigger source descriptor (for example schedule:daily, event:webhook, handoff).
+	Source        string  `json:"source"`
+	TargetAgentId *string `json:"targetAgentId,omitempty"`
+	TargetRoomId  *string `json:"targetRoomId,omitempty"`
+}
+
+// OpsCanvasViewMode Persisted canvas view mode preference.
+type OpsCanvasViewMode string
+
+// OpsCanvasViewport defines model for OpsCanvasViewport.
+type OpsCanvasViewport struct {
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+	Zoom float64 `json:"zoom"`
 }
 
 // PageMeta defines model for PageMeta.
@@ -32513,6 +33165,9 @@ type PhonePairingCode struct {
 
 	// Relays Every Relay node this computer keeps a link to now, in list order.
 	Relays *[]MobileRelayEndpoint `json:"relays,omitempty"`
+
+	// VpnUrls ws origins the computer answers on over discovered or configured virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula).
+	VpnUrls *[]string `json:"vpn_urls,omitempty"`
 }
 
 // PhonePlatform defines model for PhonePlatform.
@@ -32975,6 +33630,28 @@ type PromotePersonalIdeaRequest struct {
 type PromotePersonalIdeaResponse struct {
 	Goal PersonalGoal `json:"goal"`
 	Idea PersonalIdea `json:"idea"`
+}
+
+// PromptOptimizeMode defines model for PromptOptimizeMode.
+type PromptOptimizeMode string
+
+// PromptOptimizeRequest defines model for PromptOptimizeRequest.
+type PromptOptimizeRequest struct {
+	// LocalOnly When true, only bound local models may process the draft; cloud models are never called. Server-side Air-Gap or enterprise cloud-block policies also force local_only.
+	LocalOnly *bool               `json:"local_only,omitempty"`
+	Mode      *PromptOptimizeMode `json:"mode,omitempty"`
+
+	// Prompt Unsent draft prompt to refine without persisting to any Room or log.
+	Prompt string `json:"prompt"`
+
+	// RoomId Optional Room ID used to verify membership and prefer the Room's active model.
+	RoomId *string `json:"room_id,omitempty"`
+}
+
+// PromptOptimizeResponse defines model for PromptOptimizeResponse.
+type PromptOptimizeResponse struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
 }
 
 // ProposeTrustFileTransferRequest defines model for ProposeTrustFileTransferRequest.
@@ -34136,6 +34813,9 @@ type RoomRunStatus struct {
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
 
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional count of active or queued runs ahead of a starting Run waiting to run.
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -34809,6 +35489,25 @@ type RunLocalHealthCheckupResponse struct {
 	Report LocalHealthReport `json:"report"`
 }
 
+// RuntimeCommand defines model for RuntimeCommand.
+type RuntimeCommand struct {
+	Description *string              `json:"description,omitempty"`
+	Input       *RuntimeCommandInput `json:"input,omitempty"`
+	Name        string               `json:"name"`
+}
+
+// RuntimeCommandInput defines model for RuntimeCommandInput.
+type RuntimeCommandInput struct {
+	Hint *string `json:"hint,omitempty"`
+}
+
+// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+type RuntimeDirectives struct {
+	Commands   []string `json:"commands"`
+	PromptBody *string  `json:"prompt_body,omitempty"`
+	Runtime    *string  `json:"runtime,omitempty"`
+}
+
 // RuntimePermissionComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
 type RuntimePermissionComputerApp struct {
 	AppName     string `json:"app_name"`
@@ -35345,7 +36044,9 @@ type SideChatSummary struct {
 
 // SideChatUpdateRequest defines model for SideChatUpdateRequest.
 type SideChatUpdateRequest struct {
-	Archived *bool `json:"archived,omitempty"`
+	// ArchiveIfIdle Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers.
+	ArchiveIfIdle *bool `json:"archive_if_idle,omitempty"`
+	Archived      *bool `json:"archived,omitempty"`
 
 	// ClearReasoningEffortOverride When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort.
 	ClearReasoningEffortOverride *bool `json:"clear_reasoning_effort_override,omitempty"`
@@ -37448,6 +38149,14 @@ type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
+// UpdateMobileRelaysRequest defines model for UpdateMobileRelaysRequest.
+type UpdateMobileRelaysRequest struct {
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ManualVirtualNetHosts Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+}
+
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
 type UpdatePersonalGoalRequest struct {
 	Boundaries               *PersonalGoalBoundaries                  `json:"boundaries,omitempty"`
@@ -39509,6 +40218,13 @@ type WorkItemVersionRequest struct {
 	ExpectedVersion int64 `json:"expected_version"`
 }
 
+// WrappedAgentFlow defines model for WrappedAgentFlow.
+type WrappedAgentFlow struct {
+	Count    int    `json:"count"`
+	FromName string `json:"fromName"`
+	ToName   string `json:"toName"`
+}
+
 // WrappedAgentPair defines model for WrappedAgentPair.
 type WrappedAgentPair struct {
 	AgentA string `json:"agentA"`
@@ -39557,10 +40273,46 @@ type WrappedCrew struct {
 	TotalCollaborations int                      `json:"totalCollaborations"`
 }
 
+// WrappedDailyActivity defines model for WrappedDailyActivity.
+type WrappedDailyActivity struct {
+	AgentEvents int `json:"agentEvents"`
+
+	// Day Local calendar date (YYYY-MM-DD).
+	Day          string `json:"day"`
+	TotalEvents  int    `json:"totalEvents"`
+	UserMessages int    `json:"userMessages"`
+}
+
+// WrappedDevice defines model for WrappedDevice.
+type WrappedDevice struct {
+	Id string `json:"id"`
+
+	// Kind Hardware form factor for connected user devices.
+	Kind   WrappedDeviceKind `json:"kind"`
+	Label  string            `json:"label"`
+	Status string            `json:"status"`
+}
+
+// WrappedDeviceKind Hardware form factor for connected user devices.
+type WrappedDeviceKind string
+
 // WrappedDirectVsDelegated defines model for WrappedDirectVsDelegated.
 type WrappedDirectVsDelegated struct {
 	Delegated int `json:"delegated"`
 	Direct    int `json:"direct"`
+}
+
+// WrappedFamilyShareBucket defines model for WrappedFamilyShareBucket.
+type WrappedFamilyShareBucket struct {
+	Claude float64 `json:"claude"`
+	Gemini float64 `json:"gemini"`
+	Local  float64 `json:"local"`
+	Openai float64 `json:"openai"`
+	Other  float64 `json:"other"`
+
+	// Start Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period).
+	Start     string `json:"start"`
+	TotalRuns int    `json:"totalRuns"`
 }
 
 // WrappedFingerprint defines model for WrappedFingerprint.
@@ -39581,6 +40333,12 @@ type WrappedHighlightRoom struct {
 	Id           string   `json:"id"`
 	MessageCount int      `json:"messageCount"`
 	Title        string   `json:"title"`
+}
+
+// WrappedHighlightRoomDay defines model for WrappedHighlightRoomDay.
+type WrappedHighlightRoomDay struct {
+	Count int    `json:"count"`
+	Day   string `json:"day"`
 }
 
 // WrappedKnowledgeGrowth defines model for WrappedKnowledgeGrowth.
@@ -39609,6 +40367,27 @@ type WrappedLocalAutonomy struct {
 	TopModels          []WrappedTopModel      `json:"topModels"`
 }
 
+// WrappedMainModelDay defines model for WrappedMainModelDay.
+type WrappedMainModelDay struct {
+	Day string `json:"day"`
+
+	// Family Canonical model family grouping for Story Deck charts.
+	Family WrappedModelFamily `json:"family"`
+	Model  string             `json:"model"`
+}
+
+// WrappedMainModelRank defines model for WrappedMainModelRank.
+type WrappedMainModelRank struct {
+	Days int `json:"days"`
+
+	// Family Canonical model family grouping for Story Deck charts.
+	Family  WrappedModelFamily `json:"family"`
+	IsLocal bool               `json:"isLocal"`
+	Model   string             `json:"model"`
+	Runs    int                `json:"runs"`
+	Tokens  int64              `json:"tokens"`
+}
+
 // WrappedMeta defines model for WrappedMeta.
 type WrappedMeta struct {
 	ActiveDays        int             `json:"activeDays"`
@@ -39626,8 +40405,26 @@ type WrappedMeta struct {
 	Year        int           `json:"year"`
 }
 
+// WrappedModelFamily Canonical model family grouping for Story Deck charts.
+type WrappedModelFamily string
+
 // WrappedPaletteId Recommended spectral palette for the deterministic bespoke wallpaper.
 type WrappedPaletteId string
+
+// WrappedPeakWorkday defines model for WrappedPeakWorkday.
+type WrappedPeakWorkday struct {
+	AgentHours  float64                     `json:"agentHours"`
+	Day         string                      `json:"day"`
+	Segments    []WrappedPeakWorkdaySegment `json:"segments"`
+	TotalEvents int                         `json:"totalEvents"`
+}
+
+// WrappedPeakWorkdaySegment defines model for WrappedPeakWorkdaySegment.
+type WrappedPeakWorkdaySegment struct {
+	Count int     `json:"count"`
+	Hours float64 `json:"hours"`
+	Label string  `json:"label"`
+}
 
 // WrappedPeriod Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
 type WrappedPeriod string
@@ -39655,6 +40452,20 @@ type WrappedScoreAxes struct {
 	NightOwl        float64 `json:"nightOwl"`
 }
 
+// WrappedStoryData defines model for WrappedStoryData.
+type WrappedStoryData struct {
+	AgentFlows         []WrappedAgentFlow         `json:"agentFlows"`
+	DailyActivity      []WrappedDailyActivity     `json:"dailyActivity"`
+	Devices            []WrappedDevice            `json:"devices"`
+	EstimatedCostUsd   float64                    `json:"estimatedCostUsd"`
+	FamilyTimeline     []WrappedFamilyShareBucket `json:"familyTimeline"`
+	HighlightRoomDaily []WrappedHighlightRoomDay  `json:"highlightRoomDaily"`
+	MainModelDays      []WrappedMainModelDay      `json:"mainModelDays"`
+	MainModelRanking   []WrappedMainModelRank     `json:"mainModelRanking"`
+	PeakWorkday        *WrappedPeakWorkday        `json:"peakWorkday,omitempty"`
+	TotalTokens        int64                      `json:"totalTokens"`
+}
+
 // WrappedSummaryResponse defines model for WrappedSummaryResponse.
 type WrappedSummaryResponse struct {
 	Crew          WrappedCrew          `json:"crew"`
@@ -39662,6 +40473,7 @@ type WrappedSummaryResponse struct {
 	LocalAutonomy WrappedLocalAutonomy `json:"localAutonomy"`
 	Meta          WrappedMeta          `json:"meta"`
 	Rhythm        WrappedRhythm        `json:"rhythm"`
+	Story         *WrappedStoryData    `json:"story,omitempty"`
 }
 
 // WrappedTopAction defines model for WrappedTopAction.
@@ -40561,11 +41373,12 @@ type GetNeedsYouInboxParams struct {
 
 // ListLibraryGalleryImagesParams defines parameters for ListLibraryGalleryImages.
 type ListLibraryGalleryImagesParams struct {
-	Cursor *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
-	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
-	Origin *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
-	RoomId *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
-	Q      *string                     `form:"q,omitempty" json:"q,omitempty"`
+	Cursor     *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Origin     *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                     `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                       `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
 }
 
 // ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
@@ -41331,7 +42144,7 @@ type PutPhonePushGrantJSONRequestBody = PhonePushGrantRequest
 type PutPhonePushPreferencesJSONRequestBody = PhonePushPreferences
 
 // UpdateMobileRelaysJSONRequestBody defines body for UpdateMobileRelays for application/json ContentType.
-type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelayNodeRequest
+type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelaysRequest
 
 // CreateMobileRelayNodeJSONRequestBody defines body for CreateMobileRelayNode for application/json ContentType.
 type CreateMobileRelayNodeJSONRequestBody = CreateMobileRelayNodeRequest
@@ -41867,6 +42680,12 @@ type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 // ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
 type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest
 
+// PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
+type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
+
+// CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
+type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
 // CreatePersonalProfileGenerationJSONRequestBody defines body for CreatePersonalProfileGeneration for application/json ContentType.
 type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationCreateRequest
 
@@ -41953,6 +42772,9 @@ type ReplyLivePanelBlockJSONRequestBody = LivePanelReplyRequest
 
 // CreateLivePanelShareJSONRequestBody defines body for CreateLivePanelShare for application/json ContentType.
 type CreateLivePanelShareJSONRequestBody = CreateLivePanelShareRequest
+
+// OptimizePromptJSONRequestBody defines body for OptimizePrompt for application/json ContentType.
+type OptimizePromptJSONRequestBody = PromptOptimizeRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

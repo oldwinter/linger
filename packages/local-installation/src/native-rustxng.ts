@@ -40,7 +40,9 @@ const settingsFile = (root: string) => path.join(root, "rustxng.env");
 export const rustXNGProxyStateFile = (root: string) =>
   path.join(root, "native", "rustxng-tun-proxy.state.json");
 
-function parseSettings(text: string): RustXNGSettings | undefined {
+export function parseRustXNGSettings(
+  text: string,
+): RustXNGSettings | undefined {
   const values = parseEnv(text);
   const httpPort = Number(values.RUSTXNG_HTTP_PORT);
   if (!Number.isSafeInteger(httpPort) || httpPort < 1024 || httpPort > 65535)
@@ -53,7 +55,7 @@ export async function readRustXNGSettings(
   root: string,
 ): Promise<RustXNGSettings | undefined> {
   const text = await readPrivate(settingsFile(root));
-  return text === undefined ? undefined : parseSettings(text);
+  return text === undefined ? undefined : parseRustXNGSettings(text);
 }
 
 /**

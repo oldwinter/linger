@@ -1050,10 +1050,12 @@ private fun WorkspaceRouter(
                     }
 
                     if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) {
+                        val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
+                        val visibleNeedsYou = if (showTerminals) LocalBotWorkspace.current.needsYou else LocalBotWorkspace.current.requests.size
                         TownBottomBar(
                             activeTab = activeMainTab,
                             unreadRooms = LocalBotWorkspace.current.unread,
-                            needsYouCount = LocalBotWorkspace.current.needsYou,
+                            needsYouCount = visibleNeedsYou,
                             waitingBots = LocalBotWorkspace.current.waitingBots,
                             onSelect = { viewModel.selectTab(it) },
                         )
@@ -1112,10 +1114,12 @@ private fun FoldableWorkspaceRouter(
     var updateBannerVisible by remember { mutableStateOf(false) }
 
     Row(modifier = Modifier.fillMaxSize()) {
+        val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
+        val visibleNeedsYou = if (showTerminals) LocalBotWorkspace.current.needsYou else LocalBotWorkspace.current.requests.size
         TownNavigationRail(
             activeTab = railTab,
             unreadRooms = LocalBotWorkspace.current.unread,
-            needsYouCount = LocalBotWorkspace.current.needsYou,
+            needsYouCount = visibleNeedsYou,
             waitingBots = LocalBotWorkspace.current.waitingBots,
             online = state.core.online,
             isDemo = state.core.demoMode,

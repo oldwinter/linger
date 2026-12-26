@@ -1407,3 +1407,164 @@ func TestFetchLatestReleaseForProfileResolvesCompanionPacksOfflineFullAPK(t *tes
 		t.Fatalf("expected companion packs SHA256SUMS.txt, got %q", fullRes.Release.ChecksumsURL)
 	}
 }
+
+func TestMatchAPKAssetExcludesInferPackSplitAPKs(t *testing.T) {
+	// Release workflow publishes LingerX-<ver>-android-arm64-infer-pack-base.apk,
+	// and build-android-infer-pack.sh defaults to lingerx-android-infer-pack-base-<abi>-v<ver>.apk.
+	// Because '-' (45) sorts before '.' (46), infer-pack splits sort ahead of the base APK.
+	releaseAssets := []ReleaseAsset{
+		{Name: "LingerX-0.9.0-android-arm64-infer-pack-base.apk", DownloadURL: "https://example.com/infer-base.apk", Size: 18500000},
+		{Name: "LingerX-0.9.0-android-arm64-infer-pack-hexagon.apk", DownloadURL: "https://example.com/infer-hex.apk", Size: 22000000},
+		{Name: "LingerX-0.9.0-android-arm64-offline-full.apk", DownloadURL: "https://example.com/full.apk", Size: 17500000},
+		{Name: "LingerX-0.9.0-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.9.0-android-arm64.apk", DownloadURL: "https://example.com/slim.apk", Size: 10800000},
+	}
+	if m := MatchAPKAsset(releaseAssets, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.9.0-android-arm64.apk" {
+		t.Fatalf("strictABI slim match with infer-pack present = %+v, want LingerX-0.9.0-android-arm64.apk", m)
+	}
+	if m := MatchAPKAsset(releaseAssets, nil, false); m == nil || m.Name != "LingerX-0.9.0-android-arm64.apk" {
+		t.Fatalf("non-Android match with infer-pack present = %+v, want LingerX-0.9.0-android-arm64.apk", m)
+	}
+
+	// Default script filename format with infer-pack preceding base APK.
+	scriptNamedAssets := []ReleaseAsset{
+		{Name: "lingerx-android-infer-pack-base-arm64-v8a-v0.9.0.apk", DownloadURL: "https://example.com/infer-script.apk", Size: 18500000},
+		{Name: "lingerx-android-infer_pack_base_arm64-v0.9.0.apk", DownloadURL: "https://example.com/infer-underscore.apk", Size: 18500000},
+		{Name: "LingerX-0.9.0-android-arm64-v8a.apk", DownloadURL: "https://example.com/base.apk", Size: 10800000},
+	}
+	if m := MatchAPKAsset(scriptNamedAssets, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.9.0-android-arm64-v8a.apk" {
+		t.Fatalf("script-named infer-pack match = %+v, want LingerX-0.9.0-android-arm64-v8a.apk", m)
+	}
+
+	// Offline-full fallback on a release containing infer-pack + slim must pick slim, never infer-pack.
+	fallbackAssets := []ReleaseAsset{
+		{Name: "LingerX-0.9.0-android-arm64-infer-pack-base.apk", DownloadURL: "https://example.com/infer-base.apk", Size: 18500000},
+		{Name: "LingerX-0.9.0-android-arm64.apk", DownloadURL: "https://example.com/slim.apk", Size: 10800000},
+	}
+	fallbackRes := MatchAPKAssetForProfile(fallbackAssets, []string{"arm64-v8a"}, true, true)
+	if fallbackRes.Asset == nil || fallbackRes.Asset.Name != "LingerX-0.9.0-android-arm64.apk" || !fallbackRes.FallbackToSlim {
+		t.Fatalf("offline-full fallback with infer-pack = %+v, want slim APK with FallbackToSlim=true", fallbackRes)
+	}
+
+	// A release containing only companion split APKs (infer-pack / voice-pack) must match nil.
+	onlyInferPacks := []ReleaseAsset{
+		{Name: "LingerX-0.9.0-android-arm64-infer-pack-base.apk", DownloadURL: "https://example.com/infer-base.apk", Size: 18500000},
+		{Name: "lingerx-android-infer-pack-base-arm64-v8a-v0.9.0.apk", DownloadURL: "https://example.com/infer-script.apk", Size: 18500000},
+		{Name: "infer_pack_hexagon_arm64.apk", DownloadURL: "https://example.com/infer-hex.apk", Size: 22000000},
+	}
+	if m := MatchAPKAsset(onlyInferPacks, []string{"arm64-v8a"}, true); m != nil {
+		t.Fatalf("expected nil when only infer-pack split APKs exist, got %+v", m)
+	}
+	if res := MatchAPKAssetForProfile(onlyInferPacks, []string{"arm64-v8a"}, true, true); res.Asset != nil {
+		t.Fatalf("expected nil offline-full match when only infer-pack split APKs exist, got %+v", res)
+	}
+
+	// End-to-end FetchLatestReleaseForProfile with infer-pack-base present in both
+	// main release and companion packs-v0.9.0 release must never pick infer-pack.
+	slimBytes := []byte("slim-base-v090")
+	fullBytes := []byte("offline-full-v090")
+	slimSHA := sha256Hex(slimBytes)
+	fullSHA := sha256Hex(fullBytes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.9.0",
+				"name":     "LingerX 0.9.0",
+				"html_url": "https://github.com/oldwinter/linger/releases/tag/v0.9.0",
+				"assets": []map[string]any{
+					{
+						"name":                 "LingerX-0.9.0-android-arm64-infer-pack-base.apk",
+						"size":                 18500000,
+						"browser_download_url": "http://" + r.Host + "/infer-base.apk",
+					},
+					{
+						"name":                 "LingerX-0.9.0-android-arm64.apk",
+						"size":                 len(slimBytes),
+						"browser_download_url": "http://" + r.Host + "/slim.apk",
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 128,
+						"browser_download_url": "http://" + r.Host + "/main/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/releases/tags/packs-v0.9.0":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":   "packs-v0.9.0",
+				"prerelease": true,
+				"assets": []map[string]any{
+					{
+						"name":                 "LingerX-0.9.0-android-arm64-infer-pack-base.apk",
+						"size":                 18500000,
+						"browser_download_url": "http://" + r.Host + "/packs/infer-base.apk",
+					},
+					{
+						"name":                 "LingerX-0.9.0-android-arm64-offline-full.apk",
+						"size":                 len(fullBytes),
+						"browser_download_url": "http://" + r.Host + "/packs/full.apk",
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 128,
+						"browser_download_url": "http://" + r.Host + "/packs/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/main/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  LingerX-0.9.0-android-arm64.apk\n", slimSHA)
+		case "/packs/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  LingerX-0.9.0-android-arm64-offline-full.apk\n", fullSHA)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	slimFetch, err := FetchLatestReleaseForProfile(
+		context.Background(),
+		srv.Client(),
+		srv.URL+"/releases/latest",
+		"0.8.0",
+		"",
+		nil,
+		[]string{"arm64-v8a"},
+		true,
+		false,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("slim fetch with infer-pack present: %v", err)
+	}
+	if slimFetch.Release == nil || slimFetch.Release.APKAsset == nil || slimFetch.Release.APKAsset.Name != "LingerX-0.9.0-android-arm64.apk" {
+		t.Fatalf("slim fetch selected %+v, want LingerX-0.9.0-android-arm64.apk", slimFetch.Release)
+	}
+	if slimFetch.Release.ExpectedSHA256 != slimSHA {
+		t.Fatalf("slim fetch sha = %q, want %q", slimFetch.Release.ExpectedSHA256, slimSHA)
+	}
+
+	fullFetch, err := FetchLatestReleaseForProfile(
+		context.Background(),
+		srv.Client(),
+		srv.URL+"/releases/latest",
+		"0.8.0",
+		"",
+		nil,
+		[]string{"arm64-v8a"},
+		true,
+		true,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("offline-full fetch with infer-pack present: %v", err)
+	}
+	if fullFetch.Release == nil || fullFetch.Release.APKAsset == nil || fullFetch.Release.APKAsset.Name != "LingerX-0.9.0-android-arm64-offline-full.apk" {
+		t.Fatalf("offline-full fetch selected %+v, want LingerX-0.9.0-android-arm64-offline-full.apk", fullFetch.Release)
+	}
+	if fullFetch.Release.ExpectedSHA256 != fullSHA {
+		t.Fatalf("offline-full fetch sha = %q, want %q", fullFetch.Release.ExpectedSHA256, fullSHA)
+	}
+}

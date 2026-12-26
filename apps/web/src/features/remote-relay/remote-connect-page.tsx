@@ -65,6 +65,12 @@ import {
   type WorkspaceState,
 } from "./remote-connect-helpers";
 import { remoteRelayMessages as m } from "./remote-relay.messages";
+import { virtualLanDirectLingerxMessages as vl } from "./virtual-lan-direct-lingerx.messages";
+
+// Each handshake owns its result until the page releases or replaces it.
+interface RemoteConnection {
+  client: RelayMuxClient | null;
+}
 
 interface RemoteConnectPageProps {
   webSocketFactory?: WebSocketFactory;
@@ -104,14 +110,12 @@ export function RemoteConnectPage({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const clientRef = useRef<RelayMuxClient | null>(null);
-  const intentionalDisconnectRef = useRef(false);
+  const connectionRef = useRef<RemoteConnection | null>(null);
   const selectedRoomIdRef = useRef<string | null>(null);
   const roomLoadGenerationRef = useRef(0);
   const roomLoadAbortRef = useRef<AbortController | null>(null);
   const roomCursorRef = useRef<Map<string, number>>(new Map());
   const sendGenerationRef = useRef(0);
-  const connectInFlightRef = useRef(false);
   const sendInFlightRef = useRef(false);
   const decisionInFlightRef = useRef(false);
   const refreshInFlightRef = useRef(false);
@@ -176,7 +180,7 @@ export function RemoteConnectPage({
         });
         if (
           roomLoadGenerationRef.current !== generation ||
-          clientRef.current !== client
+          connectionRef.current?.client !== client
         ) {
           return;
         }
@@ -202,7 +206,7 @@ export function RemoteConnectPage({
         if (
           controller.signal.aborted ||
           roomLoadGenerationRef.current !== generation ||
-          clientRef.current !== client
+          connectionRef.current?.client !== client
         ) {
           return;
         }
@@ -229,7 +233,7 @@ export function RemoteConnectPage({
           method: "GET",
           path: "/v0/tenants",
         });
-        if (clientRef.current !== client) return;
+        if (connectionRef.current?.client !== client) return;
         const tenant = Array.isArray(tenantList?.items)
           ? (tenantList.items[0] ?? null)
           : null;
@@ -250,7 +254,7 @@ export function RemoteConnectPage({
             })
             .catch(() => null),
         ]);
-        if (clientRef.current !== client) return;
+        if (connectionRef.current?.client !== client) return;
 
         const rooms = Array.isArray(roomsResp?.items) ? roomsResp.items : [];
         for (const room of rooms) {
@@ -278,7 +282,7 @@ export function RemoteConnectPage({
           await loadRoomMessages(client, nextRoomId);
         }
       } catch {
-        if (clientRef.current !== client) return;
+        if (connectionRef.current?.client !== client) return;
         setWorkspace((prev) => ({ ...prev, loadingRooms: false }));
         setErrorMessage(t(m.errorLoadWorkspaceFailed));
       }
@@ -286,20 +290,22 @@ export function RemoteConnectPage({
     [loadRoomMessages, recordRoomCursor, t],
   );
 
+  const releaseConnection = useCallback(() => {
+    const connection = connectionRef.current;
+    // Revoke ownership before disconnect can synchronously notify onClose.
+    connectionRef.current = null;
+    connection?.client?.disconnect();
+  }, []);
+
   const wipeAndResetSession = useCallback(
     (showNotice: boolean) => {
-      intentionalDisconnectRef.current = true;
+      releaseConnection();
       roomLoadAbortRef.current?.abort();
       roomLoadAbortRef.current = null;
       roomLoadGenerationRef.current += 1;
       sendGenerationRef.current += 1;
       selectedRoomIdRef.current = null;
       roomCursorRef.current.clear();
-      const current = clientRef.current;
-      clientRef.current = null;
-      if (current) {
-        current.disconnect();
-      }
       setActiveClient(null);
       setPhase("disconnected");
       setHostName("");
@@ -314,21 +320,16 @@ export function RemoteConnectPage({
         setStatusNotice(t(m.disconnectedNotice));
       }
     },
-    [t],
+    [releaseConnection, t],
   );
 
   useEffect(() => {
     return () => {
+      releaseConnection();
       roomLoadAbortRef.current?.abort();
       roomLoadAbortRef.current = null;
-      const current = clientRef.current;
-      clientRef.current = null;
-      if (current) {
-        intentionalDisconnectRef.current = true;
-        current.disconnect();
-      }
     };
-  }, []);
+  }, [releaseConnection]);
 
   const roomEventHandlerRef = useRef<(event: RelaySseEvent) => void>(() => {});
   useEffect(() => {
@@ -345,16 +346,16 @@ export function RemoteConnectPage({
           messages: mergeMessage(prev.messages, incoming),
         };
       });
-      if (incoming.card && clientRef.current && workspace.tenant) {
+      const currentClient = connectionRef.current?.client;
+      if (incoming.card && currentClient && workspace.tenant) {
         const tenantId = workspace.tenant.id;
-        const currentClient = clientRef.current;
         void currentClient
           .requestJson<NeedsYouInboxResponse>({
             method: "GET",
             path: `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
           })
           .then((inbox) => {
-            if (clientRef.current !== currentClient) return;
+            if (connectionRef.current?.client !== currentClient) return;
             setWorkspace((prev) => ({
               ...prev,
               decisions: Array.isArray(inbox?.decisions) ? inbox.decisions : [],
@@ -431,7 +432,7 @@ export function RemoteConnectPage({
   }, [activeClient, phase, streamReconnectNonce, workspace.selectedRoomId]);
 
   const handleConnect = async () => {
-    if (connectInFlightRef.current) return;
+    if (connectionRef.current) return;
     setErrorMessage(null);
     setStatusNotice(null);
 
@@ -443,8 +444,8 @@ export function RemoteConnectPage({
       return;
     }
 
-    connectInFlightRef.current = true;
-    intentionalDisconnectRef.current = false;
+    const connection: RemoteConnection = { client: null };
+    connectionRef.current = connection;
     setPhase("connecting");
 
     try {
@@ -456,9 +457,8 @@ export function RemoteConnectPage({
         keepaliveIntervalMs,
         webSocketFactory,
         onClose: (closeErr) => {
-          if (intentionalDisconnectRef.current) return;
-          if (clientRef.current !== client) return;
-          clientRef.current = null;
+          if (connectionRef.current !== connection) return;
+          connectionRef.current = null;
           setActiveClient(null);
           setPhase("disconnected");
           setWorkspace(INITIAL_WORKSPACE);
@@ -466,7 +466,11 @@ export function RemoteConnectPage({
         },
       });
 
-      clientRef.current = client;
+      if (connectionRef.current !== connection) {
+        client.disconnect();
+        return;
+      }
+      connection.client = client;
       setActiveClient(client);
       setHostName(client.welcome.name || parsed.name);
 
@@ -476,15 +480,14 @@ export function RemoteConnectPage({
         void client
           .waitApproved()
           .then(async () => {
-            if (clientRef.current !== client) return;
+            if (connectionRef.current !== connection) return;
             setConfirmationCode("");
             setPhase("connected");
             await loadWorkspace(client);
           })
           .catch((error) => {
-            if (intentionalDisconnectRef.current) return;
-            if (clientRef.current !== client) return;
-            clientRef.current = null;
+            if (connectionRef.current !== connection) return;
+            releaseConnection();
             setActiveClient(null);
             setConfirmationCode("");
             setPhase("disconnected");
@@ -500,10 +503,10 @@ export function RemoteConnectPage({
         await loadWorkspace(client);
       }
     } catch (error) {
+      if (connectionRef.current !== connection) return;
+      releaseConnection();
       setPhase("disconnected");
       setErrorMessage(classifyConnectionError(error, t));
-    } finally {
-      connectInFlightRef.current = false;
     }
   };
 
@@ -552,7 +555,7 @@ export function RemoteConnectPage({
           segments: [{ type: "text", content: trimmed }],
         },
       });
-      if (clientRef.current !== client) return;
+      if (connectionRef.current?.client !== client) return;
       if (selectedRoomIdRef.current === roomId) {
         setComposerText("");
       }
@@ -573,7 +576,7 @@ export function RemoteConnectPage({
         });
       }
     } catch {
-      if (clientRef.current !== client) return;
+      if (connectionRef.current?.client !== client) return;
       setErrorMessage(t(m.errorSendMessageFailed));
     } finally {
       sendInFlightRef.current = false;
@@ -615,7 +618,7 @@ export function RemoteConnectPage({
           expected_version: version,
         },
       });
-      if (clientRef.current !== client) return;
+      if (connectionRef.current?.client !== client) return;
 
       const nextStatus = action === "approve" ? "approved" : "denied";
       setWorkspace((prev) => {
@@ -648,7 +651,7 @@ export function RemoteConnectPage({
           : t(m.decisionDeclinedNotice, { title }),
       );
     } catch {
-      if (clientRef.current !== client) return;
+      if (connectionRef.current?.client !== client) return;
       setErrorMessage(t(m.errorDecisionFailed));
     } finally {
       decisionInFlightRef.current = false;
@@ -854,6 +857,16 @@ export function RemoteConnectPage({
                           })}
                         </span>
                       ) : null}
+                      {previewParsed.vpn.length > 0 ? (
+                        <span
+                          className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-app-muted"
+                          data-testid="preview-vpn-endpoints"
+                        >
+                          {t(vl.previewVpn, {
+                            count: previewParsed.vpn.length,
+                          })}
+                        </span>
+                      ) : null}
                     </div>
                     {previewExpired ? (
                       <p className="mt-2 text-app-warning">
@@ -863,7 +876,7 @@ export function RemoteConnectPage({
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-4">
                   <div>
                     <label
                       className="mb-1.5 block text-xs font-medium text-app-ink"
@@ -884,19 +897,26 @@ export function RemoteConnectPage({
                   </div>
 
                   <div>
-                    <span className="mb-1.5 block text-xs font-medium text-app-ink">
+                    <span
+                      className="mb-1.5 block text-xs font-medium text-app-ink"
+                      id="remote-route-preference-label"
+                    >
                       {t(m.routePreferenceLabel)}
                     </span>
                     <div
-                      aria-label={t(m.routePreferenceLabel)}
-                      className="grid grid-cols-3 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
+                      aria-describedby="remote-route-preference-hint"
+                      aria-labelledby="remote-route-preference-label"
+                      className="flex flex-wrap gap-1.5 rounded-lg border border-app-border bg-app-surface-soft p-1.5"
+                      data-testid="route-preference-group"
                       role="radiogroup"
                     >
                       {(
                         [
-                          ["auto", t(m.routeAuto)],
-                          ["relay", t(m.routeRelayOnly)],
-                          ["lan", t(m.routeLanOnly)],
+                          ["auto", t(vl.routePrefAuto)],
+                          ["virtual_lan_only", t(vl.routePrefVirtualLanOnly)],
+                          ["skip_virtual_lan", t(vl.routePrefSkipVirtualLan)],
+                          ["lan", t(vl.routePrefLanOnly)],
+                          ["relay", t(vl.routePrefRelayOnly)],
                         ] as const
                       ).map(([value, label]) => {
                         const checked = routePreference === value;
@@ -905,9 +925,10 @@ export function RemoteConnectPage({
                             aria-checked={checked}
                             className={
                               checked
-                                ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm"
-                                : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink"
+                                ? "rounded-md border border-app-border bg-app-surface px-2.5 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                                : "rounded-md border border-transparent px-2.5 py-1.5 text-xs text-app-muted hover:text-app-ink"
                             }
+                            data-testid={`route-pref-${value}`}
                             disabled={phase === "connecting"}
                             key={value}
                             onClick={() => setRoutePreference(value)}
@@ -919,6 +940,20 @@ export function RemoteConnectPage({
                         );
                       })}
                     </div>
+                    <p
+                      className="mt-1.5 text-xs leading-relaxed text-app-muted"
+                      id="remote-route-preference-hint"
+                    >
+                      {routePreference === "auto"
+                        ? t(vl.routePrefAutoHint)
+                        : routePreference === "virtual_lan_only"
+                          ? t(vl.routePrefVirtualLanOnlyHint)
+                          : routePreference === "skip_virtual_lan"
+                            ? t(vl.routePrefSkipVirtualLanHint)
+                            : routePreference === "lan"
+                              ? t(vl.routePrefLanOnlyHint)
+                              : t(vl.routePrefRelayOnlyHint)}
+                    </p>
                   </div>
                 </div>
 

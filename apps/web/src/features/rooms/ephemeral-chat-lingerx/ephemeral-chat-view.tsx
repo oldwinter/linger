@@ -1,30 +1,54 @@
+import { Delete02Icon, Shield01Icon } from "@hugeicons/core-free-icons";
 import {
-  ArrowUp02Icon,
-  Delete02Icon,
-  Shield01Icon,
-} from "@hugeicons/core-free-icons";
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
-import Markdown from "react-markdown";
 import { Link, useParams } from "react-router";
-import remarkGfm from "remark-gfm";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Select, SelectItem } from "@/components/ui/select";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { isLocalClient } from "@/features/teamhub/network-observation";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
+
 import "../chat/message-markdown.css";
+import { ClearTemporaryChatDialog } from "./clear-temporary-chat-dialog";
 import {
   loadTemporaryModels,
   streamTemporaryChat,
-  type TemporaryMessage,
   type TemporaryModel,
 } from "./ephemeral-chat-client";
+import { EphemeralChatComposer } from "./ephemeral-chat-composer";
+import {
+  chatSessionReducer,
+  initialChatSessionState,
+  isAbortError,
+  isTranscriptNearBottom,
+  type TemporaryTurn,
+  toWireMessages,
+} from "./ephemeral-chat-helpers";
 import { temporaryChatMessages as m } from "./ephemeral-chat-lingerx.messages";
+import { EphemeralChatTranscript } from "./ephemeral-chat-transcript";
+
+const PROGRAMMATIC_SCROLL_RESET_MS = 600;
+
+interface ActiveStreamRequest {
+  readonly controller: AbortController;
+  readonly nextMessages: TemporaryTurn[];
+  readonly priorMessages: TemporaryTurn[];
+  readonly seq: number;
+  readonly submittedDraft: string;
+  finalized: boolean;
+  partial: string;
+  stopReason: "airgap" | "clear" | "user" | null;
+}
 
 export function Component() {
   const { tenantId } = useParams();
@@ -45,38 +69,6 @@ export function Component() {
   ) : null;
 }
 
-const Message = memo(function Message({ turn }: { turn: TemporaryMessage }) {
-  const { role, content } = turn;
-  if (role === "user")
-    return (
-      <p className="ml-auto w-fit max-w-[88%] rounded-2xl bg-app-action px-4 py-2.5 text-[15px] whitespace-pre-wrap text-app-action-foreground [overflow-wrap:anywhere]">
-        {content}
-      </p>
-    );
-  // Do not load remote images, embeds, link previews, or interactive Room content.
-  return (
-    <div className="message-markdown min-w-0 overflow-x-auto [overflow-wrap:anywhere]">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        skipHtml
-        disallowedElements={["img", "a", "input"]}
-        unwrapDisallowed
-        components={{
-          table: ({ children }) => (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm [&_td]:border [&_td]:border-app-border [&_td]:p-2 [&_th]:border [&_th]:border-app-border [&_th]:bg-app-surface-soft [&_th]:p-2">
-                {children}
-              </table>
-            </div>
-          ),
-        }}
-      >
-        {content}
-      </Markdown>
-    </div>
-  );
-});
-
 function TemporaryChat({
   tenantId,
   cleared,
@@ -91,16 +83,28 @@ function TemporaryChat({
     client: { api },
   } = useTeamHubRuntime();
   const airgap = useAirgap();
+
   const [models, setModels] = useState<TemporaryModel[]>();
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState("");
-  const [messages, setMessages] = useState<TemporaryMessage[]>([]);
-  const [draft, setDraft] = useState("");
-  const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<"failed" | "limit">();
-  const request = useRef<AbortController | null>(null);
+  const [sessionState, dispatch] = useReducer(
+    chatSessionReducer,
+    initialChatSessionState,
+  );
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+
+  const request = useRef<ActiveStreamRequest | null>(null);
+  const requestSeq = useRef(0);
+  const nextTurnId = useRef(0);
   const transcript = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const isNearBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const programmaticScrollTimerRef = useRef<number | null>(null);
+
+  const { draft, error, messages, pending, stoppedNotice } = sessionState;
   const local = models?.find((option) => option.local);
   const model =
     models?.find((option) => option.id === selected) ?? local ?? models?.[0];
@@ -112,7 +116,9 @@ function TemporaryChat({
   const localNotice = isLocalClient(api) ? m.local : m.remoteLocal;
   const busy = pending !== null;
   const locked = messages.length > 0;
+  const hasSessionContent = locked || busy;
   const canSend = !!model && !blocked && !busy && !!draft.trim();
+  const canShowScrollToBottom = showScrollToBottom && hasSessionContent;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -126,60 +132,267 @@ function TemporaryChat({
     );
     return () => controller.abort();
   }, [api, tenantId, reload]);
-  useLayoutEffect(() => () => request.current?.abort(), []);
-  useEffect(() => {
-    if (blocked) request.current?.abort();
-  }, [blocked]);
-  useLayoutEffect(() => {
-    const el = transcript.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, pending]);
 
-  async function send() {
-    if (!canSend || !model || request.current) return;
-    const next: TemporaryMessage[] = [
-      ...messages,
-      { role: "user", content: draft.trim() },
-    ];
-    const body = { messages: next, model: model.id, local_only: model.local };
-    const encoder = new TextEncoder();
-    if (
-      next.length > 63 ||
-      next.some((turn) => encoder.encode(turn.content).length > 65536) ||
-      encoder.encode(JSON.stringify(body)).length > 256 * 1024
-    ) {
-      setError("limit");
+  useLayoutEffect(
+    () => () => {
+      if (programmaticScrollTimerRef.current !== null) {
+        window.clearTimeout(programmaticScrollTimerRef.current);
+        programmaticScrollTimerRef.current = null;
+      }
+      const active = request.current;
+      if (active) {
+        active.stopReason = "clear";
+        active.finalized = true;
+        requestSeq.current += 1;
+        request.current = null;
+        active.controller.abort();
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!blocked) {
       return;
     }
-    const controller = new AbortController();
-    request.current = controller;
-    setError(undefined);
-    setDraft("");
-    setMessages(next);
-    setPending("");
+    const active = request.current;
+    if (active) {
+      active.stopReason = "airgap";
+      active.controller.abort();
+    }
+  }, [blocked]);
+
+  useLayoutEffect(() => {
+    const el = transcript.current;
+    if (el && isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, pending]);
+
+  function clearProgrammaticScrollLock() {
+    programmaticScrollRef.current = false;
+    if (programmaticScrollTimerRef.current !== null) {
+      window.clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
+    }
+  }
+
+  function handleTranscriptScroll() {
+    const el = transcript.current;
+    if (!el) {
+      return;
+    }
+    const nearBottom = isTranscriptNearBottom(el);
+    if (programmaticScrollRef.current) {
+      if (nearBottom) {
+        clearProgrammaticScrollLock();
+        isNearBottomRef.current = true;
+        setShowScrollToBottom(false);
+      }
+      return;
+    }
+    isNearBottomRef.current = nearBottom;
+    setShowScrollToBottom((prev) =>
+      prev === !nearBottom ? prev : !nearBottom,
+    );
+  }
+
+  function scrollToBottom() {
+    const el = transcript.current;
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    if (!el) {
+      return;
+    }
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reducedMotion && typeof el.scrollTo === "function") {
+      programmaticScrollRef.current = true;
+      if (programmaticScrollTimerRef.current !== null) {
+        window.clearTimeout(programmaticScrollTimerRef.current);
+      }
+      programmaticScrollTimerRef.current = window.setTimeout(() => {
+        programmaticScrollTimerRef.current = null;
+        programmaticScrollRef.current = false;
+      }, PROGRAMMATIC_SCROLL_RESET_MS);
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      clearProgrammaticScrollLock();
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  function focusComposer() {
+    // A confirmation may have opened while awaiting the stream.
+    if (!hasOpenModalDialog()) input.current?.focus();
+  }
+
+  function finalizeStoppedRequest(active: ActiveStreamRequest) {
+    if (active.finalized) {
+      return;
+    }
+    active.finalized = true;
+    requestSeq.current += 1;
+    if (request.current === active) {
+      request.current = null;
+    }
+    // A retry must start from complete user/assistant pairs.
+    const hasReply = active.partial.trim().length > 0;
+    dispatch({
+      assistantTurn: hasReply
+        ? {
+            content: active.partial,
+            id: ++nextTurnId.current,
+            role: "assistant",
+          }
+        : null,
+      draft: hasReply ? "" : active.submittedDraft,
+      nextMessages: hasReply ? active.nextMessages : active.priorMessages,
+      type: "stopStream",
+    });
+    focusComposer();
+  }
+
+  function stopGeneration() {
+    const active = request.current;
+    if (!active) {
+      return;
+    }
+    active.stopReason = "user";
+    finalizeStoppedRequest(active);
+    active.controller.abort();
+  }
+
+  function handleConfirmClear() {
+    const active = request.current;
+    if (active) {
+      active.stopReason = "clear";
+      active.finalized = true;
+      requestSeq.current += 1;
+      request.current = null;
+      active.controller.abort();
+    }
+    clearProgrammaticScrollLock();
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setClearConfirmOpen(false);
+    onClear();
+  }
+
+  async function send() {
+    if (!canSend || !model || request.current || clearConfirmOpen) return;
+    const submittedDraft = draft;
+    const next: TemporaryTurn[] = [
+      ...messages,
+      {
+        content: submittedDraft.trim(),
+        id: ++nextTurnId.current,
+        role: "user",
+      },
+    ];
+    const wireMessages = toWireMessages(next);
+    const body = {
+      local_only: model.local,
+      messages: wireMessages,
+      model: model.id,
+    };
+    const encoder = new TextEncoder();
+    if (
+      wireMessages.length > 63 ||
+      wireMessages.some(
+        (turn) => encoder.encode(turn.content).length > 65536,
+      ) ||
+      encoder.encode(JSON.stringify(body)).length > 256 * 1024
+    ) {
+      dispatch({ error: "limit", type: "setError" });
+      return;
+    }
+
+    const seq = ++requestSeq.current;
+    const active: ActiveStreamRequest = {
+      controller: new AbortController(),
+      finalized: false,
+      nextMessages: next,
+      partial: "",
+      priorMessages: messages,
+      seq,
+      stopReason: null,
+      submittedDraft,
+    };
+    request.current = active;
+    clearProgrammaticScrollLock();
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    dispatch({ nextMessages: next, type: "startStream" });
+
     try {
       const content = await streamTemporaryChat(
         api,
         tenantId,
         body,
-        controller.signal,
+        active.controller.signal,
         (delta) => {
-          if (!controller.signal.aborted)
-            setPending((previous) => (previous ?? "") + delta);
+          if (
+            active.finalized ||
+            active.controller.signal.aborted ||
+            request.current !== active ||
+            requestSeq.current !== seq
+          ) {
+            return;
+          }
+          active.partial += delta;
+          dispatch({ partial: active.partial, type: "updatePending" });
         },
       );
-      controller.signal.throwIfAborted();
-      setMessages([...next, { role: "assistant", content }]);
-    } catch (error) {
-      if (error instanceof TeamHubError && error.code === "AIRGAP_BLOCKED")
-        void airgap.refresh();
-      setMessages(messages);
-      setDraft(draft);
-      setError("failed");
-    } finally {
+      active.controller.signal.throwIfAborted();
+      if (
+        active.finalized ||
+        request.current !== active ||
+        requestSeq.current !== seq
+      ) {
+        return;
+      }
+      active.finalized = true;
       request.current = null;
-      setPending(null);
-      input.current?.focus();
+      dispatch({
+        assistantTurn: {
+          content,
+          id: ++nextTurnId.current,
+          role: "assistant",
+        },
+        nextMessages: next,
+        type: "finishStream",
+      });
+      focusComposer();
+    } catch (caughtError) {
+      if (active.finalized || active.stopReason === "clear") {
+        return;
+      }
+      if (
+        active.stopReason === "user" ||
+        (isAbortError(caughtError) && active.stopReason !== "airgap")
+      ) {
+        finalizeStoppedRequest(active);
+        return;
+      }
+      active.finalized = true;
+      if (request.current === active) {
+        request.current = null;
+      }
+      if (
+        caughtError instanceof TeamHubError &&
+        caughtError.code === "AIRGAP_BLOCKED"
+      ) {
+        void airgap.refresh();
+      }
+      dispatch({
+        draft: submittedDraft,
+        priorMessages: active.priorMessages,
+        type: "failStream",
+      });
+      focusComposer();
     }
   }
 
@@ -203,15 +416,18 @@ function TemporaryChat({
           <Icon icon={Shield01Icon} size={18} />
           {t(m.title)}
         </h1>
-        <Button
-          tone="ghost"
-          size="compact"
-          onClick={onClear}
+        <button
+          className={buttonClassName({ size: "compact", tone: "ghost" })}
+          data-testid="temporary-chat-clear-button"
           data-voice-risk="never"
+          disabled={!hasSessionContent}
+          onClick={() => setClearConfirmOpen(true)}
+          ref={clearButtonRef}
+          type="button"
         >
           <Icon icon={Delete02Icon} size={15} />
           {t(m.clear)}
-        </Button>
+        </button>
       </header>
       <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-x-3 gap-y-1.5 px-4 pt-4 text-xs leading-5">
         {model ? (
@@ -257,101 +473,40 @@ function TemporaryChat({
           <p role="status">{t(m.loading)}</p>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto" ref={transcript}>
-        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-5 px-4 py-6">
-          {locked ? (
-            messages.map((message, index) => (
-              <Message key={index} turn={message} />
-            ))
-          ) : (
-            <div className="m-auto max-w-sm text-center">
-              <div className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-app-border bg-app-surface-soft">
-                <Icon icon={Shield01Icon} size={26} />
-              </div>
-              <h2
-                role="status"
-                className="text-xl font-semibold tracking-tight"
-              >
-                {t(cleared ? m.cleared : m.empty)}
-              </h2>
-              <p className="mt-2 text-sm leading-6 text-app-muted">
-                {t(m.hint)}
-              </p>
-            </div>
-          )}
-          {busy ? (
-            pending ? (
-              <Message turn={{ role: "assistant", content: pending }} />
-            ) : (
-              <p className="text-sm text-app-muted" role="status">
-                {t(m.thinking)}
-              </p>
-            )
-          ) : null}
-        </div>
-      </div>
-      <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-5 pt-2">
-        {error ? (
-          <p role="alert" className="mb-2 text-sm text-app-danger">
-            {t(m[error])}
-          </p>
-        ) : null}
-        <div className="rounded-2xl border border-app-border bg-card p-3 shadow-sm focus-within:border-app-border-strong">
-          <textarea
-            ref={input}
-            className="block w-full resize-none bg-transparent px-1 text-[15px] leading-6 outline-none placeholder:text-app-placeholder"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            aria-label={t(m.placeholder)}
-            placeholder={t(m.placeholder)}
-            rows={2}
-            value={draft}
-            readOnly={busy}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setError(undefined);
-            }}
-            onKeyDown={(event) => {
-              if (
-                event.key === "Enter" &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-              ) {
-                event.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <div className="mt-2 flex items-center justify-between gap-3">
-            <Select
-              aria-label={t(m.model)}
-              value={model?.id ?? ""}
-              disabled={locked || !model}
-              onValueChange={setSelected}
-              className="max-w-[75%] text-xs"
-            >
-              {models?.map((option) => (
-                <SelectItem key={option.id} value={option.id}>
-                  {t(option.local ? m.localModel : m.cloudModel, {
-                    name: option.label,
-                  })}
-                </SelectItem>
-              ))}
-            </Select>
-            <Button
-              size="icon"
-              tone="primary"
-              disabled={!canSend}
-              data-voice-risk="never"
-              onClick={() => void send()}
-              aria-label={t(m.send)}
-            >
-              <Icon icon={ArrowUp02Icon} size={18} />
-            </Button>
-          </div>
-        </div>
-      </div>
+      <EphemeralChatTranscript
+        busy={busy}
+        canShowScrollToBottom={canShowScrollToBottom}
+        cleared={cleared}
+        locked={locked}
+        messages={messages}
+        onScroll={handleTranscriptScroll}
+        onScrollToBottom={scrollToBottom}
+        onUserScrollInteract={clearProgrammaticScrollLock}
+        pending={pending}
+        transcriptRef={transcript}
+      />
+      <EphemeralChatComposer
+        busy={busy}
+        canSend={canSend}
+        draft={draft}
+        error={error}
+        inputRef={input}
+        locked={locked}
+        model={model}
+        models={models}
+        onDraftChange={(value) => dispatch({ draft: value, type: "setDraft" })}
+        onSelectModel={setSelected}
+        onSend={() => void send()}
+        onStop={stopGeneration}
+        stoppedNotice={stoppedNotice}
+      />
+      {clearConfirmOpen ? (
+        <ClearTemporaryChatDialog
+          onCancel={() => setClearConfirmOpen(false)}
+          onConfirm={handleConfirmClear}
+          returnFocusTo={hasSessionContent ? clearButtonRef : input}
+        />
+      ) : null}
     </section>
   );
 }

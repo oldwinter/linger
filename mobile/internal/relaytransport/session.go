@@ -49,6 +49,7 @@ type WelcomePayload struct {
 	PhoneID string          `json:"phone_id,omitempty"`
 	Name    string          `json:"name,omitempty"`
 	LAN     []string        `json:"lan"`
+	VPN     []string        `json:"vpn"`
 	Relay   string          `json:"relay,omitempty"`
 	Relays  []RelayEndpoint `json:"relays"`
 	Code    string          `json:"code,omitempty"`
@@ -385,6 +386,10 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 func (s *Session) Welcome() WelcomePayload {
 	out := s.welcome
 	out.LAN = append([]string(nil), s.welcome.LAN...)
+	if s.welcome.VPN != nil {
+		out.VPN = make([]string, len(s.welcome.VPN))
+		copy(out.VPN, s.welcome.VPN)
+	}
 	if len(s.welcome.Relays) > 0 {
 		out.Relays = make([]RelayEndpoint, len(s.welcome.Relays))
 		for i, r := range s.welcome.Relays {

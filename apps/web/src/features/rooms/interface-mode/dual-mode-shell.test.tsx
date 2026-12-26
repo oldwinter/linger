@@ -157,7 +157,7 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
 
   it("shows restrained EngineeringRouteBanner on direct engineering routes in Everyday Mode and hot-switches in place", () => {
     renderWithMode(<EngineeringRouteBanner tenantId="tenant-1" />, {
-      initialEntries: ["/t/tenant-1/studio"],
+      initialEntries: ["/t/tenant-1/apps"],
     });
 
     const banner = screen.getByTestId("engineering-route-banner");
@@ -710,8 +710,9 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
     view3.unmount();
   });
 
-  it("hides Engineering-only studio and connectors places from Cmd+K Everyday Mode search", () => {
-    expect(isSearchPlaceVisibleInSimpleMode("studio")).toBe(false);
+  it("allows Studio and hides Engineering-only places from Everyday search", () => {
+    expect(isSearchPlaceVisibleInSimpleMode("studio")).toBe(true);
+    expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("connectors")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("library")).toBe(true);
   });

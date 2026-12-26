@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,23 @@ import (
 )
 
 func startInlineNoiseServer(t *testing.T, hostKey relaytransport.KeyPair, handler http.Handler) *httptest.Server {
+	return startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_api_1",
+			Name:    "API Test Host",
+			LAN:     []string{},
+			Relays:  []relaytransport.RelayEndpoint{},
+		}
+	}, handler)
+}
+
+func startInlineNoiseServerWithWelcome(
+	t *testing.T,
+	hostKey relaytransport.KeyPair,
+	welcomeFn func() relaytransport.WelcomePayload,
+	handler http.Handler,
+) *httptest.Server {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
@@ -58,13 +76,7 @@ func startInlineNoiseServer(t *testing.T, hostKey relaytransport.KeyPair, handle
 		if err != nil {
 			return
 		}
-		welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{
-			Type:    "welcome",
-			PhoneID: "phone_api_1",
-			Name:    "API Test Host",
-			LAN:     []string{},
-			Relays:  []relaytransport.RelayEndpoint{},
-		})
+		welcomeBytes, _ := json.Marshal(welcomeFn())
 		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
 		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
 			return
@@ -227,5 +239,246 @@ func TestRequestPushGrantRoundTrip(t *testing.T) {
 	}
 	if got.Grant != "sealed_grant_ok" {
 		t.Fatalf("grant = %q, want sealed_grant_ok", got.Grant)
+	}
+}
+
+func TestSplitNoiseDirectURLsExactTailscaleMatching(t *testing.T) {
+	lan, ts := splitNoiseDirectURLs([]string{
+		"ws://192.168.1.10:39081",
+		"ws://100.1.1.1:39081",
+		"ws://100.64.foo.bar:39081",
+		"ws://192.168.1.10:39081/fake.ts.net",
+		"ws://100.64.10.2:39081",
+		"ws://studio.tail123.ts.net:39081",
+	})
+	if len(lan) != 4 {
+		t.Fatalf("lan = %v, want 4 non-Tailscale URLs", lan)
+	}
+	if len(ts) != 2 || ts[0] != "ws://100.64.10.2:39081" || ts[1] != "ws://studio.tail123.ts.net:39081" {
+		t.Fatalf("ts = %v, want exact Tailscale URLs only", ts)
+	}
+}
+
+func TestClientProbeAndSelectEndpointHonorsVPNPreference(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vpnCalled := false
+	vpnMux := http.NewServeMux()
+	vpnMux.HandleFunc("GET /companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		vpnCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	vpnSrv := httptest.NewServer(vpnMux)
+	defer vpnSrv.Close()
+
+	lanCalled := false
+	lanMux := http.NewServeMux()
+	lanMux.HandleFunc("GET /companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		lanCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	lanSrv := httptest.NewServer(lanMux)
+	defer lanSrv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:         lanSrv.URL,
+		VPNNoiseURLs:    []string{vpnSrv.URL},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteVPN,
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok",
+		AllowPlainHTTP:  true,
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(vpn): %v", err)
+	}
+	if !vpnCalled || lanCalled || res.Target.Via != "vpn" || client.ActiveRouteTier() != relaytransport.RouteVPN {
+		t.Fatalf("vpn preference mismatch: vpnCalled=%v lanCalled=%v target=%+v tier=%q", vpnCalled, lanCalled, res.Target, client.ActiveRouteTier())
+	}
+}
+
+func TestMixedProbeVisitsEachNoiseRouteOnceAndReportsRelayFallback(t *testing.T) {
+	host, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	offline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			attempts.Add(1)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer offline.Close()
+	relay := startInlineNoiseServer(t, host, http.NotFoundHandler())
+	defer relay.Close()
+	relayURL := "ws" + relay.URL[len("http"):]
+	client, err := NewClient(ClientConfig{
+		BaseURL:         offline.URL,
+		VPNNoiseURLs:    []string{"ws" + offline.URL[len("http"):]},
+		RelayURL:        relayURL,
+		HostPublicKey:   relaytransport.EncodeKey(host.Public),
+		PhonePrivateKey: phone.Private,
+		Mode:            AuthModeCompanion,
+		AllowPlainHTTP:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	res, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Target.Via != relaytransport.RouteRelay || res.Target.URL != relayURL {
+		t.Errorf("reported %+v for active tier %q, want relay at %s", res.Target, client.ActiveRouteTier(), relayURL)
+	}
+	client.SetRelayRoutes("", nil)
+	attempts.Store(0)
+	if _, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second); err == nil {
+		t.Fatal("unexpected successful probe with all endpoints offline")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("offline VPN attempted %d times in one probe, want 1", got)
+	}
+
+	client.SetVPNEndpoints([]string{relayURL})
+	for _, pref := range []string{relaytransport.RouteVPN, relaytransport.RouteVirtualLANOnly} {
+		client.SetPreferredRoute(pref)
+		res, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second)
+		if err != nil || res.Target.Via != relaytransport.RouteVPN || res.Target.URL != relayURL {
+			t.Fatalf("preference %s returned %+v, %v, want the live VPN", pref, res.Target, err)
+		}
+	}
+}
+
+func TestClientDynamicWelcomeUpdatesVPNEndpointsAndProbe(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vpnHit := make(chan struct{}, 4)
+	vpnNoiseSrv := startInlineNoiseServer(t, hostKey, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case vpnHit <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	vpnWSURL := "ws" + vpnNoiseSrv.URL[len("http"):]
+
+	var (
+		welcomeMu  sync.Mutex
+		welcomeVPN = []string{vpnWSURL}
+	)
+	relayNoiseSrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		welcomeMu.Lock()
+		vpnCopy := append([]string{}, welcomeVPN...)
+		welcomeMu.Unlock()
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_dyn_vpn",
+			Name:    "Dynamic VPN Host",
+			LAN:     []string{},
+			VPN:     vpnCopy,
+			Relays:  []relaytransport.RelayEndpoint{},
+		}
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	relayWSURL := "ws" + relayNoiseSrv.URL[len("http"):]
+
+	// Construct client with a LAN BaseURL + RelayURL, and NO initial VPNNoiseURLs.
+	client, err := NewClient(ClientConfig{
+		BaseURL:         "http://127.0.0.1:1",
+		RelayURL:        relayWSURL,
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteVPN,
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok",
+		AllowPlainHTTP:  true,
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Before welcome advertises VPN, RouteVPN probe fails because no VPN endpoints exist.
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err == nil {
+		t.Fatal("expected ProbeAndSelectEndpoint(vpn) to fail before welcome advertises VPN endpoints")
+	}
+
+	// Connect once over auto (falls back to Relay) and receive dynamic welcome with VPN endpoint.
+	client.SetPreferredRoute(relaytransport.RouteAuto)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(auto): %v", err)
+	}
+	if got := client.VPNEndpoints(); len(got) != 1 || got[0] != vpnWSURL {
+		t.Fatalf("client.VPNEndpoints() after welcome = %v, want [%s]", got, vpnWSURL)
+	}
+
+	// Switch to virtual_lan_only and vpn preferences: ProbeAndSelectEndpoint must now hit the dynamically advertised VPN Noise endpoint.
+	for _, pref := range []string{relaytransport.RouteVirtualLANOnly, relaytransport.RouteVPN} {
+		client.SetPreferredRoute(pref)
+		res, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond)
+		if err != nil {
+			t.Fatalf("ProbeAndSelectEndpoint(%s) after dynamic welcome failed: %v", pref, err)
+		}
+		if res.Target.URL != vpnWSURL || client.ActiveEndpoint() != vpnWSURL {
+			t.Fatalf("pref=%s target=%q active=%q, want %q", pref, res.Target.URL, client.ActiveEndpoint(), vpnWSURL)
+		}
+	}
+
+	// Dynamic welcome with explicit empty VPN slice [] clears Client.vpnURLs so stale endpoints are not probed.
+	welcomeMu.Lock()
+	welcomeVPN = []string{}
+	welcomeMu.Unlock()
+	client.SetPreferredRoute(relaytransport.RouteRelay)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(relay) for clear welcome: %v", err)
+	}
+	if got := client.VPNEndpoints(); len(got) != 0 {
+		t.Fatalf("client.VPNEndpoints() after explicit empty welcome = %v, want empty", got)
+	}
+	client.SetPreferredRoute(relaytransport.RouteVPN)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err == nil {
+		t.Fatal("expected ProbeAndSelectEndpoint(vpn) to fail after welcome cleared VPN endpoints")
+	}
+
+	// Concurrency-safe SetVPNEndpoints restores VPN probe capability immediately.
+	client.SetVPNEndpoints([]string{vpnWSURL})
+	res, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(vpn) after SetVPNEndpoints: %v", err)
+	}
+	if res.Target.URL != vpnWSURL {
+		t.Fatalf("target=%q after SetVPNEndpoints, want %q", res.Target.URL, vpnWSURL)
 	}
 }

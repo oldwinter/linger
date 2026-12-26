@@ -5,14 +5,36 @@ import {
   type RunActivityContentBlock,
   type RunActivityKind,
   type RunEvent,
+  type RuntimeDirectives,
 } from "./provider.js";
+import { isGoalModeDirectives } from "../prompt/accepted-notification.js";
 
 /** Default idle timeout (15 minutes) for silent `waiting_background` runs. */
 export const DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 15 * 60 * 1_000;
+/** Elevated idle timeout (30 minutes) for Antigravity `/goal` runs, matching Local Daemon's `antigravityBackgroundLimit`. */
+export const GOAL_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 30 * 60 * 1_000;
 /** Minimum allowed value for `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` (30s). */
 export const MIN_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 30_000;
 /** Maximum allowed value for `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` (24h). */
 export const MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Resolves the effective `waiting_background` idle timeout for a Run.
+ * Only Antigravity Goal runs (`executingRuntimeType === "antigravity"` with
+ * `"goal"` directives) elevate the default 15-minute watchdog to 30 minutes
+ * while preserving any explicit higher env override. Non-Antigravity and
+ * non-goal runs keep `baseTimeoutMs` unchanged.
+ */
+export function resolveWaitingBackgroundIdleTimeoutMs(
+  baseTimeoutMs: number,
+  directives: RuntimeDirectives | undefined,
+  executingRuntimeType: string | undefined,
+): number {
+  if (isGoalModeDirectives(directives, executingRuntimeType)) {
+    return Math.max(baseTimeoutMs, GOAL_WAITING_BACKGROUND_IDLE_TIMEOUT_MS);
+  }
+  return baseTimeoutMs;
+}
 
 const COMMAND_SUMMARY_MAX_CHARS = 80;
 const MAX_REPORTED_ACTIVITIES = 3;

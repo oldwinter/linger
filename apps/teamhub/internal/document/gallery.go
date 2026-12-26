@@ -72,22 +72,24 @@ type GalleryItem struct {
 
 // ListGalleryInput specifies filtering and cursor pagination for the Library Image Gallery.
 type ListGalleryInput struct {
-	AccountID string
-	TenantID  string
-	Origin    GalleryOriginFilter
-	RoomID    string
-	Query     string
-	Cursor    string
-	Limit     int
+	AccountID  string
+	TenantID   string
+	Origin     GalleryOriginFilter
+	RoomID     string
+	Query      string
+	HiddenOnly bool
+	Cursor     string
+	Limit      int
 }
 
-// GalleryPage holds a cursor-paginated slice of gallery images, total count, and available source Rooms.
+// GalleryPage holds a cursor-paginated slice of gallery images, total count, hidden count, and available source Rooms.
 type GalleryPage struct {
-	Items      []GalleryItem
-	TotalCount int
-	Rooms      []GalleryRoomSummary
-	NextCursor string
-	HasMore    bool
+	Items       []GalleryItem
+	TotalCount  int
+	HiddenCount int
+	Rooms       []GalleryRoomSummary
+	NextCursor  string
+	HasMore     bool
 }
 
 // HideGalleryItemInput identifies one image version to soft-hide from the caller's gallery.
@@ -95,6 +97,30 @@ type HideGalleryItemInput struct {
 	AccountID         string
 	TenantID          string
 	DocumentVersionID string
+}
+
+// RestoreGalleryItemInput identifies one soft-hidden image version to restore to the caller's gallery.
+type RestoreGalleryItemInput struct {
+	AccountID         string
+	TenantID          string
+	DocumentVersionID string
+}
+
+// RestoreGalleryItemResult reports whether one gallery image version was unhidden.
+type RestoreGalleryItemResult struct {
+	DocumentVersionID string
+	Restored          bool
+}
+
+// RestoreAllGalleryInput identifies the caller and Tenant for restoring all soft-hidden gallery images.
+type RestoreAllGalleryInput struct {
+	AccountID string
+	TenantID  string
+}
+
+// RestoreAllGalleryResult reports how many currently accessible gallery images were restored.
+type RestoreAllGalleryResult struct {
+	RestoredCount int
 }
 
 // ClearGalleryInput specifies optional scope filters when clearing visible gallery items.
@@ -148,17 +174,19 @@ func normalizeGallerySearchPattern(raw string) (trimmed string, pattern string, 
 	return trimmed, b.String(), true
 }
 
-func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query string) (string, error) {
+func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query string, hiddenOnly *bool) (string, error) {
 	payload := struct {
-		TenantID string              `json:"tenant_id"`
-		Origin   GalleryOriginFilter `json:"origin"`
-		RoomID   string              `json:"room_id"`
-		Query    string              `json:"query"`
+		TenantID   string              `json:"tenant_id"`
+		Origin     GalleryOriginFilter `json:"origin"`
+		RoomID     string              `json:"room_id"`
+		Query      string              `json:"query"`
+		HiddenOnly *bool               `json:"hidden_only,omitempty"`
 	}{
-		TenantID: tenantID,
-		Origin:   origin,
-		RoomID:   roomID,
-		Query:    query,
+		TenantID:   tenantID,
+		Origin:     origin,
+		RoomID:     roomID,
+		Query:      query,
+		HiddenOnly: hiddenOnly,
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -167,8 +195,30 @@ func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query
 	return string(encoded), nil
 }
 
+func galleryPageCursor(input ListGalleryInput, origin GalleryOriginFilter, query string) (string, *cursorState, error) {
+	// Keep visible-page cursors readable by servers predating hidden_only.
+	var mode *bool
+	if input.HiddenOnly {
+		mode = &input.HiddenOnly
+	}
+	key, err := galleryFilterKey(input.TenantID, origin, input.RoomID, query, mode)
+	if err != nil {
+		return "", nil, err
+	}
+	cursor, err := decodeCursor(input.Cursor, "gallery", input.AccountID, key)
+	if !input.HiddenOnly && errors.Is(err, ErrInvalidInput) {
+		// The first restore-capable servers wrote an explicit false instead.
+		explicit, keyErr := galleryFilterKey(input.TenantID, origin, input.RoomID, query, &input.HiddenOnly)
+		if keyErr != nil {
+			return "", nil, keyErr
+		}
+		cursor, err = decodeCursor(input.Cursor, "gallery", input.AccountID, explicit)
+	}
+	return key, cursor, err
+}
+
 // ListGallery returns cross-conversation raster images accessible to the caller
-// in the given Tenant, excluding per-account soft-hidden items and SVGs.
+// in the given Tenant, filtered by soft-hide state and excluding SVGs.
 func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (GalleryPage, error) {
 	origin, ok := normalizeGalleryOriginFilter(input.Origin)
 	if !ok || s == nil || s.pool == nil ||
@@ -183,11 +233,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 	if !ok {
 		return GalleryPage{}, ErrInvalidInput
 	}
-	filterKey, err := galleryFilterKey(input.TenantID, origin, input.RoomID, trimmedQuery)
-	if err != nil {
-		return GalleryPage{}, err
-	}
-	cursor, err := decodeCursor(input.Cursor, "gallery", input.AccountID, filterKey)
+	filterKey, cursor, err := galleryPageCursor(input, origin, trimmedQuery)
 	if err != nil {
 		return GalleryPage{}, err
 	}
@@ -215,6 +261,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 		ActorID:       actorID,
 		AccountID:     input.AccountID,
 		TenantID:      input.TenantID,
+		HiddenOnly:    input.HiddenOnly,
 		RoomIDFilter:  input.RoomID,
 		OriginFilter:  string(origin),
 		SearchPattern: searchPattern,
@@ -233,9 +280,18 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 		ActorID:       actorID,
 		AccountID:     input.AccountID,
 		TenantID:      input.TenantID,
+		HiddenOnly:    input.HiddenOnly,
 		RoomIDFilter:  input.RoomID,
 		OriginFilter:  string(origin),
 		SearchPattern: searchPattern,
+	})
+	if err != nil {
+		return GalleryPage{}, err
+	}
+	hiddenCount, err := q.CountLibraryGalleryHiddenImages(ctx, store.CountLibraryGalleryHiddenImagesParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+		ActorID:   actorID,
 	})
 	if err != nil {
 		return GalleryPage{}, err
@@ -244,6 +300,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 		ActorID:      actorID,
 		AccountID:    input.AccountID,
 		TenantID:     input.TenantID,
+		HiddenOnly:   input.HiddenOnly,
 		OriginFilter: string(origin),
 	})
 	if err != nil {
@@ -251,9 +308,10 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 	}
 
 	page := GalleryPage{
-		Items:      make([]GalleryItem, 0, min(len(rows), input.Limit)),
-		TotalCount: int(totalCount),
-		Rooms:      make([]GalleryRoomSummary, 0, len(roomRows)),
+		Items:       make([]GalleryItem, 0, min(len(rows), input.Limit)),
+		TotalCount:  int(totalCount),
+		HiddenCount: int(hiddenCount),
+		Rooms:       make([]GalleryRoomSummary, 0, len(roomRows)),
 	}
 	if len(rows) > input.Limit {
 		page.HasMore = true
@@ -415,4 +473,104 @@ func (s *Service) ClearGallery(ctx context.Context, input ClearGalleryInput) (Cl
 		return ClearGalleryResult{}, err
 	}
 	return ClearGalleryResult{HiddenCount: int(hidden)}, nil
+}
+
+// RestoreGalleryItem removes a per-account soft-hide tombstone for one accessible
+// raster image version so it reappears in the caller's gallery.
+func (s *Service) RestoreGalleryItem(ctx context.Context, input RestoreGalleryItemInput) (RestoreGalleryItemResult, error) {
+	if s == nil || s.pool == nil ||
+		input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		!validOpaqueID(input.TenantID) || !validOpaqueID(input.DocumentVersionID) {
+		return RestoreGalleryItemResult{}, ErrInvalidInput
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	q := store.New(tx)
+	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RestoreGalleryItemResult{}, ErrNotFound
+	}
+	if err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
+
+	canRestore, err := q.CanRestoreGalleryDocumentVersion(ctx, store.CanRestoreGalleryDocumentVersionParams{
+		AccountID:         input.AccountID,
+		DocumentVersionID: input.DocumentVersionID,
+		TenantID:          input.TenantID,
+		ActorID:           actorID,
+	})
+	if err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
+	if !canRestore {
+		return RestoreGalleryItemResult{}, ErrNotFound
+	}
+
+	restoredRows, err := q.RestoreLibraryGalleryItem(ctx, store.RestoreLibraryGalleryItemParams{
+		AccountID:         input.AccountID,
+		TenantID:          input.TenantID,
+		DocumentVersionID: input.DocumentVersionID,
+	})
+	if err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
+	return RestoreGalleryItemResult{
+		DocumentVersionID: input.DocumentVersionID,
+		Restored:          restoredRows > 0,
+	}, nil
+}
+
+// RestoreAllGallery removes all per-account soft-hide tombstones in one Tenant
+// and returns the count of currently accessible gallery images restored.
+func (s *Service) RestoreAllGallery(ctx context.Context, input RestoreAllGalleryInput) (RestoreAllGalleryResult, error) {
+	if s == nil || s.pool == nil ||
+		input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		!validOpaqueID(input.TenantID) {
+		return RestoreAllGalleryResult{}, ErrInvalidInput
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	q := store.New(tx)
+	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RestoreAllGalleryResult{}, ErrNotFound
+	}
+	if err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
+
+	restored, err := q.RestoreAllLibraryGalleryItems(ctx, store.RestoreAllLibraryGalleryItemsParams{
+		TenantID:  input.TenantID,
+		AccountID: input.AccountID,
+		ActorID:   actorID,
+	})
+	if err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
+	return RestoreAllGalleryResult{RestoredCount: int(restored)}, nil
 }
