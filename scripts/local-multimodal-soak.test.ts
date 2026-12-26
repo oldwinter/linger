@@ -19,6 +19,8 @@ import {
   parseArgs,
   runMultimodalSoak,
   sanitizeLedgerText,
+  serializeLedger,
+  writeLedger,
   validateLoopbackGatewayUrl,
 } from "./local-multimodal-soak.mjs";
 
@@ -758,4 +760,40 @@ describe("scripts/local-multimodal-soak.mjs", () => {
       await rm(workDir, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe("soak ledger inputs", () => {
+  it.each([
+    ["--mock", "--json-out", "--format", "json"],
+    ["--mock", "--gateway-url", "http://127.0.0.1:1234"],
+    ["--gateway-url", "http://127.0.0.1:1234", "--mock"],
+    ["--mock", "--mode", "live", "--gateway-url", "http://localhost"],
+    ["--mock", "--sigkill-count", "4"],
+    ["--mock", "--chat-model", ""],
+  ])("rejects ambiguous options %#", (...args) => {
+    expect(() => parseArgs(args)).toThrow();
+  });
+
+  it("serializes redacted field values as valid JSON", () => {
+    const value = { nested: ["C:\\Users\\Ada\\folder", "Bearer abcdefghijkl"] };
+    const saved = JSON.parse(serializeLedger(value));
+    expect(saved.nested).toEqual([
+      "C:\\Users\\<redacted>\\folder",
+      "Bearer [REDACTED]",
+    ]);
+  });
+
+  it("creates a new ledger once and preserves existing contents", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ledger-"));
+    try {
+      const dest = path.join(dir, "results", "out.json");
+      await writeLedger(dest, "first");
+      await expect(writeLedger(dest, "second")).rejects.toMatchObject({
+        code: "EEXIST",
+      });
+      expect(await readFile(dest, "utf8")).toBe("first");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

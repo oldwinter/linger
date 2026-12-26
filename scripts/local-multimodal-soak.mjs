@@ -171,6 +171,70 @@ export function sanitizeLedgerText(raw) {
     .replace(/[A-Za-z]:\\+Users\\+[^\\\s"'`]+/giu, "C:\\Users\\<redacted>");
 }
 
+export function serializeLedger(value) {
+  return JSON.stringify(
+    value,
+    (_key, field) =>
+      typeof field === "string" ? sanitizeLedgerText(field) : field,
+    2,
+  );
+}
+
+function inside(root, file) {
+  const relative = path.relative(root, file);
+  return (
+    relative !== ".." &&
+    !relative.startsWith(".." + path.sep) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+// Treat the configured output roots as anchors (macOS /tmp can itself be an alias).
+export async function writeLedger(output, text) {
+  const file = path.resolve(output);
+  const root = [process.cwd(), path.resolve(os.tmpdir())].find((dir) =>
+    inside(dir, file),
+  );
+  if (!root || file === root)
+    throw new Error(
+      "Ledger output must be under the working or temporary directory",
+    );
+  const canonicalRoot = await realpath(root);
+  const destination = path.resolve(canonicalRoot, path.relative(root, file));
+  const home = path.resolve(
+    process.env.LINGER_HOME || path.join(os.homedir(), ".lingerx"),
+  );
+  const protectedHome = await realpath(home).catch(() => home);
+  if (
+    inside(home, file) ||
+    inside(protectedHome, destination) ||
+    destination
+      .split(path.sep)
+      .some((part) =>
+        [".git", ".lingerx", ".simplexai"].includes(part.toLowerCase()),
+      )
+  ) {
+    throw new Error(
+      "Refusing ledger output in repository metadata or installation state",
+    );
+  }
+  let parent = canonicalRoot;
+  for (const part of path
+    .relative(canonicalRoot, path.dirname(destination))
+    .split(path.sep)
+    .filter(Boolean)) {
+    parent = path.join(parent, part);
+    try {
+      await mkdir(parent, { mode: 0o700 });
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+    if ((await realpath(parent)) !== parent)
+      throw new Error("Ledger parent must not be an alias");
+  }
+  await writeFile(destination, text, { flag: "wx", mode: 0o600 });
+}
+
 /** Detects valid OCR image MIME types from binary magic bytes. */
 export function detectImageMimeType(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 2) return null;
@@ -375,62 +439,75 @@ export function parseArgs(argv) {
     markdownOut: "",
     help: false,
   };
+  function selectMode(mode) {
+    if (mode !== "live" && mode !== "mock") throw new Error("Invalid --mode");
+    if (opts.mode && opts.mode !== mode)
+      throw new Error("Conflicting mode or --gateway-url options");
+    opts.mode = mode;
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    const value = () => {
+      const next = argv[++i];
+      if (!next?.trim() || next.startsWith("--") || next === "-h") {
+        throw new Error("Missing value for " + arg);
+      }
+      return next;
+    };
     switch (arg) {
       case "-h":
       case "--help":
         opts.help = true;
         break;
       case "--mock":
-        opts.mode = "mock";
+        selectMode("mock");
         break;
       case "--mode":
-        opts.mode = String(argv[++i] ?? "").toLowerCase();
+        selectMode(value().toLowerCase());
         break;
       case "--gateway-url":
-        opts.gatewayUrl = String(argv[++i] ?? "");
-        if (!opts.mode) opts.mode = "live";
+        opts.gatewayUrl = value();
+        selectMode("live");
         break;
       case "--api-key":
-        opts.apiKey = String(argv[++i] ?? "");
+        opts.apiKey = value();
         break;
       case "--duration-sec":
-        opts.durationSec = Number(argv[++i]);
+        opts.durationSec = Number(value());
         break;
       case "--sigkill-count":
-        opts.sigkillCount = Number(argv[++i]);
+        opts.sigkillCount = Number(value());
         break;
       case "--target-pid":
       case "--target-pids":
-        opts.targetPids.push(...parsePidList(argv[++i]));
+        opts.targetPids.push(...parsePidList(value()));
         break;
       case "--corpus-dir":
-        opts.corpusDir = String(argv[++i] ?? "").trim();
+        opts.corpusDir = value().trim();
         break;
       case "--chat-model":
-        opts.chatModel = String(argv[++i] ?? "");
+        opts.chatModel = value();
         break;
       case "--embed-model":
-        opts.embedModel = String(argv[++i] ?? "");
+        opts.embedModel = value();
         break;
       case "--asr-model":
-        opts.asrModel = String(argv[++i] ?? "");
+        opts.asrModel = value();
         break;
       case "--tts-model":
-        opts.ttsModel = String(argv[++i] ?? "");
+        opts.ttsModel = value();
         break;
       case "--ocr-model":
-        opts.ocrModel = String(argv[++i] ?? "");
+        opts.ocrModel = value();
         break;
       case "--format":
-        opts.format = String(argv[++i] ?? "").toLowerCase();
+        opts.format = value().toLowerCase();
         break;
       case "--json-out":
-        opts.jsonOut = String(argv[++i] ?? "");
+        opts.jsonOut = value();
         break;
       case "--markdown-out":
-        opts.markdownOut = String(argv[++i] ?? "");
+        opts.markdownOut = value();
         break;
       default:
         throw new Error(`Unknown flag: ${arg}`);
@@ -456,7 +533,7 @@ export function parseArgs(argv) {
   if (opts.durationSec === null) {
     opts.durationSec = opts.mode === "mock" ? 6 : 14_400; // 4 hours default in live mode
   }
-  if (!Number.isFinite(opts.durationSec) || opts.durationSec <= 0) {
+  if (!Number.isFinite(opts.durationSec * 1000) || opts.durationSec <= 0) {
     throw new Error("--duration-sec must be a positive number");
   }
   if (opts.sigkillCount === null) {
@@ -465,9 +542,9 @@ export function parseArgs(argv) {
   if (
     !Number.isInteger(opts.sigkillCount) ||
     opts.sigkillCount < 0 ||
-    opts.sigkillCount > 10
+    opts.sigkillCount > C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts
   ) {
-    throw new Error("--sigkill-count must be an integer between 0 and 10");
+    throw new Error("--sigkill-count must be an integer between 0 and 3");
   }
   if (opts.mode === "live" && opts.sigkillCount > 0) {
     throw new Error(
@@ -2130,7 +2207,12 @@ export async function runMultimodalSoak(opts, deps = {}) {
       durationSec,
       roundsCompleted: round,
       endpoint: isMock ? "mock://127.0.0.1" : sanitizeLedgerText(baseUrl),
-      models,
+      models: Object.fromEntries(
+        Object.entries(models).map(([kind, id]) => [
+          kind,
+          sanitizeLedgerText(id),
+        ]),
+      ),
       host: {
         platform: process.platform,
         arch: process.arch,
@@ -2251,22 +2333,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
     };
 
     const markdown = formatMarkdownLedger(report);
-    if (opts.jsonOut) {
-      await mkdir(path.dirname(path.resolve(opts.jsonOut)), {
-        recursive: true,
-      });
-      await writeFile(
-        opts.jsonOut,
-        sanitizeLedgerText(`${JSON.stringify(report, null, 2)}\n`),
-        "utf8",
-      );
-    }
-    if (opts.markdownOut) {
-      await mkdir(path.dirname(path.resolve(opts.markdownOut)), {
-        recursive: true,
-      });
-      await writeFile(opts.markdownOut, markdown, "utf8");
-    }
+    if (opts.jsonOut)
+      await writeLedger(opts.jsonOut, serializeLedger(report) + "\n");
+    if (opts.markdownOut) await writeLedger(opts.markdownOut, markdown);
     return { report, markdown };
   } finally {
     if (mockGw) {
@@ -2312,13 +2381,13 @@ if (isMain) {
     }
     const { report, markdown } = await runMultimodalSoak(opts);
     if (opts.format === "json") {
-      console.log(sanitizeLedgerText(JSON.stringify(report, null, 2)));
+      console.log(serializeLedger(report));
     } else if (opts.format === "markdown") {
       process.stdout.write(markdown);
     } else {
       process.stdout.write(markdown);
       console.log("\n```json");
-      console.log(sanitizeLedgerText(JSON.stringify(report, null, 2)));
+      console.log(serializeLedger(report));
       console.log("```");
     }
     if (report.verdict === "FAIL") {
@@ -2327,7 +2396,9 @@ if (isMain) {
       process.exitCode = 2;
     }
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(
+      sanitizeLedgerText(err instanceof Error ? err.message : String(err)),
+    );
     process.exitCode = 1;
   }
 }
