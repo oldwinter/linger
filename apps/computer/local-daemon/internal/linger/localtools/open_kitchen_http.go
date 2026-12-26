@@ -494,7 +494,7 @@ func writeOpenKitchenCodedError(w http.ResponseWriter, defaultStatus int, defaul
 	switch code {
 	case "BROWSER_ENV_NOT_FOUND":
 		status = http.StatusNotFound
-	case "ENV_NAME_EXISTS", "ENV_LIMIT_REACHED", "DEFAULT_ENV_PROTECTED":
+	case "ENV_NAME_EXISTS", "ENV_LIMIT_REACHED", "DEFAULT_ENV_PROTECTED", "ENV_STOP_FAILED":
 		status = http.StatusConflict
 	case "INVALID_ENV_ID", "INVALID_ENV_NAME", "INVALID_ENV_COLOR", "RESERVED_ENV_NAME", "INVALID_DOMAIN", "COOKIE_DOMAIN_MISMATCH", "EMPTY_COOKIE_TEXT", "INVALID_COOKIE_FORMAT", "NO_COOKIES_FOUND", "NO_VALID_COOKIES", "TOO_MANY_COOKIES":
 		status = http.StatusBadRequest

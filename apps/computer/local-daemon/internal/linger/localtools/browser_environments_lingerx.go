@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -43,7 +44,11 @@ const (
 	maxBrowserEnvNameRunes       = 40
 	maxManualCookiePayloadBytes  = 64 * 1024
 	maxManualCookiesPerImport    = 200
+	maxRejectedDomainsCount      = 10
+	maxRejectedDomainsTotalChars = 256
 )
+
+const browserEnvToolNote = " Isolated browser environments: pass optional browser_env (environment ID or name, e.g. 'default' or 'work') to run in that container; omitting it keeps the current environment, and unknown or deleted values fail with BROWSER_ENV_NOT_FOUND."
 
 var browserEnvIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
@@ -311,14 +316,91 @@ func buildBrowserEnvironmentsSnapshot(custom []BrowserEnvironment) BrowserEnviro
 	}
 }
 
+// browserEnvLifecycleLock returns the per-environment RWMutex that serializes
+// deletion (write lock) against concurrent browser launches, cookie imports,
+// and visited-site writes (read lock).
+func (m *Manager) browserEnvLifecycleLock(rawEnvID string) *sync.RWMutex {
+	envID := strings.ToLower(strings.TrimSpace(rawEnvID))
+	if envID == "" {
+		envID = DefaultBrowserEnvironmentID
+	}
+	m.browserEnvLockMu.Lock()
+	defer m.browserEnvLockMu.Unlock()
+	if m.browserEnvLocks == nil {
+		m.browserEnvLocks = map[string]*sync.RWMutex{}
+	}
+	lock := m.browserEnvLocks[envID]
+	if lock == nil {
+		lock = &sync.RWMutex{}
+		m.browserEnvLocks[envID] = lock
+	}
+	return lock
+}
+
+func (m *Manager) registerLaunchingBrowser(b *nativeBrowser, envID string) {
+	if m == nil || b == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.launchingBrowsers == nil {
+		m.launchingBrowsers = map[*nativeBrowser]string{}
+	}
+	m.launchingBrowsers[b] = envID
+	m.mu.Unlock()
+}
+
+func (m *Manager) unregisterLaunchingBrowser(b *nativeBrowser) {
+	if m == nil || b == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.launchingBrowsers, b)
+	m.mu.Unlock()
+}
+
+func (m *Manager) isBrowserEnvDeletingLocked(envID string) bool {
+	return m != nil && m.deletingBrowserEnvs != nil && m.deletingBrowserEnvs[envID]
+}
+
+func (m *Manager) isBrowserEnvActive(rawEnvID string) bool {
+	if m == nil {
+		return false
+	}
+	envID, err := normalizeBrowserEnvID(rawEnvID, true)
+	if err != nil {
+		return false
+	}
+	if envID == DefaultBrowserEnvironmentID {
+		return true
+	}
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	if m.isBrowserEnvDeletingLocked(envID) {
+		return false
+	}
+	for _, env := range m.loadCustomBrowserEnvironmentsLocked() {
+		if env.ID == envID {
+			return true
+		}
+	}
+	return false
+}
+
 // ListBrowserEnvironments returns the built-in default environment followed by
-// all persisted custom color-tagged browser environments.
+// all persisted custom color-tagged browser environments (excluding any
+// environment currently undergoing deletion).
 func (m *Manager) ListBrowserEnvironments() BrowserEnvironmentsSnapshot {
 	if m == nil {
 		return buildBrowserEnvironmentsSnapshot(nil)
 	}
 	m.browserEnvMu.Lock()
-	custom := m.loadCustomBrowserEnvironmentsLocked()
+	rawCustom := m.loadCustomBrowserEnvironmentsLocked()
+	custom := make([]BrowserEnvironment, 0, len(rawCustom))
+	for _, env := range rawCustom {
+		if !m.isBrowserEnvDeletingLocked(env.ID) {
+			custom = append(custom, env)
+		}
+	}
 	m.browserEnvMu.Unlock()
 	return buildBrowserEnvironmentsSnapshot(custom)
 }
@@ -512,7 +594,9 @@ func (m *Manager) UpdateBrowserEnvironment(rawID, rawName, rawColor string) (Bro
 // DeleteBrowserEnvironment permanently removes a custom browser environment:
 // it stops every running browser process in that environment, deletes its
 // isolated profile directories, cookie jar, and saved site metadata, and
-// removes it from the registry. Deleting "default" is hard-rejected.
+// removes it from the registry. If stopping any active process or session
+// fails, deletion aborts immediately without removing disk data or registry
+// metadata. Deleting "default" is hard-rejected.
 func (m *Manager) DeleteBrowserEnvironment(ctx context.Context, rawID string) (BrowserEnvironmentsSnapshot, error) {
 	if m == nil {
 		return buildBrowserEnvironmentsSnapshot(nil), errors.New("manager unavailable")
@@ -531,16 +615,38 @@ func (m *Manager) DeleteBrowserEnvironment(ctx context.Context, rawID string) (B
 			break
 		}
 	}
-	m.browserEnvMu.Unlock()
-	if idx < 0 {
+	if idx < 0 || m.isBrowserEnvDeletingLocked(id) {
+		m.browserEnvMu.Unlock()
 		return BrowserEnvironmentsSnapshot{}, codedErrorf(
 			"BROWSER_ENV_NOT_FOUND",
 			"browser environment %q not found",
 			id,
 		)
 	}
+	if m.deletingBrowserEnvs == nil {
+		m.deletingBrowserEnvs = map[string]bool{}
+	}
+	m.deletingBrowserEnvs[id] = true
+	m.browserEnvMu.Unlock()
 
-	if err := m.ClearAllOpenKitchenBrowserSessionsForEnv(ctx, id); err != nil {
+	defer func() {
+		m.browserEnvMu.Lock()
+		delete(m.deletingBrowserEnvs, id)
+		m.browserEnvMu.Unlock()
+	}()
+
+	// Cancel active Open Kitchen sessions first so any in-flight browser
+	// launch waiting on op.ctx unwinds promptly before taking the write lock.
+	var initialStopErr error
+	if m.openKitchen != nil {
+		initialStopErr = m.openKitchen.StopSessionsForEnv(ctx, id)
+	}
+
+	envLock := m.browserEnvLifecycleLock(id)
+	envLock.Lock()
+	defer envLock.Unlock()
+
+	if err := m.clearAllOpenKitchenBrowserSessionsForEnvLocked(ctx, id, initialStopErr); err != nil {
 		return BrowserEnvironmentsSnapshot{}, err
 	}
 
@@ -701,17 +807,57 @@ func normalizeCookieSameSite(raw string) string {
 	}
 }
 
+func sanitizeRejectedCookieDomainLabel(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || strings.Contains(trimmed, "*") || strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/ \t\r\n") {
+		return "(invalid)"
+	}
+	stripped := strings.TrimPrefix(trimmed, ".")
+	if !isValidRFC1123Domain(stripped) {
+		return "(invalid)"
+	}
+	return stripped
+}
+
+func boundedRejectedDomainsList(rejectedSet map[string]bool) []string {
+	if len(rejectedSet) == 0 {
+		return nil
+	}
+	sorted := make([]string, 0, len(rejectedSet))
+	for label := range rejectedSet {
+		sorted = append(sorted, label)
+	}
+	slices.Sort(sorted)
+	out := make([]string, 0, min(len(sorted), maxRejectedDomainsCount))
+	totalChars := 0
+	for _, label := range sorted {
+		if len(out) >= maxRejectedDomainsCount {
+			break
+		}
+		extra := len(label)
+		if len(out) > 0 {
+			extra += 2 // ", "
+		}
+		if len(out) > 0 && totalChars+extra > maxRejectedDomainsTotalChars {
+			break
+		}
+		out = append(out, label)
+		totalChars += extra
+	}
+	return out
+}
+
 func validateSingleDomainCookieHost(rawHost, targetDomain string) (string, bool) {
 	trimmed := strings.ToLower(strings.TrimSpace(rawHost))
 	if trimmed == "" {
 		return targetDomain, true
 	}
 	if strings.Contains(trimmed, "*") || strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/ \t\r\n") {
-		return trimmed, false
+		return "(invalid)", false
 	}
 	stripped := strings.TrimPrefix(trimmed, ".")
 	if !isValidRFC1123Domain(stripped) {
-		return trimmed, false
+		return "(invalid)", false
 	}
 	if !hostMatchesManagedDomain(stripped, targetDomain) {
 		return stripped, false
@@ -914,11 +1060,7 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 		cookieDomain, ok := validateSingleDomainCookieHost(item.Domain, domain)
 		if !ok {
 			rejectedCount++
-			label := strings.TrimSpace(item.Domain)
-			if label == "" {
-				label = "(invalid)"
-			}
-			rejectedDomainsSet[label] = true
+			rejectedDomainsSet[sanitizeRejectedCookieDomainLabel(item.Domain)] = true
 			continue
 		}
 		cookiePath := strings.TrimSpace(item.Path)
@@ -945,11 +1087,7 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 		cookieNames = append(cookieNames, name)
 	}
 
-	rejectedDomains := make([]string, 0, len(rejectedDomainsSet))
-	for d := range rejectedDomainsSet {
-		rejectedDomains = append(rejectedDomains, d)
-	}
-	slices.Sort(rejectedDomains)
+	rejectedDomains := boundedRejectedDomainsList(rejectedDomainsSet)
 
 	preview := BrowserEnvCookieImportPreview{
 		Domain:          domain,
@@ -1021,10 +1159,6 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	if m == nil {
 		return BrowserEnvCookieImportResult{}, errors.New("manager unavailable")
 	}
-	env, err := m.ResolveBrowserEnvironment(rawEnvID)
-	if err != nil {
-		return BrowserEnvCookieImportResult{}, err
-	}
 	preview, cookies, parseErr := ParseManualCookiesForDomain(targetDomain, rawText)
 	if parseErr != nil || !preview.CanImport {
 		if parseErr != nil {
@@ -1032,8 +1166,32 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 		}
 		return BrowserEnvCookieImportResult{}, codedError("INVALID_COOKIE_IMPORT", "cookie import validation failed")
 	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return BrowserEnvCookieImportResult{}, err
+	}
+
+	envLock := m.browserEnvLifecycleLock(env.ID)
+	envLock.RLock()
+	if !m.isBrowserEnvActive(env.ID) {
+		envLock.RUnlock()
+		return BrowserEnvCookieImportResult{}, codedErrorf(
+			"BROWSER_ENV_NOT_FOUND",
+			"browser environment %q not found",
+			env.ID,
+		)
+	}
 
 	m.browserEnvMu.Lock()
+	if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
+		m.browserEnvMu.Unlock()
+		envLock.RUnlock()
+		return BrowserEnvCookieImportResult{}, codedErrorf(
+			"BROWSER_ENV_NOT_FOUND",
+			"browser environment %q not found",
+			env.ID,
+		)
+	}
 	jar := m.loadBrowserEnvCookieJarLocked(env.ID)
 	if jar.Domains == nil {
 		jar.Domains = map[string][]parsedBrowserCookie{}
@@ -1042,6 +1200,7 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	saveErr := m.saveBrowserEnvCookieJarLocked(jar)
 	m.browserEnvMu.Unlock()
 	if saveErr != nil {
+		envLock.RUnlock()
 		return BrowserEnvCookieImportResult{}, saveErr
 	}
 
@@ -1067,12 +1226,15 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	appliedLive := false
 	for _, b := range running {
 		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
+			envLock.RUnlock()
 			return BrowserEnvCookieImportResult{}, cErr
 		}
 		appliedLive = true
 	}
 
-	m.recordOpenKitchenVisitedSiteForEnv(env.ID, "https://"+preview.Domain)
+	m.recordOpenKitchenVisitedSiteForEnvHeld(env.ID, "https://"+preview.Domain)
+	envLock.RUnlock()
+
 	sites, _ := m.ListOpenKitchenProfileSitesForEnv(ctx, env.ID)
 	return BrowserEnvCookieImportResult{
 		EnvID:         env.ID,
@@ -1082,6 +1244,42 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 		AppliedLive:   appliedLive,
 		ProfileSites:  sites,
 	}, nil
+}
+
+// attachBrowserEnvToToolSchemas adds the optional "browser_env" string property
+// to local browser tool schemas that declare a JSON object "properties" map,
+// exposing isolated environment selection without changing public OpenAPI
+// contracts or mutating Playwright MCP's own schema definitions.
+func attachBrowserEnvToToolSchemas(tools []tool) []tool {
+	envProp := map[string]any{
+		"type":        "string",
+		"description": "Optional isolated browser environment ID or name (for example, 'default' or 'work'). Omitting it keeps the current environment; unknown or deleted values fail with BROWSER_ENV_NOT_FOUND.",
+	}
+	for i := range tools {
+		if len(tools[i].InputSchema) == 0 {
+			continue
+		}
+		var schemaDoc map[string]any
+		if json.Unmarshal(tools[i].InputSchema, &schemaDoc) != nil {
+			continue
+		}
+		if schemaDoc["type"] != "object" {
+			continue
+		}
+		props, ok := schemaDoc["properties"].(map[string]any)
+		if !ok || props == nil {
+			props = map[string]any{}
+			schemaDoc["properties"] = props
+		}
+		if _, exists := props["browser_env"]; exists {
+			continue
+		}
+		props["browser_env"] = envProp
+		if encoded, err := json.Marshal(schemaDoc); err == nil {
+			tools[i].InputSchema = encoded
+		}
+	}
+	return tools
 }
 
 func decodeJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
@@ -1143,6 +1341,34 @@ func (op *operation) setBrowserEnvID(envID string) {
 	}
 	op.mu.Lock()
 	op.browserEnvID = normalized
+	op.mu.Unlock()
+}
+
+func (op *operation) resetBrowserEnvID() {
+	if op == nil {
+		return
+	}
+	op.mu.Lock()
+	op.browserEnvID = ""
+	op.mu.Unlock()
+}
+
+func (op *operation) hasExplicitBrowserEnvID() bool {
+	if op == nil {
+		return false
+	}
+	op.mu.Lock()
+	explicit := op.browserEnvID != ""
+	op.mu.Unlock()
+	return explicit
+}
+
+func (op *operation) clearLastBrowserURL() {
+	if op == nil {
+		return
+	}
+	op.mu.Lock()
+	op.lastBrowserURL = ""
 	op.mu.Unlock()
 }
 

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +18,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	_ "modernc.org/sqlite"
@@ -541,5 +545,610 @@ func TestBrowserEnvironmentsSwitchPreservesPendingReturn(t *testing.T) {
 	_, err := op.nativeBrowserCallUnchecked(t.Context(), "browser_snapshot", json.RawMessage(`{"browser_env":"work"}`))
 	if !errors.Is(err, errNotSent) || op.getBrowserEnvID() != DefaultBrowserEnvironmentID || op.pages.returnedID != "original" {
 		t.Fatalf("environment switch disturbed the pending return, err=%v", err)
+	}
+}
+
+func TestOpenKitchenCrossEnvSwitchSessionIdentityFrameIsolationAndStop(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("Work", "purple")
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+
+	var (
+		captureMu       sync.Mutex
+		capturedTargets []string
+	)
+	m.openKitchen.captureFrameFn = func(_ context.Context, endpoint string) (*openKitchenCapturedFrame, error) {
+		captureMu.Lock()
+		capturedTargets = append(capturedTargets, endpoint)
+		captureMu.Unlock()
+		return &openKitchenCapturedFrame{
+			DataURL: "data:image/jpeg;base64,AAAA",
+			Width:   1280,
+			Height:  800,
+		}, nil
+	}
+
+	op := &operation{
+		manager:  m,
+		spec:     provider.OperationSpec{AgentID: "agent-1", ScopeID: "room-1"},
+		identity: mcpproxy.OperationIdentity{OperationID: "op-cross-env"},
+		ctx:      t.Context(),
+	}
+	nbDefault := &nativeBrowser{
+		agentID:  "agent-1",
+		envID:    DefaultBrowserEnvironmentID,
+		endpoint: "http://127.0.0.1:41001",
+		profile:  "/tmp/default-profile",
+		done:     make(chan struct{}),
+	}
+	nbWork := &nativeBrowser{
+		agentID:  "agent-1",
+		envID:    work.ID,
+		endpoint: "http://127.0.0.1:41002",
+		profile:  "/tmp/work-profile",
+		done:     make(chan struct{}),
+	}
+	op.setNativeBrowser(nbDefault)
+
+	// Step 1: Default environment captures strictly from default endpoint.
+	h1, mustWait := m.openKitchen.TryRecordStepStart(op, "browser_navigate", json.RawMessage(`{"url":"https://personal.example"}`))
+	if mustWait || h1.rec == nil {
+		t.Fatalf("expected step 1 handle, mustWait=%v", mustWait)
+	}
+	if h1.rec.browserEnvID != DefaultBrowserEnvironmentID || h1.rec.browserEnvColor != DefaultBrowserEnvironmentColor {
+		t.Fatalf("expected default env metadata on step 1, got id=%q color=%q", h1.rec.browserEnvID, h1.rec.browserEnvColor)
+	}
+	m.openKitchen.RecordStepResultForHandle(t.Context(), h1, "browser_navigate", "https://personal.example", "Personal", true)
+
+	// Step 2: Default -> Work switch happens BEFORE TryRecordStepStart so
+	// session identity and Watch PiP color update immediately and stale default
+	// endpoint/frame are wiped before Work launches.
+	if err := op.prepareBrowserEnvBeforeStep(t.Context(), "browser_navigate", json.RawMessage(`{"url":"https://work.example","browser_env":"work"}`)); err != nil {
+		t.Fatalf("prepareBrowserEnvBeforeStep(work): %v", err)
+	}
+	h2, mustWait := m.openKitchen.TryRecordStepStart(op, "browser_navigate", json.RawMessage(`{"url":"https://work.example","browser_env":"work"}`))
+	if mustWait || h2.rec == nil {
+		t.Fatalf("expected step 2 handle, mustWait=%v", mustWait)
+	}
+	snapStart := m.openKitchen.Snapshot(true, 0)
+	if len(snapStart.Sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(snapStart.Sessions))
+	}
+	if snapStart.Sessions[0].BrowserEnvID != work.ID || snapStart.Sessions[0].BrowserEnvName != "Work" || snapStart.Sessions[0].BrowserEnvColor != "purple" {
+		t.Fatalf("step start did not reflect Work env immediately: %+v", snapStart.Sessions[0])
+	}
+	if snapStart.Sessions[0].FrameDataURL != "" {
+		t.Fatalf("stale default frame leaked into Work step start: %q", snapStart.Sessions[0].FrameDataURL)
+	}
+
+	// Simulate Work browser becoming ready and completing step 2.
+	op.setNativeBrowser(nbWork)
+	m.openKitchen.RecordStepResultForHandle(t.Context(), h2, "browser_navigate", "https://work.example", "Work", true)
+
+	// Stopping Default sessions must NOT stop the active Work session.
+	if err := m.openKitchen.StopSessionsForEnv(t.Context(), DefaultBrowserEnvironmentID); err != nil {
+		t.Fatalf("StopSessionsForEnv(default): %v", err)
+	}
+	if op.openKitchenStopped.Load() {
+		t.Fatal("StopSessionsForEnv(default) wrongly stopped Work session")
+	}
+
+	// Step 3: Work -> Default with userChrome (nb == nil) MUST clear Work's
+	// endpoint/profile/frame and NEVER capture another frame from Work's CDP.
+	if err := op.prepareBrowserEnvBeforeStep(t.Context(), "browser_navigate", json.RawMessage(`{"url":"https://user.example","browser_env":"default"}`)); err != nil {
+		t.Fatalf("prepareBrowserEnvBeforeStep(default): %v", err)
+	}
+	h3, mustWait := m.openKitchen.TryRecordStepStart(op, "browser_navigate", json.RawMessage(`{"url":"https://user.example","browser_env":"default"}`))
+	if mustWait || h3.rec == nil {
+		t.Fatalf("expected step 3 handle, mustWait=%v", mustWait)
+	}
+	// Owner everyday Chrome takes over Default; nativeBrowser stays nil.
+	op.setUserChrome(&browserConnection{Profile: "Default"})
+	m.openKitchen.RecordStepResultForHandle(t.Context(), h3, "browser_navigate", "https://user.example", "User Chrome", true)
+
+	snapAfter := m.openKitchen.Snapshot(true, 0)
+	if snapAfter.Sessions[0].Isolated {
+		t.Fatalf("expected isolated=false after switching back to userChrome: %+v", snapAfter.Sessions[0])
+	}
+	if snapAfter.Sessions[0].BrowserEnvID != "" || snapAfter.Sessions[0].BrowserEnvColor != "" || snapAfter.Sessions[0].FrameDataURL != "" {
+		t.Fatalf("expected cleared Work env identity and frame on userChrome session: %+v", snapAfter.Sessions[0])
+	}
+	captureMu.Lock()
+	gotTargets := append([]string(nil), capturedTargets...)
+	captureMu.Unlock()
+	if len(gotTargets) != 2 || gotTargets[0] != nbDefault.endpoint || gotTargets[1] != nbWork.endpoint {
+		t.Fatalf("unexpected frame capture targets (cross-env leak): %v", gotTargets)
+	}
+
+	// Verify StopSessionsForEnv checks op/nb live env even if rec.browserEnvID is stale.
+	workDone := make(chan struct{})
+	workStopped := false
+	opStale := &operation{
+		manager:  m,
+		spec:     provider.OperationSpec{AgentID: "agent-2"},
+		identity: mcpproxy.OperationIdentity{OperationID: "op-stale-rec"},
+		ctx:      t.Context(),
+	}
+	opStale.setBrowserEnvID(work.ID)
+	staleNB := &nativeBrowser{
+		agentID: "agent-2",
+		envID:   work.ID,
+		done:    workDone,
+		stop: func() {
+			workStopped = true
+			close(workDone)
+		},
+	}
+	opStale.setNativeBrowser(staleNB)
+	m.mu.Lock()
+	m.browsers[browserInstanceMapKey("agent-2", work.ID)] = staleNB
+	m.mu.Unlock()
+
+	m.openKitchen.mu.Lock()
+	m.openKitchen.sessions["op-stale-rec"] = &openKitchenSessionRecord{
+		sessionID:    "op-stale-rec",
+		op:           opStale,
+		agentID:      "agent-2",
+		state:        OpenKitchenStateBrowsing,
+		isolated:     true,
+		browserEnvID: DefaultBrowserEnvironmentID, // intentionally stale
+		updatedAt:    time.Now(),
+	}
+	m.openKitchen.mu.Unlock()
+
+	if err := m.openKitchen.StopSessionsForEnv(t.Context(), work.ID); err != nil {
+		t.Fatalf("StopSessionsForEnv(work): %v", err)
+	}
+	if !opStale.openKitchenStopped.Load() || !workStopped {
+		t.Fatalf("expected StopSessionsForEnv(work) to stop op with stale rec.browserEnvID, stopped=%v nbStopped=%v", opStale.openKitchenStopped.Load(), workStopped)
+	}
+}
+
+func TestBrowserEnvironmentsDeletedStickyEnvHardFailsAndNoSilentRecreate(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("Work", "blue")
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+
+	op := &operation{
+		manager:  m,
+		spec:     provider.OperationSpec{AgentID: "agent-1"},
+		identity: mcpproxy.OperationIdentity{OperationID: "op-deleted-sticky"},
+		ctx:      t.Context(),
+	}
+	op.setBrowserEnvID(work.ID)
+
+	if _, err := m.DeleteBrowserEnvironment(t.Context(), work.ID); err != nil {
+		t.Fatalf("delete work: %v", err)
+	}
+
+	// 1. Parameterless follow-up call reusing sticky deleted env MUST hard-fail
+	// with BROWSER_ENV_NOT_FOUND and clear the stale sticky pointer without
+	// silently falling back to default or recreating <root>/envs/work.
+	_, callErr := op.nativeBrowserCallUnchecked(t.Context(), "browser_snapshot", json.RawMessage(`{}`))
+	if callErr == nil || !strings.Contains(callErr.Error(), "BROWSER_ENV_NOT_FOUND") {
+		t.Fatalf("expected BROWSER_ENV_NOT_FOUND on deleted sticky env, got %v", callErr)
+	}
+	if op.hasExplicitBrowserEnvID() {
+		t.Fatalf("expected stale sticky browserEnvID cleared, still %q", op.getBrowserEnvID())
+	}
+
+	// 2. Direct nativeBrowserForEnv on deleted env MUST fail before EnsureDir.
+	if _, nbErr := m.nativeBrowserForEnv(t.Context(), "agent-1", work.ID); nbErr == nil || !strings.Contains(nbErr.Error(), "BROWSER_ENV_NOT_FOUND") {
+		t.Fatalf("expected nativeBrowserForEnv to reject deleted env, got %v", nbErr)
+	}
+	envRoot := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles", "envs", work.ID)
+	if _, statErr := os.Stat(envRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted env directory was silently recreated: statErr=%v", statErr)
+	}
+
+	// 3. Open Kitchen session sync on an op with an unresolved custom env MUST
+	// NOT silently fabricate Default metadata or retain an endpoint.
+	opGhost := &operation{
+		manager:  m,
+		spec:     provider.OperationSpec{AgentID: "agent-2"},
+		identity: mcpproxy.OperationIdentity{OperationID: "op-ghost-env"},
+		ctx:      t.Context(),
+	}
+	opGhost.setBrowserEnvID(work.ID)
+	opGhost.setNativeBrowser(&nativeBrowser{
+		agentID:  "agent-2",
+		envID:    work.ID,
+		endpoint: "http://127.0.0.1:41999",
+		done:     make(chan struct{}),
+	})
+	handle := m.openKitchen.RecordStepStart(opGhost, "browser_snapshot", json.RawMessage(`{}`))
+	if handle.rec == nil {
+		t.Fatal("expected session record")
+	}
+	if handle.rec.browserEnvID == DefaultBrowserEnvironmentID || handle.rec.browserEnvName == DefaultBrowserEnvironmentName {
+		t.Fatalf("unresolved env silently fell back to Default metadata: id=%q name=%q color=%q", handle.rec.browserEnvID, handle.rec.browserEnvName, handle.rec.browserEnvColor)
+	}
+	if handle.rec.browserEndpoint != "" {
+		t.Fatalf("expected endpoint cleared for unresolved env, got %q", handle.rec.browserEndpoint)
+	}
+}
+
+func TestBrowserEnvironmentsConcurrentDeleteImportLaunchAndSitesRace(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	for iter := 0; iter < 6; iter++ {
+		env, _, err := m.CreateBrowserEnvironment(fmt.Sprintf("Race Env %d", iter), "teal")
+		if err != nil {
+			t.Fatalf("create iter %d: %v", iter, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_, _ = m.DeleteBrowserEnvironment(t.Context(), env.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "sid=race123")
+		}()
+		go func() {
+			defer wg.Done()
+			m.recordOpenKitchenVisitedSiteForEnv(env.ID, "https://github.com/team")
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = m.nativeBrowserForEnv(t.Context(), "agent-race", env.ID)
+		}()
+		wg.Wait()
+
+		// Ensure env is deleted if a writer held the read lock before Delete started.
+		if m.isBrowserEnvActive(env.ID) {
+			if _, delErr := m.DeleteBrowserEnvironment(t.Context(), env.ID); delErr != nil {
+				t.Fatalf("cleanup delete iter %d: %v", iter, delErr)
+			}
+		}
+
+		// After Delete completes, NO stale jar, sites file, or env profile dir may remain.
+		if _, err := os.Stat(m.browserEnvCookieJarPath(env.ID)); !os.IsNotExist(err) {
+			t.Fatalf("iter %d: cookie jar survived delete: %v", iter, err)
+		}
+		if _, err := os.Stat(m.openKitchenSitesPathForEnv(env.ID)); !os.IsNotExist(err) {
+			t.Fatalf("iter %d: sites file survived delete: %v", iter, err)
+		}
+		envDir := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles", "envs", env.ID)
+		if _, err := os.Stat(envDir); !os.IsNotExist(err) {
+			t.Fatalf("iter %d: env profile dir survived delete: %v", iter, err)
+		}
+	}
+}
+
+func TestBrowserEnvironmentsManagedLaunchArgsPerOS(t *testing.T) {
+	profile := "/tmp/linger/envs/work/abc123"
+
+	macArgs := strings.Join(nativeBrowserLaunchArgsForOS(profile, true, "darwin"), " ")
+	for _, want := range []string{"--user-data-dir=" + profile, "--use-mock-keychain", "--host-resolver-rules=", "--proxy-server=http://127.0.0.1:0", "--disable-quic"} {
+		if !strings.Contains(macArgs, want) {
+			t.Fatalf("macOS launch args missing %q: %s", want, macArgs)
+		}
+	}
+	if strings.Contains(macArgs, "--password-store=basic") {
+		t.Fatalf("macOS launch args should not add Linux --password-store=basic: %s", macArgs)
+	}
+
+	linuxArgs := strings.Join(nativeBrowserLaunchArgsForOS(profile, true, "linux"), " ")
+	for _, want := range []string{"--user-data-dir=" + profile, "--use-mock-keychain", "--password-store=basic", "--host-resolver-rules=", "--proxy-server=http://127.0.0.1:0", "--disable-quic"} {
+		if !strings.Contains(linuxArgs, want) {
+			t.Fatalf("Linux launch args missing %q: %s", want, linuxArgs)
+		}
+	}
+}
+
+func TestBrowserEnvironmentsDeleteAbortsWhenStopFails(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("Work", "orange")
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+
+	// Shorten close timeouts for deterministic fast failure injection.
+	origClose := nativeBrowserCloseLimit
+	origGraceful := nativeBrowserGracefulCloseLimit
+	nativeBrowserCloseLimit = 40 * time.Millisecond
+	nativeBrowserGracefulCloseLimit = 10 * time.Millisecond
+	t.Cleanup(func() {
+		nativeBrowserCloseLimit = origClose
+		nativeBrowserGracefulCloseLimit = origGraceful
+	})
+
+	root := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles")
+	workProfile := nativeBrowserProfileDir(root, "agent-1", work.ID)
+	seedOfflineSQLiteCookies(t, workProfile, []string{".github.com"})
+	if _, err := m.ImportBrowserEnvCookies(t.Context(), work.ID, "github.com", "sid=keepme"); err != nil {
+		t.Fatalf("import cookies: %v", err)
+	}
+
+	// Inject a stuck browser process whose stop() fails to close done.
+	stuckDone := make(chan struct{})
+	t.Cleanup(func() { close(stuckDone) })
+	stuckNB := &nativeBrowser{
+		agentID: "agent-1",
+		envID:   work.ID,
+		profile: workProfile,
+		done:    stuckDone,
+		stop:    func() {}, // intentionally leaves process alive
+	}
+	op := &operation{
+		manager:  m,
+		spec:     provider.OperationSpec{AgentID: "agent-1"},
+		identity: mcpproxy.OperationIdentity{OperationID: "op-stuck-work"},
+		ctx:      t.Context(),
+	}
+	op.setBrowserEnvID(work.ID)
+	op.setNativeBrowser(stuckNB)
+	m.openKitchen.RecordStepStart(op, "browser_snapshot", json.RawMessage(`{}`))
+
+	m.mu.Lock()
+	m.browsers[browserInstanceMapKey("agent-1", work.ID)] = stuckNB
+	m.mu.Unlock()
+
+	_, delErr := m.DeleteBrowserEnvironment(t.Context(), work.ID)
+	if delErr == nil {
+		t.Fatal("expected DeleteBrowserEnvironment to fail when process stop is unconfirmed")
+	}
+	if !strings.Contains(delErr.Error(), "ENV_STOP_FAILED") || !errors.Is(delErr, mcpproxy.ErrCleanupUnconfirmed) {
+		t.Fatalf("expected ENV_STOP_FAILED wrapping ErrCleanupUnconfirmed, got %v", delErr)
+	}
+
+	// Every disk artifact and the registry entry MUST remain intact!
+	if _, err := os.Stat(workProfile); err != nil {
+		t.Fatalf("profile dir was deleted despite stop failure: %v", err)
+	}
+	if _, err := os.Stat(m.browserEnvCookieJarPath(work.ID)); err != nil {
+		t.Fatalf("cookie jar was deleted despite stop failure: %v", err)
+	}
+	if _, err := os.Stat(m.openKitchenSitesPathForEnv(work.ID)); err != nil {
+		t.Fatalf("sites file was deleted despite stop failure: %v", err)
+	}
+	if _, err := m.ResolveBrowserEnvironment(work.ID); err != nil {
+		t.Fatalf("work env disappeared from registry despite stop failure: %v", err)
+	}
+}
+
+func TestBrowserEnvironmentsUnifiedLaneAndJournalIsolation(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	j, err := openJournal(filepath.Join(m.options.StateDirectory, "computer-tools", "action-journal.json"))
+	if err != nil {
+		t.Fatalf("openJournal: %v", err)
+	}
+	m.journal = j
+	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+
+	// Hold the default lane for agent-1; operations in Work env MUST use
+	// browserLaneForEnv("agent-1", "work") and never contend with default.
+	_, releaseDefaultLane, err := m.holdLane(t.Context(), browserLane("agent-1"))
+	if err != nil {
+		t.Fatalf("hold default lane: %v", err)
+	}
+	defer releaseDefaultLane()
+
+	// 1. evidence.browserScreenshot acquires work lane without deadlocking on default lane.
+	opWork := &operation{
+		manager: m,
+		spec:    provider.OperationSpec{AgentID: "agent-1"},
+	}
+	opWork.setBrowserEnvID("work")
+	shotCtx, shotCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer shotCancel()
+	// op.browser is nil, so browserScreenshot returns nil immediately AFTER
+	// successfully acquiring browserLaneForEnv("agent-1", "work").
+	if shot := opWork.browserScreenshot(shotCtx); shot != nil {
+		t.Fatalf("expected nil screenshot with nil browser, got %+v", shot)
+	}
+	if shotCtx.Err() != nil {
+		t.Fatalf("browserScreenshot blocked on default lane instead of work lane: %v", shotCtx.Err())
+	}
+
+	// 2. Holding work lane DOES block opWork.browserScreenshot until context expires.
+	_, releaseWorkLane, err := m.holdLane(t.Context(), browserLaneForEnv("agent-1", "work"))
+	if err != nil {
+		t.Fatalf("hold work lane: %v", err)
+	}
+	blockedCtx, blockedCancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	_ = opWork.browserScreenshot(blockedCtx)
+	blockedCancel()
+	if !errors.Is(blockedCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected work browserScreenshot to wait on work lane, ctx err=%v", blockedCtx.Err())
+	}
+
+	// 3. credential_vault.vaultFillCall acquires work lane (blocks while work lane is held).
+	vaultSvc, err := credentialvault.NewService(credentialvault.ServiceOptions{
+		StateDirectory:         m.options.StateDirectory,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	m.credentialVault = vaultSvc
+	vaultBlockedCtx, vaultBlockedCancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	_, vaultErr := opWork.vaultFillCall(vaultBlockedCtx, json.RawMessage(`{"vault_ref":"v1","fields":[{"field":"password","ref":"e1"}]}`))
+	vaultBlockedCancel()
+	if vaultErr == nil || !errors.Is(vaultBlockedCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected vaultFillCall to block on work lane, err=%v ctxErr=%v", vaultErr, vaultBlockedCtx.Err())
+	}
+	releaseWorkLane()
+
+	// 4. takeover_page checks work's namedJournal (not default's).
+	workJournal, err := m.namedJournal(browserLaneForEnv("agent-1", "work"))
+	if err != nil {
+		t.Fatalf("work journal: %v", err)
+	}
+	defaultJournal, err := m.namedJournal(browserLane("agent-1"))
+	if err != nil {
+		t.Fatalf("default journal: %v", err)
+	}
+	rec, err := workJournal.begin(t.Context(), actionIdentity{AgentID: "agent-1", OperationID: "op-work", Session: "s1"})
+	if err != nil {
+		t.Fatalf("work journal begin: %v", err)
+	}
+	if err := rec.finish(false); err != nil {
+		t.Fatalf("work journal finish(false): %v", err)
+	}
+	if !workJournal.blocked() {
+		t.Fatal("expected work journal to be blocked")
+	}
+	if defaultJournal.blocked() {
+		t.Fatal("default journal must remain isolated from work journal")
+	}
+}
+
+func TestBrowserEnvironmentsToolSchemaAndUIPageRouting(t *testing.T) {
+	catalog := []tool{
+		{Name: "browser_navigate", Description: "Navigate.", InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
+		{Name: "browser_snapshot", Description: "Snapshot.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
+		{Name: "browser_tabs", Description: "Tabs.", InputSchema: json.RawMessage(`{"type":"object","properties":{"action":{"type":"string"}}}`)},
+		{Name: "browser_click", Description: "Click.", InputSchema: json.RawMessage(`{"type":"object","properties":{"ref":{"type":"string"}}}`)},
+	}
+	described := describeBrowserMode(append([]tool(nil), catalog...), false, false, true)
+	if described[3].Description != "Click." {
+		t.Fatalf("expected browser_click description unchanged, got %q", described[3].Description)
+	}
+	for _, item := range described {
+		var s struct {
+			Properties map[string]struct {
+				Type string `json:"type"`
+			} `json:"properties"`
+			Required []string `json:"required"`
+		}
+		if err := json.Unmarshal(item.InputSchema, &s); err != nil {
+			t.Fatalf("unmarshal %s schema: %v", item.Name, err)
+		}
+		prop, ok := s.Properties["browser_env"]
+		if !ok || prop.Type != "string" {
+			t.Fatalf("%s schema missing optional browser_env string property: %s", item.Name, string(item.InputSchema))
+		}
+		for _, req := range s.Required {
+			if req == "browser_env" {
+				t.Fatalf("%s must keep browser_env optional", item.Name)
+			}
+		}
+	}
+
+	// End-to-end ui.page(url, {browserEnv}) forwarding through QuickJS runtime.mjs.
+	m := newTestBrowserEnvManager(t)
+	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	var (
+		callsMu   sync.Mutex
+		navEvents []string
+	)
+	fixture := newUIRuntimeDriverFixture(t, false, "browser", []string{"browser_navigate", "browser_snapshot"}, func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		envRef, _, parseErr := extractBrowserEnvFromArgs(args)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if envRef != "" {
+			if _, resolveErr := m.ResolveBrowserEnvironment(envRef); resolveErr != nil {
+				return nil, resolveErr
+			}
+		}
+		if name == "browser_navigate" {
+			callsMu.Lock()
+			navEvents = append(navEvents, envRef)
+			callsMu.Unlock()
+		}
+		return json.RawMessage(`{"content":[{"type":"text","text":"### Page\n- Page URL: https://github.com/\n- Page Title: GitHub\n### Snapshot\n- heading \"GitHub\" [ref=e1]"}]}`), nil
+	})
+	clearReviewer, err := fixture.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatalf("RegisterToolReviewer: %v", err)
+	}
+	defer clearReviewer()
+
+	out := fixture.execute(t, `
+		await ui.page("https://github.com/", { browserEnv: "work" });
+		await ui.page("https://github.com/", { browserEnv: "default" });
+		return "routed-ok";
+	`)
+	if strings.Contains(string(out), `"isError":true`) || !strings.Contains(string(out), "routed-ok") {
+		t.Fatalf("expected ui.page env routing to succeed, got: %s", string(out))
+	}
+	callsMu.Lock()
+	gotNav := append([]string(nil), navEvents...)
+	callsMu.Unlock()
+	if len(gotNav) != 2 || gotNav[0] != "work" || gotNav[1] != "default" {
+		t.Fatalf("expected two navigations routed to [work default], got %v", gotNav)
+	}
+
+	errOut := fixture.execute(t, `await ui.page("https://github.com/", { browserEnv: "no-such-env" }); return "should-fail";`)
+	if !strings.Contains(string(errOut), "BROWSER_ENV_NOT_FOUND") {
+		t.Fatalf("expected unknown browserEnv to fail with BROWSER_ENV_NOT_FOUND, got: %s", string(errOut))
+	}
+}
+
+func TestManualCookieRejectedDomainsSanitizedAndBounded(t *testing.T) {
+	// 1. Oversized bogus domain text must never be echoed verbatim.
+	hugeRaw := strings.Repeat("evil-payload-", 4000)
+	payload, _ := json.Marshal([]map[string]any{
+		{"name": "a", "value": "1", "domain": hugeRaw, "path": "/"},
+	})
+	preview, _, err := ParseManualCookiesForDomain("github.com", string(payload))
+	if err == nil || preview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+		t.Fatalf("expected COOKIE_DOMAIN_MISMATCH, preview=%+v err=%v", preview, err)
+	}
+	if len(preview.RejectedDomains) != 1 || preview.RejectedDomains[0] != "(invalid)" {
+		t.Fatalf("expected sanitized [(invalid)], got %+v", preview.RejectedDomains)
+	}
+	if len(preview.ErrorMessage) > 512 {
+		t.Fatalf("error message echoed oversized domain (%d bytes)", len(preview.ErrorMessage))
+	}
+
+	// 2. Many distinct foreign domains are bounded to <= 10 entries and <= 256 chars.
+	entries := make([]map[string]any, 0, 25)
+	for i := 0; i < 25; i++ {
+		entries = append(entries, map[string]any{
+			"name":   fmt.Sprintf("c%d", i),
+			"value":  "1",
+			"domain": fmt.Sprintf(".foreign-%02d.example.org", i),
+			"path":   "/",
+		})
+	}
+	manyPayload, _ := json.Marshal(entries)
+	manyPreview, _, err := ParseManualCookiesForDomain("github.com", string(manyPayload))
+	if err == nil || manyPreview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+		t.Fatalf("expected COOKIE_DOMAIN_MISMATCH, got %+v err=%v", manyPreview, err)
+	}
+	if len(manyPreview.RejectedDomains) > maxRejectedDomainsCount {
+		t.Fatalf("rejectedDomains exceeded max count %d: got %d", maxRejectedDomainsCount, len(manyPreview.RejectedDomains))
+	}
+	if joined := strings.Join(manyPreview.RejectedDomains, ", "); len(joined) > maxRejectedDomainsTotalChars {
+		t.Fatalf("rejectedDomains exceeded max length %d: got %d (%q)", maxRejectedDomainsTotalChars, len(joined), joined)
+	}
+
+	// 3. Multi-leading-dot domain must be rejected as (invalid).
+	dotPreview, _, dotErr := ParseManualCookiesForDomain("github.com", `[{"name":"a","value":"1","domain":"..github.com"}]`)
+	if dotErr == nil || dotPreview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" || len(dotPreview.RejectedDomains) != 1 || dotPreview.RejectedDomains[0] != "(invalid)" {
+		t.Fatalf("expected ..github.com rejected as (invalid), preview=%+v err=%v", dotPreview, dotErr)
+	}
+}
+
+func TestBrowserEnvironmentsSwitchClearsLastBrowserURL(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	op := &operation{
+		manager: m,
+		spec:    provider.OperationSpec{AgentID: "agent-1"},
+	}
+	op.updateLastBrowserURL("https://personal-bank.example/account")
+	if got := op.getLastBrowserURL(); got == "" {
+		t.Fatal("expected lastBrowserURL set before switch")
+	}
+	if err := op.prepareBrowserEnvBeforeStep(t.Context(), "browser_snapshot", json.RawMessage(`{"browser_env":"work"}`)); err != nil {
+		t.Fatalf("switch to work: %v", err)
+	}
+	if got := op.getLastBrowserURL(); got != "" {
+		t.Fatalf("expected lastBrowserURL cleared after env switch, got %q", got)
 	}
 }

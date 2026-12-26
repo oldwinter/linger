@@ -6,8 +6,10 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -61,7 +63,10 @@ export function BrowserEnvSwitcher({
   } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuTitleId = useId();
+  const menuHintId = useId();
 
   const supportsEnvs = Boolean(getOpenKitchenBridge()?.listEnvironments);
 
@@ -105,7 +110,7 @@ export function BrowserEnvSwitcher({
       const target = event.target as Node;
       if (
         rootRef.current?.contains(target) ||
-        menuRef.current?.contains(target)
+        popoverRef.current?.contains(target)
       ) {
         return;
       }
@@ -114,6 +119,7 @@ export function BrowserEnvSwitcher({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -123,6 +129,53 @@ export function BrowserEnvSwitcher({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    if (!menu) return;
+    const selected = menu.querySelector<HTMLElement>(
+      '[role="menuitemradio"][aria-checked="true"]',
+    );
+    const first = menu.querySelector<HTMLElement>(
+      '[role="menuitemradio"], [role="menuitem"]',
+    );
+    (selected ?? first)?.focus();
+  }, [open]);
+
+  function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const items = Array.from(
+      menu.querySelectorAll<HTMLElement>(
+        '[role="menuitemradio"], [role="menuitem"]',
+      ),
+    );
+    if (items.length === 0) return;
+    const currentIdx = items.findIndex(
+      (item) => item === document.activeElement,
+    );
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowDown") {
+      nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    } else if (event.key === "ArrowUp") {
+      nextIdx =
+        currentIdx < 0
+          ? items.length - 1
+          : (currentIdx - 1 + items.length) % items.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = items.length - 1;
+    } else if (event.key === "Tab") {
+      setOpen(false);
+      return;
+    }
+    if (nextIdx !== null) {
+      event.preventDefault();
+      items[nextIdx]?.focus();
+    }
+  }
 
   if (!supportsEnvs) return null;
 
@@ -151,7 +204,7 @@ export function BrowserEnvSwitcher({
         onChange(res.environment.id);
       }
     }
-    return { ok: res.ok, error: res.error };
+    return { ok: res.ok, code: res.code, error: res.error };
   }
 
   return (
@@ -188,11 +241,9 @@ export function BrowserEnvSwitcher({
         {open && typeof document !== "undefined"
           ? createPortal(
               <div
-                aria-label={t(bm.switcherMenuTitle)}
                 className="fixed z-50 w-56 rounded-xl border border-border bg-card p-1.5 shadow-lg"
                 data-testid="url-preview-env-menu"
-                ref={menuRef}
-                role="menu"
+                ref={popoverRef}
                 style={
                   menuPos
                     ? { left: menuPos.left, top: menuPos.top }
@@ -200,76 +251,97 @@ export function BrowserEnvSwitcher({
                 }
               >
                 <div className="px-2 py-1">
-                  <p className="text-2xs font-semibold text-foreground">
+                  <p
+                    className="text-2xs font-semibold text-foreground"
+                    id={menuTitleId}
+                  >
                     {t(bm.switcherMenuTitle)}
                   </p>
-                  <p className="text-[11px] text-app-muted">
+                  <p className="text-[11px] text-app-muted" id={menuHintId}>
                     {t(bm.switcherHint)}
                   </p>
                 </div>
                 <div className="my-1 border-t border-border" />
-                <div className="max-h-56 space-y-0.5 overflow-y-auto">
-                  {environments.map((env) => {
-                    const label = env.isDefault
-                      ? t(bm.defaultEnvName)
-                      : env.name;
-                    const style = getBrowserEnvColorStyle(
-                      env.isDefault ? "neutral" : env.color,
-                    );
-                    const selected = env.id === activeEnv.id;
-                    return (
-                      <button
-                        aria-checked={selected}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors",
-                          selected
-                            ? "bg-accent font-medium text-foreground"
-                            : "text-foreground hover:bg-accent/60",
-                        )}
-                        data-testid={`url-preview-env-option-${env.id}`}
-                        key={env.id}
-                        onClick={() => {
-                          setOpen(false);
-                          if (env.id !== envId) {
-                            onChange(env.id);
-                          }
-                        }}
-                        role="menuitemradio"
-                        type="button"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <span
-                            aria-hidden="true"
-                            className="size-2 shrink-0 rounded-full"
-                            style={style.dotStyle}
-                          />
-                          <span className="truncate">{label}</span>
-                        </span>
-                        {selected ? (
-                          <Icon
-                            className="shrink-0 text-foreground"
-                            icon={Tick02Icon}
-                            size={13}
-                          />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="my-1 border-t border-border" />
-                <button
-                  className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                  data-testid="url-preview-env-new"
-                  onClick={() => {
-                    setOpen(false);
-                    setCreating(true);
-                  }}
-                  role="menuitem"
-                  type="button"
+                <div
+                  aria-describedby={menuHintId}
+                  aria-labelledby={menuTitleId}
+                  onKeyDown={handleMenuKeyDown}
+                  ref={menuRef}
+                  role="menu"
+                  tabIndex={-1}
                 >
-                  <Icon icon={Add01Icon} size={13} />
-                  <span>{t(bm.newEnvironment)}</span>
-                </button>
+                  <div
+                    className="max-h-56 space-y-0.5 overflow-y-auto"
+                    role="group"
+                  >
+                    {environments.map((env) => {
+                      const label = env.isDefault
+                        ? t(bm.defaultEnvName)
+                        : env.name;
+                      const style = getBrowserEnvColorStyle(
+                        env.isDefault ? "neutral" : env.color,
+                      );
+                      const selected = env.id === activeEnv.id;
+                      return (
+                        <button
+                          aria-checked={selected}
+                          className={cn(
+                            "flex min-h-7 w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus",
+                            selected
+                              ? "bg-accent font-medium text-foreground"
+                              : "text-foreground hover:bg-accent/60",
+                          )}
+                          data-testid={`url-preview-env-option-${env.id}`}
+                          key={env.id}
+                          onClick={() => {
+                            setOpen(false);
+                            if (env.id !== envId) {
+                              onChange(env.id);
+                            }
+                            triggerRef.current?.focus();
+                          }}
+                          role="menuitemradio"
+                          tabIndex={-1}
+                          type="button"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className="size-2 shrink-0 rounded-full"
+                              style={style.dotStyle}
+                            />
+                            <span className="truncate">{label}</span>
+                          </span>
+                          {selected ? (
+                            <Icon
+                              className="shrink-0 text-foreground"
+                              icon={Tick02Icon}
+                              size={13}
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    className="my-1 border-t border-border"
+                    role="separator"
+                  />
+                  <button
+                    className="flex min-h-7 w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
+                    data-testid="url-preview-env-new"
+                    onClick={() => {
+                      setOpen(false);
+                      setCreating(true);
+                    }}
+                    role="menuitem"
+                    tabIndex={-1}
+                    type="button"
+                  >
+                    <Icon icon={Add01Icon} size={13} />
+                    <span>{t(bm.newEnvironment)}</span>
+                  </button>
+                </div>
               </div>,
               document.body,
             )

@@ -10,7 +10,13 @@ import {
   RefreshIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -19,6 +25,7 @@ import { cn } from "@/lib/cn";
 
 import { getBrowserEnvColorStyle } from "./browser-env-lingerx/browser-env-colors";
 import { BrowserEnvCookieImportModal } from "./browser-env-lingerx/browser-env-cookie-import-modal";
+import { resolveBrowserEnvErrorMessage } from "./browser-env-lingerx/browser-env-errors";
 import { browserEnvMessages as bm } from "./browser-env-lingerx/browser-env-lingerx.messages";
 import {
   BrowserEnvDeleteDialog,
@@ -93,6 +100,7 @@ export function OpenKitchenSessionsSection({
   const installingPackRef = useRef(false);
   const loadSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
+  const envTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const bridge = getOpenKitchenBridge();
   const supportsEnvs = Boolean(bridge?.listEnvironments);
@@ -204,7 +212,11 @@ export function OpenKitchenSessionsSection({
       );
       if (selection !== selectionSeqRef.current) return;
       if (!res.ok) {
-        setErrorText(t(m.sessionsError));
+        setErrorText(
+          res.code
+            ? resolveBrowserEnvErrorMessage(t, res.code)
+            : t(m.sessionsError),
+        );
         return;
       }
       if (res.profileSites) {
@@ -234,7 +246,11 @@ export function OpenKitchenSessionsSection({
       if (selection !== selectionSeqRef.current) return;
       setConfirmClearAll(false);
       if (!res.ok) {
-        setErrorText(t(m.sessionsError));
+        setErrorText(
+          res.code
+            ? resolveBrowserEnvErrorMessage(t, res.code)
+            : t(m.sessionsError),
+        );
         return;
       }
       if (res.profileSites) {
@@ -266,7 +282,7 @@ export function OpenKitchenSessionsSection({
       if (res.ok && res.snapshot) {
         setEnvironments(res.snapshot.environments);
       }
-      return { ok: res.ok, error: res.error };
+      return { ok: res.ok, code: res.code, error: res.error };
     }
     const res = await createBrowserEnvironment(input);
     if (res.ok && res.snapshot) {
@@ -276,20 +292,47 @@ export function OpenKitchenSessionsSection({
         setConfirmClearAll(false);
       }
     }
-    return { ok: res.ok, error: res.error };
+    return { ok: res.ok, code: res.code, error: res.error };
   }
 
   async function handleDeleteEnv(envId: string) {
     setErrorText(null);
     setStatusNotice(null);
     const res = await deleteBrowserEnvironment(envId);
-    if (res.ok && res.snapshot) {
+    if (res.snapshot) {
       setEnvironments(res.snapshot.environments);
+    }
+    if (res.ok && res.snapshot) {
       setSelectedEnvId("default");
       setConfirmClearAll(false);
       void refreshOpenKitchenSnapshot();
     }
-    return { ok: res.ok, error: res.error };
+    return { ok: res.ok, code: res.code, error: res.error };
+  }
+
+  function handleEnvTabKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) {
+    if (environments.length <= 1) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIdx = (idx + 1) % environments.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIdx = (idx - 1 + environments.length) % environments.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = environments.length - 1;
+    }
+    if (nextIdx === null) return;
+    event.preventDefault();
+    const nextEnv = environments[nextIdx];
+    if (!nextEnv) return;
+    setSelectedEnvId(nextEnv.id);
+    setConfirmClearAll(false);
+    setStatusNotice(null);
+    envTabRefs.current[nextEnv.id]?.focus();
   }
 
   async function handlePreviewPackInstall() {
@@ -406,86 +449,103 @@ export function OpenKitchenSessionsSection({
 
       {supportsEnvs ? (
         <div
-          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3"
+          className="mt-3 border-t border-border pt-3"
           data-testid="browser-env-bar"
         >
-          <div
-            aria-label={t(bm.envTabListAria)}
-            className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-            role="tablist"
-          >
-            {environments.map((env) => {
-              const selected = env.id === activeEnv.id;
-              const label = env.isDefault ? t(bm.defaultEnvName) : env.name;
-              const style = getBrowserEnvColorStyle(
-                env.isDefault ? "neutral" : env.color,
-              );
-              return (
-                <button
-                  aria-selected={selected}
-                  className={cn(
-                    "inline-flex max-w-40 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus",
-                    selected
-                      ? "border-border bg-app-surface-soft text-foreground shadow-xs"
-                      : "border-border bg-background text-app-muted hover:bg-accent hover:text-foreground",
-                  )}
-                  data-testid={`browser-env-tab-${env.id}`}
-                  key={env.id}
-                  onClick={() => {
-                    setSelectedEnvId(env.id);
-                    setConfirmClearAll(false);
-                    setStatusNotice(null);
-                  }}
-                  role="tab"
-                  style={selected ? style.badgeStyle : undefined}
-                  type="button"
-                >
-                  <span
-                    aria-hidden="true"
-                    className="size-2 shrink-0 rounded-full"
-                    style={style.dotStyle}
-                  />
-                  <span className="truncate">{label}</span>
-                </button>
-              );
-            })}
-            <Button
-              data-testid="browser-env-add-button"
-              disabled={customEnvCount >= 16}
-              onClick={() => {
-                setStatusNotice(null);
-                setEditingEnv("create");
-              }}
-              size="compact"
-              tone="ghost"
-            >
-              <Icon icon={Add01Icon} size={13} />
-              <span>{t(bm.newEnvironment)}</span>
-            </Button>
-          </div>
-          {!activeEnv.isDefault ? (
-            <div className="flex shrink-0 items-center gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <div
+                aria-label={t(bm.envTabListAria)}
+                className="flex min-w-0 flex-wrap items-center gap-1.5"
+                role="tablist"
+              >
+                {environments.map((env, idx) => {
+                  const selected = env.id === activeEnv.id;
+                  const label = env.isDefault ? t(bm.defaultEnvName) : env.name;
+                  const style = getBrowserEnvColorStyle(
+                    env.isDefault ? "neutral" : env.color,
+                  );
+                  return (
+                    <button
+                      aria-controls="browser-env-sites-panel"
+                      aria-selected={selected}
+                      className={cn(
+                        "inline-flex min-h-7 max-w-40 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus",
+                        selected
+                          ? "border-border bg-app-surface-soft text-foreground shadow-xs"
+                          : "border-border bg-background text-app-muted hover:bg-accent hover:text-foreground",
+                      )}
+                      data-testid={`browser-env-tab-${env.id}`}
+                      id={`browser-env-tab-${env.id}`}
+                      key={env.id}
+                      onClick={() => {
+                        setSelectedEnvId(env.id);
+                        setConfirmClearAll(false);
+                        setStatusNotice(null);
+                      }}
+                      onKeyDown={(event) => handleEnvTabKeyDown(event, idx)}
+                      ref={(node) => {
+                        envTabRefs.current[env.id] = node;
+                      }}
+                      role="tab"
+                      style={selected ? style.badgeStyle : undefined}
+                      tabIndex={selected ? 0 : -1}
+                      type="button"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="size-2 shrink-0 rounded-full"
+                        style={style.dotStyle}
+                      />
+                      <span className="truncate">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
               <Button
-                data-testid="browser-env-edit-button"
-                onClick={() => setEditingEnv(activeEnv)}
+                data-testid="browser-env-add-button"
+                disabled={customEnvCount >= 16}
+                onClick={() => {
+                  setStatusNotice(null);
+                  setEditingEnv("create");
+                }}
                 size="compact"
                 tone="ghost"
               >
-                <Icon icon={Edit02Icon} size={13} />
-                <span>{t(bm.editEnvironment)}</span>
-              </Button>
-              <Button
-                data-testid="browser-env-delete-button"
-                data-voice-risk="never"
-                onClick={() => setDeletingEnv(activeEnv)}
-                size="compact"
-                tone="ghost"
-              >
-                <Icon icon={Delete02Icon} size={13} />
-                <span>{t(bm.deleteEnvironment)}</span>
+                <Icon icon={Add01Icon} size={13} />
+                <span>{t(bm.newEnvironment)}</span>
               </Button>
             </div>
-          ) : null}
+            {!activeEnv.isDefault ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  data-testid="browser-env-edit-button"
+                  onClick={() => setEditingEnv(activeEnv)}
+                  size="compact"
+                  tone="ghost"
+                >
+                  <Icon icon={Edit02Icon} size={13} />
+                  <span>{t(bm.editEnvironment)}</span>
+                </Button>
+                <Button
+                  data-testid="browser-env-delete-button"
+                  data-voice-risk="never"
+                  onClick={() => setDeletingEnv(activeEnv)}
+                  size="compact"
+                  tone="ghost"
+                >
+                  <Icon icon={Delete02Icon} size={13} />
+                  <span>{t(bm.deleteEnvironment)}</span>
+                </Button>
+              </div>
+            ) : null}
+          </div>
+          <p
+            className="mt-2 text-[11px] leading-4 text-app-muted"
+            data-testid="browser-env-manage-hint"
+          >
+            {t(bm.envManageHint)}
+          </p>
         </div>
       ) : null}
 
@@ -599,61 +659,69 @@ export function OpenKitchenSessionsSection({
         </p>
       ) : null}
 
-      {sites.length === 0 ? (
-        <p className="mt-3 text-xs text-app-muted">
-          {supportsEnvs
-            ? t(bm.emptyInEnv, { name: activeEnvLabel })
-            : t(m.sessionsEmpty)}
-        </p>
-      ) : (
-        <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
-          {sites.map((site) => {
-            const busy = signingOutDomain === site.domain;
-            return (
-              <li
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:flex-nowrap"
-                key={site.domain}
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-app-muted">
-                    <Icon icon={Globe02Icon} size={14} />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                        {site.domain}
-                      </span>
-                      {site.activeSession ? (
-                        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-app-status-success-surface px-1.5 py-0.5 text-2xs font-medium text-app-status-success-text">
-                          <span
-                            aria-hidden="true"
-                            className="size-1.5 shrink-0 rounded-full bg-app-success"
-                          />
-                          {t(m.sessionsActiveBadge)}
+      <div
+        aria-labelledby={
+          supportsEnvs ? `browser-env-tab-${activeEnv.id}` : undefined
+        }
+        id={supportsEnvs ? "browser-env-sites-panel" : undefined}
+        role={supportsEnvs ? "tabpanel" : undefined}
+      >
+        {sites.length === 0 ? (
+          <p className="mt-3 text-xs text-app-muted">
+            {supportsEnvs
+              ? t(bm.emptyInEnv, { name: activeEnvLabel })
+              : t(m.sessionsEmpty)}
+          </p>
+        ) : (
+          <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
+            {sites.map((site) => {
+              const busy = signingOutDomain === site.domain;
+              return (
+                <li
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:flex-nowrap"
+                  key={site.domain}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-app-muted">
+                      <Icon icon={Globe02Icon} size={14} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                          {site.domain}
                         </span>
-                      ) : null}
+                        {site.activeSession ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-app-status-success-surface px-1.5 py-0.5 text-2xs font-medium text-app-status-success-text">
+                            <span
+                              aria-hidden="true"
+                              className="size-1.5 shrink-0 rounded-full bg-app-success"
+                            />
+                            {t(m.sessionsActiveBadge)}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <Button
-                  data-voice-risk="never"
-                  disabled={signingOutDomain !== null || clearingAll}
-                  onClick={() => void handleSignOut(site.domain)}
-                  size="compact"
-                  tone="ghost"
-                >
-                  <Icon icon={Logout03Icon} size={13} />
-                  <span>
-                    {busy
-                      ? t(m.sessionsSigningOutSite)
-                      : t(m.sessionsSignOutSite)}
-                  </span>
-                </Button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                  <Button
+                    data-voice-risk="never"
+                    disabled={signingOutDomain !== null || clearingAll}
+                    onClick={() => void handleSignOut(site.domain)}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    <Icon icon={Logout03Icon} size={13} />
+                    <span>
+                      {busy
+                        ? t(m.sessionsSigningOutSite)
+                        : t(m.sessionsSignOutSite)}
+                    </span>
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
       {!compact ? <WatchPipPreferencesCard /> : null}
 
       {editingEnv ? (

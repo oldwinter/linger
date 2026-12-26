@@ -22,7 +22,10 @@ import type {
 } from "../open-kitchen-types";
 import { OpenKitchenViewportCard } from "../open-kitchen-viewport";
 import { UrlPreviewPanel } from "@/features/rooms/task-sidebar/url-preview-panel";
+import { setLanguage } from "@/i18n/language";
+import zhCnShard from "@/i18n/locales/lingerx/browser-env-lingerx.zh-CN.json";
 import { getBrowserEnvColorStyle } from "./browser-env-colors";
+import { browserEnvMessages } from "./browser-env-lingerx.messages";
 
 function createSnapshot(): OpenKitchenSnapshot {
   return {
@@ -195,10 +198,11 @@ describe("browser-env-lingerx", () => {
     delete (window as OpenKitchenWindow).lingerDesktop;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
     resetOpenKitchenStoreForTests();
     delete (window as OpenKitchenWindow).lingerDesktop;
+    await act(() => setLanguage("en"));
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
@@ -418,5 +422,165 @@ describe("browser-env-lingerx", () => {
     expect(place.mock.invocationCallOrder[1]).toBeGreaterThan(
       open.mock.invocationCallOrder[1]!,
     );
+  });
+
+  it("localizes daemon/IPC error codes and cookie format labels in zh-CN without raw English strings", async () => {
+    // 100% key symmetry between English messages and zh-CN shard.
+    const enKeys = Object.keys(browserEnvMessages).sort();
+    const zhKeys = Object.keys(zhCnShard.browserEnv).sort();
+    expect(zhKeys).toEqual(enKeys);
+
+    await act(() => setLanguage("zh-CN"));
+    const bridge = createEnvBridge();
+    vi.mocked(bridge.createEnvironment!).mockResolvedValueOnce({
+      ok: false,
+      code: "ENV_LIMIT_REACHED",
+      error: "RAW_ENGLISH_LIMIT_ERROR",
+    });
+    vi.mocked(bridge.deleteEnvironment!).mockResolvedValueOnce({
+      ok: false,
+      code: "ENV_STOP_FAILED",
+      error: "RAW_ENGLISH_STOP_ERROR",
+    });
+    vi.mocked(bridge.importCookies!).mockResolvedValueOnce({
+      ok: false,
+      code: "PREVIEW_COOKIE_WRITE_FAILED",
+      error: "RAW_ENGLISH_ELECTRON_WRITE_ERROR",
+    });
+    (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
+
+    render(<OpenKitchenSessionsSection />);
+    await screen.findByText("legacy.org");
+
+    // 1. Create env failure maps ENV_LIMIT_REACHED -> errorLimitReached in zh-CN.
+    fireEvent.click(screen.getByTestId("browser-env-add-button"));
+    fireEvent.change(screen.getByTestId("browser-env-name-input"), {
+      target: { value: "Overflow" },
+    });
+    fireEvent.click(screen.getByTestId("browser-env-save-button"));
+    const formError = await screen.findByTestId("browser-env-form-error");
+    expect(formError.textContent).toBe(zhCnShard.browserEnv.errorLimitReached);
+    expect(formError.textContent).not.toContain("RAW_ENGLISH_LIMIT_ERROR");
+
+    fireEvent.click(
+      within(screen.getByTestId("browser-env-edit-form")).getByRole("button", {
+        name: zhCnShard.browserEnv.cancel,
+      }),
+    );
+
+    // 2. Delete env failure maps ENV_STOP_FAILED in zh-CN.
+    fireEvent.click(screen.getByTestId("browser-env-tab-work"));
+    await screen.findByText("github.com");
+    fireEvent.click(screen.getByTestId("browser-env-delete-button"));
+    await screen.findByTestId("browser-env-delete-dialog");
+    fireEvent.click(screen.getByTestId("browser-env-delete-confirm"));
+    const delDialog = screen.getByTestId("browser-env-delete-dialog");
+    await waitFor(() => {
+      expect(within(delDialog).getByRole("alert").textContent).toBe(
+        zhCnShard.browserEnv.errorEnvStopFailed,
+      );
+    });
+    expect(delDialog.textContent).not.toContain("RAW_ENGLISH_STOP_ERROR");
+    fireEvent.click(
+      within(delDialog).getByRole("button", {
+        name: zhCnShard.browserEnv.cancel,
+      }),
+    );
+
+    // 3. Cookie modal maps COOKIE_DOMAIN_MISMATCH, format label, and PREVIEW_COOKIE_WRITE_FAILED.
+    fireEvent.click(screen.getByTestId("browser-env-paste-cookies-button"));
+    await screen.findByTestId("browser-env-cookie-import-modal");
+    fireEvent.change(screen.getByTestId("browser-env-cookie-domain-input"), {
+      target: { value: "linear.app" },
+    });
+    fireEvent.change(screen.getByTestId("browser-env-cookie-text-input"), {
+      target: { value: '[{"name":"a","value":"1","domain":".evil.com"}]' },
+    });
+    fireEvent.click(screen.getByTestId("browser-env-cookie-preview-button"));
+    const mismatchErr = await screen.findByTestId(
+      "browser-env-cookie-import-error",
+    );
+    expect(mismatchErr.textContent).toContain("evil.com");
+    expect(mismatchErr.textContent).not.toContain("Blocked:");
+
+    fireEvent.change(screen.getByTestId("browser-env-cookie-text-input"), {
+      target: { value: "_gh_sess=abc; logged_in=yes" },
+    });
+    fireEvent.click(screen.getByTestId("browser-env-cookie-preview-button"));
+    const previewOk = await screen.findByTestId(
+      "browser-env-cookie-preview-ok",
+    );
+    expect(previewOk.textContent).toContain(zhCnShard.browserEnv.formatHeader);
+    expect(previewOk.textContent).not.toContain("(header)");
+
+    fireEvent.click(screen.getByTestId("browser-env-cookie-confirm-button"));
+    const writeErr = await screen.findByTestId(
+      "browser-env-cookie-import-error",
+    );
+    expect(writeErr.textContent).toBe(
+      zhCnShard.browserEnv.errorPreviewCookieWriteFailed,
+    );
+    expect(writeErr.textContent).not.toContain(
+      "RAW_ENGLISH_ELECTRON_WRITE_ERROR",
+    );
+  });
+
+  it("enforces WAI-ARIA tablist/menu structure, keyboard navigation, and >=28px swatch touch targets", async () => {
+    const bridge = createEnvBridge();
+    (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
+
+    render(<OpenKitchenSessionsSection />);
+    await screen.findByText("legacy.org");
+
+    // Add button must sit OUTSIDE role="tablist", and every child inside tablist is a tab with aria-controls.
+    const tablist = screen.getByRole("tablist");
+    const addBtn = screen.getByTestId("browser-env-add-button");
+    expect(tablist.contains(addBtn)).toBe(false);
+    const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs).toHaveLength(2);
+    for (const tab of tabs) {
+      expect(tab.getAttribute("aria-controls")).toBe("browser-env-sites-panel");
+    }
+    expect(screen.getByRole("tabpanel").id).toBe("browser-env-sites-panel");
+    expect(screen.getByTestId("browser-env-manage-hint")).not.toBeNull();
+
+    // ArrowRight switches from Default to Work and moves focus.
+    tabs[0]!.focus();
+    fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
+    await screen.findByText("github.com");
+    expect(document.activeElement).toBe(tabs[1]);
+
+    // Color swatches in create modal have >= 36px touch targets (size-9) and arrow-key support.
+    fireEvent.click(addBtn);
+    const blueRadio = await screen.findByTestId("browser-env-color-blue");
+    const greenRadio = screen.getByTestId("browser-env-color-green");
+    expect(blueRadio.className).toContain("size-9");
+    blueRadio.focus();
+    fireEvent.keyDown(blueRadio, { key: "ArrowRight" });
+    expect(greenRadio.getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(greenRadio);
+    cleanup();
+
+    // BrowserEnvSwitcher menu keeps prose outside role="menu" and supports ArrowDown/Escape.
+    const onChange = vi.fn();
+    const { BrowserEnvSwitcher } = await import("./browser-env-switcher");
+    render(<BrowserEnvSwitcher envId="default" onChange={onChange} />);
+    const trigger = await screen.findByTestId("url-preview-env-switcher");
+    fireEvent.click(trigger);
+    const menu = await screen.findByRole("menu");
+    expect(menu.querySelector("p")).toBeNull();
+    const menuItems = within(menu).getAllByRole("menuitemradio");
+    expect(menuItems).toHaveLength(2);
+    expect(within(menu).getByRole("separator")).not.toBeNull();
+    expect(within(menu).getByRole("menuitem")).not.toBeNull();
+
+    expect(document.activeElement).toBe(menuItems[0]);
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(menuItems[1]);
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+    expect(document.activeElement).toBe(trigger);
   });
 });

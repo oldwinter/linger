@@ -177,6 +177,27 @@ func (m *Manager) recordOpenKitchenVisitedSiteForEnv(envID, rawURL string) {
 	if m == nil || isLoopbackOrLocalBrowserURL(rawURL) {
 		return
 	}
+	normalized, err := normalizeBrowserEnvID(envID, true)
+	if err != nil {
+		return
+	}
+	if normalized == DefaultBrowserEnvironmentID {
+		m.recordOpenKitchenVisitedSiteForEnvHeld(normalized, rawURL)
+		return
+	}
+	envLock := m.browserEnvLifecycleLock(normalized)
+	envLock.RLock()
+	defer envLock.RUnlock()
+	if !m.isBrowserEnvActive(normalized) {
+		return
+	}
+	m.recordOpenKitchenVisitedSiteForEnvHeld(normalized, rawURL)
+}
+
+func (m *Manager) recordOpenKitchenVisitedSiteForEnvHeld(envID, rawURL string) {
+	if m == nil || isLoopbackOrLocalBrowserURL(rawURL) {
+		return
+	}
 	displayURL, domain := SanitizeOpenKitchenDisplayURL(rawURL)
 	if domain == "" {
 		return
@@ -500,11 +521,22 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 	}
 	m.mu.Unlock()
 
+	var stopErrs []error
 	for _, s := range pooled {
-		errs = append(errs, s.close())
+		if err := s.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+			m.mu.Lock()
+			m.agentBrowserStray = append(m.agentBrowserStray, s)
+			m.mu.Unlock()
+		}
 	}
 	for _, item := range browsers {
-		errs = append(errs, m.stopNativeBrowserByKey(item.mapKey, item.browser))
+		if err := m.stopNativeBrowserByKey(item.mapKey, item.browser); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	if stopErr := errors.Join(stopErrs...); stopErr != nil {
+		return codedErrorf("ENV_STOP_FAILED", "failed to stop active browser sessions: %w", stopErr)
 	}
 
 	for _, root := range m.openKitchenBrowserProfilesRoots() {
@@ -539,7 +571,8 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 // ClearAllOpenKitchenBrowserSessionsForEnv stops every running browser session
 // belonging strictly to envID and deletes that environment's profile dirs,
 // imported cookie jar, and saved site metadata without disturbing other
-// environments.
+// environments. If stopping any session or browser process fails, no on-disk
+// files are deleted.
 func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, rawEnvID string) error {
 	if m == nil {
 		return nil
@@ -548,14 +581,33 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	var initialStopErr error
 	if m.openKitchen != nil {
-		m.openKitchen.StopSessionsForEnv(ctx, env.ID)
+		initialStopErr = m.openKitchen.StopSessionsForEnv(ctx, env.ID)
 	}
-	var errs []error
+	envLock := m.browserEnvLifecycleLock(env.ID)
+	envLock.Lock()
+	defer envLock.Unlock()
+	if env.ID != DefaultBrowserEnvironmentID && !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
+	}
+	return m.clearAllOpenKitchenBrowserSessionsForEnvLocked(ctx, env.ID, initialStopErr)
+}
+
+func (m *Manager) clearAllOpenKitchenBrowserSessionsForEnvLocked(ctx context.Context, envID string, initialStopErr error) error {
+	var stopErrs []error
+	if initialStopErr != nil {
+		stopErrs = append(stopErrs, initialStopErr)
+	}
+	if m.openKitchen != nil {
+		if err := m.openKitchen.StopSessionsForEnv(ctx, envID); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
 	m.mu.Lock()
 	pooled := make([]*agentBrowserSession, 0)
 	for key, session := range m.agentBrowserSessions {
-		if session == nil || session.browser == nil || session.browser.effectiveEnvID() != env.ID {
+		if session == nil || session.browser == nil || session.browser.effectiveEnvID() != envID {
 			continue
 		}
 		if session.idle != nil {
@@ -569,26 +621,52 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, 
 		mapKey  string
 		browser *nativeBrowser
 	}, 0)
+	seenBrowsers := map[*nativeBrowser]bool{}
 	for mapKey, b := range m.browsers {
-		if b == nil || b.effectiveEnvID() != env.ID {
+		if b == nil || b.effectiveEnvID() != envID {
 			continue
 		}
+		seenBrowsers[b] = true
 		browsers = append(browsers, struct {
 			mapKey  string
 			browser *nativeBrowser
 		}{mapKey: mapKey, browser: b})
 	}
+	launching := make([]*nativeBrowser, 0)
+	for b, bEnv := range m.launchingBrowsers {
+		if b == nil || bEnv != envID || seenBrowsers[b] {
+			continue
+		}
+		launching = append(launching, b)
+	}
 	m.mu.Unlock()
 
 	for _, s := range pooled {
-		errs = append(errs, s.close())
+		if err := s.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+			m.mu.Lock()
+			m.agentBrowserStray = append(m.agentBrowserStray, s)
+			m.mu.Unlock()
+		}
 	}
 	for _, item := range browsers {
-		errs = append(errs, m.stopNativeBrowserByKey(item.mapKey, item.browser))
+		if err := m.stopNativeBrowserByKey(item.mapKey, item.browser); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	for _, b := range launching {
+		if err := b.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
 	}
 
+	if stopErr := errors.Join(stopErrs...); stopErr != nil {
+		return codedErrorf("ENV_STOP_FAILED", "failed to stop active browser sessions for environment %q: %w", envID, stopErr)
+	}
+
+	var errs []error
 	for _, root := range m.openKitchenBrowserProfilesRoots() {
-		if env.ID == DefaultBrowserEnvironmentID {
+		if envID == DefaultBrowserEnvironmentID {
 			entries, readErr := os.ReadDir(root)
 			if readErr != nil {
 				continue
@@ -602,17 +680,17 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, 
 				}
 			}
 		} else {
-			envDir := filepath.Join(root, "envs", env.ID)
+			envDir := filepath.Join(root, "envs", envID)
 			if rmErr := os.RemoveAll(envDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				errs = append(errs, rmErr)
 			}
 		}
 	}
-	if jarErr := m.deleteImportedCookieJar(env.ID); jarErr != nil {
+	if jarErr := m.deleteImportedCookieJar(envID); jarErr != nil {
 		errs = append(errs, jarErr)
 	}
 	m.openKitchenSitesMu.Lock()
-	if sitesPath := m.openKitchenSitesPathForEnv(env.ID); sitesPath != "" {
+	if sitesPath := m.openKitchenSitesPathForEnv(envID); sitesPath != "" {
 		if rmErr := os.Remove(sitesPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			errs = append(errs, rmErr)
 		}

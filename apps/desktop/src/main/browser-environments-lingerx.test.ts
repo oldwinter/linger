@@ -1,5 +1,9 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const createdPartitions = new Map<
@@ -86,6 +90,7 @@ vi.mock("./airgap-guard.js", () => ({
 import {
   DEFAULT_BROWSER_ENV_ID,
   PREVIEW_PARTITION,
+  clearSiteInPreviewSession,
   isValidBrowserEnvColor,
   normalizeBrowserEnvId,
   parseManualCookiesForDomain,
@@ -347,5 +352,269 @@ describe("browser-environments-lingerx", () => {
     expect(workSession?.clearCache).toHaveBeenCalledTimes(1);
 
     dispose();
+  });
+
+  it("propagates Electron partition clear and cookie write failures instead of swallowing them", async () => {
+    const requestDaemon = vi.fn(async (method: string, reqPath: string) => {
+      if (
+        method === "POST" &&
+        reqPath === "/open-kitchen/profiles/sites/clear"
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: { env_id: "work", profile_isolated: true, sites: [] },
+          },
+        };
+      }
+      if (
+        method === "POST" &&
+        reqPath === "/open-kitchen/environments/work/delete"
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              default_env_id: "default",
+              environments: [
+                {
+                  id: "default",
+                  name: "Default",
+                  color: "neutral",
+                  is_default: true,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (
+        method === "POST" &&
+        reqPath === "/open-kitchen/environments/work/cookies/import"
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              env_id: "work",
+              domain: "github.com",
+              format: "header",
+              imported_count: 1,
+              applied_live: false,
+              profile_sites: {
+                env_id: "work",
+                profile_isolated: true,
+                sites: [],
+              },
+            },
+          },
+        };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+
+    const bridge = new OpenKitchenBridge({ requestDaemon });
+    ensurePreviewSessionForEnv("work");
+    const workSession = createdPartitions.get(
+      "persist:linger-preview-env-work",
+    );
+    expect(workSession).toBeDefined();
+
+    workSession!.clearStorageData.mockRejectedValueOnce(
+      new Error("storage locked"),
+    );
+    const clearSiteRes = await bridge.clearSiteSession("github.com", "work");
+    expect(clearSiteRes.ok).toBe(false);
+    expect(clearSiteRes.code).toBe("PREVIEW_PARTITION_CLEAR_FAILED");
+    expect(clearSiteRes.error).toContain("storage locked");
+
+    workSession!.clearStorageData.mockRejectedValueOnce(
+      new Error("wipe failed"),
+    );
+    const clearAllRes = await bridge.clearAllSessions("work");
+    expect(clearAllRes.ok).toBe(false);
+    expect(clearAllRes.code).toBe("PREVIEW_PARTITION_CLEAR_FAILED");
+
+    workSession!.clearStorageData.mockRejectedValueOnce(
+      new Error("delete wipe failed"),
+    );
+    const delRes = await bridge.deleteEnvironment("work");
+    expect(delRes.ok).toBe(false);
+    expect(delRes.code).toBe("PREVIEW_PARTITION_CLEAR_FAILED");
+    expect(delRes.snapshot?.environments).toHaveLength(1);
+
+    workSession!.cookies.set.mockRejectedValueOnce(
+      new Error("cookie db read-only"),
+    );
+    const importRes = await bridge.importCookies({
+      envId: "work",
+      domain: "github.com",
+      rawText: "sid=xyz",
+    });
+    expect(importRes.ok).toBe(false);
+    expect(importRes.code).toBe("PREVIEW_COOKIE_WRITE_FAILED");
+    expect(importRes.error).toContain("cookie db read-only");
+  });
+
+  it("enforces Go/TS parity for IPC Zod schemas, rejectedDomains bounds, cookie edge cases, and subdomain clearing", async () => {
+    const requestDaemon = vi.fn(async () => ({
+      status: 200,
+      body: { ok: true, data: {} },
+    }));
+    const bridge = new OpenKitchenBridge({ requestDaemon });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const dispose = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      (v) => v,
+      bridge,
+    );
+
+    // Reject hasownproperty and reserved default names (English & Chinese) at IPC layer.
+    for (const badName of [
+      "default",
+      "Default Environment",
+      "\u9ed8\u8ba4",
+      "\u9ed8\u8ba4\u73af\u5883",
+      "hasOwnProperty",
+      "__proto__",
+    ]) {
+      expect(() =>
+        handlers.get(IPC.openKitchenCreateEnvironment)?.({
+          name: badName,
+          color: "blue",
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      handlers.get(IPC.openKitchenDeleteEnvironment)?.("hasownproperty"),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenClearSiteSession)?.("..github.com"),
+    ).toThrow();
+
+    // Unicode code point counting: 40 astral emojis pass; 41 fail.
+    const fortyEmojis = "\u{1F680}".repeat(40);
+    const fortyOneEmojis = "\u{1F680}".repeat(41);
+    expect(() =>
+      handlers.get(IPC.openKitchenCreateEnvironment)?.({
+        name: fortyEmojis,
+        color: "blue",
+      }),
+    ).not.toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenCreateEnvironment)?.({
+        name: fortyOneEmojis,
+        color: "blue",
+      }),
+    ).toThrow();
+    dispose();
+
+    // Multi-leading dots, non-string values, and expiration edge cases.
+    expect(parseManualCookiesForDomain("..github.com", "sid=1").errorCode).toBe(
+      "INVALID_DOMAIN",
+    );
+    expect(
+      parseManualCookiesForDomain(
+        "github.com",
+        JSON.stringify([{ name: "a", value: "1", domain: "..github.com" }]),
+      ).rejectedDomains,
+    ).toEqual(["(invalid)"]);
+    expect(
+      parseManualCookiesForDomain(
+        "github.com",
+        JSON.stringify([{ name: "a", value: 123, domain: ".github.com" }]),
+      ).errorCode,
+    ).toBe("INVALID_COOKIE_FORMAT");
+
+    const expFallback = parseManualCookiesForDomain(
+      "github.com",
+      JSON.stringify([
+        {
+          name: "a",
+          value: "1",
+          domain: ".github.com",
+          expirationDate: 0,
+          expires: 1893456000,
+        },
+        {
+          name: "b",
+          value: "2",
+          domain: ".github.com",
+          expirationDate: -50,
+        },
+      ]),
+    );
+    expect(expFallback.ok).toBe(true);
+    expect(expFallback.cookies[0]?.expirationDate).toBe(1893456000);
+    expect(expFallback.cookies[1]?.expirationDate).toBeUndefined();
+
+    // Sanitized & bounded rejectedDomains: never echoes huge bogus payloads.
+    const huge = "bad-".repeat(12000);
+    const hugeRes = parseManualCookiesForDomain(
+      "github.com",
+      JSON.stringify([{ name: "a", value: "1", domain: huge }]),
+    );
+    expect(hugeRes.rejectedDomains).toEqual(["(invalid)"]);
+    expect((hugeRes.errorMessage ?? "").length).toBeLessThan(512);
+
+    const manyForeign = Array.from({ length: 25 }, (_, i) => ({
+      name: `c${i}`,
+      value: "1",
+      domain: `.foreign-${String(i).padStart(2, "0")}.example.org`,
+    }));
+    const manyRes = parseManualCookiesForDomain(
+      "github.com",
+      JSON.stringify(manyForeign),
+    );
+    expect(manyRes.rejectedDomains.length).toBeLessThanOrEqual(10);
+    expect(manyRes.rejectedDomains.join(", ").length).toBeLessThanOrEqual(256);
+
+    // clearSiteInPreviewSession clears cookie subdomains and matching extraOrigins
+    // while ignoring foreign origins.
+    const ses = ensurePreviewSessionForEnv("work");
+    const mockSes = createdPartitions.get("persist:linger-preview-env-work")!;
+    mockSes.cookies.get.mockResolvedValueOnce([
+      { name: "s", domain: ".auth.github.com", path: "/", secure: true },
+    ]);
+    await clearSiteInPreviewSession(ses, "github.com", [
+      "https://app.github.com:8443",
+      "https://unrelated.example.com",
+    ]);
+    const clearedOrigins = mockSes.clearStorageData.mock.calls.map(
+      (call) => (call[0] as { readonly origin?: string })?.origin,
+    );
+    expect(clearedOrigins).toContain("https://auth.github.com");
+    expect(clearedOrigins).toContain("https://app.github.com:8443");
+    expect(clearedOrigins).not.toContain("https://unrelated.example.com");
+  });
+
+  it("never touches safeStorage, /usr/bin/security, global --use-mock-keychain, or external browser paths", () => {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    for (const file of [
+      "browser-environments-lingerx.ts",
+      "preview-views.ts",
+    ]) {
+      const source = fs.readFileSync(path.join(dir, file), "utf8");
+      // Strip comments so policy comments explaining prohibitions do not trigger false positives.
+      const codeOnly = source
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      for (const forbidden of [
+        "safeStorage",
+        "/usr/bin/security",
+        "commandLine.appendSwitch",
+        "--use-mock-keychain",
+        "Google/Chrome",
+        "Cookies.binarycookies",
+        "Login Data",
+        "Library/Safari",
+      ]) {
+        expect(codeOnly).not.toContain(forbidden);
+      }
+    }
   });
 });

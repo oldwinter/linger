@@ -986,7 +986,16 @@ export class OpenKitchenBridge {
     if (normalizedEnv) payload.env_id = normalizedEnv;
     const result = await this.#postProfileClear(payload);
     if (result.ok) {
-      await clearPreviewSiteInEnv(normalizedEnv, domain).catch(() => undefined);
+      try {
+        await clearPreviewSiteInEnv(normalizedEnv, domain);
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
     }
     return result;
   }
@@ -1001,9 +1010,18 @@ export class OpenKitchenBridge {
     if (result.ok) {
       const targetEnv = normalizedEnv ?? DEFAULT_BROWSER_ENV_ID;
       closePreviewViewsForEnv(targetEnv);
-      await clearPreviewPartitionForEnv(targetEnv, {
-        allowDefault: true,
-      }).catch(() => undefined);
+      try {
+        await clearPreviewPartitionForEnv(targetEnv, {
+          allowDefault: true,
+        });
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
     }
     return result;
   }
@@ -1114,13 +1132,21 @@ export class OpenKitchenBridge {
       );
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(env.data);
         closePreviewViewsForEnv(envId);
-        await clearPreviewPartitionForEnv(envId, { allowDefault: false }).catch(
-          () => undefined,
-        );
+        try {
+          await clearPreviewPartitionForEnv(envId, { allowDefault: false });
+        } catch (cause) {
+          return {
+            ok: false,
+            code: "PREVIEW_PARTITION_CLEAR_FAILED",
+            error: cause instanceof Error ? cause.message : String(cause),
+            snapshot,
+          };
+        }
         return {
           ok: true,
-          snapshot: normalizeBrowserEnvironmentsSnapshot(env.data),
+          snapshot,
         };
       }
       const err = extractError(res);
@@ -1208,23 +1234,43 @@ export class OpenKitchenBridge {
       );
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
-        await importManualCookiesToPreviewPartition(
-          envId,
-          input.domain,
-          input.rawText,
-        ).catch(() => undefined);
         const data = asRecord(env.data);
+        const resolvedEnvId = asString(data?.env_id) ?? envId;
+        const resolvedDomain = asString(data?.domain) ?? input.domain;
+        const resolvedFormat = asString(data?.format) ?? "";
+        const importedCount = Math.max(
+          0,
+          Math.floor(asNumber(data?.imported_count) ?? 0),
+        );
+        const appliedLive = Boolean(data?.applied_live);
+        const profileSites = normalizeProfileSitesSnapshot(data?.profile_sites);
+        try {
+          await importManualCookiesToPreviewPartition(
+            resolvedEnvId,
+            resolvedDomain,
+            input.rawText,
+          );
+        } catch (cause) {
+          return {
+            ok: false,
+            code: "PREVIEW_COOKIE_WRITE_FAILED",
+            error: cause instanceof Error ? cause.message : String(cause),
+            envId: resolvedEnvId,
+            domain: resolvedDomain,
+            format: resolvedFormat,
+            importedCount,
+            appliedLive,
+            profileSites,
+          };
+        }
         return {
           ok: true,
-          envId: asString(data?.env_id) ?? envId,
-          domain: asString(data?.domain) ?? input.domain,
-          format: asString(data?.format) ?? "",
-          importedCount: Math.max(
-            0,
-            Math.floor(asNumber(data?.imported_count) ?? 0),
-          ),
-          appliedLive: Boolean(data?.applied_live),
-          profileSites: normalizeProfileSitesSnapshot(data?.profile_sites),
+          envId: resolvedEnvId,
+          domain: resolvedDomain,
+          format: resolvedFormat,
+          importedCount,
+          appliedLive,
+          profileSites,
         };
       }
       const err = extractError(res);

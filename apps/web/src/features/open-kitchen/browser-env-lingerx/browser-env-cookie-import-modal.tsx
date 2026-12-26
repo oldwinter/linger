@@ -21,6 +21,10 @@ import type {
   OpenKitchenProfileSitesSnapshot,
 } from "../open-kitchen-types";
 import { BrowserEnvBadge } from "./browser-env-badge";
+import {
+  resolveBrowserEnvErrorMessage,
+  resolveCookieImportFormatLabel,
+} from "./browser-env-errors";
 import { browserEnvMessages as bm } from "./browser-env-lingerx.messages";
 
 export interface BrowserEnvCookieImportModalProps {
@@ -74,8 +78,14 @@ export function BrowserEnvCookieImportModal({
       });
       setPreview(res);
       setPreviewKey(currentKey);
-      if (!res.canImport && res.errorMessage) {
-        setErrorText(res.errorMessage);
+      if (!res.canImport) {
+        setErrorText(
+          resolveBrowserEnvErrorMessage(t, res.errorCode, {
+            domain: res.domain || domain.trim(),
+            rejectedDomains: res.rejectedDomains,
+            fallback: "cookie",
+          }),
+        );
       }
     } finally {
       setPreviewing(false);
@@ -93,7 +103,12 @@ export function BrowserEnvCookieImportModal({
         rawText,
       });
       if (!res.ok) {
-        setErrorText(res.error || t(bm.errorGeneric));
+        setErrorText(
+          resolveBrowserEnvErrorMessage(t, res.code, {
+            domain: preview.domain,
+            fallback: "cookie",
+          }),
+        );
         return;
       }
       onImported(res.profileSites, {
@@ -185,7 +200,7 @@ export function BrowserEnvCookieImportModal({
                 {t(bm.pasteCookiesPreviewReady, {
                   count: preview.validCount,
                   domain: preview.domain,
-                  format: preview.format || "text",
+                  format: resolveCookieImportFormatLabel(t, preview.format),
                 })}
               </span>
             </div>

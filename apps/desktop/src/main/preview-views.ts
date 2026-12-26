@@ -22,6 +22,7 @@ import {
   clearAllInPreviewSession,
   clearSiteInPreviewSession,
   configurePreviewSessionSecurity,
+  hostMatchesManagedDomain,
   importManualCookiesToSession,
   normalizeBrowserEnvId,
   previewPartitionForEnv,
@@ -242,7 +243,10 @@ const previewSessions = new Map<string, Session>();
 
 /**
  * Thin Electron host adapter returning the hardened Session for an isolated
- * preview environment partition.
+ * preview environment partition (`persist:linger-preview` for default,
+ * `persist:linger-preview-env-<id>` for custom environments). Never probes
+ * `safeStorage`, never reads external browsers, and does not rely on a global
+ * `--use-mock-keychain` flag on the Electron main process.
  */
 export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
   const partition = previewPartitionForEnv(rawEnvId);
@@ -281,16 +285,23 @@ export async function importManualCookiesToPreviewPartition(
 
 /**
  * Clears cookies and origin storage for one website domain inside the target
- * isolated preview partition without affecting other sites or environments.
+ * isolated preview partition without affecting other sites or environments,
+ * also covering active preview/popup subdomain origins loaded in that env.
  */
 export async function clearPreviewSiteInEnv(
   rawEnvId: string | undefined,
   rawDomain: string,
 ): Promise<void> {
   if (typeof session?.fromPartition !== "function") return;
+  const envId = normalizeBrowserEnvId(rawEnvId, true) ?? DEFAULT_BROWSER_ENV_ID;
+  const activeOrigins: string[] = [];
+  for (const registry of activePreviewRegistries) {
+    activeOrigins.push(...registry.getActiveOriginsForEnv(envId, rawDomain));
+  }
   return clearSiteInPreviewSession(
-    ensurePreviewSessionForEnv(rawEnvId),
+    ensurePreviewSessionForEnv(envId),
     rawDomain,
+    activeOrigins,
   );
 }
 
@@ -482,6 +493,34 @@ export class PreviewViews {
         this.#close(id);
       }
     }
+  }
+
+  /** Collects active preview and popup origins matching domain inside envId. */
+  getActiveOriginsForEnv(rawEnvId: string, rawDomain: string): string[] {
+    const envId = normalizeBrowserEnvId(rawEnvId, true);
+    if (!envId) return [];
+    const origins = new Set<string>();
+    const collect = (contents: WebContents | undefined) => {
+      if (!contents || contents.isDestroyed()) return;
+      const url = previewUrl(contents.getURL());
+      if (!url) return;
+      try {
+        const parsed = new URL(url);
+        if (hostMatchesManagedDomain(parsed.hostname, rawDomain)) {
+          origins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore unparseable URLs.
+      }
+    };
+    for (const preview of this.#previews.values()) {
+      if (preview.envId !== envId) continue;
+      collect(preview.view.webContents);
+      for (const popup of preview.popups) {
+        if (!popup.isDestroyed()) collect(popup.webContents);
+      }
+    }
+    return [...origins];
   }
 
   /** Returns the active preview WebContents (matching id when given, or most recent). */

@@ -1,6 +1,11 @@
 import { z } from "zod";
 
 import { IPC } from "../shared/api.js";
+import {
+  FORBIDDEN_BROWSER_ENV_KEYS,
+  countUnicodeCodePoints,
+  isReservedBrowserEnvName,
+} from "./browser-environments-lingerx.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
 
 const sessionIdSchema = z
@@ -202,7 +207,7 @@ const domainSchema = z
   .trim()
   .min(1)
   .max(253)
-  .transform((v) => v.replace(/^\.+/, "").toLowerCase())
+  .transform((v) => v.replace(/^\./, "").toLowerCase())
   .refine((v) => RFC1123_DOMAIN_RE.test(v), "Invalid site domain");
 
 const browserEnvColorSchema = z.enum([
@@ -224,12 +229,7 @@ const browserEnvIdSchema = z
   .max(40)
   .regex(/^[a-z0-9][a-z0-9-]{0,39}$/, "Invalid browser environment ID")
   .refine(
-    (v) =>
-      v !== "__proto__" &&
-      v !== "constructor" &&
-      v !== "prototype" &&
-      v !== "tostring" &&
-      v !== "valueof",
+    (v) => !FORBIDDEN_BROWSER_ENV_KEYS.has(v),
     "Invalid browser environment ID",
   );
 
@@ -242,14 +242,24 @@ const browserEnvNameSchema = z
   .string()
   .trim()
   .min(1)
-  .max(40)
+  .max(160)
+  .refine(
+    (v) => countUnicodeCodePoints(v) <= 40,
+    "Browser environment name must be 40 characters or fewer",
+  )
   .refine((v) => {
     for (let i = 0; i < v.length; i += 1) {
       const code = v.charCodeAt(i);
       if (code < 0x20 || code === 0x7f) return false;
     }
     return true;
-  }, "Invalid browser environment name");
+  }, "Invalid browser environment name")
+  .refine((v) => {
+    const lower = v.toLowerCase();
+    return (
+      !FORBIDDEN_BROWSER_ENV_KEYS.has(lower) && !isReservedBrowserEnvName(lower)
+    );
+  }, "That browser environment name is reserved");
 
 const createBrowserEnvSchema = z
   .object({

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -77,11 +78,19 @@ func (b *nativeBrowser) effectiveEnvID() string {
 }
 
 // nativeBrowserLaunchArgs builds Chromium launch arguments for the managed
-// Agent profile. When airgapEnabled is true (Flight Mode), it enforces a real
-// network-layer fence: DNS resolves all non-loopback hosts to ~NOTFOUND, QUIC
-// is disabled, and non-loopback IP literals are routed to a closed loopback
-// proxy sink so pages cannot reach external networks even via script or raw IP.
+// Agent profile on the current OS. Go-managed Chromium uses --use-mock-keychain
+// (macOS) and --password-store=basic (Linux) per-process; Electron PreviewViews
+// stay isolated in persist:linger-preview-env-<id> partitions without applying
+// a global --use-mock-keychain flag to the Desktop shell process.
+// When airgapEnabled is true (Flight Mode), it enforces a real network-layer
+// fence: DNS resolves all non-loopback hosts to ~NOTFOUND, QUIC is disabled,
+// and non-loopback IP literals are routed to a closed loopback proxy sink so
+// pages cannot reach external networks even via script or raw IP.
 func nativeBrowserLaunchArgs(profile string, airgapEnabled bool) []string {
+	return nativeBrowserLaunchArgsForOS(profile, airgapEnabled, runtime.GOOS)
+}
+
+func nativeBrowserLaunchArgsForOS(profile string, airgapEnabled bool, goos string) []string {
 	// Playwright's launcher sets the same three flags. Without them, an
 	// occluded window stops animation frames and clicks wait forever for a
 	// "stable" element. --use-mock-keychain keeps the profile's sign-ins
@@ -97,7 +106,7 @@ func nativeBrowserLaunchArgs(profile string, airgapEnabled bool) []string {
 		"--disable-background-mode",
 		"--use-mock-keychain",
 	}
-	if runtime.GOOS == "linux" {
+	if goos == "linux" {
 		args = append(args, "--password-store=basic")
 	}
 	if airgapEnabled {
@@ -128,6 +137,34 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 	}
 	mapKey := browserInstanceMapKey(agentID, envID)
 	airgapOn := airgap.Enabled()
+
+	// Validate custom environment existence under its lifecycle read lock
+	// before creating any profile directory so deleted environments can never
+	// be silently recreated on disk.
+	var envLock *sync.RWMutex
+	lockEnv := func() error {
+		if envID == DefaultBrowserEnvironmentID {
+			return nil
+		}
+		if envLock == nil {
+			envLock = m.browserEnvLifecycleLock(envID)
+		}
+		envLock.RLock()
+		if !m.isBrowserEnvActive(envID) {
+			envLock.RUnlock()
+			return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", envID)
+		}
+		return nil
+	}
+	unlockEnv := func() {
+		if envLock != nil {
+			envLock.RUnlock()
+		}
+	}
+
+	if err := lockEnv(); err != nil {
+		return nil, err
+	}
 	var replaceExisting *nativeBrowser
 	m.mu.Lock()
 	if existing := m.browsers[mapKey]; existing != nil {
@@ -135,12 +172,14 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 		case <-existing.done:
 			if err := existing.cleanupError(); err != nil {
 				m.mu.Unlock()
+				unlockEnv()
 				return existing, err
 			}
 			delete(m.browsers, mapKey)
 		default:
 			if existing.airgapFenced == airgapOn {
 				m.mu.Unlock()
+				unlockEnv()
 				return existing, nil
 			}
 			replaceExisting = existing
@@ -148,17 +187,23 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 	}
 	m.mu.Unlock()
 	if replaceExisting != nil {
+		unlockEnv()
 		if err := m.stopNativeBrowserByKey(mapKey, replaceExisting); err != nil {
 			return replaceExisting, err
+		}
+		if err := lockEnv(); err != nil {
+			return nil, err
 		}
 	}
 	// This is a dedicated Agent profile, never the user's default Chrome
 	// profile. Cua observes the same native window Playwright attaches to.
 	executable := managedBrowserExecutable(m.env)
 	if executable == "" {
+		unlockEnv()
 		return nil, errNoManagedBrowser
 	}
 	if err := checkBrowserDisplay(m.env); err != nil {
+		unlockEnv()
 		return nil, err
 	}
 	root := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles")
@@ -167,9 +212,11 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 	}
 	profile := nativeBrowserProfileDir(root, agentID, envID)
 	if err := privatefs.EnsureDir(profile); err != nil {
+		unlockEnv()
 		return nil, err
 	}
 	if err := reclaimProfile(profile); err != nil {
+		unlockEnv()
 		return nil, codedError("BROWSER_UNAVAILABLE", err.Error())
 	}
 	portFile := filepath.Join(profile, "DevToolsActivePort")
@@ -177,6 +224,7 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 	// stale port file. Chrome exits its new launcher when the profile is owned;
 	// only the live, newly owned process may publish a new discovery file.
 	if err := os.Remove(portFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		unlockEnv()
 		return nil, err
 	}
 	processCtx, stop := context.WithCancel(context.Background())
@@ -191,7 +239,10 @@ func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID str
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.
 	browser := &nativeBrowser{agentID: agentID, envID: envID, profile: profile, airgapFenced: airgapOn, stop: stop, done: make(chan struct{})}
+	m.registerLaunchingBrowser(browser, envID)
 	go func() { browser.err = process.RunWindowed(processCtx, cmd, time.Second); close(browser.done) }()
+	unlockEnv()
+	defer m.unregisterLaunchingBrowser(browser)
 	return m.awaitNativeBrowser(ctx, mapKey, browser, portFile)
 }
 
@@ -223,7 +274,23 @@ func (m *Manager) awaitNativeBrowser(ctx context.Context, agentID string, browse
 				if requestErr == nil {
 					_ = response.Body.Close()
 					if response.StatusCode == http.StatusOK {
-						_ = m.applyImportedCookiesToBrowser(readyCtx, browser.effectiveEnvID(), browser.endpoint)
+						envID := browser.effectiveEnvID()
+						if envID != DefaultBrowserEnvironmentID {
+							envLock := m.browserEnvLifecycleLock(envID)
+							envLock.RLock()
+							if !m.isBrowserEnvActive(envID) {
+								m.unregisterLaunchingBrowser(browser)
+								envLock.RUnlock()
+								_ = browser.close()
+								return nil, codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", envID)
+							}
+							_ = m.applyImportedCookiesToBrowser(readyCtx, envID, browser.endpoint)
+							m.publishBrowser(agentID, browser)
+							m.unregisterLaunchingBrowser(browser)
+							envLock.RUnlock()
+							return browser, nil
+						}
+						_ = m.applyImportedCookiesToBrowser(readyCtx, envID, browser.endpoint)
 						m.publishBrowser(agentID, browser)
 						return browser, nil
 					}
