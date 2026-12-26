@@ -100,6 +100,7 @@ type Client struct {
 	policy                 SSRFPolicy
 	resolver               IPResolver
 	httpClient             *http.Client
+	tokenHTTPClient        *http.Client
 	staticKeySet           *KeySet
 	jwksCache              *JWKSCache
 	now                    func() time.Time
@@ -142,6 +143,14 @@ func NewClient(cfg ProviderConfig, opts ...ClientOption) (*Client, error) {
 	policy.Resolver = c.resolver
 	c.policy = policy
 	c.httpClient = NewSafeHTTPClient(policy)
+	tokenClient := *c.httpClient
+	tokenClient.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		if _, err := ValidateEndpointURL(req.URL.String(), policy); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: redirects are forbidden on token endpoint", ErrSSRFBlocked)
+	}
+	c.tokenHTTPClient = &tokenClient
 	c.jwksCache = NewJWKSCache(c.httpClient, norm.JWKSCacheTTL, c.now)
 	if c.minJWKSRefreshInterval != nil {
 		c.jwksCache.SetMinRefreshInterval(*c.minJWKSRefreshInterval)
@@ -293,7 +302,7 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.tokenHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTokenExchangeFailed, err)
 	}
@@ -421,7 +430,7 @@ func (c *Client) fetchDiscovery(ctx context.Context) (*DiscoveryDocument, error)
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.tokenHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDiscoveryFailed, err)
 	}

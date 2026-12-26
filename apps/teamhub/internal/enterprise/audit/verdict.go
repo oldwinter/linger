@@ -51,6 +51,12 @@ func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSu
 		airgapContinuous = true
 	}
 
+	hasNegativeCounter := false
+	hasUnknownDomainClass := false
+	hasInternetEgress := false
+	hasAllowlistedEgress := false
+	hasCloudTokens := false
+
 	for _, ev := range events {
 		if !ev.AirgapLocked {
 			airgapContinuous = false
@@ -59,23 +65,36 @@ func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSu
 			(strings.EqualFold(ev.Action, "airgap.disable") || strings.EqualFold(ev.Action, "airgap.unlock")) {
 			airgapContinuous = false
 		}
+		if ev.BytesSent < 0 || ev.BytesReceived < 0 ||
+			ev.LocalTokens < 0 || ev.PoolTokens < 0 || ev.CloudTokens < 0 ||
+			ev.RedactedTotal < 0 {
+			hasNegativeCounter = true
+		}
 
 		switch ev.DomainClass {
+		case DomainClassNone:
 		case DomainClassInternet:
 			summary.InternetBytesSent += ev.BytesSent
 			if ev.BytesSent > 0 {
 				summary.UnallowlistedInternetEgress = true
+				hasInternetEgress = true
 			}
 			if isBlockedOutcome(ev.Outcome) {
 				summary.BlockedEgressCount++
 			}
 		case DomainClassMetadataBlocked:
 			summary.InternetBytesSent += ev.BytesSent
+			if ev.BytesSent > 0 {
+				hasInternetEgress = true
+			}
 			if isBlockedOutcome(ev.Outcome) {
 				summary.BlockedEgressCount++
 			}
 		case DomainClassAllowlisted:
 			summary.AllowlistedBytesSent += ev.BytesSent
+			if ev.BytesSent > 0 {
+				hasAllowlistedEgress = true
+			}
 			if isBlockedOutcome(ev.Outcome) {
 				summary.BlockedEgressCount++
 			}
@@ -86,13 +105,26 @@ func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSu
 			}
 		case DomainClassLoopback:
 			summary.LoopbackBytesSent += ev.BytesSent
+		default:
+			hasUnknownDomainClass = true
+			if ev.BytesSent != 0 {
+				summary.InternetBytesSent += ev.BytesSent
+				summary.UnallowlistedInternetEgress = true
+				hasInternetEgress = true
+			}
 		}
 
 		summary.LocalTokens += ev.LocalTokens
 		summary.PoolTokens += ev.PoolTokens
 		summary.CloudTokens += ev.CloudTokens
+		if ev.CloudTokens > 0 {
+			hasCloudTokens = true
+		}
 		summary.TotalRedacted += ev.RedactedTotal
 		for cat, count := range ev.RedactedCategoryCounts {
+			if count < 0 {
+				hasNegativeCounter = true
+			}
 			summary.RedactedCategoryCounts[cat] += count
 		}
 	}
@@ -106,13 +138,19 @@ func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSu
 	}
 
 	var reasons []string
-	if summary.InternetBytesSent != 0 {
+	if summary.InternetBytesSent != 0 || summary.UnallowlistedInternetEgress || hasInternetEgress {
 		reasons = append(reasons, "internet_bytes_sent_nonzero")
 	}
-	if summary.AllowlistedBytesSent != 0 {
+	if hasUnknownDomainClass {
+		reasons = append(reasons, "unknown_domain_class")
+	}
+	if hasNegativeCounter {
+		reasons = append(reasons, "negative_counter_detected")
+	}
+	if summary.AllowlistedBytesSent != 0 || hasAllowlistedEgress {
 		reasons = append(reasons, "allowlisted_egress_bytes_nonzero")
 	}
-	if summary.CloudTokens != 0 {
+	if summary.CloudTokens != 0 || hasCloudTokens {
 		reasons = append(reasons, "cloud_tokens_nonzero")
 	}
 	if !summary.AirgapLockContinuous {

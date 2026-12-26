@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // SecretFinding mirrors agentpackage.SecretFinding without leaking raw secret bytes.
@@ -125,11 +128,11 @@ var (
 	// Internal LingerX/TeamHub entity IDs.
 	internalIDPattern = regexp.MustCompile(`\b(?:room|actor_anotherme|actor|document_version|document_revision|document|workitem|tenant|thread|message|wiki|capture_session)_[a-f0-9]{12,}\b|\braw_[a-f0-9]{16}_[a-f0-9]{16}\b`)
 
-	// Private intranet URLs (loopback, RFC1918, CGNAT/Tailscale, link-local, or private intranet TLDs).
-	privateIntranetURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|ssh|ftps?|sftp|redis|rediss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|amqps?)://(?:(?:localhost|\[::1\]|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intranet|home\.arpa))(?::\d{1,5})?(?:/[^\s<>)\]"'` + "`" + `]*)?`)
+	// Candidate URLs for intranet / loopback / IPv6 / unspecified host redaction.
+	candidateIntranetURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|ssh|ftps?|sftp|redis|rediss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|amqps?)://(?:[^\s/@<>)\]"'` + "`" + `]+@)?(?:\[[^\]\s<>)"'` + "`" + `]+\](?::\d{1,5})?(?:[/?#][^\s<>)\]"'` + "`" + `]*)?|[^\s<>)\]"'` + "`" + `]+)`)
 
-	// Bare private IPv4 addresses (RFC1918, CGNAT/Tailscale, link-local) with optional :port.
-	barePrivateIPv4Pattern = regexp.MustCompile(`(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})(?::\d{1,5})?`)
+	// Bare private IPv4 addresses (RFC1918, CGNAT/Tailscale, link-local, unspecified 0.0.0.0) with optional :port.
+	barePrivateIPv4Pattern = regexp.MustCompile(`(?:0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})(?::\d{1,5})?`)
 
 	// Personal email addresses.
 	emailPattern = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
@@ -140,14 +143,9 @@ var (
 	// Mainland China 11-digit mobile numbers (plain or grouped with spaces/dashes).
 	cnMobilePhonePattern = regexp.MustCompile(`1[3-9]\d(?:[\s-]\d{4}[\s-]\d{4}|\d{8})`)
 
-	// Private contact and client links (Markdown, embed, and Obsidian WikiLink forms).
-	// Matches ASCII, CJK, uppercase, space-containing, angle-bracket, and percent-encoded paths.
-	mdContactLinkPattern       = regexp.MustCompile(`(?i)(!?)\[([^\]]*)\]\([ \t]*(?:<(?:\.\./|\./|/)*(?:contacts|clients)/[^>\r\n]+>|(?:\.\./|\./|/)*(?:contacts|clients)/[^)>\r\n]+)[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
-	obsidianContactLinkPattern = regexp.MustCompile(`(?i)!?\[\[[ \t]*(?:\.\./|\./|/)*(?:contacts|clients)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
-
-	// Private session/chat/timeline/daily/private transcript links (Markdown, embed, and Obsidian WikiLink forms).
-	mdSessionLinkPattern       = regexp.MustCompile(`(?i)(!?)\[([^\]]*)\]\([ \t]*(?:<(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^>\r\n]+>|(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/[^)>\r\n]+)[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
-	obsidianSessionLinkPattern = regexp.MustCompile(`(?i)!?\[\[[ \t]*(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
+	// Generic Markdown links/embeds and Obsidian WikiLinks for normalized private-collection redaction.
+	mdGenericLinkPattern       = regexp.MustCompile(`(!?)\[([^\]]*)\]\([ \t]*(?:<([^>\r\n]+)>|([^)\r\n]+?))[ \t]*(?:["'][^"'\r\n]*["'])?[ \t]*\)`)
+	obsidianGenericLinkPattern = regexp.MustCompile(`(!?)\[\[[ \t]*([^\]|#\r\n]+)(?:#[^|\]\r\n]+)?(?:\|([^\]\r\n]+))?\]\]`)
 
 	// Internal non-contact relative Wiki links and .md embeds (supports ASCII, uppercase, CJK,
 	// percent-encoded paths, and angle-bracket targets containing spaces).
@@ -155,10 +153,6 @@ var (
 
 	// Markdown reference-style link definitions: [label]: target "optional title"
 	mdReferenceLinkDefPattern = regexp.MustCompile(`(?im)^[ ]{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\r\n]+)>|([^\s\r\n]+))(?:[ \t]+.*)?$`)
-
-	// Private collection path prefix matcher for reference definitions.
-	privateContactRefTargetPattern = regexp.MustCompile(`(?i)^(?:\.\./|\./|/)*(?:contacts|clients)/`)
-	privateSessionRefTargetPattern = regexp.MustCompile(`(?i)^(?:\.\./|\./|/)*(?:sessions|timeline|daily|private)/`)
 
 	// Heading detector for private citation sections (H2-H6).
 	markdownHeadingPattern = regexp.MustCompile(`^(#{2,6})\s+(.+?)\s*$`)
@@ -429,7 +423,7 @@ func rewriteGardenInternalLinks(body, currentPageKey string, opts GardenExportOp
 				if rawTarget == "" || strings.Contains(rawTarget, "://") {
 					return match
 				}
-				targetKey := strings.TrimPrefix(rawTarget, "/")
+				targetKey := strings.TrimPrefix(strings.ReplaceAll(rawTarget, "\\", "/"), "/")
 				if !strings.HasSuffix(strings.ToLower(targetKey), ".md") {
 					targetKey += ".md"
 				}
@@ -633,13 +627,11 @@ func sanitizeGardenPrivateContent(text string, opts GardenExportOptions, counts 
 		return "[redacted-id]"
 	})
 
-	text = privateIntranetURLPattern.ReplaceAllStringFunc(text, func(_ string) string {
-		counts["internal_addresses"]++
-		return "[redacted-internal-address]"
-	})
+	text = redactPrivateIntranetURLs(text, counts)
 	text = redactBarePrivateIPv4(text, counts)
 
-	// Anonymize or delink private contact, client, and session references (inline, embed, and reference definitions).
+	// Anonymize or delink private contact, client, and session references (inline, embed, and reference definitions)
+	// after canonicalizing path traversal segments and backslashes.
 	text = mdReferenceLinkDefPattern.ReplaceAllStringFunc(text, func(match string) string {
 		sub := mdReferenceLinkDefPattern.FindStringSubmatch(match)
 		if len(sub) < 4 {
@@ -649,50 +641,147 @@ func sanitizeGardenPrivateContent(text string, opts GardenExportOptions, counts 
 		if rawHref == "" {
 			rawHref = strings.TrimSpace(sub[3])
 		}
-		if privateContactRefTargetPattern.MatchString(rawHref) {
+		switch classifyPrivateGardenTarget(rawHref) {
+		case "contact":
 			counts["private_contacts"]++
 			return ""
-		}
-		if privateSessionRefTargetPattern.MatchString(rawHref) {
+		case "session":
 			counts["internal_citations"]++
 			return ""
+		default:
+			return match
 		}
-		return match
 	})
-	text = mdContactLinkPattern.ReplaceAllStringFunc(text, func(match string) string {
-		counts["private_contacts"]++
-		if opts.AnonymizeContacts {
-			return "[redacted-contact]"
+	text = mdGenericLinkPattern.ReplaceAllStringFunc(text, func(match string) string {
+		sub := mdGenericLinkPattern.FindStringSubmatch(match)
+		if len(sub) < 5 {
+			return match
 		}
-		sub := mdContactLinkPattern.FindStringSubmatch(match)
-		if len(sub) > 2 {
+		rawHref := strings.TrimSpace(sub[3])
+		if rawHref == "" {
+			rawHref = strings.TrimSpace(sub[4])
+		}
+		switch classifyPrivateGardenTarget(rawHref) {
+		case "contact":
+			counts["private_contacts"]++
+			if opts.AnonymizeContacts {
+				return "[redacted-contact]"
+			}
 			if label := strings.TrimSpace(sub[2]); label != "" {
 				return label
 			}
-		}
-		return "[redacted-contact]"
-	})
-	text = obsidianContactLinkPattern.ReplaceAllStringFunc(text, func(match string) string {
-		counts["private_contacts"]++
-		if opts.AnonymizeContacts {
 			return "[redacted-contact]"
+		case "session":
+			counts["internal_citations"]++
+			return "[redacted-internal-link]"
+		default:
+			return match
 		}
-		sub := obsidianContactLinkPattern.FindStringSubmatch(match)
-		if len(sub) > 2 && strings.TrimSpace(sub[2]) != "" {
-			return strings.TrimSpace(sub[2])
+	})
+	text = obsidianGenericLinkPattern.ReplaceAllStringFunc(text, func(match string) string {
+		sub := obsidianGenericLinkPattern.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
 		}
-		return "[redacted-contact]"
-	})
-	text = mdSessionLinkPattern.ReplaceAllStringFunc(text, func(_ string) string {
-		counts["internal_citations"]++
-		return "[redacted-internal-link]"
-	})
-	text = obsidianSessionLinkPattern.ReplaceAllStringFunc(text, func(_ string) string {
-		counts["internal_citations"]++
-		return "[redacted-internal-link]"
+		rawTarget := strings.TrimSpace(sub[2])
+		switch classifyPrivateGardenTarget(rawTarget) {
+		case "contact":
+			counts["private_contacts"]++
+			if opts.AnonymizeContacts {
+				return "[redacted-contact]"
+			}
+			if alias := strings.TrimSpace(sub[3]); alias != "" {
+				return alias
+			}
+			return "[redacted-contact]"
+		case "session":
+			counts["internal_citations"]++
+			return "[redacted-internal-link]"
+		default:
+			return match
+		}
 	})
 
 	return text
+}
+
+func classifyPrivateGardenTarget(rawTarget string) string {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" ||
+		strings.HasPrefix(trimmed, "#") ||
+		strings.Contains(trimmed, "://") ||
+		strings.HasPrefix(strings.ToLower(trimmed), "mailto:") {
+		return ""
+	}
+	if idx := strings.IndexAny(trimmed, "#?"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	_, segments, _ := canonicalizeGardenPath(trimmed)
+	for _, seg := range segments {
+		switch seg {
+		case "contacts", "clients":
+			return "contact"
+		}
+	}
+	for _, seg := range segments {
+		switch seg {
+		case "sessions", "timeline", "daily", "private":
+			return "session"
+		}
+	}
+	return ""
+}
+
+func redactPrivateIntranetURLs(text string, counts map[string]int) string {
+	return candidateIntranetURLPattern.ReplaceAllStringFunc(text, func(match string) string {
+		rawURL := match
+		trailing := ""
+		for len(rawURL) > 0 {
+			last := rawURL[len(rawURL)-1]
+			if last == '.' || last == ',' || last == ';' || last == '!' || last == '?' {
+				trailing = string(last) + trailing
+				rawURL = rawURL[:len(rawURL)-1]
+				continue
+			}
+			break
+		}
+		if rawURL == "" || !isPrivateOrInternalURL(rawURL) {
+			return match
+		}
+		counts["internal_addresses"]++
+		return "[redacted-internal-address]" + trailing
+	})
+}
+
+func isPrivateOrInternalURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if host == "" {
+		return false
+	}
+	if strings.Contains(host, "%") {
+		return true
+	}
+	lower := strings.TrimRight(strings.ToLower(host), ".")
+	if lower == "localhost" ||
+		strings.HasSuffix(lower, ".localhost") ||
+		strings.HasSuffix(lower, ".internal") ||
+		strings.HasSuffix(lower, ".local") ||
+		strings.HasSuffix(lower, ".corp") ||
+		strings.HasSuffix(lower, ".lan") ||
+		strings.HasSuffix(lower, ".intranet") ||
+		strings.HasSuffix(lower, ".home.arpa") ||
+		netaddr.IsMetadataHostname(lower) ||
+		netaddr.IsNonCanonicalNumericHost(lower) {
+		return true
+	}
+	if addr, parseErr := netip.ParseAddr(lower); parseErr == nil {
+		return netaddr.IsPrivateIP(addr) || netaddr.IsDisallowedMetadataOrSpecial(addr)
+	}
+	return false
 }
 
 // GardenSlug derives a deterministic URL-safe slug from pageKey or title.

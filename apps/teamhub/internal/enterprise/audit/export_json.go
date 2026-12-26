@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -90,7 +91,10 @@ func VerifyReportJSON(raw []byte) (ReportVerificationResult, error) {
 
 	chainRes := VerifyChainWithProof(report.Events, report.IntegrityProof)
 	evalOpts := EvaluateOptions{
-		AirgapLockedBaseline: report.Summary.AirgapLockContinuous,
+		// Never trust the untrusted input report's AirgapLockContinuous as an
+		// offline baseline: empty reporting windows have no verified events
+		// proving continuous airgap lock and must fail closed.
+		AirgapLockedBaseline: false,
 	}
 	if report.IntegrityProof.FirstSeq > 1 {
 		evalOpts.WindowAnchorSeq = report.IntegrityProof.FirstSeq
@@ -104,30 +108,7 @@ func VerifyReportJSON(raw []byte) (ReportVerificationResult, error) {
 		recomputed.Verdict = VerdictChainIntegrityViolation
 	}
 
-	summaryMatches := true
-	mismatchReason := ""
-	switch {
-	case !chainRes.Valid:
-		summaryMatches = report.Summary.Verdict == VerdictChainIntegrityViolation && !report.Summary.ChainVerified
-		if !summaryMatches {
-			mismatchReason = "reported summary claims valid chain despite integrity failure"
-		}
-	case report.Summary.Verdict != recomputed.Verdict:
-		summaryMatches = false
-		mismatchReason = fmt.Sprintf("reported verdict %q does not match recomputed %q", report.Summary.Verdict, recomputed.Verdict)
-	case report.Summary.InternetBytesSent != recomputed.InternetBytesSent:
-		summaryMatches = false
-		mismatchReason = fmt.Sprintf("reported internet_bytes_sent %d does not match recomputed %d", report.Summary.InternetBytesSent, recomputed.InternetBytesSent)
-	case report.Summary.CloudTokens != recomputed.CloudTokens:
-		summaryMatches = false
-		mismatchReason = fmt.Sprintf("reported cloud_tokens %d does not match recomputed %d", report.Summary.CloudTokens, recomputed.CloudTokens)
-	case report.Summary.TotalEvents != recomputed.TotalEvents:
-		summaryMatches = false
-		mismatchReason = fmt.Sprintf("reported total_events %d does not match recomputed %d", report.Summary.TotalEvents, recomputed.TotalEvents)
-	case report.Summary.AirgapLockContinuous != recomputed.AirgapLockContinuous:
-		summaryMatches = false
-		mismatchReason = fmt.Sprintf("reported airgap_lock_continuous %v does not match recomputed %v", report.Summary.AirgapLockContinuous, recomputed.AirgapLockContinuous)
-	}
+	summaryMatches, mismatchReason := compareComplianceSummary(chainRes.Valid, report.Summary, recomputed)
 
 	return ReportVerificationResult{
 		Valid:             chainRes.Valid && summaryMatches,
@@ -136,6 +117,58 @@ func VerifyReportJSON(raw []byte) (ReportVerificationResult, error) {
 		SummaryMatches:    summaryMatches,
 		MismatchReason:    mismatchReason,
 	}, nil
+}
+
+func compareComplianceSummary(chainValid bool, reported, recomputed ComplianceSummary) (bool, string) {
+	if !chainValid {
+		if reported.Verdict == VerdictChainIntegrityViolation && !reported.ChainVerified {
+			return true, ""
+		}
+		return false, "reported summary claims valid chain despite integrity failure"
+	}
+	switch {
+	case reported.ChainVerified != recomputed.ChainVerified:
+		return false, fmt.Sprintf("reported chain_verified %v does not match recomputed %v", reported.ChainVerified, recomputed.ChainVerified)
+	case reported.FirstInvalidSeq != recomputed.FirstInvalidSeq:
+		return false, fmt.Sprintf("reported first_invalid_seq %d does not match recomputed %d", reported.FirstInvalidSeq, recomputed.FirstInvalidSeq)
+	case reported.Verdict != recomputed.Verdict:
+		return false, fmt.Sprintf("reported verdict %q does not match recomputed %q", reported.Verdict, recomputed.Verdict)
+	case reported.AirgapLockContinuous != recomputed.AirgapLockContinuous:
+		return false, fmt.Sprintf("reported airgap_lock_continuous %v does not match recomputed %v", reported.AirgapLockContinuous, recomputed.AirgapLockContinuous)
+	case reported.UnallowlistedInternetEgress != recomputed.UnallowlistedInternetEgress:
+		return false, fmt.Sprintf("reported unallowlisted_internet_egress %v does not match recomputed %v", reported.UnallowlistedInternetEgress, recomputed.UnallowlistedInternetEgress)
+	case reported.TotalEvents != recomputed.TotalEvents:
+		return false, fmt.Sprintf("reported total_events %d does not match recomputed %d", reported.TotalEvents, recomputed.TotalEvents)
+	case reported.InternetBytesSent != recomputed.InternetBytesSent:
+		return false, fmt.Sprintf("reported internet_bytes_sent %d does not match recomputed %d", reported.InternetBytesSent, recomputed.InternetBytesSent)
+	case reported.AllowlistedBytesSent != recomputed.AllowlistedBytesSent:
+		return false, fmt.Sprintf("reported allowlisted_bytes_sent %d does not match recomputed %d", reported.AllowlistedBytesSent, recomputed.AllowlistedBytesSent)
+	case reported.PrivateLANBytesSent != recomputed.PrivateLANBytesSent:
+		return false, fmt.Sprintf("reported private_lan_bytes_sent %d does not match recomputed %d", reported.PrivateLANBytesSent, recomputed.PrivateLANBytesSent)
+	case reported.LoopbackBytesSent != recomputed.LoopbackBytesSent:
+		return false, fmt.Sprintf("reported loopback_bytes_sent %d does not match recomputed %d", reported.LoopbackBytesSent, recomputed.LoopbackBytesSent)
+	case reported.BlockedEgressCount != recomputed.BlockedEgressCount:
+		return false, fmt.Sprintf("reported blocked_egress_count %d does not match recomputed %d", reported.BlockedEgressCount, recomputed.BlockedEgressCount)
+	case reported.LocalTokens != recomputed.LocalTokens:
+		return false, fmt.Sprintf("reported local_tokens %d does not match recomputed %d", reported.LocalTokens, recomputed.LocalTokens)
+	case reported.PoolTokens != recomputed.PoolTokens:
+		return false, fmt.Sprintf("reported pool_tokens %d does not match recomputed %d", reported.PoolTokens, recomputed.PoolTokens)
+	case reported.CloudTokens != recomputed.CloudTokens:
+		return false, fmt.Sprintf("reported cloud_tokens %d does not match recomputed %d", reported.CloudTokens, recomputed.CloudTokens)
+	case reported.TotalRedacted != recomputed.TotalRedacted:
+		return false, fmt.Sprintf("reported total_redacted %d does not match recomputed %d", reported.TotalRedacted, recomputed.TotalRedacted)
+	case !equalCategoryCounts(reported.RedactedCategoryCounts, recomputed.RedactedCategoryCounts):
+		return false, fmt.Sprintf("reported redacted_category_counts %v does not match recomputed %v", reported.RedactedCategoryCounts, recomputed.RedactedCategoryCounts)
+	default:
+		return true, ""
+	}
+}
+
+func equalCategoryCounts(a, b map[string]int) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return maps.Equal(a, b)
 }
 
 func cloneEvents(events []AuditEvent) []AuditEvent {

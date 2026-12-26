@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -344,6 +345,25 @@ func VerifyChainFrom(events []AuditEvent, expectedFirstSeq int64, expectedFirstP
 				FailureIndex:    i,
 				Reason:          "event_hash_mismatch",
 				Detail:          fmt.Sprintf("seq %d canonical SHA-256 digest mismatch", ev.Seq),
+			}
+		}
+		if err := ValidateEventNoSensitivePlaintext(ev); err != nil {
+			reason := "invalid_audit_event"
+			if errors.Is(err, ErrSensitivePlaintextRejected) {
+				reason = "sensitive_plaintext_violation"
+			}
+			return ChainVerificationResult{
+				Valid:           false,
+				CheckedEvents:   i,
+				FirstSeq:        events[0].Seq,
+				LastSeq:         lastValidSeq(events, i),
+				FirstPrevHash:   events[0].PrevHash,
+				HeadHash:        wantPrev,
+				FirstInvalidSeq: ev.Seq,
+				ObservedSeq:     ev.Seq,
+				FailureIndex:    i,
+				Reason:          reason,
+				Detail:          fmt.Sprintf("seq %d failed event validation: %v", ev.Seq, err),
 			}
 		}
 		wantSeq++

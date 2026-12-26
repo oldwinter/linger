@@ -211,6 +211,14 @@ func parseIDTokenClaims(payload []byte) (*IDTokenClaims, error) {
 		RawClaims:         raw,
 	}
 
+	if rawAzp, exists := raw["azp"]; exists && rawAzp != nil {
+		azpStr, ok := rawAzp.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: azp must be a string", ErrMalformedJWT)
+		}
+		claims.AuthorizedParty = azpStr
+	}
+
 	aud, err := parseAudienceClaim(raw["aud"])
 	if err != nil {
 		return nil, fmt.Errorf("%w: aud: %w", ErrMalformedJWT, err)
@@ -263,7 +271,10 @@ func validateIDTokenClaims(claims *IDTokenClaims, opts VerifyOptions) error {
 		if !slices.Contains(claims.Audience, opts.Audience) {
 			return fmt.Errorf("%w: client %q not present in aud", ErrInvalidAudience, opts.Audience)
 		}
-		if len(claims.Audience) > 1 && claims.AuthorizedParty != "" && claims.AuthorizedParty != opts.Audience {
+		if len(claims.Audience) > 1 && strings.TrimSpace(claims.AuthorizedParty) == "" {
+			return fmt.Errorf("%w: multi-audience token missing required azp claim", ErrInvalidAudience)
+		}
+		if claims.AuthorizedParty != "" && claims.AuthorizedParty != opts.Audience {
 			return fmt.Errorf("%w: azp %q does not match client %q", ErrInvalidAudience, claims.AuthorizedParty, opts.Audience)
 		}
 	}

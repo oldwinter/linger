@@ -316,6 +316,21 @@ type draftResponse struct {
 	} `json:"data"`
 }
 
+func validateMailboxAddress(raw string) (string, error) {
+	if containsHeaderControl(raw) {
+		return "", fmt.Errorf("%w: mailbox address contains forbidden control characters", ErrInvalidHeader)
+	}
+	address := strings.ToLower(strings.TrimSpace(raw))
+	if address == "" {
+		return "", errors.New("the Feishu mailbox has no primary address")
+	}
+	parsed, err := mail.ParseAddress(address)
+	if err != nil || parsed.Name != "" || !strings.EqualFold(parsed.Address, address) || containsHeaderControl(parsed.Address) {
+		return "", fmt.Errorf("%w: invalid mailbox address", ErrInvalidHeader)
+	}
+	return strings.ToLower(parsed.Address), nil
+}
+
 // Address returns the address of the mailbox's primary mailbox, the identity
 // of a mail connection.
 func (m Mailbox) Address(ctx context.Context) (string, error) {
@@ -327,11 +342,7 @@ func (m Mailbox) Address(ctx context.Context) (string, error) {
 	if err := m.request(ctx, "mailbox profile", http.MethodGet, "profile", nil, nil, &response); err != nil {
 		return "", err
 	}
-	address := strings.ToLower(strings.TrimSpace(response.Data.PrimaryEmailAddress))
-	if address == "" {
-		return "", errors.New("the Feishu mailbox has no primary address")
-	}
-	return address, nil
+	return validateMailboxAddress(response.Data.PrimaryEmailAddress)
 }
 
 // withSender gives raw a From header naming the mailbox when it has none.
@@ -357,7 +368,11 @@ func (m Mailbox) withSender(ctx context.Context, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return append([]byte("From: "+address+"\r\n"), raw...), nil
+	safeAddress, err := validateMailboxAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("From: "+safeAddress+"\r\n"), raw...), nil
 }
 
 // CreateDraft saves raw, a whole RFC 5322 message, as a new draft.
