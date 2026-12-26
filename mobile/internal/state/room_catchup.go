@@ -131,7 +131,7 @@ func (s *AppStore) queueRoomBodyLocked(ctx context.Context, gen uint64, id strin
 	}
 	if !b.running {
 		b.running = true
-		go s.readRoomBodies(ctx, gen)
+		s.bgWG.Go(func() { s.readRoomBodies(ctx, gen) })
 	}
 }
 

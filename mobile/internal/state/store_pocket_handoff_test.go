@@ -14,6 +14,7 @@ import (
 )
 
 func TestQuickAskConcurrentDrainDedupIdempotencyKeyAndPoisonPillIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
@@ -27,7 +28,7 @@ func TestQuickAskConcurrentDrainDedupIdempotencyKeyAndPoisonPillIsolation(t *tes
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)
@@ -87,13 +88,14 @@ func TestQuickAskConcurrentDrainDedupIdempotencyKeyAndPoisonPillIsolation(t *tes
 }
 
 func TestInMemoryOutboxFallbacksAreBounded(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	// Only a store without a data directory can use the in-memory fallback.
 	store := state.NewAppStore(state.Options{
 		ConfigStore: cfgStore,
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	for i := range 80 {
 		if _, err := store.QueueQuickAsk(ctx, fmt.Sprintf("ask-%d", i), "mobile"); err != nil {

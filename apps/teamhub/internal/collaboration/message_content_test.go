@@ -9,6 +9,7 @@ import (
 )
 
 func TestNormalizeMessageCreateRequest(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name         string
 		request      string
@@ -62,6 +63,7 @@ func TestNormalizeMessageCreateRequest(t *testing.T) {
 }
 
 func TestAppendAttachmentUsesDocumentCard(t *testing.T) {
+	t.Parallel()
 	content, err := storedMessageContent("Delivered", []byte(`[{"type":"text","content":"Delivered"}]`))
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +94,7 @@ func equalStrings(left, right []string) bool {
 }
 
 func TestForwardedMessageContentKeepsFileSegments(t *testing.T) {
+	t.Parallel()
 	encoded := []byte(`[{"type":"file","content":"report.pdf","document_id":"document_1","document_version_id":"version_1"}]`)
 	content, err := forwardedMessageContent("report.pdf", encoded)
 	if err != nil {
@@ -107,6 +110,7 @@ func TestForwardedMessageContentKeepsFileSegments(t *testing.T) {
 }
 
 func TestStoredArtifactTreeMessageCanBeReadAndForwarded(t *testing.T) {
+	t.Parallel()
 	encoded := []byte(`[{"type":"artifact_tree","content":"Published delivery","publication_group_id":"document_publication_group_1","root_path":"delivery","file_count":2,"directory_count":1,"total_bytes":12474}]`)
 	stored, err := storedMessageContent("Published delivery", encoded)
 	if err != nil {
@@ -139,6 +143,7 @@ func TestStoredArtifactTreeMessageCanBeReadAndForwarded(t *testing.T) {
 }
 
 func TestStoredRecordingFileForwardsWithoutCaptureID(t *testing.T) {
+	t.Parallel()
 	encoded := []byte(`[{"type":"document","content":"Audio","document_id":"document_1","presentation":"card","capture_id":"capture_1"}]`)
 	forwarded, err := forwardedMessageContent("Audio", encoded)
 	if err != nil {
@@ -151,6 +156,7 @@ func TestStoredRecordingFileForwardsWithoutCaptureID(t *testing.T) {
 }
 
 func TestStoredMeetingNotesReadAndForwardAsText(t *testing.T) {
+	t.Parallel()
 	encoded := []byte(`[{"type":"document","content":"source.m4a","document_id":"document_1","presentation":"card"},{"type":"meeting_notes","content":"Meeting summary","capture_id":"capture_1"}]`)
 	raw := "source.m4aMeeting summary"
 	stored, err := storedMessageContent(raw, encoded)

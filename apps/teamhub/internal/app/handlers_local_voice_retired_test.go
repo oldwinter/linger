@@ -16,6 +16,7 @@ import (
 // A Computer on a localmodels kit that still reports retired models, and
 // still has one saved as its config, must not offer either to any client.
 func TestLocalVoiceViewsDropRetiredModels(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	speech := agentruntimestate.LocalSpeechRecord{
 		ComputerID: "computer_1", Status: "online", LastSeenAt: &now,
@@ -58,6 +59,7 @@ func TestLocalVoiceViewsDropRetiredModels(t *testing.T) {
 // A runtime serving a retired model, or failing on one, would show its error
 // and device on a model the owner can no longer see; a healthy runtime stays.
 func TestLocalVoiceViewsDropRetiredRuntimes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	speech := func(config, runtime string) agentruntimestate.LocalSpeechRecord {
 		return agentruntimestate.LocalSpeechRecord{
@@ -106,6 +108,7 @@ func TestLocalVoiceViewsDropRetiredRuntimes(t *testing.T) {
 }
 
 func TestLocalVoiceActionsRefuseToFetchOrUseRetiredModels(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "request") })
@@ -149,6 +152,7 @@ func modelIDs[M any](models []M, id func(M) string) string {
 }
 
 func TestLocalTtsSynthesisRefusesARetiredModel(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	for model, wantOK := range map[string]bool{"qwen3-tts-1.7b-customvoice": false, "kokoro-v1.1-zh": false, "kokoro-v1.0-int8": true} {
 		recorder := httptest.NewRecorder()
@@ -166,6 +170,7 @@ func TestLocalTtsSynthesisRefusesARetiredModel(t *testing.T) {
 }
 
 func TestLocalTtsExplicitModelValidatesRetiredMossVoices(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 
 	// Explicit model_id + retired MOSS voice drops the voice so synthesis uses

@@ -189,6 +189,7 @@ func buildCustomWAV(audioFormat uint16, channels uint16, sampleRate uint32, bits
 }
 
 func TestWAVCodecDecodeAndEncodeRoundTrip(t *testing.T) {
+	t.Parallel()
 	// 1. EncodeMonoWAV16 + DecodeWAV PCM16 round-trip with clamping and NaN safety.
 	in := []float32{-1.5, -0.5, 0, 0.5, 1.8, float32(math.NaN())}
 	encoded, err := voice.EncodeMonoWAV16(in, 16000)
@@ -262,6 +263,7 @@ func TestWAVCodecDecodeAndEncodeRoundTrip(t *testing.T) {
 }
 
 func TestBriefingPlayerBinaryStreamFallbackControlsAndVoiceBargeIn(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -424,6 +426,7 @@ func TestBriefingPlayerBinaryStreamFallbackControlsAndVoiceBargeIn(t *testing.T)
 }
 
 func TestBriefingPlayerBase64FallbackScriptOnlyAndOfflineFallback(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -503,6 +506,7 @@ func TestBriefingPlayerBase64FallbackScriptOnlyAndOfflineFallback(t *testing.T) 
 }
 
 func TestBriefingPlayerConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -559,6 +563,7 @@ func TestBriefingPlayerConcurrentRaceSafety(t *testing.T) {
 }
 
 func TestBriefingPlayerAudioCacheLRUBudgetAndOversizedBase64Guard(t *testing.T) {
+	t.Parallel()
 	// Build a valid 1-second 8kHz mono PCM16 WAV (~32 KiB float32 decoded = 8000 * 4 bytes).
 	// Set MaxAudioCacheBytes to 48 KiB so at most 1 chapter fits in cache at a time.
 	const sampleRate = 8000
@@ -668,6 +673,7 @@ func TestBriefingPlayerAudioCacheLRUBudgetAndOversizedBase64Guard(t *testing.T) 
 }
 
 func TestBriefingPlayerAntiDoubleTriggerAndHostResetCancellation(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

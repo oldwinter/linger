@@ -29,6 +29,7 @@ func newTestAppStore(t *testing.T, onNav func(tab int, path string)) *AppStore {
 }
 
 func TestHandleLiveRoomEventNestedTeamHubPayloadAndPhase2BFields(t *testing.T) {
+	t.Parallel()
 	store := newTestAppStore(t, nil)
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -119,6 +120,7 @@ func TestHandleLiveRoomEventNestedTeamHubPayloadAndPhase2BFields(t *testing.T) {
 }
 
 func TestRefreshActiveHostPreservesFailedRoomsAndCurrentRoomResumeRuns(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	resumeAvail := true
 	cause := "host_restart"
@@ -273,6 +275,7 @@ func TestRefreshActiveHostPreservesFailedRoomsAndCurrentRoomResumeRuns(t *testin
 }
 
 func TestHandlePushOpenedBiometricLockAndRoomIDValidation(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var navPaths []string
 	store := newTestAppStore(t, func(_ int, p string) {

@@ -31,6 +31,7 @@ func spaceTestContext(path string) (*gin.Context, *httptest.ResponseRecorder) {
 }
 
 func TestValidSessionIsTheSpaceMembership(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 	for _, tenantID := range []string{"tenant_space", "tenant_other", ""} {
 		c, recorder := spaceTestContext("/v0/tenants/" + tenantID)
@@ -48,6 +49,7 @@ func TestValidSessionIsTheSpaceMembership(t *testing.T) {
 }
 
 func TestTenantRoutesAnswerWithTheSessionSpace(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 	c, recorder := spaceTestContext("/v0/tenants")
 	application.listTenants(c)

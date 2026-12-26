@@ -3,12 +3,73 @@ package cache
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 )
 
 type sqliteDB struct{ *sql.DB }
+
+// NewFastTestOpener returns a SQLite Opener for unit tests that seeds newly
+// created database files from an in-memory copy of a once-migrated empty schema
+// and sets PRAGMA synchronous = OFF to avoid per-test DDL parsing and disk
+// fsync overhead while keeping real on-disk SQLite and FTS5 behavior.
+func NewFastTestOpener() Opener {
+	var (
+		tmplOnce  sync.Once
+		tmplBytes []byte
+		tmplErr   error
+	)
+	loadTemplate := func() ([]byte, error) {
+		tmplOnce.Do(func() {
+			dir, err := os.MkdirTemp("", "linger-cache-schema-*")
+			if err != nil {
+				tmplErr = err
+				return
+			}
+			defer os.RemoveAll(dir)
+			p := filepath.Join(dir, "template.db")
+			st, err := OpenWith(context.Background(), p, builtinDefaultOpener)
+			if err != nil {
+				tmplErr = err
+				return
+			}
+			if err := st.Close(); err != nil {
+				tmplErr = err
+				return
+			}
+			tmplBytes, tmplErr = os.ReadFile(p)
+		})
+		return tmplBytes, tmplErr
+	}
+
+	return func(ctx context.Context, path string, busyTimeout time.Duration) (DB, error) {
+		if path == ":memory:" {
+			return newMemoryDB(), nil
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		if raw, err := loadTemplate(); err == nil && len(raw) > 0 {
+			if f, createErr := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); createErr == nil {
+				_, writeErr := f.Write(raw)
+				closeErr := f.Close()
+				if writeErr != nil || closeErr != nil {
+					_ = os.Remove(abs)
+				}
+			}
+		}
+		db, err := builtinDefaultOpener(ctx, path, busyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		_ = db.Execute(ctx, "PRAGMA synchronous = OFF")
+		return db, nil
+	}
+}
 
 func builtinDefaultOpener(ctx context.Context, path string, busyTimeout time.Duration) (DB, error) {
 	if path == ":memory:" {

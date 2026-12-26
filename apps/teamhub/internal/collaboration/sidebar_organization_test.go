@@ -12,6 +12,7 @@ import (
 )
 
 func TestNormalizeSidebarOrganizationValidAndDeduplicated(t *testing.T) {
+	t.Parallel()
 	longValidName := strings.Repeat("\u00e9", MaxSidebarCustomSectionNameRunes) // 48 multi-byte runes, 96 bytes
 	normalized, err := NormalizeSidebarOrganization(httpapi.RoomSidebarOrganization{
 		SortMode:    httpapi.RoomSidebarSortModeRunningFirst,
@@ -68,6 +69,7 @@ func TestNormalizeSidebarOrganizationValidAndDeduplicated(t *testing.T) {
 }
 
 func TestNormalizeSidebarOrganizationCapsListsAndCollapsedKeys(t *testing.T) {
+	t.Parallel()
 	manyRooms := make([]string, 0, MaxSidebarOrderItems+25)
 	for i := range MaxSidebarOrderItems + 25 {
 		manyRooms = append(manyRooms, fmt.Sprintf("room_%04d", i))
@@ -107,6 +109,7 @@ func TestNormalizeSidebarOrganizationCapsListsAndCollapsedKeys(t *testing.T) {
 }
 
 func TestNormalizeSidebarOrganizationEncodesNonNullEmptyCollections(t *testing.T) {
+	t.Parallel()
 	normalized, err := NormalizeSidebarOrganization(httpapi.RoomSidebarOrganization{
 		SortMode: httpapi.RoomSidebarSortModeDefault,
 	})
@@ -132,6 +135,7 @@ func TestNormalizeSidebarOrganizationEncodesNonNullEmptyCollections(t *testing.T
 }
 
 func TestNormalizeSidebarOrganizationRejectsInvalidPayloads(t *testing.T) {
+	t.Parallel()
 	tooManySections := make([]httpapi.RoomSidebarCustomSection, 0, MaxSidebarCustomSections+1)
 	for i := range MaxSidebarCustomSections + 1 {
 		tooManySections = append(tooManySections, httpapi.RoomSidebarCustomSection{

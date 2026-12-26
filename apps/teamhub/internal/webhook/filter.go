@@ -668,14 +668,34 @@ func containsSecretMaterial(raw string) bool {
 		strings.HasPrefix(lower, "bearer-") {
 		return true
 	}
-	return secretBearerInlinePattern.MatchString(trimmed) ||
-		secretAWSAKIAPattern.MatchString(trimmed) ||
-		secretAWSTempKeyPattern.MatchString(trimmed) ||
-		secretGitHubTokenPattern.MatchString(trimmed) ||
-		secretOpenAIKeyPattern.MatchString(trimmed) ||
-		secretStripeKeyPattern.MatchString(trimmed) ||
-		secretPEMPrivatePattern.MatchString(trimmed) ||
-		containsBasicAuthMaterial(trimmed)
+	if strings.Contains(lower, "bearer") && secretBearerInlinePattern.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "akia") && secretAWSAKIAPattern.MatchString(trimmed) {
+		return true
+	}
+	if (strings.Contains(trimmed, "ASIA") || strings.Contains(trimmed, "ABIA") || strings.Contains(trimmed, "ACCA")) &&
+		secretAWSTempKeyPattern.MatchString(trimmed) {
+		return true
+	}
+	if (strings.Contains(lower, "ghp_") || strings.Contains(lower, "gho_") || strings.Contains(lower, "ghu_") || strings.Contains(lower, "ghs_") || strings.Contains(lower, "ghr_")) &&
+		secretGitHubTokenPattern.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "sk-") && secretOpenAIKeyPattern.MatchString(trimmed) {
+		return true
+	}
+	if (strings.Contains(lower, "sk_live_") || strings.Contains(lower, "sk_test_") || strings.Contains(lower, "rk_live_") || strings.Contains(lower, "rk_test_")) &&
+		secretStripeKeyPattern.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "-----begin ") && secretPEMPrivatePattern.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "basic") && containsBasicAuthMaterial(trimmed) {
+		return true
+	}
+	return false
 }
 
 func containsBasicAuthMaterial(trimmed string) bool {
@@ -763,17 +783,18 @@ func RedactAgentText(value string, extraSecretTokens ...string) string {
 	}
 	cleaned := strings.ToValidUTF8(value, "")
 	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	lower := strings.ToLower(cleaned)
 	for _, token := range extraSecretTokens {
 		if tok := strings.TrimSpace(token); tok != "" {
-			if strings.Contains(strings.ToLower(cleaned), strings.ToLower(tok)) {
+			if strings.Contains(lower, strings.ToLower(tok)) {
 				return RedactedPreviewValue
 			}
 		}
 	}
 	if containsSecretMaterial(cleaned) ||
-		secretWebhookIDPattern.MatchString(cleaned) ||
-		secretIngestPathPattern.MatchString(cleaned) ||
-		secretWebhookSecPattern.MatchString(cleaned) {
+		(strings.Contains(lower, "wh_") && secretWebhookIDPattern.MatchString(cleaned)) ||
+		(strings.Contains(lower, "/hooks/v1/") && secretIngestPathPattern.MatchString(cleaned)) ||
+		(strings.Contains(lower, "whsec_") && secretWebhookSecPattern.MatchString(cleaned)) {
 		return RedactedPreviewValue
 	}
 	return cleaned

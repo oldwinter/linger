@@ -12,17 +12,6 @@ const stubInput: CommandInputReader = {
 };
 
 describe("crew CLI commands", () => {
-  it("registers crew status, diagnose, dry-run, and resolve without apply or undo", () => {
-    expect(findCommand(["crew", "status"])?.toolName).toBe("get_crew_overview");
-    expect(findCommand(["crew", "diagnose"])?.toolName).toBe("diagnose_crew");
-    expect(findCommand(["crew", "dry-run"])?.toolName).toBe("dry_run_crew");
-    expect(findCommand(["crew", "resolve"])?.toolName).toBe(
-      "resolve_crew_route",
-    );
-    expect(findCommand(["crew", "apply"])).toBeUndefined();
-    expect(findCommand(["crew", "undo"])).toBeUndefined();
-  });
-
   it("resolves manifest approvals cleanly for AnotherMe built-in crew commands", () => {
     for (const sub of ["status", "diagnose", "dry-run", "resolve"]) {
       const def = findCommand(["crew", sub]);

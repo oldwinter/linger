@@ -11,6 +11,7 @@ import (
 )
 
 func TestClampListLimit(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   int32
 		want int32
@@ -30,6 +31,7 @@ func TestClampListLimit(t *testing.T) {
 }
 
 func TestPageFromRecordsPaginationDeterminism(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	records := []store.RoomReminder{
 		{ID: "routine_3", TenantID: "t1", RoomID: "r2", Name: "Third", Instruction: "Three", Enabled: true, Revision: 1, CreatedAt: pgtype.Timestamptz{Time: base.Add(2 * time.Minute), Valid: true}, UpdatedAt: pgtype.Timestamptz{Time: base.Add(2 * time.Minute), Valid: true}},
@@ -59,6 +61,7 @@ func TestPageFromRecordsPaginationDeterminism(t *testing.T) {
 }
 
 func TestListForTenantHumanRejectsInvalidFiltersBeforeQuery(t *testing.T) {
+	t.Parallel()
 	svc := New(nil)
 	blankRoom := "   "
 	if _, err := svc.ListForTenantHuman(context.Background(), "acct_1", "tenant_1", TenantListFilter{RoomID: &blankRoom}); !errors.Is(err, ErrInvalid) {

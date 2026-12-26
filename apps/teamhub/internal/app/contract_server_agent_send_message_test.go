@@ -15,6 +15,7 @@ import (
 )
 
 func TestAgentSendMessageErrorMapping(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		err    error
 		status int

@@ -30,6 +30,7 @@ func (f *fakeSystemTelemetryManagement) LocalComputerSystemTelemetry(_ context.C
 }
 
 func TestSampleSystemTelemetryViewStates(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	onlineComputer := agentruntimestate.LocalComputer{
 		ComputerID:  "computer_1",
@@ -105,6 +106,7 @@ func TestSampleSystemTelemetryViewStates(t *testing.T) {
 }
 
 func TestWriteSystemTelemetryFailureMapping(t *testing.T) {
+	t.Parallel()
 	application := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	run := func(err error) (int, httpapi.ErrorResponse) {
 		recorder := httptest.NewRecorder()

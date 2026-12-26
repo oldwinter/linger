@@ -10,6 +10,7 @@ import (
 )
 
 func TestCLIKeygenAndRedeemCreate(t *testing.T) {
+	t.Parallel()
 	var keyOut bytes.Buffer
 	if err := run([]string{"keygen", "--purpose", "all", "--kid", "k1-test"}, &keyOut, &bytes.Buffer{}); err != nil {
 		t.Fatalf("keygen failed: %v", err)
@@ -56,6 +57,7 @@ func TestCLIKeygenAndRedeemCreate(t *testing.T) {
 }
 
 func TestDockerfileCMDAllowsEnvOverride(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
 	if err != nil {
 		t.Fatalf("read Dockerfile: %v", err)

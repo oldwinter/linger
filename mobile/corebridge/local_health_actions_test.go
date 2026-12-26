@@ -73,6 +73,7 @@ func startLocalHealthMockHostRuntime(t *testing.T, handler http.Handler) *Runtim
 }
 
 func TestOpsLocalHealthLifecycleAndConflictsRealHost(t *testing.T) {
+	t.Parallel()
 	var (
 		mu              sync.Mutex
 		applyConflict   bool
@@ -294,6 +295,7 @@ func TestOpsLocalHealthLifecycleAndConflictsRealHost(t *testing.T) {
 }
 
 func TestOpsLocalHealthLegacyServer404DegradesSilently(t *testing.T) {
+	t.Parallel()
 	rt := startLocalHealthMockHostRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}))
@@ -315,6 +317,7 @@ func TestOpsLocalHealthLegacyServer404DegradesSilently(t *testing.T) {
 }
 
 func TestOpsLocalHealthDemoModeLifecycle(t *testing.T) {
+	t.Parallel()
 	rt := startDemoOpsRuntime(t)
 
 	resp, rawData, err := dispatchOpsJSON(t, rt, "ops.localHealth.overview", map[string]any{"computer_id": "comp_demo_1"})
@@ -377,6 +380,7 @@ func TestOpsLocalHealthDemoModeLifecycle(t *testing.T) {
 }
 
 func TestWave3C_CorebridgeBusiness404DoesNotDowngradeSupported(t *testing.T) {
+	t.Parallel()
 	rt := startLocalHealthMockHostRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {

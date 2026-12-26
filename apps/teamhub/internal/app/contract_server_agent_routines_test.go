@@ -25,6 +25,7 @@ import (
 // An update carries only the fields the caller sent, and a mention is absent,
 // replaced or cleared by the raw body rather than by a decoded empty string.
 func TestAgentRoutineUpdateInputCarriesOnlyProvidedFields(t *testing.T) {
+	t.Parallel()
 	text := func(value string) *string { return &value }
 	enabled := false
 	request := teamhubagentapi.AgentUpdateRoutineRequest{
@@ -91,6 +92,7 @@ func TestAgentRoutineUpdateInputCarriesOnlyProvidedFields(t *testing.T) {
 }
 
 func TestAgentRoutineUpdateRejectsAnInvalidSchedule(t *testing.T) {
+	t.Parallel()
 	clock := "9:00"
 	request := teamhubagentapi.AgentUpdateRoutineRequest{
 		ExpectedRevision: 1, Schedule: &teamhubagentapi.AgentRoutineScheduleInput{Kind: "daily", Time: &clock},
@@ -101,6 +103,7 @@ func TestAgentRoutineUpdateRejectsAnInvalidSchedule(t *testing.T) {
 }
 
 func TestAgentRoutineUpdateReportsRevisionConflict(t *testing.T) {
+	t.Parallel()
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/routines/updates", nil)
@@ -163,6 +166,7 @@ func TestCrossAgentRoutineTargetSelection(t *testing.T) {
 }
 
 func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
+	t.Parallel()
 	value := reminder.Reminder{ID: "routine", CreatedByActorID: "alice", EventOwnerActorID: "alice",
 		LastFireDetail: "private endpoint", Instruction: "Check private endpoint",
 		Cadence: reminder.Cadence{Kind: "event_listener", Timezone: "UTC", EventRules: []reminder.EventRule{
@@ -187,6 +191,7 @@ func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
 }
 
 func TestRoutineInvalidPrecheckReturnsBadRequest(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"create", "update"} {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)

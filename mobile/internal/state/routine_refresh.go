@@ -39,7 +39,7 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 		return
 	}
 	s.refreshRunning = true
-	go func() {
+	s.bgWG.Go(func() {
 		for {
 			if ctx.Err() == nil {
 				// Join the reachability check so a concurrent identity-only
@@ -65,7 +65,7 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 			s.refreshPending = false
 			s.mu.Unlock()
 		}
-	}()
+	})
 }
 
 // Each connection owns a separate lock. A slow request on a previous host
@@ -231,13 +231,23 @@ func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, sess
 		s.mu.Unlock()
 		return context.Canceled
 	}
+	s.mu.Unlock()
+	var syncErr error
+	if cs != nil {
+		// Persist to SQLite before publishing s.routines so a reader observing
+		// the updated snapshot (or shutting down immediately after) sees the
+		// durable cache in sync, and a committed deletion is never lost if the
+		// caller leaves the screen.
+		syncErr = cs.SyncRoutines(context.WithoutCancel(ctx), session.tenant, session.pages, visible)
+	}
+	s.mu.Lock()
+	if sessionFor(context.WithoutCancel(ctx), s.outboxSessionLocked()).Client != client || s.routineSession != session || s.cacheStore != cs {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	s.routines = visible
 	s.mu.Unlock()
-	if cs != nil {
-		// Don't lose a committed deletion if its caller leaves the screen.
-		return cs.SyncRoutines(context.WithoutCancel(ctx), session.tenant, session.pages, visible)
-	}
-	return nil
+	return syncErr
 }
 
 // FetchRoutineForEdit performs a fresh live owner fetch for one routine before

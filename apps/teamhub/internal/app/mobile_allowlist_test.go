@@ -11,6 +11,7 @@ import (
 // silently leave a phone without a route, and no entry may reach a route a
 // phone must never call.
 func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
+	t.Parallel()
 	public := map[string]bool{}
 	for _, route := range (&App{}).publicRoutes() {
 		segments := strings.Split(strings.Trim(route.path, "/"), "/")

@@ -18,6 +18,7 @@ import (
 )
 
 func TestPushLiveActivityGrantDemoRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
 	rt := startDemoSettingsDepthRuntime(t)
 
 	const ptsTokenHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -120,6 +121,7 @@ func TestPushLiveActivityGrantDemoRoundTripAndValidation(t *testing.T) {
 }
 
 func TestPushLiveActivityGrantRealHostRoundTrip(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -260,6 +262,7 @@ func TestPushLiveActivityGrantRealHostRoundTrip(t *testing.T) {
 }
 
 func TestPushActionsBiometricLockAndDemoCompatibility(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -318,6 +321,7 @@ func TestPushActionsBiometricLockAndDemoCompatibility(t *testing.T) {
 }
 
 func TestStampedPushAndRotateTokenActionsRejectWorkspaceSwitch(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)

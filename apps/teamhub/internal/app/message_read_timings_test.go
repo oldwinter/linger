@@ -14,6 +14,7 @@ import (
 )
 
 func TestMessageReadTimingsRequestLog(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"success", "failed", "canceled", "unrelated"} {
 		t.Run(outcome, func(t *testing.T) {
 			var logs bytes.Buffer

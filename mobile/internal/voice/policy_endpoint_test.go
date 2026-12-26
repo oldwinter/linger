@@ -11,6 +11,7 @@ import (
 func boolPtrPolicy(v bool) *bool { return &v }
 
 func TestValidateLiveKitEndpoint(t *testing.T) {
+	t.Parallel()
 	if err := voice.ValidateLiveKitEndpoint("ws://127.0.0.1:7880", "https://192.168.1.42:8788"); !errors.Is(err, voice.ErrLoopbackLiveKitEndpoint) {
 		t.Fatalf("expected ErrLoopbackLiveKitEndpoint from LAN host, got %v", err)
 	}
@@ -37,6 +38,7 @@ func TestValidateLiveKitEndpoint(t *testing.T) {
 }
 
 func TestPolicyEvaluationMatrix(t *testing.T) {
+	t.Parallel()
 	dec := voice.EvaluatePolicy(nil, api.VoicePurposeChatLive)
 	if dec.Allowed || dec.Reason != voice.PolicyBlockUnavailable {
 		t.Fatalf("nil policy = %+v, want unavailable", dec)

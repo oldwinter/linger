@@ -101,6 +101,7 @@ func dispatchOpsJSON(t *testing.T, rt *Runtime, actionType string, payload any) 
 }
 
 func TestOpsAgentsAndSkillsLifecycleRealHost(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedOpsRuntime(t)
 
 	// 1. ops.agents.list returns seeded agents, availability, skill manifests, and avatars.
@@ -214,6 +215,7 @@ func TestOpsAgentsAndSkillsLifecycleRealHost(t *testing.T) {
 }
 
 func TestOpsComputePermissionsGrantsBrowserScanRemoveRealHost(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedOpsRuntime(t)
 
 	// Intercept DELETE /v0/tenants/:tid/local-computers/:cid for remove test.
@@ -370,6 +372,7 @@ func TestOpsComputePermissionsGrantsBrowserScanRemoveRealHost(t *testing.T) {
 }
 
 func TestOpsLocalModelsAndModelSourceRealHost(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedOpsRuntime(t)
 
 	compID := srv.Computers[0].ComputerID
@@ -519,6 +522,7 @@ func TestOpsLocalModelsAndModelSourceRealHost(t *testing.T) {
 }
 
 func TestOpsDemoModeInteractiveAndRaceSafe(t *testing.T) {
+	t.Parallel()
 	rt := startDemoOpsRuntime(t)
 
 	// Agents list, create, update, skills toggle, delete.
@@ -635,6 +639,7 @@ func TestOpsDemoModeInteractiveAndRaceSafe(t *testing.T) {
 }
 
 func TestOpsComputeTargetIsolation(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedOpsRuntime(t)
 	a := srv.Computers[0].ComputerID
 	const b = "comp_b"

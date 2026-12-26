@@ -161,9 +161,29 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for i, item := range decoded {
+		if id, ok := item["id"].(string); !ok || id == "" {
+			t.Fatalf("event[%d] missing non-empty id: %+v", i, item)
+		}
+		if at, ok := item["at"].(float64); !ok || at <= 0 {
+			t.Fatalf("event[%d] missing positive timestamp: %+v", i, item)
+		}
+		// Strip random hex ID and Unix ms timestamp so numeric URL ports (e.g.
+		// "8000") cannot false-positive match random IDs or current timestamps.
+		delete(item, "id")
+		delete(item, "at")
+	}
+	scrubbed, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, secret := range []string{"user", "pw", "groovesalad", "leak", "frag", "secret", "nope", "8000", "8443"} {
-		if strings.Contains(string(encoded), secret) {
-			t.Fatalf("event payload leaked sensitive URL component %q: %s", secret, string(encoded))
+		if strings.Contains(string(scrubbed), secret) {
+			t.Fatalf("event payload leaked sensitive URL component %q: %s", secret, string(scrubbed))
 		}
 	}
 }

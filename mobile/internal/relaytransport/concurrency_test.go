@@ -179,6 +179,7 @@ func handshakeInMemoryPair(t *testing.T) (sess *Session, serverWire *inMemoryWir
 // r.stopCtx and abortAndReset / Read accessing r.stopCtx when reqCtx is already
 // canceled or cancels concurrently with Close() and teardown.
 func TestStreamBodyReaderPreCanceledContextAndConcurrentCloseRace(t *testing.T) {
+	t.Parallel()
 	sess, _, _, _ := handshakeInMemoryPair(t)
 
 	// Phase 1: pre-canceled reqCtx passed into newStreamBodyReader + concurrent Close and Read.
@@ -249,6 +250,7 @@ func TestStreamBodyReaderPreCanceledContextAndConcurrentCloseRace(t *testing.T) 
 // Session.Close() during active RoundTrips, SSE streams, and openStream calls
 // never panics on a nil stream and cleanly shuts down every transport loop.
 func TestSessionRoundTripConcurrentCloseNoPanicOrLeak(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -343,6 +345,7 @@ func (tr *trackingReadCloser) Close() error {
 //  3. A peer sending FrameEnd before FrameResponse fails promptly with
 //     io.ErrUnexpectedEOF instead of hanging waitResponse.
 func TestStreamEarlyEOFUnblocksWindowedUploadAndReleasesContext(t *testing.T) {
+	t.Parallel()
 	hostKey, _ := GenerateKeyPair()
 	phoneKey, _ := GenerateKeyPair()
 
@@ -473,6 +476,7 @@ func TestStreamEarlyEOFUnblocksWindowedUploadAndReleasesContext(t *testing.T) {
 // TestStreamWindowOverflowSaturation ensures large FrameWindow increments
 // saturate safely without wrapping negative.
 func TestStreamWindowOverflowSaturation(t *testing.T) {
+	t.Parallel()
 	sess, _, _, _ := handshakeInMemoryPair(t)
 	st, err := sess.openStream(context.Background())
 	if err != nil {
@@ -504,6 +508,7 @@ func TestStreamWindowOverflowSaturation(t *testing.T) {
 // cancellation semantics and verifies WSWire.Close unblocks promptly even when
 // called concurrently with active writes.
 func TestWSWireContextCancellationAndClose(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	serverDone := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -578,6 +583,7 @@ func TestWSWireContextCancellationAndClose(t *testing.T) {
 // phoneKey.Zero() nor leaks a newly dialed Session into the closed Transport,
 // and promptly cancels stalled dials.
 func TestTransportCloseConcurrentWithDialNoPhoneKeyRaceOrSessionLeak(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -707,6 +713,7 @@ func TestTransportCloseConcurrentWithDialNoPhoneKeyRaceOrSessionLeak(t *testing.
 // they share a single newly dialed replacement session instead of tearing each
 // other's new sessions down.
 func TestTransportConcurrentReconnectCoalescesSession(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)

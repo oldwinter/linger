@@ -16,6 +16,7 @@ import (
 )
 
 func TestTokenWireFormatGraceAndKeyRotation(t *testing.T) {
+	t.Parallel()
 	ring := NewKeyRing()
 	pub1Rec, err := ring.Rotate("k1-2026a")
 	if err != nil {
@@ -120,6 +121,7 @@ func TestTokenWireFormatGraceAndKeyRotation(t *testing.T) {
 }
 
 func TestSelfHostedAutoEntitlementAndKeyFilePersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := storage.Open(ctx, "sqlite://:memory:")
 	if err != nil {
@@ -171,6 +173,7 @@ func TestSelfHostedAutoEntitlementAndKeyFilePersistence(t *testing.T) {
 }
 
 func TestExpiredActiveSubscriptionDowngradesToFreeInsteadOfPerpetualRenewal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := storage.Open(ctx, "sqlite://:memory:")
 	if err != nil {

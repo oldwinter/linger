@@ -14,6 +14,7 @@ import (
 )
 
 func TestLibraryGalleryRoutesRequireSession(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CookieName = "teamhub_session"
 	})}
@@ -103,6 +104,7 @@ func TestRestoreLibraryGalleryHandlersRejectInvalidIDs(t *testing.T) {
 }
 
 func TestClearLibraryGalleryValidationRejectsBadBodies(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	cases := []struct {
 		name string

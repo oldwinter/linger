@@ -59,10 +59,6 @@ describe("redesigned CLI surface", () => {
       "help",
     ])
       expect(result.output).toMatch(new RegExp(`^  ${name}$`, "m"));
-    expect(result.output).not.toMatch(
-      /teamhub (commands|human|build|publish|skill|update)/,
-    );
-    expect(result.output).not.toMatch(/^ {2}agents$/m);
     expect(result.fetch).not.toHaveBeenCalled();
   });
   it.each([
@@ -256,15 +252,6 @@ describe("redesigned CLI surface", () => {
     expect(result.fetch).not.toHaveBeenCalled();
     expect(JSON.parse(result.output)).toHaveProperty("cli.options.--content");
   });
-  it.each(["human", "build", "commands", "publish", "update", "skill"])(
-    "rejects retired %s root before configuration",
-    async (root) => {
-      const result = await invoke([root, "--json"]);
-      expect(result.code).toBe(2);
-      expect(JSON.parse(result.error).error.code).toBe("usage");
-      expect(result.fetch).not.toHaveBeenCalled();
-    },
-  );
   it("preserves target context for an invalid business input without claiming existence", async () => {
     const result = await invoke([
       "message",

@@ -10,6 +10,7 @@ import (
 )
 
 func TestEventWakeRequiresAnAuthority(t *testing.T) {
+	t.Parallel()
 	err := EnqueueTx(t.Context(), nil, Wake{Source: SourceEvent, TenantID: "tenant", RoomID: "room", Body: "event"})
 	if !errors.Is(err, ErrGrantRevoked) {
 		t.Fatalf("unscoped event wake enqueued: %v", err)
@@ -17,6 +18,7 @@ func TestEventWakeRequiresAnAuthority(t *testing.T) {
 }
 
 func TestEventWakeHasExactlyOneAuthority(t *testing.T) {
+	t.Parallel()
 	wake := Wake{Source: SourceEvent, TenantID: "tenant", RoomID: "room", Body: "event", ComputerID: "computer-1", Grant: &GrantReference{ID: "grant", Revision: 1}}
 	if err := EnqueueTx(t.Context(), nil, wake); err == nil || errors.Is(err, ErrGrantRevoked) {
 		t.Fatalf("a wake with a grant and a Computer was not refused: %v", err)
@@ -24,6 +26,7 @@ func TestEventWakeHasExactlyOneAuthority(t *testing.T) {
 }
 
 func TestDeliverInsertOpts(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 1, 23, 15, 0, 0, time.UTC)
 	morning := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 
@@ -48,6 +51,7 @@ func TestDeliverInsertOpts(t *testing.T) {
 }
 
 func TestDeliverWaitDefersUntilQuietAndDeliverAt(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC)
 	deferred := func(id string, at time.Time) store.ProactivePendingWake {
 		return store.ProactivePendingWake{ID: id, Source: SourceEvent, DeliverAt: pgtype.Timestamptz{Time: at, Valid: true}}
@@ -80,6 +84,7 @@ func TestDeliverWaitDefersUntilQuietAndDeliverAt(t *testing.T) {
 }
 
 func TestPlanWakeDeliveryDefersNonUrgentAndPrioritizesUrgent(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
 	morning := now.Add(6 * time.Hour)
 	deferredTrack := store.ProactivePendingWake{

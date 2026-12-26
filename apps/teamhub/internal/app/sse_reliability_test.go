@@ -255,6 +255,7 @@ func testPrincipal(accountID, tenantID, actorID, tokenSeed string, expiresAt tim
 }
 
 func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
+	t.Parallel()
 	const writeTimeout = 150 * time.Millisecond
 
 	cases := []struct {
@@ -408,6 +409,7 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			streamsDone, stopStreams := context.WithCancel(context.Background())
 			defer stopStreams()
 			broker := realtime.NewBroker(64)
@@ -507,6 +509,7 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 }
 
 func TestSSEStopStreamsAbortsBlockedWritePromptly(t *testing.T) {
+	t.Parallel()
 	// Long per-write timeout (5s): StopStreams must tighten the deadline and
 	// unblock the stalled write well before 5s.
 	const writeTimeout = 5 * time.Second
@@ -655,6 +658,7 @@ func readSSEFrame(reader *bufio.Reader) (sseFrame, error) {
 }
 
 func TestHumanEventsStreamAvoidsCrossTenantAndBurstDBAmplification(t *testing.T) {
+	t.Parallel()
 	streamsDone, stopStreams := context.WithCancel(context.Background())
 	defer stopStreams()
 
@@ -899,6 +903,7 @@ func TestHumanEventsStreamAvoidsCrossTenantAndBurstDBAmplification(t *testing.T)
 }
 
 func TestSystemTelemetryStreamSurvivesRenewedSessionAndClosesOnRevocation(t *testing.T) {
+	t.Parallel()
 	streamsDone, stopStreams := context.WithCancel(context.Background())
 	defer stopStreams()
 

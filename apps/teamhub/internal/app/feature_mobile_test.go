@@ -10,6 +10,7 @@ import (
 )
 
 func TestRegisterMobileRequiresStaticKeySecret(t *testing.T) {
+	t.Parallel()
 	withoutSecret := &App{}
 	withoutSecret.registerMobile(config.MobileConfig{
 		LANAddress:     "127.0.0.1:0",
@@ -38,6 +39,7 @@ func TestRegisterMobileRequiresStaticKeySecret(t *testing.T) {
 }
 
 func TestPublicMobileRoutesRequireSession(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	mobileRouteCount := 0
 	for _, r := range a.publicRoutes() {

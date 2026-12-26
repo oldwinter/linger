@@ -9,6 +9,7 @@ import (
 )
 
 func TestHelpersCacheReplaceOverwritesStaleArchiveStateAndIsolatesTenants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := Open(ctx, ":memory:")
 	if err != nil {

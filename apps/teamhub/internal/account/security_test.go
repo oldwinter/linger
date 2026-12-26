@@ -21,6 +21,7 @@ import (
 )
 
 func TestPasswordHashAndVerifySecurityBounds(t *testing.T) {
+	t.Parallel()
 	if _, err := HashPassword(""); err == nil {
 		t.Fatal("HashPassword accepted empty password")
 	}
@@ -73,6 +74,7 @@ func TestPasswordHashAndVerifySecurityBounds(t *testing.T) {
 }
 
 func TestHashLimiterIdempotentReleaseCanceledCtxAndConcurrency(t *testing.T) {
+	t.Parallel()
 	// Constructor clamps non-positive permits and negative wait without panicking.
 	clamped := NewHashLimiter(0, -time.Second)
 	rel, err := clamped.Acquire(context.Background())
@@ -205,6 +207,7 @@ func insertJPEGSegmentAfterSOI(rawJPEG []byte, marker byte, payload []byte) []by
 }
 
 func TestProfileImageSecurityBoundaries(t *testing.T) {
+	t.Parallel()
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 4, 4))); err != nil {
 		t.Fatal(err)
@@ -250,14 +253,20 @@ func TestProfileImageSecurityBoundaries(t *testing.T) {
 	}
 
 	// 16-bit RGBA64 2048x2048 decompression memory bomb (~33.5 MiB decoded) must be rejected.
-	var bombBuf bytes.Buffer
-	bombImg := image.NewRGBA64(image.Rect(0, 0, 2048, 2048))
-	if err := png.Encode(&bombBuf, bombImg); err != nil {
-		t.Fatal(err)
-	}
-	bombURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(bombBuf.Bytes())
+	// Synthesize a valid PNG container with a 2048x2048 16-bit RGBA IHDR so
+	// inspectPNG + image.DecodeConfig enforce the decoded-RAM cap without
+	// allocating & compressing 33.5 MiB of raw pixels under -race.
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], 2048)
+	binary.BigEndian.PutUint32(ihdr[4:8], 2048)
+	ihdr[8] = 16 // 16-bit sample depth
+	ihdr[9] = 6  // truecolor with alpha (RGBA64)
+	bombBytes := append([]byte(nil), pngSignature...)
+	bombBytes = appendPNGChunk(bombBytes, "IHDR", ihdr[:])
+	bombBytes = appendPNGChunk(bombBytes, "IEND", nil)
+	bombURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(bombBytes)
 	if len(bombURL) > maxProfileImageDataURLBytes {
-		t.Fatalf("expected solid RGBA64 PNG to compress under URL cap, got %d", len(bombURL))
+		t.Fatalf("expected RGBA64 PNG header fixture to stay under URL cap, got %d", len(bombURL))
 	}
 	if validProfileImage(bombURL) {
 		t.Fatal("16-bit 2048x2048 RGBA64 PNG decompression bomb was accepted")
@@ -297,6 +306,7 @@ func TestProfileImageSecurityBoundaries(t *testing.T) {
 }
 
 func TestProfileEmailAndSessionFailClosedBoundaries(t *testing.T) {
+	t.Parallel()
 	// Control characters and NUL bytes rejected in Name/Org; NUL/non-whitespace controls rejected in Bio.
 	badName := "Alice\x00Admin"
 	if _, err := applyPatch(record{Name: "Alice"}, Patch{Name: &badName}); !errors.Is(err, ErrProfileInvalid) {

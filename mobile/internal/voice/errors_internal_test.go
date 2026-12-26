@@ -14,6 +14,7 @@ import (
 )
 
 func TestAPIErrorCodeClassifiesTransportFailures(t *testing.T) {
+	t.Parallel()
 	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 	unknown := errors.New("voice runtime exploded")
@@ -41,6 +42,7 @@ func TestAPIErrorCodeClassifiesTransportFailures(t *testing.T) {
 }
 
 func TestVoiceFailureDetailKeepsTransportTextWithoutBareCodes(t *testing.T) {
+	t.Parallel()
 	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7880}, Err: errors.New("connection refused")}
 	if got := voiceFailureDetail(refused); got == "" || got == "NETWORK" {
 		t.Fatalf("transport detail = %q, want raw failure text", got)
@@ -58,6 +60,7 @@ func TestVoiceFailureDetailKeepsTransportTextWithoutBareCodes(t *testing.T) {
 }
 
 func TestVoiceTLSAndPlainHTTPFailuresUseSecurityCopy(t *testing.T) {
+	t.Parallel()
 	tlsErr := &url.Error{Op: "Get", URL: "https://host", Err: fmt.Errorf("%w: got pin, want pin", api.ErrTLSFingerprintMismatch)}
 	plainErr := &url.Error{Op: "Get", URL: "http://host", Err: api.ErrPlainHTTPDisallowed}
 	cases := []struct {

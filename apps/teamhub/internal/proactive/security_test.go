@@ -22,6 +22,7 @@ import (
 )
 
 func TestSubscribedEventHeaderNeutralizesPromptInjectionAndBoundsLength(t *testing.T) {
+	t.Parallel()
 	ev := Event{
 		Source:  reminder.ListenerGmail,
 		Grant:   &reminder.GrantReference{ConnectionID: "conn_1"},
@@ -59,6 +60,7 @@ func TestSubscribedEventHeaderNeutralizesPromptInjectionAndBoundsLength(t *testi
 }
 
 func TestHerdrTargetValidationPreventsPromptAndFlagInjection(t *testing.T) {
+	t.Parallel()
 	svc := New(nil, nil, nil)
 	maliciousTokens := []string{
 		"",
@@ -110,6 +112,7 @@ func TestHerdrTargetValidationPreventsPromptAndFlagInjection(t *testing.T) {
 }
 
 func TestPlanWakeSanitizesDelimiterBreakoutInItemsAndRules(t *testing.T) {
+	t.Parallel()
 	items := []store.ListOpenTrackingItemsByIDRow{
 		{
 			ID:      "ti_1",
@@ -129,6 +132,7 @@ func TestPlanWakeSanitizesDelimiterBreakoutInItemsAndRules(t *testing.T) {
 }
 
 func TestWindowBoundsAndServiceConcurrencyRaceFree(t *testing.T) {
+	t.Parallel()
 	svc := New(nil, nil, nil)
 	if err := svc.FinishWindow(t.Context(), "agent", "room", -1); !errors.Is(err, ErrInvalidEvent) {
 		t.Fatalf("FinishWindow(-1) = %v, want ErrInvalidEvent", err)
@@ -169,6 +173,7 @@ func TestWindowBoundsAndServiceConcurrencyRaceFree(t *testing.T) {
 }
 
 func TestAgentEventJudgeAndWorkerNilSafety(t *testing.T) {
+	t.Parallel()
 	nilJudge := AgentEventJudge(nil)
 	if _, err := nilJudge(t.Context(), EventJudgeRequest{}); !errors.Is(err, ErrNoJudge) {
 		t.Fatalf("nil call judge = %v, want ErrNoJudge", err)
@@ -186,6 +191,7 @@ func TestAgentEventJudgeAndWorkerNilSafety(t *testing.T) {
 }
 
 func TestHerdrCoreRootCwdWildcardsAndLabelBounding(t *testing.T) {
+	t.Parallel()
 	ref := HerdrCoreTerminalRef{
 		Address: "vps/t7",
 		Machine: "vps-1",
@@ -221,6 +227,7 @@ func TestHerdrCoreRootCwdWildcardsAndLabelBounding(t *testing.T) {
 }
 
 func TestListenerMalformedEventsAndBotDisplayNameClassification(t *testing.T) {
+	t.Parallel()
 	// Slack event missing ChannelID or Message/Thread ID must be dropped (not ExternalID=":").
 	if _, ok := EventFromListener(reminder.ListenerEvent{Source: reminder.ListenerSlack, Text: "hi"}); ok {
 		t.Fatal("expected Slack event without ChannelID/MessageID to be dropped")

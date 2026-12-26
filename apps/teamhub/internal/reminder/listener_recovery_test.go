@@ -11,6 +11,7 @@ import (
 )
 
 func TestGmailPollHydratesExternalTextButNotFileAttachments(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{200, 404, 500} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			bodyCalls := 0
@@ -55,6 +56,7 @@ func TestGmailPollHydratesExternalTextButNotFileAttachments(t *testing.T) {
 }
 
 func TestOutlookBootstrapPersistsMoreThanTenPagesAndNewMail(t *testing.T) {
+	t.Parallel()
 	calls, bodyCalls := 0, 0
 	created := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
@@ -113,6 +115,7 @@ func TestOutlookBootstrapPersistsMoreThanTenPagesAndNewMail(t *testing.T) {
 }
 
 func TestOutlookExpiredContinuationReplaysCheckpointThenResyncs(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	provider := pollTestProvider(t, func(_ string, p map[string]string) (int, any) {
 		calls++
@@ -147,6 +150,7 @@ func TestOutlookExpiredContinuationReplaysCheckpointThenResyncs(t *testing.T) {
 }
 
 func TestCalendarPollCommitsEveryPageWithoutSkippingUnorderedChanges(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	provider := pollTestProvider(t, func(_ string, p map[string]string) (int, any) {
 		calls++
@@ -183,6 +187,7 @@ func TestCalendarPollCommitsEveryPageWithoutSkippingUnorderedChanges(t *testing.
 }
 
 func TestGoogleListenersReplayStalledContinuation(t *testing.T) {
+	t.Parallel()
 	for _, next := range []string{"page2", "  "} {
 		provider := pollTestProvider(t, func(endpoint string, params map[string]string) (int, any) {
 			if strings.Contains(endpoint, "/messages/") {
@@ -211,6 +216,7 @@ func TestGoogleListenersReplayStalledContinuation(t *testing.T) {
 }
 
 func TestGoogleListenersBoundReplayPerRound(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, checkpoint, final string
 		fetch                   pollFetcher
@@ -258,6 +264,7 @@ func TestGoogleListenersBoundReplayPerRound(t *testing.T) {
 }
 
 func TestGoogleListenersFailOnBlankInitialContinuation(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) {
 		return 200, map[string]any{"historyId": "999", "nextPageToken": "  "}
 	})
@@ -270,6 +277,7 @@ func TestGoogleListenersFailOnBlankInitialContinuation(t *testing.T) {
 }
 
 func TestGmailMissingHistoryIDFailsBeforeReplay(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) {
 		return 200, map[string]any{"nextPageToken": "page2"}
 	})
@@ -279,6 +287,7 @@ func TestGmailMissingHistoryIDFailsBeforeReplay(t *testing.T) {
 }
 
 func TestCalendarContinuationFailureDoesNotSkipWindow(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{400, 403, 500} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) { return status, nil })
@@ -296,6 +305,7 @@ func TestCalendarContinuationFailureDoesNotSkipWindow(t *testing.T) {
 }
 
 func TestPendingPollEventsDoNotWaitForProvider(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) {
 		t.Error("provider contacted with saved events pending")
 		return 503, nil
@@ -314,6 +324,7 @@ func TestPendingPollEventsDoNotWaitForProvider(t *testing.T) {
 }
 
 func TestCalendarMinimalCancellationStillReachesJudgement(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) {
 		return 200, map[string]any{"items": []any{map[string]string{"id": "cancelled", "status": "cancelled"}}}
 	})
@@ -324,6 +335,7 @@ func TestCalendarMinimalCancellationStillReachesJudgement(t *testing.T) {
 }
 
 func TestCalendarRecurringCancellationUsesOriginalStartTime(t *testing.T) {
+	t.Parallel()
 	const originalStart = "2026-10-27T07:30:00+08:00"
 	provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) {
 		return 200, map[string]any{
@@ -342,6 +354,7 @@ func TestCalendarRecurringCancellationUsesOriginalStartTime(t *testing.T) {
 }
 
 func TestSlackContentSubtypesReachMentionMatching(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(endpoint string, _ map[string]string) (int, any) {
 		switch endpoint {
 		case "/auth.test":
@@ -365,6 +378,7 @@ func TestSlackContentSubtypesReachMentionMatching(t *testing.T) {
 }
 
 func TestGmailOversizedExternalPlainKeepsReadableHTML(t *testing.T) {
+	t.Parallel()
 	for _, htmlBody := range []string{"", "<p>Reply by Friday.</p>"} {
 		t.Run(fmt.Sprint(htmlBody != ""), func(t *testing.T) {
 			provider := pollTestProvider(t, func(endpoint string, _ map[string]string) (int, any) {
@@ -400,6 +414,7 @@ func TestGmailOversizedExternalPlainKeepsReadableHTML(t *testing.T) {
 }
 
 func TestOutlookCalendarBootstrapPersistsPagesAndCapturesNewEvents(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	created := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
@@ -466,6 +481,7 @@ func TestOutlookCalendarBootstrapPersistsPagesAndCapturesNewEvents(t *testing.T)
 }
 
 func TestOutlookCalendarPollClassifiesCreatedUpdatedAndCancelled(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
 		if endpoint != "/v1.0/me/calendarView/delta" || p["$deltatoken"] != "old" {
 			t.Errorf("unexpected request %s %v", endpoint, p)
@@ -523,6 +539,7 @@ func TestOutlookCalendarPollClassifiesCreatedUpdatedAndCancelled(t *testing.T) {
 }
 
 func TestOutlookCalendarExpiredContinuationReplaysThenResyncs(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	provider := pollTestProvider(t, func(_ string, p map[string]string) (int, any) {
 		calls++
@@ -565,6 +582,7 @@ func TestOutlookCalendarExpiredContinuationReplaysThenResyncs(t *testing.T) {
 }
 
 func TestOutlookCalendarRollsWindowBeforeCoverageExpires(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
 		calls++
@@ -610,6 +628,7 @@ func (f feishuFeed) FeishuInboxSince(_ context.Context, _ string, since time.Tim
 }
 
 func TestFeishuMailListenerReportsOnlyMailAfterItsWatermark(t *testing.T) {
+	t.Parallel()
 	start := time.Now().Add(-time.Hour)
 	var asked []time.Time
 	feed := feishuFeed(func(since time.Time, _ string) ([]FeishuInboxMessage, string, error) {
@@ -638,6 +657,7 @@ func TestFeishuMailListenerReportsOnlyMailAfterItsWatermark(t *testing.T) {
 }
 
 func TestFeishuMailBacklogIsReadToTheEndBeforeTheWatermarkMoves(t *testing.T) {
+	t.Parallel()
 	start := time.Now().Add(-time.Hour).UTC()
 	stamp := func(minutes int) time.Time { return start.Add(time.Duration(minutes) * time.Minute) }
 	// Newest first, split across two reads: the second read starts from the
@@ -682,6 +702,7 @@ func TestFeishuMailBacklogIsReadToTheEndBeforeTheWatermarkMoves(t *testing.T) {
 }
 
 func TestFeishuMailListenerPreservesStructuredSenderFields(t *testing.T) {
+	t.Parallel()
 	start := time.Now().Add(-time.Hour).UTC()
 	feed := feishuFeed(func(time.Time, string) ([]FeishuInboxMessage, string, error) {
 		return []FeishuInboxMessage{{

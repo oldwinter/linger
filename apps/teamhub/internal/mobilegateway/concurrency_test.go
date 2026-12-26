@@ -1200,6 +1200,7 @@ func TestSessionRunWaitsForDispatchSocketAndAsyncResetsOnShutdown(t *testing.T) 
 }
 
 func TestRelaySpareSilentDropTimesOutAndReleasesHeldAndSlot(t *testing.T) {
+	t.Parallel()
 	relayPrivate := make([]byte, 32)
 	_, _ = rand.Read(relayPrivate)
 	relayPublic, err := curve25519.X25519(relayPrivate, curve25519.Basepoint)
@@ -1207,7 +1208,7 @@ func TestRelaySpareSilentDropTimesOutAndReleasesHeldAndSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const testSpareIdle = 200 * time.Millisecond
+	const testSpareIdle = 80 * time.Millisecond
 
 	var (
 		silentDialed      = make(chan struct{}, 1)

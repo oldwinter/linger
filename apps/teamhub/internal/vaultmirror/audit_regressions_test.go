@@ -17,6 +17,7 @@ import (
 // restoring the oldest unpinned snapshot when already at MaxSnapshots/RetentionDays
 // must pre-read blobs and protect RestoredFromSnapshotID from retention pruning.
 func TestVaultMirror_RestoreOldestUnpinnedAtRetentionCapPreservesTargetBlobs(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -73,6 +74,7 @@ func TestVaultMirror_RestoreOldestUnpinnedAtRetentionCapPreservesTargetBlobs(t *
 // TestVaultMirror_BlobGCFailsClosedOnCorruptManifest covers P1-1:
 // if any surviving snapshot manifest cannot be read, blob GC MUST abort without deleting blobs.
 func TestVaultMirror_BlobGCFailsClosedOnCorruptManifest(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -125,6 +127,7 @@ func TestVaultMirror_BlobGCFailsClosedOnCorruptManifest(t *testing.T) {
 // multi-file ApplyExternalEdits / RestoreSnapshot failing mid-way still notifies daemons
 // & syncs applied items, and ApplyExternalEdits never clobbers a concurrent external edit.
 func TestVaultMirror_PartialFailureStillNotifiesAndPreservesConcurrentEdit(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -201,6 +204,7 @@ func TestVaultMirror_PartialFailureStillNotifiesAndPreservesConcurrentEdit(t *te
 // safe non-secret fields (InheritSharedMCPs, Name, Enabled, AllowedTools), while a
 // server whose restored Name contains a redaction placeholder is skipped.
 func TestVaultMirror_RestoreMCPsWithRedactedArgsSucceeds(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -251,6 +255,7 @@ func TestVaultMirror_RestoreMCPsWithRedactedArgsSucceeds(t *testing.T) {
 
 // TestVaultMirror_RestoreClearsEmptyFrontmatterFieldsAndBOMAndPEM covers P1-4, P2-4, and P2-7.
 func TestVaultMirror_RestoreClearsEmptyFrontmatterFieldsAndBOMAndPEM(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	// Start v1 with empty Description, HelperRule, and Memory Summary.
@@ -305,6 +310,7 @@ func TestVaultMirror_RestoreClearsEmptyFrontmatterFieldsAndBOMAndPEM(t *testing.
 
 // TestVaultMirror_MissingOrCorruptManifestNeverOverwritesDiskEdit covers P1-6.
 func TestVaultMirror_MissingOrCorruptManifestNeverOverwritesDiskEdit(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -364,6 +370,7 @@ func TestVaultMirror_MissingOrCorruptManifestNeverOverwritesDiskEdit(t *testing.
 
 // TestVaultMirror_RoutinePreMutationAndTrackedRulesEdit covers P1-5 and P2-5.
 func TestVaultMirror_RoutinePreMutationAndTrackedRulesEdit(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })

@@ -35,6 +35,7 @@ import (
 )
 
 func TestBuildHTTPServerNativeTLSMinVersionAndHealthz(t *testing.T) {
+	t.Parallel()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -440,6 +441,7 @@ func TestRunGracefulShutdownUnblocksConnectorLongPollAndDrainsWebSockets(t *test
 }
 
 func TestShutdownRelayDrainsWebSocketsWhileSlowHTTPBlocks(t *testing.T) {
+	t.Parallel()
 	ingressKey := make([]byte, 32)
 	if _, err := rand.Read(ingressKey); err != nil {
 		t.Fatal(err)
@@ -571,6 +573,7 @@ func TestShutdownRelayDrainsWebSocketsWhileSlowHTTPBlocks(t *testing.T) {
 }
 
 func TestShutdownRelayClosesStuckHTTPOnDeadlineExceeded(t *testing.T) {
+	t.Parallel()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	relayServer := relay.New(relay.Options{Logger: logger})
 

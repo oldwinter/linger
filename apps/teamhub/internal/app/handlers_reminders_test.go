@@ -16,6 +16,7 @@ import (
 // refuse, instead of claiming a concurrent edit; a real revision conflict still
 // reports the conflict.
 func TestRoutineErrorsNameAnUnavailableTemplateAgent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		err     error
@@ -70,6 +71,7 @@ func TestRoutineErrorsNameAnUnavailableTemplateAgent(t *testing.T) {
 }
 
 func TestListTenantRoutinesRejectsCrossTenantSpace(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	c, recorder := spaceTestContext("/v0/tenants/tenant_other/routines")
 	c.Params = gin.Params{{Key: "tenantId", Value: "tenant_other"}}

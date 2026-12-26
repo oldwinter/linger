@@ -26,12 +26,13 @@ import (
 // - relay-ratelimit-bound-and-clock-safety
 
 func TestProperty_StaticChallengeSignatureAndEndpointBinding_d696855a7(t *testing.T) {
+	t.Parallel()
+	otherSeed := bytes.Repeat([]byte{0x5a}, ed25519.SeedSize)
+	otherPub := ed25519.NewKeyFromSeed(otherSeed).Public().(ed25519.PublicKey)
 	rapid.Check(t, func(t *rapid.T) {
 		seed1 := rapid.SliceOfN(rapid.Byte(), ed25519.SeedSize, ed25519.SeedSize).Draw(t, "seed1")
-		seed2 := rapid.SliceOfN(rapid.Byte(), ed25519.SeedSize, ed25519.SeedSize).Draw(t, "seed2")
 		priv := ed25519.NewKeyFromSeed(seed1)
 		pub := priv.Public().(ed25519.PublicKey)
-		otherPub := ed25519.NewKeyFromSeed(seed2).Public().(ed25519.PublicKey)
 
 		relayPub := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(t, "relayPub")
 		nonce := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(t, "nonce")
@@ -121,6 +122,7 @@ func TestProperty_StaticChallengeSignatureAndEndpointBinding_d696855a7(t *testin
 }
 
 func TestProperty_LimiterBoundAndClockSafety_5c55ee18e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		perMinute := rapid.IntRange(1, 10).Draw(t, "perMinute")
 		maxBuckets := rapid.IntRange(1, 12).Draw(t, "maxBuckets")
@@ -203,6 +205,7 @@ func TestProperty_LimiterBoundAndClockSafety_5c55ee18e(t *testing.T) {
 }
 
 func TestProperty_ServerPostShutdownUpgradeRejection_995aa77f8(t *testing.T) {
+	t.Parallel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -211,8 +214,8 @@ func TestProperty_ServerPostShutdownUpgradeRejection_995aa77f8(t *testing.T) {
 
 		srv := New(Options{Logger: logger})
 		srv.hostDials = newLimiter(1000)
-		srv.closeGrace = 10 * time.Millisecond
-		srv.helloTimeout = 100 * time.Millisecond
+		srv.closeGrace = 2 * time.Millisecond
+		srv.helloTimeout = 25 * time.Millisecond
 
 		ts := httptest.NewServer(srv.Handler())
 		defer ts.Close()

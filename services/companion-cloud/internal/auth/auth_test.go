@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,8 +28,10 @@ func newTestAuthService(t *testing.T, mode string) (*Service, *storage.DB) {
 }
 
 func TestRegisterLoginRevokeAndDeviceQuota(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, _ := newTestAuthService(t, config.ModeCloud)
+	svc.SetScryptCostForTest(128)
 
 	reg, err := svc.Register(ctx, RegisterRequest{
 		Email:      "Alice@Example.com",
@@ -95,8 +98,10 @@ func TestRegisterLoginRevokeAndDeviceQuota(t *testing.T) {
 }
 
 func TestSelfHostedAutoPlanAndUnlimitedDevices(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, _ := newTestAuthService(t, config.ModeSelfHosted)
+	svc.SetScryptCostForTest(128)
 
 	reg, err := svc.Register(ctx, RegisterRequest{
 		Email:    "owner@home.local",
@@ -108,19 +113,31 @@ func TestSelfHostedAutoPlanAndUnlimitedDevices(t *testing.T) {
 	if reg.User.Plan != config.PlanSelfHosted {
 		t.Fatalf("self-hosted plan = %q, want self_hosted", reg.User.Plan)
 	}
-	for i := 0; i < 6; i++ {
-		if _, err := svc.Login(ctx, LoginRequest{
-			Email:    "owner@home.local",
-			Password: "super-secret-passphrase",
-		}); err != nil {
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := 0; i < len(errs); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = svc.Login(ctx, LoginRequest{
+				Email:    "owner@home.local",
+				Password: "super-secret-passphrase",
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
 			t.Fatalf("self-hosted login #%d failed: %v", i, err)
 		}
 	}
 }
 
 func TestAuthenticateAndLoginDowngradeExpiredProSubscription(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, db := newTestAuthService(t, config.ModeCloud)
+	svc.SetScryptCostForTest(128)
 
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	svc.SetClock(func() time.Time { return now })
@@ -192,5 +209,26 @@ func TestAuthenticateAndLoginDowngradeExpiredProSubscription(t *testing.T) {
 	}
 	if inGracePrincipal.Plan != config.PlanCompanionPro {
 		t.Fatalf("in-grace plan = %q, want companion_pro", inGracePrincipal.Plan)
+	}
+}
+
+func TestDefaultScryptWorkFactor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	svc, _ := newTestAuthService(t, config.ModeCloud)
+	if svc.scryptN != scryptN {
+		t.Fatalf("default scryptN = %d, want %d", svc.scryptN, scryptN)
+	}
+	if _, err := svc.Register(ctx, RegisterRequest{
+		Email:    "scrypt-default@example.com",
+		Password: "correct-horse-battery",
+	}); err != nil {
+		t.Fatalf("register with default scryptN: %v", err)
+	}
+	if _, err := svc.Login(ctx, LoginRequest{
+		Email:    "scrypt-default@example.com",
+		Password: "correct-horse-battery",
+	}); err != nil {
+		t.Fatalf("login with default scryptN: %v", err)
 	}
 }

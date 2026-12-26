@@ -13,6 +13,7 @@ import (
 )
 
 func TestAuthenticateMcpAgentServiceUsesDedicatedStrictBearer(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.TeamHubInternalToken = "agent-service-secret"
 	})}
@@ -58,6 +59,7 @@ func TestAuthenticateMcpAgentServiceUsesDedicatedStrictBearer(t *testing.T) {
 }
 
 func TestAuthenticateMcpAgentServiceFailsClosedWhenUnconfigured(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "request-agent-unconfigured") })

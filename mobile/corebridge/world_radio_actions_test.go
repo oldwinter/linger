@@ -55,6 +55,7 @@ func decodeWorldRadioPrefsField(t *testing.T, data any) WorldRadioPreferencesDTO
 }
 
 func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgJSON, _ := json.Marshal(StartConfig{
 		DataDir:        dir,
@@ -215,6 +216,7 @@ func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
 }
 
 func TestWorldRadioActionsConcurrentDispatchRace(t *testing.T) {
+	t.Parallel()
 	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -246,6 +248,7 @@ func TestWorldRadioActionsConcurrentDispatchRace(t *testing.T) {
 }
 
 func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *testing.T) {
+	t.Parallel()
 	rawFixture, err := os.ReadFile(filepath.Join("..", "..", "contracts", "fixtures", "world-radio-preferences-vectors.json"))
 	if err != nil {
 		t.Fatalf("read shared golden fixture: %v", err)
@@ -362,6 +365,7 @@ func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *t
 }
 
 func TestWorldRadioActionsRejectSSRFIMDSCredentialsAndOversizedURLs(t *testing.T) {
+	t.Parallel()
 	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)

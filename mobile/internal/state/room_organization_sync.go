@@ -457,4 +457,5 @@ func (s *AppStore) Close() {
 	s.StopPushBridge()
 	s.Disconnect()
 	s.orgSyncWG.Wait()
+	s.bgWG.Wait()
 }

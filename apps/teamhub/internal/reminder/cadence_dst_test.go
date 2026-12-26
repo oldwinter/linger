@@ -6,6 +6,7 @@ import (
 )
 
 func TestCalendarCadenceKeepsConfiguredClockAfterGapDay(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, kind, zone, weekday, after, want string
 		hour, minute                           int
@@ -48,6 +49,7 @@ func TestCalendarCadenceKeepsConfiguredClockAfterGapDay(t *testing.T) {
 }
 
 func TestFiredCalendarOccurrenceRetainsClockAfterDSTGap(t *testing.T) {
+	t.Parallel()
 	hour, minute := 2, 30
 	cadence := Cadence{Kind: "daily", Timezone: "America/New_York", Hour: &hour, Minute: &minute}
 	dueAt := time.Date(2026, time.March, 7, 7, 30, 0, 0, time.UTC)
@@ -62,6 +64,7 @@ func TestFiredCalendarOccurrenceRetainsClockAfterDSTGap(t *testing.T) {
 }
 
 func TestDailyOccurrencesAdvanceThroughMidnightGap(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, zone, previous, gap, following string
 		minute                               int

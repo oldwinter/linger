@@ -49,17 +49,18 @@ type Runtime struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu              sync.RWMutex
-	closed          bool
-	inflight        sync.WaitGroup
-	systemDark      bool
-	osLocale        string
-	httpClient      *http.Client
-	demo            *demoState
-	work            *workActionState
-	createAttempts  map[string]*pendingHelperCreateAttempt
-	handoffAttempts map[string]*pendingGoalHandoffAttempt
-	stopOnce        sync.Once
+	mu                   sync.RWMutex
+	closed               bool
+	inflight             sync.WaitGroup
+	systemDark           bool
+	osLocale             string
+	httpClient           *http.Client
+	terminalPollInterval time.Duration
+	demo                 *demoState
+	work                 *workActionState
+	createAttempts       map[string]*pendingHelperCreateAttempt
+	handoffAttempts      map[string]*pendingGoalHandoffAttempt
+	stopOnce             sync.Once
 }
 
 // Start boots the Linger shared Go core from JSON StartConfig and attaches host.
@@ -115,15 +116,16 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	rt := &Runtime{
-		cfg:        cfg,
-		host:       host,
-		cfgStore:   cfgStore,
-		pushProv:   newHostPushProvider(host),
-		media:      newMediaCache(filepath.Join(mediaDir, "demo-v1")),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		systemDark: cfg.IsDark,
-		osLocale:   strings.TrimSpace(cfg.Locale),
+		cfg:                  cfg,
+		host:                 host,
+		cfgStore:             cfgStore,
+		pushProv:             newHostPushProvider(host),
+		media:                newMediaCache(filepath.Join(mediaDir, "demo-v1")),
+		baseCtx:              baseCtx,
+		baseCancel:           baseCancel,
+		systemDark:           cfg.IsDark,
+		osLocale:             strings.TrimSpace(cfg.Locale),
+		terminalPollInterval: opts.TerminalPollInterval,
 	}
 	if cfg.DemoMode {
 		rt.demo = newDemoState()

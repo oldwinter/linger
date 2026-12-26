@@ -9,6 +9,7 @@ import (
 )
 
 func TestSelectAgentItemBoundRoomParallelItemIsolation(t *testing.T) {
+	t.Parallel()
 	archivedAt := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 
 	// Work Item A is bound to dedicated Side Chat A while originating from shared Direct Room.

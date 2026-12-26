@@ -45,6 +45,7 @@ func newTestStore(onNotify func()) (*AppStore, *config.Store) {
 // --- 90caac2ec: Quick-Ask outbox HTTP classification & in-memory cap + drain ---
 
 func TestProperty_QuickAskOutboxHTTPClassificationAndMemCap_90caac2ec(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		// 1. classifyOutboxSendError HTTP status classification.
 		if classifyOutboxSendError(nil) != nil {
@@ -66,7 +67,7 @@ func TestProperty_QuickAskOutboxHTTPClassificationAndMemCap_90caac2ec(t *testing
 		// 2. Unbounded QueueQuickAsk calls without SQLite cache stay capped at maxMemOutboxItems,
 		// retaining the newest entries.
 		store, _ := newTestStore(nil)
-		defer store.Disconnect()
+		defer store.Close()
 		store.mu.Lock()
 		store.tenantID = "ten_1"
 		store.online = false
@@ -141,7 +142,7 @@ func TestProperty_QuickAskOutboxHTTPClassificationAndMemCap_90caac2ec(t *testing
 		defer func() { _ = cl.Close() }()
 
 		dStore, _ := newTestStore(nil)
-		defer dStore.Disconnect()
+		defer dStore.Close()
 		dStore.mu.Lock()
 		dStore.tenantID = "ten_1"
 		dStore.online = true
@@ -190,9 +191,10 @@ func TestProperty_QuickAskOutboxHTTPClassificationAndMemCap_90caac2ec(t *testing
 // --- 90caac2ec: Emergency handoff in-memory outbox bound & poison-pill eviction ---
 
 func TestProperty_EdgeHandoffMemOutboxBoundAndDrain_90caac2ec(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		store, _ := newTestStore(nil)
-		defer store.Disconnect()
+		defer store.Close()
 		store.mu.Lock()
 		store.tenantID = "ten_1"
 		store.online = false
@@ -271,7 +273,7 @@ func TestProperty_EdgeHandoffMemOutboxBoundAndDrain_90caac2ec(t *testing.T) {
 		defer func() { _ = cl.Close() }()
 
 		dStore, _ := newTestStore(nil)
-		defer dStore.Disconnect()
+		defer dStore.Close()
 		dStore.mu.Lock()
 		dStore.tenantID = "ten_1"
 		dStore.online = true
@@ -319,12 +321,13 @@ func TestProperty_EdgeHandoffMemOutboxBoundAndDrain_90caac2ec(t *testing.T) {
 // --- 9415dfff2: applyRealtimeState notify deduplication ---
 
 func TestProperty_StoreRealtimeStateNotifyDeduplication_9415dfff2(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		var notifyCount atomic.Int32
 		store, _ := newTestStore(func() {
 			notifyCount.Add(1)
 		})
-		defer store.Disconnect()
+		defer store.Close()
 
 		// Set an active connGen and dummy identity so StateConnected doesn't trigger
 		// background RefreshActiveHost notifications from outside applyRealtimeState.
@@ -407,6 +410,7 @@ func TestProperty_StoreRealtimeStateNotifyDeduplication_9415dfff2(t *testing.T) 
 // --- 1676f4588: Needs You inbox partitioning & cross-room routine deduplication ---
 
 func TestProperty_NeedsYouInboxPartitionAndRoutineDedup_1676f4588(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		// 1. Decision partitioning: active & snoozed disjoint, only valid pending cards kept.
 		nDec := rapid.IntRange(0, 20).Draw(t, "n_dec")
@@ -520,7 +524,7 @@ func TestProperty_NeedsYouInboxPartitionAndRoutineDedup_1676f4588(t *testing.T) 
 		// 3. rebuildPendingDecisionsLocked: snoozed and resolved IDs never leak into pendingDecisions,
 		// and duplicate IDs across roomMessages and needsYouDecisions appear at most once.
 		store, _ := newTestStore(nil)
-		defer store.Disconnect()
+		defer store.Close()
 		store.mu.Lock()
 		store.needsYouAvailable = true
 		store.needsYouDecisions = actDec
@@ -647,6 +651,7 @@ func TestProperty_NeedsYouInboxPartitionAndRoutineDedup_1676f4588(t *testing.T) 
 // --- fd6f95525: Pairing PIN normalization & ASCII-digit validation ---
 
 func TestProperty_PairingPINNormalizationAndValidation_fd6f95525(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		tokens := rapid.SliceOfN(rapid.SampledFrom([]string{
 			"0", "1", "5", "9",
@@ -687,9 +692,10 @@ func TestProperty_PairingPINNormalizationAndValidation_fd6f95525(t *testing.T) {
 // --- 9651eb630: Room draft sequence monotonicity & non-clobber ---
 
 func TestProperty_RoomDraftSeqMonotonicityAndNonClobber_9651eb630(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		store, _ := newTestStore(nil)
-		defer store.Disconnect()
+		defer store.Close()
 
 		rooms := []string{"room_a", "room_b", "room_c"}
 		lastSeq := map[string]uint64{}
@@ -798,7 +804,7 @@ func TestProperty_StoreSessionPreferenceOverrideIsolation_968ac40ea(t *testing.T
 			opts.LanguageOverride = &v
 		}
 		store := NewAppStore(opts)
-		defer store.Disconnect()
+		defer store.Close()
 
 		// Step 1: Update an unrelated preference (BiometricLock) starting from effective preferences.
 		eff := store.Snapshot().Prefs
@@ -865,6 +871,7 @@ func TestProperty_StoreSessionPreferenceOverrideIsolation_968ac40ea(t *testing.T
 // --- b43871516: ConnectHost generation guard & coalesced refresh concurrency ---
 
 func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -885,7 +892,7 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 				}
 			}
 			totalRefreshes.Add(1)
-			time.Sleep(3 * time.Millisecond)
+			time.Sleep(500 * time.Microsecond)
 			activeRefreshes.Add(-1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{
@@ -913,7 +920,7 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 		defer func() { _ = cl.Close() }()
 
 		store, _ := newTestStore(nil)
-		defer store.Disconnect()
+		defer store.Close()
 		const gen uint64 = 3
 		store.mu.Lock()
 		store.connGen = gen
@@ -949,7 +956,7 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 			if !running {
 				break
 			}
-			time.Sleep(2 * time.Millisecond)
+			time.Sleep(250 * time.Microsecond)
 		}
 
 		if mc := maxConcurrentRefreshes.Load(); mc > 1 {

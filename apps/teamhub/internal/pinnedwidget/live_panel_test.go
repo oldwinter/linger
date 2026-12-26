@@ -23,6 +23,7 @@ func (s stubCompleter) Complete(context.Context, agentpackage.PreviewCompletionR
 }
 
 func TestGenerateAllFourTemplatesAndDockingPersistence(t *testing.T) {
+	t.Parallel()
 	svc, fq := newTestService()
 	baseNow := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return baseNow }
@@ -80,6 +81,7 @@ func TestGenerateAllFourTemplatesAndDockingPersistence(t *testing.T) {
 }
 
 func TestPanelReplyPreservesSiblingBlocksAndHistory(t *testing.T) {
+	t.Parallel()
 	svc, _ := newTestService()
 	ctx := context.Background()
 
@@ -162,6 +164,7 @@ func TestPanelReplyPreservesSiblingBlocksAndHistory(t *testing.T) {
 }
 
 func TestPanelReplyWithLocalModelJSON(t *testing.T) {
+	t.Parallel()
 	svc, _ := newTestService()
 	ctx := context.Background()
 	created, err := svc.GenerateLivePanel(ctx, "ten_1", "actor_a", GenerateInput{
@@ -192,6 +195,7 @@ func TestPanelReplyWithLocalModelJSON(t *testing.T) {
 }
 
 func TestShareSanitizationSecretScanningAndXSSSafety(t *testing.T) {
+	t.Parallel()
 	svc, _ := newTestService()
 	ctx := context.Background()
 
@@ -303,6 +307,7 @@ func TestShareSanitizationSecretScanningAndXSSSafety(t *testing.T) {
 }
 
 func TestLivePanelPGHardeningAndConcurrencyInvariants(t *testing.T) {
+	t.Parallel()
 	svc, _ := newTestService()
 	ctx := context.Background()
 

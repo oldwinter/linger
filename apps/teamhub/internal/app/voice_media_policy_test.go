@@ -9,6 +9,7 @@ import (
 )
 
 func TestBuildVoiceMediaPolicyResponseGatesLiveForLocalMode(t *testing.T) {
+	t.Parallel()
 	xaiStored := voicekey.Status{Source: voicekey.SourceStored, CanSave: true}
 	sonioxNone := voicekey.Status{Source: voicekey.SourceNone, CanSave: true}
 

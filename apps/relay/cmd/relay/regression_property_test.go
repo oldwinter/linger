@@ -20,6 +20,7 @@ import (
 // - relay-concurrent-shutdown-coordination
 
 func TestProperty_ShutdownRelayCoordination_995aa77f8(t *testing.T) {
+	t.Parallel()
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 3)
@@ -31,7 +32,7 @@ func TestProperty_ShutdownRelayCoordination_995aa77f8(t *testing.T) {
 		withSlowHTTP := rapid.Bool().Draw(t, "withSlowHTTP")
 		withRelayWS := rapid.Bool().Draw(t, "withRelayWS")
 		withConnWS := rapid.Bool().Draw(t, "withConnWS")
-		timeoutMs := rapid.IntRange(20, 45).Draw(t, "timeoutMs")
+		timeoutMs := rapid.IntRange(2, 6).Draw(t, "timeoutMs")
 		timeout := time.Duration(timeoutMs) * time.Millisecond
 
 		relaySrv := relay.New(relay.Options{Logger: logger})
@@ -117,7 +118,7 @@ func TestProperty_ShutdownRelayCoordination_995aa77f8(t *testing.T) {
 			}()
 			// Wait until the long-poll handler has been entered before calling shutdownRelay.
 			<-pollEntered
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(500 * time.Microsecond)
 		}
 
 		var slowDone chan struct{}
@@ -207,7 +208,7 @@ func TestProperty_ShutdownRelayCoordination_995aa77f8(t *testing.T) {
 		waitClosed := func(flag *atomic.Bool, name string) {
 			deadline := time.Now().Add(500 * time.Millisecond)
 			for !flag.Load() && time.Now().Before(deadline) {
-				time.Sleep(5 * time.Millisecond)
+				time.Sleep(500 * time.Microsecond)
 			}
 			if !flag.Load() {
 				t.Fatalf("%s WebSocket was not closed during shutdownRelay", name)

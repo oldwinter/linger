@@ -26,6 +26,7 @@ func (r testCompactResolver) RoomCompactionTarget(_ context.Context, account, ro
 }
 
 func TestRoomContextCompact(t *testing.T) {
+	t.Parallel()
 	const compact = `{"agent_actor_id":"actor-a","action":"compact"}`
 	const configure = `{"agent_actor_id":"actor-a","action":"configure","threshold_percent":75,"model":"model-a"}`
 	for _, tt := range []struct {

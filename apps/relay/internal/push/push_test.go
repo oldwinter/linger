@@ -82,6 +82,7 @@ func send(t *testing.T, server *httptest.Server, grant, kind, hostID string) (in
 }
 
 func TestAGrantDeliversAGenericAlertForItsComputerOnly(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, expo, server := newService(t, &now)
 	grant := grantFor(t, server)
@@ -115,6 +116,7 @@ func TestAGrantDeliversAGenericAlertForItsComputerOnly(t *testing.T) {
 }
 
 func TestVerificationAlertsKeepDecisionsAndPageDataSeparate(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	_, expo, server := newService(t, &now)
 	for _, tc := range []struct{ lang, title, want string }{
@@ -144,6 +146,7 @@ func TestVerificationAlertsKeepDecisionsAndPageDataSeparate(t *testing.T) {
 }
 
 func TestAlertsFollowTheGrantsLanguage(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, expo, server := newService(t, &now)
 	for _, c := range []struct{ language, body string }{
@@ -165,6 +168,7 @@ func TestAlertsFollowTheGrantsLanguage(t *testing.T) {
 }
 
 func TestGrantsExpireAndQuotasHold(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, _, server := newService(t, &now)
 	grant := grantFor(t, server)
@@ -183,6 +187,7 @@ func TestGrantsExpireAndQuotasHold(t *testing.T) {
 }
 
 func TestGrantsForOneDeviceShareItsQuota(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, _, server := newService(t, &now)
 	first := grantFor(t, server)
@@ -202,6 +207,7 @@ func TestGrantsForOneDeviceShareItsQuota(t *testing.T) {
 }
 
 func TestAnUnregisteredDeviceIsReportedGone(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, expo, server := newService(t, &now)
 	grant := grantFor(t, server)
@@ -212,6 +218,7 @@ func TestAnUnregisteredDeviceIsReportedGone(t *testing.T) {
 }
 
 func TestGrantRequestsAreValidated(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	_, _, server := newService(t, &now)
 	for _, body := range []map[string]string{
@@ -225,6 +232,7 @@ func TestGrantRequestsAreValidated(t *testing.T) {
 }
 
 func TestTerminalBlockedAlertDeliversTimeSensitiveNotification(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	_, expo, server := newService(t, &now)
 	for _, tc := range []struct {
@@ -249,6 +257,7 @@ func TestTerminalBlockedAlertDeliversTimeSensitiveNotification(t *testing.T) {
 }
 
 func TestRateTableBoundsBucketsAndEvictsUnderDistinctKeyFlood(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	const maxBuckets = 64
 	service, err := New(Options{
@@ -311,6 +320,7 @@ func TestRateTableBoundsBucketsAndEvictsUnderDistinctKeyFlood(t *testing.T) {
 }
 
 func TestVerificationReceipt(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	_, expo, server := newService(t, &now)
 	grant := grantFor(t, server)

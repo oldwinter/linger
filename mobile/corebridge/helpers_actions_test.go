@@ -89,6 +89,7 @@ func newHelpersTestRuntime(t *testing.T) (*Runtime, *testutil.FakeServer) {
 }
 
 func TestHelpersRecommendAndSnapshotScope(t *testing.T) {
+	t.Parallel()
 	rt, _ := newHelpersTestRuntime(t)
 
 	// Snapshot "helpers" scope returns real projected helpers without fake/demo fixtures.
@@ -126,6 +127,7 @@ func TestHelpersRecommendAndSnapshotScope(t *testing.T) {
 }
 
 func TestHelpersLifecycleCreateReminderHandoffArchiveRestoreDelete(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -400,6 +402,7 @@ func TestHelpersLifecycleCreateReminderHandoffArchiveRestoreDelete(t *testing.T)
 }
 
 func TestHelpersArchiveGuardsAndOfflineQuarantine(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -511,6 +514,7 @@ func TestHelpersArchiveGuardsAndOfflineQuarantine(t *testing.T) {
 }
 
 func TestResolveDefaultHelperRuntimeFromComputers(t *testing.T) {
+	t.Parallel()
 	isDef := true
 	snap := state.Snapshot{
 		Computers: []api.LocalComputer{
@@ -551,6 +555,7 @@ func TestResolveDefaultHelperRuntimeFromComputers(t *testing.T) {
 }
 
 func TestResolveDefaultHelperRuntimePrefersAnotherMeOverModelSource(t *testing.T) {
+	t.Parallel()
 	isDef := true
 	compLinger := "comp_linger"
 	grantLinger := "grant_linger"
@@ -614,6 +619,7 @@ func TestResolveDefaultHelperRuntimePrefersAnotherMeOverModelSource(t *testing.T
 }
 
 func TestFilterGlobalRoutinesExcludesArchivedHelpers(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	archivedAgent := "agt_arch"
 	activeAgent := "agt_act"
@@ -641,6 +647,7 @@ func TestFilterGlobalRoutinesExcludesArchivedHelpers(t *testing.T) {
 }
 
 func TestHelpersCreateEnforcesTeamHubRuntimeContractAndNeverStripsHelperFields(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -869,6 +876,7 @@ func TestHelpersCreateEnforcesTeamHubRuntimeContractAndNeverStripsHelperFields(t
 }
 
 func TestHelpersGoalCompleteAuthoritativePreviewSelectiveHandoffStalePartialRetryAndZeroSelection(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -1251,6 +1259,7 @@ func TestHelpersGoalCompleteAuthoritativePreviewSelectiveHandoffStalePartialRetr
 }
 
 func TestHelpersGoalCreateAndInitialGoalUseIssueKindAndRetryWithoutDuplicates(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)

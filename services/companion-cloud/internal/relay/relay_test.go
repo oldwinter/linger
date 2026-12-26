@@ -169,6 +169,7 @@ func (h *fakeHostClient) close() {
 }
 
 func TestRelayHandshakeSpareConcurrentSpliceAndInstantRevoke(t *testing.T) {
+	t.Parallel()
 	id, err := GenerateIdentity()
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
@@ -359,6 +360,7 @@ func TestRelayHandshakeSpareConcurrentSpliceAndInstantRevoke(t *testing.T) {
 }
 
 func TestRelayOptionalEntitlementGateAndHostSelfRevoke(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := storage.Open(ctx, "sqlite://:memory:")
 	if err != nil {
@@ -461,6 +463,7 @@ func TestRelayOptionalEntitlementGateAndHostSelfRevoke(t *testing.T) {
 }
 
 func TestRelayRejectsBadHostProofAndOversizedFrame(t *testing.T) {
+	t.Parallel()
 	id, err := GenerateIdentity()
 	if err != nil {
 		t.Fatalf("gen identity: %v", err)
@@ -532,6 +535,7 @@ func TestRelayRejectsBadHostProofAndOversizedFrame(t *testing.T) {
 }
 
 func TestRelayCrossTenantRevokeIDORBlockedAndOwnershipPersisted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "relay-ownership.db")
 	db, err := storage.Open(ctx, "sqlite://"+dbPath)
@@ -546,25 +550,39 @@ func TestRelayCrossTenantRevokeIDORBlockedAndOwnershipPersisted(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Mode = config.ModeCloud
 	authSvc := auth.NewService(db, cfg)
+	authSvc.SetScryptCostForTest(128)
 	ring := entitlement.NewKeyRing()
 	if _, err := ring.Rotate("k1-idor"); err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
 	entSvc := entitlement.NewService(db, cfg, ring)
 
-	victim, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "victim@example.com",
-		Password: "victim-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register victim: %v", err)
+	var (
+		victim, attacker *auth.AuthResponse
+		errV, errA       error
+		regWG            sync.WaitGroup
+	)
+	regWG.Add(2)
+	go func() {
+		defer regWG.Done()
+		victim, errV = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "victim@example.com",
+			Password: "victim-password-123",
+		})
+	}()
+	go func() {
+		defer regWG.Done()
+		attacker, errA = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "attacker@example.com",
+			Password: "attacker-password-123",
+		})
+	}()
+	regWG.Wait()
+	if errV != nil {
+		t.Fatalf("register victim: %v", errV)
 	}
-	attacker, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "attacker@example.com",
-		Password: "attacker-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register attacker: %v", err)
+	if errA != nil {
+		t.Fatalf("register attacker: %v", errA)
 	}
 	victimEnt, err := entSvc.IssueForUser(ctx, victim.User.ID)
 	if err != nil {

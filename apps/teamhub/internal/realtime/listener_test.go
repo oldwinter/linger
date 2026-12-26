@@ -62,6 +62,7 @@ func newFaultInjectedListener(t *testing.T, connector listenerConnector) *Listen
 }
 
 func TestListenerStartBoundsConnectionCloseAfterListenFailure(t *testing.T) {
+	t.Parallel()
 	closeRelease := make(chan struct{})
 	t.Cleanup(func() { close(closeRelease) })
 	connection := &blockingCloseListenerConnection{execErr: errors.New("LISTEN failed"), closeRelease: closeRelease}
@@ -82,6 +83,7 @@ func TestListenerStartBoundsConnectionCloseAfterListenFailure(t *testing.T) {
 }
 
 func TestListenerReconnectAndShutdownBoundConnectionClose(t *testing.T) {
+	t.Parallel()
 	closeRelease := make(chan struct{})
 	t.Cleanup(func() { close(closeRelease) })
 	disconnected := &blockingCloseListenerConnection{waitErr: errors.New("network half-open"), closeRelease: closeRelease}
@@ -156,6 +158,7 @@ func (c *nilThenErrorConnection) Close(context.Context) error {
 }
 
 func TestListenerToleratesNilNotificationAndRejectsStartWhileShuttingDown(t *testing.T) {
+	t.Parallel()
 	// First verify nil notification never panics.
 	nilConn := &nilThenErrorConnection{}
 	listener := newFaultInjectedListener(t, func(context.Context, *pgx.ConnConfig) (listenerConnection, error) {
@@ -220,6 +223,7 @@ func (c *stuckWaitConnection) WaitForNotification(context.Context) (*pgconn.Noti
 func (c *stuckWaitConnection) Close(context.Context) error { return nil }
 
 func TestListenerBoundsReconnectConnectTimeoutAndLateConnectAfterClose(t *testing.T) {
+	t.Parallel()
 	disconnected := &blockingCloseListenerConnection{waitErr: errors.New("dropped")}
 	lateConn := &nilThenErrorConnection{}
 	var attempts atomic.Int32

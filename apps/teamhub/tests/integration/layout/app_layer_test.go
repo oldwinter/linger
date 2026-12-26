@@ -3,11 +3,8 @@ package layout_test
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
-	"os"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,46 +36,39 @@ var appTransactionMethods = map[string]bool{
 }
 
 func TestAppLayerHoldsNoTransactionsOrQueries(t *testing.T) {
-	violations, err := checkAppLayer(os.DirFS("../../../internal/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkAppLayerFiles(realAppGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/app data access violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestAppLayerUsesStandardErrorEnvelope(t *testing.T) {
-	violations, err := checkAppErrorEnvelopes(os.DirFS("../../../internal/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkAppErrorEnvelopesFiles(realAppGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/app raw gin.H error violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestInternalPackagesReadNoRawEnv(t *testing.T) {
-	violations, err := checkInternalEnvReads(os.DirFS("../../../internal"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkInternalEnvReadsFiles(realInternalGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/ raw environment read violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestAppLayerUsesInjectedLogger(t *testing.T) {
-	violations, err := checkAppPackageLoggerCalls(os.DirFS("../../../internal/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkAppPackageLoggerCallsFiles(realAppGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/app package-level slog violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestAppLayerRuleReportsDataAccess(t *testing.T) {
+	t.Parallel()
 	source := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package app\n\n" + body)}
 	}
@@ -121,6 +111,7 @@ func TestAppLayerRuleReportsDataAccess(t *testing.T) {
 }
 
 func TestAppErrorEnvelopeRuleReportsRawGinHError(t *testing.T) {
+	t.Parallel()
 	source := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package app\n\n" + body)}
 	}
@@ -140,6 +131,7 @@ func TestAppErrorEnvelopeRuleReportsRawGinHError(t *testing.T) {
 }
 
 func TestInternalEnvReadRuleReportsRawEnvAccess(t *testing.T) {
+	t.Parallel()
 	file := func(pkg, body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package " + pkg + "\n\nimport \"os\"\n\n" + body)}
 	}
@@ -160,34 +152,21 @@ func TestInternalEnvReadRuleReportsRawEnvAccess(t *testing.T) {
 }
 
 func checkAppLayer(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, true, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkAppLayerFiles(files), nil
+}
+
+func checkAppLayerFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if name != "." {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
+	for _, pf := range files {
+		base := pf.base
 		report := func(node ast.Node, rule string) {
-			violations = append(violations, fmt.Sprintf("%s: %s", fset.Position(node.Pos()), rule))
+			violations = append(violations, fmt.Sprintf("%s: %s", pf.fset.Position(node.Pos()), rule))
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			switch value := node.(type) {
 			case *ast.CallExpr:
 				selector, ok := value.Fun.(*ast.SelectorExpr)
@@ -219,38 +198,26 @@ func checkAppLayer(root fs.FS) ([]string, error) {
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func checkAppErrorEnvelopes(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, true, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkAppErrorEnvelopesFiles(files), nil
+}
+
+func checkAppErrorEnvelopesFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, pf := range files {
+		if legacyRawErrorFiles[pf.base] {
+			continue
 		}
-		if entry.IsDir() {
-			if name != "." {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") || legacyRawErrorFiles[base] {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			lit, ok := node.(*ast.CompositeLit)
 			if !ok {
 				return true
@@ -270,43 +237,31 @@ func checkAppErrorEnvelopes(root fs.FS) ([]string, error) {
 				}
 				key, unquoteErr := strconv.Unquote(keyLit.Value)
 				if unquoteErr == nil && key == "error" {
-					violations = append(violations, fmt.Sprintf("%s: writes raw gin.H{\"error\": ...}; use writeError or a typed error envelope", fset.Position(lit.Pos())))
+					violations = append(violations, fmt.Sprintf("%s: writes raw gin.H{\"error\": ...}; use writeError or a typed error envelope", pf.fset.Position(lit.Pos())))
 				}
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func checkInternalEnvReads(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, false, "config")
+	if err != nil {
+		return nil, err
+	}
+	return checkInternalEnvReadsFiles(files), nil
+}
+
+func checkInternalEnvReadsFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, pf := range files {
+		if pf.name == "config" || strings.HasPrefix(pf.name, "config/") {
+			continue
 		}
-		if entry.IsDir() {
-			if name == "config" {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -316,17 +271,17 @@ func checkInternalEnvReads(root fs.FS) ([]string, error) {
 				return true
 			}
 			if isPackageSelector(sel, "os", "Getenv") || isPackageSelector(sel, "os", "LookupEnv") {
-				violations = append(violations, fmt.Sprintf("%s: reads environment directly via os.%s; read configuration in internal/config instead", fset.Position(call.Pos()), sel.Sel.Name))
+				violations = append(violations, fmt.Sprintf("%s: reads environment directly via os.%s; read configuration in internal/config instead", pf.fset.Position(call.Pos()), sel.Sel.Name))
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func TestAppPackageLoggerRuleReportsGlobalSlog(t *testing.T) {
+	t.Parallel()
 	file := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package app\n\nimport \"log/slog\"\n\n" + body)}
 	}
@@ -354,31 +309,17 @@ var globalSlogFuncs = map[string]bool{
 }
 
 func checkAppPackageLoggerCalls(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, true, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkAppPackageLoggerCallsFiles(files), nil
+}
+
+func checkAppPackageLoggerCallsFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if name != "." {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
+	for _, pf := range files {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -389,14 +330,13 @@ func checkAppPackageLoggerCalls(root fs.FS) ([]string, error) {
 			}
 			ident, ok := sel.X.(*ast.Ident)
 			if ok && ident.Name == "slog" && globalSlogFuncs[sel.Sel.Name] {
-				violations = append(violations, fmt.Sprintf("%s: calls package-level slog.%s; use injected a.log() instead", fset.Position(call.Pos()), sel.Sel.Name))
+				violations = append(violations, fmt.Sprintf("%s: calls package-level slog.%s; use injected a.log() instead", pf.fset.Position(call.Pos()), sel.Sel.Name))
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func isPackageSelector(selector *ast.SelectorExpr, pkg, name string) bool {

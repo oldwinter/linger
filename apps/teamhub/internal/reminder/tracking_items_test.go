@@ -3,6 +3,7 @@ package reminder
 import "testing"
 
 func TestTrackingFieldsKeepVagueTimeWithoutInventingDeadline(t *testing.T) {
+	t.Parallel()
 	vague := "next week"
 	fields := TrackingFields{Kind: "todo", Content: "submit the report", DueText: &vague, SourceRef: "message:one", SourceDate: "2026-10-23", SourceTimezone: "Asia/Shanghai"}
 	if err := validateTrackingFields(fields); err != nil {
@@ -19,6 +20,7 @@ func TestTrackingFieldsKeepVagueTimeWithoutInventingDeadline(t *testing.T) {
 	}
 }
 func TestTrackingIdentityIsStableAndOwnerScoped(t *testing.T) {
+	t.Parallel()
 	a := TrackingOwner{TenantID: "one", ActorID: "alice"}
 	b := TrackingOwner{TenantID: "one", ActorID: "bob"}
 	first, again := trackingStableID(a, "trip"), trackingStableID(a, "trip")

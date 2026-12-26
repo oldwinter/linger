@@ -73,6 +73,7 @@ func TestRenderAndParseAgentSoul_NeverRedlinesMirror(t *testing.T) {
 }
 
 func TestStyleProfile_SaveMirrorApplyAndTimeMachineRollback(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 6, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
@@ -165,6 +166,7 @@ func TestStyleProfile_SaveMirrorApplyAndTimeMachineRollback(t *testing.T) {
 }
 
 func TestStyleProfile_ExactMaxBytesPreservedAndNULRejected(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })

@@ -21,6 +21,7 @@ import (
 )
 
 func TestStreamManagerEventsGapBackfillInvalidationResyncAndExpiry(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -184,6 +185,7 @@ func TestStreamManagerEventsGapBackfillInvalidationResyncAndExpiry(t *testing.T)
 }
 
 func TestRunPresentationTrackerAndVoiceSessionStream(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -289,6 +291,7 @@ func TestRunPresentationTrackerAndVoiceSessionStream(t *testing.T) {
 }
 
 func TestStreamManagerResetsBackoffAfterHealthySession(t *testing.T) {
+	t.Parallel()
 	var reqCount atomic.Int32
 	var timestampsMu sync.Mutex
 	var timestamps []time.Time
@@ -349,9 +352,9 @@ func TestStreamManagerResetsBackoffAfterHealthySession(t *testing.T) {
 			}
 		},
 	}, realtime.StreamOptions{
-		BaseBackoff:       60 * time.Millisecond,
-		MaxBackoff:        3 * time.Second,
-		HealthyResetAfter: 50 * time.Millisecond,
+		BaseBackoff:       15 * time.Millisecond,
+		MaxBackoff:        400 * time.Millisecond,
+		HealthyResetAfter: 20 * time.Millisecond,
 	})
 
 	done := make(chan struct{})
@@ -374,12 +377,13 @@ func TestStreamManagerResetsBackoffAfterHealthySession(t *testing.T) {
 		t.Fatalf("expected >= 6 attempts, got %d", len(timestamps))
 	}
 	gapAfterHealthy := timestamps[5].Sub(timestamps[4])
-	if gapAfterHealthy > 500*time.Millisecond {
-		t.Fatalf("expected backoff reset after healthy session (<500ms), got %v (latched near MaxBackoff)", gapAfterHealthy)
+	if gapAfterHealthy > 150*time.Millisecond {
+		t.Fatalf("expected backoff reset after healthy session (<150ms), got %v (latched near MaxBackoff)", gapAfterHealthy)
 	}
 }
 
 func TestReadSSEEnforcesCumulativeEventByteLimit(t *testing.T) {
+	t.Parallel()
 	// 1. Multi-line event exceeding MaxSSEEventBytes (e.g., 10 MiB across 1 MiB lines)
 	// must fail closed with ErrSSEEventTooLarge without invoking onEvent.
 	line1MiB := strings.Repeat("x", 1<<20)
@@ -468,6 +472,7 @@ func TestReadSSEEnforcesCumulativeEventByteLimit(t *testing.T) {
 }
 
 func TestStreamManagerSessionExpiredExactMatchingAndOversizedRecovery(t *testing.T) {
+	t.Parallel()
 	// Part A: Unknown events or non-expired error/unnamed payloads mentioning
 	// "SESSION_EXPIRED" must NOT permanently terminate the stream.
 	var reqCount atomic.Int32
@@ -625,6 +630,7 @@ func TestStreamManagerSessionExpiredExactMatchingAndOversizedRecovery(t *testing
 }
 
 func TestStreamManagerPauseRaceBeforeDialNeverConnects(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		pause     func(m *realtime.StreamManager)
@@ -768,6 +774,7 @@ func TestStreamManagerPauseRaceBeforeDialNeverConnects(t *testing.T) {
 }
 
 func TestStreamManagerPauseDuringReconnectAttemptNeverDialsAgain(t *testing.T) {
+	t.Parallel()
 	var dials atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := dials.Add(1)
@@ -846,6 +853,7 @@ func TestStreamManagerPauseDuringReconnectAttemptNeverDialsAgain(t *testing.T) {
 }
 
 func TestStreamManagerExpiresOnRelayPhoneRevocation(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
 		t.Run("OpenSSE_"+code, func(t *testing.T) {
 			hostKey, err := relaytransport.GenerateKeyPair()

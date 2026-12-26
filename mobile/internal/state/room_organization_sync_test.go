@@ -25,12 +25,13 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond fun
 		if cond() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
 func TestRoomOrgCloudSyncHydratesServerStateAndPersistsLocally(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -110,6 +111,7 @@ func TestRoomOrgCloudSyncHydratesServerStateAndPersistsLocally(t *testing.T) {
 }
 
 func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -148,7 +150,7 @@ func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
 	store := state.NewAppStore(state.Options{
 		ConfigStore:         cfgStore,
 		DataDir:             t.TempDir(),
-		RoomOrgSyncDebounce: 30 * time.Millisecond,
+		RoomOrgSyncDebounce: 15 * time.Millisecond,
 	})
 	defer store.Close()
 
@@ -158,7 +160,7 @@ func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
 
 	// A host-only key belongs to an unknown owner and must not hydrate or upload
 	// into the verified account's workspace.
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	if got := store.RoomOrganization(); !config.RoomSidebarOrganizationsEqual(got, config.DefaultRoomSidebarOrganization()) {
 		t.Fatalf("legacy host-only organization was read into the account workspace: %+v", got)
 	}
@@ -170,13 +172,14 @@ func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
 	if err := store.RefreshActiveHost(context.Background()); err != nil {
 		t.Fatalf("second RefreshActiveHost: %v", err)
 	}
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(45 * time.Millisecond)
 	if gotPuts := putCount.Load(); gotPuts != 0 {
 		t.Fatalf("expected no upload after refresh for an unowned legacy host-only key, got %d", gotPuts)
 	}
 }
 
 func TestRoomOrgCloudSyncSkipsUploadWhenBothServerAndLocalAreDefault(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -209,13 +212,14 @@ func TestRoomOrgCloudSyncSkipsUploadWhenBothServerAndLocalAreDefault(t *testing.
 	waitForCondition(t, 2*time.Second, "initial GET sidebar-organization", func() bool {
 		return getCount.Load() >= 1
 	})
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(45 * time.Millisecond)
 	if putCount.Load() != 0 {
 		t.Fatalf("expected 0 PUTs when both cloud and local are default, got %d", putCount.Load())
 	}
 }
 
 func TestRoomOrgCloudSyncDebouncesRapidEditsAndIncludesPinOrder(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -239,7 +243,7 @@ func TestRoomOrgCloudSyncDebouncesRapidEditsAndIncludesPinOrder(t *testing.T) {
 	store := state.NewAppStore(state.Options{
 		ConfigStore:         config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
 		DataDir:             t.TempDir(),
-		RoomOrgSyncDebounce: 120 * time.Millisecond,
+		RoomOrgSyncDebounce: 50 * time.Millisecond,
 	})
 	defer store.Close()
 
@@ -292,7 +296,7 @@ func TestRoomOrgCloudSyncDebouncesRapidEditsAndIncludesPinOrder(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "coalesced debounced PUT", func() bool {
 		return putCount.Load() >= 1 && srv.SidebarOrganization("ten_1").UpdatedAt != ""
 	})
-	time.Sleep(180 * time.Millisecond)
+	time.Sleep(75 * time.Millisecond)
 
 	if got := putCount.Load(); got != 1 {
 		t.Fatalf("expected 6 rapid edits to coalesce into 1 PUT, got %d", got)
@@ -325,6 +329,7 @@ func TestRoomOrgCloudSyncDebouncesRapidEditsAndIncludesPinOrder(t *testing.T) {
 }
 
 func TestRoomOrgCloudSyncStaleGetNeverRollsBackNewerLocalEdit(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -361,7 +366,7 @@ func TestRoomOrgCloudSyncStaleGetNeverRollsBackNewerLocalEdit(t *testing.T) {
 	store := state.NewAppStore(state.Options{
 		ConfigStore:         config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
 		DataDir:             t.TempDir(),
-		RoomOrgSyncDebounce: 40 * time.Millisecond,
+		RoomOrgSyncDebounce: 20 * time.Millisecond,
 	})
 	defer store.Close()
 
@@ -386,7 +391,7 @@ func TestRoomOrgCloudSyncStaleGetNeverRollsBackNewerLocalEdit(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "debounced PUT after stale GET", func() bool {
 		return putCount.Load() >= 1 && srv.SidebarOrganization("ten_1").Organization.SortMode == "manual"
 	})
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
 
 	if got := store.RoomOrganization().SortMode; got != config.RoomSortModeManual {
 		t.Fatalf("stale GET overwrote newer local edit: got %q, want manual", got)
@@ -397,6 +402,7 @@ func TestRoomOrgCloudSyncStaleGetNeverRollsBackNewerLocalEdit(t *testing.T) {
 }
 
 func TestRoomOrgCloudSyncInFlightPutNeverRollsBackNewerLocalEditAndConverges(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -466,7 +472,7 @@ func TestRoomOrgCloudSyncInFlightPutNeverRollsBackNewerLocalEditAndConverges(t *
 	store := state.NewAppStore(state.Options{
 		ConfigStore:         config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
 		DataDir:             t.TempDir(),
-		RoomOrgSyncDebounce: 35 * time.Millisecond,
+		RoomOrgSyncDebounce: 15 * time.Millisecond,
 	})
 	defer store.Close()
 
@@ -488,11 +494,11 @@ func TestRoomOrgCloudSyncInFlightPutNeverRollsBackNewerLocalEditAndConverges(t *
 	}
 
 	// While PUT #1 is in flight, Edit #2 changes sort_mode to "manual" with custom order
-	// and waits past the 35ms debounce window so rerun flag latches.
+	// and waits past the 15ms debounce window so rerun flag latches.
 	if err := store.SetRoomSortMode(config.RoomSortModeManual, []string{"room_ops", "room_dm_scout"}); err != nil {
 		t.Fatalf("Edit #2: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(35 * time.Millisecond)
 
 	// Release slow PUT #1: client MUST ignore PUT #1's stale response and immediately
 	// dispatch PUT #2 with Edit #2 so both local and server converge to "manual"!
@@ -517,6 +523,7 @@ func TestRoomOrgCloudSyncInFlightPutNeverRollsBackNewerLocalEditAndConverges(t *
 }
 
 func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		status int
@@ -529,6 +536,7 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv, err := testutil.NewFakeServer(true)
 			if err != nil {
 				t.Fatalf("NewFakeServer: %v", err)
@@ -564,7 +572,7 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 				return hits.Load() >= 1
 			})
 			// Give GET handler a moment to mark cloud disabled.
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(25 * time.Millisecond)
 			hitsAfterInit := hits.Load()
 
 			// Subsequent local edits must succeed silently, persist locally, never set TransientError,
@@ -575,7 +583,7 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 			if _, err := store.CreateRoomCustomSection("Offline Safe", "room_ops"); err != nil {
 				t.Fatalf("CreateRoomCustomSection: %v", err)
 			}
-			time.Sleep(120 * time.Millisecond)
+			time.Sleep(55 * time.Millisecond)
 
 			snap := store.Snapshot()
 			if snap.TransientError != "" {
@@ -608,6 +616,7 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 }
 
 func TestRoomOrgCloudSyncTransientErrorAndOfflineRecoveryAutoSync(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -659,7 +668,7 @@ func TestRoomOrgCloudSyncTransientErrorAndOfflineRecoveryAutoSync(t *testing.T) 
 	waitForCondition(t, 2*time.Second, "failed PUT attempt", func() bool {
 		return putAttempts.Load() >= 1
 	})
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 
 	if snap := store.Snapshot(); snap.TransientError != "" {
 		t.Fatalf("expected zero TransientError on transient sync failure, got %q", snap.TransientError)
@@ -680,7 +689,7 @@ func TestRoomOrgCloudSyncTransientErrorAndOfflineRecoveryAutoSync(t *testing.T) 
 	if _, err := store.CreateRoomCustomSection("Airplane Mode", "room_ops"); err != nil {
 		t.Fatalf("CreateRoomCustomSection while offline: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(55 * time.Millisecond)
 	if len(srv.SidebarOrganization("ten_1").Organization.CustomSections) != 0 {
 		t.Fatal("expected no PUT while offline")
 	}
@@ -697,7 +706,7 @@ func TestRoomOrgCloudSyncTransientErrorAndOfflineRecoveryAutoSync(t *testing.T) 
 		t.Fatalf("ToggleRoomSectionCollapsed before offline drop: %v", err)
 	}
 	store.SetOnline(false)
-	time.Sleep(80 * time.Millisecond) // allow 30ms debounce timer to fire while offline
+	time.Sleep(50 * time.Millisecond) // allow 30ms debounce timer to fire while offline
 	if srv.SidebarOrganization("ten_1").Organization.CollapsedSections["pinned"] {
 		t.Fatal("expected fired debounce timer to skip PUT while offline")
 	}
@@ -787,14 +796,14 @@ func TestRoomOrgCloudSyncMultiHostSwitchAndCloseZeroLeak(t *testing.T) {
 	store := state.NewAppStore(state.Options{
 		ConfigStore:         cfgStore,
 		DataDir:             t.TempDir(),
-		RoomOrgSyncDebounce: 250 * time.Millisecond,
+		RoomOrgSyncDebounce: 60 * time.Millisecond,
 	})
 
 	if err := store.ConnectHost(context.Background(), "host_a"); err != nil {
 		t.Fatalf("ConnectHost host_a: %v", err)
 	}
 
-	// Edit Host A so a 250ms debounce timer is pending, then immediately switch to Host B!
+	// Edit Host A so a 60ms debounce timer is pending, then immediately switch to Host B!
 	if err := store.SetRoomSortMode(config.RoomSortModeManual, []string{"room_dm_scout"}); err != nil {
 		t.Fatalf("edit Host A: %v", err)
 	}
@@ -802,14 +811,14 @@ func TestRoomOrgCloudSyncMultiHostSwitchAndCloseZeroLeak(t *testing.T) {
 		t.Fatalf("ConnectHost host_b: %v", err)
 	}
 
-	// Wait past Host A's original 250ms debounce window: Host A's pending timer must have been canceled!
+	// Wait past Host A's original 60ms debounce window: Host A's pending timer must have been canceled!
 	waitForCondition(t, 2*time.Second, "Host B cloud hydration", func() bool {
 		org := store.RoomOrganization()
 		return org.SortMode == config.RoomSortModeManual &&
 			len(org.CustomSections) == 1 &&
 			org.CustomSections[0].ID == "sec_b"
 	})
-	time.Sleep(320 * time.Millisecond)
+	time.Sleep(95 * time.Millisecond)
 
 	if got := hostAPuts.Load(); got != 0 {
 		t.Fatalf("expected Host A pending debounce PUT to be canceled on host switch, got %d PUTs", got)

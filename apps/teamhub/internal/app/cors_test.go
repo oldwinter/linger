@@ -11,6 +11,7 @@ import (
 )
 
 func TestCORSAllowsConfiguredOriginAndPreflight(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CORSAllowedOrigins = []string{"http://localhost:3000"}
 	})}
@@ -59,6 +60,7 @@ func headerListContains(value, target string) bool {
 }
 
 func TestCORSAllowsArtifactRangePreflightAndExposesRangeMetadata(t *testing.T) {
+	t.Parallel()
 	origin := "http://10.0.0.5:31037"
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CORSAllowedOrigins = []string{origin}
@@ -106,6 +108,7 @@ func TestCORSAllowsArtifactRangePreflightAndExposesRangeMetadata(t *testing.T) {
 }
 
 func TestCORSDoesNotAllowUnconfiguredOrigin(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CORSAllowedOrigins = []string{"http://localhost:3000"}
 	})}
@@ -127,6 +130,7 @@ func TestCORSDoesNotAllowUnconfiguredOrigin(t *testing.T) {
 }
 
 func TestCORSRejectsUnconfiguredLoopbackAndPrivateNetworkOrigins(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CORSAllowedOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
 	})}

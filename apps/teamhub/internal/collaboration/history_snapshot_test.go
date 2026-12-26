@@ -7,6 +7,7 @@ import (
 )
 
 func TestHistoryCardPresentationDoesNotPublishActionSecrets(t *testing.T) {
+	t.Parallel()
 	raw := json.RawMessage(`{"intent":"connection_requested","title":"Connect","description":"Public description","status":"pending","authorization_url":"https://provider.example?secret=private","provider_state":"private","run_input":"private","task_input":"private"}`)
 	card := historyCardPresentation(raw)
 	encoded, err := json.Marshal(card)

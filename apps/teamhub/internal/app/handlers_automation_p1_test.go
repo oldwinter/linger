@@ -23,6 +23,7 @@ import (
 )
 
 func TestReminderOrchestrationPatchAndModelMapping(t *testing.T) {
+	t.Parallel()
 	effort := httpapi.RoutineReasoningEffortHigh
 	runsIn := httpapi.RoutineRunsInModeFreshSession
 	resultsTo := httpapi.RoutineResultsToModeNone
@@ -105,6 +106,7 @@ func TestReminderOrchestrationPatchAndModelMapping(t *testing.T) {
 }
 
 func TestWebhookDeliveryAndFilterMappingSanitizesHeadersAndContains(t *testing.T) {
+	t.Parallel()
 	contains := "deploy failed"
 	domainFilters := agentWebhookFiltersToDomain(api.WebhookFilters{
 		Contains: &contains,
@@ -156,6 +158,7 @@ func TestWebhookDeliveryAndFilterMappingSanitizesHeadersAndContains(t *testing.T
 }
 
 func TestReadOnlySweepRouteAllowlistForAutomationP1Routes(t *testing.T) {
+	t.Parallel()
 	if !readOnlySweepAllowedRoute(http.MethodPost, "/api/agent/v1/routines/runs/query", "/api/agent/v1/routines/runs/query") {
 		t.Fatal("read-only routine runs query should be allowed in read_only_sweep")
 	}
@@ -168,6 +171,7 @@ func TestReadOnlySweepRouteAllowlistForAutomationP1Routes(t *testing.T) {
 }
 
 func TestTidyAgentMemoryErrorAndRateLimitMapping(t *testing.T) {
+	t.Parallel()
 	t.Run("task_context_rejected_fail_closed", func(t *testing.T) {
 		a := &App{
 			agentAuth: fakeTidyAuthorizer{err: agentauth.ErrTaskContextForbidden},
@@ -290,6 +294,7 @@ func TestTidyAgentMemoryErrorAndRateLimitMapping(t *testing.T) {
 }
 
 func TestWriteReminderErrorMapsNewAutomationP1Errors(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	cases := []struct {
 		err        error
@@ -329,6 +334,7 @@ func (f fakeTidyAuthorizer) Authorize(context.Context, string, string) (agentaut
 }
 
 func TestRoutineRunModelSanitizesPayloadAndClampsUTF8Runes(t *testing.T) {
+	t.Parallel()
 	realHookID := "wh_0123456789abcdef0123456789abcdef"
 	secret := "whsec_SuperSecret99999"
 	chinese600 := strings.Repeat("\u754c", 600)
@@ -377,6 +383,7 @@ func TestRoutineRunModelSanitizesPayloadAndClampsUTF8Runes(t *testing.T) {
 }
 
 func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
+	t.Parallel()
 	realHookID := "wh_0123456789abcdef0123456789abcdef"
 	secret := "whsec_ExposedSecret12345"
 	bearer := "Bearer tok_exposed_987654321"
@@ -473,6 +480,7 @@ func TestWebhookCheckAndEndpointModelsRedactAllStrings(t *testing.T) {
 }
 
 func TestWebhookUpdateInputFilterPatchParsingAndConflictRejection(t *testing.T) {
+	t.Parallel()
 	// Agent update with partial filter_patch updating only contains (preserving omitted where/pick/subject_from).
 	patchPayload := []byte(`{"webhook_id":"wh_0123456789abcdef0123456789abcdef","filter_patch":{"contains":"OOMKilled"}}`)
 	var agentReq api.AgentWebhookUpdateRequest
@@ -536,6 +544,7 @@ func TestWebhookUpdateInputFilterPatchParsingAndConflictRejection(t *testing.T) 
 }
 
 func TestReadOnlySweepAllowsRoutinesGetAndBlocksMutations(t *testing.T) {
+	t.Parallel()
 	if !readOnlySweepAllowedRoute(http.MethodPost, "/api/agent/v1/routines/get", "/api/agent/v1/routines/get") {
 		t.Fatal("POST /api/agent/v1/routines/get must be allowed in read-only sweep")
 	}

@@ -53,6 +53,7 @@ func caller(accountID, role string, groups ...string) CallerContext {
 }
 
 func TestRBACPublishAndGroupVisibility(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, _, _, _ := newTestService(t, nil)
 
@@ -127,6 +128,7 @@ func TestRBACPublishAndGroupVisibility(t *testing.T) {
 }
 
 func TestStrictPrivateLayerIsolationEvenAgainstCreatorAndAdmins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, repo, keys, audits := newTestService(t, nil)
 
@@ -244,6 +246,7 @@ func TestStrictPrivateLayerIsolationEvenAgainstCreatorAndAdmins(t *testing.T) {
 }
 
 func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	orgDLP := []policy.RegexRule{{
 		ID:       "dlp_project_codename",
@@ -412,6 +415,7 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 }
 
 func TestKnowledgeContributionApprovalWorkflow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, _, _, _ := newTestService(t, nil)
 
@@ -538,6 +542,7 @@ func (r *failingAuditRepo) RecordLeakAudit(context.Context, LeakAuditEvent) erro
 }
 
 func TestPublicChannelCheckFailsClosedWhenLeakAuditFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	keys, err := NewMemberKeyDeriver([]byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
@@ -578,6 +583,7 @@ func TestPublicChannelCheckFailsClosedWhenLeakAuditFails(t *testing.T) {
 }
 
 func TestLeakGuardBypassesArchivedBotAndConcurrentReviewHardening(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, repo, _, _ := newTestService(t, nil)
 
@@ -709,6 +715,7 @@ func TestLeakGuardBypassesArchivedBotAndConcurrentReviewHardening(t *testing.T) 
 }
 
 func TestTeamBotNULByteAndDescriptionLengthValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, _, _, _ := newTestService(t, nil)
 	admin := caller("acc_admin", RoleAdmin)

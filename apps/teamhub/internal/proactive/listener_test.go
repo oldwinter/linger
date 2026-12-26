@@ -12,6 +12,7 @@ import (
 )
 
 func TestListenerAppsHearOnlyWhatIsNewsToTheHuman(t *testing.T) {
+	t.Parallel()
 	for _, check := range []struct {
 		provider string
 		ordinal  int
@@ -40,6 +41,7 @@ func TestListenerAppsHearOnlyWhatIsNewsToTheHuman(t *testing.T) {
 }
 
 func TestListenerEventNamesOneMatterPerThreadOrCalendarEvent(t *testing.T) {
+	t.Parallel()
 	mail, ok := EventFromListener(reminder.ListenerEvent{Source: "gmail", EventID: "m2", MessageID: "m2", ThreadID: "t1", LabelIDs: []string{"INBOX", "UNREAD"}, From: "lisa@example.com", To: "owner@example.com", Subject: "Quote confirmation"})
 	if !ok || mail.ExternalID != "t1" || mail.State != "m2" || mail.Kind != "new_mail" ||
 		mail.Summary != "Message ID: m2\nThread ID: t1\nLabels: INBOX, UNREAD\nFrom: lisa@example.com\nTo: owner@example.com\nSubject: Quote confirmation" {
@@ -105,6 +107,7 @@ func TestListenerEventNamesOneMatterPerThreadOrCalendarEvent(t *testing.T) {
 }
 
 func TestMailEventRetainsFactsBeyondProviderPreviewAndOldSummaryLimit(t *testing.T) {
+	t.Parallel()
 	body := strings.Repeat("Background", 400) + "Please update the payment method today, or the service will stop."
 	event, ok := EventFromListener(reminder.ListenerEvent{Source: "gmail", MessageID: "m1", Subject: "Account update", Snippet: body})
 	if !ok || !strings.HasSuffix(event.Summary, "Please update the payment method today, or the service will stop.") || !strings.Contains(event.Summary, "Body: ") {
@@ -117,6 +120,7 @@ func TestMailEventRetainsFactsBeyondProviderPreviewAndOldSummaryLimit(t *testing
 }
 
 func TestSparseCalendarCancellationStillHasJudgeEvidence(t *testing.T) {
+	t.Parallel()
 	for _, source := range []string{reminder.ListenerGCal, reminder.ListenerOutlookCalendar} {
 		event, ok := EventFromListener(reminder.ListenerEvent{Source: source, EventID: "cancelled:cancelled", MessageID: "cancelled", EventKind: "cancelled"})
 		if !ok || event.Summary != "Change: cancelled\nEvent ID: cancelled" {
@@ -126,6 +130,7 @@ func TestSparseCalendarCancellationStillHasJudgeEvidence(t *testing.T) {
 }
 
 func TestOnlyATemplateOriginConflictMeansTheListenerIsInstalled(t *testing.T) {
+	t.Parallel()
 	for _, check := range []struct {
 		err  error
 		want bool

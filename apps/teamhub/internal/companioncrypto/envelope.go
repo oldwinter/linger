@@ -100,6 +100,12 @@ func NewMasterKey() ([]byte, error) {
 // DeriveWrappingKey derives the Layer-1 32-byte key-wrapping key from a valid
 // 24-word BIP-39 recovery phrase and salt using Argon2id (t=3, m=64MiB, p=4).
 func DeriveWrappingKey(mnemonic string, salt []byte) ([]byte, error) {
+	return DeriveWrappingKeyWithParams(mnemonic, salt, Argon2Time, Argon2MemoryKiB, Argon2Threads)
+}
+
+// DeriveWrappingKeyWithParams derives a 32-byte wrapping key using explicit
+// Argon2id parameters. Production code should call DeriveWrappingKey.
+func DeriveWrappingKeyWithParams(mnemonic string, salt []byte, timeCost, memoryKiB uint32, threads uint8) ([]byte, error) {
 	if len(salt) < MinSaltBytes {
 		return nil, ErrInvalidSaltLength
 	}
@@ -110,9 +116,9 @@ func DeriveWrappingKey(mnemonic string, salt []byte) ([]byte, error) {
 	key := argon2.IDKey(
 		[]byte(normalized),
 		salt,
-		Argon2Time,
-		Argon2MemoryKiB,
-		Argon2Threads,
+		timeCost,
+		memoryKiB,
+		threads,
 		MasterKeyBytes,
 	)
 	return key, nil

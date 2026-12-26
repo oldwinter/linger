@@ -28,6 +28,7 @@ func (f *fakeAgentCreationApprovalService) ListAvailableAgents(ctx context.Conte
 }
 
 func TestListAvailableAgentsProjectsSponsorAuthorizedPage(t *testing.T) {
+	t.Parallel()
 	token := "th_agent_" + strings.Repeat("A", 43)
 	called := false
 	a := &App{agentCreationApprovals: &fakeAgentCreationApprovalService{
@@ -53,6 +54,7 @@ func TestListAvailableAgentsProjectsSponsorAuthorizedPage(t *testing.T) {
 }
 
 func TestListAvailableAgentsExplainsIneligibleCallerForCLI(t *testing.T) {
+	t.Parallel()
 	token := "th_agent_" + strings.Repeat("A", 43)
 	const message = "Only an Agent in its Meta Context can list available Agents"
 	for _, cause := range []error{agentauth.ErrForbidden, agentcreationapproval.ErrForbidden} {
@@ -76,6 +78,7 @@ func TestListAvailableAgentsExplainsIneligibleCallerForCLI(t *testing.T) {
 // Task creation no longer needs Human approval; the approval
 // endpoint accepts only Room Creation requests.
 func TestSubmitAgentCreationApprovalRejectsTaskCreation(t *testing.T) {
+	t.Parallel()
 	token := "th_agent_" + strings.Repeat("A", 43)
 	a := &App{agentCreationApprovals: &fakeAgentCreationApprovalService{
 		submit: func(context.Context, string, agentcreationapproval.Input) (agentcreationapproval.Result, error) {
@@ -100,6 +103,7 @@ func TestSubmitAgentCreationApprovalRejectsTaskCreation(t *testing.T) {
 }
 
 func TestSubmitAgentRoomCreationApprovalPreservesOrderedArtifacts(t *testing.T) {
+	t.Parallel()
 	token := "th_agent_" + strings.Repeat("A", 43)
 	called := false
 	a := &App{agentCreationApprovals: &fakeAgentCreationApprovalService{

@@ -17,6 +17,7 @@ import (
 )
 
 func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -31,7 +32,7 @@ func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
 		OnNotify:              func() { notifies.Add(1) },
 		StudioRefreshDebounce: 40 * time.Millisecond,
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)

@@ -117,17 +117,19 @@ type AuthResponse struct {
 
 // Service implements account registration, device sessions, and revocation.
 type Service struct {
-	db  *storage.DB
-	cfg config.Config
-	now func() time.Time
+	db      *storage.DB
+	cfg     config.Config
+	now     func() time.Time
+	scryptN int
 }
 
 // NewService constructs an authentication Service.
 func NewService(db *storage.DB, cfg config.Config) *Service {
 	return &Service{
-		db:  db,
-		cfg: cfg,
-		now: func() time.Time { return time.Now().UTC() },
+		db:      db,
+		cfg:     cfg,
+		now:     func() time.Time { return time.Now().UTC() },
+		scryptN: scryptN,
 	}
 }
 
@@ -135,6 +137,14 @@ func NewService(db *storage.DB, cfg config.Config) *Service {
 func (s *Service) SetClock(fn func() time.Time) {
 	if fn != nil {
 		s.now = fn
+	}
+}
+
+// SetScryptCostForTest overrides the scrypt N work factor for tests that do not
+// exercise password KDF cost. Production callers must leave the default (16384).
+func (s *Service) SetScryptCostForTest(n int) {
+	if n > 1 && n&(n-1) == 0 {
+		s.scryptN = n
 	}
 }
 
@@ -148,7 +158,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (*AuthRespo
 		return nil, ErrWeakPassword
 	}
 
-	pwHash, err := hashPassword(req.Password)
+	pwHash, err := hashPasswordWithCost(req.Password, s.scryptN)
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}
@@ -653,16 +663,23 @@ func normalizeEmail(raw string) (string, error) {
 }
 
 func hashPassword(password string) (string, error) {
+	return hashPasswordWithCost(password, scryptN)
+}
+
+func hashPasswordWithCost(password string, n int) (string, error) {
+	if n <= 1 || n&(n-1) != 0 {
+		n = scryptN
+	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	dk, err := scrypt.Key([]byte(password), salt, scryptN, scryptR, scryptP, scryptKeyLen)
+	dk, err := scrypt.Key([]byte(password), salt, n, scryptR, scryptP, scryptKeyLen)
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("scrypt$%d$%d$%d$%s$%s",
-		scryptN, scryptR, scryptP,
+		n, scryptR, scryptP,
 		base64.RawURLEncoding.EncodeToString(salt),
 		base64.RawURLEncoding.EncodeToString(dk),
 	), nil

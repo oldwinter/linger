@@ -16,6 +16,7 @@ import (
 )
 
 func TestAgentKnowledgeDirectRequestUsesCurrentServerSourceAndAuthorizesOnce(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	upstreamCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +61,7 @@ func TestAgentKnowledgeDirectRequestUsesCurrentServerSourceAndAuthorizesOnce(t *
 }
 
 func TestAgentKnowledgeReadRejectsForgedEvidence(t *testing.T) {
+	t.Parallel()
 	identity := agentauth.Authorization{Principal: &agentcredential.Principal{TenantID: "t", UserArtifactOwnerActorID: "s"}, PersonalKnowledgeAgentID: "a"}
 	type section = struct {
 		SectionID string `json:"sectionId"`
@@ -74,6 +76,7 @@ func TestAgentKnowledgeReadRejectsForgedEvidence(t *testing.T) {
 }
 
 func TestAgentKnowledgeSearchForwardsEventRangeSeparatelyFromSourceDates(t *testing.T) {
+	t.Parallel()
 	identity := agentauth.Authorization{Principal: &agentcredential.Principal{TenantID: "t", UserArtifactOwnerActorID: "s"}, PersonalKnowledgeAgentID: "a"}
 	from, to := "2026-04-01", "2026-04-30"
 	request, err := agentKnowledgeRequest("search_knowledge", agentKnowledgeInput{Query: "shoes", EventFrom: &from, EventTo: &to}, identity)
@@ -89,6 +92,7 @@ func TestAgentKnowledgeSearchForwardsEventRangeSeparatelyFromSourceDates(t *test
 }
 
 func TestAgentKnowledgeSearchKeepsRecordedEventAndAsOfApart(t *testing.T) {
+	t.Parallel()
 	identity := agentauth.Authorization{Principal: &agentcredential.Principal{TenantID: "t", UserArtifactOwnerActorID: "s"}, PersonalKnowledgeAgentID: "a"}
 	january, januaryEnd, april, asOf := "2026-01-01", "2026-01-31", "2026-04-01", "2026-05-30"
 	// Mail received in January about an April plan, as it stood on May 30.
@@ -114,6 +118,7 @@ func TestAgentKnowledgeSearchKeepsRecordedEventAndAsOfApart(t *testing.T) {
 }
 
 func TestAgentKnowledgeSearchForwardsBoundedAlternates(t *testing.T) {
+	t.Parallel()
 	identity := agentauth.Authorization{Principal: &agentcredential.Principal{TenantID: "t", UserArtifactOwnerActorID: "s"}, PersonalKnowledgeAgentID: "a"}
 	body, err := agentKnowledgeRequest("search_knowledge", agentKnowledgeInput{Query: "budget", Alternates: []string{"presupuesto", "cost"}}, identity)
 	if err != nil {
@@ -133,6 +138,7 @@ func TestAgentKnowledgeSearchForwardsBoundedAlternates(t *testing.T) {
 }
 
 func TestAgentKnowledgeSearchForwardsScopeAndPage(t *testing.T) {
+	t.Parallel()
 	identity := agentauth.Authorization{Principal: &agentcredential.Principal{TenantID: "t", UserArtifactOwnerActorID: "s"}, PersonalKnowledgeAgentID: "a"}
 	page := 2
 	body, err := agentKnowledgeRequest("search_knowledge", agentKnowledgeInput{Query: "budget", Scope: "summaries", Page: &page}, identity)

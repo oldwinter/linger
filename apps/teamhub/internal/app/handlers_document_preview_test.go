@@ -14,6 +14,7 @@ import (
 )
 
 func TestDocumentPreviewAllowsPresentationInsideOpaqueSandbox(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	writeDocumentPreviewHeaders(context, immutableObjectContent{
@@ -35,6 +36,7 @@ func TestDocumentPreviewAllowsPresentationInsideOpaqueSandbox(t *testing.T) {
 }
 
 func TestDocumentPreviewDecodesUTF8HTMLFragment(t *testing.T) {
+	t.Parallel()
 	// Generated fragments can put more than 1024 bytes of CSS before the first non-ASCII text.
 	fragment := "<style>" + strings.Repeat(" ", 1100) + "</style><div>Café déjà vu → Größe 🧭</div>"
 	response := httptest.NewRecorder()
@@ -59,6 +61,7 @@ func TestDocumentPreviewDecodesUTF8HTMLFragment(t *testing.T) {
 }
 
 func TestDocumentPreviewContentType(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ name, mediaType, want string }{
 		{"HTML defaults to UTF-8", "text/html", "text/html; charset=utf-8"},
 		{"HTML parameters retained", "Text/HTML; profile=preview", "text/html; charset=utf-8; profile=preview"},
@@ -79,6 +82,7 @@ func TestDocumentPreviewContentType(t *testing.T) {
 }
 
 func TestDocumentPreviewGenericHTMLContentType(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ filename, mediaType, want string }{
 		{"index.html", "application/octet-stream", "text/html; charset=utf-8"},
 		{"INDEX.HTM", "application/octet-stream", "text/html; charset=utf-8"},
@@ -101,6 +105,7 @@ func TestDocumentPreviewGenericHTMLContentType(t *testing.T) {
 }
 
 func TestPreviewLinkTTLByInstallationMode(t *testing.T) {
+	t.Parallel()
 	const maxBrowserTimeout = 2_147_483_647 * time.Millisecond
 
 	remote := config.Config{}

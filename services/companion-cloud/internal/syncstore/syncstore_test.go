@@ -52,6 +52,7 @@ func setupSyncTestEnv(t *testing.T, storageQuota int64) (*Service, *auth.Service
 		cfg.Quotas[config.PlanFree] = q
 	}
 	authSvc := auth.NewService(db, cfg)
+	authSvc.SetScryptCostForTest(128)
 	syncSvc := NewService(db, blobs, cfg)
 	return syncSvc, authSvc, dbPath, blobRoot
 }
@@ -74,6 +75,7 @@ func encryptAESGCM(t *testing.T, key, plaintext []byte) []byte {
 }
 
 func TestZeroPlaintextInSQLiteAndBlobDisk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	syncSvc, authSvc, dbPath, blobRoot := setupSyncTestEnv(t, 10*1024*1024)
 
@@ -174,6 +176,7 @@ func TestZeroPlaintextInSQLiteAndBlobDisk(t *testing.T) {
 }
 
 func TestCASConcurrencyConflictRetryMergeAndQuota(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 2048)
 
@@ -279,6 +282,7 @@ func TestCASConcurrencyConflictRetryMergeAndQuota(t *testing.T) {
 }
 
 func TestSnapshotTimelineAndRetentionPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 10*1024*1024)
 	baseNow := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
@@ -325,24 +329,38 @@ func TestSnapshotTimelineAndRetentionPrune(t *testing.T) {
 }
 
 func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 10*1024*1024)
 	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	syncSvc.SetClock(func() time.Time { return baseNow })
 
-	userA, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "vault-owner-a@example.com",
-		Password: "strong-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register user A: %v", err)
+	var (
+		userA, userB *auth.AuthResponse
+		errA, errB   error
+		regWG        sync.WaitGroup
+	)
+	regWG.Add(2)
+	go func() {
+		defer regWG.Done()
+		userA, errA = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "vault-owner-a@example.com",
+			Password: "strong-password-123",
+		})
+	}()
+	go func() {
+		defer regWG.Done()
+		userB, errB = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "vault-owner-b@example.com",
+			Password: "strong-password-456",
+		})
+	}()
+	regWG.Wait()
+	if errA != nil {
+		t.Fatalf("register user A: %v", errA)
 	}
-	userB, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "vault-owner-b@example.com",
-		Password: "strong-password-456",
-	})
-	if err != nil {
-		t.Fatalf("register user B: %v", err)
+	if errB != nil {
+		t.Fatalf("register user B: %v", errB)
 	}
 
 	mux := http.NewServeMux()

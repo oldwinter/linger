@@ -10,6 +10,7 @@ import (
 const rruleOverflowTimeLimit = time.Second
 
 func TestRRuleLargeFilteredHourlyCount(t *testing.T) {
+	t.Parallel()
 	const allHours = "BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23"
 	for _, tc := range []struct {
 		zone, filters string
@@ -39,6 +40,7 @@ func TestRRuleLargeFilteredHourlyCount(t *testing.T) {
 }
 
 func TestRRuleFilteredHourlyCountAcrossOffsetChanges(t *testing.T) {
+	t.Parallel()
 	ny, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +70,7 @@ func TestRRuleFilteredHourlyCountAcrossOffsetChanges(t *testing.T) {
 }
 
 func TestRRuleLordHoweHalfHourDSTValidLargeCounts(t *testing.T) {
+	t.Parallel()
 	const allHours = "BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23"
 	lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
 	if err != nil {
@@ -101,6 +104,7 @@ func TestRRuleLordHoweHalfHourDSTValidLargeCounts(t *testing.T) {
 }
 
 func TestRRuleAdvanceThroughNewYorkLMT(t *testing.T) {
+	t.Parallel()
 	loc, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +131,7 @@ func TestRRuleAdvanceThroughNewYorkLMT(t *testing.T) {
 }
 
 func TestRRuleHourlyRangeMatchesNext(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		zone             string
 		year, month, day int
@@ -174,6 +179,7 @@ func TestRRuleHourlyRangeMatchesNext(t *testing.T) {
 }
 
 func TestRRuleCreateRejectsOversizedSpan(t *testing.T) {
+	t.Parallel()
 	for _, zone := range []string{"UTC", "America/New_York", "Australia/Lord_Howe"} {
 		for _, expr := range []string{
 			"FREQ=HOURLY;INTERVAL=1000;COUNT=100000",
@@ -208,6 +214,7 @@ func TestRRuleCreateRejectsOversizedSpan(t *testing.T) {
 }
 
 func TestRRuleSpanBoundaryAndOldAnchor(t *testing.T) {
+	t.Parallel()
 	count := 2562
 	schedule := RRuleSchedule{Freq: RRuleFreqHourly, Interval: 1000, Count: &count}
 	anchor := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)

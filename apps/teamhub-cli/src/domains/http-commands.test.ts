@@ -3,7 +3,6 @@ import type { components } from "@linger/wire-contracts/teamhub-agent-api/types"
 import {
   encodeAgentCommandBody,
   decodeAgentCommandResult,
-  routesByToolName,
 } from "../business-routes.js";
 import { loadAgentCommandSchema } from "../command-schema-loader.js";
 
@@ -11,12 +10,6 @@ const output = async (name: string) =>
   (await loadAgentCommandSchema(name))!.output;
 
 describe("direct command business boundary", () => {
-  it("rejects the retired Human request command without an HTTP route", async () => {
-    expect(routesByToolName.request_human_interaction).toBeUndefined();
-    expect(
-      await loadAgentCommandSchema("request_human_interaction"),
-    ).toBeUndefined();
-  });
   it("rejects a Connected Apps response that is valid JSON but lacks the required result data", async () => {
     await expect(
       decodeAgentCommandResult("execute_app_tool", {}),

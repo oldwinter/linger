@@ -99,6 +99,7 @@ func (f *fakeHostBridge) hasEvent(typ string) bool {
 }
 
 func TestAvatarCanonicalOrderAndDeterministicHash(t *testing.T) {
+	t.Parallel()
 	if len(CanonicalAgentAvatarKeys) != 81 {
 		t.Fatalf("expected 81 canonical avatars, got %d", len(CanonicalAgentAvatarKeys))
 	}
@@ -285,6 +286,7 @@ func TestDemoModeSnapshotsAndInteractiveActions(t *testing.T) {
 }
 
 func TestHostSecretsRoundTripAndMediaFetchCache(t *testing.T) {
+	t.Parallel()
 	host := newFakeHostBridge()
 	sec := hostSecretsBackend{host: host}
 	if err := sec.Set("host:h1:credential", []byte("lmc_secret_abc")); err != nil {
@@ -329,6 +331,7 @@ func TestHostSecretsRoundTripAndMediaFetchCache(t *testing.T) {
 }
 
 func TestUnknownActionAndStoppedRuntime(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -363,6 +366,7 @@ func encodeGrayLumaForTest(img image.Image) (int, int, string) {
 }
 
 func TestQRDecodeGrayAndImageActions(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)

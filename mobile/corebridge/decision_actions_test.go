@@ -45,6 +45,7 @@ func startConnectedDecisionRuntime(t *testing.T) (*Runtime, *testutil.FakeServer
 }
 
 func TestDecisionsScreenshotFetchesAndCaches(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedDecisionRuntime(t)
 
 	// First fetch hits server and caches file on disk.
@@ -121,6 +122,7 @@ func TestDecisionsScreenshotFetchesAndCaches(t *testing.T) {
 }
 
 func TestMailCanvasGetSendDecline(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedDecisionRuntime(t)
 
 	// 1. mail.get
@@ -199,6 +201,7 @@ func TestMailCanvasGetSendDecline(t *testing.T) {
 }
 
 func TestJuryGuardDebateAndVerdictCommit(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedDecisionRuntime(t)
 
 	// 1. rooms.juryGuard
@@ -274,6 +277,7 @@ func TestJuryGuardDebateAndVerdictCommit(t *testing.T) {
 }
 
 func TestDecisionActionsValidationAndDisconnectedErrors(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -324,6 +328,7 @@ func TestDecisionActionsValidationAndDisconnectedErrors(t *testing.T) {
 }
 
 func TestDecodeDecideCardPayloadSupportsExtendedFields(t *testing.T) {
+	t.Parallel()
 	// 1. Top-level note + selected_option_id + expected_version + approval_scope + links
 	raw := json.RawMessage(`{
 		"room_id": "room_1",

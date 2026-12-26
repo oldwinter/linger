@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io/fs"
@@ -24,6 +23,7 @@ import (
 )
 
 func TestConnectedAppsResponsesKeepWireShape(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, want string
 		response   any
@@ -56,6 +56,7 @@ func TestConnectedAppsResponsesKeepWireShape(t *testing.T) {
 // The CLI shows the Agent issues, never messages, so a domain error's issues
 // reach the response.
 func TestConnectedAppsErrorsCarryTheirIssues(t *testing.T) {
+	t.Parallel()
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	issue := agentconnectedapps.Issue{Path: "tool_version", Code: "tool_version_unavailable", Message: "The pinned version is gone"}
@@ -81,7 +82,41 @@ func TestConnectedAppsErrorsCarryTheirIssues(t *testing.T) {
 // compiled Go sources, local module replacements (contracts/generated/go,
 // skills), and embedded assets shipped into teamhub/migrate must avoid the third
 // token in both paths and file contents.
+func containsASCIIFold(haystack, lowerNeedle []byte) bool {
+	if len(lowerNeedle) == 0 || len(haystack) < len(lowerNeedle) {
+		return false
+	}
+	first := lowerNeedle[0]
+	upperFirst := first
+	if first >= 'a' && first <= 'z' {
+		upperFirst = first - ('a' - 'A')
+	}
+	limit := len(haystack) - len(lowerNeedle)
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b != first && b != upperFirst {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(lowerNeedle); j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func TestTeamHubSourcesAvoidLegacyXProtectToken(t *testing.T) {
+	t.Parallel()
 	moduleRoot := filepath.Join("..", "..")
 	if _, err := os.Stat(filepath.Join(moduleRoot, "go.mod")); err != nil {
 		t.Fatalf("locate apps/teamhub module root: %v", err)
@@ -175,7 +210,7 @@ func TestTeamHubSourcesAvoidLegacyXProtectToken(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if bytes.Contains(bytes.ToLower(content), forbiddenBytes) {
+			if containsASCIIFold(content, forbiddenBytes) {
 				t.Errorf("source file %q contains forbidden XProtect false-positive token", displayPath)
 			}
 			return nil
@@ -190,6 +225,7 @@ func TestTeamHubSourcesAvoidLegacyXProtectToken(t *testing.T) {
 }
 
 func TestSearchToolsDirectGoogleVsNonGoogleWithoutComposioKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 4, 23, 0, 0, 0, time.UTC)
 	fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)

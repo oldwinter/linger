@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { Ajv2020 } from "ajv/dist/2020.js";
+import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { parse } from "yaml";
 import { displayText } from "../display-text.js";
@@ -112,13 +112,26 @@ export async function openAPIContract() {
       }),
     );
   }
+  const compiledValidators = new WeakMap<
+    ObjectValue,
+    Map<string, ValidateFunction>
+  >();
   function validate(
     schema: ObjectValue,
     uri: string,
     value: unknown,
     label: string,
   ) {
-    const check = ajv.compile(absolute(schema, uri) as ObjectValue);
+    let byUri = compiledValidators.get(schema);
+    if (!byUri) {
+      byUri = new Map();
+      compiledValidators.set(schema, byUri);
+    }
+    let check = byUri.get(uri);
+    if (!check) {
+      check = ajv.compile(absolute(schema, uri) as ObjectValue);
+      byUri.set(uri, check);
+    }
     if (!check(value))
       throw new Error(
         `${label}: ${ajv.errorsText(check.errors)}\n${JSON.stringify(check.errors)}`,
@@ -133,17 +146,29 @@ export async function openAPIContract() {
         .find((type) => type !== undefined);
     return undefined;
   }
-  const paths = [root, publicRoot].flatMap((uri) =>
-    Object.entries(object(documents.get(uri)!.paths)).map(
-      ([template, value]) => ({
-        template,
-        ...resolve({ value: object(value), uri }),
-      }),
-    ),
-  );
+  const paths = [root, publicRoot]
+    .flatMap((uri) =>
+      Object.entries(object(documents.get(uri)!.paths)).map(
+        ([template, value]) => ({
+          template,
+          segments: template.split("/"),
+          paramCount: template.split("/").filter((part) => part.startsWith("{"))
+            .length,
+          ...resolve({ value: object(value), uri }),
+        }),
+      ),
+    )
+    .toSorted((left, right) => left.paramCount - right.paramCount);
   function locateOperation(request: Request) {
     const url = new URL(request.url);
-    const match = findOpenAPIPath(paths, url.pathname);
+    const actual = url.pathname.split("/");
+    const match = paths.find(
+      (item) =>
+        item.segments.length === actual.length &&
+        item.segments.every(
+          (part, index) => part.startsWith("{") || part === actual[index],
+        ),
+    );
     if (!match)
       throw new Error(
         `Undeclared TeamHub endpoint: ${request.method} ${url.pathname}`,

@@ -273,6 +273,7 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 }
 
 func TestSortedUniqueUploadObjectKeysOrdersAndRejectsDuplicates(t *testing.T) {
+	t.Parallel()
 	keys, err := sortedUniqueUploadObjectKeys([]messageAttachmentCredential{
 		{ObjectKey: "obj_c"},
 		{ObjectKey: "obj_a"},
@@ -302,6 +303,7 @@ func TestSortedUniqueUploadObjectKeysOrdersAndRejectsDuplicates(t *testing.T) {
 }
 
 func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing.T) {
+	t.Parallel()
 	t.Run("unauthorized caller with empty actor list is rejected", func(t *testing.T) {
 		tx := &hardeningFakeTx{
 			roomTenantID: "tenant_1",
@@ -357,6 +359,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 }
 
 func TestDeleteRoomInTxLocksAllAgentsBeforeAnyMembershipRowLock(t *testing.T) {
+	t.Parallel()
 	tx := &hardeningFakeTx{
 		roomTenantID: "tenant_1",
 		deletionMembers: []store.ListRoomMembersForDeletionRow{
@@ -406,6 +409,7 @@ func (e *endlessHistoryInspector) ReadRuntimeHistory(_ context.Context, _ roomag
 }
 
 func TestMessageActivityPaginationBoundsInfiniteCursorsAndHonorsContext(t *testing.T) {
+	t.Parallel()
 	inspector := &endlessHistoryInspector{}
 	target := roomagent.RuntimeContextTarget{TenantID: "tenant_1", ContextKey: "ctx_1"}
 
@@ -441,6 +445,7 @@ func TestMessageActivityPaginationBoundsInfiniteCursorsAndHonorsContext(t *testi
 }
 
 func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
+	t.Parallel()
 	caller := store.Actor{ID: "actor_human", TenantID: "tenant_1", Kind: "human"}
 	agent := store.Actor{ID: "actor_agent", TenantID: "tenant_1", Kind: "agent"}
 
@@ -484,6 +489,7 @@ func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
 }
 
 func TestRoomListItemModelHandlesMismatchedPreviewSlices(t *testing.T) {
+	t.Parallel()
 	row := store.ListRoomsForTenantAccountRow{
 		ID:                 "room_1",
 		TenantID:           "tenant_1",
@@ -500,6 +506,7 @@ func TestRoomListItemModelHandlesMismatchedPreviewSlices(t *testing.T) {
 }
 
 func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
+	t.Parallel()
 	key := []byte("original-signing-key-32-bytes!!!")
 	svc := New(nil, nil, nil, nil, key, nil)
 	if svc.logger == nil {
@@ -539,6 +546,7 @@ func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
 }
 
 func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T) {
+	t.Parallel()
 	makeRow := func(id, kind, body string) []any {
 		row := make([]any, 25)
 		row[0] = id

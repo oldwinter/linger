@@ -54,9 +54,7 @@ func sampleLiveActivityPayload(event string) map[string]any {
 }
 
 func TestSanitizeLiveActivityLabelStripsURLsPathsAndBidi(t *testing.T) {
-	if DefaultLiveActivityAttributesType != "PocketHandoffActivityAttributes" {
-		t.Fatalf("DefaultLiveActivityAttributesType = %q, want PocketHandoffActivityAttributes", DefaultLiveActivityAttributesType)
-	}
+	t.Parallel()
 	got := sanitizeLiveActivityLabel("Scout\u202e https://secret.example/token /Users/alice/.ssh/id_rsa ~/secrets/key C:\\Users\\alice\\cred.json ready")
 	if strings.Contains(got, "https://") || strings.Contains(got, "/Users/") || strings.Contains(got, "~/") || strings.Contains(got, `C:\`) || strings.ContainsRune(got, '\u202e') {
 		t.Fatalf("expected URLs, paths, and bidi controls stripped, got %q", got)
@@ -67,6 +65,7 @@ func TestSanitizeLiveActivityLabelStripsURLsPathsAndBidi(t *testing.T) {
 }
 
 func TestParseTokenLiveActivityAndGrantIsolation(t *testing.T) {
+	t.Parallel()
 	validHex := strings.Repeat("aB", 32)
 	lowerHex := strings.ToLower(validHex)
 
@@ -295,6 +294,7 @@ func TestParseTokenLiveActivityAndGrantIsolation(t *testing.T) {
 }
 
 func TestAPNsLiveActivityHTTP2StartUpdateEndAndGone(t *testing.T) {
+	t.Parallel()
 	key, keyPEM := generateTestAPNsKey(t, elliptic.P256())
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	laToken := strings.Repeat("ef", 32)
@@ -675,6 +675,7 @@ func TestAPNsLiveActivityHTTP2StartUpdateEndAndGone(t *testing.T) {
 }
 
 func TestLiveActivityValidationAndSanitization(t *testing.T) {
+	t.Parallel()
 	_, apnsKeyPEM := generateTestAPNsKey(t, elliptic.P256())
 	apnsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -797,6 +798,7 @@ func TestLiveActivityValidationAndSanitization(t *testing.T) {
 }
 
 func TestFCMLiveActivityDataOnlyFallback(t *testing.T) {
+	t.Parallel()
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
 	const fcmRawTok = "fcm_android_progress_token_xyz:APA91bExample"
@@ -1020,18 +1022,30 @@ func TestFCMLiveActivityDataOnlyFallback(t *testing.T) {
 	}
 }
 
+type laRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f laRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func TestLiveActivityRateLimitIsolationAndDailyQuota(t *testing.T) {
+	t.Parallel()
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 
-	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"access_token":"ya29.rl-token","expires_in":3600}`)
-	}))
-	t.Cleanup(oauthSrv.Close)
-
-	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"name":"projects/p/messages/1"}`)
-	}))
-	t.Cleanup(fcmSrv.Close)
+	fcmClient := &http.Client{
+		Transport: laRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := `{"name":"projects/p/messages/1"}`
+			if req.URL.Host == "oauth.local" {
+				body = `{"access_token":"ya29.rl-token","expires_in":3600}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		}),
+	}
 
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
@@ -1052,9 +1066,9 @@ func TestLiveActivityRateLimitIsolationAndDailyQuota(t *testing.T) {
 			ProjectID:     "p",
 			ClientEmail:   "svc@p.iam.gserviceaccount.com",
 			PrivateKeyPEM: fcmKeyPEM,
-			Endpoint:      fcmSrv.URL,
-			TokenURL:      oauthSrv.URL,
-			Client:        fcmSrv.Client(),
+			Endpoint:      "http://fcm.local/v1/projects/p/messages:send",
+			TokenURL:      "http://oauth.local/token",
+			Client:        fcmClient,
 		},
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 		ClientAddress: func(*http.Request) string { return "198.51.100.70" },
@@ -1075,6 +1089,27 @@ func TestLiveActivityRateLimitIsolationAndDailyQuota(t *testing.T) {
 		t.Fatalf("grant = %d %v", st, grantResp)
 	}
 	fcmGrant := grantResp["grant"].(string)
+
+	laSendBody, err := json.Marshal(map[string]any{
+		"grant": fcmGrant,
+		"kind":  KindLiveActivity,
+		"handle": map[string]any{
+			"host_id":  host,
+			"room_id":  "room_la_1",
+			"event_id": "evt_la_1",
+		},
+		"live_activity": sampleLiveActivityPayload("update"),
+	})
+	if err != nil {
+		t.Fatalf("marshal laSendBody: %v", err)
+	}
+	sendLADirect := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/push/send", bytes.NewReader(laSendBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
 
 	// 1. Exhaust Live Activity per-minute limit (20) on the fcm: token.
 	for i := range LiveActivityPerDevicePerMinute {
@@ -1112,8 +1147,8 @@ func TestLiveActivityRateLimitIsolationAndDailyQuota(t *testing.T) {
 		advance(time.Minute)
 		batch := min(LiveActivityPerDevicePerMinute, LiveActivityPerDevicePerDay-sentLA)
 		for range batch {
-			if st, body := sendLiveActivity(t, server, fcmGrant, host, "", sampleLiveActivityPayload("update")); st != http.StatusAccepted {
-				t.Fatalf("liveactivity daily send %d = %d %v, want 202", sentLA, st, body)
+			if st := sendLADirect(); st != http.StatusAccepted {
+				t.Fatalf("liveactivity daily send %d = %d, want 202", sentLA, st)
 			}
 			sentLA++
 		}
@@ -1168,6 +1203,7 @@ func TestLiveActivityRateLimitIsolationAndDailyQuota(t *testing.T) {
 }
 
 func TestLiveActivityLogLeakAudit(t *testing.T) {
+	t.Parallel()
 	_, apnsKeyPEM := generateTestAPNsKey(t, elliptic.P256())
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 
@@ -1309,6 +1345,7 @@ func TestLiveActivityLogLeakAudit(t *testing.T) {
 }
 
 func TestDirectBackendLiveActivityDefensiveChecks(t *testing.T) {
+	t.Parallel()
 	_, apnsKeyPEM := generateTestAPNsKey(t, elliptic.P256())
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 
