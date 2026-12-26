@@ -1,9 +1,11 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
 
 import {
+  hashKey,
   type InfiniteData,
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
@@ -76,6 +78,46 @@ export function galleryItemToKnownVersion(
   };
 }
 
+type GalleryData = InfiniteData<TeamHubLibraryGalleryPage>;
+
+// Project pending hides without replacing cached pages. A failed request then
+// reveals only its own version, even after another hide or a filter change.
+function withoutVersions(
+  data: GalleryData,
+  hidden: ReadonlySet<string>,
+): GalleryData {
+  if (!hidden.size) return data;
+  const removed = new Set<string>();
+  const perRoom = new Map<string, number>();
+  const pages = data.pages.map((page) => {
+    const items = page.items.filter((item) => {
+      const id = item.document_version_id;
+      if (!hidden.has(id)) return true;
+      if (!removed.has(id)) {
+        removed.add(id);
+        const room = item.parent_room_id ?? item.room_id;
+        perRoom.set(room, (perRoom.get(room) ?? 0) + 1);
+      }
+      return false;
+    });
+    return { ...page, items };
+  });
+  if (!removed.size) return data;
+  return {
+    ...data,
+    pages: pages.map((page) => ({
+      ...page,
+      rooms: page.rooms
+        .map((room) => ({
+          ...room,
+          image_count: room.image_count - (perRoom.get(room.id) ?? 0),
+        }))
+        .filter((room) => room.image_count > 0),
+      total_count: Math.max(0, page.total_count - removed.size),
+    })),
+  };
+}
+
 export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -117,10 +159,21 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     staleTime: 30_000,
   });
 
+  const tenantKey = libraryGalleryTenantQueryKey(tenantId);
+  const hideKey = [...tenantKey, "hide"];
+  const pending = useMutationState({
+    filters: { mutationKey: hideKey, status: "pending" },
+    select: (mutation) => mutation.state.variables as string,
+  });
+  const visible = useMemo(
+    () => query.data && withoutVersions(query.data, new Set(pending)),
+    [pending, query.data],
+  );
+
   const items = useMemo(() => {
     const seen = new Set<string>();
     const deduped: TeamHubLibraryGalleryItem[] = [];
-    for (const page of query.data?.pages ?? []) {
+    for (const page of visible?.pages ?? []) {
       for (const item of page.items) {
         if (seen.has(item.document_version_id)) continue;
         seen.add(item.document_version_id);
@@ -128,79 +181,31 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       }
     }
     return deduped;
-  }, [query.data?.pages]);
+  }, [visible?.pages]);
 
-  const firstPage = query.data?.pages[0];
+  const firstPage = visible?.pages[0];
   const totalCount = firstPage?.total_count ?? 0;
   const rooms = firstPage?.rooms ?? [];
 
-  const hideMutation = useMutation<
-    void,
-    Error,
-    TeamHubLibraryGalleryItem,
-    { previous?: InfiniteData<TeamHubLibraryGalleryPage> }
-  >({
-    mutationFn: (item) =>
+  const hideMutation = useMutation({
+    mutationKey: hideKey,
+    mutationFn: (documentVersionId: string) =>
       teamHubDone(
         client.api.DELETE(
           "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
-          {
-            params: {
-              path: {
-                documentVersionId: item.document_version_id,
-                tenantId,
-              },
-            },
-          },
+          { params: { path: { documentVersionId, tenantId } } },
         ),
       ),
-    onMutate: async (item) => {
-      await queryClient.cancelQueries({ exact: true, queryKey });
-      const previous =
-        queryClient.getQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(
-          queryKey,
-        );
-      if (previous) {
-        const topRoomId = item.parent_room_id ?? item.room_id;
-        queryClient.setQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(
-          queryKey,
-          {
-            ...previous,
-            pages: previous.pages.map((page, pageIndex) => ({
-              ...page,
-              items: page.items.filter(
-                (candidate) =>
-                  candidate.document_version_id !== item.document_version_id,
-              ),
-              rooms:
-                pageIndex === 0
-                  ? page.rooms
-                      .map((room) =>
-                        room.id === topRoomId
-                          ? {
-                              ...room,
-                              image_count: Math.max(0, room.image_count - 1),
-                            }
-                          : room,
-                      )
-                      .filter((room) => room.image_count > 0)
-                  : page.rooms,
-              total_count: Math.max(0, page.total_count - 1),
-            })),
-          },
-        );
-      }
-      return { previous };
-    },
-    onError: (_error, _item, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(queryKey, context.previous);
-      }
-    },
-    onSettled: () => {
+    onMutate: () => queryKey,
+    onSuccess: async (_, id, sourceKey) => {
+      await queryClient.cancelQueries({ queryKey: sourceKey, exact: true });
+      queryClient.setQueriesData<GalleryData>(
+        { queryKey: tenantKey },
+        (data) => data && withoutVersions(data, new Set([id])),
+      );
       void queryClient.invalidateQueries({
-        queryKey: libraryGalleryTenantQueryKey(tenantId),
-        refetchType: "inactive",
+        queryKey: tenantKey,
+        predicate: (entry) => entry.queryHash !== hashKey(sourceKey),
       });
     },
   });
@@ -208,8 +213,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const clearMutation = useMutation<
     TeamHubLibraryGalleryClearResult,
     Error,
-    { origin: TeamHubLibraryGalleryOriginFilter; roomId?: string },
-    { previous?: InfiniteData<TeamHubLibraryGalleryPage> }
+    { origin: TeamHubLibraryGalleryOriginFilter; roomId?: string }
   >({
     mutationFn: ({ origin, roomId }) =>
       teamHubData(
@@ -221,40 +225,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           params: { path: { tenantId } },
         }),
       ),
-    onMutate: async () => {
-      await queryClient.cancelQueries({ exact: true, queryKey });
-      const previous =
-        queryClient.getQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(
-          queryKey,
-        );
-      if (previous) {
-        queryClient.setQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(
-          queryKey,
-          {
-            pageParams: previous.pageParams.slice(0, 1),
-            pages: [
-              {
-                items: [],
-                page: { has_more: false },
-                rooms: [],
-                total_count: 0,
-              },
-            ],
-          },
-        );
-      }
-      return { previous };
-    },
-    onError: (_error, _variables, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(queryKey, context.previous);
-      }
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: libraryGalleryTenantQueryKey(tenantId),
-      });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: tenantKey }),
   });
 
   return {

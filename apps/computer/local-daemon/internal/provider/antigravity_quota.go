@@ -181,6 +181,22 @@ func parseAntigravityCLIUsage(raw []byte, now time.Time) (*orcaRateLimitSnapshot
 	}, true
 }
 
+// A recent timestamp alone cannot establish that the cache has usable quota.
+// Accounts may report only one family. Validate each family actually present.
+func (r *orcaRateLimitSnapshot) hasCompleteQuotaWindows(now time.Time) bool {
+	checked := make(map[string]bool)
+	for _, b := range r.Buckets {
+		group, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(b.ID)), "-")
+		if !checked[group] {
+			if _, ok := r.quotaDeadline(group, now); !ok {
+				return false
+			}
+			checked[group] = true
+		}
+	}
+	return len(checked) > 0
+}
+
 // A zero deadline with ok=true means every window explicitly has headroom.
 // If several are exhausted, the last reset is the first safe retry time.
 func (r *orcaRateLimitSnapshot) quotaDeadline(bucket string, now time.Time) (deadline time.Time, ok bool) {
@@ -560,9 +576,7 @@ func (t *QuotaCooldownTracker) runAntigravityQuotaProbe(
 		return
 	}
 	probeEnv := buildAntigravityCLIUsageEnv(inspector.effectiveEnv(nil), cliProbe.loginSource)
-	cliCtx, cancelCLI := context.WithTimeout(probeCtx, antigravityCLIQuotaTimeout)
-	raw, err := inspector.runCLIQuota(cliCtx, cliProbe.executable, probeEnv)
-	cancelCLI()
+	raw, err := inspector.runCLIQuota(probeCtx, cliProbe.executable, probeEnv)
 	if err != nil || probeCtx.Err() != nil {
 		return
 	}

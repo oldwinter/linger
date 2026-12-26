@@ -196,18 +196,42 @@ func TestGalleryInputAndCursorValidation(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("invalid version id err=%v want ErrInvalidInput", err)
 	}
+	if _, err := svc.RestoreGalleryItem(context.Background(), RestoreGalleryItemInput{
+		AccountID: "acc_1", TenantID: "ten_1", DocumentVersionID: "bad id",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore invalid version id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreGalleryItem(context.Background(), RestoreGalleryItemInput{
+		AccountID: "acc_1", TenantID: "../bad", DocumentVersionID: "doc_ver_1",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore invalid tenant id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreAllGallery(context.Background(), RestoreAllGalleryInput{
+		AccountID: "acc_1", TenantID: "../bad",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore-all invalid tenant id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.RestoreAllGallery(context.Background(), RestoreAllGalleryInput{
+		AccountID: "", TenantID: "ten_1",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("restore-all empty account id err=%v want ErrInvalidInput", err)
+	}
 	if _, err := svc.ClearGallery(context.Background(), ClearGalleryInput{
 		AccountID: "acc_1", TenantID: "ten_1", Origin: "bogus",
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("clear invalid origin err=%v want ErrInvalidInput", err)
 	}
 
-	// Cursor generated for one filter/account must fail decode under another.
-	filterA, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "")
+	// Cursor generated for one filter/hidden_only mode/account must fail decode under another.
+	filterA, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	filterB, err := galleryFilterKey("ten_1", GalleryOriginAll, "", "")
+	filterB, err := galleryFilterKey("ten_1", GalleryOriginAll, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filterHidden, err := galleryFilterKey("ten_1", GalleryOriginGenerated, "", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +250,9 @@ func TestGalleryInputAndCursorValidation(t *testing.T) {
 	}
 	if _, err := decodeCursor(encoded, "gallery", "acc_1", filterB); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("cross-filter cursor err=%v want ErrInvalidInput", err)
+	}
+	if _, err := decodeCursor(encoded, "gallery", "acc_1", filterHidden); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("cross-hidden-mode cursor err=%v want ErrInvalidInput", err)
 	}
 	if _, err := decodeCursor(encoded, "gallery", "acc_2", filterA); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("cross-account cursor err=%v want ErrInvalidInput", err)

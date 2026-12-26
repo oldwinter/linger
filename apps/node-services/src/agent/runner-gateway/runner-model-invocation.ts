@@ -407,7 +407,11 @@ export class RunnerModelInvocation {
       invoke_id: _invokeId,
       ...outcome
     } = envelope;
-    if (envelope.usage && call.kind !== "ephemeral_chat") {
+    if (
+      envelope.usage &&
+      call.kind !== "ephemeral_chat" &&
+      call.kind !== "prompt_optimize"
+    ) {
       try {
         const model = envelope.model?.trim() || call.requestedModel?.trim();
         this.context.options.onModelInvokeUsage?.({

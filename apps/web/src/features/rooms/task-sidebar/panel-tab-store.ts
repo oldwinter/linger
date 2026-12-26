@@ -430,3 +430,16 @@ export function subscribeExternalPanelOpen(
     if (current.size === 0) externalPanelOpenListeners.delete(scopeKey);
   };
 }
+
+export function updatePanelTabTitle(
+  scope: PanelTabScope,
+  tabId: string,
+  title: string,
+) {
+  const state = readPanelTabState(scope);
+  const existing = state.tabs[tabId];
+  if (!existing || !title || existing.title === title) return state;
+  state.tabs[tabId] = { ...existing, title };
+  write(scope, state);
+  return state;
+}

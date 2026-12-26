@@ -1,10 +1,46 @@
+// Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 import net from "node:net";
 import os from "node:os";
 
-export interface DiscoveredAddresses {
+export const MAX_MANUAL_VIRTUAL_NET_HOSTS = 8;
+
+export type DirectAddrBucket = "excluded" | "lan" | "tailscale" | "vpn";
+
+export interface InterfaceAddrEntry {
+  readonly name: string;
+  readonly address: string;
+  readonly prefixBits: number;
+  readonly internal?: boolean;
+}
+
+export interface DirectAddressClassification {
   readonly lan: readonly string[];
   readonly tailscale: readonly string[];
+  readonly vpn: readonly string[];
+  readonly excluded: readonly string[];
+}
+
+export interface DiscoveredAddresses {
+  readonly lan: readonly string[];
+  readonly lanCidrs?: readonly string[];
+  readonly tailscale: readonly string[];
+  readonly autoTailscale?: readonly string[];
+  readonly vpn?: readonly string[];
+  readonly autoVpn?: readonly string[];
+  readonly vpnCidrs?: readonly string[];
   readonly allIps: readonly string[];
+}
+
+export interface DiscoveredAddressesResult extends DiscoveredAddresses {
+  readonly lanCidrs: readonly string[];
+  readonly autoTailscale: readonly string[];
+  readonly vpn: readonly string[];
+  readonly autoVpn: readonly string[];
+  readonly vpnCidrs: readonly string[];
+}
+
+export interface DiscoverAddressesOptions {
+  readonly manualVirtualNetHosts?: readonly string[];
 }
 
 export interface HostValidationOptions {
@@ -13,6 +49,7 @@ export interface HostValidationOptions {
   readonly hostname: string;
   readonly customHost?: string;
   readonly tailscaleDnsNames?: readonly string[] | ReadonlySet<string>;
+  readonly manualVirtualNetHosts?: readonly string[];
 }
 
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
@@ -88,30 +125,367 @@ export function isBenchmarkOrProxyTunIpv4(ip: string): boolean {
   return first === 198 && (second === 18 || second === 19);
 }
 
-const VIRTUAL_NON_LAN_PREFIXES = [
-  "utun",
-  "tun",
-  "tap",
-  "awdl",
-  "llw",
-  "bridge",
-  "br-",
-  "anpi",
-  "docker",
-  "veth",
-  "virbr",
-  "vmnet",
-  "vmenet",
-  "vboxnet",
-  "cni",
-  "podman",
-  "tailscale",
-  "wg",
-] as const;
+const EXCLUDED_VIRTUAL_ADAPTER_RE =
+  /vmware|vmnet|vmenet|virtualbox|vboxnet|vethernet|hyper-v|wsl|docker|^br-|^veth|virbr|^lxc|^lxd|podman|cni|flannel|mihomo|clash|^bridge|parallels|vnic|npcap|^awdl|^llw|^anpi|^tailscale/iu;
+const MESH_VIRTUAL_LAN_ADAPTER_RE =
+  /easytier|^et_|zerotier|^zt|^feth\d|netbird|^wt\d|nebula/iu;
+const TUNNEL_VIRTUAL_LAN_ADAPTER_RE = /wireguard|^wg\d|^tun|^tap|^utun/iu;
+const MANUAL_VIRTUAL_NET_HOST_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/u;
+const NUMERIC_LABELS_ONLY_RE = /^[0-9.]+$/u;
+
+export function isExcludedVirtualAdapter(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && EXCLUDED_VIRTUAL_ADAPTER_RE.test(trimmed);
+}
+
+export function isMeshVirtualLanAdapter(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && MESH_VIRTUAL_LAN_ADAPTER_RE.test(trimmed);
+}
+
+export function isTunnelVirtualLanAdapter(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && TUNNEL_VIRTUAL_LAN_ADAPTER_RE.test(trimmed);
+}
 
 export function isVirtualOrNonLanInterface(name: string): boolean {
-  const lower = name.toLowerCase();
-  return VIRTUAL_NON_LAN_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  return (
+    isExcludedVirtualAdapter(name) ||
+    isMeshVirtualLanAdapter(name) ||
+    isTunnelVirtualLanAdapter(name)
+  );
+}
+
+export function parseIpv4PrefixBits(
+  cidr: string | null | undefined,
+  netmask?: string,
+): number {
+  if (typeof cidr === "string") {
+    const slashIdx = cidr.lastIndexOf("/");
+    if (slashIdx !== -1) {
+      const rawBits = cidr.slice(slashIdx + 1).trim();
+      if (/^\d{1,2}$/u.test(rawBits)) {
+        const bits = Number(rawBits);
+        if (bits >= 0 && bits <= 32) return bits;
+      }
+    }
+  }
+  if (typeof netmask === "string" && net.isIPv4(netmask)) {
+    const parts = netmask.split(".").map(Number);
+    const mask =
+      ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>>
+      0;
+    let bits = 0;
+    let seenZero = false;
+    for (let i = 31; i >= 0; i -= 1) {
+      const one = ((mask >>> i) & 1) === 1;
+      if (one) {
+        if (seenZero) return 0;
+        bits += 1;
+      } else {
+        seenZero = true;
+      }
+    }
+    return bits;
+  }
+  return 0;
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function classifyInterfaceEntry(entry: InterfaceAddrEntry): {
+  readonly bucket: DirectAddrBucket;
+  readonly isMesh: boolean;
+  readonly canonicalIp: string;
+} {
+  const canonicalIp = entry.address.trim();
+  if (!net.isIPv4(canonicalIp)) {
+    return { bucket: "excluded", isMesh: false, canonicalIp: "" };
+  }
+  if (
+    entry.internal === true ||
+    isIpv4Loopback(canonicalIp) ||
+    isIpv4LinkLocal(canonicalIp) ||
+    isBenchmarkOrProxyTunIpv4(canonicalIp)
+  ) {
+    return { bucket: "excluded", isMesh: false, canonicalIp };
+  }
+  if (isTailscaleIpv4(canonicalIp)) {
+    return { bucket: "tailscale", isMesh: false, canonicalIp };
+  }
+  if (!isRfc1918Ipv4(canonicalIp)) {
+    return { bucket: "excluded", isMesh: false, canonicalIp };
+  }
+  if (isExcludedVirtualAdapter(entry.name)) {
+    return { bucket: "excluded", isMesh: false, canonicalIp };
+  }
+  if (isMeshVirtualLanAdapter(entry.name)) {
+    return { bucket: "vpn", isMesh: true, canonicalIp };
+  }
+  if (isTunnelVirtualLanAdapter(entry.name)) {
+    if (entry.prefixBits >= 1 && entry.prefixBits <= 24) {
+      return { bucket: "vpn", isMesh: false, canonicalIp };
+    }
+    return { bucket: "excluded", isMesh: false, canonicalIp };
+  }
+  return { bucket: "lan", isMesh: false, canonicalIp };
+}
+
+export function classifyInterfaceEntries(
+  entries: readonly InterfaceAddrEntry[],
+): DirectAddressClassification {
+  const lanSet = new Set<string>();
+  const tailscaleSet = new Set<string>();
+  const vpnPriority = new Map<string, number>();
+  const excludedSet = new Set<string>();
+
+  for (const entry of entries) {
+    const { bucket, isMesh, canonicalIp } = classifyInterfaceEntry(entry);
+    if (!canonicalIp) continue;
+    if (bucket === "lan") {
+      lanSet.add(canonicalIp);
+    } else if (bucket === "tailscale") {
+      tailscaleSet.add(canonicalIp);
+    } else if (bucket === "vpn") {
+      const prio = isMesh ? 0 : 1;
+      const prev = vpnPriority.get(canonicalIp);
+      if (prev === undefined || prio < prev) {
+        vpnPriority.set(canonicalIp, prio);
+      }
+    } else {
+      excludedSet.add(canonicalIp);
+    }
+  }
+
+  for (const ip of lanSet) {
+    vpnPriority.delete(ip);
+    excludedSet.delete(ip);
+  }
+  for (const ip of tailscaleSet) {
+    vpnPriority.delete(ip);
+    excludedSet.delete(ip);
+  }
+  for (const ip of vpnPriority.keys()) {
+    excludedSet.delete(ip);
+  }
+
+  const lan = [...lanSet].sort(
+    (a, b) => lanPriority(a) - lanPriority(b) || compareAscii(a, b),
+  );
+  const tailscale = [...tailscaleSet].sort(compareAscii);
+  const vpn = [...vpnPriority.keys()].sort(
+    (a, b) =>
+      (vpnPriority.get(a) ?? 1) - (vpnPriority.get(b) ?? 1) ||
+      compareAscii(a, b),
+  );
+  const excluded = [...excludedSet].sort(compareAscii);
+
+  return { lan, tailscale, vpn, excluded };
+}
+
+function ipv4ToUint32(ip: string): number | null {
+  if (!net.isIPv4(ip)) return null;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return (
+    ((octets[0]! << 24) |
+      (octets[1]! << 16) |
+      (octets[2]! << 8) |
+      octets[3]!) >>>
+    0
+  );
+}
+
+function uint32ToIpv4(num: number): string {
+  return [
+    (num >>> 24) & 0xff,
+    (num >>> 16) & 0xff,
+    (num >>> 8) & 0xff,
+    num & 0xff,
+  ].join(".");
+}
+
+function parseIpv4Cidr(cidr: string): {
+  readonly network: number;
+  readonly mask: number;
+  readonly prefixBits: number;
+} | null {
+  const slashIdx = cidr.lastIndexOf("/");
+  if (slashIdx <= 0) return null;
+  const baseIp = cidr.slice(0, slashIdx).trim();
+  const rawBits = cidr.slice(slashIdx + 1).trim();
+  if (!/^\d{1,2}$/u.test(rawBits)) return null;
+  const prefixBits = Number(rawBits);
+  if (prefixBits < 1 || prefixBits > 32) return null;
+  const baseNum = ipv4ToUint32(baseIp);
+  if (baseNum === null) return null;
+  const mask = prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
+  return { network: (baseNum & mask) >>> 0, mask, prefixBits };
+}
+
+function normalizeIpv4Cidr(ip: string, prefixBits: number): string | null {
+  if (!Number.isInteger(prefixBits) || prefixBits < 1 || prefixBits > 32) {
+    return null;
+  }
+  const num = ipv4ToUint32(ip);
+  if (num === null) return null;
+  const mask = prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
+  return `${uint32ToIpv4((num & mask) >>> 0)}/${prefixBits}`;
+}
+
+export function isIpv4InCidr(ip: string, cidr: string): boolean {
+  const parsed = parseIpv4Cidr(cidr);
+  if (!parsed) return false;
+  const ipNum = ipv4ToUint32(ip);
+  if (ipNum === null) return false;
+  return (ipNum & parsed.mask) >>> 0 === parsed.network;
+}
+
+// Reports whether two IPv4 CIDR networks intersect (either contains or equals
+// the other). Rejects invalid or `/0` CIDRs as non-overlapping.
+export function ipv4CidrsOverlap(cidrA: string, cidrB: string): boolean {
+  const a = parseIpv4Cidr(cidrA);
+  const b = parseIpv4Cidr(cidrB);
+  if (!a || !b) return false;
+  const broaderMask = a.prefixBits <= b.prefixBits ? a.mask : b.mask;
+  return (a.network & broaderMask) >>> 0 === (b.network & broaderMask) >>> 0;
+}
+
+function isReservedManualIpv4(ip: string): boolean {
+  if (
+    isIpv4Loopback(ip) ||
+    isIpv4LinkLocal(ip) ||
+    isBenchmarkOrProxyTunIpv4(ip) ||
+    ip === "0.0.0.0" ||
+    ip === "255.255.255.255"
+  ) {
+    return true;
+  }
+  const first = Number(ip.split(".")[0]);
+  return first === 0 || first >= 224;
+}
+
+export function validateManualVirtualNetHost(raw: string): string | null {
+  if (CONTROL_CHAR_PATTERN.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 253) return null;
+  if (!MANUAL_VIRTUAL_NET_HOST_RE.test(trimmed)) return null;
+  if (trimmed.includes("..")) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === "localhost" || lower.endsWith(".localhost")) return null;
+  if (NUMERIC_LABELS_ONLY_RE.test(lower)) {
+    if (!net.isIPv4(lower) || isReservedManualIpv4(lower)) return null;
+    return lower;
+  }
+  const labels = lower.split(".");
+  if (
+    labels.some(
+      (label) =>
+        label.length === 0 ||
+        label.length > 63 ||
+        label.startsWith("-") ||
+        label.endsWith("-"),
+    )
+  ) {
+    return null;
+  }
+  return lower;
+}
+
+export type ParseManualVirtualNetHostsResult =
+  | { readonly ok: true; readonly hosts: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_HOST" | "TOO_MANY_HOSTS";
+      readonly invalidValue?: string;
+    };
+
+export function validateManualVirtualNetHosts(
+  rawHosts: readonly string[],
+): ParseManualVirtualNetHostsResult {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawHosts) {
+    if (CONTROL_CHAR_PATTERN.test(item)) {
+      return { ok: false, code: "INVALID_HOST", invalidValue: item };
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const valid = validateManualVirtualNetHost(trimmed);
+    if (!valid) {
+      return { ok: false, code: "INVALID_HOST", invalidValue: trimmed };
+    }
+    if (seen.has(valid)) continue;
+    if (out.length >= MAX_MANUAL_VIRTUAL_NET_HOSTS) {
+      return { ok: false, code: "TOO_MANY_HOSTS" };
+    }
+    seen.add(valid);
+    out.push(valid);
+  }
+  return { ok: true, hosts: out };
+}
+
+export function parseManualVirtualNetHosts(
+  rawInput: string,
+): ParseManualVirtualNetHostsResult {
+  const tokens = rawInput
+    .split(/[\s,\uff0c]+/u)
+    .map((token) => token.trim())
+    .filter(Boolean);
+  return validateManualVirtualNetHosts(tokens);
+}
+
+export function mergeManualVirtualNetHosts(
+  buckets: {
+    readonly lan: readonly string[];
+    readonly tailscale: readonly string[];
+    readonly vpn: readonly string[];
+  },
+  manualHosts: readonly string[],
+): {
+  readonly lan: readonly string[];
+  readonly tailscale: readonly string[];
+  readonly vpn: readonly string[];
+} {
+  const lanSet = new Set(buckets.lan);
+  const manualTailscale: string[] = [];
+  const manualVpn: string[] = [];
+  for (const raw of manualHosts) {
+    const valid = validateManualVirtualNetHost(raw);
+    if (!valid) continue;
+    if (isTailscaleIpv4(valid) || isTailscaleDnsName(valid)) {
+      manualTailscale.push(valid);
+    } else {
+      manualVpn.push(valid);
+    }
+  }
+
+  const tailscale: string[] = [];
+  const seenTailscale = new Set<string>();
+  for (const host of [...manualTailscale, ...buckets.tailscale]) {
+    if (seenTailscale.has(host)) continue;
+    seenTailscale.add(host);
+    tailscale.push(host);
+  }
+
+  const vpn: string[] = [];
+  const seenVpn = new Set<string>();
+  for (const host of [...manualVpn, ...buckets.vpn]) {
+    if (lanSet.has(host) || seenTailscale.has(host) || seenVpn.has(host)) {
+      continue;
+    }
+    seenVpn.add(host);
+    vpn.push(host);
+  }
+
+  return { lan: [...buckets.lan], tailscale, vpn };
 }
 
 // Tailscale IPv4 uses RFC 6598 CGNAT space: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
@@ -167,6 +541,16 @@ export function isRfc1918Ipv4(ip: string): boolean {
   );
 }
 
+// Returns the containing `/24` network CIDR (e.g. `10.126.126.0/24`) for a
+// canonical IPv4 address, or null if invalid.
+export function ipv4Subnet24Cidr(ip: string): string | null {
+  const trimmed = ip.trim();
+  if (!net.isIPv4(trimmed)) return null;
+  const parts = trimmed.split(".");
+  if (parts.length !== 4) return null;
+  return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+}
+
 // Private LAN IPv6 Unique Local Addresses (`fc00::/7`), excluding Tailscale's
 // `fd7a:115c:a1e0::/48` overlay prefix which is matched by `isTailscaleIpv6`.
 export function isPrivateLanIpv6(ip: string): boolean {
@@ -215,14 +599,14 @@ function lanPriority(ip: string): number {
 
 export function discoverAddresses(
   interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
-): DiscoveredAddresses {
-  const lanSet = new Set<string>();
-  const tailscaleSet = new Set<string>();
+  options?: DiscoverAddressesOptions,
+): DiscoveredAddressesResult {
+  const ipv4Entries: InterfaceAddrEntry[] = [];
+  const tailscaleV6Set = new Set<string>();
   const allSet = new Set<string>(["127.0.0.1", "::1"]);
 
   for (const [ifName, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
-    const virtualNonLan = isVirtualOrNonLanInterface(ifName);
     for (const info of entries) {
       const address = info.address.split("%", 1)[0] ?? "";
       if (!address) continue;
@@ -231,32 +615,90 @@ export function discoverAddresses(
       if (info.internal) continue;
 
       if (info.family === "IPv4") {
-        if (isIpv4Loopback(address) || isIpv4LinkLocal(address)) continue;
-        if (isTailscaleIpv4(address)) {
-          tailscaleSet.add(address);
-        } else if (!virtualNonLan && !isBenchmarkOrProxyTunIpv4(address)) {
-          lanSet.add(address);
-        }
+        ipv4Entries.push({
+          name: ifName,
+          address,
+          prefixBits: parseIpv4PrefixBits(info.cidr, info.netmask),
+          internal: info.internal,
+        });
       } else if (info.family === "IPv6") {
         if (isIpv6LinkLocalOrLoopback(lower)) continue;
         if (isTailscaleIpv6(lower)) {
-          tailscaleSet.add(lower);
+          tailscaleV6Set.add(lower);
         }
       }
     }
   }
 
-  const lan = [...lanSet].sort(
-    (a, b) => lanPriority(a) - lanPriority(b) || a.localeCompare(b),
-  );
-  const tailscale = [...tailscaleSet].sort((a, b) => {
-    const aV4 = net.isIPv4(a) ? 0 : 1;
-    const bV4 = net.isIPv4(b) ? 0 : 1;
-    return aV4 - bV4 || a.localeCompare(b);
-  });
-  const allIps = [...allSet].sort();
+  const classified = classifyInterfaceEntries(ipv4Entries);
+  const acceptedLanSet = new Set(classified.lan);
+  const lanCidrSet = new Set<string>();
+  for (const entry of ipv4Entries) {
+    const { bucket, canonicalIp } = classifyInterfaceEntry(entry);
+    if (bucket === "lan" && acceptedLanSet.has(canonicalIp)) {
+      const bits =
+        entry.prefixBits >= 1 && entry.prefixBits <= 32 ? entry.prefixBits : 24;
+      const normalized = normalizeIpv4Cidr(canonicalIp, bits);
+      if (normalized) lanCidrSet.add(normalized);
+    }
+  }
+  const lanCidrs = [...lanCidrSet].sort(compareAscii);
+  const acceptedVpnSet = new Set(classified.vpn);
+  const vpnCidrSet = new Set<string>();
+  for (const entry of ipv4Entries) {
+    const { bucket, isMesh, canonicalIp } = classifyInterfaceEntry(entry);
+    if (bucket === "vpn" && acceptedVpnSet.has(canonicalIp)) {
+      const bits =
+        entry.prefixBits >= 1 && entry.prefixBits <= 32 ? entry.prefixBits : 32;
+      // Dedicated mesh adapters (EasyTier, ZeroTier, NetBird, Nebula) on
+      // macOS/Windows frequently assign a host `/32` address on a shared `/24`
+      // virtual overlay. Safely widen `/32` to its `/24` ONLY when that `/24`
+      // does not overlap ANY discovered physical LAN CIDR (`/8`..`/32`).
+      if (isMesh && bits === 32 && isRfc1918Ipv4(canonicalIp)) {
+        const candidate24 = ipv4Subnet24Cidr(canonicalIp);
+        if (
+          candidate24 &&
+          !lanCidrs.some((lanCidr) => ipv4CidrsOverlap(candidate24, lanCidr))
+        ) {
+          vpnCidrSet.add(candidate24);
+          continue;
+        }
+      }
+      vpnCidrSet.add(`${canonicalIp}/${bits}`);
+    }
+  }
+  const vpnCidrs = [...vpnCidrSet].sort(compareAscii);
+  const autoTailscale = [
+    ...classified.tailscale,
+    ...[...tailscaleV6Set].sort(compareAscii),
+  ];
+  const merged =
+    options?.manualVirtualNetHosts && options.manualVirtualNetHosts.length > 0
+      ? mergeManualVirtualNetHosts(
+          {
+            lan: classified.lan,
+            tailscale: autoTailscale,
+            vpn: classified.vpn,
+          },
+          options.manualVirtualNetHosts,
+        )
+      : {
+          lan: classified.lan,
+          tailscale: autoTailscale,
+          vpn: classified.vpn,
+        };
+  const allIps = [...allSet].sort(compareAscii);
 
-  return { lan, tailscale, allIps };
+  return {
+    lan: merged.lan,
+    lanCidrs,
+    tailscale: merged.tailscale,
+    autoTailscale,
+    vpn: merged.vpn,
+    autoVpn: classified.vpn,
+    vpnCidrs,
+    allIps,
+  };
 }
 
 export function extractHostName(rawHost: string | undefined): string | null {
@@ -378,6 +820,15 @@ export function isAllowedHostHeader(
     const normalizedCustom = normalizeCustomHost(options.customHost);
     if (normalizedCustom && bareHost === normalizedCustom.replace(/\.$/u, "")) {
       return true;
+    }
+  }
+
+  if (options.manualVirtualNetHosts) {
+    for (const rawManual of options.manualVirtualNetHosts) {
+      const validated = validateManualVirtualNetHost(rawManual);
+      if (validated && bareHost === validated) {
+        return true;
+      }
     }
   }
 

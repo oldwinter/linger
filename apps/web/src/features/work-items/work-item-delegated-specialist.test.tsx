@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -162,20 +162,23 @@ describe("delegatedSpecialistAgent and WorkItemSpecialistBadge", () => {
       "/t/tenant-northstar/dashboard/wi-delegated-1?view=board",
     );
 
-    const delegatedCard = (
-      await screen.findByRole("link", {
-        name: /Audit cross-agent routine boundaries/,
-      })
-    ).closest("a")!;
+    const delegatedCard = await waitFor(() => {
+      const card = document.querySelector<HTMLAnchorElement>(
+        'a[data-work-item-id="wi-delegated-1"]',
+      );
+      if (!card) throw new Error("Delegated card not found");
+      return card;
+    });
     expect(
       within(delegatedCard).getByText(
         "Executing Agent: LingerX Security Auditor",
       ),
     ).toBeVisible();
 
-    const selfCard = screen
-      .getByRole("link", { name: /Coordinator own sweep/ })
-      .closest("a")!;
+    const selfCard = document.querySelector<HTMLAnchorElement>(
+      'a[data-work-item-id="wi-self-2"]',
+    )!;
+    expect(selfCard).not.toBeNull();
     expect(
       within(selfCard).queryByText(/Executing Agent:/),
     ).not.toBeInTheDocument();

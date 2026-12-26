@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -1669,17 +1670,249 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to submit a Privacy Airlock decision.")
 		return
 	}
-	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
-		"decision_id": decisionID,
-		"choice":      choice,
-	}); err != nil {
+	result, legacyNoContent, err := a.dispatchDaemonPrivacyDecisionSubmit(c.Request.Context(), computer, decisionID, choice)
+	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("privacy_airlock.submit_decision_failed", "computer_id", computer.ComputerID, "error", err)
 		}
 		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_DECISION_SUBMIT_FAILED", "Unable to submit the Privacy Airlock decision on the Local Computer; it may have expired or been resolved.")
 		return
 	}
-	c.Status(http.StatusNoContent)
+	c.Header("Cache-Control", "no-store")
+	if legacyNoContent {
+		c.JSON(http.StatusOK, legacyPrivacyDecisionReceipt(decisionID, choice))
+		return
+	}
+	c.JSON(http.StatusOK, normalizePrivacyDecisionReceipt(decisionID, choice, result))
+}
+
+const (
+	privacyAutoResumeReasonVerifiedOrigin          = "verified_origin"
+	privacyAutoResumeReasonInFlightResumedDirectly = "in_flight_resumed_directly"
+	privacyAutoResumeReasonMissingOriginContext    = "missing_origin_context"
+	privacyAutoResumeReasonDeniedOrAborted         = "denied_or_aborted"
+	privacyAutoResumeReasonLegacyNoReceipt         = "legacy_no_receipt"
+	privacyAutoResumeReasonInvalidReceipt          = "invalid_receipt"
+)
+
+func isExactSafePrivacyReceiptToken(raw string, maxLen int) bool {
+	if raw == "" || len(raw) > maxLen {
+		return false
+	}
+	if strings.ContainsFunc(raw, unicode.IsSpace) || !isSafeLocalAiPathSegment(raw) {
+		return false
+	}
+	return true
+}
+
+func safePrivacyReceiptDisplayToken(raw string, maxLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if !isExactSafePrivacyReceiptToken(trimmed, maxLen) {
+		return ""
+	}
+	return trimmed
+}
+
+func hasExactPrivacyReceiptToken(m map[string]any, key, expected string, maxLen int) bool {
+	if m == nil || !isExactSafePrivacyReceiptToken(expected, maxLen) {
+		return false
+	}
+	raw, ok := m[key].(string)
+	if !ok || !isExactSafePrivacyReceiptToken(raw, maxLen) {
+		return false
+	}
+	return raw == expected
+}
+
+func safePrivacyReceiptIdentifier(m map[string]any, key string, maxLen int) string {
+	if m == nil {
+		return ""
+	}
+	raw, ok := m[key].(string)
+	if !ok || !isExactSafePrivacyReceiptToken(raw, maxLen) {
+		return ""
+	}
+	return raw
+}
+
+func parseOptionalPrivacyReceiptBool(m map[string]any, key string) (val bool, present bool, valid bool) {
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return false, false, true
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, true, false
+	}
+	return b, true, true
+}
+
+func hasPrivacyReceiptRejectionFlag(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if okVal, hasOK := m["ok"].(bool); hasOK && !okVal {
+		return true
+	}
+	if rejectedVal, hasRejected := m["rejected"].(bool); hasRejected && rejectedVal {
+		return true
+	}
+	if errVal, hasErr := m["error"]; hasErr && errVal != nil {
+		if s, ok := errVal.(string); !ok || strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizePrivacyAutoResumeReason(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case privacyAutoResumeReasonVerifiedOrigin,
+		privacyAutoResumeReasonInFlightResumedDirectly,
+		privacyAutoResumeReasonMissingOriginContext,
+		privacyAutoResumeReasonDeniedOrAborted,
+		privacyAutoResumeReasonLegacyNoReceipt,
+		privacyAutoResumeReasonInvalidReceipt:
+		return strings.TrimSpace(raw)
+	default:
+		return ""
+	}
+}
+
+func legacyPrivacyDecisionReceipt(decisionID, choice string) map[string]any {
+	return map[string]any{
+		"decision_id":         safePrivacyReceiptDisplayToken(decisionID, 128),
+		"choice":              safePrivacyReceiptDisplayToken(choice, 64),
+		"resolved":            true,
+		"in_flight":           false,
+		"resumed_in_flight":   false,
+		"origin_verified":     false,
+		"auto_resume_allowed": false,
+		"auto_resume_reason":  privacyAutoResumeReasonLegacyNoReceipt,
+	}
+}
+
+func invalidPrivacyDecisionReceipt(decisionID, choice string) map[string]any {
+	return map[string]any{
+		"decision_id":         safePrivacyReceiptDisplayToken(decisionID, 128),
+		"choice":              safePrivacyReceiptDisplayToken(choice, 64),
+		"resolved":            false,
+		"in_flight":           false,
+		"resumed_in_flight":   false,
+		"origin_verified":     false,
+		"auto_resume_allowed": false,
+		"auto_resume_reason":  privacyAutoResumeReasonInvalidReceipt,
+	}
+}
+
+// normalizePrivacyDecisionReceipt projects the Daemon's submit_decision JSON
+// result into a fail-closed structured receipt. Every JSON receipt must
+// strictly echo the exact requested decision_id and choice with resolved=true;
+// partial, malformed, mismatched, or unconfirmed receipts always fail closed
+// with auto_resume_allowed=false and auto_resume_reason=invalid_receipt.
+func normalizePrivacyDecisionReceipt(decisionID, choice string, result map[string]any) map[string]any {
+	if result == nil ||
+		!hasExactPrivacyReceiptToken(result, "decision_id", decisionID, 128) ||
+		!hasExactPrivacyReceiptToken(result, "choice", choice, 64) {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+	resolved, hasResolved := result["resolved"].(bool)
+	if !hasResolved || !resolved || hasPrivacyReceiptRejectionFlag(result) {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+
+	inFlightVal, hasInFlight, inFlightValid := parseOptionalPrivacyReceiptBool(result, "in_flight")
+	resumedInFlightVal, hasResumedInFlight, resumedValid := parseOptionalPrivacyReceiptBool(result, "resumed_in_flight")
+	if !inFlightValid || !resumedValid || (hasInFlight && hasResumedInFlight && inFlightVal != resumedInFlightVal) {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+	inFlight := inFlightVal || resumedInFlightVal
+
+	originVerified, _, originVerifiedValid := parseOptionalPrivacyReceiptBool(result, "origin_verified")
+	rawAllowed, hasExplicitReceipt, rawAllowedValid := parseOptionalPrivacyReceiptBool(result, "auto_resume_allowed")
+	if !originVerifiedValid || !rawAllowedValid {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+
+	rawReason := ""
+	hasRawReason := false
+	if rawReasonAny, exists := result["auto_resume_reason"]; exists && rawReasonAny != nil {
+		s, ok := rawReasonAny.(string)
+		if !ok {
+			return invalidPrivacyDecisionReceipt(decisionID, choice)
+		}
+		if strings.TrimSpace(s) != "" {
+			hasRawReason = true
+			rawReason = sanitizePrivacyAutoResumeReason(s)
+		}
+	}
+
+	if rawReason == privacyAutoResumeReasonInvalidReceipt {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+	if choice == "pseudonymize_and_send" && rawReason == privacyAutoResumeReasonDeniedOrAborted {
+		return invalidPrivacyDecisionReceipt(decisionID, choice)
+	}
+	if hasExplicitReceipt {
+		if choice != "pseudonymize_and_send" && rawAllowed {
+			return invalidPrivacyDecisionReceipt(decisionID, choice)
+		}
+		if rawAllowed && hasRawReason && rawReason != privacyAutoResumeReasonVerifiedOrigin {
+			return invalidPrivacyDecisionReceipt(decisionID, choice)
+		}
+	}
+
+	sessionID := safePrivacyReceiptIdentifier(result, "session_id", 256)
+	roomID := safePrivacyReceiptIdentifier(result, "room_id", 128)
+	runID := safePrivacyReceiptIdentifier(result, "run_id", 128)
+	taskID := safePrivacyReceiptIdentifier(result, "task_id", 128)
+
+	effectiveOriginVerified := originVerified && (roomID != "" || runID != "" || taskID != "")
+	autoResumeAllowed := false
+	var autoResumeReason string
+	switch {
+	case choice != "pseudonymize_and_send":
+		autoResumeReason = privacyAutoResumeReasonDeniedOrAborted
+	case inFlight:
+		autoResumeReason = privacyAutoResumeReasonInFlightResumedDirectly
+	case !hasExplicitReceipt:
+		autoResumeReason = privacyAutoResumeReasonLegacyNoReceipt
+	case rawAllowed && effectiveOriginVerified && roomID != "" && runID != "" && sessionID != "":
+		autoResumeAllowed = true
+		autoResumeReason = privacyAutoResumeReasonVerifiedOrigin
+	default:
+		if rawReason != "" && rawReason != privacyAutoResumeReasonVerifiedOrigin {
+			autoResumeReason = rawReason
+		} else {
+			autoResumeReason = privacyAutoResumeReasonMissingOriginContext
+		}
+	}
+
+	receipt := map[string]any{
+		"decision_id":         decisionID,
+		"choice":              choice,
+		"resolved":            true,
+		"in_flight":           inFlight,
+		"resumed_in_flight":   inFlight,
+		"origin_verified":     effectiveOriginVerified,
+		"auto_resume_allowed": autoResumeAllowed,
+		"auto_resume_reason":  autoResumeReason,
+	}
+	if sessionID != "" {
+		receipt["session_id"] = sessionID
+	}
+	if effectiveOriginVerified {
+		if roomID != "" {
+			receipt["room_id"] = roomID
+		}
+		if runID != "" {
+			receipt["run_id"] = runID
+		}
+		if taskID != "" {
+			receipt["task_id"] = taskID
+		}
+	}
+	return receipt
 }
 
 func (a *App) setSavingsReferenceModel(c *gin.Context) {
@@ -2151,6 +2384,44 @@ func (a *App) dispatchDaemonLocalAiControl(
 	return resp, nil
 }
 
+func (a *App) dispatchDaemonPrivacyDecisionSubmit(
+	ctx context.Context,
+	computer agentruntimestate.LocalComputer,
+	decisionID string,
+	choice string,
+) (map[string]any, bool, error) {
+	path := fmt.Sprintf(
+		"/v1/tenants/%s/owners/%s/local-computers/%s/local-ai-control",
+		url.PathEscape(computer.Owner.TenantID),
+		url.PathEscape(computer.Owner.OwnerActorID),
+		url.PathEscape(computer.ComputerID),
+	)
+	body := map[string]any{
+		"action": "submit_decision",
+		"payload": map[string]any{
+			"decision_id": decisionID,
+			"choice":      choice,
+		},
+	}
+	resp, statusCode, err := a.fetchNodeServicesJSONWithOptions(ctx, http.MethodPost, path, body, localAiControlTimeout, true)
+	if err != nil {
+		return nil, false, err
+	}
+	if statusCode == http.StatusNoContent {
+		return nil, true, nil
+	}
+	if hasPrivacyReceiptRejectionFlag(resp) {
+		return nil, false, nil
+	}
+	if rawResult, hasResult := resp["result"]; hasResult {
+		if nested, ok := rawResult.(map[string]any); ok {
+			return nested, false, nil
+		}
+		return nil, false, nil
+	}
+	return resp, false, nil
+}
+
 func (a *App) fetchNodeServicesJSON(
 	ctx context.Context,
 	method string,
@@ -2158,16 +2429,28 @@ func (a *App) fetchNodeServicesJSON(
 	payload any,
 	timeout time.Duration,
 ) (map[string]any, error) {
+	decoded, _, err := a.fetchNodeServicesJSONWithOptions(ctx, method, upstreamPath, payload, timeout, false)
+	return decoded, err
+}
+
+func (a *App) fetchNodeServicesJSONWithOptions(
+	ctx context.Context,
+	method string,
+	upstreamPath string,
+	payload any,
+	timeout time.Duration,
+	allowNoContent bool,
+) (map[string]any, int, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.NodeServicesURL), "/")
 	token := strings.TrimSpace(a.cfg.NodeServicesInternalToken)
 	if baseURL == "" || token == "" {
-		return nil, errLocalAiNodeServicesNotConfigured
+		return nil, 0, errLocalAiNodeServicesNotConfigured
 	}
 	var bodyReader io.Reader
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		bodyReader = bytes.NewReader(encoded)
 	}
@@ -2175,7 +2458,7 @@ func (a *App) fetchNodeServicesJSON(
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, baseURL+upstreamPath, bodyReader)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if payload != nil {
@@ -2184,7 +2467,7 @@ func (a *App) fetchNodeServicesJSON(
 	client := newLocalAiHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -2208,13 +2491,16 @@ func (a *App) fetchNodeServicesJSON(
 				}
 			}
 		}
-		return nil, statusErr
+		return nil, resp.StatusCode, statusErr
+	}
+	if allowNoContent && resp.StatusCode == http.StatusNoContent {
+		return nil, resp.StatusCode, nil
 	}
 	var decoded map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	return decoded, nil
+	return decoded, resp.StatusCode, nil
 }
 
 type nodeServicesStatusError struct {

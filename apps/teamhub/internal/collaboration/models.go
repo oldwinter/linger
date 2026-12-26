@@ -40,6 +40,23 @@ func ApplyMessageNotice(model *httpapi.Message, encoded []byte) error {
 	return nil
 }
 
+// ApplyMessageRuntimeDirectives projects stored runtime_directives and
+// cancel_goal metadata onto a public Message model.
+func ApplyMessageRuntimeDirectives(model *httpapi.Message, encoded []byte, cancelGoal bool) error {
+	if len(encoded) > 0 {
+		directives := httpapi.RuntimeDirectives{}
+		if err := json.Unmarshal(encoded, &directives); err != nil {
+			return err
+		}
+		model.RuntimeDirectives = &directives
+	}
+	if cancelGoal {
+		value := true
+		model.CancelGoal = &value
+	}
+	return nil
+}
+
 // ActorModel presents an Actor.
 func ActorModel(actor store.Actor) httpapi.Actor {
 	model := httpapi.Actor{

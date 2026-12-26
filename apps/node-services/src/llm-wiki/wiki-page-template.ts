@@ -34,26 +34,89 @@ import {
 } from "./wiki-page-generated.js";
 import { truncateUtf16WithEllipsis } from "../text-truncate.js";
 
+export type WikiPageAuthoringReasonCode =
+  | "invalid_evidence_reference"
+  | "invalid_node_structure"
+  | "invalid_section_schema"
+  | "missing_profile_citation"
+  | "duplicate_direction_name"
+  | "heading_in_direction"
+  | "invalid_page_schema"
+  | "unknown_source_ref"
+  | "unregistered_node_directory"
+  | "invalid_session_path"
+  | "source_unreadable"
+  | "language_mismatch"
+  | "invalid_language"
+  | "non_raw_catalog_resource"
+  | "unbound_source_ref"
+  | "malformed_source_marker"
+  | "session_path_mismatch"
+  | "invalid_okf"
+  | "invalid_frontmatter"
+  | "type_directory_mismatch"
+  | "unexpected_frontmatter_field"
+  | "duplicate_h2_section"
+  | "invalid_section_order"
+  | "invalid_source_label"
+  | "unauthorized_source_resource"
+  | "unbound_citation"
+  | "invalid_relations"
+  | "tracked_items_mismatch"
+  | "invalid_tracked_items"
+  | "missing_prior_summary"
+  | "malformed_citation"
+  | "summary_limit_exceeded"
+  | "entry_limit_exceeded"
+  | "unknown_or_duplicate_item_id"
+  | "items_limit_exceeded"
+  | "lost_citations"
+  | "legacy_restructure_dropped_citations"
+  | "disallowed_authored_syntax"
+  | "escaped_session_line_breaks"
+  | "missing_session_citation";
+
 /**
  * A page JSON the model must repair. The code tells the correction loop whether
  * the problem is a citation, source ref or catalog entry, or the page shape.
  */
 export class WikiPageAuthoringError extends Error {
+  readonly reasonCodes: readonly WikiPageAuthoringReasonCode[];
+
   constructor(
     readonly code: "invalid_evidence_reference" | "invalid_node_structure",
     message: string,
+    reasonCodes?: readonly WikiPageAuthoringReasonCode[],
   ) {
     super(message);
     this.name = "WikiPageAuthoringError";
+    this.reasonCodes =
+      reasonCodes && reasonCodes.length > 0
+        ? [...new Set(reasonCodes)]
+        : [code];
   }
 }
 
-function structureError(message: string): WikiPageAuthoringError {
-  return new WikiPageAuthoringError("invalid_node_structure", message);
+function structureError(
+  message: string,
+  ...reasonCodes: WikiPageAuthoringReasonCode[]
+): WikiPageAuthoringError {
+  return new WikiPageAuthoringError(
+    "invalid_node_structure",
+    message,
+    reasonCodes,
+  );
 }
 
-function evidenceError(message: string): WikiPageAuthoringError {
-  return new WikiPageAuthoringError("invalid_evidence_reference", message);
+function evidenceError(
+  message: string,
+  ...reasonCodes: WikiPageAuthoringReasonCode[]
+): WikiPageAuthoringError {
+  return new WikiPageAuthoringError(
+    "invalid_evidence_reference",
+    message,
+    reasonCodes,
+  );
 }
 
 const ajv = new Ajv({ allErrors: true });
@@ -355,6 +418,7 @@ function paragraphs(text: string): string {
 function entityAuthoringSchema(
   definition: PersonalWikiNodeType,
   heading: string,
+  phase: "generation" | "validation",
 ): Record<string, unknown> | undefined {
   const authoring = personalWikiSectionRule(definition, heading)?.authoring;
   switch (authoring) {
@@ -408,7 +472,11 @@ function entityAuthoringSchema(
             source_refs: {
               type: "array",
               minItems: 1,
-              items: { type: "string", pattern: "^raw:S" },
+              // Some constrained decoders treat a prefix pattern as the entire value.
+              items:
+                phase === "generation"
+                  ? strictText
+                  : { type: "string", pattern: "^raw:S" },
             },
           }),
         },
@@ -426,7 +494,7 @@ function renderAuthoredEntitySection(
   const cacheKey = `${definition.id}\0${heading}`;
   let check = entitySectionValidators.get(cacheKey);
   if (!check) {
-    const schema = entityAuthoringSchema(definition, heading);
+    const schema = entityAuthoringSchema(definition, heading, "validation");
     if (!schema) return undefined;
     check = ajv.compile(schema);
     entitySectionValidators.set(cacheKey, check);
@@ -434,6 +502,7 @@ function renderAuthoredEntitySection(
   if (!check(value))
     throw structureError(
       `Wiki page schema: ${heading}: ${ajv.errorsText(check.errors)}`,
+      "invalid_section_schema",
     );
   const authored = value as Record<string, unknown>;
   const authoring = personalWikiSectionRule(definition, heading)!.authoring;
@@ -441,6 +510,7 @@ function renderAuthoredEntitySection(
     if (!citedRefs(authored.intro as string).length)
       throw evidenceError(
         "Wiki page schema: Basic Info intro needs a source citation",
+        "missing_profile_citation",
       );
     const details = (authored.details as string[]).map(listItem).join("\n");
     return [authored.intro as string, details].filter(Boolean).join("\n\n");
@@ -455,6 +525,7 @@ function renderAuthoredEntitySection(
         if (!key || names.has(key))
           throw structureError(
             "Wiki page schema: direction names must be non-empty and unique",
+            "duplicate_direction_name",
           );
         names.add(key);
         const content = [
@@ -468,6 +539,7 @@ function renderAuthoredEntitySection(
         if (/^#{1,6}\s/mu.test(content))
           throw structureError(
             "Wiki page schema: direction prose must not contain headings; use separate direction entries",
+            "heading_in_direction",
           );
         const citations = direction.source_refs
           .filter((ref) => !citedRefs(content).includes(ref))
@@ -599,7 +671,7 @@ function strictSectionSchema(
   heading: string,
   existing: boolean,
 ): Record<string, unknown> {
-  const authored = entityAuthoringSchema(definition, heading);
+  const authored = entityAuthoringSchema(definition, heading, "generation");
   if (authored)
     return existing
       ? {
@@ -753,8 +825,8 @@ function validate(
     throw check.errors?.some((error) =>
       error.instancePath.startsWith("/source_refs"),
     )
-      ? evidenceError(message)
-      : structureError(message);
+      ? evidenceError(message, "invalid_page_schema")
+      : structureError(message, "invalid_page_schema");
   }
   const unknownRefs = (page as Page).source_refs.filter(
     (ref) => !references.has(ref),
@@ -762,6 +834,7 @@ function validate(
   if (unknownRefs.length > 0) {
     throw evidenceError(
       `Wiki page schema: data/source_refs must be equal to one of the allowed values (${unknownRefs.join(", ")})`,
+      "unknown_source_ref",
     );
   }
 }
@@ -769,13 +842,17 @@ function validate(
 function definitionFor(path: string) {
   const definition = personalWikiNodeTypeForPath(path);
   if (!definition)
-    throw structureError("Wiki page schema: unregistered node directory");
+    throw structureError(
+      "Wiki page schema: unregistered node directory",
+      "unregistered_node_directory",
+    );
   if (
     definition.id === "session" &&
     !/^sessions\/\d{4}-\d{2}-\d{2}\/[^/]+\.md$/u.test(path)
   ) {
     throw structureError(
       "Wiki page schema: Session requires sessions/YYYY-MM-DD/<session-id>.md",
+      "invalid_session_path",
     );
   }
   return definition;
@@ -794,12 +871,14 @@ export function renderWikiPage(
   now = new Date(),
   newPageLanguage?: LlmWikiGenerateRequest["outputLanguage"],
   compilerModel?: string,
+  deletedRefs?: readonly string[],
 ): string {
   const definition = definitionFor(path);
   validate(payload, definition, references);
   if (payload.source_readable === false)
     throw structureError(
       "Wiki page schema: A non-empty frozen Room/Recording source is available. Read its full original text; do not publish an unavailable-transcript placeholder.",
+      "source_unreadable",
     );
   const published = previous ? parseOkfFrontmatter(previous).fields : undefined;
   // A legacy page without a tag gets one from the same proposal that updates
@@ -810,6 +889,7 @@ export function renderWikiPage(
   if (proposed && proposed !== language)
     throw structureError(
       `Wiki page schema: write this page in ${language} and return that language.`,
+      "language_mismatch",
     );
   const identity =
     definition.kind === "entity" ? definition.nameField : "session_id";
@@ -828,6 +908,7 @@ export function renderWikiPage(
         payload,
         previous ? priorPage(previous, references, published) : undefined,
         now.toISOString().slice(0, 10),
+        deletedRefs,
       )
     : undefined;
   const bodies =
@@ -850,6 +931,7 @@ export function renderWikiPage(
     if (!isRawSourceUrl(resource))
       throw evidenceError(
         "Wiki page schema: catalog contains a non-raw resource",
+        "non_raw_catalog_resource",
       );
     return { id: labels.get(ref)!, resource };
   });
@@ -861,11 +943,15 @@ export function renderWikiPage(
       if (!label)
         throw evidenceError(
           `Wiki page schema: cited source_ref is not selected: ${ref}`,
+          "unbound_source_ref",
         );
       return `[${label}]`;
     });
     if (body.includes("[[source:"))
-      throw evidenceError("Wiki page schema: malformed source marker");
+      throw evidenceError(
+        "Wiki page schema: malformed source marker",
+        "malformed_source_marker",
+      );
     return `## ${heading}\n\n${body.trim()}`;
   });
   const slug = path.split("/").at(-1)!.replace(/\.md$/u, "");
@@ -876,6 +962,7 @@ export function renderWikiPage(
   ) {
     throw structureError(
       "Wiki page schema: routed date and identity must agree with the target path",
+      "session_path_mismatch",
     );
   }
   const markdown = `---\n${JSON.stringify(
@@ -917,15 +1004,20 @@ export function validateWikiPageTemplate(
   if (!okf.valid)
     throw structureError(
       `Wiki OKF: ${okf.issues.map((issue) => issue.message).join("; ")}`,
+      "invalid_okf",
     );
   const definition = definitionFor(path);
   const parsed = parseOkfFrontmatter(content);
   if (!parsed.fields || parsed.issues.length)
-    throw structureError("Wiki page schema: invalid frontmatter");
+    throw structureError(
+      "Wiki page schema: invalid frontmatter",
+      "invalid_frontmatter",
+    );
   const fields = parsed.fields;
   if (fields.type !== definition.id[0]!.toUpperCase() + definition.id.slice(1))
     throw structureError(
       "Wiki page schema: type does not match its registered directory",
+      "type_directory_mismatch",
     );
   pageLanguage(fields.language);
   const allowedFrontmatterFields = allowedWikiFrontmatterFields(definition);
@@ -935,6 +1027,7 @@ export function validateWikiPageTemplate(
   if (unexpectedFields.length > 0)
     throw structureError(
       `Wiki page schema: unexpected frontmatter fields: ${unexpectedFields.join(", ")}`,
+      "unexpected_frontmatter_field",
     );
   const body = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u, "");
   const sections: Record<string, string> = {};
@@ -942,7 +1035,10 @@ export function validateWikiPageTemplate(
   for (let i = 0; i < headings.length; i++) {
     const heading = headings[i]!;
     if (Object.hasOwn(sections, heading[1]!))
-      throw structureError("Wiki page schema: duplicate H2 section");
+      throw structureError(
+        "Wiki page schema: duplicate H2 section",
+        "duplicate_h2_section",
+      );
     sections[heading[1]!] = body
       .slice(
         heading.index + heading[0].length,
@@ -953,6 +1049,7 @@ export function validateWikiPageTemplate(
   if (headings.map((h) => h[1]).join("\n") !== definition.sections.join("\n")) {
     throw structureError(
       `Wiki page schema: required H2 order: ${definition.sections.join("; ")}`,
+      "invalid_section_order",
     );
   }
   const labels = new Set<string>();
@@ -969,24 +1066,35 @@ export function validateWikiPageTemplate(
     ) {
       throw evidenceError(
         "Wiki page schema: invalid or duplicate source label",
+        "invalid_source_label",
       );
     }
     const ref = byResource.get(source.resource);
     if (!ref || !isRawSourceUrl(source.resource))
       throw evidenceError(
         "Wiki page schema: source resource is outside the authorized raw catalog",
+        "unauthorized_source_resource",
       );
     labels.add(source.id);
     selected.push(ref);
   }
   for (const match of body.matchAll(/\[(R\d+)\]/gu)) {
     if (!labels.has(match[1]!))
-      throw evidenceError(`Wiki page schema: unbound citation ${match[1]}`);
+      throw evidenceError(
+        `Wiki page schema: unbound citation ${match[1]}`,
+        "unbound_citation",
+      );
   }
   if (body.includes("[[source:"))
-    throw evidenceError("Wiki page schema: unresolved source marker");
+    throw evidenceError(
+      "Wiki page schema: unresolved source marker",
+      "malformed_source_marker",
+    );
   if (!isRecord(fields.relations))
-    throw structureError("Wiki page schema: relations must be an object");
+    throw structureError(
+      "Wiki page schema: relations must be an object",
+      "invalid_relations",
+    );
   if (fields.items !== undefined) {
     for (const [heading, ids] of Object.entries(
       trackedItemIds(definition, fields.items),
@@ -994,6 +1102,7 @@ export function validateWikiPageTemplate(
       if (listEntries(sections[heading] ?? "").length !== ids.length)
         throw structureError(
           `Wiki page schema: tracked items do not match the ${heading} entries`,
+          "tracked_items_mismatch",
         );
     }
   }
@@ -1032,6 +1141,7 @@ function reconcileEntitySections(
   payload: Page,
   prior: PriorPage | undefined,
   date: string,
+  deletedRefs: readonly string[] = [],
 ): {
   bodies: Record<string, string>;
   items: Record<string, Item[]>;
@@ -1046,10 +1156,12 @@ function reconcileEntitySections(
    * added, merged or changed. Entries it left as they were do not count, or an
    * old history entry citing the same source would hide a dropped fact. */
   const writtenRefs = new Set<string>();
+  const editedItemRefs = new Set<string>();
   const keptSections = new Set<string>();
   // Summary issues of every section come back together, so one retry can fix
   // them all.
   const issues: string[] = [];
+  const issueReasonCodes: WikiPageAuthoringReasonCode[] = [];
   let evidenceIssue = false;
   let nextId =
     1 +
@@ -1068,6 +1180,7 @@ function reconcileEntitySections(
         if (before === undefined)
           throw structureError(
             `Wiki page update: ${heading} has no previous text to keep; write {"text": ..., "reason": ...}`,
+            "missing_prior_summary",
           );
         bodies[heading] = before;
         keptSections.add(heading);
@@ -1081,6 +1194,7 @@ function reconcileEntitySections(
         cited.filter((ref) => !ref.startsWith("raw:")),
       )) {
         evidenceIssue = true;
+        issueReasonCodes.push("malformed_citation");
         issues.push(
           `${heading} has the malformed citation [[source:${ref}]]; write it as [[source:raw:${ref}]].`,
         );
@@ -1090,10 +1204,12 @@ function reconcileEntitySections(
       if (before !== undefined && squash(before) !== squash(input.text))
         changes.push(`Rewrote ${heading}: ${plain(input.reason)}`);
       const length = writtenLength(input.text);
-      if (rule.limit && length > rule.limit)
+      if (rule.limit && length > rule.limit) {
+        issueReasonCodes.push("summary_limit_exceeded");
         issues.push(
           `${heading} has ${length} characters; the limit is ${rule.limit}. Condense it to the durable facts, keeping the citations of the facts you keep.`,
         );
+      }
       bodies[heading] = input.text;
     } else if (rule.update === "items") {
       const previous = prior?.items?.[heading] ?? [];
@@ -1106,6 +1222,7 @@ function reconcileEntitySections(
         if (rule.entryLimit && length > rule.entryLimit)
           throw structureError(
             `Wiki page update: an entry in ${heading} has ${length} characters; the limit is ${rule.entryLimit}. Condense it to its key facts, keeping their citations`,
+            "entry_limit_exceeded",
           );
         return text;
       };
@@ -1113,6 +1230,7 @@ function reconcileEntitySections(
         if (!known.has(id) || operations.has(id))
           throw structureError(
             `Wiki page update: ${heading} item ${id} is unknown or repeated; omit "id" for a new item`,
+            "unknown_or_duplicate_item_id",
           );
         operations.set(id, input);
       };
@@ -1138,6 +1256,10 @@ function reconcileEntitySections(
       let mergedAt: Item | undefined;
       for (const item of previous) {
         const input = operations.get(item.id);
+        // A merge consumes every input, even though it emits only one item.
+        // Explicit retractions have their own reason and release their refs.
+        if (input && "text" in input)
+          citedRefs(item.text).forEach((ref) => editedItemRefs.add(ref));
         if (!input) {
           result.push(item);
         } else if ("merge" in input) {
@@ -1164,6 +1286,7 @@ function reconcileEntitySections(
       if (rule.limit && result.length > rule.limit)
         throw structureError(
           `Wiki page update: ${heading} would have ${result.length} entries; the limit is ${rule.limit}. Merge the oldest entries into one dated summary with {"merge": ["<id>", ...], "text": "..."} so at most ${rule.limit} remain`,
+          "items_limit_exceeded",
         );
       items[heading] = result;
       for (const item of result)
@@ -1187,6 +1310,7 @@ function reconcileEntitySections(
     );
     if (!dropped.length) continue;
     evidenceIssue = true;
+    issueReasonCodes.push("lost_citations");
     const lost = citedPassages(before).filter((passage) =>
       citedRefs(passage).some((ref) => dropped.includes(ref)),
     );
@@ -1194,9 +1318,25 @@ function reconcileEntitySections(
       `${heading} lost citation markers ${dropped.join(", ")} from the text this write authored. The previous text cited them in:\n${lost.map((passage) => `  "${passage}"`).join("\n")}\nKeep each fact and its citation in a section you write or an entry you add or change, or list the ref in this section's "removed_refs" and say why in "reason".`,
     );
   }
+  // A source may move within the page. Listing it only in frontmatter
+  // cannot replace the last inline citation for a surviving item.
+  if (editedItemRefs.size) {
+    const cited = new Set(Object.values(bodies).flatMap(citedRefs));
+    const lost = [...editedItemRefs].filter(
+      (ref) => !cited.has(ref) && !deletedRefs.includes(ref),
+    );
+    if (lost.length) {
+      evidenceIssue = true;
+      issues.push(
+        `Edited or merged items lost their last citations: ${lost.join(", ")}. Keep the citations with the facts, or retract obsolete items by ID with a reason.`,
+      );
+    }
+  }
   if (issues.length) {
     const message = `Wiki page update: fix every issue below in your draft and resend it in full; keep the rest of the draft as it is.\n${issues.map((issue) => `- ${issue.replaceAll("\n", "\n  ")}`).join("\n")}`;
-    throw evidenceIssue ? evidenceError(message) : structureError(message);
+    throw evidenceIssue
+      ? evidenceError(message, ...issueReasonCodes)
+      : structureError(message, ...issueReasonCodes);
   }
   // A page written before tracked sections, or a tracked page carrying renamed
   // legacy non-Change-Log H2 sections, drops unschema'd sections in one write;
@@ -1217,6 +1357,7 @@ function reconcileEntitySections(
       if (dropped.length)
         throw evidenceError(
           `Wiki page update: restructuring this page dropped ${dropped.join(", ")}; carry the facts those sources support into the new sections, or list them in a summary section's "removed_refs" and explain why in its "reason"`,
+          "legacy_restructure_dropped_citations",
         );
     }
   }
@@ -1471,6 +1612,7 @@ function pageLanguage(value: unknown): string | undefined {
   }
   throw structureError(
     "Wiki page schema: language must be a BCP 47 tag with a two- or three-letter language subtag",
+    "invalid_language",
   );
 }
 
@@ -1605,7 +1747,10 @@ function trackedItemIds(
   value: unknown,
 ): Record<string, string[]> {
   const invalid = () =>
-    structureError("Wiki page schema: invalid tracked items");
+    structureError(
+      "Wiki page schema: invalid tracked items",
+      "invalid_tracked_items",
+    );
   if (!isRecord(value)) throw invalid();
   const seen = new Set<string>();
   for (const [heading, ids] of Object.entries(value)) {
@@ -1632,6 +1777,7 @@ function assertAuthoredText(value: string): void {
   if (/^##\s|\[(R\d+)\]|teamhub:\/\//mu.test(value)) {
     throw evidenceError(
       "Wiki page schema: section content must not author H2 headings, R-labels or raw URLs; use [[source:raw:S1]]",
+      "disallowed_authored_syntax",
     );
   }
 }
@@ -1760,6 +1906,7 @@ function validateSessionTopicCitations(heading: string, body: string): void {
   if (/\\n(?:\\n|#{1,6}[\t ]|[-*][\t ])/u.test(prose)) {
     throw structureError(
       `Wiki page format: escaped Markdown line breaks in ${heading}. Encode real line breaks in the JSON string, not literal backslash-n text. Change only newline escaping; copy every other heading, paragraph, list item, value and citation verbatim from your previous page. Do not summarize, merge or rewrite the content.`,
+      "escaped_session_line_breaks",
     );
   }
   const blocks = prose
@@ -1773,6 +1920,7 @@ function validateSessionTopicCitations(heading: string, body: string): void {
   if (!blocks.length || missing.length) {
     throw evidenceError(
       `Wiki page evidence: missing citation in ${heading} overview/topic(s) ${missing.join(", ") || "1"}. Add a supported selected-source citation inside the opening overview and each missing topic, even for a single-source Session. Copy all other page text verbatim; do not summarize, merge or rewrite it, and do not invent references.`,
+      "missing_session_citation",
     );
   }
 }

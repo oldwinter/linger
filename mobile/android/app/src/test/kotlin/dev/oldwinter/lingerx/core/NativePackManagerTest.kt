@@ -1,0 +1,565 @@
+package dev.oldwinter.lingerx.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class NativePackManagerTest {
+
+    private val validSha = "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+    private val validCert = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    private val wrongCert = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    private fun sampleInferManifest(
+        splitName: String = INFER_PACK_BASE_SPLIT_NAME,
+        pkg: String = "dev.oldwinter.lingerx.mobile",
+        versionCode: Long = 1000100L,
+        abi: String = "arm64-v8a",
+        minApi: Int = 29,
+        engineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+        upstreamArchiveSha: String = INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256,
+        pageAlign: Int = 16384,
+        certSha: String = validCert,
+        apkSha: String = validSha,
+        apkSize: Long = 14_000_000L,
+        apkFilename: String = "lingerx-android-infer-pack-base-arm64-v8a-v0.1.0.apk",
+    ): NativePackManifestDto = NativePackManifestDto(
+        schemaVersion = 1,
+        splitName = splitName,
+        packageName = pkg,
+        versionName = "0.1.0",
+        versionCode = versionCode,
+        abi = abi,
+        minAndroidApi = minApi,
+        engineVersion = engineVersion,
+        upstreamArchiveSha256 = upstreamArchiveSha,
+        apkFilename = apkFilename,
+        apkSizeBytes = apkSize,
+        apkSha256 = apkSha,
+        certSha256 = certSha,
+        minPageAlignBytes = pageAlign,
+        libraries = listOf(
+            NativePackLibraryEntryDto("liblinger_infer.so", 10_000_000L, validSha),
+            NativePackLibraryEntryDto("liblinger_infer_jni.so", 200_000L, validSha),
+        ),
+    )
+
+    private fun synthElf64(ptLoadAlignBytes: Long): ByteArray {
+        val total = 64 + 56
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(0, 0x7f.toByte())
+        buf.put(1, 'E'.code.toByte())
+        buf.put(2, 'L'.code.toByte())
+        buf.put(3, 'F'.code.toByte())
+        buf.put(4, 2.toByte()) // ELFCLASS64
+        buf.put(5, 1.toByte()) // ELFDATA2LSB
+        buf.putLong(32, 64L) // e_phoff
+        buf.putShort(54, 56.toShort()) // e_phentsize
+        buf.putShort(56, 1.toShort()) // e_phnum
+        buf.putInt(64, 1) // PT_LOAD
+        buf.putLong(64 + 48, ptLoadAlignBytes) // p_align
+        return buf.array()
+    }
+
+    private fun writeSplitApkZip(file: File, entries: Map<String, ByteArray>) {
+        ZipOutputStream(FileOutputStream(file)).use { zos ->
+            for ((name, data) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+        }
+    }
+
+    @Test
+    fun `validates infer_pack_base_arm64 manifest and enforces API 29, 16KB page align, cert, and SHA256SUMS`() {
+        val spec = NativePackSpec.INFER_PACK_BASE_ARM64
+        val manifest = sampleInferManifest()
+        val sums = "$validSha  ${manifest.apkFilename}\n"
+
+        val validated = NativePackCatalog.validateManifest(
+            spec = spec,
+            manifest = manifest,
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1000100L,
+            expectedAbi = "arm64-v8a",
+            deviceSdkInt = 29,
+            installedCertSha256 = validCert,
+            checksumsContent = sums,
+        )
+        assertEquals(INFER_PACK_BASE_SPLIT_NAME, validated.splitName)
+        assertEquals(29, validated.minAndroidApi)
+
+        // API 28 device must be rejected cleanly with UNSUPPORTED_ANDROID_API.
+        val apiErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = manifest,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 28,
+                installedCertSha256 = validCert,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.UNSUPPORTED_ANDROID_API, apiErr?.code)
+
+        // Certificate mismatch must fail closed with SIGNATURE_MISMATCH.
+        val certErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = sampleInferManifest(certSha = wrongCert),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, certErr?.code)
+
+        // 0, negative, and 4 KB page alignments must all be rejected; 16 KB passes.
+        for (badAlign in listOf(0, -1, 4096, 20000)) {
+            val alignErr = runCatching {
+                NativePackCatalog.validateManifest(
+                    spec = spec,
+                    manifest = sampleInferManifest(pageAlign = badAlign),
+                    expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                    expectedVersionCode = 1000100L,
+                    expectedAbi = "arm64-v8a",
+                    deviceSdkInt = 35,
+                    installedCertSha256 = validCert,
+                )
+            }.exceptionOrNull() as? NativePackException
+            assertEquals("minPageAlignBytes=$badAlign must fail closed", NativePackErrorCode.MANIFEST_INVALID, alignErr?.code)
+        }
+
+        // Omitting min_page_align_bytes in JSON (DTO default = 0) must fail closed.
+        val missingAlignManifest = NativePackCatalog.decodeManifest(
+            """
+            {
+              "schema_version": 1,
+              "split_name": "infer_pack_base_arm64",
+              "package_name": "dev.oldwinter.lingerx.mobile",
+              "version_name": "0.1.0",
+              "version_code": 1000100,
+              "abi": "arm64-v8a",
+              "min_android_api": 29,
+              "engine_version": "0.1.0",
+              "upstream_archive_sha256": "$validSha",
+              "apk_filename": "infer-pack.apk",
+              "apk_size_bytes": 1024,
+              "apk_sha256": "$validSha",
+              "cert_sha256": "$validCert"
+            }
+            """.trimIndent(),
+        )
+        val omittedAlignErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = missingAlignManifest,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.MANIFEST_INVALID, omittedAlignErr?.code)
+
+        // Conflicting SHA256SUMS.txt entry must fail closed with CHECKSUM_MISMATCH.
+        val badSums = "$wrongCert  ${manifest.apkFilename}\n"
+        val sumsErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = manifest,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+                checksumsContent = badSums,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, sumsErr?.code)
+    }
+
+    @Test
+    fun `verifySplitArchiveIdentity enforces package, versionCode, and signing certificate match`() {
+        // Matching identity succeeds.
+        NativePackCatalog.verifySplitArchiveIdentity(
+            archivePackageName = "dev.oldwinter.lingerx.mobile",
+            archiveVersionCode = 1000100L,
+            archiveCertDigests = setOf(validCert),
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1000100L,
+            installedCertDigests = setOf(validCert),
+        )
+
+        val mismatch = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = setOf(wrongCert),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = setOf(validCert),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, mismatch?.code)
+
+        val missingCerts = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = emptySet(),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = setOf(validCert),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, missingCerts?.code)
+
+        // Dual-empty cert sets MUST fail closed (never allow unsigned APK when host cert lookup failed).
+        val dualEmpty = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = emptySet(),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, dualEmpty?.code)
+
+        // Empty installedCertDigests even with a signed archive MUST fail closed.
+        val missingInstalledCerts = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = setOf(validCert),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, missingInstalledCerts?.code)
+
+        // installedInfo lookup failure / missing host cert MUST terminate verification fail-closed.
+        val nullHostInfo = runCatching {
+            NativePackCatalog.requireInstalledHostIdentity(
+                installedVersionCode = null,
+                installedCertDigests = setOf(validCert),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, nullHostInfo?.code)
+
+        val emptyHostCerts = runCatching {
+            NativePackCatalog.requireInstalledHostIdentity(
+                installedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, emptyHostCerts?.code)
+
+        val validHost = NativePackCatalog.requireInstalledHostIdentity(
+            installedVersionCode = 1000100L,
+            installedCertDigests = setOf(validCert.uppercase()),
+        )
+        assertEquals(1000100L, validHost.versionCode)
+        assertEquals(validCert, validHost.primaryCertSha256)
+    }
+
+    @Test
+    fun `NativePackDownloader verifies APK SHA-256 over loopback HTTP and rejects tampered bytes`() {
+        val apkBytes = "FAKE-SPLIT-APK-PAYLOAD-FOR-SHA-VERIFY".toByteArray(StandardCharsets.UTF_8)
+        val apkSha = VoicePackCatalog.sha256Hex(apkBytes)
+        val manifestJson = """
+            {
+              "schema_version": 1,
+              "split_name": "infer_pack_base_arm64",
+              "package_name": "dev.oldwinter.lingerx.mobile",
+              "version_name": "0.1.0",
+              "version_code": 1000100,
+              "abi": "arm64-v8a",
+              "min_android_api": 29,
+              "engine_version": "0.1.0",
+              "upstream_archive_sha256": "$validSha",
+              "apk_filename": "infer-pack.apk",
+              "apk_size_bytes": ${apkBytes.size},
+              "apk_sha256": "$apkSha",
+              "cert_sha256": "$validCert",
+              "min_page_align_bytes": 16384
+            }
+        """.trimIndent()
+
+        var tamperApk = false
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            while (running.get() && !server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                sock.use { conn ->
+                    val reader = BufferedReader(InputStreamReader(conn.getInputStream()))
+                    val path = reader.readLine()?.split(' ')?.getOrElse(1) { "/" } ?: "/"
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val out: OutputStream = conn.getOutputStream()
+                    val body = when (path) {
+                        "/infer-pack-base-manifest-arm64-v8a.json" -> manifestJson.toByteArray()
+                        "/SHA256SUMS.txt" -> "$apkSha  infer-pack.apk\n".toByteArray()
+                        "/infer-pack.apk" -> if (tamperApk) "TAMPERED".toByteArray() else apkBytes
+                        else -> ByteArray(0)
+                    }
+                    val code = if (body.isEmpty()) 404 else 200
+                    out.write("HTTP/1.1 $code OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.write(body)
+                    out.flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tempDir = Files.createTempDirectory("linger-native-pack").toFile()
+        try {
+            val baseUrl = "http://127.0.0.1:${server.localPort}"
+            val endpoints = NativePackCatalog.resolveEndpointCandidates(
+                spec = NativePackSpec.INFER_PACK_BASE_ARM64,
+                repo = "oldwinter/linger",
+                versionName = "0.1.0",
+                abi = "arm64-v8a",
+                customBaseUrl = baseUrl,
+                allowLoopbackHttp = true,
+            )
+            val fetched = NativePackDownloader.fetchManifestWithFailover(
+                spec = NativePackSpec.INFER_PACK_BASE_ARM64,
+                endpoints = endpoints,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 34,
+                installedCertSha256 = validCert,
+            )
+            assertEquals("infer-pack.apk", fetched.manifest.apkFilename)
+
+            val sources = NativePackCatalog.resolveApkDownloadSources(
+                winningEndpoint = fetched.endpoint,
+                manifest = fetched.manifest,
+                allEndpoints = endpoints,
+                allowLoopbackHttp = true,
+            )
+            val dst = File(tempDir, "infer-pack.apk")
+            val dl = NativePackDownloader.downloadVerifiedFileWithFailover(
+                sources = sources,
+                destFile = dst,
+                expectedSha256 = fetched.manifest.apkSha256,
+                expectedSizeBytes = fetched.manifest.apkSizeBytes,
+            )
+            assertEquals(apkSha, dl.sha256)
+            assertTrue(dst.isFile)
+
+            // Tampered APK bytes must fail closed with CHECKSUM_MISMATCH and leave no corrupt file.
+            tamperApk = true
+            val tamperedDst = File(tempDir, "tampered.apk")
+            val tamperErr = runCatching {
+                NativePackDownloader.downloadVerifiedFileWithFailover(
+                    sources = sources,
+                    destFile = tamperedDst,
+                    expectedSha256 = fetched.manifest.apkSha256,
+                    expectedSizeBytes = fetched.manifest.apkSizeBytes,
+                )
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, tamperErr?.code)
+            assertFalse(tamperedDst.exists())
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            runCatching { t.join(300) }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `infer_pack_base_arm64 pins v0_1_0 engineVersion and upstreamArchiveSha256 fail-closed`() {
+        val spec = NativePackSpec.INFER_PACK_BASE_ARM64
+        assertEquals("0.1.0", spec.pinnedEngineVersion)
+        assertEquals(
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/linger-infer-android-0.1.0-arm64-v8a.tar.gz",
+            spec.pinnedUpstreamArchiveUrl,
+        )
+        assertEquals(
+            "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02",
+            spec.pinnedUpstreamArchiveSha256,
+        )
+
+        // Uppercase pinned upstream SHA is accepted and normalized.
+        val normalized = NativePackCatalog.validateManifest(
+            spec = spec,
+            manifest = sampleInferManifest(upstreamArchiveSha = validSha.uppercase()),
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1000100L,
+            expectedAbi = "arm64-v8a",
+            deviceSdkInt = 35,
+            installedCertSha256 = validCert,
+        )
+        assertEquals(validSha, normalized.upstreamArchiveSha256)
+
+        // Wrong or blank engineVersion must be rejected with VERSION_MISMATCH.
+        for (badVer in listOf("", "0.1.1", "0.2.0")) {
+            val err = runCatching {
+                NativePackCatalog.validateManifest(
+                    spec = spec,
+                    manifest = sampleInferManifest(engineVersion = badVer),
+                    expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                    expectedVersionCode = 1000100L,
+                    expectedAbi = "arm64-v8a",
+                    deviceSdkInt = 35,
+                    installedCertSha256 = validCert,
+                )
+            }.exceptionOrNull() as? NativePackException
+            assertEquals("engineVersion='$badVer' must be rejected", NativePackErrorCode.VERSION_MISMATCH, err?.code)
+        }
+
+        // Blank or malformed upstreamArchiveSha256 must be rejected with MANIFEST_INVALID.
+        for (badSha in listOf("", "not-a-sha256")) {
+            val err = runCatching {
+                NativePackCatalog.validateManifest(
+                    spec = spec,
+                    manifest = sampleInferManifest(upstreamArchiveSha = badSha),
+                    expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                    expectedVersionCode = 1000100L,
+                    expectedAbi = "arm64-v8a",
+                    deviceSdkInt = 35,
+                    installedCertSha256 = validCert,
+                )
+            }.exceptionOrNull() as? NativePackException
+            assertEquals("upstreamArchiveSha256='$badSha' must fail closed", NativePackErrorCode.MANIFEST_INVALID, err?.code)
+        }
+
+        // Valid-hex but wrong upstreamArchiveSha256 must be rejected with CHECKSUM_MISMATCH.
+        val wrongUpstreamErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = sampleInferManifest(upstreamArchiveSha = wrongCert),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, wrongUpstreamErr?.code)
+    }
+
+    @Test
+    fun `verifySplitApkElfAlignment enforces 16KB ELF64 PT_LOAD alignment on downloaded Split APKs`() {
+        val dir = Files.createTempDirectory("linger-split-elf").toFile()
+        try {
+            val spec = NativePackSpec.INFER_PACK_BASE_ARM64
+            val elf16k = synthElf64(16384L)
+            val elf4k = synthElf64(4096L)
+
+            val goodApk = File(dir, "good.apk")
+            writeSplitApkZip(
+                goodApk,
+                mapOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf16k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf16k,
+                ),
+            )
+            NativePackCatalog.verifySplitApkElfAlignment(goodApk, spec, "arm64-v8a")
+
+            // Invalid minPageAlignBytes parameters (0, negative, 4096, non-16KB multiple) MUST fail closed upfront.
+            for (badMinAlign in listOf(0, -1, 4096, 20000)) {
+                val apkParamErr = runCatching {
+                    NativePackCatalog.verifySplitApkElfAlignment(
+                        apkFile = goodApk,
+                        spec = spec,
+                        expectedAbi = "arm64-v8a",
+                        minPageAlignBytes = badMinAlign,
+                    )
+                }.exceptionOrNull() as? NativePackException
+                assertEquals(
+                    "verifySplitApkElfAlignment(minPageAlignBytes=$badMinAlign) must fail closed",
+                    NativePackErrorCode.MANIFEST_INVALID,
+                    apkParamErr?.code,
+                )
+
+                val elfParamErr = runCatching {
+                    NativePackCatalog.verifyElf64PageAlignment(
+                        elfBytes = elf16k,
+                        entryName = "lib/arm64-v8a/liblinger_infer.so",
+                        minPageAlignBytes = badMinAlign,
+                    )
+                }.exceptionOrNull() as? NativePackException
+                assertEquals(
+                    "verifyElf64PageAlignment(minPageAlignBytes=$badMinAlign) must fail closed",
+                    NativePackErrorCode.MANIFEST_INVALID,
+                    elfParamErr?.code,
+                )
+            }
+
+            // 64 KiB page alignment parameter passes for a 64 KiB-aligned ELF.
+            NativePackCatalog.verifyElf64PageAlignment(
+                elfBytes = synthElf64(65536L),
+                entryName = "lib/arm64-v8a/liblinger_infer.so",
+                minPageAlignBytes = 65536,
+            )
+
+            val badAlignApk = File(dir, "bad-align.apk")
+            writeSplitApkZip(
+                badAlignApk,
+                mapOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf16k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf4k,
+                ),
+            )
+            val alignErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(badAlignApk, spec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, alignErr?.code)
+
+            val libompApk = File(dir, "with-libomp.apk")
+            writeSplitApkZip(
+                libompApk,
+                mapOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf16k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf16k,
+                    "lib/arm64-v8a/libomp.so" to elf16k,
+                ),
+            )
+            val ompErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(libompApk, spec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, ompErr?.code)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Phase 2 Hexagon pack slot is cleanly reserved without blocking Phase 1`() {
+        val hex = NativePackSpec.INFER_PACK_HEXAGON_ARM64
+        assertEquals(INFER_PACK_HEXAGON_SPLIT_NAME, hex.splitName)
+        assertFalse(hex.availableInCurrentPhase)
+        assertEquals(31, hex.minAndroidApi)
+        assertEquals(NativePackPhase.COMING_SOON, NativePackUiState.initial(hex).phase)
+    }
+}

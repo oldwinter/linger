@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryChunkIndex } from "../../src/memory/chunk-index.js";
 import { storePocketNoteSource } from "../../src/memory/search/source-store.js";
+import { deferred } from "./deferred.js";
 
 const sql = Object.assign(vi.fn(), {
   begin: vi.fn(),
@@ -37,6 +38,73 @@ describe("Session facts after an Agent's chunk sync", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sql.mockResolvedValue([]);
+  });
+
+  it.each(["success", "partial failure"])(
+    "drains pending extraction on close after %s without blocking indexing",
+    async (outcome) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "chunk-drain-"));
+      const index = new MemoryChunkIndex({ dataRoot: root, sql: sql as never });
+      const extraction = deferred();
+      index.afterAgentSync = () => extraction.promise;
+      try {
+        if (outcome === "partial failure") {
+          await stagePocketNoteRaw(root, "agent_1");
+          sql.mockImplementation(async (parts: TemplateStringsArray) => {
+            if (parts.join("").includes("SELECT source.active_sha256"))
+              throw new Error("source read failed");
+            return [];
+          });
+          await expect(index.syncAgent("agent_1")).rejects.toThrow(
+            "reconciliation failed",
+          );
+        } else {
+          await index.syncAgent("agent_1");
+        }
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const closed = vi.fn();
+        const closing = index.close().then(closed);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(closed).not.toHaveBeenCalled();
+        extraction.resolve();
+        await closing;
+        expect(closed).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        extraction.resolve();
+        vi.useRealTimers();
+        await index.close();
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("limits the entire callback drain and handles a late rejection", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "chunk-drain-"));
+    const index = new MemoryChunkIndex({ dataRoot: root, sql: sql as never });
+    const extraction = deferred();
+    index.afterAgentSync = async () => {
+      await extraction.promise;
+      throw new Error("late extraction error");
+    };
+    try {
+      await index.syncAgent("agent_1");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const closed = vi.fn();
+      const closing = index.close().then(closed);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(closed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await closing;
+      await index.close();
+      expect(vi.getTimerCount()).toBe(0);
+      extraction.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      extraction.resolve();
+      vi.useRealTimers();
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("still extracts Session facts when one source fails to index", async () => {

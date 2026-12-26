@@ -38,7 +38,54 @@ type airlockContextKey int
 const (
 	contextKeyWireProtocol airlockContextKey = iota + 1
 	contextKeyAuditEndpoint
+	contextKeyRequestOrigin
 )
+
+// RequestOrigin carries trusted, runtime-verified provenance for an outbound
+// cloud request inspected by Privacy Airlock. It must only be populated by
+// server-side Daemon proxies from admitted Operation context, never from
+// untrusted client HTTP headers.
+type RequestOrigin struct {
+	RoomID   string
+	RunID    string
+	TaskID   string
+	Verified bool
+}
+
+// WithRequestOrigin attaches trusted Operation provenance to ctx so Privacy
+// Airlock pending decisions and decision receipts can bind to an exact Room,
+// Run, and Task without trusting client-supplied headers.
+func WithRequestOrigin(ctx context.Context, origin RequestOrigin) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sanitized := RequestOrigin{
+		RoomID:   strings.TrimSpace(origin.RoomID),
+		RunID:    strings.TrimSpace(origin.RunID),
+		TaskID:   strings.TrimSpace(origin.TaskID),
+		Verified: origin.Verified,
+	}
+	return context.WithValue(ctx, contextKeyRequestOrigin, sanitized)
+}
+
+// RequestOriginFromContext extracts trusted Operation provenance attached via
+// WithRequestOrigin. Unverified or empty origins are rejected fail-closed.
+func RequestOriginFromContext(ctx context.Context) (RequestOrigin, bool) {
+	if ctx == nil {
+		return RequestOrigin{}, false
+	}
+	origin, ok := ctx.Value(contextKeyRequestOrigin).(RequestOrigin)
+	if !ok || !origin.Verified {
+		return RequestOrigin{}, false
+	}
+	origin.RoomID = strings.TrimSpace(origin.RoomID)
+	origin.RunID = strings.TrimSpace(origin.RunID)
+	origin.TaskID = strings.TrimSpace(origin.TaskID)
+	if origin.RoomID == "" && origin.RunID == "" && origin.TaskID == "" {
+		return RequestOrigin{}, false
+	}
+	return origin, true
+}
 
 // WithWireProtocol attaches an explicit WireProtocol to ctx so custom upstream
 // paths rewritten by a reverse proxy cannot bypass Privacy Airlock inspection.

@@ -305,7 +305,13 @@ class OnDeviceLoopbackServerAndClientsTest {
         }.use { server ->
             val tempDir = Files.createTempDirectory("linger-model-dl").toFile()
             try {
-                val storage = OnDeviceModelStorage(tempDir)
+                val expectedSha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(payload)
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                val storage = OnDeviceModelStorage(
+                    tempDir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                )
                 val spec = OnDeviceModelSpec(
                     id = "test-model",
                     displayName = "Test Model",
@@ -316,23 +322,23 @@ class OnDeviceLoopbackServerAndClientsTest {
                     defaultContextTokens = 2048,
                     quantization = "INT4",
                     tier = ModelTierBadge.ULTRA_FAST,
+                    sha256 = expectedSha,
                 )
                 // Seed a partial download of the first 4096 bytes.
                 storage.partialFile(spec).writeBytes(payload.copyOfRange(0, 4096))
                 assertEquals(DownloadPhase.PAUSED, storage.currentDownloadState(spec).phase)
 
-                val conn = (URL("http://127.0.0.1:${server.port}/model.litertlm").openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Range", "bytes=4096-")
-                }
-                assertEquals(206, conn.responseCode)
-                val rest = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                assertEquals(payload.size - 4096, rest.size)
-
-                storage.modelFile(spec).writeBytes(payload)
-                storage.partialFile(spec).delete()
+                val downloaded = storage.downloadModel(
+                    spec = spec,
+                    mirror = DownloadMirrorSource.HUGGINGFACE,
+                    onProgress = {},
+                    urlResolver = { m, _ ->
+                        if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}/model.litertlm" else ""
+                    },
+                )
+                assertEquals(payload.size.toLong(), downloaded.length())
                 assertTrue(storage.isDownloaded(spec))
-                assertEquals(payload.size.toLong(), storage.totalDiskUsageBytes())
+                assertTrue(storage.totalDiskUsageBytes() >= payload.size.toLong())
                 assertTrue(storage.deleteModel(spec))
                 assertFalse(storage.isDownloaded(spec))
             } finally {

@@ -273,3 +273,39 @@ func TestRelayFormPreservesInterveningUpdates(t *testing.T) {
 		t.Fatal("the form overwrote a more recent welcome or route selection")
 	}
 }
+
+func TestUpdateHostVPNNoiseURLsDistinguishesOmittedFromExplicitEmpty(t *testing.T) {
+	prefs := NewMemoryPreferencesBackend()
+	secrets := NewMemorySecretsBackend()
+	store := NewStore(prefs, secrets)
+	h := HostProfile{
+		ID:            "vpn_host",
+		Mode:          HostModeRelay,
+		HostPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		RelayURL:      "wss://relay.example.test",
+		VPNNoiseURLs:  []string{"ws://10.126.126.2:39081"},
+	}
+	if err := store.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy server omits vpn -> nil slice must keep existing VPNNoiseURLs.
+	changed, err := store.UpdateHostVPNNoiseURLs(h.ID, nil)
+	if err != nil || changed {
+		t.Fatalf("nil update: changed=%v err=%v", changed, err)
+	}
+	got, _ := store.Host(h.ID)
+	if !slices.Equal(got.VPNNoiseURLs, []string{"ws://10.126.126.2:39081"}) {
+		t.Fatalf("nil update mutated VPNNoiseURLs: %v", got.VPNNoiseURLs)
+	}
+
+	// New server sends explicit empty slice -> clears stale VPNNoiseURLs.
+	changed, err = store.UpdateHostVPNNoiseURLs(h.ID, []string{})
+	if err != nil || !changed {
+		t.Fatalf("empty slice update: changed=%v err=%v", changed, err)
+	}
+	reloaded, _ := NewStore(prefs, secrets).Host(h.ID)
+	if len(reloaded.VPNNoiseURLs) != 0 {
+		t.Fatalf("explicit empty slice did not clear VPNNoiseURLs: %v", reloaded.VPNNoiseURLs)
+	}
+}

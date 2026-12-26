@@ -1,14 +1,22 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { ModuleContext } from "../modules.js";
 import {
   HerdrCoreLocalBridge,
   type HerdrCorePowerMonitor,
 } from "./local-bridge.js";
 import { FEATURE_HERDR_CORE_CONVERSATION_V2 } from "./conversation-v2.js";
+import { HerdrCoreBridgeModule } from "./module.js";
 
 const SAMPLE_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -24,6 +32,50 @@ describe("Desktop HerdrCoreLocalBridge Wave B2", () => {
       await cleanups.pop()?.();
     }
   });
+
+  it.each(["daemon", "login", "inherited"])(
+    "serves transcript images from the %s state directory on start and resume",
+    async (source) => {
+      const root = mkdtempSync(path.join(tmpdir(), "herdr-b2-state-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const daemonStateDirectory = path.join(root, "computer", "state");
+      const login = path.join(root, "login");
+      const inherited = path.join(root, "inherited");
+      const state =
+        source === "daemon"
+          ? daemonStateDirectory
+          : path.join(source === "login" ? login : inherited, "linger");
+      const images = path.join(state, "herdr-core", "images");
+      mkdirSync(images, { recursive: true });
+      writeFileSync(path.join(images, VALID_IMAGE_NAME), SAMPLE_PNG);
+
+      const host = new HerdrCoreBridgeModule({
+        daemonStateDirectory,
+        detectorDeps: {
+          env: source === "inherited" ? { XDG_STATE_HOME: inherited } : {},
+          resolvedLoginShellEnv:
+            source === "daemon" ? {} : { XDG_STATE_HOME: login },
+        },
+      });
+      cleanups.push(() => host.stop());
+      await host.start({
+        config: { get: () => ({}) },
+      } as unknown as ModuleContext);
+      const checkImage = async () => {
+        const bridge = host.bridge();
+        const response = await fetch(
+          `http://127.0.0.1:${bridge.port()}/herdr-core/image/${VALID_IMAGE_NAME}`,
+          { headers: { authorization: `Bearer ${bridge.token()}` } },
+        );
+        expect(response.status).toBe(200);
+        expect(Buffer.from(await response.arrayBuffer())).toEqual(SAMPLE_PNG);
+      };
+      await checkImage();
+      await host.setModuleSuspended(true);
+      await host.setModuleSuspended(false);
+      await checkImage();
+    },
+  );
 
   it("advertises herdr_core_conversation_v2, serves conversation/subagent/stream, and enforces ImageStore authz and traversal guards", async () => {
     const imgDir = mkdtempSync(path.join(tmpdir(), "herdr-b2-img-"));

@@ -24,6 +24,9 @@ func killInstallerGroup(command *exec.Cmd) {
 }
 
 func signalInstallerGroup(command *exec.Cmd, signal syscall.Signal) error {
+	if command == nil || command.Process == nil || command.Process.Pid <= 0 {
+		return nil
+	}
 	err := syscall.Kill(-command.Process.Pid, signal)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
