@@ -105,7 +105,9 @@ export function WikiSemanticRelatedPanel({
   );
 
   const items = useMemo(() => {
-    const rawItems = related.data?.items ?? [];
+    const rawItems = Array.isArray(related.data?.items)
+      ? related.data.items
+      : [];
     const seen = new Set<string>();
     const resolved: Array<{
       collectionLabel: string;
@@ -117,31 +119,47 @@ export function WikiSemanticRelatedPanel({
       title: string;
     }> = [];
     for (const item of rawItems) {
-      const key = normalizeWikiSearchKey(item.page_key);
+      if (!item || typeof item !== "object") continue;
+      const rawPageKey = typeof item.page_key === "string" ? item.page_key : "";
+      const key = normalizeWikiSearchKey(rawPageKey);
       if (!key || excludedSet.has(key) || seen.has(key)) continue;
       if (isWikiPageHidden(display.decisions, key)) continue;
+      const documentIdValue =
+        typeof item.document_id === "string" ? item.document_id.trim() : "";
       const href =
         hrefs.get(key) ??
-        (item.document_id
-          ? wikiDocumentPath(tenantId, item.document_id)
+        (documentIdValue
+          ? wikiDocumentPath(tenantId, documentIdValue)
           : undefined);
       if (!href) continue;
       seen.add(key);
-      const collection = item.collection.toLowerCase();
+      const collection =
+        typeof item.collection === "string"
+          ? item.collection.toLowerCase()
+          : "";
       const collectionLabel = isWikiCollection(collection)
         ? t(wikiCollections[collection].label)
         : formatWikiCollectionSlug(collection) || t(m.otherPages);
+      const matchMode = item.match_mode === "semantic" ? "semantic" : "lexical";
+      const similarity =
+        typeof item.similarity === "number" && Number.isFinite(item.similarity)
+          ? item.similarity
+          : 0;
+      const summary =
+        typeof item.summary === "string" ? item.summary.trim() : "";
+      const title =
+        (typeof item.title === "string" ? item.title.trim() : "") || rawPageKey;
       resolved.push({
         collectionLabel,
         href,
         key,
-        matchMode: item.match_mode,
+        matchMode,
         similarityPercent: Math.max(
           1,
-          Math.min(99, Math.round(item.similarity * 100)),
+          Math.min(99, Math.round(similarity * 100)),
         ),
-        summary: item.summary.trim(),
-        title: item.title.trim() || item.page_key,
+        summary,
+        title,
       });
     }
     return resolved;

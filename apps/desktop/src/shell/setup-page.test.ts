@@ -5834,4 +5834,30 @@ describe("setup page intent-triggered Pi prewarm", () => {
       false,
     );
   });
+
+  it("renders standalone local model gateway entry on fresh setup and hides it during standalone upgrade", async () => {
+    const fresh = state("idle");
+    const { run } = await openPage(fresh, "welcome", "en");
+    const entry = $("btn-standalone-gateway") as HTMLButtonElement;
+    expect($("standalone-gw-wrap").hidden).toBe(false);
+    expect($("standalone-upgrade-note").hidden).toBe(true);
+    expect(entry.textContent).toContain(
+      "Start as Local Model Gateway (No database or account)",
+    );
+
+    entry.click();
+    await vi.waitFor(() =>
+      expect(
+        run.mock.calls.some(([cmd]) => cmd.op === "gateway.start-standalone"),
+      ).toBe(true),
+    );
+
+    const upgrading: SetupState = { ...fresh, standaloneUpgrade: true };
+    await openPage(upgrading, "welcome", "zh-CN");
+    expect($("standalone-gw-wrap").hidden).toBe(true);
+    expect($("standalone-upgrade-note").hidden).toBe(false);
+    expect($("standalone-upgrade-note").textContent).toBe(
+      zhCN.setup.standaloneUpgradeBanner,
+    );
+  });
 });

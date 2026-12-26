@@ -473,6 +473,9 @@ describe("Unified Document legacy convergence", () => {
       expect(actions).not.toBeNull();
       expect(within(actions as HTMLElement).getAllByRole("button")).toEqual([
         screen.getByRole("button", { name: "Table of contents" }),
+        screen.getByRole("button", { name: "Ask about this page" }),
+        screen.getByRole("button", { name: "Dispatch to Agent" }),
+        screen.getByRole("button", { name: "Version history" }),
         screen.getByRole("button", { name: "Copy link" }),
       ]);
       expect(body).toHaveAttribute("data-editable", "false");

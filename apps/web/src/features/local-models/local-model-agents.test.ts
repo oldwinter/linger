@@ -295,4 +295,77 @@ describe("local-model-agents", () => {
       reasoning_effort: "high",
     });
   });
+
+  it("handles null nested objects and Go nil-slices in agents and computer runtimes without throwing", () => {
+    const seed = createTeamHubTestSeed();
+    const computer = {
+      ...seed.localComputers[0]!,
+      computer_id: "computer-lab",
+      runtimes: [
+        {
+          models: null,
+          status: "ready",
+          type: "pi",
+        },
+      ],
+      workspace_grants: [
+        {
+          grant_id: "grant-rw",
+          label: "Workspace",
+          mode: "workspace-write" as const,
+        },
+      ],
+    } as unknown as TeamHubLocalComputerPage["items"][number];
+    const validDelegate = seed.tenantAgents[2]!;
+    const nullRuntimeAgent = {
+      ...seed.tenantAgents[0]!,
+      runtime: null,
+    };
+    const nullCreatedByAgent = {
+      ...seed.tenantAgents[0]!,
+      created_by: null,
+    };
+    const nullActorAgent = {
+      ...seed.tenantAgents[0]!,
+      actor: null,
+    };
+
+    const result = assignableLocalModelAgents({
+      agents: [
+        nullRuntimeAgent,
+        nullCreatedByAgent,
+        nullActorAgent,
+        validDelegate,
+      ] as unknown as typeof seed.tenantAgents,
+      anotherMeActorId: validDelegate.actor.id,
+      availability: null as unknown as undefined,
+      computer,
+      computerId: "computer-lab",
+      currentActorId: seed.identity.actors[0]!.id,
+    });
+
+    expect(result.map((agent) => agent.actorId)).toEqual([
+      validDelegate.actor.id,
+      nullRuntimeAgent.actor.id,
+    ]);
+    expect(result[1]!.currentModel).toBe("");
+    expect(result[1]!.currentComputerId).toBeUndefined();
+
+    expect(
+      buildLocalModelRuntimeUpdate(
+        result[0]!,
+        "localmodels-library/qwen3-coder-30b",
+        "computer-lab",
+        computer,
+      ),
+    ).toEqual({
+      model: "localmodels-library/qwen3-coder-30b",
+      placement: {
+        computer_id: "computer-lab",
+        runtime_type: "pi",
+        type: "local",
+        workspace_grant_id: "grant-rw",
+      },
+    });
+  });
 });

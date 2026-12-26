@@ -16,6 +16,7 @@ import {
   fetchTodayPocketNote,
   isPocketNoteConflictError,
   pocketNoteExpectedUpdatedAt,
+  pocketNotePageItems,
   pocketNotesQueryKey,
   pocketNotesQueryOptions,
   storeTodayPocketNote,
@@ -154,9 +155,11 @@ async function initialTodaySnapshot(input: SaveMessageInput): Promise<{
       pocketNotesQueryOptions(input.client, input.tenantId),
     ));
   const today = data.pages[0]?.today;
-  const note = data.pages
-    .flatMap((page) => page.items)
-    .find((item) => item.date === today);
+  const note = today
+    ? data.pages
+        .flatMap((page) => pocketNotePageItems(page))
+        .find((item) => item.date === today)
+    : undefined;
   return {
     expectedUpdatedAt: pocketNoteExpectedUpdatedAt(note),
     text: note?.text ?? "",
