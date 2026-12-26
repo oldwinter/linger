@@ -621,6 +621,7 @@ type CaptureSession struct {
 	HiddenAt                         pgtype.Timestamptz `json:"hidden_at"`
 	QuickNotesState                  pgtype.Text        `json:"quick_notes_state"`
 	QuickNotes                       []byte             `json:"quick_notes"`
+	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 }
 
 type CaptureTranscriptCoverage struct {
@@ -2027,6 +2028,94 @@ type ManagedOauthWebhookProvision struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
+type MeetingMemo struct {
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CaptureSessionID string             `json:"capture_session_id"`
+	MemoMarkdown     string             `json:"memo_markdown"`
+	Version          int32              `json:"version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingSeriesTemplateDefault struct {
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CalendarSeriesID string             `json:"calendar_series_id"`
+	TemplateID       string             `json:"template_id"`
+	LengthMode       string             `json:"length_mode"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingSpeakerBinding struct {
+	TenantID          string             `json:"tenant_id"`
+	OwnerActorID      string             `json:"owner_actor_id"`
+	CaptureSessionID  string             `json:"capture_session_id"`
+	SpeakerID         string             `json:"speaker_id"`
+	DisplayName       string             `json:"display_name"`
+	WikiContactID     pgtype.Text        `json:"wiki_contact_id"`
+	ContactDocumentID pgtype.Text        `json:"contact_document_id"`
+	IsSelf            bool               `json:"is_self"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingSummaryConfig struct {
+	TenantID                 string             `json:"tenant_id"`
+	OwnerActorID             string             `json:"owner_actor_id"`
+	CaptureSessionID         string             `json:"capture_session_id"`
+	TemplateID               string             `json:"template_id"`
+	LengthMode               string             `json:"length_mode"`
+	CalendarSeriesID         pgtype.Text        `json:"calendar_series_id"`
+	ManualRequestedAt        pgtype.Timestamptz `json:"manual_requested_at"`
+	LastSummaryMemoFused     bool               `json:"last_summary_memo_fused"`
+	ShareSafeSummaryMarkdown pgtype.Text        `json:"share_safe_summary_markdown"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingSummaryTemplate struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	OwnerActorID       string             `json:"owner_actor_id"`
+	Slug               string             `json:"slug"`
+	NameEn             string             `json:"name_en"`
+	NameZhCn           string             `json:"name_zh_cn"`
+	DescriptionEn      string             `json:"description_en"`
+	DescriptionZhCn    string             `json:"description_zh_cn"`
+	Sections           []byte             `json:"sections"`
+	PromptInstructions string             `json:"prompt_instructions"`
+	AllowedVariables   []byte             `json:"allowed_variables"`
+	DefaultLengthMode  string             `json:"default_length_mode"`
+	IsFavorite         bool               `json:"is_favorite"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingTranscriptRevision struct {
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CaptureSessionID string             `json:"capture_session_id"`
+	Segments         []byte             `json:"segments"`
+	HasEdits         bool               `json:"has_edits"`
+	Version          int32              `json:"version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingWorkspacePreference struct {
+	TenantID                    string             `json:"tenant_id"`
+	OwnerActorID                string             `json:"owner_actor_id"`
+	AutoSummarizeMeetings       bool               `json:"auto_summarize_meetings"`
+	DefaultTemplateID           string             `json:"default_template_id"`
+	DefaultLengthMode           string             `json:"default_length_mode"`
+	AutoFormatInstructions      string             `json:"auto_format_instructions"`
+	AutoFormatVariables         []byte             `json:"auto_format_variables"`
+	FavoriteTemplateIds         []byte             `json:"favorite_template_ids"`
+	SelfSpeakerDisplayName      pgtype.Text        `json:"self_speaker_display_name"`
+	SelfSpeakerDefaultSpeakerID pgtype.Text        `json:"self_speaker_default_speaker_id"`
+	SelfSpeakerWikiContactID    pgtype.Text        `json:"self_speaker_wiki_contact_id"`
+	UpdatedAt                   pgtype.Timestamptz `json:"updated_at"`
+}
+
 type MemoryIndexChunk struct {
 	ID            string             `json:"id"`
 	TenantID      string             `json:"tenant_id"`
@@ -2202,28 +2291,41 @@ type MemorySourceHiddenMeeting struct {
 }
 
 type MemorySourceMeetingSummaryInput struct {
-	AgentManagementID      pgtype.Text        `json:"agent_management_id"`
-	CaptureID              string             `json:"capture_id"`
-	TenantID               string             `json:"tenant_id"`
-	RoomID                 string             `json:"room_id"`
-	RoomName               string             `json:"room_name"`
-	DocumentID             string             `json:"document_id"`
-	VersionID              string             `json:"version_id"`
-	Sha256                 string             `json:"sha256"`
-	SizeBytes              int64              `json:"size_bytes"`
-	StartedAt              pgtype.Timestamptz `json:"started_at"`
-	ReadyAt                interface{}        `json:"ready_at"`
-	SourceDateAt           pgtype.Timestamptz `json:"source_date_at"`
-	DurationMs             int32              `json:"duration_ms"`
-	CreatorID              string             `json:"creator_id"`
-	CreatorName            string             `json:"creator_name"`
-	AgentIsMember          bool               `json:"agent_is_member"`
-	HumanIsMember          bool               `json:"human_is_member"`
-	RecordingStartOffsetMs int64              `json:"recording_start_offset_ms"`
-	PrivateQuestions       []byte             `json:"private_questions"`
-	PrivateChangedAt       pgtype.Timestamptz `json:"private_changed_at"`
-	Title                  string             `json:"title"`
-	OutputLanguage         pgtype.Text        `json:"output_language"`
+	AgentManagementID                 pgtype.Text        `json:"agent_management_id"`
+	CaptureID                         string             `json:"capture_id"`
+	TenantID                          string             `json:"tenant_id"`
+	RoomID                            string             `json:"room_id"`
+	RoomName                          string             `json:"room_name"`
+	DocumentID                        string             `json:"document_id"`
+	VersionID                         string             `json:"version_id"`
+	Sha256                            string             `json:"sha256"`
+	SizeBytes                         int64              `json:"size_bytes"`
+	StartedAt                         pgtype.Timestamptz `json:"started_at"`
+	ReadyAt                           interface{}        `json:"ready_at"`
+	SourceDateAt                      pgtype.Timestamptz `json:"source_date_at"`
+	DurationMs                        int32              `json:"duration_ms"`
+	CreatorID                         string             `json:"creator_id"`
+	CreatorName                       string             `json:"creator_name"`
+	AgentIsMember                     bool               `json:"agent_is_member"`
+	HumanIsMember                     bool               `json:"human_is_member"`
+	RecordingStartOffsetMs            int64              `json:"recording_start_offset_ms"`
+	PrivateQuestions                  []byte             `json:"private_questions"`
+	PrivateChangedAt                  pgtype.Timestamptz `json:"private_changed_at"`
+	Title                             string             `json:"title"`
+	OutputLanguage                    pgtype.Text        `json:"output_language"`
+	OwnerMemoMarkdown                 string             `json:"owner_memo_markdown"`
+	OwnerMemoUpdatedAt                pgtype.Timestamptz `json:"owner_memo_updated_at"`
+	SummaryTemplateID                 string             `json:"summary_template_id"`
+	SummaryLengthMode                 string             `json:"summary_length_mode"`
+	AutoFormatInstructions            string             `json:"auto_format_instructions"`
+	AutoFormatVariables               []byte             `json:"auto_format_variables"`
+	AutoSummarizeMeetings             bool               `json:"auto_summarize_meetings"`
+	ManualSummaryRequestedAt          pgtype.Timestamptz `json:"manual_summary_requested_at"`
+	TranscriptRevisionUpdatedAt       pgtype.Timestamptz `json:"transcript_revision_updated_at"`
+	SummaryTemplateNameEn             string             `json:"summary_template_name_en"`
+	SummaryTemplateSections           []byte             `json:"summary_template_sections"`
+	SummaryTemplatePromptInstructions string             `json:"summary_template_prompt_instructions"`
+	SummaryTemplateAllowedVariables   []byte             `json:"summary_template_allowed_variables"`
 }
 
 type MemorySourceMessageAttachment struct {

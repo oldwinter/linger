@@ -10958,6 +10958,45 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingShareFormat.
+const (
+	MeetingShareFormatJson     MeetingShareFormat = "json"
+	MeetingShareFormatMarkdown MeetingShareFormat = "markdown"
+)
+
+// Valid indicates whether the value is a known member of the MeetingShareFormat enum.
+func (e MeetingShareFormat) Valid() bool {
+	switch e {
+	case MeetingShareFormatJson:
+		return true
+	case MeetingShareFormatMarkdown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingSummaryLengthMode.
+const (
+	MeetingSummaryLengthModeConcise  MeetingSummaryLengthMode = "concise"
+	MeetingSummaryLengthModeDetailed MeetingSummaryLengthMode = "detailed"
+	MeetingSummaryLengthModeStandard MeetingSummaryLengthMode = "standard"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryLengthMode enum.
+func (e MeetingSummaryLengthMode) Valid() bool {
+	switch e {
+	case MeetingSummaryLengthModeConcise:
+		return true
+	case MeetingSummaryLengthModeDetailed:
+		return true
+	case MeetingSummaryLengthModeStandard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingSummaryStatus.
 const (
 	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
@@ -10973,6 +11012,33 @@ func (e MeetingSummaryStatus) Valid() bool {
 	case MeetingSummaryStatusReady:
 		return true
 	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingTranscriptEditOperation.
+const (
+	MeetingTranscriptEditOperationAssignSegmentSpeaker MeetingTranscriptEditOperation = "assign_segment_speaker"
+	MeetingTranscriptEditOperationEditText             MeetingTranscriptEditOperation = "edit_text"
+	MeetingTranscriptEditOperationMergeSegments        MeetingTranscriptEditOperation = "merge_segments"
+	MeetingTranscriptEditOperationResetToOriginal      MeetingTranscriptEditOperation = "reset_to_original"
+	MeetingTranscriptEditOperationSplitSegment         MeetingTranscriptEditOperation = "split_segment"
+)
+
+// Valid indicates whether the value is a known member of the MeetingTranscriptEditOperation enum.
+func (e MeetingTranscriptEditOperation) Valid() bool {
+	switch e {
+	case MeetingTranscriptEditOperationAssignSegmentSpeaker:
+		return true
+	case MeetingTranscriptEditOperationEditText:
+		return true
+	case MeetingTranscriptEditOperationMergeSegments:
+		return true
+	case MeetingTranscriptEditOperationResetToOriginal:
+		return true
+	case MeetingTranscriptEditOperationSplitSegment:
 		return true
 	default:
 		return false
@@ -22209,6 +22275,22 @@ type CreateLivePanelShareResponse struct {
 	Share          LivePanelShare                  `json:"share"`
 }
 
+// CreateMeetingSummaryTemplateRequest defines model for CreateMeetingSummaryTemplateRequest.
+type CreateMeetingSummaryTemplateRequest struct {
+	AllowedVariables *[]string `json:"allowed_variables,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode        `json:"default_length_mode,omitempty"`
+	DescriptionEn      *string                          `json:"description_en,omitempty"`
+	DescriptionZhCn    *string                          `json:"description_zh_cn,omitempty"`
+	IsFavorite         *bool                            `json:"is_favorite,omitempty"`
+	NameEn             string                           `json:"name_en"`
+	NameZhCn           *string                          `json:"name_zh_cn,omitempty"`
+	PromptInstructions *string                          `json:"prompt_instructions,omitempty"`
+	Sections           *[]MeetingSummaryTemplateSection `json:"sections,omitempty"`
+	Slug               string                           `json:"slug"`
+}
+
 // CreateMobileRelayNodeRequest defines model for CreateMobileRelayNodeRequest.
 type CreateMobileRelayNodeRequest struct {
 	Label *string `json:"label,omitempty"`
@@ -31277,6 +31359,12 @@ type MarkPersonalMomentsSeenResponse struct {
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
 
+// MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
+type MeetingAutoFormatPreference struct {
+	Instructions string   `json:"instructions"`
+	Variables    []string `json:"variables"`
+}
+
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
 	// CanRegenerate True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary.
@@ -31298,6 +31386,27 @@ type MeetingFiles struct {
 	TranscriptVersionId  string  `json:"transcript_version_id"`
 }
 
+// MeetingLocalizedText defines model for MeetingLocalizedText.
+type MeetingLocalizedText struct {
+	En   string `json:"en"`
+	ZhCn string `json:"zh_cn"`
+}
+
+// MeetingMemo defines model for MeetingMemo.
+type MeetingMemo struct {
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId Id `json:"capture_session_id"`
+
+	// MemoMarkdown Owner-private Markdown memo for this meeting, isolated from shared exports by default.
+	MemoMarkdown string `json:"memo_markdown"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+
+	// Version Monotonic optimistic-locking version (0 when no memo has been saved yet).
+	Version int `json:"version"`
+}
+
 // MeetingNotesSegment A recording's quick notes. TeamHub may post this segment before the recording and transcript when recovering speech. Clients read the Capture's quick_notes. Only TeamHub creates it.
 type MeetingNotesSegment struct {
 	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -31308,14 +31417,218 @@ type MeetingNotesSegment struct {
 	Type    string `json:"type"`
 }
 
+// MeetingOriginalTranscriptSegment defines model for MeetingOriginalTranscriptSegment.
+type MeetingOriginalTranscriptSegment struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	Id            string  `json:"id"`
+	SpeakerId     *string `json:"speaker_id,omitempty"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          string  `json:"text"`
+}
+
+// MeetingSelfSpeakerProfile defines model for MeetingSelfSpeakerProfile.
+type MeetingSelfSpeakerProfile struct {
+	DefaultSpeakerId *string `json:"default_speaker_id,omitempty"`
+	DisplayName      *string `json:"display_name,omitempty"`
+	WikiContactId    *string `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingSeriesTemplateDefault defines model for MeetingSeriesTemplateDefault.
+type MeetingSeriesTemplateDefault struct {
+	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode MeetingSummaryLengthMode `json:"length_mode"`
+	TemplateId string                   `json:"template_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// MeetingShareFormat defines model for MeetingShareFormat.
+type MeetingShareFormat string
+
+// MeetingShareRequest defines model for MeetingShareRequest.
+type MeetingShareRequest struct {
+	Format *MeetingShareFormat `json:"format,omitempty"`
+
+	// IncludeMemo Must be explicitly true to include owner memo_markdown; defaults to false (zero memo leakage).
+	IncludeMemo *bool `json:"include_memo,omitempty"`
+
+	// SummaryMarkdown Optional AI summary Markdown when supplied directly; otherwise TeamHub loads the meeting summary.
+	SummaryMarkdown *string `json:"summary_markdown,omitempty"`
+
+	// TargetRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetRoomId *Id     `json:"target_room_id,omitempty"`
+	Title        *string `json:"title,omitempty"`
+}
+
+// MeetingShareResult defines model for MeetingShareResult.
+type MeetingShareResult struct {
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId Id `json:"capture_session_id"`
+
+	// ExportedJson Structured JSON export payload populated when format is json.
+	ExportedJson     *map[string]interface{} `json:"exported_json,omitempty"`
+	ExportedMarkdown string                  `json:"exported_markdown"`
+	Format           MeetingShareFormat      `json:"format"`
+
+	// MemoExcludedFromSummary True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share.
+	MemoExcludedFromSummary *bool `json:"memo_excluded_from_summary,omitempty"`
+	MemoIncluded            bool  `json:"memo_included"`
+
+	// SharedMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SharedMessageId *Id    `json:"shared_message_id,omitempty"`
+	SummaryMarkdown string `json:"summary_markdown"`
+	Title           string `json:"title"`
+}
+
+// MeetingSpeakerBinding defines model for MeetingSpeakerBinding.
+type MeetingSpeakerBinding struct {
+	ContactDocumentId *string `json:"contact_document_id,omitempty"`
+	DisplayName       string  `json:"display_name"`
+	FallbackLabel     string  `json:"fallback_label"`
+	IsSelf            bool    `json:"is_self"`
+	SegmentCount      int     `json:"segment_count"`
+	SpeakerId         string  `json:"speaker_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt     *Timestamp `json:"updated_at,omitempty"`
+	WikiContactId *string    `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingSummaryLengthMode Output detail density for generated meeting summaries and quick notes.
+type MeetingSummaryLengthMode string
+
+// MeetingSummaryRegenerateOptionsRequest defines model for MeetingSummaryRegenerateOptionsRequest.
+type MeetingSummaryRegenerateOptionsRequest struct {
+	CalendarSeriesId *string `json:"calendar_series_id,omitempty"`
+	Force            *bool   `json:"force,omitempty"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	TemplateId *string                   `json:"template_id,omitempty"`
+}
+
 // MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
 type MeetingSummaryRegenerateResult struct {
-	CaptureId     string               `json:"capture_id"`
-	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	CaptureId string `json:"capture_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode    *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	MemoFused     *bool                     `json:"memo_fused,omitempty"`
+	SummaryStatus MeetingSummaryStatus      `json:"summary_status"`
+	TemplateId    *string                   `json:"template_id,omitempty"`
 }
 
 // MeetingSummaryStatus defines model for MeetingSummaryStatus.
 type MeetingSummaryStatus string
+
+// MeetingSummaryTemplate defines model for MeetingSummaryTemplate.
+type MeetingSummaryTemplate struct {
+	AllowedVariables []string `json:"allowed_variables"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt *Timestamp `json:"created_at,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  MeetingSummaryLengthMode        `json:"default_length_mode"`
+	Description        MeetingLocalizedText            `json:"description"`
+	Id                 string                          `json:"id"`
+	IsBuiltin          bool                            `json:"is_builtin"`
+	IsFavorite         bool                            `json:"is_favorite"`
+	Name               MeetingLocalizedText            `json:"name"`
+	PromptInstructions string                          `json:"prompt_instructions"`
+	Sections           []MeetingSummaryTemplateSection `json:"sections"`
+	Slug               string                          `json:"slug"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// MeetingSummaryTemplateListResponse defines model for MeetingSummaryTemplateListResponse.
+type MeetingSummaryTemplateListResponse struct {
+	AllowedTemplateVariables []string                       `json:"allowed_template_variables"`
+	Items                    []MeetingSummaryTemplate       `json:"items"`
+	SeriesDefaults           []MeetingSeriesTemplateDefault `json:"series_defaults"`
+}
+
+// MeetingSummaryTemplateSection defines model for MeetingSummaryTemplateSection.
+type MeetingSummaryTemplateSection struct {
+	Guidance    *string `json:"guidance,omitempty"`
+	HeadingEn   string  `json:"heading_en"`
+	HeadingZhCn *string `json:"heading_zh_cn,omitempty"`
+	Key         string  `json:"key"`
+}
+
+// MeetingTranscriptEditOperation defines model for MeetingTranscriptEditOperation.
+type MeetingTranscriptEditOperation string
+
+// MeetingTranscriptEditRequest defines model for MeetingTranscriptEditRequest.
+type MeetingTranscriptEditRequest struct {
+	ExpectedVersion int                            `json:"expected_version"`
+	FirstSpeakerId  *string                        `json:"first_speaker_id,omitempty"`
+	FirstText       *string                        `json:"first_text,omitempty"`
+	Operation       MeetingTranscriptEditOperation `json:"operation"`
+	SecondSpeakerId *string                        `json:"second_speaker_id,omitempty"`
+	SecondText      *string                        `json:"second_text,omitempty"`
+	SegmentId       *string                        `json:"segment_id,omitempty"`
+	SegmentIds      *[]string                      `json:"segment_ids,omitempty"`
+	SpeakerId       *string                        `json:"speaker_id,omitempty"`
+	SplitOffsetMs   *int64                         `json:"split_offset_ms,omitempty"`
+	Text            *string                        `json:"text,omitempty"`
+}
+
+// MeetingTranscriptSegment defines model for MeetingTranscriptSegment.
+type MeetingTranscriptSegment struct {
+	ContactDocumentId *string   `json:"contact_document_id,omitempty"`
+	Edited            bool      `json:"edited"`
+	EndOffsetMs       int64     `json:"end_offset_ms"`
+	Id                string    `json:"id"`
+	MergedFromIds     *[]string `json:"merged_from_ids,omitempty"`
+	SourceSegmentIds  []string  `json:"source_segment_ids"`
+	SpeakerId         *string   `json:"speaker_id,omitempty"`
+	SpeakerIsSelf     bool      `json:"speaker_is_self"`
+	SpeakerName       *string   `json:"speaker_name,omitempty"`
+	SplitFromId       *string   `json:"split_from_id,omitempty"`
+	StartOffsetMs     int64     `json:"start_offset_ms"`
+	Text              string    `json:"text"`
+	WikiContactId     *string   `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingTranscriptWorkspace defines model for MeetingTranscriptWorkspace.
+type MeetingTranscriptWorkspace struct {
+	BaseOffsetMs int64 `json:"base_offset_ms"`
+
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId   Id                                 `json:"capture_session_id"`
+	HasEdits           bool                               `json:"has_edits"`
+	OriginalMarkdown   string                             `json:"original_markdown"`
+	OriginalSegments   []MeetingOriginalTranscriptSegment `json:"original_segments"`
+	RenderedMarkdown   string                             `json:"rendered_markdown"`
+	RevisionVersion    int                                `json:"revision_version"`
+	Segments           []MeetingTranscriptSegment         `json:"segments"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile         `json:"self_speaker_profile,omitempty"`
+	Speakers           []MeetingSpeakerBinding            `json:"speakers"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// MeetingWorkspacePreferences defines model for MeetingWorkspacePreferences.
+type MeetingWorkspacePreferences struct {
+	AllowedTemplateVariables []string                    `json:"allowed_template_variables"`
+	AutoFormatPreference     MeetingAutoFormatPreference `json:"auto_format_preference"`
+	AutoSummarizeMeetings    bool                        `json:"auto_summarize_meetings"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  MeetingSummaryLengthMode   `json:"default_length_mode"`
+	DefaultTemplateId  string                     `json:"default_template_id"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
 
 // MemberAddedNotice The Message author added this Human or Agent to the Room.
 type MemberAddedNotice struct {
@@ -34114,6 +34427,13 @@ type PublishTeamBotRequest struct {
 	VisibilityScope        TeamBotVisibilityScope `json:"visibility_scope"`
 }
 
+// PutMeetingSeriesTemplateDefaultRequest defines model for PutMeetingSeriesTemplateDefaultRequest.
+type PutMeetingSeriesTemplateDefaultRequest struct {
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	TemplateId string                    `json:"template_id"`
+}
+
 // PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
 type PutWikiGardenPublishApprovalsRequest struct {
 	Updates []WikiGardenPublishApprovalUpdate `json:"updates"`
@@ -36174,6 +36494,11 @@ type SetExternalConnectionDefaultWritePolicyRequest struct {
 
 	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
 	DefaultWritePolicy ExternalConnectionWritePolicy `json:"default_write_policy"`
+}
+
+// SetMeetingSummaryTemplateFavoriteRequest defines model for SetMeetingSummaryTemplateFavoriteRequest.
+type SetMeetingSummaryTemplateFavoriteRequest struct {
+	IsFavorite bool `json:"is_favorite"`
 }
 
 // SetWebSearchDefaultRequest defines model for SetWebSearchDefaultRequest.
@@ -38502,6 +38827,42 @@ type UpdateLocalHealthPolicyResponse struct {
 	Policy LocalHealthPolicy `json:"policy"`
 }
 
+// UpdateMeetingMemoRequest defines model for UpdateMeetingMemoRequest.
+type UpdateMeetingMemoRequest struct {
+	// ExpectedUpdatedAt Optional RFC 3339 timestamp secondary CAS check.
+	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
+
+	// ExpectedVersion Expected current version for optimistic locking; mismatches return HTTP 409.
+	ExpectedVersion int    `json:"expected_version"`
+	MemoMarkdown    string `json:"memo_markdown"`
+}
+
+// UpdateMeetingSummaryTemplateRequest defines model for UpdateMeetingSummaryTemplateRequest.
+type UpdateMeetingSummaryTemplateRequest struct {
+	AllowedVariables *[]string `json:"allowed_variables,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode        `json:"default_length_mode,omitempty"`
+	DescriptionEn      *string                          `json:"description_en,omitempty"`
+	DescriptionZhCn    *string                          `json:"description_zh_cn,omitempty"`
+	IsFavorite         *bool                            `json:"is_favorite,omitempty"`
+	NameEn             *string                          `json:"name_en,omitempty"`
+	NameZhCn           *string                          `json:"name_zh_cn,omitempty"`
+	PromptInstructions *string                          `json:"prompt_instructions,omitempty"`
+	Sections           *[]MeetingSummaryTemplateSection `json:"sections,omitempty"`
+}
+
+// UpdateMeetingWorkspacePreferencesRequest defines model for UpdateMeetingWorkspacePreferencesRequest.
+type UpdateMeetingWorkspacePreferencesRequest struct {
+	AutoFormatPreference  *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
+	AutoSummarizeMeetings *bool                        `json:"auto_summarize_meetings,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode  `json:"default_length_mode,omitempty"`
+	DefaultTemplateId  *string                    `json:"default_template_id,omitempty"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+}
+
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
@@ -38691,6 +39052,23 @@ type UpsertEnterpriseInferenceQuotaRequest struct {
 	MonthlyTokenLimit     *int64                        `json:"monthly_token_limit,omitempty"`
 	ScopeId               string                        `json:"scope_id"`
 	ScopeType             EnterpriseInferenceQuotaScope `json:"scope_type"`
+}
+
+// UpsertMeetingSpeakerRequest defines model for UpsertMeetingSpeakerRequest.
+type UpsertMeetingSpeakerRequest struct {
+	ContactDocumentId *string `json:"contact_document_id,omitempty"`
+	DisplayName       string  `json:"display_name"`
+	IsSelf            *bool   `json:"is_self,omitempty"`
+
+	// SaveAsSelfProfile When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
+	SaveAsSelfProfile *bool   `json:"save_as_self_profile,omitempty"`
+	WikiContactId     *string `json:"wiki_contact_id,omitempty"`
+}
+
+// UpsertMeetingSpeakerResponse defines model for UpsertMeetingSpeakerResponse.
+type UpsertMeetingSpeakerResponse struct {
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+	Speaker            MeetingSpeakerBinding      `json:"speaker"`
 }
 
 // UpsertTeamBotPrivateConnectorRequest defines model for UpsertTeamBotPrivateConnectorRequest.
@@ -43032,6 +43410,36 @@ type MoveLibraryDocumentsJSONRequestBody = LibraryDocumentMoveRequest
 
 // TrashLibraryDocumentsJSONRequestBody defines body for TrashLibraryDocuments for application/json ContentType.
 type TrashLibraryDocumentsJSONRequestBody = LibraryDocumentSelection
+
+// UpdateMeetingWorkspacePreferencesJSONRequestBody defines body for UpdateMeetingWorkspacePreferences for application/json ContentType.
+type UpdateMeetingWorkspacePreferencesJSONRequestBody = UpdateMeetingWorkspacePreferencesRequest
+
+// PutMeetingSeriesTemplateDefaultJSONRequestBody defines body for PutMeetingSeriesTemplateDefault for application/json ContentType.
+type PutMeetingSeriesTemplateDefaultJSONRequestBody = PutMeetingSeriesTemplateDefaultRequest
+
+// CreateMeetingSummaryTemplateJSONRequestBody defines body for CreateMeetingSummaryTemplate for application/json ContentType.
+type CreateMeetingSummaryTemplateJSONRequestBody = CreateMeetingSummaryTemplateRequest
+
+// UpdateMeetingSummaryTemplateJSONRequestBody defines body for UpdateMeetingSummaryTemplate for application/json ContentType.
+type UpdateMeetingSummaryTemplateJSONRequestBody = UpdateMeetingSummaryTemplateRequest
+
+// SetMeetingSummaryTemplateFavoriteJSONRequestBody defines body for SetMeetingSummaryTemplateFavorite for application/json ContentType.
+type SetMeetingSummaryTemplateFavoriteJSONRequestBody = SetMeetingSummaryTemplateFavoriteRequest
+
+// PutMeetingMemoJSONRequestBody defines body for PutMeetingMemo for application/json ContentType.
+type PutMeetingMemoJSONRequestBody = UpdateMeetingMemoRequest
+
+// ShareMeetingSummaryJSONRequestBody defines body for ShareMeetingSummary for application/json ContentType.
+type ShareMeetingSummaryJSONRequestBody = MeetingShareRequest
+
+// UpsertMeetingSpeakerJSONRequestBody defines body for UpsertMeetingSpeaker for application/json ContentType.
+type UpsertMeetingSpeakerJSONRequestBody = UpsertMeetingSpeakerRequest
+
+// RegenerateMeetingSummaryJSONRequestBody defines body for RegenerateMeetingSummary for application/json ContentType.
+type RegenerateMeetingSummaryJSONRequestBody = MeetingSummaryRegenerateOptionsRequest
+
+// ApplyMeetingTranscriptEditJSONRequestBody defines body for ApplyMeetingTranscriptEdit for application/json ContentType.
+type ApplyMeetingTranscriptEditJSONRequestBody = MeetingTranscriptEditRequest
 
 // PutTodayPocketNoteJSONRequestBody defines body for PutTodayPocketNote for application/json ContentType.
 type PutTodayPocketNoteJSONRequestBody = PocketNoteUpdateRequest

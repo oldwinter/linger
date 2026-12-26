@@ -316,6 +316,14 @@ func (c *Client) GetRelatedPersonalWikiPages(
 	return *response.JSON200, nil
 }
 
+// MeetingSummaryRegenerateOptions carries optional Wave 1 template, length mode,
+// and force-regeneration controls for personal meeting summaries.
+type MeetingSummaryRegenerateOptions struct {
+	TemplateID string
+	LengthMode string
+	Force      bool
+}
+
 // RegenerateMeetingSummary asks Memory to queue a fresh summary run for one
 // meeting capture belonging to the authorized Human owner.
 func (c *Client) RegenerateMeetingSummary(
@@ -324,16 +332,36 @@ func (c *Client) RegenerateMeetingSummary(
 	ownerActorID string,
 	captureSessionID string,
 ) (MeetingSummaryRegenerateResult, error) {
+	return c.RegenerateMeetingSummaryWithOptions(ctx, tenantID, ownerActorID, captureSessionID, MeetingSummaryRegenerateOptions{})
+}
+
+// RegenerateMeetingSummaryWithOptions asks Memory to queue a fresh summary run
+// with optional template_id, length_mode, and force controls.
+func (c *Client) RegenerateMeetingSummaryWithOptions(
+	ctx context.Context,
+	tenantID string,
+	ownerActorID string,
+	captureSessionID string,
+	opts MeetingSummaryRegenerateOptions,
+) (MeetingSummaryRegenerateResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, proxyTimeout)
 	defer cancel()
-	response, err := c.api.RegenerateMeetingSummaryWithResponse(
-		ctx,
-		captureSessionID,
-		nodeservicesinternal.MeetingSummaryRegenerateRequest{
-			TenantId:     tenantID,
-			OwnerActorId: ownerActorID,
-		},
-	)
+	body := nodeservicesinternal.MeetingSummaryRegenerateRequest{
+		TenantId:     tenantID,
+		OwnerActorId: ownerActorID,
+	}
+	if tpl := strings.TrimSpace(opts.TemplateID); tpl != "" {
+		body.TemplateId = &tpl
+	}
+	if mode := strings.TrimSpace(opts.LengthMode); mode != "" {
+		m := nodeservicesinternal.MeetingSummaryLengthMode(mode)
+		body.LengthMode = &m
+	}
+	if opts.Force {
+		f := true
+		body.Force = &f
+	}
+	response, err := c.api.RegenerateMeetingSummaryWithResponse(ctx, captureSessionID, body)
 	if err != nil {
 		return MeetingSummaryRegenerateResult{}, fmt.Errorf("regenerate meeting summary: %w", err)
 	}

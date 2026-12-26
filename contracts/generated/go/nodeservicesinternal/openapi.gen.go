@@ -2342,6 +2342,27 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryLengthMode.
+const (
+	MeetingSummaryLengthModeConcise  MeetingSummaryLengthMode = "concise"
+	MeetingSummaryLengthModeDetailed MeetingSummaryLengthMode = "detailed"
+	MeetingSummaryLengthModeStandard MeetingSummaryLengthMode = "standard"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryLengthMode enum.
+func (e MeetingSummaryLengthMode) Valid() bool {
+	switch e {
+	case MeetingSummaryLengthModeConcise:
+		return true
+	case MeetingSummaryLengthModeDetailed:
+		return true
+	case MeetingSummaryLengthModeStandard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingSummaryStatus.
 const (
 	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
@@ -5012,16 +5033,29 @@ type MeetingFiles struct {
 	TranscriptVersionId  string  `json:"transcript_version_id"`
 }
 
+// MeetingSummaryLengthMode Output detail density for generated meeting summaries and quick notes.
+type MeetingSummaryLengthMode string
+
 // MeetingSummaryRegenerateRequest defines model for MeetingSummaryRegenerateRequest.
 type MeetingSummaryRegenerateRequest struct {
-	OwnerActorId AgentId `json:"owner_actor_id"`
-	TenantId     AgentId `json:"tenant_id"`
+	Force *bool `json:"force,omitempty"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode   *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	OwnerActorId AgentId                   `json:"owner_actor_id"`
+	TemplateId   *string                   `json:"template_id,omitempty"`
+	TenantId     AgentId                   `json:"tenant_id"`
 }
 
 // MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
 type MeetingSummaryRegenerateResult struct {
-	CaptureId     string               `json:"capture_id"`
-	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	CaptureId string `json:"capture_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode    *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	MemoFused     *bool                     `json:"memo_fused,omitempty"`
+	SummaryStatus MeetingSummaryStatus      `json:"summary_status"`
+	TemplateId    *string                   `json:"template_id,omitempty"`
 }
 
 // MeetingSummaryStatus defines model for MeetingSummaryStatus.

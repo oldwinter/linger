@@ -25,6 +25,7 @@ import { logicalMemoryPath, memoryFilePath } from "./paths.js";
 import { weeklyLlmOutputPath, writeWeeklyPrompt } from "./prompt.js";
 import {
   collectRecordingSession,
+  getTransientOwnerMemo,
   loadRecordingCandidates,
   recordingSourceVersion,
 } from "./recording-collector.js";
@@ -250,6 +251,7 @@ export async function stageSessionRawForWiki(
               ])
             ).pages[0]?.content
           : undefined);
+      const transientOwnerMemo = getTransientOwnerMemo(collection);
       const markdown = await generateMeetingSummary({
         generator: { tenantId, agentActorId },
         representedHumanActorId,
@@ -263,6 +265,42 @@ export async function stageSessionRawForWiki(
         transcriptDocumentId: recording.documentId,
         transcriptDocumentVersionId: recording.documentVersionId,
         outputLanguage: recording.outputLanguage,
+        ...(recording.durationLabel
+          ? { durationLabel: recording.durationLabel }
+          : {}),
+        ...(transientOwnerMemo
+          ? { ownerMemoMarkdown: transientOwnerMemo }
+          : {}),
+        ...(recording.summaryTemplateId
+          ? { summaryTemplateId: recording.summaryTemplateId }
+          : {}),
+        ...(recording.summaryTemplateName
+          ? { summaryTemplateName: recording.summaryTemplateName }
+          : {}),
+        ...(recording.summaryTemplateSections
+          ? { summaryTemplateSections: recording.summaryTemplateSections }
+          : {}),
+        ...(recording.summaryTemplatePromptInstructions
+          ? {
+              summaryTemplatePromptInstructions:
+                recording.summaryTemplatePromptInstructions,
+            }
+          : {}),
+        ...(recording.summaryTemplateAllowedVariables
+          ? {
+              summaryTemplateAllowedVariables:
+                recording.summaryTemplateAllowedVariables,
+            }
+          : {}),
+        ...(recording.summaryLengthMode
+          ? { summaryLengthMode: recording.summaryLengthMode }
+          : {}),
+        ...(recording.autoFormatInstructions
+          ? { autoFormatInstructions: recording.autoFormatInstructions }
+          : {}),
+        ...(recording.autoFormatVariables
+          ? { autoFormatVariables: recording.autoFormatVariables }
+          : {}),
       });
       summary = { markdown, rawSha256 };
     }

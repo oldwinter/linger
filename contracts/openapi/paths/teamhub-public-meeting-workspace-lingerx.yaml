@@ -1,0 +1,480 @@
+meetingMemo:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: captureSessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingMemo
+    summary: Read the authenticated Human's private memo for one meeting capture.
+    description: Returns the caller's private memo_markdown and optimistic-locking version. Returns 404 when the capture does not exist or the caller has no access.
+    responses:
+      "200":
+        description: Owner-private meeting memo.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingMemo"
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  put:
+    tags: [Personal Wiki]
+    operationId: putMeetingMemo
+    summary: Save or autosave the authenticated Human's private memo with optimistic locking.
+    description: Persists memo_markdown using expected_version CAS; stale writes return HTTP 409 MEETING_MEMO_CONFLICT.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/UpdateMeetingMemoRequest"
+    responses:
+      "200":
+        description: Saved private meeting memo with incremented version.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingMemo"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingShare:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: captureSessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: shareMeetingSummary
+    summary: Export or publish a meeting summary to a Room with hard private-memo isolation.
+    description: By default (include_memo omitted or false), outputs ONLY the AI summary and never leaks memo_markdown. Only appends memo_markdown when include_memo is explicitly true.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingShareRequest"
+    responses:
+      "200":
+        description: Formatted meeting share payload and optional published Room message ID.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingShareResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingTranscript:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: captureSessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingTranscript
+    summary: Read effective revised transcript, immutable original ASR segments, and resolved speaker bindings.
+    responses:
+      "200":
+        description: Meeting transcript workspace state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptWorkspace"
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingTranscriptEdits:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: captureSessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: applyMeetingTranscriptEdit
+    summary: Apply an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset on a meeting transcript.
+    description: Preserves immutable original ASR segments while storing owner-scoped transcript revisions with CAS version checking.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptEditRequest"
+    responses:
+      "200":
+        description: Updated meeting transcript workspace state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptWorkspace"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingSpeaker:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: captureSessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: speakerId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+  put:
+    tags: [Personal Wiki]
+    operationId: upsertMeetingSpeaker
+    summary: Rename a speaker across the meeting, optionally link a Personal Wiki contact, or mark "This is me".
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/UpsertMeetingSpeakerRequest"
+    responses:
+      "200":
+        description: Saved speaker binding and optional updated self speaker profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/UpsertMeetingSpeakerResponse"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  delete:
+    tags: [Personal Wiki]
+    operationId: deleteMeetingSpeaker
+    summary: Remove a custom speaker binding for one meeting so it reverts to its fallback speaker label.
+    responses:
+      "204":
+        description: Speaker binding deleted.
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingWorkspacePreferences:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingWorkspacePreferences
+    summary: Read the authenticated Human's meeting workspace preferences.
+    responses:
+      "200":
+        description: Current meeting workspace preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingWorkspacePreferences"
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  put:
+    tags: [Personal Wiki]
+    operationId: updateMeetingWorkspacePreferences
+    summary: Update auto_summarize_meetings, default template/length, custom Auto format, or self speaker profile.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/UpdateMeetingWorkspacePreferencesRequest"
+    responses:
+      "200":
+        description: Updated meeting workspace preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingWorkspacePreferences"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSummaryTemplates:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Wiki]
+    operationId: listMeetingSummaryTemplates
+    summary: List the 6 bilingual built-in summary templates, user custom templates, and recurring series defaults.
+    responses:
+      "200":
+        description: Meeting summary templates and recurring series defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplateListResponse"
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  post:
+    tags: [Personal Wiki]
+    operationId: createMeetingSummaryTemplate
+    summary: Create a user-owned custom meeting summary template with strict variable allowlist validation.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/CreateMeetingSummaryTemplateRequest"
+    responses:
+      "201":
+        description: Created custom summary template.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplate"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingSummaryTemplate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: templateId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  patch:
+    tags: [Personal Wiki]
+    operationId: updateMeetingSummaryTemplate
+    summary: Update a user-owned custom summary template (built-in templates are immutable and return 403).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/UpdateMeetingSummaryTemplateRequest"
+    responses:
+      "200":
+        description: Updated custom summary template.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplate"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  delete:
+    tags: [Personal Wiki]
+    operationId: deleteMeetingSummaryTemplate
+    summary: Delete a user-owned custom summary template (built-in templates are immutable and return 403).
+    responses:
+      "204":
+        description: Custom summary template deleted.
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSummaryTemplateFavorite:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: templateId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  put:
+    tags: [Personal Wiki]
+    operationId: setMeetingSummaryTemplateFavorite
+    summary: Pin or unpin any built-in or custom meeting summary template as a favorite.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/SetMeetingSummaryTemplateFavoriteRequest"
+    responses:
+      "200":
+        description: Updated template with new favorite state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplate"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSeriesTemplateDefault:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: calendarSeriesId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+  put:
+    tags: [Personal Wiki]
+    operationId: putMeetingSeriesTemplateDefault
+    summary: Set the default summary template and length mode for a recurring calendar series.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/PutMeetingSeriesTemplateDefaultRequest"
+    responses:
+      "200":
+        description: Saved recurring series template default.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesTemplateDefault"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+  delete:
+    tags: [Personal Wiki]
+    operationId: deleteMeetingSeriesTemplateDefault
+    summary: Remove the default summary template override for a recurring calendar series.
+    responses:
+      "204":
+        description: Recurring series default deleted.
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }

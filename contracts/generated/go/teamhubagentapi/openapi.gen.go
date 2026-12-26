@@ -4853,6 +4853,27 @@ func (e LookAroundSuggestionStatus) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryLengthMode.
+const (
+	MeetingSummaryLengthModeConcise  MeetingSummaryLengthMode = "concise"
+	MeetingSummaryLengthModeDetailed MeetingSummaryLengthMode = "detailed"
+	MeetingSummaryLengthModeStandard MeetingSummaryLengthMode = "standard"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryLengthMode enum.
+func (e MeetingSummaryLengthMode) Valid() bool {
+	switch e {
+	case MeetingSummaryLengthModeConcise:
+		return true
+	case MeetingSummaryLengthModeDetailed:
+		return true
+	case MeetingSummaryLengthModeStandard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingSummaryStatus.
 const (
 	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
@@ -13431,10 +13452,18 @@ type MeetingNotesSegment struct {
 	Type    string `json:"type"`
 }
 
+// MeetingSummaryLengthMode Output detail density for generated meeting summaries and quick notes.
+type MeetingSummaryLengthMode string
+
 // MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
 type MeetingSummaryRegenerateResult struct {
-	CaptureId     string               `json:"capture_id"`
-	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	CaptureId string `json:"capture_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode    *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	MemoFused     *bool                     `json:"memo_fused,omitempty"`
+	SummaryStatus MeetingSummaryStatus      `json:"summary_status"`
+	TemplateId    *string                   `json:"template_id,omitempty"`
 }
 
 // MeetingSummaryStatus defines model for MeetingSummaryStatus.

@@ -349,8 +349,10 @@ func (s *Service) commitCaptureCompletion(
 		if peerErr != nil || !peer.Active || (audio != nil && audio.CreatedBy.Kind == "agent" && audio.CreatedBy.ID != peer.ID) || (version.CreatedBy.Kind == "agent" && version.CreatedBy.ID != peer.ID) {
 			return idempotency.Result{}, errors.Join(errCaptureCompletionAgentUnavailable, peerErr)
 		}
-		// A recovery may already have posted the quick notes card.
-		withNotes := s.quickNotes != nil && !lockedSession.QuickNotesState.Valid
+		// A recovery may already have posted the quick notes card, or the owner
+		// may have disabled auto_summarize_meetings in workspace preferences.
+		autoSummarize := s.shouldAutoSummarize(ctx, session.TenantID, session.CreatedByActorID)
+		withNotes := s.quickNotes != nil && !lockedSession.QuickNotesState.Valid && autoSummarize
 		content, normalizeErr := messagecreation.Normalize(captureCompletionSegments(session.ID, audio, version, withNotes))
 		if normalizeErr != nil {
 			return idempotency.Result{}, normalizeErr

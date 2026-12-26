@@ -23,6 +23,8 @@ export interface MeetingSummaryActivityRow {
   private_changed_at: Date | null;
   triggers_activated_at: Date | null;
   triggers_scanned_at: Date | null;
+  auto_summarize_meetings?: boolean | null;
+  manual_summary_requested_at?: Date | null;
 }
 
 /** Reads trigger and discovery state for meetings that do not yet have a summary. */
@@ -54,7 +56,9 @@ export async function queryMeetingSummaryActivity(
       rec.ready_at,
       rec.private_changed_at,
       cur.triggers_activated_at,
-      cur.triggers_scanned_at
+      cur.triggers_scanned_at,
+      COALESCE(inp.auto_summarize_meetings, true) AS auto_summarize_meetings,
+      inp.manual_summary_requested_at
     FROM requested req
     LEFT JOIN memory_index.session_trigger_targets trig
       ON trig.target_key = req.target_key

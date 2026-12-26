@@ -93,6 +93,9 @@ export interface MemoryServerOptions {
     tenantId: string;
     ownerActorId: string;
     captureId: string;
+    templateId?: string;
+    lengthMode?: "concise" | "standard" | "detailed";
+    force?: boolean;
   }) => Promise<
     NodeServicesInternal["schemas"]["MeetingSummaryRegenerateResult"]
   >;
@@ -222,6 +225,9 @@ export function createMemoryApp(options: MemoryServerOptions): Hono {
             tenantId: input.tenant_id,
             ownerActorId: input.owner_actor_id,
             captureId,
+            ...(input.template_id ? { templateId: input.template_id } : {}),
+            ...(input.length_mode ? { lengthMode: input.length_mode } : {}),
+            ...(input.force !== undefined ? { force: input.force } : {}),
           }),
         );
       } catch (error) {
@@ -875,11 +881,38 @@ function parseMeetingSummaryRegenerateRequest(
     throw new TypeError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "tenant_id",
+    "owner_actor_id",
+    "template_id",
+    "length_mode",
+    "force",
+  ]);
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) {
+      throw new TypeError("Request body is invalid");
+    }
+  }
+  if (!isId(input.owner_actor_id) || !isId(input.tenant_id)) {
+    throw new TypeError("Request body is invalid");
+  }
   if (
-    Object.keys(input).sort().join("\0") !== "owner_actor_id\0tenant_id" ||
-    !isId(input.owner_actor_id) ||
-    !isId(input.tenant_id)
+    input.template_id !== undefined &&
+    (typeof input.template_id !== "string" ||
+      input.template_id.trim().length === 0 ||
+      input.template_id.length > 128)
   ) {
+    throw new TypeError("Request body is invalid");
+  }
+  if (
+    input.length_mode !== undefined &&
+    input.length_mode !== "concise" &&
+    input.length_mode !== "standard" &&
+    input.length_mode !== "detailed"
+  ) {
+    throw new TypeError("Request body is invalid");
+  }
+  if (input.force !== undefined && typeof input.force !== "boolean") {
     throw new TypeError("Request body is invalid");
   }
   return input as unknown as MeetingSummaryRegenerateRequest;
