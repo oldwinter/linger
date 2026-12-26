@@ -1080,13 +1080,15 @@ function RoomShellContent({
   useEffect(() => {
     if (inert) return;
     function onKeyDown(event: KeyboardEvent) {
+      const tower =
+        event.shiftKey && event.key.toLowerCase() === "o" && !event.repeat;
       if (
+        event.defaultPrevented ||
         !(event.metaKey || event.ctrlKey) ||
         event.altKey ||
-        event.shiftKey ||
         event.isComposing ||
         event.keyCode === 229 ||
-        event.key !== ","
+        (!tower && (event.shiftKey || event.key !== ","))
       ) {
         return;
       }
@@ -1104,11 +1106,26 @@ function RoomShellContent({
       closeGlobalSearch();
       setCreateRoomOpen(false);
       setMobileNavigationOpen(false);
-      void navigate(`/t/${tenantId}/settings/general`);
+      const studio = `/t/${tenantId}/studio`;
+      void navigate(
+        tower
+          ? location.pathname === studio && location.hash === "#tower"
+            ? studio
+            : studio + "#tower"
+          : `/t/${tenantId}/settings/general`,
+      );
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closeGlobalSearch, inert, navigate, onShortcutsSettings, tenantId]);
+  }, [
+    closeGlobalSearch,
+    inert,
+    location.hash,
+    location.pathname,
+    navigate,
+    onShortcutsSettings,
+    tenantId,
+  ]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);

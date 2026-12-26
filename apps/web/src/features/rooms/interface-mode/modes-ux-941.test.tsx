@@ -85,7 +85,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
 
-  it("keeps Everyday mode on non-chat routes, shows restrained EngineeringRouteBanner on Studio/Apps, and hot-switches cleanly from Settings > General", async () => {
+  it("keeps Everyday mode on non-chat routes, shows EngineeringRouteBanner only on Apps, and hot-switches cleanly from Settings > General", async () => {
     const runtime = createTestTeamHubRuntime();
     const accountId = runtime.seed.identity.account.id;
     window.localStorage.setItem(
@@ -109,6 +109,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
               element: <div data-testid="studio-page-body">Live studio</div>,
               path: "studio",
             },
+            { element: <div>Connectors</div>, path: "apps" },
             {
               children: [
                 {
@@ -164,12 +165,16 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 2. Direct deep link to Engineering-only Studio route shows the gentle
+    // 2. Studio stays in Everyday. Connectors shows the gentle
     // single-line banner and hot-switches in place when clicked.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/studio");
     });
     expect(await screen.findByTestId("studio-page-body")).toBeVisible();
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/apps");
+    });
     expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
     fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
     await waitFor(() =>

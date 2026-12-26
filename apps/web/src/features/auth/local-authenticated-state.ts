@@ -44,7 +44,10 @@ export function clearLocalAuthenticatedStorage() {
   resetMeetingPlaybackSession();
   resetBotFmSession();
   clearAccountPreferenceKeys();
-  removePreferenceKeys([SUNDAY_ZINE_MOMENTS_STORAGE_PREFIX]);
+  removePreferenceKeys([
+    SUNDAY_ZINE_MOMENTS_STORAGE_PREFIX,
+    "lingerx:tower:outfits:",
+  ]);
   invalidateDocumentCopyChecks();
   clearRoomDrafts();
   clearLocalDecisionDrafts();
