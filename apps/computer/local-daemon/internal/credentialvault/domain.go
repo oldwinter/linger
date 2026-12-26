@@ -142,6 +142,9 @@ func ExtractVerifiedHost(rawURL string) (string, error) {
 	if parsed.User != nil {
 		return "", fmt.Errorf("%w: URLs with embedded userinfo are rejected", ErrDomainMismatch)
 	}
+	if _, portErr := canonicalizeVerifiedPort(scheme, parsed.Port()); portErr != nil {
+		return "", portErr
+	}
 	rawHost := strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
 	if rawHost == "" {
 		return "", fmt.Errorf("%w: active browser page has no host", ErrDomainMismatch)
@@ -204,17 +207,11 @@ func MatchExpectedPageURL(liveURL, expectedURL string) error {
 }
 
 func effectiveURLPort(scheme, rawPort string) string {
-	if p := strings.TrimSpace(rawPort); p != "" {
-		return p
-	}
-	switch scheme {
-	case "https":
-		return "443"
-	case "http":
-		return "80"
-	default:
+	port, err := canonicalizeVerifiedPort(scheme, rawPort)
+	if err != nil {
 		return ""
 	}
+	return port
 }
 
 func normalizeExpectedURLPath(rawPath string) string {
@@ -279,17 +276,7 @@ func HostMatchesQuery(query string, patterns []string) bool {
 	if err != nil {
 		return false
 	}
-	normHost = strings.TrimPrefix(normHost, "*.")
-	for _, pat := range patterns {
-		normPat, patErr := NormalizeDomainPattern(pat)
-		if patErr != nil {
-			continue
-		}
-		if hostMatchesPattern(normHost, normPat) || normPat == normHost {
-			return true
-		}
-	}
-	return false
+	return matchDomainQuery(normHost, patterns)
 }
 
 func hostMatchesPattern(host, normPattern string) bool {
@@ -303,7 +290,7 @@ func hostMatchesPattern(host, normPattern string) bool {
 }
 
 func isValidDNSName(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
+	if len(host) == 0 || len(host) > 253 || isNumericOrHexFinalLabel(host) {
 		return false
 	}
 	labels := strings.Split(host, ".")

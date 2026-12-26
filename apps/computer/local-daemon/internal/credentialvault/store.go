@@ -149,15 +149,11 @@ func (s *Service) UnlockWithMasterKey(key []byte, backend StorageBackend) error 
 	if len(key) != masterKeyBytes {
 		return newVaultError(http.StatusBadRequest, "INVALID_MASTER_KEY", "Vault master key must be exactly 32 bytes")
 	}
-	allZero := true
-	for _, b := range key {
-		if b != 0 {
-			allZero = false
-			break
-		}
-	}
-	if allZero {
+	if isAllZeroBytes(key) {
 		return newVaultError(http.StatusBadRequest, "INVALID_MASTER_KEY", "Vault master key must not be all zeros")
+	}
+	if !isValidUnlockBackend(backend) {
+		return newVaultError(http.StatusBadRequest, "INVALID_BACKEND", "Unsupported credential vault storage backend")
 	}
 	if backend == "" || backend == BackendUnavailable {
 		backend = BackendSafeStorage
@@ -167,11 +163,20 @@ func (s *Service) UnlockWithMasterKey(key []byte, backend StorageBackend) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Verify key compatibility if an encrypted vault already exists on disk.
+	// Verify key compatibility cryptographically (AEAD decrypt) if an encrypted vault already exists on disk.
 	if env, ok, err := s.readEncryptedEnvelopeLocked(); err != nil {
 		return err
-	} else if ok && env.KeyFingerprint != "" && env.KeyFingerprint != fp {
-		return newVaultError(http.StatusConflict, "VAULT_KEY_MISMATCH", "Provided master key does not match the encrypted local vault")
+	} else if ok {
+		if env.KeyFingerprint != "" && env.KeyFingerprint != fp {
+			return newVaultError(http.StatusConflict, "VAULT_KEY_MISMATCH", "Provided master key does not match the encrypted local vault")
+		}
+		if _, decErr := s.loadBundleLocked(key); decErr != nil {
+			var vErr *VaultError
+			if errors.As(decErr, &vErr) && vErr.Code == "VAULT_DECRYPT_FAILED" {
+				return newVaultError(http.StatusConflict, "VAULT_KEY_MISMATCH", "Provided master key does not match the encrypted local vault")
+			}
+			return decErr
+		}
 	}
 
 	ZeroBytes(s.masterKey)
@@ -188,7 +193,16 @@ func (s *Service) Status() VaultStatus {
 	defer s.mu.Unlock()
 
 	meta := s.readMetadataIndexBestEffortLocked()
-	env, hasEnv, _ := s.readEncryptedEnvelopeLocked()
+	env, hasEnv, envErr := s.readEncryptedEnvelopeLocked()
+	if envErr != nil {
+		return VaultStatus{
+			Available:      false,
+			StorageBackend: s.backend,
+			Locked:         len(s.masterKey) != masterKeyBytes,
+			EntryCount:     len(meta),
+			DegradedReason: degradedReasonFromEnvelopeErr(envErr),
+		}
+	}
 
 	backend := s.backend
 	locked := len(s.masterKey) != masterKeyBytes
@@ -279,8 +293,8 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 	}
 
 	title := strings.TrimSpace(req.Title)
-	if title == "" || len(title) > 120 {
-		return EntryMetadata{}, newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Entry title must be 1 to 120 characters")
+	if title == "" || len(title) > 120 || hasControlChars(title) {
+		return EntryMetadata{}, newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Entry title must be 1 to 120 printable characters")
 	}
 
 	domains, err := NormalizeDomainList(req.Domains)
@@ -305,6 +319,9 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 	}
 
 	existing, exists := bundle.Entries[vaultRef]
+	if exists && existing.Metadata.Kind != req.Kind {
+		return EntryMetadata{}, newVaultError(http.StatusConflict, "INVALID_ENTRY", "Cannot change entry kind for an existing vault_ref")
+	}
 	if !exists && len(bundle.Entries) >= maxVaultEntries {
 		return EntryMetadata{}, newVaultError(http.StatusConflict, "VAULT_LIMIT_REACHED", "Local credential vault has reached its maximum entry limit")
 	}
@@ -359,10 +376,24 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 
 	case KindTOTP:
 		rawTOTP := strings.TrimSpace(req.TOTPInput)
+		totpDigits := req.TOTPDigits
+		totpPeriod := req.TOTPPeriod
+		totpAlgo := req.TOTPAlgorithm
+		reusedExisting := false
 		if rawTOTP == "" && exists {
 			rawTOTP = existing.Secrets.TOTPSecret
+			reusedExisting = true
+			if totpDigits == 0 {
+				totpDigits = existing.Metadata.TOTPDigits
+			}
+			if totpPeriod == 0 {
+				totpPeriod = existing.Metadata.TOTPPeriod
+			}
+			if strings.TrimSpace(totpAlgo) == "" {
+				totpAlgo = existing.Metadata.TOTPAlgorithm
+			}
 		}
-		parsed, parseErr := ParseTOTPInput(rawTOTP, req.TOTPDigits, req.TOTPPeriod, req.TOTPAlgorithm)
+		parsed, parseErr := ParseTOTPInput(rawTOTP, totpDigits, totpPeriod, totpAlgo)
 		if parseErr != nil {
 			return EntryMetadata{}, newVaultError(http.StatusBadRequest, "INVALID_TOTP", parseErr.Error())
 		}
@@ -371,11 +402,19 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 		meta.AllowAgentRead = false
 		meta.Issuer = strings.TrimSpace(req.Issuer)
 		if meta.Issuer == "" {
-			meta.Issuer = parsed.Issuer
+			if reusedExisting {
+				meta.Issuer = existing.Metadata.Issuer
+			} else {
+				meta.Issuer = parsed.Issuer
+			}
 		}
 		meta.AccountLabel = strings.TrimSpace(req.AccountLabel)
 		if meta.AccountLabel == "" {
-			meta.AccountLabel = parsed.AccountLabel
+			if reusedExisting {
+				meta.AccountLabel = existing.Metadata.AccountLabel
+			} else {
+				meta.AccountLabel = parsed.AccountLabel
+			}
 		}
 		meta.TOTPDigits = parsed.Digits
 		meta.TOTPPeriod = parsed.Period
@@ -502,6 +541,17 @@ func (s *Service) DeleteEntry(vaultRef string) error {
 func (s *Service) ClearAll() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() {
+		ZeroBytes(s.masterKey)
+		s.masterKey = nil
+		s.keyFingerprint = ""
+		s.backend = BackendUnavailable
+		s.scrubber.Clear()
+	}()
+
+	if err := verifyVaultDirSafeForClear(s.dir); err != nil {
+		return 0, err
+	}
 
 	meta := s.readMetadataIndexBestEffortLocked()
 	removed := len(meta)
@@ -517,11 +567,6 @@ func (s *Service) ClearAll() (int, error) {
 			return 0, fmt.Errorf("remove vault file: %w", err)
 		}
 	}
-	ZeroBytes(s.masterKey)
-	s.masterKey = nil
-	s.keyFingerprint = ""
-	s.backend = BackendUnavailable
-	s.scrubber.Clear()
 	return removed, nil
 }
 
@@ -572,12 +617,17 @@ func (s *Service) ResolveForFill(vaultRef, pageURL string, requestedFields []str
 		Fields:       make(map[string]*SecureBytes, len(requestedFields)),
 	}
 
+	seenFields := make(map[string]struct{}, len(requestedFields))
 	for _, rawField := range requestedFields {
 		field := strings.ToLower(strings.TrimSpace(rawField))
 		if field == "" {
 			resolved.Clear()
 			return nil, newVaultError(http.StatusBadRequest, "INVALID_FIELD", "Empty vault field name")
 		}
+		if _, dup := seenFields[field]; dup {
+			continue
+		}
+		seenFields[field] = struct{}{}
 		switch entry.Metadata.Kind {
 		case KindLogin:
 			switch field {
@@ -603,15 +653,18 @@ func (s *Service) ResolveForFill(vaultRef, pageURL string, requestedFields []str
 				resolved.Clear()
 				return nil, newVaultError(http.StatusBadRequest, "INVALID_FIELD", fmt.Sprintf("Unsupported TOTP field %q (use totp_code)", field))
 			}
-			secretBytes := []byte(entry.Secrets.TOTPSecret)
-			codeBuf, _, totpErr := GenerateTOTPFromBase32(
-				secretBytes,
-				s.now(),
-				entry.Metadata.TOTPDigits,
-				entry.Metadata.TOTPPeriod,
-				entry.Metadata.TOTPAlgorithm,
-			)
-			ZeroBytes(secretBytes)
+			codeBuf, totpErr := func() (*SecureBytes, error) {
+				secretBytes := []byte(entry.Secrets.TOTPSecret)
+				defer ZeroBytes(secretBytes)
+				buf, _, err := GenerateTOTPFromBase32(
+					secretBytes,
+					s.now(),
+					entry.Metadata.TOTPDigits,
+					entry.Metadata.TOTPPeriod,
+					entry.Metadata.TOTPAlgorithm,
+				)
+				return buf, err
+			}()
 			if totpErr != nil {
 				resolved.Clear()
 				return nil, newVaultError(http.StatusInternalServerError, "TOTP_COMPUTE_FAILED", "Failed to compute TOTP code")
@@ -625,6 +678,10 @@ func (s *Service) ResolveForFill(vaultRef, pageURL string, requestedFields []str
 				return nil, newVaultError(http.StatusBadRequest, "VAULT_FIELD_MISSING", fmt.Sprintf("Vault contact entry has no %q field", field))
 			}
 			resolved.Fields[field] = NewSecureBytesFromString(val)
+
+		default:
+			resolved.Clear()
+			return nil, newVaultError(http.StatusInternalServerError, "VAULT_CORRUPT", "Unsupported credential vault entry kind")
 		}
 	}
 	return resolved, nil
@@ -649,8 +706,8 @@ func (s *Service) ensureKeyLocked() ([]byte, StorageBackend, error) {
 	if err != nil {
 		return nil, BackendUnavailable, err
 	}
-	if hasEnv && env.Backend == BackendSafeStorage {
-		return nil, BackendSafeStorage, newVaultError(http.StatusLocked, "VAULT_LOCKED",
+	if hasEnv && envelopeRequiresExternalKey(env) {
+		return nil, env.Backend, newVaultError(http.StatusLocked, "VAULT_LOCKED",
 			"Local credential vault is locked; unlock with OS Keychain / Desktop safeStorage first")
 	}
 	if !s.allowPrivateFSFallback {
@@ -674,6 +731,10 @@ func (s *Service) tryExistingKeyLocked() ([]byte, StorageBackend, bool) {
 	if !s.allowPrivateFSFallback {
 		return nil, BackendUnavailable, false
 	}
+	env, hasEnv, envErr := s.readEncryptedEnvelopeLocked()
+	if envErr != nil || (hasEnv && envelopeRequiresExternalKey(env)) {
+		return nil, BackendUnavailable, false
+	}
 	path := filepath.Join(s.dir, fallbackKeyFile)
 	raw, err := vaultfs.ReadFile(path, maxFallbackKeyBytes)
 	if err != nil {
@@ -681,49 +742,57 @@ func (s *Service) tryExistingKeyLocked() ([]byte, StorageBackend, bool) {
 	}
 	key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
 	ZeroBytes(raw)
-	if decErr != nil || len(key) != masterKeyBytes {
+	if decErr != nil || len(key) != masterKeyBytes || isAllZeroBytes(key) {
+		ZeroBytes(key)
+		return nil, BackendUnavailable, false
+	}
+	fp := fingerprintKey(key)
+	if hasEnv && env.KeyFingerprint != "" && env.KeyFingerprint != fp {
 		ZeroBytes(key)
 		return nil, BackendUnavailable, false
 	}
 	s.masterKey = key
-	s.keyFingerprint = fingerprintKey(key)
+	s.keyFingerprint = fp
 	s.backend = BackendPrivateFS
 	return s.masterKey, s.backend, true
 }
 
 func (s *Service) loadOrCreateFallbackKeyLocked() ([]byte, error) {
 	path := filepath.Join(s.dir, fallbackKeyFile)
-	raw, err := vaultfs.ReadFile(path, maxFallbackKeyBytes)
-	if err == nil {
-		key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		ZeroBytes(raw)
-		if decErr != nil || len(key) != masterKeyBytes {
+	for attempt := 0; attempt < maxFallbackKeyCreateRetries; attempt++ {
+		raw, err := vaultfs.ReadFile(path, maxFallbackKeyBytes)
+		if err == nil {
+			key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+			ZeroBytes(raw)
+			if decErr != nil || len(key) != masterKeyBytes || isAllZeroBytes(key) {
+				ZeroBytes(key)
+				return nil, errors.New("corrupt credential vault fallback key")
+			}
+			return key, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read credential vault fallback key: %w", err)
+		}
+		if err := vaultfs.EnsureDir(s.dir); err != nil {
+			return nil, fmt.Errorf("create credential vault directory: %w", err)
+		}
+		key := make([]byte, masterKeyBytes)
+		if _, err := rand.Read(key); err != nil {
+			return nil, fmt.Errorf("generate credential vault key: %w", err)
+		}
+		encoded := []byte(base64.StdEncoding.EncodeToString(key) + "\n")
+		writeErr := vaultfs.WriteFile(path, encoded, true)
+		ZeroBytes(encoded)
+		if writeErr != nil {
 			ZeroBytes(key)
-			return nil, errors.New("corrupt credential vault fallback key")
+			if errors.Is(writeErr, os.ErrExist) {
+				continue
+			}
+			return nil, fmt.Errorf("persist credential vault key: %w", writeErr)
 		}
 		return key, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read credential vault fallback key: %w", err)
-	}
-	if err := vaultfs.EnsureDir(s.dir); err != nil {
-		return nil, fmt.Errorf("create credential vault directory: %w", err)
-	}
-	key := make([]byte, masterKeyBytes)
-	if _, err := rand.Read(key); err != nil {
-		return nil, fmt.Errorf("generate credential vault key: %w", err)
-	}
-	encoded := []byte(base64.StdEncoding.EncodeToString(key) + "\n")
-	defer ZeroBytes(encoded)
-	if err := vaultfs.WriteFile(path, encoded, true); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			ZeroBytes(key)
-			return s.loadOrCreateFallbackKeyLocked()
-		}
-		ZeroBytes(key)
-		return nil, fmt.Errorf("persist credential vault key: %w", err)
-	}
-	return key, nil
+	return nil, errors.New("failed to initialize credential vault fallback key")
 }
 
 func (s *Service) tryLoadBundleIfAvailableLocked() (*vaultPlaintextBundle, bool, error) {
@@ -788,7 +857,7 @@ func (s *Service) loadBundleLocked(key []byte) (*vaultPlaintextBundle, error) {
 	defer ZeroBytes(plaintext)
 
 	var bundle vaultPlaintextBundle
-	if err := json.Unmarshal(plaintext, &bundle); err != nil {
+	if err := json.Unmarshal(plaintext, &bundle); err != nil || bundle.Version != vaultEnvelopeVersion {
 		return nil, newVaultError(http.StatusInternalServerError, "VAULT_CORRUPT", "Failed to parse local credential vault payload")
 	}
 	if bundle.Entries == nil {
@@ -946,7 +1015,8 @@ func sanitizeContactFields(raw map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(raw))
-	for k, v := range raw {
+	for _, k := range sortedMapKeys(raw) {
+		v := raw[k]
 		normKey := strings.ToLower(strings.TrimSpace(k))
 		normVal := strings.TrimSpace(v)
 		if !allowedContactFieldKey(normKey) || normVal == "" || len(normVal) > maxFieldValueChars {

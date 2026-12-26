@@ -5,7 +5,6 @@ import (
 	"crypto/sha1" //nolint:gosec // RFC 6238 TOTP specifies HMAC-SHA1 as the standard default algorithm
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/base32"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -79,6 +78,9 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 		if !strings.EqualFold(u.Host, "totp") {
 			return nil, fmt.Errorf("%w: only otpauth://totp URIs are supported", ErrInvalidTOTP)
 		}
+		if u.User != nil || u.Fragment != "" {
+			return nil, fmt.Errorf("%w: otpauth URI must not include userinfo or fragment", ErrInvalidTOTP)
+		}
 		label := strings.TrimPrefix(u.Path, "/")
 		if decoded, unescErr := url.PathUnescape(label); unescErr == nil {
 			label = decoded
@@ -90,7 +92,10 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 			parsed.AccountLabel = strings.TrimSpace(label)
 		}
 
-		q := u.Query()
+		q, queryErr := parseStrictOtpauthQuery(u.RawQuery)
+		if queryErr != nil {
+			return nil, queryErr
+		}
 		if iss := strings.TrimSpace(q.Get("issuer")); iss != "" {
 			parsed.Issuer = iss
 		}
@@ -117,10 +122,10 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 		}
 	}
 
-	if digits > 0 {
+	if digits != 0 {
 		parsed.Digits = digits
 	}
-	if period > 0 {
+	if period != 0 {
 		parsed.Period = period
 	}
 	if strings.TrimSpace(algorithm) != "" {
@@ -136,44 +141,34 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 	switch parsed.Algorithm {
 	case "SHA1", "SHA256", "SHA512":
 	default:
-		return nil, fmt.Errorf("%w: unsupported TOTP algorithm %q", ErrInvalidTOTP, parsed.Algorithm)
+		return nil, fmt.Errorf("%w: unsupported TOTP algorithm (supported: SHA1, SHA256, SHA512)", ErrInvalidTOTP)
 	}
 
-	normalizedBase32, keyBytes, err := decodeBase32Secret(rawSecret)
+	rawSecretBytes := []byte(rawSecret)
+	defer ZeroBytes(rawSecretBytes)
+	normalizedBase32, keyBytes, err := decodeBase32SecretBytes(rawSecretBytes)
 	if err != nil {
 		return nil, err
 	}
+	defer ZeroBytes(normalizedBase32)
 	defer ZeroBytes(keyBytes)
 	if len(keyBytes) < minTOTPSecretBytes {
 		return nil, fmt.Errorf("%w: TOTP secret is too short (minimum %d bytes)", ErrInvalidTOTP, minTOTPSecretBytes)
 	}
 
-	parsed.SecretBase32 = NewSecureBytesFromString(normalizedBase32)
+	parsed.SecretBase32 = NewSecureBytes(normalizedBase32)
 	return parsed, nil
-}
-
-func decodeBase32Secret(raw string) (string, []byte, error) {
-	cleaned := strings.ToUpper(strings.NewReplacer(" ", "", "-", "", "\t", "", "\n", "", "\r", "").Replace(raw))
-	cleaned = strings.TrimRight(cleaned, "=")
-	if cleaned == "" {
-		return "", nil, fmt.Errorf("%w: empty Base32 secret", ErrInvalidTOTP)
-	}
-	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(cleaned)
-	if err != nil || len(decoded) == 0 {
-		ZeroBytes(decoded)
-		return "", nil, fmt.Errorf("%w: secret is not valid Base32", ErrInvalidTOTP)
-	}
-	return cleaned, decoded, nil
 }
 
 // GenerateTOTPFromBase32 computes a live RFC 6238 TOTP code in a mutable
 // SecureBytes buffer along with the number of seconds remaining in the active
 // time step. All decoded key bytes are zeroed before returning.
 func GenerateTOTPFromBase32(secretBase32 []byte, now time.Time, digits int, period int, algorithm string) (*SecureBytes, int, error) {
-	_, keyBytes, err := decodeBase32Secret(string(secretBase32))
+	normBytes, keyBytes, err := decodeBase32SecretBytes(secretBase32)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer ZeroBytes(normBytes)
 	defer ZeroBytes(keyBytes)
 	return GenerateTOTPBytes(keyBytes, now, digits, period, algorithm)
 }
@@ -209,12 +204,12 @@ func GenerateTOTPBytes(key []byte, now time.Time, digits int, period int, algori
 	case "SHA512":
 		hashFn = sha512.New
 	default:
-		return nil, 0, fmt.Errorf("%w: unsupported TOTP algorithm %q", ErrInvalidTOTP, algo)
+		return nil, 0, fmt.Errorf("%w: unsupported TOTP algorithm (supported: SHA1, SHA256, SHA512)", ErrInvalidTOTP)
 	}
 
 	unixSec := now.UTC().Unix()
 	if unixSec < 0 {
-		unixSec = 0
+		return nil, 0, fmt.Errorf("%w: timestamp must not precede Unix epoch", ErrInvalidTOTP)
 	}
 	counter := uint64(unixSec) / uint64(period)
 	remaining := period - int(uint64(unixSec)%uint64(period))
