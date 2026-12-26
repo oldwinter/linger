@@ -431,7 +431,17 @@ process.exit(0);
       });
 
       // Fixed production wiring via storageHosts: openFolder uses openWithXdg and
-      // openInObsidian uses openObsidianPathWithXdg on Linux.
+      // openInObsidian uses openObsidianPathWithXdg on Linux with canonical root confinement.
+      const expectedRealMirrorRoot = await fs.realpath(
+        path.join(
+          activeLingerHome,
+          "instances",
+          "desktop",
+          "data",
+          "vault-mirror",
+        ),
+      );
+      const receivedObsidianRoots: Array<readonly string[] | undefined> = [];
       const { vaultMirrorStorage } = storageHosts(
         { localmodelsBaseDirectory: () => undefined },
         { home: activeLingerHome },
@@ -441,8 +451,13 @@ process.exit(0);
         {
           platform: "linux",
           env: { DISPLAY: ":0" },
-          openObsidianWithXdg: (url) =>
-            openObsidianPathWithXdg(url, { command: fakeXdg }),
+          openObsidianWithXdg: (url, options) => {
+            receivedObsidianRoots.push(options?.allowedRoots);
+            return openObsidianPathWithXdg(url, {
+              ...options,
+              command: fakeXdg,
+            });
+          },
         },
       );
 
@@ -452,6 +467,7 @@ process.exit(0);
       expect(await vaultMirrorStorage.openInObsidian(mirrorDir)).toEqual({
         ok: true,
       });
+      expect(receivedObsidianRoots).toEqual([[expectedRealMirrorRoot]]);
 
       const calls = JSON.parse(
         await fs.readFile(captureFile, "utf8"),

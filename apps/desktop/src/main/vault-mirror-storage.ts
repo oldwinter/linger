@@ -67,7 +67,10 @@ export function storageHosts(
   runtime?: {
     readonly platform?: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
-    readonly openObsidianWithXdg?: (url: string) => Promise<void>;
+    readonly openObsidianWithXdg?: (
+      url: string,
+      options?: { readonly allowedRoots?: readonly string[] },
+    ) => Promise<void>;
   },
 ) {
   const openPath = (d: string) => shell.openPath(d);
@@ -110,7 +113,10 @@ export interface VaultMirrorStorageOptions {
   readonly fs?: VaultMirrorStorageFs;
   readonly openPath: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
-  readonly openObsidianWithXdg?: (url: string) => Promise<void>;
+  readonly openObsidianWithXdg?: (
+    url: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly showItemInFolder: (filePath: string) => void;
   readonly openExternal: (url: string) => Promise<void>;
 }
@@ -159,7 +165,12 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
   readonly #fs: VaultMirrorStorageFs;
   readonly #openPath: (directoryPath: string) => Promise<string>;
   readonly #openWithXdg: ((directoryPath: string) => Promise<void>) | undefined;
-  readonly #openObsidianWithXdg: ((url: string) => Promise<void>) | undefined;
+  readonly #openObsidianWithXdg:
+    | ((
+        url: string,
+        options?: { readonly allowedRoots?: readonly string[] },
+      ) => Promise<void>)
+    | undefined;
   readonly #showItemInFolder: (filePath: string) => void;
   readonly #openExternal: (url: string) => Promise<void>;
 
@@ -262,7 +273,9 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
     const obsidianUrl = `obsidian://open?path=${encodeURIComponent(verified.cleanTarget)}`;
     try {
       if (this.#platform === "linux" && this.#openObsidianWithXdg) {
-        await this.#openObsidianWithXdg(obsidianUrl);
+        await this.#openObsidianWithXdg(obsidianUrl, {
+          allowedRoots: [resolvedRoot.rootReal],
+        });
       } else {
         await this.#openExternal(obsidianUrl);
       }

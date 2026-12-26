@@ -23,7 +23,7 @@ import {
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -81,7 +81,10 @@ describe.skipIf(process.platform === "win32")(
         const expectedReal = await realpath(filePath);
 
         await expect(
-          openSafeArtifactFileWithXdg(filePath, { command }),
+          openSafeArtifactFileWithXdg(filePath, {
+            command,
+            allowedRoots: [dir],
+          }),
         ).resolves.toBeUndefined();
 
         const captured = JSON.parse(await readFile(captureFile, "utf8")) as {
@@ -152,7 +155,45 @@ describe.skipIf(process.platform === "win32")(
       await symlink(appBundleDir, bundleAliasDir);
       const aliasedBundleFile = path.join(bundleAliasDir, "notes.txt");
 
-      // Symlink file, trailing-slash symlink, directory, executable mode, and ancestor symlink into bundle.
+      const realSubdir = path.join(dir, "real-sub");
+      await mkdir(realSubdir);
+      const benignPdf = path.join(realSubdir, "report.pdf");
+      await writeFile(benignPdf, "%PDF-1.7", { mode: 0o600 });
+      const benignAncestorAlias = path.join(dir, "alias");
+      await symlink(realSubdir, benignAncestorAlias);
+      const aliasedBenignPdf = path.join(benignAncestorAlias, "report.pdf");
+
+      const outsideDir = await makeTempDir("linger-linux-artifact-outside-");
+      const outsidePdf = path.join(outsideDir, "outside.pdf");
+      await writeFile(outsidePdf, "%PDF-1.7", { mode: 0o600 });
+      const escapingAncestorAlias = path.join(dir, "escape-alias");
+      await symlink(outsideDir, escapingAncestorAlias);
+      const escapingAliasedPdf = path.join(
+        escapingAncestorAlias,
+        "outside.pdf",
+      );
+
+      const siblingEvilDir = `${dir}-evil`;
+      await mkdir(siblingEvilDir);
+      tempDirs.push(siblingEvilDir);
+      const siblingEvilPdf = path.join(siblingEvilDir, "report.pdf");
+      await writeFile(siblingEvilPdf, "%PDF-1.7", { mode: 0o600 });
+
+      const dotDesktopOnDisk = path.join(dir, ".desktop");
+      const dotShOnDisk = path.join(dir, ".sh");
+      const dotAppImageOnDisk = path.join(dir, ".AppImage");
+      const spaceDotDesktopOnDisk = path.join(dir, " .desktop");
+      for (const dotFile of [
+        dotDesktopOnDisk,
+        dotShOnDisk,
+        dotAppImageOnDisk,
+        spaceDotDesktopOnDisk,
+      ]) {
+        await writeFile(dotFile, "[Desktop Entry]\n", { mode: 0o600 });
+      }
+
+      // Symlink file, trailing-slash symlink, directory, executable mode,
+      // benign and escaping ancestor symlinks, and dotfile dangerous names.
       for (const badOnDisk of [
         fileSymlink,
         `${fileSymlink}/`,
@@ -161,6 +202,12 @@ describe.skipIf(process.platform === "win32")(
         execTxt,
         execExtensionless,
         aliasedBundleFile,
+        aliasedBenignPdf,
+        escapingAliasedPdf,
+        dotDesktopOnDisk,
+        dotShOnDisk,
+        dotAppImageOnDisk,
+        spaceDotDesktopOnDisk,
         path.join(dir, "does-not-exist.pdf"),
       ]) {
         await expect(
@@ -168,7 +215,38 @@ describe.skipIf(process.platform === "win32")(
         ).rejects.toThrow(/Refusing|ENOENT/i);
       }
 
-      // Static path validation rejects dangerous extensions, traversal, control chars, flags, and non-POSIX paths.
+      // Canonical allowedRoots confinement fails closed on outside, sibling-prefix,
+      // ancestor-symlink, empty, root, missing, and non-directory roots.
+      await expect(
+        openSafeArtifactFileWithXdg(aliasedBenignPdf, {
+          command,
+          allowedRoots: [dir],
+        }),
+      ).rejects.toThrow(/Refusing symlinked ancestor/);
+      await expect(
+        openSafeArtifactFileWithXdg(escapingAliasedPdf, {
+          command,
+          allowedRoots: [dir],
+        }),
+      ).rejects.toThrow(/Refusing symlinked ancestor/);
+      for (const confinedCase of [
+        { target: outsidePdf, allowedRoots: [dir] },
+        { target: siblingEvilPdf, allowedRoots: [dir] },
+        { target: realPdf, allowedRoots: [] },
+        { target: realPdf, allowedRoots: ["/"] },
+        { target: realPdf, allowedRoots: [path.join(dir, "missing-root")] },
+        { target: realPdf, allowedRoots: [realPdf] },
+      ]) {
+        await expect(
+          openSafeArtifactFileWithXdg(confinedCase.target, {
+            command,
+            allowedRoots: confinedCase.allowedRoots,
+          }),
+        ).rejects.toThrow(/Refusing.*outside allowed roots/);
+      }
+
+      // Static path validation rejects dangerous extensions (including dotfiles),
+      // traversal, control chars, flags, and non-POSIX paths.
       for (const badStatic of [
         "",
         "/",
@@ -180,10 +258,21 @@ describe.skipIf(process.platform === "win32")(
         "\\\\fileserver\\share\\report.pdf",
         "/tmp/dir\\report.pdf",
         "/tmp/safe/../../etc/passwd",
+        "/tmp/safe/./report.pdf",
+        "/tmp/launcher.desktop/.",
         "/tmp/report\x00.pdf",
         "/tmp/report\n.pdf",
         "/tmp/report\r.pdf",
         `/tmp/${"a".repeat(9000)}.pdf`,
+        "/tmp/.desktop",
+        "/tmp/.sh",
+        "/tmp/.AppImage",
+        "/tmp/ .desktop",
+        "/tmp/.desktop.",
+        "/tmp/ .sh   ",
+        "/tmp/.html",
+        "/tmp/.svg",
+        "/tmp/.app/notes.txt",
         "/tmp/launcher.desktop",
         "/tmp/run.sh",
         "/tmp/run.sh.",
@@ -222,7 +311,7 @@ describe.skipIf(process.platform === "win32")("openObsidianPathWithXdg", () => {
 
     const rawUri = `obsidian://open?path=${encodeURIComponent(vaultDir)}`;
     await expect(
-      openObsidianPathWithXdg(rawUri, { command }),
+      openObsidianPathWithXdg(rawUri, { command, allowedRoots: [dir] }),
     ).resolves.toBeUndefined();
 
     const captured = JSON.parse(await readFile(captureFile, "utf8")) as {
@@ -270,18 +359,79 @@ describe.skipIf(process.platform === "win32")("openObsidianPathWithXdg", () => {
     const aliasToBundle = path.join(dir, "alias-vault");
     await symlink(bundleDir, aliasToBundle);
 
-    // Disk checks: symlink dir, trailing-slash symlink dir, regular file, missing dir, symlink to bundle.
+    const parentReal = path.join(dir, "parent-real");
+    const vaultInParent = path.join(parentReal, "vault-real");
+    await mkdir(vaultInParent, { recursive: true });
+    const parentAlias = path.join(dir, "parent-alias");
+    await symlink(parentReal, parentAlias);
+    const aliasedBenignVault = path.join(parentAlias, "vault-real");
+
+    const outsideRoot = await makeTempDir("linger-linux-obsidian-outside-");
+    const outsideVault = path.join(outsideRoot, "vault-outside");
+    await mkdir(outsideVault);
+    const escapingParentAlias = path.join(dir, "escape-parent");
+    await symlink(outsideRoot, escapingParentAlias);
+    const aliasedEscapingVault = path.join(
+      escapingParentAlias,
+      "vault-outside",
+    );
+
+    const siblingEvilDir = `${dir}-evil`;
+    await mkdir(siblingEvilDir);
+    tempDirs.push(siblingEvilDir);
+
+    const dotDesktopDir = path.join(dir, ".desktop");
+    const spaceDotDesktopDir = path.join(dir, " .desktop");
+    await mkdir(dotDesktopDir);
+    await mkdir(spaceDotDesktopDir);
+
+    // Disk checks: symlink dir, trailing-slash symlink dir, regular file, missing dir,
+    // symlink to bundle, benign and escaping ancestor symlinks, and dotfile dirs.
     for (const badPath of [
       symlinkDir,
       `${symlinkDir}/`,
       regularFile,
       path.join(dir, "missing-vault"),
       aliasToBundle,
+      aliasedBenignVault,
+      aliasedEscapingVault,
+      dotDesktopDir,
+      spaceDotDesktopDir,
     ]) {
       const uri = `obsidian://open?path=${encodeURIComponent(badPath)}`;
       await expect(openObsidianPathWithXdg(uri, { command })).rejects.toThrow(
         /Refusing|ENOENT/i,
       );
+    }
+
+    // Canonical allowedRoots confinement fails closed on outside, sibling-prefix,
+    // ancestor-symlink, empty, root, and missing roots.
+    await expect(
+      openObsidianPathWithXdg(
+        `obsidian://open?path=${encodeURIComponent(aliasedBenignVault)}`,
+        { command, allowedRoots: [dir] },
+      ),
+    ).rejects.toThrow(/Refusing symlinked ancestor/);
+    await expect(
+      openObsidianPathWithXdg(
+        `obsidian://open?path=${encodeURIComponent(aliasedEscapingVault)}`,
+        { command, allowedRoots: [dir] },
+      ),
+    ).rejects.toThrow(/Refusing symlinked ancestor/);
+    for (const confinedCase of [
+      { target: outsideVault, allowedRoots: [dir] },
+      { target: siblingEvilDir, allowedRoots: [dir] },
+      { target: realDir, allowedRoots: [] },
+      { target: realDir, allowedRoots: ["/"] },
+      { target: realDir, allowedRoots: [path.join(dir, "missing-root")] },
+      { target: realDir, allowedRoots: [regularFile] },
+    ]) {
+      await expect(
+        openObsidianPathWithXdg(
+          `obsidian://open?path=${encodeURIComponent(confinedCase.target)}`,
+          { command, allowedRoots: confinedCase.allowedRoots },
+        ),
+      ).rejects.toThrow(/Refusing.*outside allowed roots/);
     }
 
     // Static URI checks: wrong scheme/host/pathname/query/fragment/credentials/control chars/flags/traversal.
@@ -297,11 +447,15 @@ describe.skipIf(process.platform === "win32")("openObsidianPathWithXdg", () => {
       "http://127.0.0.1:3000",
       "obsidian://evil?path=%2Ftmp%2Fvault",
       "obsidian://new?path=%2Ftmp%2Fvault",
+      "obsidian://advanced-uri?vault=demo&filepath=note.md",
+      "obsidian://advanced-uri?path=%2Ftmp%2Fvault",
       "obsidian://open/sub?path=%2Ftmp%2Fvault",
       "obsidian://user:pass@open?path=%2Ftmp%2Fvault",
       "obsidian://open:8080?path=%2Ftmp%2Fvault",
       "obsidian://open",
       "obsidian://open?vault=demo",
+      "obsidian://open?path=/tmp/a&path=/tmp/b",
+      "obsidian://open?path=%2Ftmp%2Fa&path=%2Ftmp%2Fb",
       "obsidian://open?path=%2Ftmp%2Fvault&file=evil.md",
       "obsidian://open?vault=demo&path=%2Ftmp%2Fvault",
       "obsidian://open?path=%2Ftmp%2Fvault#heading",
@@ -310,11 +464,18 @@ describe.skipIf(process.platform === "win32")("openObsidianPathWithXdg", () => {
       "obsidian://open?path=--help",
       "obsidian://open?path=relative%2Fvault",
       "obsidian://open?path=%2Ftmp%2F..%2Fetc",
+      "obsidian://open?path=%2Ftmp%2F.%2Fvault",
       "obsidian://open?path=%2F%2Ffileserver%2Fshare",
       "obsidian://open?path=%5C%5Cfileserver%5Cshare",
       "obsidian://open?path=%2Ftmp%2Fvault%00evil",
       "obsidian://open?path=%2Ftmp%2Fvault%0A--evil",
       "obsidian://open?path=%E0%A4%A",
+      "obsidian://open?path=%2Ftmp%2F.desktop",
+      "obsidian://open?path=%2Ftmp%2F.sh",
+      "obsidian://open?path=%2Ftmp%2F.AppImage",
+      "obsidian://open?path=%2Ftmp%2F%20.desktop",
+      "obsidian://open?path=%2Ftmp%2F.app",
+      "obsidian://open?path=%2Ftmp%2F.app%2Fvault",
       "obsidian://open?path=%2Ftmp%2FTrojan.app",
       "obsidian://open?path=%2Ftmp%2Flauncher.desktop",
       "obsidian://open?path=%2Ftmp%2Frun.sh",

@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { isBlockedExecutableFile } from "@linger/service-kit/executable-artifact";
 
+import { isPathWithinRoot } from "./local-models-storage.js";
 import { hasControlChars } from "./navigation.js";
 import { sanitizeXdgEnv } from "./open-url.js";
 
@@ -38,6 +39,7 @@ const EXTRA_DANGEROUS_LEAF_EXTENSIONS = new Set([
 export interface LinuxXdgOpenOptions {
   readonly command?: string;
   readonly waitMs?: number;
+  readonly allowedRoots?: readonly string[];
 }
 
 export interface SanitizedObsidianOpenPathUri {
@@ -53,7 +55,12 @@ function stripTrailingPosixSlashes(normalizedPath: string): string {
 function normalizedSegmentExtension(segment: string): string {
   const cleaned = segment.trim().replace(/[. ]+$/u, "");
   const dot = cleaned.lastIndexOf(".");
-  if (dot <= 0 || dot >= cleaned.length - 1) return "";
+  if (dot <= 0) {
+    return cleaned.startsWith(".") && cleaned.length > 1
+      ? cleaned.toLowerCase()
+      : "";
+  }
+  if (dot >= cleaned.length - 1) return "";
   return cleaned.slice(dot).toLowerCase();
 }
 
@@ -79,7 +86,11 @@ function validateSafePosixPath(
     throw new Error(`Refusing non-POSIX or relative ${label}`);
   }
   const rawSegments = target.split("/").filter(Boolean);
-  if (rawSegments.length === 0 || rawSegments.includes("..")) {
+  if (
+    rawSegments.length === 0 ||
+    rawSegments.includes("..") ||
+    rawSegments.includes(".")
+  ) {
     throw new Error(`Refusing unsafe ${label}`);
   }
   for (const segment of rawSegments) {
@@ -94,6 +105,43 @@ function validateSafePosixPath(
     throw new Error(`Refusing root path for ${label}`);
   }
   return { statPath, segments: rawSegments };
+}
+
+async function assertWithinAllowedRoots(
+  safeResolved: string,
+  allowedRoots: readonly string[] | undefined,
+  label: string,
+): Promise<void> {
+  if (allowedRoots === undefined) return;
+  for (const rawRoot of allowedRoots) {
+    let rootStatPath: string;
+    try {
+      ({ statPath: rootStatPath } = validateSafePosixPath(
+        rawRoot,
+        `allowed root for ${label}`,
+      ));
+    } catch {
+      continue;
+    }
+    let canonicalRoot: string;
+    try {
+      const resolvedRoot = await realpath(rootStatPath);
+      ({ statPath: canonicalRoot } = validateSafePosixPath(
+        resolvedRoot,
+        `allowed root for ${label}`,
+      ));
+      const rootInfo = await lstat(canonicalRoot);
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    if (isPathWithinRoot(canonicalRoot, safeResolved, "linux")) {
+      return;
+    }
+  }
+  throw new Error(`Refusing ${label} outside allowed roots`);
 }
 
 function assertSafeLeafNotDangerous(leaf: string, label: string): void {
@@ -248,6 +296,14 @@ export async function openSafeArtifactFileWithXdg(
   }
   const resolved = await realpath(statPath);
   const safeResolved = sanitizeLinuxArtifactFilePath(resolved);
+  if (safeResolved !== statPath) {
+    throw new Error("Refusing symlinked ancestor in Linux xdg-open target");
+  }
+  await assertWithinAllowedRoots(
+    safeResolved,
+    options.allowedRoots,
+    "Linux artifact file target",
+  );
   const resolvedInfo = await lstat(safeResolved);
   if (resolvedInfo.isSymbolicLink() || !resolvedInfo.isFile()) {
     throw new Error("Refusing non-regular-file Linux xdg-open target");
@@ -273,6 +329,14 @@ export async function openObsidianPathWithXdg(
   }
   const resolved = await realpath(statPath);
   const safeResolved = sanitizeLinuxDirectoryPath(resolved);
+  if (safeResolved !== statPath) {
+    throw new Error("Refusing symlinked ancestor in Obsidian vault path");
+  }
+  await assertWithinAllowedRoots(
+    safeResolved,
+    options.allowedRoots,
+    "Obsidian vault path",
+  );
   const resolvedInfo = await lstat(safeResolved);
   if (resolvedInfo.isSymbolicLink() || !resolvedInfo.isDirectory()) {
     throw new Error("Refusing non-directory Obsidian vault path");

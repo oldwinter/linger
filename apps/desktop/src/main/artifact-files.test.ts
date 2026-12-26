@@ -36,6 +36,10 @@ describe("isBlockedExecutableFile", () => {
       "script.ps1",
       "macro.vbs",
       "app.AppImage",
+      ".desktop",
+      ".sh",
+      ".AppImage",
+      " .desktop",
     ]) {
       expect(isBlockedExecutableFile(name, undefined, "darwin")).toBe(true);
     }
@@ -930,6 +934,12 @@ process.exit(0);
               headers: { "content-type": "application/pdf" },
             });
           }
+          if (url.endsWith("/v0/document-versions/ver-123/content")) {
+            return new Response("%PDF-1.7 report-v123", {
+              status: 200,
+              headers: { "content-type": "application/pdf" },
+            });
+          }
           if (url.endsWith("/v0/documents/doc-html-linux")) {
             return new Response(
               JSON.stringify({
@@ -992,17 +1002,26 @@ process.exit(0);
         message: "Refusing non-directory local xdg-open target",
       });
 
-      // Fixed production wiring: openFileWithXdg opens validated regular files cleanly.
+      // Fixed production wiring: openFileWithXdg opens validated regular files cleanly
+      // and confines launches to the active canonical cache or downloads root.
+      const fixedCacheRoot = path.join(root, "cache-fixed");
+      const fixedDownloadsDir = path.join(root, "downloads-fixed");
+      const receivedRoots: Array<readonly string[] | undefined> = [];
       const fixedHost = new ArtifactFiles({
-        cacheRoot: path.join(root, "cache-fixed"),
-        downloadsDir: path.join(root, "downloads-fixed"),
+        cacheRoot: fixedCacheRoot,
+        downloadsDir: fixedDownloadsDir,
         platform: "linux",
         resolveServerUrl: () => "http://127.0.0.1:3000",
         fetchFile,
         openPath: vi.fn(async () => ""),
         openExternal: (url) => openWithXdg(url, { command: fakeXdg }),
-        openFileWithXdg: (filePath) =>
-          openSafeArtifactFileWithXdg(filePath, { command: fakeXdg }),
+        openFileWithXdg: (filePath, options) => {
+          receivedRoots.push(options?.allowedRoots);
+          return openSafeArtifactFileWithXdg(filePath, {
+            ...options,
+            command: fakeXdg,
+          });
+        },
         showItemInFolder: vi.fn(),
       });
 
@@ -1014,6 +1033,29 @@ process.exit(0);
       expect(pdfResult.ok).toBe(true);
       if (!pdfResult.ok) throw new Error("expected ok");
       expect(path.basename(pdfResult.path)).toBe("report.pdf");
+      expect(receivedRoots[0]).toEqual([await fs.realpath(fixedCacheRoot)]);
+
+      // Opening a previously downloaded immutable version confines to canonical downloadsDir.
+      const downloadedPdf = await fixedHost.downloadFile({
+        documentId: "doc-123",
+        versionId: "ver-123",
+        filename: "report.pdf",
+        mediaType: "application/pdf",
+      });
+      expect(downloadedPdf.ok).toBe(true);
+      if (!downloadedPdf.ok) throw new Error("expected ok");
+      const openedDownloaded = await fixedHost.openWithDefaultApp({
+        documentId: "doc-123",
+        versionId: "ver-123",
+        filename: "report.pdf",
+        mediaType: "application/pdf",
+      });
+      expect(openedDownloaded).toEqual({
+        ok: true,
+        path: downloadedPdf.path,
+        cached: true,
+      });
+      expect(receivedRoots[1]).toEqual([await fs.realpath(fixedDownloadsDir)]);
 
       // HTML artifacts still route to openExternal (HTTP preview URL), never local file open.
       const htmlResult = await fixedHost.openWithDefaultApp({
@@ -1041,6 +1083,7 @@ process.exit(0);
       ) as string[][];
       expect(calls).toEqual([
         [pdfResult.path],
+        [downloadedPdf.path],
         ["http://127.0.0.1:41234/v0/document-previews/tok-linux/index.html"],
       ]);
     },

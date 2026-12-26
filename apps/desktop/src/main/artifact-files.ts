@@ -86,7 +86,10 @@ export interface ArtifactFilesOptions {
   ) => Promise<Response>;
   readonly openPath: (filePath: string) => Promise<string>;
   readonly openExternal?: (url: string) => Promise<void>;
-  readonly openFileWithXdg?: (filePath: string) => Promise<void>;
+  readonly openFileWithXdg?: (
+    filePath: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly openWithXdg?: (filePath: string) => Promise<void>;
   readonly showItemInFolder: (targetPath: string) => void;
   readonly fetchTimeoutMs?: number;
@@ -151,7 +154,10 @@ export class ArtifactFiles implements ArtifactFilesHost {
   ) => Promise<Response>;
   readonly #openPath: (filePath: string) => Promise<string>;
   readonly #openExternal?: (url: string) => Promise<void>;
-  readonly #openFileWithXdg?: (filePath: string) => Promise<void>;
+  readonly #openFileWithXdg?: (
+    filePath: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly #openWithXdg?: (filePath: string) => Promise<void>;
   readonly #showItemInFolder: (targetPath: string) => void;
   readonly #fetchTimeoutMs: number;
@@ -322,20 +328,20 @@ export class ArtifactFiles implements ArtifactFilesHost {
     //    Re-check the on-disk filename against the executable blocklist so a
     //    previously downloaded executable cannot be launched under a safe alias.
     if (isImmutableVersion) {
-      const downloadedPath = await this.#resolveVerifiedDownloadedPath(
+      const downloaded = await this.#resolveVerifiedDownloadedPath(
         validated.key,
       );
-      if (downloadedPath) {
+      if (downloaded) {
         if (
           isBlockedExecutableFile(
-            path.basename(downloadedPath),
+            path.basename(downloaded.path),
             validated.mediaType,
             this.#platform,
           )
         ) {
           return { ok: false, code: "EXECUTABLE_BLOCKED" };
         }
-        return this.#launchDefaultApp(downloadedPath, true);
+        return this.#launchDefaultApp(downloaded.path, true, downloaded.root);
       }
     }
 
@@ -372,7 +378,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
         ) {
           return { ok: false, code: "EXECUTABLE_BLOCKED" };
         }
-        return this.#launchDefaultApp(cachedPath, true);
+        return this.#launchDefaultApp(cachedPath, true, realCacheRoot);
       }
     }
 
@@ -444,7 +450,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
         await fs.rm(finalTargetDir, { force: true, recursive: true });
         return { ok: false, code: "EXECUTABLE_BLOCKED" };
       }
-      return this.#launchDefaultApp(finalPath, false);
+      return this.#launchDefaultApp(finalPath, false, realCacheRoot);
     } catch (error) {
       await fs.rm(stagingDir, { force: true, recursive: true });
       return {
@@ -526,7 +532,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
       validated.key,
     );
     if (verifiedDownloaded) {
-      return this.#revealFile(verifiedDownloaded, false);
+      return this.#revealFile(verifiedDownloaded.path, false);
     }
 
     // The user previously downloaded this file, then moved or deleted it:
@@ -563,16 +569,19 @@ export class ArtifactFiles implements ArtifactFilesHost {
     return this.#revealFile(downloaded.path, false);
   }
 
-  async #resolveVerifiedDownloadedPath(key: string): Promise<string | null> {
+  async #resolveVerifiedDownloadedPath(
+    key: string,
+  ): Promise<{ readonly path: string; readonly root: string } | null> {
     const recorded = this.#downloadedPaths.get(key);
     if (!recorded) return null;
     try {
       const realDownloadsDir = await fs.realpath(this.#downloadsDir);
-      return await isExistingRegularFile(
+      const verified = await isExistingRegularFile(
         recorded,
         realDownloadsDir,
         this.#platform,
       );
+      return verified ? { path: verified, root: realDownloadsDir } : null;
     } catch {
       return null;
     }
@@ -949,6 +958,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
   async #launchDefaultApp(
     realFilePath: string,
     cached: boolean,
+    allowedRoot: string,
   ): Promise<ArtifactFileActionResult> {
     const cleanTarget = normalizePlatformPath(realFilePath, this.#platform);
     // Final local-launch boundary: never launch an HTML file via file:// when
@@ -971,10 +981,17 @@ export class ArtifactFiles implements ArtifactFilesHost {
       return { ok: false, code: "EXECUTABLE_BLOCKED" };
     }
     try {
-      const linuxFileOpener = this.#openFileWithXdg ?? this.#openWithXdg;
-      if (this.#platform === "linux" && linuxFileOpener) {
-        await linuxFileOpener(cleanTarget);
-        return { ok: true, path: cleanTarget, cached };
+      if (this.#platform === "linux") {
+        if (this.#openFileWithXdg) {
+          await this.#openFileWithXdg(cleanTarget, {
+            allowedRoots: [allowedRoot],
+          });
+          return { ok: true, path: cleanTarget, cached };
+        }
+        if (this.#openWithXdg) {
+          await this.#openWithXdg(cleanTarget);
+          return { ok: true, path: cleanTarget, cached };
+        }
       }
       const errMsg = await this.#openPath(cleanTarget);
       if (errMsg) {
