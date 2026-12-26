@@ -1800,8 +1800,15 @@ func TestPrivacyRouterPurgeVaultAndSubmitDecisionErrorPropagation(t *testing.T) 
 	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/decisions/dec-1", map[string]any{"choice": "  fallback_local  "}, onlineDecisionParams)
 	application.submitPrivacyRouterDecision(c)
 	c.Writer.WriteHeaderNow()
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("online decision status=%d body=%s want 204", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("online decision status=%d body=%s want 200", rec.Code, rec.Body.String())
+	}
+	var decisionReceipt map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &decisionReceipt); err != nil {
+		t.Fatalf("decode decision receipt: %v", err)
+	}
+	if decisionReceipt["decision_id"] != "dec-1" || decisionReceipt["choice"] != "fallback_local" || decisionReceipt["auto_resume_allowed"] != false || decisionReceipt["auto_resume_reason"] != "denied_or_aborted" {
+		t.Fatalf("unexpected decision receipt: %+v", decisionReceipt)
 	}
 	mu.Lock()
 	if lastAction != "submit_decision" || lastPayload["decision_id"] != "dec-1" || lastPayload["choice"] != "fallback_local" {

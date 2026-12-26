@@ -1669,17 +1669,137 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Local Computer is offline; connect it to submit a Privacy Airlock decision.")
 		return
 	}
-	if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
+	result, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
 		"decision_id": decisionID,
 		"choice":      choice,
-	}); err != nil {
+	})
+	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("privacy_airlock.submit_decision_failed", "computer_id", computer.ComputerID, "error", err)
 		}
 		a.writeError(c, http.StatusServiceUnavailable, "PRIVACY_DECISION_SUBMIT_FAILED", "Unable to submit the Privacy Airlock decision on the Local Computer; it may have expired or been resolved.")
 		return
 	}
-	c.Status(http.StatusNoContent)
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, normalizePrivacyDecisionReceipt(decisionID, choice, result))
+}
+
+const (
+	privacyAutoResumeReasonVerifiedOrigin          = "verified_origin"
+	privacyAutoResumeReasonInFlightResumedDirectly = "in_flight_resumed_directly"
+	privacyAutoResumeReasonMissingOriginContext    = "missing_origin_context"
+	privacyAutoResumeReasonDeniedOrAborted         = "denied_or_aborted"
+	privacyAutoResumeReasonLegacyNoReceipt         = "legacy_no_receipt"
+	privacyAutoResumeReasonInvalidReceipt          = "invalid_receipt"
+)
+
+func safePrivacyReceiptIdentifier(m map[string]any, key string, maxLen int) string {
+	if m == nil {
+		return ""
+	}
+	raw, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxLen || !isSafeLocalAiPathSegment(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func sanitizePrivacyAutoResumeReason(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case privacyAutoResumeReasonVerifiedOrigin,
+		privacyAutoResumeReasonInFlightResumedDirectly,
+		privacyAutoResumeReasonMissingOriginContext,
+		privacyAutoResumeReasonDeniedOrAborted,
+		privacyAutoResumeReasonLegacyNoReceipt,
+		privacyAutoResumeReasonInvalidReceipt:
+		return strings.TrimSpace(raw)
+	default:
+		return ""
+	}
+}
+
+// normalizePrivacyDecisionReceipt projects the Daemon's submit_decision result
+// into a fail-closed structured receipt. Older Daemons or bare HTTP 204
+// upstreams lacking explicit auto_resume_allowed metadata always downgrade to
+// auto_resume_allowed=false so Web never guesses or sends synthetic messages.
+func normalizePrivacyDecisionReceipt(decisionID, choice string, result map[string]any) map[string]any {
+	inFlight := false
+	if result != nil {
+		if v, ok := result["in_flight"].(bool); ok {
+			inFlight = v
+		} else if v, ok := result["resumed_in_flight"].(bool); ok {
+			inFlight = v
+		}
+	}
+
+	returnedDecisionID := safePrivacyReceiptIdentifier(result, "decision_id", 128)
+	decisionMismatch := returnedDecisionID != "" && returnedDecisionID != decisionID
+
+	sessionID := safePrivacyReceiptIdentifier(result, "session_id", 256)
+	roomID := safePrivacyReceiptIdentifier(result, "room_id", 128)
+	runID := safePrivacyReceiptIdentifier(result, "run_id", 128)
+	taskID := safePrivacyReceiptIdentifier(result, "task_id", 128)
+	originVerified, _ := result["origin_verified"].(bool)
+	rawAllowed, hasExplicitReceipt := result["auto_resume_allowed"].(bool)
+	rawReason := ""
+	if result != nil {
+		if s, ok := result["auto_resume_reason"].(string); ok {
+			rawReason = sanitizePrivacyAutoResumeReason(s)
+		}
+	}
+
+	effectiveOriginVerified := !decisionMismatch && originVerified && (roomID != "" || runID != "" || taskID != "")
+	autoResumeAllowed := false
+	var autoResumeReason string
+	switch {
+	case decisionMismatch:
+		autoResumeReason = privacyAutoResumeReasonInvalidReceipt
+	case choice != "pseudonymize_and_send":
+		autoResumeReason = privacyAutoResumeReasonDeniedOrAborted
+	case inFlight:
+		autoResumeReason = privacyAutoResumeReasonInFlightResumedDirectly
+	case !hasExplicitReceipt:
+		autoResumeReason = privacyAutoResumeReasonLegacyNoReceipt
+	case rawAllowed && effectiveOriginVerified && roomID != "" && runID != "" && sessionID != "":
+		autoResumeAllowed = true
+		autoResumeReason = privacyAutoResumeReasonVerifiedOrigin
+	default:
+		if rawReason != "" && rawReason != privacyAutoResumeReasonVerifiedOrigin {
+			autoResumeReason = rawReason
+		} else {
+			autoResumeReason = privacyAutoResumeReasonMissingOriginContext
+		}
+	}
+
+	receipt := map[string]any{
+		"decision_id":         decisionID,
+		"choice":              choice,
+		"resolved":            true,
+		"in_flight":           inFlight,
+		"resumed_in_flight":   inFlight,
+		"origin_verified":     effectiveOriginVerified,
+		"auto_resume_allowed": autoResumeAllowed,
+		"auto_resume_reason":  autoResumeReason,
+	}
+	if sessionID != "" && !decisionMismatch {
+		receipt["session_id"] = sessionID
+	}
+	if effectiveOriginVerified {
+		if roomID != "" {
+			receipt["room_id"] = roomID
+		}
+		if runID != "" {
+			receipt["run_id"] = runID
+		}
+		if taskID != "" {
+			receipt["task_id"] = taskID
+		}
+	}
+	return receipt
 }
 
 func (a *App) setSavingsReferenceModel(c *gin.Context) {
@@ -2209,6 +2329,9 @@ func (a *App) fetchNodeServicesJSON(
 			}
 		}
 		return nil, statusErr
+	}
+	if resp.StatusCode == http.StatusNoContent {
+		return map[string]any{}, nil
 	}
 	var decoded map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
