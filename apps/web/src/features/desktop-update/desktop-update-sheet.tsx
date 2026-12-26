@@ -206,7 +206,7 @@ export function DesktopUpdateSheet({
   changelogLoading,
   onClose,
   onDismissRollback,
-  onInstall,
+  onInstall: runInstall,
   onInstallNow,
   onCancelWait,
   onCancelDownload,
@@ -224,6 +224,9 @@ export function DesktopUpdateSheet({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const [notesOverflowBottom, setNotesOverflowBottom] = useState(false);
   const kind = resolveSheetKind(state, rollbackNotice);
+  const onInstall = useCallback(() => {
+    void runInstall();
+  }, [runInstall]);
 
   const updateNotesOverflow = useCallback(() => {
     const el = notesBodyRef.current;
@@ -902,7 +905,7 @@ export function DesktopUpdateSheet({
                     const shouldClose = !(
                       state?.kind === "available" && state.downloadPending
                     );
-                    void Promise.resolve(onInstall()).then((ok) => {
+                    void Promise.resolve(runInstall()).then((ok) => {
                       if (ok !== false && shouldClose) {
                         onClose();
                       }
@@ -928,9 +931,7 @@ export function DesktopUpdateSheet({
                   data-autofocus-target
                   data-voice-risk="never"
                   disabled={actionBusy}
-                  onClick={() => {
-                    void onInstall();
-                  }}
+                  onClick={onInstall}
                   type="button"
                 >
                   {t(m.updateNow)}
