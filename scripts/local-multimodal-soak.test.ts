@@ -23,6 +23,9 @@ import {
   startSupervisedMockGateway,
   localFetch,
   discoverModels,
+  runChatProbe,
+  chatGate,
+  probeUntil,
   runAsrProbe,
   isValidWav,
   serializeLedger,
@@ -443,7 +446,10 @@ describe("scripts/local-multimodal-soak.mjs", () => {
       expect(report.passed).toBe(false);
       expect(report.smokePassed).toBe(true);
       // Connectivity probes passed even though blank synthetic PNG/WAV returned "".
-      expect(report.gates.chat).toBe("pass");
+      // The stub sends only one text delta, so there is no decode interval.
+      expect(report.metrics.chat.ok).toBeGreaterThan(0);
+      expect(report.metrics.chat.decodeTokPerSecAvg).toBeNull();
+      expect(report.gates.chat).toBe("unmeasured");
       expect(report.gates.embeddings).toBe("pass");
       expect(report.gates.tts).toBe("pass");
       expect(report.metrics.ocr.connectivityPassed).toBe(true);
@@ -609,7 +615,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--gateway-url",
         stub.baseUrl,
         "--duration-sec",
-        "0.001",
+        "0.2",
       ]);
       const { report } = await runMultimodalSoak(opts);
       expect(report.metrics.chat.total).toBe(0);
@@ -637,7 +643,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--gateway-url",
         stub.baseUrl,
         "--duration-sec",
-        "0.001",
+        "0.2",
       ]);
       const { report } = await runMultimodalSoak(opts);
       expect(report.gates.chat).toBe("fail");
@@ -658,7 +664,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--target-pid",
         "4242",
         "--duration-sec",
-        "0.001",
+        "0.2",
       ]);
       const tree = computeProcessTreeMetrics("4242 1 1024 Ss", opts.targetPids);
       const { report } = await runMultimodalSoak(opts, {
@@ -1073,6 +1079,128 @@ describe("soak sample contracts", () => {
       await expect(loadLabeledCorpus(dir)).rejects.toThrow(/WAVE/);
     } finally {
       await rm(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("bounded chat samples", () => {
+  const arg = ["http://127.0.0.1:8000", "", "llm", false];
+  const delta = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\n';
+  const done = "data: [DONE]\n\n";
+  it.each(["data: [DONE]", "data: [DONE]\n", "data: [DONE]\r\n"])(
+    "rejects a terminal line without a blank separator %#",
+    async (tail) => {
+      vi.stubGlobal("fetch", async () => new Response(delta + tail));
+      try {
+        expect(await runChatProbe(...arg)).toMatchObject({
+          ok: false,
+          incomplete: true,
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+  it("does not invent a throughput interval for one read or let cancels cover truncation", async () => {
+    vi.stubGlobal("fetch", async () => new Response(delta + delta + done));
+    try {
+      expect(await runChatProbe(...arg)).toMatchObject({
+        ok: true,
+        tokPerSec: null,
+      });
+      const sample = {
+        total: 50,
+        ok: 33,
+        cancelled: 16,
+        ttftMs: 20,
+        tokPerSec: 10,
+      };
+      expect(chatGate({ ...sample, incomplete: 1 })).toBe("fail");
+      const boundary = { ...sample, ok: 49, cancelled: 0 };
+      expect(chatGate({ ...boundary, incomplete: 0 })).toBe("pass");
+      expect(chatGate({ ...boundary, incomplete: 1 })).toBe("fail");
+      expect(chatGate({ ...sample, ok: 34, incomplete: 0 })).toBe("pass");
+      expect(
+        chatGate({ ...sample, ok: 34, incomplete: 0, tokPerSec: null }),
+      ).toBe("unmeasured");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("measures only content delivered after the first token across partial frames", async () => {
+    vi.useFakeTimers();
+    try {
+      const stream = new ReadableStream({
+        start(controller) {
+          const push = (s) => controller.enqueue(new TextEncoder().encode(s));
+          push(delta + "da");
+          setTimeout(() => push(delta.slice(2) + "data: [DONE]\r\n"), 25);
+          setTimeout(() => {
+            push("\r\n");
+            controller.close();
+          }, 100);
+        },
+      });
+      vi.stubGlobal("fetch", async () => new Response(stream));
+      const pending = runChatProbe(...arg);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await pending).toMatchObject({ ok: true, tokPerSec: 40 });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+  it("does not start a probe outside the window or count a missing first token as a cancel", async () => {
+    const request = vi.fn(async () => new Response(done));
+    vi.stubGlobal("fetch", request);
+    try {
+      expect(
+        await probeUntil(performance.now(), runChatProbe, ...arg),
+      ).toBeNull();
+      expect(request).not.toHaveBeenCalled();
+      expect(await runChatProbe(arg[0], "", "llm", true)).toMatchObject({
+        ok: false,
+        cancelled: false,
+        incomplete: true,
+      });
+      request.mockImplementationOnce(async () => new Response(delta));
+      expect(await runChatProbe(arg[0], "", "llm", true)).toMatchObject({
+        ok: true,
+        cancelled: true,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("aborts a keepalive-only body at the sampling boundary", async () => {
+    vi.useFakeTimers();
+    try {
+      const aborted = vi.fn();
+      vi.stubGlobal(
+        "fetch",
+        async (_url, init) =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+                init.signal.addEventListener("abort", () => {
+                  aborted();
+                  controller.error(init.signal.reason);
+                });
+              },
+            }),
+          ),
+      );
+      const pending = probeUntil(performance.now() + 75, runChatProbe, ...arg);
+      await vi.advanceTimersByTimeAsync(74);
+      expect(aborted).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toBeNull();
+      expect(aborted).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
   });
 });

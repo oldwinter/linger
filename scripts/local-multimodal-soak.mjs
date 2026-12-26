@@ -1397,13 +1397,13 @@ export async function startSupervisedMockGateway({
     getWorkerPid: () => worker?.child.pid ?? null,
     getCurrentEpoch: () => currentEpoch,
     injectSigkill,
-    sampleWorkerRssBytes: async () => {
+    sampleWorkerRssBytes: async (signal) => {
       const target = worker;
       if (!liveWorker(target)) return null;
       try {
         const resp = await localFetch(
           `http://127.0.0.1:${target.port}/health`,
-          {},
+          { signal },
           request,
         );
         if (!resp.ok) return null;
@@ -1475,10 +1475,11 @@ function chatModelState(data, chatModelId) {
     : null;
 }
 
-async function pollChatModelState(baseUrl, apiKey, chatModelId) {
+async function pollChatModelState(baseUrl, apiKey, chatModelId, signal) {
   if (!chatModelId) return null;
   try {
     const resp = await localFetch(`${baseUrl}/v1/models`, {
+      signal,
       headers: buildAuthHeaders(apiKey),
     });
     if (!resp.ok) return null;
@@ -1490,7 +1491,54 @@ async function pollChatModelState(baseUrl, apiKey, chatModelId) {
   }
 }
 
-async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
+// A run may finish between modalities. A deliberate end-of-window abort
+// contributes no sample, unlike an unexpected EOF during a measured stream.
+export async function probeUntil(deadlineMs, probe, ...args) {
+  const remaining = Math.ceil(deadlineMs - performance.now());
+  if (remaining <= 0) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    Math.min(remaining, 2_147_483_647),
+  );
+  try {
+    const sample = await probe(...args, controller.signal);
+    return controller.signal.aborted ? null : sample;
+  } catch (err) {
+    if (controller.signal.aborted) return null;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function chatGate({
+  total,
+  ok,
+  cancelled,
+  incomplete,
+  ttftMs,
+  tokPerSec,
+}) {
+  if (incomplete > 0) return "fail";
+  const measured = total - cancelled;
+  if (measured === 0) return "unmeasured";
+  if (
+    ok / measured < 1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate ||
+    ttftMs > C9_2_SOAK_THRESHOLDS.maxWarmTtftP50Ms
+  )
+    return "fail";
+  if (!Number.isFinite(tokPerSec)) return "unmeasured";
+  return tokPerSec >= C9_2_SOAK_THRESHOLDS.minDecodeTokPerSec ? "pass" : "fail";
+}
+
+export async function runChatProbe(
+  baseUrl,
+  apiKey,
+  model,
+  cancelMidStream,
+  signal,
+) {
   const started = performance.now();
   const controller = new AbortController();
   const body = JSON.stringify({
@@ -1508,6 +1556,12 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
   });
   let ttftMs = null;
   let contentChunks = 0;
+  let lastContentMs = null;
+  const incomplete = {
+    ok: false,
+    cancelled: false,
+    incomplete: true,
+  };
   let completionTokens = null;
   let finished = false;
   try {
@@ -1515,7 +1569,9 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
       body,
-      signal: controller.signal,
+      signal: signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal,
     });
     if (!resp.ok || !resp.body) {
       return { ok: false, status: resp.status, cancelled: false };
@@ -1525,25 +1581,32 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
     const decoder = new TextDecoder();
     let pending = "";
     for await (const chunk of resp.body) {
+      const arrived = performance.now() - started;
       pending += decoder.decode(chunk, { stream: true });
-      const lines = pending.split(/\r?\n/u);
-      pending = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
+      const frames = pending.split(/\r?\n\r?\n/u);
+      pending = frames.pop();
+      if (pending.length > MIB) return incomplete;
+      for (const frame of frames) {
+        const data = frame
+          .split(/\r?\n/u)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n")
+          .trim();
         if (!data) continue;
         if (data === "[DONE]") {
           finished = true;
           break;
         }
         const event = JSON.parse(data);
-        if (event.error) return { ok: false, cancelled: false };
+        if (event.error) return incomplete;
         const count = event.usage?.completion_tokens;
         if (Number.isSafeInteger(count) && count > 0) completionTokens = count;
         const content = event.choices?.[0]?.delta?.content;
         if (typeof content !== "string" || !content) continue;
-        ttftMs ??= performance.now() - started;
-        contentChunks += 1;
+        ttftMs ??= arrived;
+        lastContentMs = arrived;
+        contentChunks++;
         if (cancelMidStream) {
           controller.abort();
           return { ok: true, cancelled: true, ttftMs };
@@ -1551,27 +1614,28 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
       }
       if (finished) break;
     }
-    if (!finished || ttftMs === null) return { ok: false, cancelled: false };
-    const totalMs = Math.max(1, performance.now() - started);
-    const decodeMs = Math.max(1, totalMs - ttftMs);
+    if (!finished || ttftMs === null) return incomplete;
+    const decodeMs = lastContentMs - ttftMs;
+    const postFirst = (completionTokens ?? contentChunks) - 1;
     return {
       ok: true,
       cancelled: false,
       ttftMs,
-      durationMs: totalMs,
-      tokPerSec: (completionTokens ?? contentChunks) / (decodeMs / 1000),
+      durationMs: performance.now() - started,
+      tokPerSec:
+        decodeMs > 0 && postFirst > 0 ? (postFirst * 1000) / decodeMs : null,
     };
-  } catch (err) {
-    if (cancelMidStream && controller.signal.aborted && ttftMs !== null) {
-      return { ok: true, cancelled: true, ttftMs };
-    }
-    return { ok: false, error: String(err?.message ?? err), cancelled: false };
+  } catch {
+    return incomplete;
+  } finally {
+    controller.abort();
   }
 }
 
-async function runEmbeddingProbe(baseUrl, apiKey, model) {
+async function runEmbeddingProbe(baseUrl, apiKey, model, signal) {
   const started = performance.now();
   const resp = await localFetch(`${baseUrl}/v1/embeddings`, {
+    signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -1600,6 +1664,7 @@ export async function runAsrProbe(
   fixtureIdx,
   expectedText,
   isMock,
+  signal,
 ) {
   const started = performance.now();
   const form = new FormData();
@@ -1614,6 +1679,7 @@ export async function runAsrProbe(
     ? `${baseUrl}/v1/audio/transcriptions?fixture=${fixtureIdx}`
     : `${baseUrl}/v1/audio/transcriptions`;
   const resp = await localFetch(url, {
+    signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey),
     body: form,
@@ -1675,9 +1741,10 @@ export function isValidWav(bytes) {
   return samples;
 }
 
-async function runTtsProbe(baseUrl, apiKey, model) {
+async function runTtsProbe(baseUrl, apiKey, model, signal) {
   const started = performance.now();
   const resp = await localFetch(`${baseUrl}/v1/audio/speech`, {
+    signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -1704,6 +1771,7 @@ async function runOcrProbe(
   expectedText,
   encodingKind,
   isMock,
+  signal,
 ) {
   const started = performance.now();
   let resp;
@@ -1722,6 +1790,7 @@ async function runOcrProbe(
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
     resp = await localFetch(url, {
+      signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey),
       body: form,
@@ -1731,6 +1800,7 @@ async function runOcrProbe(
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
     resp = await localFetch(url, {
+      signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
       body: JSON.stringify({
@@ -1743,6 +1813,7 @@ async function runOcrProbe(
     const params = new URLSearchParams({ model });
     if (isMock) params.set("fixture", String(fixtureIdx));
     resp = await localFetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
+      signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": effectiveMime }),
       body: imageBuf,
@@ -1817,8 +1888,8 @@ export function formatMarkdownLedger(report) {
     "",
     "| Metric | Measured | Gate | Status |",
     "| --- | --- | --- | --- |",
-    `| Warm Chat TTFT (P50 / P95) | ${m.chat.total === 0 ? "N/A (no chat model)" : `${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms`} | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${formatGateBadge(g.chat)} |`,
-    `| Chat Decode Throughput | ${m.chat.total === 0 ? "N/A (no chat model)" : `${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled})`} | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${formatGateBadge(g.chat)} |`,
+    `| Warm Chat TTFT (P50 / P95) | ${m.chat.ttftP50Ms === null ? "N/A (no completed chat)" : `${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms`} | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${formatGateBadge(g.chat)} |`,
+    `| Chat Decode Throughput | ${m.chat.decodeTokPerSecAvg === null ? "N/A (no observed decode interval)" : `${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled})`} | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${formatGateBadge(g.chat)} |`,
     `| Embeddings Latency (P50 / P95) | ${m.embeddings.total === 0 ? "N/A (no embedding model)" : `${m.embeddings.p50Ms} ms / ${m.embeddings.p95Ms} ms (${m.embeddings.ok}/${m.embeddings.total})`} | error <= 2% | ${formatGateBadge(g.embeddings)} |`,
     `| Local OCR CER & Latency | ${ocrMeasuredText} | CER <= ${report.thresholds.maxOcrCer} | ${formatGateBadge(g.ocr)} |`,
     `| Local ASR WER & Latency | ${asrMeasuredText} | WER <= ${report.thresholds.maxAsrWer} | ${formatGateBadge(g.asr)} |`,
@@ -1862,6 +1933,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
   const chatTps = [];
   let chatOk = 0;
   let chatCancelled = 0;
+  let chatIncomplete = 0;
   let chatTotal = 0;
   const embedLat = [];
   let embedOk = 0;
@@ -1947,10 +2019,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
     let round = 0;
     const ocrEncodings = ["multipart", "json", "raw"];
 
-    while (round === 0 || performance.now() < deadlineMs) {
+    while (performance.now() < deadlineMs) {
       // Inject scheduled SIGKILLs in mock mode to exercise real worker crash recovery.
       while (
         isMock &&
+        performance.now() < deadlineMs &&
         nextKillIdx < sigkillSchedule.length &&
         (performance.now() >= sigkillSchedule[nextKillIdx] ||
           (round > 0 && performance.now() + 250 >= deadlineMs))
@@ -1963,32 +2036,40 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       // 1. Chat streaming (every 3rd round exercises mid-stream client cancellation).
       if (models.chat) {
-        chatTotal += 1;
-        const chatRes = await runChatProbe(
+        const chatRes = await probeUntil(
+          deadlineMs,
+          runChatProbe,
           baseUrl,
           apiKey,
           models.chat,
           round % 3 === 1,
         );
+        if (!chatRes) break;
+        chatTotal += 1;
+        if (chatRes.incomplete) chatIncomplete++;
         if (chatRes.ok) {
           if (chatRes.cancelled) {
             chatCancelled += 1;
           } else {
             chatOk += 1;
             chatTtfts.push(chatRes.ttftMs);
-            chatTps.push(chatRes.tokPerSec);
+            if (Number.isFinite(chatRes.tokPerSec))
+              chatTps.push(chatRes.tokPerSec);
           }
         }
       }
 
       // 2. Embeddings.
       if (models.embedding) {
-        embedTotal += 1;
-        const embRes = await runEmbeddingProbe(
+        const embRes = await probeUntil(
+          deadlineMs,
+          runEmbeddingProbe,
           baseUrl,
           apiKey,
           models.embedding,
         );
+        if (!embRes) break;
+        embedTotal += 1;
         if (embRes.ok) {
           embedOk += 1;
           embedLat.push(embRes.latencyMs);
@@ -1997,7 +2078,6 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       // 3. Local ASR (JSON text + WER when corpus/mock provides ground truth).
       if (models.asr) {
-        asrTotal += 1;
         let wavBuf;
         let wavName = "soak.wav";
         let asrIdx = round % ASR_QUALITY_CORPUS.length;
@@ -2013,7 +2093,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
             ? ASR_QUALITY_CORPUS[asrIdx].expectedText
             : null;
         }
-        const asrRes = await runAsrProbe(
+        const asrRes = await probeUntil(
+          deadlineMs,
+          runAsrProbe,
           baseUrl,
           apiKey,
           models.asr,
@@ -2023,6 +2105,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
           expectedText,
           isMock,
         );
+        if (!asrRes) break;
+        asrTotal += 1;
         if (asrRes.wer !== null) asrWers.push(asrRes.wer);
         if (asrRes.ok) {
           asrOk += 1;
@@ -2032,8 +2116,15 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       // 4. Local TTS (WAV header & payload integrity).
       if (models.tts) {
+        const ttsRes = await probeUntil(
+          deadlineMs,
+          runTtsProbe,
+          baseUrl,
+          apiKey,
+          models.tts,
+        );
+        if (!ttsRes) break;
         ttsTotal += 1;
-        const ttsRes = await runTtsProbe(baseUrl, apiKey, models.tts);
         if (ttsRes.ok) {
           ttsOk += 1;
           ttsLat.push(ttsRes.latencyMs);
@@ -2042,7 +2133,6 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       // 5. Local OCR (cycling multipart, json base64, raw binary + CER when corpus/mock provides ground truth).
       if (models.ocr) {
-        ocrTotal += 1;
         let imgBuf;
         let imgMime = "image/png";
         let imgName = "soak.png";
@@ -2060,7 +2150,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
             ? OCR_QUALITY_CORPUS[ocrIdx].expectedText
             : null;
         }
-        const ocrRes = await runOcrProbe(
+        const ocrRes = await probeUntil(
+          deadlineMs,
+          runOcrProbe,
           baseUrl,
           apiKey,
           models.ocr,
@@ -2072,6 +2164,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
           ocrEncodings[round % ocrEncodings.length],
           isMock,
         );
+        if (!ocrRes) break;
+        ocrTotal += 1;
         if (ocrRes.cer !== null) ocrCers.push(ocrRes.cer);
         if (ocrRes.ok) {
           ocrOk += 1;
@@ -2081,11 +2175,14 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       // Observe real primary LLM residency state from /v1/models when exposed.
       if (models.chat) {
-        const observedState = await pollChatModelState(
+        const observedState = await probeUntil(
+          deadlineMs,
+          pollChatModelState,
           baseUrl,
           apiKey,
           models.chat,
         );
+        if (observedState === null && performance.now() >= deadlineMs) break;
         if (observedState !== null) {
           if (prevChatState === "loaded" && observedState !== "loaded") {
             llmEvictionTransitions += 1;
@@ -2099,7 +2196,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
       if (clientRss > clientPeakRssBytes) clientPeakRssBytes = clientRss;
 
       if (isMock) {
-        const workerRss = await mockGw.sampleWorkerRssBytes();
+        const workerRss = await probeUntil(
+          deadlineMs,
+          mockGw.sampleWorkerRssBytes,
+        );
+        if (workerRss === null && performance.now() >= deadlineMs) break;
         if (!validRss(workerRss)) missedTreeSample = true;
         else if (
           measuredPeakRssBytes === null ||
@@ -2131,20 +2232,6 @@ export async function runMultimodalSoak(opts, deps = {}) {
       }
 
       round += 1;
-      if (
-        isMock &&
-        round >= 2 &&
-        nextKillIdx < sigkillSchedule.length &&
-        performance.now() >= deadlineMs
-      ) {
-        // Ensure all scheduled SIGKILL injections execute even for very short mock durations.
-        while (nextKillIdx < sigkillSchedule.length) {
-          const res = await mockGw.injectSigkill();
-          sigkillEvents.push(res);
-
-          nextKillIdx += 1;
-        }
-      }
     }
 
     const recoverySummary = isMock
@@ -2170,7 +2257,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
     const chatTtftP50 = percentile(chatTtfts, 0.5);
     const chatTtftP95 = roundNum(percentile(chatTtfts, 0.95), 1);
-    const chatDecodeAvg = mean(chatTps);
+    const chatDecodeAvg = chatTps.length ? mean(chatTps) : null;
     const meanOcrCer = ocrCers.length > 0 ? mean(ocrCers) : null;
     const meanAsrWer = asrWers.length > 0 ? mean(asrWers) : null;
 
@@ -2203,15 +2290,14 @@ export async function runMultimodalSoak(opts, deps = {}) {
     const oomEvents = null;
 
     // Tri-state gate evaluation: "pass" | "fail" | "unmeasured" (zero false greens).
-    const chatStatus =
-      chatTotal === 0
-        ? "unmeasured"
-        : okRate(chatOk + chatCancelled, chatTotal) >=
-              1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
-            chatTtftP50 <= C9_2_SOAK_THRESHOLDS.maxWarmTtftP50Ms &&
-            chatDecodeAvg >= C9_2_SOAK_THRESHOLDS.minDecodeTokPerSec
-          ? "pass"
-          : "fail";
+    const chatStatus = chatGate({
+      total: chatTotal,
+      ok: chatOk,
+      cancelled: chatCancelled,
+      incomplete: chatIncomplete,
+      ttftMs: chatTtftP50,
+      tokPerSec: chatDecodeAvg,
+    });
 
     const embeddingsStatus =
       embedTotal === 0
@@ -2348,6 +2434,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
           total: chatTotal,
           ok: chatOk,
           cancelled: chatCancelled,
+          incomplete: chatIncomplete,
           ttftP50Ms: chatTtfts.length ? roundNum(chatTtftP50, 1) : null,
           ttftP95Ms: chatTtfts.length ? chatTtftP95 : null,
           decodeTokPerSecAvg: chatTps.length
