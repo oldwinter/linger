@@ -25,8 +25,15 @@ import type {
 export function formatOpsCanvasError(
   error: OpsCanvasActionError,
   t: Translator,
+  simple = true,
 ): string {
   switch (error.code) {
+    case "OPS_CANVAS_NON_COMPLETABLE_SOURCE":
+      return t(
+        simple
+          ? m.noticeNonCompletableSourceEveryday
+          : m.noticeNonCompletableSourceEngineering,
+      );
     case "OPS_CANVAS_SELF_DEPENDENCY":
       return t(m.errSelfDependency);
     case "OPS_CANVAS_DEPENDENCY_CYCLE":
@@ -96,6 +103,7 @@ export interface OpsCanvasConflictBarProps {
   readonly projectedById: ReadonlyMap<string, OpsCanvasProjectedNode>;
   readonly simple: boolean;
   readonly readOnly: boolean;
+  readonly approvalDrawerOpen: boolean;
   readonly queuingPairKey: string | null;
   readonly onQueueAfter: (waitForNodeId: string, queuedNodeId: string) => void;
   readonly onFocusNode: (nodeId: string) => void;
@@ -113,6 +121,7 @@ export interface OpsCanvasConflictBarProps {
  */
 export function OpsCanvasConflictBar({
   actionError,
+  approvalDrawerOpen,
   conflicts,
   onCancelPendingWire,
   onConfirmPendingWire,
@@ -144,7 +153,9 @@ export function OpsCanvasConflictBar({
   return (
     <div
       className="pointer-events-none absolute inset-x-3 bottom-14 z-30 flex flex-col items-center gap-2"
+      data-approval-clearance={approvalDrawerOpen ? "true" : "false"}
       data-testid="ops-canvas-conflict-bar"
+      style={approvalDrawerOpen ? { paddingRight: "22rem" } : undefined}
     >
       {actionError ? (
         <div
@@ -155,7 +166,7 @@ export function OpsCanvasConflictBar({
           <span className="flex min-w-0 items-center gap-2">
             <Icon className="shrink-0" icon={Alert02Icon} size={14} />
             <span className="truncate">
-              {formatOpsCanvasError(actionError, t)}
+              {formatOpsCanvasError(actionError, t, simple)}
             </span>
           </span>
           <button

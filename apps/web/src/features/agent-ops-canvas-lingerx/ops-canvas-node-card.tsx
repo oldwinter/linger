@@ -22,7 +22,11 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { statusToCalmTone, truncateCodePoints } from "./ops-canvas-model";
+import {
+  isNodeNeedingAttention,
+  statusToCalmTone,
+  truncateCodePoints,
+} from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   OpsCanvasNodeGeometry,
@@ -227,7 +231,7 @@ export function OpsCanvasNodeCard({
 }: OpsCanvasNodeCardProps) {
   const t = useT();
   const { node } = projected;
-  const isNeedsYou = node.status === "needs_you" || node.kind === "approval";
+  const isNeedsYou = isNodeNeedingAttention(node);
   const isRoomKind = node.kind === "room" || node.kind === "side_chat";
   const roomHref = node.roomId
     ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(node.roomId)}/chat`
@@ -293,6 +297,7 @@ export function OpsCanvasNodeCard({
       className={cn(
         "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-shadow hover:shadow-md active:cursor-grabbing",
         borderClass,
+        isExpandedRoom ? "z-20" : selected ? "z-10" : undefined,
       )}
       data-ops-node-id={node.id}
       data-ops-node-kind={node.kind}
@@ -327,8 +332,7 @@ export function OpsCanvasNodeCard({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <CalmStatusDot size="xs" tone={statusToCalmTone(node.status)} />
+        <div className="flex shrink-0 items-center">
           <StatusPill tone={statusPillTone(node.status)}>
             {t(statusLabelMessage(node.status))}
           </StatusPill>

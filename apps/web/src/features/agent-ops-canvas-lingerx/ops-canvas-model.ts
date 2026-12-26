@@ -41,6 +41,14 @@ export function isCompletableNodeKind(kind: OpsCanvasNodeKind): boolean {
   return kind === "task" || kind === "agent" || kind === "automation";
 }
 
+/** Unified attention predicate shared across HUD, cards, mobile outline, and approval drawer. */
+export function isNodeNeedingAttention(node: OpsCanvasNode): boolean {
+  return (
+    node.status === "needs_you" ||
+    (node.kind === "approval" && node.status !== "done")
+  );
+}
+
 export function normalizeLens(
   viewMode: OpsCanvasViewMode | null | undefined,
 ): OpsCanvasLens {
@@ -250,7 +258,7 @@ export function computeAutoLayout(
   const result = new Map<string, OpsCanvasNodeGeometry>();
   const sorted = [...nodes].sort(compareNodesForLayout);
   const colStride = OPS_CANVAS_DETAIL_WIDTH + 96;
-  const rowStride = OPS_CANVAS_DETAIL_HEIGHT + 56;
+  const rowStride = OPS_CANVAS_DETAIL_HEIGHT + 84;
 
   if (lens === "lanes") {
     const laneCounts = new Map<number, number>();

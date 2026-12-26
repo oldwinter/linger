@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LiveStudioPage } from "@/features/live-studio/live-studio-page";
 import type { StudioApprovalDrawer } from "@/features/live-studio/studio-approval-drawer";
+import { needsYouInboxQueryKey } from "@/features/rooms/action-center/use-needs-you-inbox";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
@@ -998,5 +999,389 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
       await screen.findByTestId("ops-canvas-mobile-outline"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("ops-canvas-stage")).toBeNull();
+  });
+
+  it("handles P1-3 approval auto-close state machine: no-approvalId stays open, last decision -> [] closes, snapshot clear prevents ghost reopen", async () => {
+    // (a) Node without approvalId stays open cleanly when inbox has other decisions
+    const runtimeA = createTestTeamHubRuntime();
+    runtimeA.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      decisions: [
+        {
+          card: {
+            kind: "room_creation",
+            requester: {
+              display_name: "Other Agent",
+              id: "agent-other",
+              kind: "agent",
+              tenant_id: runtimeA.seed.tenant.id,
+            },
+            status: "pending",
+            title: "Other room",
+            version: 1,
+          },
+          created_at: "2026-12-26T09:00:00Z",
+          decision_id: "dec-other",
+          message_id: "msg-other",
+          room_id: "room-1",
+          room_name: "Release Room",
+          tenant_id: runtimeA.seed.tenant.id,
+        },
+      ],
+      waiting_work_items: [],
+    }));
+    runtimeA.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        makeRichSnapshot({
+          conflicts: [],
+          nodes: [
+            {
+              agentId: "agent-1",
+              blockedBy: [],
+              id: "task:wait-no-approval-id",
+              kind: "task",
+              roomId: "room-1",
+              status: "needs_you",
+              summary: "Waiting for human reply",
+              taskId: "wait-no-approval-id",
+              title: "Reply Needed Task",
+              triggers: [],
+              updatedAt: "2026-12-26T09:00:00Z",
+            },
+          ],
+        }),
+    );
+    const viewA = renderCanvas({ runtime: runtimeA });
+    await screen.findByTestId("ops-canvas-stage");
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handle-task:wait-no-approval-id"),
+    );
+    expect(
+      await screen.findByTestId("stub-approval-drawer"),
+    ).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.getByTestId("stub-approval-drawer")).toBeInTheDocument();
+    viewA.view.unmount();
+
+    // (b) Resolving the very last pending decision (decisions transitions [dec-1] -> []) auto-closes
+    const runtimeB = createTestTeamHubRuntime();
+    let pendingDecisions = [
+      {
+        card: {
+          kind: "room_creation",
+          requester: {
+            display_name: "Builder Alpha",
+            id: "agent-1",
+            kind: "agent",
+            tenant_id: runtimeB.seed.tenant.id,
+          },
+          status: "pending",
+          title: "Create Room",
+          version: 1,
+        },
+        created_at: "2026-12-26T09:00:00Z",
+        decision_id: "dec-1",
+        message_id: "msg-dec-1",
+        room_id: "room-1",
+        room_name: "Release Room",
+        tenant_id: runtimeB.seed.tenant.id,
+      },
+    ];
+    runtimeB.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      decisions: pendingDecisions,
+      waiting_work_items: [],
+    }));
+    runtimeB.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => makeRichSnapshot({ conflicts: [] }),
+    );
+    const viewB = renderCanvas({ runtime: runtimeB });
+    await screen.findByTestId("ops-canvas-stage");
+    fireEvent.click(screen.getByTestId("ops-canvas-handle-task:wi-2"));
+    expect(
+      await screen.findByTestId("stub-approval-drawer"),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        runtimeB.server.requestsTo(
+          "GET",
+          "/v0/tenants/{tenantId}/inbox/needs-you",
+        ).length,
+      ).toBeGreaterThan(0);
+    });
+
+    pendingDecisions = [];
+    await act(async () => {
+      await viewB.queryClient.invalidateQueries({
+        queryKey: needsYouInboxQueryKey(runtimeB.seed.tenant.id),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+    });
+    viewB.view.unmount();
+
+    // (c) Snapshot transitioning node out of attention genuinely clears approvalTarget (no ghost reopen)
+    const runtimeC = createTestTeamHubRuntime();
+    let nodeStatus: "needs_you" | "working" = "needs_you";
+    runtimeC.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        makeRichSnapshot({
+          conflicts: [],
+          nodes: [
+            {
+              agentId: "agent-1",
+              approvalId: "dec-1",
+              blockedBy: [],
+              id: "task:wi-2",
+              kind: "task",
+              roomId: "room-1",
+              status: nodeStatus,
+              summary: "Approval task",
+              taskId: "wi-2",
+              title: "Publish Release Notes",
+              triggers: [],
+              updatedAt: "2026-12-26T09:00:00Z",
+            },
+          ],
+          revision: `rev_${nodeStatus}`,
+        }),
+    );
+    const viewC = renderCanvas({ runtime: runtimeC });
+    await screen.findByTestId("ops-canvas-stage");
+    fireEvent.click(screen.getByTestId("ops-canvas-handle-task:wi-2"));
+    expect(
+      await screen.findByTestId("stub-approval-drawer"),
+    ).toBeInTheDocument();
+
+    nodeStatus = "working";
+    await act(async () => {
+      await viewC.queryClient.invalidateQueries({
+        queryKey: ["teamhub", runtimeC.seed.tenant.id, "ops-canvas-snapshot"],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+    });
+
+    // Transition back to needs_you — drawer must NOT ghost-reopen!
+    nodeStatus = "needs_you";
+    await act(async () => {
+      await viewC.queryClient.invalidateQueries({
+        queryKey: ["teamhub", runtimeC.seed.tenant.id, "ops-canvas-snapshot"],
+      });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+    viewC.view.unmount();
+  });
+
+  it("ignores Cmd/Ctrl/Alt modifiers, form inputs, and external modal dialogs for global canvas shortcuts (P1-4)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeRichSnapshot({ conflicts: [] }),
+    );
+    renderCanvas({ runtime });
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    expect(stage).toHaveAttribute("data-ops-zoom", "1.00");
+
+    // System modifiers must not hijack zoom or Red-Light Flight
+    fireEvent.keyDown(window, { key: "+", metaKey: true });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "-" });
+    fireEvent.keyDown(window, { altKey: true, key: "n" });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "0" });
+    expect(stage).toHaveAttribute("data-ops-zoom", "1.00");
+    expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+
+    // Typing inside an input element must not fire shortcuts
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    fireEvent.keyDown(input, { key: "n" });
+    fireEvent.keyDown(input, { key: "+" });
+    expect(stage).toHaveAttribute("data-ops-zoom", "1.00");
+    expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+    input.remove();
+
+    // Open external modal dialog outside canvas must block shortcuts
+    const externalModal = document.createElement("div");
+    externalModal.setAttribute("role", "dialog");
+    externalModal.setAttribute("aria-modal", "true");
+    document.body.appendChild(externalModal);
+    fireEvent.keyDown(window, { key: "n" });
+    fireEvent.keyDown(window, { key: "+" });
+    expect(stage).toHaveAttribute("data-ops-zoom", "1.00");
+    expect(screen.queryByTestId("stub-approval-drawer")).toBeNull();
+    externalModal.remove();
+  });
+
+  it("prevents pointercancel commits, preserves unsaved drag coordinates across resize, avoids drag-end SSE snapback, and elevates expanded rooms (P1-1, P1-5, P2-1)", async () => {
+    // Non-completable source error messages localize for Everyday vs Engineering
+    expect(
+      formatOpsCanvasError(
+        { code: "OPS_CANVAS_NON_COMPLETABLE_SOURCE" },
+        translate,
+        true,
+      ),
+    ).toContain("assistants");
+    expect(
+      formatOpsCanvasError(
+        { code: "OPS_CANVAS_NON_COMPLETABLE_SOURCE" },
+        translate,
+        false,
+      ),
+    ).toContain("Agents");
+
+    let resizeCallback: ResizeObserverCallback | null = null;
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+
+    const runtime = createTestTeamHubRuntime();
+    let layoutPutCalls = 0;
+    let lastSavedX = 400;
+    let remoteSnapshot = makeRichSnapshot({ conflicts: [] });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => remoteSnapshot,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        layoutPutCalls += 1;
+        const payload = body as OpsCanvasSnapshotResponse["layout"];
+        lastSavedX = payload.nodes["task:wi-1"]?.x ?? lastSavedX;
+        remoteSnapshot = {
+          ...remoteSnapshot,
+          layout: {
+            ...payload,
+            updatedAt: "2026-12-26T09:10:00Z",
+            version: 1,
+            viewMode: payload.viewMode ?? "topology",
+          },
+        };
+        return remoteSnapshot.layout;
+      },
+    );
+
+    const { queryClient } = renderCanvas({ runtime });
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    const taskCard = screen.getByTestId("ops-canvas-node-task:wi-1");
+
+    // P1-1: Detail card renders single dot inside StatusPill (zero outer CalmStatusDot)
+    expect(taskCard.querySelectorAll("[data-calm-status]").length).toBe(0);
+
+    // P1-1: Expanding Room elevates z-index to z-20
+    const roomCard = screen.getByTestId("ops-canvas-node-room:room-1");
+    expect(roomCard.className).not.toContain("z-20");
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [],
+      page: { has_more: false },
+      snapshot_room_seq: 1,
+    }));
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-preview-toggle-room:room-1"),
+    );
+    expect(roomCard.className).toContain("z-20");
+
+    // P1-5a: pointercancel mid-drag restores position and commits 0 PUT /layout
+    fireEvent.pointerDown(taskCard, {
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      pointerId: 1,
+    });
+    fireEvent.pointerMove(stage, { clientX: 250, clientY: 180, pointerId: 1 });
+    fireEvent.pointerCancel(stage, {
+      clientX: 250,
+      clientY: 180,
+      pointerId: 1,
+    });
+    expect(layoutPutCalls).toBe(0);
+    expect(taskCard.style.transform).toContain("translate3d(400px, 200px, 0)");
+
+    // P1-5b: pointercancel mid-wire-drag clears preview and never opens confirm dialog
+    const portBtn = screen.getByTestId("ops-canvas-port-task:wi-1");
+    fireEvent.pointerDown(portBtn, {
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      pointerId: 2,
+    });
+    fireEvent.pointerMove(stage, { clientX: 220, clientY: 220, pointerId: 2 });
+    fireEvent.pointerCancel(stage, {
+      clientX: 220,
+      clientY: 220,
+      pointerId: 2,
+    });
+    expect(screen.queryByTestId("ops-canvas-wire-confirm")).toBeNull();
+
+    // P1-5c: Drag node while a stale SSE snapshot arrives -> pointerup commits without snapping back
+    fireEvent.pointerDown(taskCard, {
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      pointerId: 3,
+    });
+    fireEvent.pointerMove(stage, { clientX: 220, clientY: 140, pointerId: 3 });
+    expect(taskCard.style.transform).toContain("translate3d(520px, 240px, 0)");
+
+    // Simulate stale remote snapshot update arriving mid-drag
+    remoteSnapshot = { ...remoteSnapshot, revision: "rev_stale_mid_drag" };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["teamhub", runtime.seed.tenant.id, "ops-canvas-snapshot"],
+      });
+    });
+
+    // Release pointer -> must commit 520 and NOT snap back to 400
+    fireEvent.pointerUp(stage, { clientX: 220, clientY: 140, pointerId: 3 });
+    await waitFor(() => {
+      expect(layoutPutCalls).toBe(1);
+      expect(lastSavedX).toBe(520);
+    });
+    expect(taskCard.style.transform).toContain("translate3d(520px, 240px, 0)");
+
+    // P1-5d: Stage resize must preserve unsaved local drag position
+    fireEvent.pointerDown(taskCard, {
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      pointerId: 4,
+    });
+    fireEvent.pointerMove(stage, { clientX: 160, clientY: 100, pointerId: 4 });
+    expect(taskCard.style.transform).toContain("translate3d(580px, 240px, 0)");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 700,
+      height: 700,
+      left: 0,
+      right: 900,
+      toJSON: () => ({}),
+      top: 0,
+      width: 900,
+      x: 0,
+      y: 0,
+    });
+    act(() => {
+      resizeCallback?.([], {} as ResizeObserver);
+    });
+    expect(taskCard.style.transform).toContain("translate3d(580px, 240px, 0)");
+    fireEvent.pointerCancel(stage, {
+      clientX: 160,
+      clientY: 100,
+      pointerId: 4,
+    });
   });
 });

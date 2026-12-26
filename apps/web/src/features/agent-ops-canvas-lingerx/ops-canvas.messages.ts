@@ -3,10 +3,6 @@ import { defineMessages } from "@/i18n/messages";
 export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   everydayTitle: "Task Canvas",
   engineeringTitle: "Ops Canvas",
-  everydaySubtitle:
-    "See active rooms, pending decisions, and queued work on one calm board.",
-  engineeringSubtitle:
-    "Live topology, conflict radar, and queue-after orchestration.",
   switchViewAria: "Switch studio view",
   view2d: "2D",
   view3d: "3D",
@@ -62,7 +58,6 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   queuedBehind: "Queued behind {target}",
   cancelQueue: "Cancel queue",
   cancellingQueue: "Cancelling…",
-  closeLabel: "Close",
   dismissNotice: "Dismiss notice",
   conflictRadarTitle: "Active conflicts ({count})",
   conflictReasonWorkspaceEveryday: "Working in the same workspace",
@@ -89,7 +84,6 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
     "Live board sync is temporarily unavailable. Showing a read-only overview.",
   fallbackBannerEngineering:
     "Ops Canvas API unavailable ({code}). Showing read-only fallback topology.",
-  readOnlyHint: "Read-only overview",
   loadingCanvas: "Loading canvas…",
   emptyCanvasTitle: "Your canvas is quiet",
   emptyCanvasBody:
@@ -105,7 +99,6 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
     "Upstream item was already done, so the queued item started immediately.",
   noticeQueueCancelled: "Queue rule cancelled.",
   noticeExportSuccess: "Exported lingerx-ops-canvas.canvas.",
-  noticeExportFailed: "Could not export canvas file. Please try again.",
   noticeDecisionResolved: "Resolved pending decision for {name}.",
   noticeNonCompletableSourceEveryday:
     "Only tasks, assistants, and automations can be queued behind.",
@@ -134,15 +127,8 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   errNotFound: "This workspace canvas could not be found.",
   errUnavailable: "Canvas sync is temporarily unavailable.",
   errGeneric: "Canvas action failed. Please try again.",
-  edgeLabelQueuedAfter: "queued after",
-  edgeLabelConflict: "conflict",
-  edgeLabelApprovalFor: "approval",
-  edgeLabelBlocks: "waiting on",
-  edgeLabelSideChat: "side chat",
-  edgeLabelTriggers: "triggers",
   stageAriaLabel: "Interactive operations canvas stage",
   keyboardHint: "Drag to pan · Scroll to zoom · N jumps to next approval",
   runBadge: "Run {id}",
-  triggerCount: "{count} triggers",
   approvalFallbackRole: "Pending decision",
 });

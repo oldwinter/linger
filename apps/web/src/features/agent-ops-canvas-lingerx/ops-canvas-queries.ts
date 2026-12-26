@@ -373,12 +373,16 @@ export function useCancelOpsCanvasQueueAfter(tenantId: string) {
 export async function exportOpsCanvasDocument(
   client: TeamHubClient,
   tenantId: string,
-): Promise<ObsidianJsonCanvasDocument> {
+  shouldCommit: () => boolean = () => true,
+): Promise<ObsidianJsonCanvasDocument | null> {
   const doc = await teamHubData(
     client.api.GET("/v0/tenants/{tenantId}/ops-canvas/export.canvas", {
       params: { path: { tenantId } },
     }),
   );
+  if (!shouldCommit()) {
+    return null;
+  }
   if (
     typeof document !== "undefined" &&
     typeof URL.createObjectURL === "function"

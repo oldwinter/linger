@@ -115,6 +115,17 @@ function buildCubicBezierPath(
   return `M ${fromX} ${fromY} C ${fromX + dx} ${fromY}, ${toX - dx} ${toY}, ${toX} ${toY}`;
 }
 
+function buildVerticalCubicBezierPath(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+): string {
+  const direction = toY >= fromY ? 1 : -1;
+  const dy = Math.max(32, Math.abs(toY - fromY) * 0.45) * direction;
+  return `M ${fromX} ${fromY} C ${fromX} ${fromY + dy}, ${toX} ${toY - dy}, ${toX} ${toY}`;
+}
+
 export interface OpsCanvasStageProps {
   readonly projectedNodes: readonly OpsCanvasProjectedNode[];
   readonly edges: readonly OpsCanvasEdge[];
@@ -132,7 +143,7 @@ export interface OpsCanvasStageProps {
   readonly onStageSizeChange: (size: OpsCanvasStageSize) => void;
   readonly onViewportChange: (viewport: OpsCanvasViewport) => void;
   readonly onSelectNode: (nodeId: string | null) => void;
-  readonly onDragStateChange: (dragging: boolean) => void;
+  readonly onDragStateChange: (dragging: boolean, committed?: boolean) => void;
   readonly onMoveNode: (nodeId: string, x: number, y: number) => void;
   readonly onMoveNodeEnd: (nodeId: string) => void;
   readonly onMoveGroup: (
@@ -486,7 +497,7 @@ export function OpsCanvasStage({
     stageRef.current?.releasePointerCapture?.(event.pointerId);
 
     if (session.kind === "node") {
-      onDragStateChange(false);
+      onDragStateChange(false, session.moved);
       if (session.moved) {
         onMoveNodeEnd(session.nodeId);
       }
@@ -494,7 +505,7 @@ export function OpsCanvasStage({
     }
 
     if (session.kind === "group") {
-      onDragStateChange(false);
+      onDragStateChange(false, session.moved);
       if (session.moved) {
         onMoveGroupEnd(session.groupId);
       }
@@ -510,6 +521,39 @@ export function OpsCanvasStage({
       if (targetId) {
         onCompleteWire(session.fromNodeId, targetId);
       }
+    }
+  };
+
+  /** Pure cancel path: restores pre-drag geometry and NEVER commits mutations. */
+  const cancelDragSession = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const session = dragRef.current;
+    if (!session || session.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    stageRef.current?.releasePointerCapture?.(event.pointerId);
+
+    if (session.kind === "node") {
+      if (session.moved) {
+        onMoveNode(session.nodeId, session.startNodeX, session.startNodeY);
+      }
+      onDragStateChange(false, false);
+      return;
+    }
+
+    if (session.kind === "group") {
+      if (session.moved) {
+        onMoveGroup(
+          session.groupId,
+          session.startGroupX,
+          session.startGroupY,
+          session.memberStarts,
+        );
+      }
+      onDragStateChange(false, false);
+      return;
+    }
+
+    if (session.kind === "wire") {
+      setWirePreview(null);
     }
   };
 
@@ -541,7 +585,7 @@ export function OpsCanvasStage({
       className="relative h-full min-h-0 w-full flex-1 touch-none select-none overflow-hidden bg-app-canvas"
       data-ops-zoom={viewport.zoom.toFixed(2)}
       data-testid="ops-canvas-stage"
-      onPointerCancel={finishDragSession}
+      onPointerCancel={cancelDragSession}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={finishDragSession}
@@ -627,12 +671,23 @@ export function OpsCanvasStage({
           {visibleEdges.map((edge) => {
             const from = geometries.get(edge.fromNodeId)!;
             const to = geometries.get(edge.toNodeId)!;
-            const leftToRight = from.x <= to.x;
-            const fromX = leftToRight ? from.x + activeCardWidth : from.x;
-            const fromY = from.y + activeCardHeight / 2;
-            const toX = leftToRight ? to.x : to.x + activeCardWidth;
-            const toY = to.y + activeCardHeight / 2;
-            const d = buildCubicBezierPath(fromX, fromY, toX, toY);
+            const sameColumn = Math.abs(from.x - to.x) < activeCardWidth * 0.6;
+            let d: string;
+            if (sameColumn) {
+              const topToBottom = from.y <= to.y;
+              const fromX = from.x + activeCardWidth / 2;
+              const fromY = topToBottom ? from.y + activeCardHeight : from.y;
+              const toX = to.x + activeCardWidth / 2;
+              const toY = topToBottom ? to.y : to.y + activeCardHeight;
+              d = buildVerticalCubicBezierPath(fromX, fromY, toX, toY);
+            } else {
+              const leftToRight = from.x <= to.x;
+              const fromX = leftToRight ? from.x + activeCardWidth : from.x;
+              const fromY = from.y + activeCardHeight / 2;
+              const toX = leftToRight ? to.x : to.x + activeCardWidth;
+              const toY = to.y + activeCardHeight / 2;
+              d = buildCubicBezierPath(fromX, fromY, toX, toY);
+            }
             const markerEnd =
               edge.kind === "queued_after"
                 ? "url(#ops-arrow-queued)"

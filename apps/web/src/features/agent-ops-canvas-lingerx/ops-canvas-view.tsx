@@ -38,6 +38,7 @@ import {
   computeAutoLayout,
   detectLocalCycle,
   isCompletableNodeKind,
+  isNodeNeedingAttention,
   mergeNodeGeometries,
   normalizeLens,
   prepareLayoutUpdatePayload,
@@ -74,6 +75,7 @@ import {
   OPS_CANVAS_DEFAULT_VIEWPORT,
   OPS_CANVAS_DETAIL_HEIGHT,
   OPS_CANVAS_DETAIL_WIDTH,
+  clampCoordinate,
   clampViewportForUi,
   computeFitViewport,
   computeFlightViewport,
@@ -89,7 +91,7 @@ export interface OpsCanvasViewProps {
 
 interface ApprovalDrawerTarget {
   readonly nodeId: string;
-  readonly decisionId: string;
+  readonly decisionId: string | null;
   readonly agent: LiveStudioAgentEntry;
 }
 
@@ -221,21 +223,53 @@ function OpsCanvasWorkspace({
   const [queuingPairKey, setQueuingPairKey] = useState<string | null>(null);
   const [cancellingRuleId, setCancellingRuleId] = useState<string | null>(null);
 
+  const workspaceRef = useRef<HTMLElement>(null);
+  const mountedRef = useRef(true);
+  const activeTenantRef = useRef(tenantId);
   const isDraggingRef = useRef(false);
   const pendingRemoteSyncRef = useRef(false);
   const initializedLayoutRef = useRef(false);
   const redLightIndexRef = useRef(0);
+  const observedPendingDecisionIdsRef = useRef(new Set<string>());
+  const stageSizeRef = useRef(stageSize);
   const geometriesRef = useRef(geometries);
   const groupsRef = useRef(groups);
   const viewportRef = useRef(viewport);
   const lensRef = useRef(lens);
 
   useEffect(() => {
+    mountedRef.current = true;
+    activeTenantRef.current = tenantId;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [tenantId]);
+
+  useEffect(() => {
+    stageSizeRef.current = stageSize;
     geometriesRef.current = geometries;
     groupsRef.current = groups;
     viewportRef.current = viewport;
     lensRef.current = lens;
-  }, [geometries, groups, lens, viewport]);
+  }, [geometries, groups, lens, stageSize, viewport]);
+
+  useEffect(() => {
+    if (!statusNotice) return undefined;
+    const timer = window.setTimeout(() => {
+      setStatusNotice(null);
+    }, 4_000);
+    return () => window.clearTimeout(timer);
+  }, [statusNotice]);
+
+  const reportActionError = useCallback(
+    (error: OpsCanvasActionError | null) => {
+      if (error) {
+        setStatusNotice(null);
+      }
+      setActionError(error);
+    },
+    [],
+  );
 
   const nodes = useMemo(
     () => (Array.isArray(snapshot?.nodes) ? snapshot.nodes : []),
@@ -298,15 +332,12 @@ function OpsCanvasWorkspace({
   }, [projectedNodes]);
 
   const needsYouNodes = useMemo(
-    () =>
-      projectedNodes.filter(
-        (entry) =>
-          entry.node.status === "needs_you" || entry.node.kind === "approval",
-      ),
+    () => projectedNodes.filter((entry) => isNodeNeedingAttention(entry.node)),
     [projectedNodes],
   );
 
   // Sync layout from remote snapshot when not actively dragging.
+  // Reads stageSize via ref so window resize or sidebar collapse never overwrites local layout.
   const applyRemoteSnapshotLayout = useCallback(
     (forceInit: boolean) => {
       if (!snapshot) return;
@@ -329,11 +360,13 @@ function OpsCanvasWorkspace({
         if (snapshot.layout?.viewport) {
           setViewport(clampViewportForUi(snapshot.layout.viewport));
         } else if (merged.size > 0) {
-          setViewport(computeFitViewport([...merged.values()], stageSize, 104));
+          setViewport(
+            computeFitViewport([...merged.values()], stageSizeRef.current, 104),
+          );
         }
       }
     },
-    [conflicts, edges, nodes, snapshot, stageSize],
+    [conflicts, edges, nodes, snapshot],
   );
 
   useEffect(() => {
@@ -347,39 +380,44 @@ function OpsCanvasWorkspace({
     applyRemoteSnapshotLayout(firstInit);
   }, [applyRemoteSnapshotLayout, snapshot]);
 
-  // Derive live approval target so external resolution closes the drawer without stale render frames.
+  // Auto-close approval drawer cleanly when snapshot transitions the node out of attention
+  // or when a tracked pending decisionId disappears from an error-free inbox (including -> []).
   const approvalInbox = useNeedsYouInbox(tenantId, Boolean(approvalTarget));
-  const activeApprovalTarget = useMemo(() => {
-    if (!approvalTarget) return null;
-    const liveNode = projectedById.get(approvalTarget.nodeId)?.node;
-    if (
-      liveNode &&
-      liveNode.status !== "needs_you" &&
-      liveNode.kind !== "approval"
-    ) {
-      return null;
-    }
-    if (
-      approvalTarget.decisionId &&
-      approvalInbox.isAvailable &&
-      !approvalInbox.isLoading
-    ) {
-      const stillPending = approvalInbox.data.decisions.some(
-        (item) =>
-          item?.decision_id === approvalTarget.decisionId &&
-          item.card?.status === "pending",
-      );
-      if (!stillPending && approvalInbox.data.decisions.length > 0) {
-        return null;
+  useEffect(() => {
+    if (!approvalTarget) return;
+    if (snapshot) {
+      const liveNode = projectedById.get(approvalTarget.nodeId)?.node;
+      if (!liveNode || !isNodeNeedingAttention(liveNode)) {
+        setApprovalTarget(null);
+        return;
       }
     }
-    return approvalTarget;
+    const decisionId = approvalTarget.decisionId;
+    if (
+      decisionId &&
+      approvalInbox.isAvailable &&
+      !approvalInbox.isLoading &&
+      !approvalInbox.error
+    ) {
+      const isPendingNow = approvalInbox.data.decisions.some(
+        (item) =>
+          item?.decision_id === decisionId && item.card?.status === "pending",
+      );
+      if (isPendingNow) {
+        observedPendingDecisionIdsRef.current.add(decisionId);
+      } else if (observedPendingDecisionIdsRef.current.has(decisionId)) {
+        observedPendingDecisionIdsRef.current.delete(decisionId);
+        setApprovalTarget(null);
+      }
+    }
   }, [
     approvalInbox.data.decisions,
+    approvalInbox.error,
     approvalInbox.isAvailable,
     approvalInbox.isLoading,
     approvalTarget,
     projectedById,
+    snapshot,
   ]);
 
   const persistLayout = useCallback(
@@ -397,7 +435,7 @@ function OpsCanvasWorkspace({
         nextLens,
       );
       if (!prepared.ok) {
-        setActionError({
+        reportActionError({
           code:
             prepared.reason === "payload_too_large"
               ? "OPS_CANVAS_PAYLOAD_TOO_LARGE"
@@ -406,18 +444,22 @@ function OpsCanvasWorkspace({
         return;
       }
       saveLayoutMutation.mutate(prepared.payload, {
-        onError: (err) => setActionError(extractOpsCanvasError(err)),
+        onError: (err) => reportActionError(extractOpsCanvasError(err)),
       });
     },
-    [readOnly, saveLayoutMutation],
+    [readOnly, reportActionError, saveLayoutMutation],
   );
 
   const handleDragStateChange = useCallback(
-    (dragging: boolean) => {
+    (dragging: boolean, committed = false) => {
       isDraggingRef.current = dragging;
       if (!dragging && pendingRemoteSyncRef.current) {
         pendingRemoteSyncRef.current = false;
-        applyRemoteSnapshotLayout(false);
+        // When a drag committed, let the PUT /layout mutation own reconciliation
+        // instead of snapping the freshly moved node back to a stale SSE snapshot.
+        if (!committed) {
+          applyRemoteSnapshotLayout(false);
+        }
       }
     },
     [applyRemoteSnapshotLayout],
@@ -513,14 +555,22 @@ function OpsCanvasWorkspace({
   const handleCreateGroup = useCallback(() => {
     if (readOnly) return;
     const index = groupsRef.current.length + 1;
-    const worldCenterX = Math.round(
-      (stageSize.width / 2 - viewportRef.current.x) / viewportRef.current.zoom -
-        220,
+    const cascadeOffset = ((index - 1) % 6) * 28;
+    const worldCenterX = clampCoordinate(
+      Math.round(
+        (stageSize.width / 2 - viewportRef.current.x) /
+          viewportRef.current.zoom -
+          220 +
+          cascadeOffset,
+      ),
     );
-    const worldCenterY = Math.round(
-      (stageSize.height / 2 - viewportRef.current.y) /
-        viewportRef.current.zoom -
-        140,
+    const worldCenterY = clampCoordinate(
+      Math.round(
+        (stageSize.height / 2 - viewportRef.current.y) /
+          viewportRef.current.zoom -
+          140 +
+          cascadeOffset,
+      ),
     );
     const newGroup: OpsCanvasGroupGeometry = {
       id: `grp_${Date.now().toString(36)}_${index}`,
@@ -604,7 +654,10 @@ function OpsCanvasWorkspace({
     (nodeId: string) => {
       const entry = projectedById.get(nodeId);
       if (!entry) return;
-      const decisionId = entry.node.approvalId ?? entry.node.id;
+      const decisionId = entry.node.approvalId ?? null;
+      if (decisionId) {
+        observedPendingDecisionIdsRef.current.delete(decisionId);
+      }
       setSelectedNodeId(nodeId);
       setApprovalTarget({
         agent: buildApprovalAgentEntry(
@@ -647,8 +700,7 @@ function OpsCanvasWorkspace({
       if (readOnly) return;
       const upstream = projectedById.get(waitForNodeId);
       if (upstream && !isCompletableNodeKind(upstream.node.kind)) {
-        setStatusNotice(null);
-        setActionError({ code: "INVALID_REQUEST" });
+        reportActionError({ code: "OPS_CANVAS_NON_COMPLETABLE_SOURCE" });
         return;
       }
 
@@ -659,7 +711,7 @@ function OpsCanvasWorkspace({
         queuedNodeId,
       );
       if (cycle?.kind === "self") {
-        setActionError({ code: "OPS_CANVAS_SELF_DEPENDENCY" });
+        reportActionError({ code: "OPS_CANVAS_SELF_DEPENDENCY" });
         return;
       }
       if (cycle?.kind === "cycle") {
@@ -668,7 +720,7 @@ function OpsCanvasWorkspace({
             (id) => projectedById.get(id)?.title ?? truncateCodePoints(id, 18),
           )
           .join(" -> ");
-        setActionError({
+        reportActionError({
           code: "OPS_CANVAS_DEPENDENCY_CYCLE",
           detailReason: readablePath,
         });
@@ -676,13 +728,13 @@ function OpsCanvasWorkspace({
       }
 
       const pairKey = `${waitForNodeId}->${queuedNodeId}`;
-      setActionError(null);
+      reportActionError(null);
       setQueuingPairKey(pairKey);
       createQueueMutation.mutate(
         { queuedNodeId, waitForNodeId },
         {
           onError: (err) => {
-            setActionError(extractOpsCanvasError(err));
+            reportActionError(extractOpsCanvasError(err));
           },
           onSettled: () => {
             setQueuingPairKey((prev) => (prev === pairKey ? null : prev));
@@ -698,7 +750,15 @@ function OpsCanvasWorkspace({
         },
       );
     },
-    [createQueueMutation, edges, projectedById, queueRules, readOnly, t],
+    [
+      createQueueMutation,
+      edges,
+      projectedById,
+      queueRules,
+      readOnly,
+      reportActionError,
+      t,
+    ],
   );
 
   const handleCompleteWire = useCallback(
@@ -706,12 +766,12 @@ function OpsCanvasWorkspace({
       if (readOnly) return;
       const upstream = projectedById.get(fromNodeId);
       if (!upstream || !isCompletableNodeKind(upstream.node.kind)) {
-        setActionError({ code: "INVALID_REQUEST" });
+        reportActionError({ code: "OPS_CANVAS_NON_COMPLETABLE_SOURCE" });
         return;
       }
       const cycle = detectLocalCycle(edges, queueRules, fromNodeId, toNodeId);
       if (cycle?.kind === "self") {
-        setActionError({ code: "OPS_CANVAS_SELF_DEPENDENCY" });
+        reportActionError({ code: "OPS_CANVAS_SELF_DEPENDENCY" });
         return;
       }
       if (cycle?.kind === "cycle") {
@@ -720,26 +780,26 @@ function OpsCanvasWorkspace({
             (id) => projectedById.get(id)?.title ?? truncateCodePoints(id, 18),
           )
           .join(" -> ");
-        setActionError({
+        reportActionError({
           code: "OPS_CANVAS_DEPENDENCY_CYCLE",
           detailReason: readablePath,
         });
         return;
       }
-      setActionError(null);
+      reportActionError(null);
       setPendingWire({ queuedNodeId: toNodeId, waitForNodeId: fromNodeId });
     },
-    [edges, projectedById, queueRules, readOnly],
+    [edges, projectedById, queueRules, readOnly, reportActionError],
   );
 
   const handleCancelQueueRule = useCallback(
     (ruleId: string) => {
       if (readOnly) return;
-      setActionError(null);
+      reportActionError(null);
       setCancellingRuleId(ruleId);
       cancelQueueMutation.mutate(ruleId, {
         onError: (err) => {
-          setActionError(extractOpsCanvasError(err));
+          reportActionError(extractOpsCanvasError(err));
         },
         onSettled: () => {
           setCancellingRuleId((prev) => (prev === ruleId ? null : prev));
@@ -749,22 +809,35 @@ function OpsCanvasWorkspace({
         },
       });
     },
-    [cancelQueueMutation, readOnly, t],
+    [cancelQueueMutation, readOnly, reportActionError, t],
   );
 
   const handleExportCanvas = useCallback(async () => {
     if (!runtime || readOnly || isExporting) return;
+    const requestedTenantId = tenantId;
+    const isStillCurrent = () =>
+      mountedRef.current && activeTenantRef.current === requestedTenantId;
     setIsExporting(true);
-    setActionError(null);
+    reportActionError(null);
     try {
-      await exportOpsCanvasDocument(runtime.client, tenantId);
-      setStatusNotice(t(m.noticeExportSuccess));
+      const exported = await exportOpsCanvasDocument(
+        runtime.client,
+        requestedTenantId,
+        isStillCurrent,
+      );
+      if (exported && isStillCurrent()) {
+        setStatusNotice(t(m.noticeExportSuccess));
+      }
     } catch (err) {
-      setActionError(extractOpsCanvasError(err));
+      if (isStillCurrent()) {
+        reportActionError(extractOpsCanvasError(err));
+      }
     } finally {
-      setIsExporting(false);
+      if (isStillCurrent()) {
+        setIsExporting(false);
+      }
     }
-  }, [isExporting, readOnly, runtime, t, tenantId]);
+  }, [isExporting, readOnly, reportActionError, runtime, t, tenantId]);
 
   const handleZoomBy = useCallback(
     (deltaMultiplier: number) => {
@@ -798,23 +871,39 @@ function OpsCanvasWorkspace({
   }, [stageSize]);
 
   // Keyboard shortcuts: +, -, 0, N, arrows, Escape.
+  // Never hijacks system modifiers (Cmd/Ctrl/Alt), form fields, or external modals.
   const handleWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeComposition(event) || event.defaultPrevented) return;
-    const target = event.target as HTMLElement | null;
+    const target = event.target;
     if (
-      target &&
+      target instanceof Element &&
       (target.tagName === "INPUT" ||
         target.tagName === "TEXTAREA" ||
-        target.isContentEditable)
+        target.tagName === "SELECT" ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        Boolean(
+          target.closest('input, textarea, select, [contenteditable="true"]'),
+        ))
     ) {
       return;
+    }
+
+    if (typeof document !== "undefined") {
+      const externalDialogs = document.querySelectorAll(
+        '[aria-modal="true"], [role="dialog"], dialog[open]',
+      );
+      for (const dialog of externalDialogs) {
+        if (!workspaceRef.current?.contains(dialog)) {
+          return;
+        }
+      }
     }
 
     if (event.key === "Escape") {
       if (pendingWire) {
         event.preventDefault();
         setPendingWire(null);
-      } else if (activeApprovalTarget) {
+      } else if (approvalTarget) {
         event.preventDefault();
         setApprovalTarget(null);
       } else if (expandedRoomNodeId) {
@@ -827,7 +916,8 @@ function OpsCanvasWorkspace({
       return;
     }
 
-    if (activeApprovalTarget) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (approvalTarget) return;
 
     if (event.key === "+" || event.key === "=") {
       event.preventDefault();
@@ -872,6 +962,7 @@ function OpsCanvasWorkspace({
       data-ops-readonly={readOnly ? "true" : "false"}
       data-paused={visible ? "false" : "true"}
       data-testid="ops-canvas-workspace"
+      ref={workspaceRef}
     >
       {readOnly ? (
         <div
@@ -1002,6 +1093,7 @@ function OpsCanvasWorkspace({
 
           <OpsCanvasConflictBar
             actionError={actionError}
+            approvalDrawerOpen={Boolean(approvalTarget)}
             conflicts={conflicts}
             onCancelPendingWire={() => setPendingWire(null)}
             onConfirmPendingWire={() => {
@@ -1040,14 +1132,15 @@ function OpsCanvasWorkspace({
         </div>
       )}
 
-      {activeApprovalTarget ? (
+      {approvalTarget ? (
         <div
-          className="absolute bottom-4 right-4 z-40 max-h-[75%] w-80 max-w-[calc(100%-2rem)] overflow-y-auto"
+          className="absolute right-4 top-16 z-40 w-80 max-w-[calc(100%-2rem)] overflow-y-auto"
           data-testid="ops-canvas-approval-overlay"
+          style={{ maxHeight: "calc(100% - 8.5rem)" }}
         >
           <StudioApprovalDrawer
-            agent={activeApprovalTarget.agent}
-            key={`${tenantId}:${activeApprovalTarget.decisionId}`}
+            agent={approvalTarget.agent}
+            key={`${tenantId}:${approvalTarget.decisionId ?? approvalTarget.nodeId}`}
             onClose={() => setApprovalTarget(null)}
             onDecisionResolved={(agentName) => {
               setApprovalTarget(null);

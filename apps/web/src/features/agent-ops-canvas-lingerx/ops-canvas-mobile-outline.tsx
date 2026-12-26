@@ -18,6 +18,7 @@ import {
 import { opsCanvasEntryMessages as cm } from "./ops-canvas-entry.messages";
 import {
   isCompletableNodeKind,
+  isNodeNeedingAttention,
   statusToCalmTone,
   truncateCodePoints,
 } from "./ops-canvas-model";
@@ -73,11 +74,11 @@ export function OpsCanvasMobileOutline({
   const t = useT();
   const location = useLocation();
 
-  const needsYouItems = projectedNodes.filter(
-    (item) => item.node.status === "needs_you" || item.node.kind === "approval",
+  const needsYouItems = projectedNodes.filter((item) =>
+    isNodeNeedingAttention(item.node),
   );
   const activeItems = projectedNodes.filter(
-    (item) => item.node.status !== "needs_you" && item.node.kind !== "approval",
+    (item) => !isNodeNeedingAttention(item.node),
   );
 
   return (
@@ -140,7 +141,7 @@ export function OpsCanvasMobileOutline({
           role="alert"
         >
           <span className="min-w-0 flex-1 break-words">
-            {formatOpsCanvasError(actionError, t)}
+            {formatOpsCanvasError(actionError, t, simple)}
           </span>
           <button
             aria-label={t(m.dismissNotice)}
@@ -212,10 +213,20 @@ export function OpsCanvasMobileOutline({
                 entryA?.title ?? truncateCodePoints(conflict.nodeA, 22);
               const titleB =
                 entryB?.title ?? truncateCodePoints(conflict.nodeB, 22);
-              const canQueue =
+              const canQueueBAfterA =
                 !readOnly &&
                 Boolean(entryA && isCompletableNodeKind(entryA.node.kind));
-              const pairKey = `${conflict.nodeA}->${conflict.nodeB}`;
+              const canQueueAAfterB =
+                !readOnly &&
+                !canQueueBAfterA &&
+                Boolean(entryB && isCompletableNodeKind(entryB.node.kind));
+              const waitId = canQueueAAfterB ? conflict.nodeB : conflict.nodeA;
+              const queuedId = canQueueAAfterB
+                ? conflict.nodeA
+                : conflict.nodeB;
+              const waitLabel = canQueueAAfterB ? titleB : titleA;
+              const queuedLabel = canQueueAAfterB ? titleA : titleB;
+              const pairKey = `${waitId}->${queuedId}`;
               return (
                 <div
                   className="space-y-2 rounded-xl border border-(--app-status-danger-border) bg-app-surface p-3 text-xs"
@@ -230,21 +241,20 @@ export function OpsCanvasMobileOutline({
                   <p className="text-app-muted">
                     {formatConflictReason(conflict.reasonKind, simple, t)}
                   </p>
-                  {canQueue ? (
+                  {canQueueBAfterA || canQueueAAfterB ? (
                     <Button
+                      data-testid={`ops-canvas-mobile-conflict-queue-${conflict.conflictId}`}
                       data-voice-risk="confirm"
                       loading={queuingPairKey === pairKey}
-                      onClick={() =>
-                        onQueueAfter(conflict.nodeA, conflict.nodeB)
-                      }
+                      onClick={() => onQueueAfter(waitId, queuedId)}
                       size="compact"
                       tone="secondary"
                     >
                       <Icon icon={Route01Icon} size={13} />
                       <span>
                         {t(m.conflictQueueAction, {
-                          queued: truncateCodePoints(titleB, 12),
-                          waitFor: truncateCodePoints(titleA, 12),
+                          queued: truncateCodePoints(queuedLabel, 12),
+                          waitFor: truncateCodePoints(waitLabel, 12),
                         })}
                       </span>
                     </Button>
