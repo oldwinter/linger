@@ -251,7 +251,9 @@ export async function runStage0SalvageWithStats<
     newlyRetired.length > 0
       ? mergeRetiredEntries(document.retired_entries, newlyRetired, nowMs)
       : undefined;
-  const outboundRetiredCount = mergedRetired?.length ?? 0;
+  // A dedupe-only commit still spreads the existing ledger into the request.
+  const outboundRetiredCount =
+    (mergedRetired ?? document.retired_entries)?.length ?? 0;
   const outboundJournals = deduplicateOutboundJournals(
     salvageResult.salvaged.map((item) => ({
       monthKey: item.monthKey,
@@ -1621,7 +1623,9 @@ export function buildCommitSidecarsWithStats(options: {
     newlyRetired.length > 0
       ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
       : undefined;
-  const outboundRetiredCount = nextRetiredEntries?.length ?? 0;
+  // Without a new sidecar, the published document carries its ledger forward.
+  const outboundRetiredCount =
+    (nextRetiredEntries ?? existingRetired)?.length ?? 0;
   const occurredIso = new Date(nowMs).toISOString();
   const dedupedJournals =
     opsResult && opsResult.demotedJournals.length > 0

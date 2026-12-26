@@ -34,8 +34,7 @@ describe("trayMenu update failure phases", () => {
     );
     expect(enCheckItems).toContainEqual({
       kind: "label",
-      label:
-        "Update Check Failed: Error: Refusing direct update connection to restricted IP address",
+      label: "Couldn't Check for Updates",
     });
     expect(enCheckItems).toContainEqual({
       kind: "action",
@@ -43,16 +42,14 @@ describe("trayMenu update failure phases", () => {
       icon: "update",
       label: "Check for Updates Again",
     });
+    expect(JSON.stringify(enCheckItems)).not.toContain("restricted IP");
 
     const zhCheckItems = flatten(
       trayMenu({ platform: "darwin", ...checkFailedState }, zh),
     );
     expect(zhCheckItems).toContainEqual({
       kind: "label",
-      label: zhCN.tray.updateCheckFailed.replace(
-        "{reason}",
-        "Error: Refusing direct update connection to restricted IP address",
-      ),
+      label: zhCN.tray.updateCheckFailed,
     });
     expect(zhCheckItems).toContainEqual({
       kind: "action",
@@ -78,7 +75,7 @@ describe("trayMenu update failure phases", () => {
     );
     expect(downloadFailedItems).toContainEqual({
       kind: "label",
-      label: "Update Failed: HTTP 503",
+      label: "Update Failed",
     });
     expect(downloadFailedItems).toContainEqual({
       kind: "action",

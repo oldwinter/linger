@@ -1,18 +1,22 @@
 import {
   Alert01Icon,
   ClipboardCopyIcon,
+  Clock01Icon,
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import type { HerdrCoreClient } from "../api";
 import { herdrCoreMessages as m } from "../herdr-core.messages";
 import type {
+  HerdrCoreScheduledResumeItem,
+  HerdrCoreStatusResponse,
   HerdrCoreTerminalHealth,
   HerdrCoreTerminalHealthWindowKind,
 } from "../types";
@@ -23,6 +27,12 @@ import {
   computeRemainingSecondsFromIso,
   formatCountdownDuration,
 } from "./session-health-helpers";
+import { formatSafeUserError, isAbortError } from "./wave-3a-capabilities";
+import {
+  formatShortClockTime,
+  hasWave3BFeature,
+  isUnsupportedEndpointError,
+} from "./wave-3b-helpers";
 
 function resolveWindowKindLabel(
   windowKind: HerdrCoreTerminalHealthWindowKind | undefined,
@@ -46,6 +56,11 @@ function resolveWindowKindLabel(
 
 export interface PaneHealthBannerProps {
   readonly health: HerdrCoreTerminalHealth | null | undefined;
+  readonly client?: HerdrCoreClient;
+  readonly address?: string;
+  readonly createdMs?: number;
+  readonly canWrite?: boolean;
+  readonly status?: HerdrCoreStatusResponse | null;
   readonly onReconnect?: () => void;
   readonly reconnecting?: boolean;
   readonly className?: string;
@@ -59,6 +74,11 @@ export interface PaneHealthBannerProps {
  */
 export function PaneHealthBanner({
   health,
+  client,
+  address,
+  createdMs,
+  canWrite = true,
+  status = null,
   onReconnect,
   reconnecting = false,
   className,
@@ -67,12 +87,144 @@ export function PaneHealthBanner({
   const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const resumeCopy = useHerdrClipboard();
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [scheduledResume, setScheduledResume] =
+    useState<HerdrCoreScheduledResumeItem | null>(null);
+  const [resumeBusy, setResumeBusy] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [resumeUnsupported, setResumeUnsupported] = useState(false);
+
+  const resumeEpochRef = useRef(0);
+  const resumeAbortRef = useRef<AbortController | null>(null);
+  const resumeBusyRef = useRef(false);
 
   const isUsageLimit = health?.kind === "usage_limit";
   const resetAt = isUsageLimit ? health?.reset_at : undefined;
   const remainingSeconds = isUsageLimit
     ? computeRemainingSecondsFromIso(resetAt, nowMs)
     : null;
+
+  useEffect(() => {
+    resumeEpochRef.current += 1;
+    resumeAbortRef.current?.abort();
+    resumeAbortRef.current = null;
+    resumeBusyRef.current = false;
+    setScheduledResume(null);
+    setResumeBusy(false);
+    setResumeError(null);
+    setResumeUnsupported(false);
+    return () => {
+      resumeEpochRef.current += 1;
+      resumeAbortRef.current?.abort();
+      resumeAbortRef.current = null;
+      resumeBusyRef.current = false;
+    };
+  }, [address, client?.computerId, client?.transportMode, createdMs, resetAt]);
+
+  const canAutoResume = Boolean(
+    canWrite &&
+    isUsageLimit &&
+    !resumeUnsupported &&
+    hasWave3BFeature(status) &&
+    client &&
+    address &&
+    typeof client.scheduleResume === "function" &&
+    typeof client.deleteScheduledResume === "function",
+  );
+
+  const handleEnableAutoResume = useCallback(async () => {
+    if (
+      !canAutoResume ||
+      !client?.scheduleResume ||
+      !address ||
+      resumeBusyRef.current
+    ) {
+      return;
+    }
+    const epoch = resumeEpochRef.current;
+    resumeBusyRef.current = true;
+    resumeAbortRef.current?.abort();
+    const controller = new AbortController();
+    resumeAbortRef.current = controller;
+    setResumeBusy(true);
+    setResumeError(null);
+
+    try {
+      const res = await client.scheduleResume(
+        {
+          address,
+          ...(health?.reset_at ? { reset_at: health.reset_at } : {}),
+          ...(health?.window_kind ? { window_kind: health.window_kind } : {}),
+          ...(health?.resume_cmd ? { resume_cmd: health.resume_cmd } : {}),
+        },
+        controller.signal,
+      );
+      if (resumeEpochRef.current !== epoch || controller.signal.aborted) return;
+      setScheduledResume(res.resume);
+    } catch (error: unknown) {
+      if (isAbortError(error)) return;
+      if (resumeEpochRef.current === epoch) {
+        if (isUnsupportedEndpointError(error)) {
+          setResumeUnsupported(true);
+          return;
+        }
+        setResumeError(
+          formatSafeUserError(error, simple, t(ux.usageAutoResumeError)),
+        );
+      }
+    } finally {
+      if (resumeAbortRef.current === controller) {
+        resumeAbortRef.current = null;
+        resumeBusyRef.current = false;
+        setResumeBusy(false);
+      }
+    }
+  }, [
+    address,
+    canAutoResume,
+    client,
+    health?.reset_at,
+    health?.resume_cmd,
+    health?.window_kind,
+    simple,
+    t,
+  ]);
+
+  const handleCancelAutoResume = useCallback(async () => {
+    if (!client?.deleteScheduledResume || !address || resumeBusyRef.current) {
+      return;
+    }
+    const epoch = resumeEpochRef.current;
+    resumeBusyRef.current = true;
+    resumeAbortRef.current?.abort();
+    const controller = new AbortController();
+    resumeAbortRef.current = controller;
+    setResumeBusy(true);
+    setResumeError(null);
+
+    try {
+      await client.deleteScheduledResume(address, controller.signal);
+      if (resumeEpochRef.current !== epoch || controller.signal.aborted) return;
+      setScheduledResume(null);
+    } catch (error: unknown) {
+      if (isAbortError(error)) return;
+      if (resumeEpochRef.current === epoch) {
+        if (isUnsupportedEndpointError(error)) {
+          setResumeUnsupported(true);
+          setScheduledResume(null);
+          return;
+        }
+        setResumeError(
+          formatSafeUserError(error, simple, t(ux.usageAutoResumeError)),
+        );
+      }
+    } finally {
+      if (resumeAbortRef.current === controller) {
+        resumeAbortRef.current = null;
+        resumeBusyRef.current = false;
+        setResumeBusy(false);
+      }
+    }
+  }, [address, client, simple, t]);
 
   useEffect(() => {
     if (!isUsageLimit || !resetAt) return;
@@ -227,6 +379,75 @@ export function PaneHealthBanner({
           ? t(ux.paneHealthUsageLimitFallbackBody)
           : health.message?.trim() || t(ux.paneHealthUsageLimitFallbackBody)}
       </p>
+
+      {canAutoResume ? (
+        <div
+          className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--app-status-warning-border)] pt-1.5"
+          data-testid="herdr-usage-auto-resume-bar"
+        >
+          {scheduledResume ? (
+            <>
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--app-status-warning-text)] tabular-nums"
+                data-testid="herdr-usage-auto-resume-status"
+              >
+                <Icon className="shrink-0" icon={Clock01Icon} size={12} />
+                <span>
+                  {t(ux.usageAutoResumeScheduledAt, {
+                    time:
+                      formatShortClockTime(scheduledResume.resume_at, nowMs) ||
+                      "--:--",
+                  })}
+                </span>
+              </span>
+              <Button
+                data-testid="herdr-usage-auto-resume-cancel"
+                data-voice-risk="never"
+                disabled={resumeBusy}
+                loading={resumeBusy}
+                onClick={() => void handleCancelAutoResume()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <span>
+                  {resumeBusy
+                    ? t(ux.usageAutoResumeCancellingAction)
+                    : t(ux.usageAutoResumeCancelAction)}
+                </span>
+              </Button>
+            </>
+          ) : (
+            <Button
+              data-testid="herdr-usage-auto-resume-btn"
+              data-voice-risk="never"
+              disabled={resumeBusy}
+              loading={resumeBusy}
+              onClick={() => void handleEnableAutoResume()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={Clock01Icon} size={12} />
+              <span>
+                {resumeBusy
+                  ? t(ux.usageAutoResumeEnablingAction)
+                  : t(ux.usageAutoResumeEnableAction)}
+              </span>
+            </Button>
+          )}
+        </div>
+      ) : null}
+
+      {resumeError ? (
+        <p
+          className="text-[11px] text-[var(--app-status-danger-text)]"
+          data-testid="herdr-usage-auto-resume-error"
+          role="alert"
+        >
+          {resumeError}
+        </p>
+      ) : null}
     </div>
   );
 }

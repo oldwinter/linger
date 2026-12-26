@@ -35,8 +35,8 @@ import { archiveReopenMessages as m } from "./archive-reopen-lingerx.messages";
 import {
   getClosedSideChatAuthEpoch,
   latestClosedParentRoomId,
-  popClosedSideChat,
-  pushClosedSideChat,
+  getClosedSideChatStack,
+  removeClosedSideChat,
   useClosedSideChatStack,
   type ClosedSideChatEntry,
   type ClosedSideChatScope,
@@ -125,14 +125,10 @@ export type ReopenClosedSideChatOutcome =
   | { readonly status: "stale" }
   | { readonly status: "failed"; readonly error: unknown };
 
-/**
- * LIFO sequential recovery with automatic skip-deleted cascade:
- * pops top-of-stack entries and calls `updateRoomSideChat(..., { archived: false })`.
- * If an entry returns 404 / 403 / 410 (deleted or inaccessible), skips it and
- * immediately cascades to the next stacked entry. Transient errors restore the
- * popped entry back onto the stack ONLY if `authEpoch` has not advanced (so
- * logout never resurrects old-account side chats into storage or memory).
- */
+// Retain each entry in its original position until the request settles.
+// A later close, including a new closure of the same id, owns its own place.
+const reopening = new WeakSet<ClosedSideChatEntry>();
+
 export async function reopenNextClosedSideChat({
   client,
   queryClient,
@@ -144,14 +140,13 @@ export async function reopenNextClosedSideChat({
   readonly scope: ClosedSideChatScope;
   readonly startEpoch?: number;
 }): Promise<ReopenClosedSideChatOutcome> {
-  while (true) {
+  for (const candidate of getClosedSideChatStack(scope)) {
     if (getClosedSideChatAuthEpoch() !== startEpoch) {
       return { status: "stale" };
     }
-    const candidate = popClosedSideChat(scope);
-    if (!candidate) {
-      return { status: "empty" };
-    }
+    if (!getClosedSideChatStack(scope).includes(candidate)) continue;
+    if (reopening.has(candidate)) return { status: "stale" };
+    reopening.add(candidate);
     try {
       const updated = await updateRoomSideChat(
         client,
@@ -159,9 +154,13 @@ export async function reopenNextClosedSideChat({
         candidate.sideChatId,
         { archived: false },
       );
-      if (getClosedSideChatAuthEpoch() !== startEpoch) {
+      if (
+        getClosedSideChatAuthEpoch() !== startEpoch ||
+        !getClosedSideChatStack(scope).includes(candidate)
+      ) {
         return { status: "stale" };
       }
+      removeClosedSideChat(scope, candidate.sideChatId);
       invalidateRoomSideChats(
         queryClient,
         scope.tenantId,
@@ -170,18 +169,22 @@ export async function reopenNextClosedSideChat({
       );
       return { entry: candidate, sideChat: updated, status: "reopened" };
     } catch (error) {
-      if (getClosedSideChatAuthEpoch() !== startEpoch) {
+      if (
+        getClosedSideChatAuthEpoch() !== startEpoch ||
+        !getClosedSideChatStack(scope).includes(candidate)
+      ) {
         return { status: "stale" };
       }
       if (isPermanentUnavailableError(error)) {
-        // Permanently deleted or inaccessible: stay popped and cascade to next entry.
+        removeClosedSideChat(scope, candidate.sideChatId);
         continue;
       }
-      // Transient failure while still in the same auth session: restore entry to top.
-      pushClosedSideChat(scope, candidate);
       return { error, status: "failed" };
+    } finally {
+      reopening.delete(candidate);
     }
   }
+  return { status: "empty" };
 }
 
 function roomChatPath(tenantId: string, roomId: string): string {
@@ -269,6 +272,7 @@ export function buildReopenClosedSideChatCommand({
  */
 export function useReopenClosedSideChat({
   accountId,
+  busy,
   client,
   defaultSideChatTitle,
   directRoomId,
@@ -276,6 +280,7 @@ export function useReopenClosedSideChat({
   tenantId,
 }: {
   readonly accountId: string;
+  readonly busy: boolean;
   readonly client: TeamHubClient;
   readonly defaultSideChatTitle: string;
   readonly directRoomId: string;
@@ -308,7 +313,7 @@ export function useReopenClosedSideChat({
   }, []);
 
   const reopenClosedSideChat = useCallback(async () => {
-    if (inFlightRef.current) return;
+    if (busy || inFlightRef.current) return;
     inFlightRef.current = true;
     const startEpoch = getClosedSideChatAuthEpoch();
     const startAccountId = accountId;
@@ -366,6 +371,7 @@ export function useReopenClosedSideChat({
     }
   }, [
     accountId,
+    busy,
     client,
     defaultSideChatTitle,
     directRoomId,

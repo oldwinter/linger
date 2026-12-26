@@ -424,6 +424,27 @@ func TestDaemonLifecycleWiringStartsAndStopsSweeper(t *testing.T) {
 	}
 }
 
+func TestManagedSweeperRestartsAfterOwnerCancellation(t *testing.T) {
+	t.Parallel()
+	d := &Daemon{}
+	defer d.StopManagedIdleMemorySweeper()
+	ctx, cancel := context.WithCancel(t.Context())
+	d.StartManagedIdleMemorySweeper(ctx, time.Hour)
+	cancel()
+	if d.hasActiveManagedIdleMemorySweeper() {
+		t.Error("canceled process owner still registered as active")
+	}
+
+	d.ensureRunScopedIdleMemorySweeper(t.Context())
+	if !d.hasActiveManagedIdleMemorySweeper() {
+		t.Fatal("run owner could not restart the sweeper")
+	}
+	d.stopRunScopedIdleMemorySweeper()
+	if d.hasActiveManagedIdleMemorySweeper() {
+		t.Fatal("stale process owner prevented run-scoped shutdown")
+	}
+}
+
 func BenchmarkDaemonSweepIdleMemory(b *testing.B) {
 	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }

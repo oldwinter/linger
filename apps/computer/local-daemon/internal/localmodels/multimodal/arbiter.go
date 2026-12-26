@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -657,10 +658,34 @@ func (a *MemoryArbiter) acquireSlot(ctx context.Context) error {
 	}
 }
 
+func saturatingAddUint64(vals ...uint64) uint64 {
+	var total uint64
+	for _, v := range vals {
+		if total > math.MaxUint64-v {
+			return math.MaxUint64
+		}
+		total += v
+	}
+	return total
+}
+
+func (a *MemoryArbiter) isClosed() bool {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	return closed
+}
+
 func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*Lease, error) {
+	if a.isClosed() {
+		return nil, ErrArbiterClosed
+	}
 	models, err := a.inspectLoadedModels(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if a.isClosed() {
+		return nil, ErrArbiterClosed
 	}
 
 	pinnedBytes := a.pinnedBaselineBytes
@@ -671,11 +696,11 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			continue
 		}
 		if m.Pinned {
-			pinnedBytes += m.MemoryBytes
+			pinnedBytes = saturatingAddUint64(pinnedBytes, m.MemoryBytes)
 			continue
 		}
 		unpinned = append(unpinned, m)
-		loadedLLMBytes += m.MemoryBytes
+		loadedLLMBytes = saturatingAddUint64(loadedLLMBytes, m.MemoryBytes)
 	}
 
 	exclusive := req.RequireExclusive || req.Modality == ModalityVideo
@@ -688,10 +713,15 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		provider    ResidentProvider
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrArbiterClosed
+	}
 	registeredResidents := slices.Clone(a.residents)
 	a.mu.Unlock()
-	var otherResidents []residentSnapshot
-	var otherResidentBytes uint64
+	var evictableResidents []residentSnapshot
+	var evictableResidentBytes uint64
+	var nonEvictableResidentBytes uint64
 	for _, rp := range registeredResidents {
 		if !exclusive && rp.provider.Modality == req.Modality {
 			continue
@@ -703,13 +733,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		if resBytes == 0 {
 			continue
 		}
-		otherResidents = append(otherResidents, residentSnapshot{
+		if rp.provider.Evict == nil {
+			nonEvictableResidentBytes = saturatingAddUint64(nonEvictableResidentBytes, resBytes)
+			continue
+		}
+		evictableResidents = append(evictableResidents, residentSnapshot{
 			name:        rp.name,
 			modelID:     strings.TrimSpace(resModel),
 			memoryBytes: resBytes,
 			provider:    rp.provider,
 		})
-		otherResidentBytes += resBytes
+		evictableResidentBytes = saturatingAddUint64(evictableResidentBytes, resBytes)
 	}
 
 	evictResidents := func(targets []residentSnapshot) ([]string, error) {
@@ -738,25 +772,32 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		remainingLLMBs = loadedLLMBytes
 	)
 
+	fixedFloorBytes := saturatingAddUint64(pinnedBytes, nonEvictableResidentBytes)
+	minRequired := saturatingAddUint64(fixedFloorBytes, req.EstimatedPeakBytes)
+	totalBeforeYield := saturatingAddUint64(fixedFloorBytes, loadedLLMBytes, evictableResidentBytes, req.EstimatedPeakBytes)
+
 	switch {
 	case exclusive:
-		if pinnedBytes+req.EstimatedPeakBytes > a.safeBudgetBytes {
-			return nil, fmt.Errorf("%w: pinned=%d + requested=%d exceeds safe_budget=%d",
-				ErrExceedsMemoryBudget, pinnedBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
+		if minRequired > a.safeBudgetBytes {
+			return nil, fmt.Errorf("%w: pinned=%d + non_evictable=%d + requested=%d exceeds safe_budget=%d",
+				ErrExceedsMemoryBudget, pinnedBytes, nonEvictableResidentBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
 		}
-		if len(otherResidents) > 0 {
-			if req.DisallowSoftYield {
-				return nil, ErrSoftYieldDisallowed
+		if req.DisallowSoftYield && (len(evictableResidents) > 0 || len(unpinned) > 0) {
+			return nil, ErrSoftYieldDisallowed
+		}
+		if len(evictableResidents) > 0 {
+			if a.isClosed() {
+				return nil, ErrArbiterClosed
 			}
-			evictedRes, evErr := evictResidents(otherResidents)
+			evictedRes, evErr := evictResidents(evictableResidents)
 			if evErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
 			}
 			yieldedModels = append(yieldedModels, evictedRes...)
 		}
 		if len(unpinned) > 0 {
-			if req.DisallowSoftYield {
-				return nil, ErrSoftYieldDisallowed
+			if a.isClosed() {
+				return nil, ErrArbiterClosed
 			}
 			yielded, unloadErr := a.unloadModels(ctx, unpinned)
 			if unloadErr != nil {
@@ -768,26 +809,27 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		strategy = StrategyExclusiveLease
 		appliedYield = yieldReason
 
-	case pinnedBytes+loadedLLMBytes+otherResidentBytes+req.EstimatedPeakBytes <= a.safeBudgetBytes:
+	case totalBeforeYield <= a.safeBudgetBytes:
 		strategy = StrategyCoexist
 
-	case pinnedBytes+req.EstimatedPeakBytes <= a.safeBudgetBytes:
+	case minRequired <= a.safeBudgetBytes:
 		if req.DisallowSoftYield {
 			return nil, ErrSoftYieldDisallowed
 		}
-		projected := pinnedBytes + loadedLLMBytes + otherResidentBytes + req.EstimatedPeakBytes
-		// First evict conflicting non-LLM resident weights (e.g. MLX audio) if needed.
-		if len(otherResidents) > 0 && projected > a.safeBudgetBytes {
-			evictedRes, evErr := evictResidents(otherResidents)
+		if a.isClosed() {
+			return nil, ErrArbiterClosed
+		}
+		remainingEvictableBytes := evictableResidentBytes
+		projected := totalBeforeYield
+		// First evict conflicting evictable non-LLM resident weights (e.g. MLX audio) if needed.
+		if len(evictableResidents) > 0 && projected > a.safeBudgetBytes {
+			evictedRes, evErr := evictResidents(evictableResidents)
 			if evErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
 			}
 			yieldedModels = append(yieldedModels, evictedRes...)
-			if otherResidentBytes >= projected {
-				projected = 0
-			} else {
-				projected -= otherResidentBytes
-			}
+			remainingEvictableBytes = 0
+			projected = saturatingAddUint64(fixedFloorBytes, remainingLLMBs, remainingEvictableBytes, req.EstimatedPeakBytes)
 		}
 		// Unload largest unpinned LLMs first until the remaining footprint plus
 		// requested multimodal peak fits safely within safeBudgetBytes.
@@ -803,16 +845,19 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 				break
 			}
 			toUnload = append(toUnload, m)
-			if m.MemoryBytes >= projected {
-				projected = 0
-			} else {
-				projected -= m.MemoryBytes
-			}
 			if m.MemoryBytes >= remainingLLMBs {
 				remainingLLMBs = 0
 			} else {
 				remainingLLMBs -= m.MemoryBytes
 			}
+			projected = saturatingAddUint64(fixedFloorBytes, remainingLLMBs, remainingEvictableBytes, req.EstimatedPeakBytes)
+		}
+		if projected > a.safeBudgetBytes {
+			return nil, fmt.Errorf("%w: pinned=%d + non_evictable=%d + requested=%d exceeds safe_budget=%d",
+				ErrExceedsMemoryBudget, pinnedBytes, nonEvictableResidentBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
+		}
+		if len(toUnload) > 0 && a.isClosed() {
+			return nil, ErrArbiterClosed
 		}
 		yielded, unloadErr := a.unloadModels(ctx, toUnload)
 		if unloadErr != nil {
@@ -823,8 +868,8 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		appliedYield = yieldReason
 
 	default:
-		return nil, fmt.Errorf("%w: pinned=%d + requested=%d exceeds safe_budget=%d",
-			ErrExceedsMemoryBudget, pinnedBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
+		return nil, fmt.Errorf("%w: pinned=%d + non_evictable=%d + requested=%d exceeds safe_budget=%d",
+			ErrExceedsMemoryBudget, pinnedBytes, nonEvictableResidentBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
 	}
 
 	leaseID := "mm_lease_" + strconv.FormatUint(a.leaseSeq.Add(1), 10)
@@ -842,6 +887,10 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 	}
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrArbiterClosed
+	}
 	a.activeLeaseID = leaseID
 	a.activeModality = req.Modality
 	a.activeModelID = lease.ModelID

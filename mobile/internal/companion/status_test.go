@@ -159,4 +159,26 @@ func TestFetchReadOnlySummaryAirGappedSkipsSnapshots(t *testing.T) {
 	if calls != 1 || !got.AirGapped || got.Mode != "local_only" {
 		t.Fatalf("calls=%d summary=%+v", calls, got)
 	}
+	if got.VPNAddresses == nil || len(got.VPNAddresses) != 0 {
+		t.Fatalf("expected non-nil empty VPNAddresses when omitted by older servers, got %#v", got.VPNAddresses)
+	}
+}
+
+func TestBuildReadOnlySummaryCarriesVPNAndManualVirtualNetHosts(t *testing.T) {
+	status := StatusResponse{
+		Mode: "local_only",
+		Relay: RelayStatus{
+			LANAddresses:          []string{"192.168.1.42"},
+			TailscaleAddresses:    []string{"100.88.1.2"},
+			VPNAddresses:          []string{"10.126.126.2", "10.200.0.2"},
+			ManualVirtualNetHosts: []string{"easytier.home.arpa"},
+		},
+	}
+	summary := BuildReadOnlySummary(status, nil, time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC))
+	if len(summary.VPNAddresses) != 2 || summary.VPNAddresses[0] != "10.126.126.2" || summary.VPNAddresses[1] != "10.200.0.2" {
+		t.Fatalf("VPNAddresses = %v", summary.VPNAddresses)
+	}
+	if len(summary.ManualVirtualNetHosts) != 1 || summary.ManualVirtualNetHosts[0] != "easytier.home.arpa" {
+		t.Fatalf("ManualVirtualNetHosts = %v", summary.ManualVirtualNetHosts)
+	}
 }

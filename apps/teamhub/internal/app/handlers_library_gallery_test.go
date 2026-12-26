@@ -27,8 +27,12 @@ func TestLibraryGalleryRoutesRequireSession(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/v0/tenants/ten_1/library/gallery"},
+		{http.MethodGet, "/v0/tenants/ten_1/library/gallery?hidden_only=true"},
+		{http.MethodGet, "/v0/tenants/ten_1/library/gallery?hidden_only=false"},
 		{http.MethodDelete, "/v0/tenants/ten_1/library/gallery/doc_ver_1"},
+		{http.MethodPost, "/v0/tenants/ten_1/library/gallery/doc_ver_1/restore"},
 		{http.MethodPost, "/v0/tenants/ten_1/library/gallery/clear"},
+		{http.MethodPost, "/v0/tenants/ten_1/library/gallery/restore-all"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		rec := httptest.NewRecorder()
@@ -37,6 +41,65 @@ func TestLibraryGalleryRoutesRequireSession(t *testing.T) {
 			t.Fatalf("%s %s status=%d want 401 body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
+}
+
+func TestListLibraryGalleryRejectsInvalidHiddenOnlyQuery(t *testing.T) {
+	a := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.CookieName = "teamhub_session"
+	})}
+	engine := gin.New()
+	engine.Use(gin.Recovery())
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "request-gallery-hidden-only") })
+	a.registerContractRoutes(engine)
+
+	for _, raw := range []string{"notabool", "abc", "", "2", "yes"} {
+		t.Run("hidden_only="+raw, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v0/tenants/ten_1/library/gallery?hidden_only="+raw, nil)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("hidden_only=%q status=%d want 400 body=%s", raw, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"INVALID_REQUEST"`) {
+				t.Fatalf("hidden_only=%q body=%s missing INVALID_REQUEST", raw, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRestoreLibraryGalleryHandlersRejectInvalidIDs(t *testing.T) {
+	a := &App{}
+
+	t.Run("restore single rejects invalid documentVersionId", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v0/tenants/ten_1/library/gallery/bad%20id/restore", nil)
+		c.Params = gin.Params{
+			{Key: "tenantId", Value: "ten_1"},
+			{Key: "documentVersionId", Value: "bad id"},
+		}
+		c.Set("request_id", "req-gallery-restore-bad-ver")
+		c.Set(principalKey, principal{Session: store.GetActiveSessionRow{AccountID: "acc_1", HumanTenantID: "ten_1"}})
+		a.restoreLibraryGalleryImage(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d want 400 body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("restore all rejects invalid tenantId", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v0/tenants/bad%20tenant/library/gallery/restore-all", nil)
+		c.Params = gin.Params{
+			{Key: "tenantId", Value: "bad tenant"},
+		}
+		c.Set("request_id", "req-gallery-restore-all-bad-tenant")
+		c.Set(principalKey, principal{Session: store.GetActiveSessionRow{AccountID: "acc_1", HumanTenantID: "ten_1"}})
+		a.restoreAllLibraryGalleryImages(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d want 400 body=%s", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestClearLibraryGalleryValidationRejectsBadBodies(t *testing.T) {

@@ -308,6 +308,10 @@
   reporting sanitized `runner.local_speech` snapshots (never sending `base_url`
   or `key_file` over the wire), handling `execute:local_speech_action`, and
   relaying `execute:local_asr_transcribe` to the local loopback speech sidecar.
+  Starting with 0.82.0, relay an explicit `is_final` as `X-Linger-ASR-Final`
+  (0 for preview, 1 for final). Return `loop_detected` only for an explicitly
+  requested preview that hit the Qwen3-ASR repetition guard. Omit both fields
+  with legacy peers because their envelope decoders are strict.
   A download or load is answered once the kit prints its first line; one that
   misses the answer deadline keeps running and is still supervised by tailing
   its JSONL event file directly into the cached snapshot (throttled updates
@@ -438,17 +442,22 @@
   refuses to rename a directory that is any process's cwd), waiting for the
   exiting Desktop PID, preserving
   `Uninstall Linger.exe` and `resources\stops-services`, swapping `installDir`
-  atomically with bounded retries and rollback, updating HKCU `DisplayVersion`
-  when `InstallLocation` matches, removing the empty `.Linger-update-*`
-  wrapper, and relaunching `Linger.exe` detached with that same folder as
-  its cwd; nothing else calls either.
+  atomically with bounded retries and rollback, logging Windows Restart
+  Manager (`RmGetList`) lock holders on metadata or rename failures, updating
+  HKCU `DisplayVersion` when `InstallLocation` matches, removing the empty
+  `.Linger-update-*` wrapper, and relaunching `Linger.exe` detached with that
+  same folder as its cwd; nothing else calls either.
 - Chrome invokes `linger-computer-daemon native-messaging` (or the sibling
   `linger-computer native-messaging` launcher) as the Native Messaging host
   `com.heylinger.computer`. Each running Daemon registers its control socket
   and computer identity under `~/.linger/browser-native-hosts/` (using
   `USERPROFILE` on Windows) and writes Chrome's `NativeMessagingHosts`
   manifest (and HKCU registry key on Windows) so multiple local Daemons share
-  one Native Messaging host registration.
+  one Native Messaging host registration. On Windows, `InstallNativeMessagingHost`
+  stages a content-addressed copy under
+  `%LOCALAPPDATA%\Linger\NativeMessagingHosts\bin\linger-native-host-<sha12>.exe`
+  (reusing matching digests and pruning stale unlocked copies) so browser
+  extensions never lock binaries inside the application install directory.
 - `scripts/` builds the development bundle, and `tests/` holds the Vitest
   checks of the bundle tools and the Runner Gateway wire against the Go
   Daemon. Do not add a second Runtime detector, Runtime executor, Gateway
@@ -503,8 +512,10 @@
   and disabling thinking (`"none"`) on non-streaming `structured` calls where
   native `json_schema` is active against probed llama.cpp thinking endpoints
   (`reasoning_effort_none` or `qwen_chat_template`, gated on `"off"` being
-  allowed by the model's declared efforts) while leaving cloud BYOK
-  endpoints untouched, and falling back once to prompt-level schema instructions
+  allowed by the model's declared efforts) or private gateways with
+  `thinking_control: "none"` explicitly listing `"none"` in
+  `supported_efforts`, while leaving untyped and cloud BYOK endpoints
+  untouched, and falling back once to prompt-level schema instructions
   (`PiNativeJSONSchema: false`) if a non-streaming native `json_schema` call
   fails —
   keeping prompt-level schema instructions when enforcement or requested
@@ -702,16 +713,18 @@
   booleans to `extensions/pi-mcp.mjs` and its sibling modules
   `pi-ui-obs-meta.mjs` / `pi-ui-compaction.mjs` / `pi-ui-masking.mjs` /
   `pi-think-gears.mjs`, default `"all"`) provides a
-  unified runtime rollback switch across the 11 CUA/Browser-Use optimization
+  unified runtime rollback switch across the CUA/Browser-Use optimization
   flags (`guide_v2`, `settle_v2`, `save_v2`, `ax_boost`, `browser_fast`, `mask`,
-  `think_gears`, `micro_prefix`, `app_hints`, `pip`, `human_page_bg`).
-  Prefix any flag with `-` to disable it individually (for example
-  `"-pip,-think_gears"`), or set `"off"` to restore legacy pre-overhaul
-  behavior across Daemon, QuickJS runtime, and Pi extension. During Pi
-  warm-up, the Daemon can pin the skill index for contexts up to 32K
-  (64K for managed Pi models, including local and BYOK models). Disabling
-  `micro_prefix` lowers both limits to 16K. The Agent Service keeps its
-  64K minimal instruction threshold for all models.
+  `think_gears`, `micro_prefix`, `app_hints`, `pip`, `human_page_bg`,
+  `window_binding`). With `guide_v2`, `window_binding` directs Windows desktop
+  tasks to use the exact PID and window ID of a title match from
+  `list_windows`. It changes guidance only. Prefix any flag with `-` to disable
+  it individually (for example `"-pip,-think_gears"`), or set `"off"` to
+  restore legacy pre-overhaul behavior across Daemon, QuickJS runtime, and Pi
+  extension. During Pi warm-up, the Daemon can pin the skill index for contexts
+  up to 32K (64K for managed Pi models, including local and BYOK models).
+  Disabling `micro_prefix` lowers both limits to 16K. The Agent Service keeps
+  its 64K minimal instruction threshold for all models.
 - Pi UI masking preserves cached prefixes until 85% of the context window
   after the compaction reserve. Use Pi's current usage for this decision and
   check the estimated post-edit history against the compaction threshold.

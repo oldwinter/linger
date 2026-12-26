@@ -5,7 +5,7 @@
     <string name="labs_title">实验性功能</string>
     <string name="labs_subtitle">按需开启探索预览与诊断工具</string>
     <string name="labs_intro">抢先体验尚未打磨成熟的新特性。所有开关默认关闭且即时生效，关闭不会删除任何已保存的数据。</string>
-    <string name="labs_simple_mode_notice">当前处于极简模式：聊天与菜单中的实验入口将保持隐藏，切换到专家模式后才会显示。</string>
+    <string name="labs_simple_mode_notice">当前处于日常模式：聊天与菜单中的实验入口将保持隐藏，切换至工程模式后才会显示。</string>
     <string name="labs_disable_all">全部关闭</string>
     <string name="labs_disabled_one_toast">已关闭 1 项实验性功能。</string>
     <string name="labs_disabled_all_toast">已关闭 %1$d 项实验性功能。</string>

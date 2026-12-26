@@ -7,6 +7,7 @@ import {
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
+import { computeJitteredBackoffMs } from "../../channel-resilience-lingerx.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
@@ -49,7 +50,6 @@ import {
   sendTelegramOutboundMedia,
 } from "./media.js";
 import {
-  computeExponentialBackoffMs,
   extractTelegramBotIdFromToken,
   hasTelegramInboundMedia,
   isValidTelegramBotToken,
@@ -58,8 +58,10 @@ import {
   TELEGRAM_AUTH_EXPIRED_SLEEP_MS,
   TELEGRAM_CAPABILITIES,
   TELEGRAM_CONFLICT_BACKOFF_MS,
+  TELEGRAM_INITIAL_BACKOFF_MS,
   TELEGRAM_LONG_POLL_HTTP_TIMEOUT_MS,
   TELEGRAM_LONG_POLL_TIMEOUT_SEC,
+  TELEGRAM_MAX_BACKOFF_MS,
   TELEGRAM_MAX_QUOTE_CACHE_ENTRIES,
   TELEGRAM_MAX_TEXT_CHARS,
   TelegramApiError,
@@ -84,6 +86,7 @@ export interface TelegramAdapterOptions {
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly randomImpl?: () => number;
   /** Test-only override for local mock Telegram servers; production always uses https://api.telegram.org. */
   readonly baseOriginOverride?: string;
   readonly longPollTimeoutSec?: number;
@@ -122,6 +125,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #randomImpl: () => number;
   readonly #longPollTimeoutSec: number;
   readonly #conflictBackoffMs: number;
   readonly #authExpiredSleepMs: number;
@@ -158,6 +162,7 @@ export class TelegramBotAdapter implements ChannelAdapter {
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl ?? fetch;
     this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#randomImpl = options.randomImpl ?? Math.random;
     this.#longPollTimeoutSec =
       options.longPollTimeoutSec ?? TELEGRAM_LONG_POLL_TIMEOUT_SEC;
     this.#conflictBackoffMs =
@@ -600,7 +605,12 @@ export class TelegramBotAdapter implements ChannelAdapter {
 
           consecutiveFailures += 1;
           markedConnected = false;
-          const delayMs = computeExponentialBackoffMs(consecutiveFailures);
+          const delayMs = computeJitteredBackoffMs({
+            attempt: consecutiveFailures,
+            baseMs: TELEGRAM_INITIAL_BACKOFF_MS,
+            maxMs: TELEGRAM_MAX_BACKOFF_MS,
+            random: this.#randomImpl,
+          });
           this.#logger.log("warn", "channels.telegram_poll_error", {
             binding_id: this.#bindingId,
             failures: consecutiveFailures,

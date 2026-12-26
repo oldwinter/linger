@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -384,7 +385,12 @@ func (m *Manager) rollback(reason string) {
 // is nil when there is no previous daemon to run.
 func rollbackTo(installed layout, options Options, marker *upgradePending, reason string) (*Handoff, bool) {
 	logger := options.Logger
-	if !isExecutableFile(installed.daemonPath(marker.PreviousBundle)) {
+	if marker.PreviousBundle == installed.bundle {
+		logger.Error("previous Computer bundle names the running bundle; staying on the upgraded bundle", "previous_bundle", marker.PreviousBundle)
+		installed.removePending(logger)
+		return nil, true
+	}
+	if !isSafeBundleDaemon(installed, marker.PreviousBundle) {
 		logger.Error("previous Computer bundle is missing; staying on the upgraded bundle", "previous_bundle", marker.PreviousBundle)
 		installed.removePending(logger)
 		return nil, true
@@ -453,6 +459,10 @@ func (m *Manager) maybeUpgrade(ctx context.Context, release *protocol.TargetRele
 		retryAt := failedAt.Add(failedRetryCooldown)
 		// A clock set back must not stretch the cooldown.
 		if wait := min(retryAt.Sub(m.options.Now()), failedRetryCooldown); wait > 0 {
+			m.mu.Lock()
+			m.wantTarget = StageRequest{}
+			m.stopBackoffLocked()
+			m.mu.Unlock()
 			m.skipOnce("Computer upgrade to app " + failed + " was rolled back; retrying after " + retryAt.UTC().Format(time.RFC3339))
 			m.retryAfterCooldown(ctx, wait)
 			return
@@ -684,6 +694,9 @@ func startDelay(computerID string, window time.Duration) time.Duration {
 // succeed: a download or timeout, or an installer exit from curl's network and
 // transfer errors. Verification failures are not transient.
 func transientStageFailure(err error) bool {
+	if errors.Is(err, airgap.ErrBlocked) {
+		return false
+	}
 	var stageError *StageError
 	if !errors.As(err, &stageError) {
 		return false
@@ -716,7 +729,7 @@ func (m *Manager) stagedBundle() (string, error) {
 	if bundle == m.layout.bundle {
 		return "", errors.New("active-bundle still names the running bundle")
 	}
-	if !isExecutableFile(m.layout.daemonPath(bundle)) {
+	if !isSafeBundleDaemon(m.layout, bundle) {
 		return "", errors.New("staged bundle has no executable daemon")
 	}
 	return bundle, nil

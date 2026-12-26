@@ -2537,6 +2537,55 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
     }
   });
 
+  it("counts carried retired entries on both a dedupe-only and a summary-only commit", async () => {
+    const start = new Date(2026, 11, 25, 10).getTime();
+    const f = createDreamFixture({ startNow: start });
+    const entry = makeRetiredMemoryEntry(
+      "- old note",
+      "retired",
+      start - 60_000,
+    );
+    f.documents.set("A", {
+      revision: 2,
+      summary: "Notes",
+      memory: "## Notes\n\n- durable fact\n- durable fact\n- another fact\n",
+      retired_entries: [entry],
+      sessions: {},
+      cursors: {},
+    });
+    f.respond.mockResolvedValue({ summary: "Updated", edits: [], ops: [] });
+
+    try {
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.coordinator.lastDreamSummary("A")).toBeDefined(),
+      );
+      const bodies = vi
+        .mocked(f.memory.commit)
+        .mock.calls.map(([, doc]) => doc);
+      expect(bodies.map((doc) => doc.retired_entries)).toEqual([
+        [entry],
+        [entry],
+      ]);
+      expect(bodies[0]?.revision_source).toBe("salvage");
+      expect(bodies[1]?.summary).toBe("Updated");
+      expect(f.coordinator.lastDreamSummary("A")).toMatchObject({
+        newlyRetiredCount: 0,
+        outboundRetiredCount: 2,
+      });
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.stage0_salvaged",
+        expect.objectContaining({
+          newlyRetiredCount: 0,
+          outboundRetiredCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
   it("aligns outboundRetiredCount with actual HTTP retired_entries.length alongside newlyRetiredCount when pre-existing active retired entries exist (R4 P3-1)", async () => {
     const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
     const existingActive = makeRetiredMemoryEntry(
