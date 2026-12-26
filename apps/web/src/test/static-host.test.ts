@@ -36,6 +36,10 @@ beforeEach(async () => {
     "<!doctype html><title>Mermaid runtime</title>",
   );
   await writeFile(
+    join(fixtureRoot, "infographic-preview-runtime.html"),
+    "<!doctype html><title>Infographic runtime</title>",
+  );
+  await writeFile(
     join(fixtureRoot, "assets", "app-abc123.js"),
     productionScript,
   );
@@ -558,17 +562,23 @@ describe("Web static host security policy", () => {
     },
   );
 
-  it("allows only the isolated Mermaid runtime to be framed by this origin", async () => {
-    const response = await fetch(`${baseUrl}/mermaid-preview-runtime.html`, {
-      headers: { accept: "text/html", connection: "close" },
-    });
+  it.each([
+    "/mermaid-preview-runtime.html",
+    "/infographic-preview-runtime.html",
+  ])(
+    "allows only the isolated preview runtime %s to be framed by this origin",
+    async (runtimePath) => {
+      const response = await fetch(`${baseUrl}${runtimePath}`, {
+        headers: { accept: "text/html", connection: "close" },
+      });
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-security-policy")).toBe(
-      "base-uri 'self'; frame-ancestors 'self'; object-src 'none'",
-    );
-    expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
-  });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-security-policy")).toBe(
+        "base-uri 'self'; frame-ancestors 'self'; object-src 'none'",
+      );
+      expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    },
+  );
 });
 
 describe("Web service proxy", () => {
