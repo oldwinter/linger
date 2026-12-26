@@ -280,6 +280,8 @@ type Daemon struct {
 	operationResolver       OperationResolver
 	enabledRuntimes         []string
 	ledger                  OperationLedgerStore
+	idleSweeperMu           sync.Mutex
+	idleSweeper             *managedIdleMemorySweeper
 	registrations           registration.Store
 	assignments             assignment.Store
 	contextViews            *lingercontext.ViewStore
