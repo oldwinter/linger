@@ -778,6 +778,7 @@ export const commandExamples: Record<string, string[]> = {
     "Pin release metrics",
   ],
   widgets_delete: ["pwid_example_1", "--rationale", "Sprint finished"],
+  get_personal_goals: ["--status", "active"],
   ...briefingCommandExamples,
 };
 
@@ -932,6 +933,49 @@ export async function optionalAgentDomainMockResponse(
   endpoint: string,
   request: Request,
 ): Promise<Response | undefined> {
+  if (endpoint === "/api/agent/v1/personal-pulse/goals/query") {
+    return Response.json({
+      goals: [
+        {
+          id: "goal_example_1",
+          title: "Ship Wave 1 AI-Native Parity",
+          outcome: "All Agent API routes have verified CLI parity and gates.",
+          status: "active",
+          health: "on_track",
+          health_reason: "All milestones green.",
+          cadence: "weekly",
+          target_date: "2026-12-31",
+          contract_locked: true,
+          contract_revision: 2,
+          progress_percent: 50,
+          checkpoints: [
+            {
+              id: "cp_1",
+              title: "Unify read_only_sweep policy",
+              kind: "deliverable",
+              verified: true,
+              work_item_id: "wi_example_1",
+              evidence_note: "Unit tests green.",
+            },
+            {
+              id: "cp_2",
+              title: "Wire pulse goals CLI",
+              kind: "deliverable",
+              verified: false,
+              ready_to_verify: true,
+            },
+          ],
+          boundaries: {
+            write_policy: "read_only_during_sweep",
+            budget_cap: "$5/day",
+            quiet_hours: "23:00-07:00",
+            notes: "Require human review before merging.",
+          },
+          linked_work_item_ids: ["wi_example_1"],
+        },
+      ],
+    });
+  }
   if (endpoint === "/api/agent/v1/computer/local-ocr") {
     return Response.json({
       text: "Sample OCR Card",
