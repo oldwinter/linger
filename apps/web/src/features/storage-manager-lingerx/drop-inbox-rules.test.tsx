@@ -239,6 +239,14 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
     );
   }
 
+  it("keeps Everyday inbox and outbox tooltips on the displayed home path", async () => {
+    openRules(makeDropStatus());
+    for (const folder of ["Inbox", "Outbox"]) {
+      const path = `~/LingerX/Assistants/Procurement Analyst/${folder}`;
+      expect(await screen.findByText(path)).toHaveAttribute("title", path);
+    }
+  });
+
   it("shows a read-only bridge's status without offering edits or a switch", async () => {
     openRules(
       makeDropStatus({

@@ -338,7 +338,7 @@ export default function DropInboxRulesDialog({
               <span className="font-sans text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                 {t(m.dropInboxPathLabel)}
               </span>
-              <p className="truncate text-foreground" title={inboxPath}>
+              <p className="truncate text-foreground" title={displayInboxPath}>
                 {displayInboxPath}
               </p>
             </div>
@@ -346,7 +346,7 @@ export default function DropInboxRulesDialog({
               <span className="font-sans text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                 {t(m.dropInboxOutboxPathLabel)}
               </span>
-              <p className="truncate text-foreground" title={outboxPath}>
+              <p className="truncate text-foreground" title={displayOutboxPath}>
                 {displayOutboxPath}
               </p>
             </div>
