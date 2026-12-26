@@ -131,7 +131,8 @@ function filterUniqueStrings(
  * Parses and defensively sanitizes a raw `LocalSandboxPassport` payload.
  * Guarantees fail-closed semantics:
  * - Unknown `backend` or `network_mode` returns `null`.
- * - `backend === "none"` ALWAYS locks `enforced` to `false` (no fake green).
+ * - `backend === "none"` or any non-empty `degraded_reason` ALWAYS locks
+ *   `enforced` to `false` (no fake green).
  * - Any host paths or unsafe strings in label arrays are dropped.
  */
 export function parseSandboxPassport(
@@ -149,10 +150,13 @@ export function parseSandboxPassport(
 
   const reason =
     typeof raw.degraded_reason === "string" ? raw.degraded_reason.trim() : "";
+  const hasDegradedReason =
+    reason.length > 0 ||
+    (raw.degraded_reason !== undefined &&
+      raw.degraded_reason !== null &&
+      typeof raw.degraded_reason !== "string");
   const enforced =
-    raw.enforced === true &&
-    backend !== "none" &&
-    reason !== "enforcement_unverified";
+    raw.enforced === true && backend !== "none" && !hasDegradedReason;
   const readOnlySweep = raw.read_only_sweep === true;
   const writableScopeLabels = filterUniqueStrings(
     raw.writable_scope_labels,

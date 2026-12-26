@@ -9950,6 +9950,84 @@ func (e LocalRuntimeType) Valid() bool {
 	}
 }
 
+// Defines values for LocalSandboxPassportBackend.
+const (
+	LocalSandboxPassportBackendBubblewrap     LocalSandboxPassportBackend = "bubblewrap"
+	LocalSandboxPassportBackendLandlock       LocalSandboxPassportBackend = "landlock"
+	LocalSandboxPassportBackendNone           LocalSandboxPassportBackend = "none"
+	LocalSandboxPassportBackendSeatbelt       LocalSandboxPassportBackend = "seatbelt"
+	LocalSandboxPassportBackendWindowsDaclJob LocalSandboxPassportBackend = "windows-dacl-job"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportBackend enum.
+func (e LocalSandboxPassportBackend) Valid() bool {
+	switch e {
+	case LocalSandboxPassportBackendBubblewrap:
+		return true
+	case LocalSandboxPassportBackendLandlock:
+		return true
+	case LocalSandboxPassportBackendNone:
+		return true
+	case LocalSandboxPassportBackendSeatbelt:
+		return true
+	case LocalSandboxPassportBackendWindowsDaclJob:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportDegradedReason.
+const (
+	EnforcementUnverified LocalSandboxPassportDegradedReason = "enforcement_unverified"
+	HelperMissing         LocalSandboxPassportDegradedReason = "helper_missing"
+	NestedSandbox         LocalSandboxPassportDegradedReason = "nested_sandbox"
+	SandboxUnavailable    LocalSandboxPassportDegradedReason = "sandbox_unavailable"
+	UnsupportedKernel     LocalSandboxPassportDegradedReason = "unsupported_kernel"
+	UnsupportedOs         LocalSandboxPassportDegradedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportDegradedReason enum.
+func (e LocalSandboxPassportDegradedReason) Valid() bool {
+	switch e {
+	case EnforcementUnverified:
+		return true
+	case HelperMissing:
+		return true
+	case NestedSandbox:
+		return true
+	case SandboxUnavailable:
+		return true
+	case UnsupportedKernel:
+		return true
+	case UnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportNetworkMode.
+const (
+	AirgapBlocked   LocalSandboxPassportNetworkMode = "airgap_blocked"
+	LoopbackOnly    LocalSandboxPassportNetworkMode = "loopback_only"
+	OutboundAllowed LocalSandboxPassportNetworkMode = "outbound_allowed"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportNetworkMode enum.
+func (e LocalSandboxPassportNetworkMode) Valid() bool {
+	switch e {
+	case AirgapBlocked:
+		return true
+	case LoopbackOnly:
+		return true
+	case OutboundAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSkillCandidateImportability.
 const (
 	LocalSkillCandidateReady       LocalSkillCandidateImportability = "ready"
@@ -12721,16 +12799,16 @@ func (e ProactiveMandate) Valid() bool {
 
 // Defines values for ProactiveMandateStrength.
 const (
-	ProactiveMandateStrengthCreate            ProactiveMandateStrength = "create"
-	ProactiveMandateStrengthCreateAndDelegate ProactiveMandateStrength = "create_and_delegate"
+	Create            ProactiveMandateStrength = "create"
+	CreateAndDelegate ProactiveMandateStrength = "create_and_delegate"
 )
 
 // Valid indicates whether the value is a known member of the ProactiveMandateStrength enum.
 func (e ProactiveMandateStrength) Valid() bool {
 	switch e {
-	case ProactiveMandateStrengthCreate:
+	case Create:
 		return true
-	case ProactiveMandateStrengthCreateAndDelegate:
+	case CreateAndDelegate:
 		return true
 	default:
 		return false
@@ -30277,13 +30355,14 @@ type LocalRuntimeDiagnosticStatus string
 
 // LocalRuntimeHealth defines model for LocalRuntimeHealth.
 type LocalRuntimeHealth struct {
-	Communication LocalRuntimeHealthObservation `json:"communication"`
-	Execution     LocalRuntimeHealthObservation `json:"execution"`
-	Files         LocalRuntimeHealthObservation `json:"files"`
-	Model         LocalRuntimeHealthObservation `json:"model"`
-	OverallState  LocalRuntimeHealthState       `json:"overall_state"`
-	Permissions   LocalRuntimeHealthObservation `json:"permissions"`
-	Trigger       LocalRuntimeHealthTrigger     `json:"trigger"`
+	Communication   LocalRuntimeHealthObservation `json:"communication"`
+	Execution       LocalRuntimeHealthObservation `json:"execution"`
+	Files           LocalRuntimeHealthObservation `json:"files"`
+	Model           LocalRuntimeHealthObservation `json:"model"`
+	OverallState    LocalRuntimeHealthState       `json:"overall_state"`
+	Permissions     LocalRuntimeHealthObservation `json:"permissions"`
+	SandboxPassport *LocalSandboxPassport         `json:"sandbox_passport,omitempty"`
+	Trigger         LocalRuntimeHealthTrigger     `json:"trigger"`
 }
 
 // LocalRuntimeHealthTrigger defines model for LocalRuntimeHealth.Trigger.
@@ -30321,6 +30400,34 @@ type LocalRuntimeModulesUpdateRequest struct {
 
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
+
+// LocalSandboxPassport defines model for LocalSandboxPassport.
+type LocalSandboxPassport struct {
+	Backend          LocalSandboxPassportBackend         `json:"backend"`
+	DegradedReason   *LocalSandboxPassportDegradedReason `json:"degraded_reason,omitempty"`
+	DeniedCategories []LocalSandboxPassportSymbol        `json:"denied_categories"`
+
+	// Enforced Backend availability alone does not establish enforcement.
+	Enforced bool `json:"enforced"`
+
+	// GitGatewayRepos Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease.
+	GitGatewayRepos     []string                        `json:"git_gateway_repos"`
+	NetworkMode         LocalSandboxPassportNetworkMode `json:"network_mode"`
+	ReadOnlySweep       bool                            `json:"read_only_sweep"`
+	WritableScopeLabels []LocalSandboxPassportSymbol    `json:"writable_scope_labels"`
+}
+
+// LocalSandboxPassportBackend defines model for LocalSandboxPassportBackend.
+type LocalSandboxPassportBackend string
+
+// LocalSandboxPassportDegradedReason defines model for LocalSandboxPassportDegradedReason.
+type LocalSandboxPassportDegradedReason string
+
+// LocalSandboxPassportNetworkMode defines model for LocalSandboxPassportNetworkMode.
+type LocalSandboxPassportNetworkMode string
+
+// LocalSandboxPassportSymbol defines model for LocalSandboxPassportSymbol.
+type LocalSandboxPassportSymbol = string
 
 // LocalSessionRequest defines model for LocalSessionRequest.
 type LocalSessionRequest struct {

@@ -168,13 +168,13 @@ export function ActiveGuardrailsPill({
         : expertParts.join(" \u00b7 ");
 
   const hasNever = summary.neverRedlines.length > 0;
-  const sandboxUnconfirmed = !sandboxPassport?.enforced;
+  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
   const iconToneClass =
     summary.totalCount === 0
       ? "text-app-muted"
       : hasNever
         ? "text-(--app-status-warning-text)"
-        : sandboxUnconfirmed
+        : sandboxDegraded
           ? "text-app-muted"
           : "text-(--app-status-success-text)";
 
@@ -204,7 +204,7 @@ export function ActiveGuardrailsPill({
       >
         <Icon
           className={cn("shrink-0", iconToneClass)}
-          icon={sandboxUnconfirmed ? Shield01Icon : ShieldCheckIcon}
+          icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
           size={12}
         />
         <span className="min-w-0 truncate">{label}</span>

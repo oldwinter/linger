@@ -286,6 +286,34 @@ describe("SandboxPassport sanitizer and extractor", () => {
     ).toBeNull();
   });
 
+  it("fails closed to enforced=false on any non-empty degraded_reason (recognized or unknown future)", () => {
+    const recognized = parseSandboxPassport({
+      backend: "seatbelt",
+      degraded_reason: "helper_missing",
+      enforced: true,
+      network_mode: "loopback_only",
+    });
+    expect(recognized).toMatchObject({
+      backend: "seatbelt",
+      degradedReason: "helper_missing",
+      enforced: false,
+      networkMode: "loopback_only",
+    });
+
+    const unknownFuture = parseSandboxPassport({
+      backend: "seatbelt",
+      degraded_reason: "unknown_future_failure",
+      enforced: true,
+      network_mode: "loopback_only",
+    });
+    expect(unknownFuture).toMatchObject({
+      backend: "seatbelt",
+      enforced: false,
+      networkMode: "loopback_only",
+    });
+    expect(unknownFuture?.degradedReason).toBeUndefined();
+  });
+
   it("ignores offline computers and prioritizes the Agent's placed computer and runtime", () => {
     const offline = makeComputerWithPassport(
       {
@@ -491,6 +519,184 @@ describe("GuardrailsHygienePopover OS Kernel Sandbox Passport", () => {
     expect(popover.innerHTML).not.toContain("status-success");
     expect(popover.innerHTML).not.toContain("text-app-success");
   });
+
+  it("preserves the existing green shield when sandbox_passport is absent and skips computer fetch for cloud agents", async () => {
+    const computerWithoutPassport = makeComputerWithPassport({
+      backend: "seatbelt",
+      enforced: true,
+      network_mode: "loopback_only",
+    });
+    delete (
+      computerWithoutPassport.runtimes[0]!.health as Record<string, unknown>
+    ).sandbox_passport;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
+      items: [computerWithoutPassport],
+    });
+
+    const listSpy = vi.fn(() => ({ items: [computerWithoutPassport] }));
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/me/proactive-rules", () => ({
+        clues: [],
+        divergences: [],
+        mandates: [],
+        rules: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", listSpy);
+
+    const { Wrapper } = createWrapper({ queryClient, runtime });
+    const first = render(
+      <Wrapper>
+        <ActiveGuardrailsPill
+          agent={makeAgent()}
+          canEdit
+          embeddedInWorkspaceBar
+          knowledgeSources={[]}
+          tenantId={TENANT_ID}
+        />
+      </Wrapper>,
+    );
+
+    const pill = screen.getByTestId("active-guardrails-pill");
+    expect(pill).not.toHaveAttribute("data-sandbox-enforced");
+    expect(pill.innerHTML).toContain("status-success");
+
+    fireEvent.click(pill);
+    const popover = await screen.findByTestId("guardrails-hygiene-popover");
+    expect(popover.innerHTML).toContain("status-success");
+    expect(screen.queryByTestId("guardrails-sandbox-passport")).toBeNull();
+    first.unmount();
+
+    // Cloud (unplaced) and archived agents have no local sandbox placement and must not fetch local-computers.
+    listSpy.mockClear();
+    const cloudAgent = makeAgent({
+      runtime: { model: "claude-sonnet-4" },
+    });
+    const cloudRender = render(
+      <Wrapper>
+        <ActiveGuardrailsPill
+          agent={cloudAgent}
+          canEdit
+          embeddedInWorkspaceBar
+          knowledgeSources={[]}
+          tenantId={TENANT_ID}
+        />
+      </Wrapper>,
+    );
+    const cloudPill = screen.getByTestId("active-guardrails-pill");
+    expect(cloudPill.innerHTML).toContain("status-success");
+    fireEvent.click(cloudPill);
+    await screen.findByTestId("guardrails-hygiene-popover");
+    expect(listSpy).not.toHaveBeenCalled();
+    cloudRender.unmount();
+
+    const archivedAgent = makeAgent({ status: "archived" });
+    render(
+      <Wrapper>
+        <ActiveGuardrailsPill
+          agent={archivedAgent}
+          canEdit
+          embeddedInWorkspaceBar
+          knowledgeSources={[]}
+          tenantId={TENANT_ID}
+        />
+      </Wrapper>,
+    );
+    fireEvent.click(screen.getByTestId("active-guardrails-pill"));
+    await screen.findByTestId("guardrails-hygiene-popover");
+    expect(listSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      degradedReason: "helper_missing",
+      expectedReceiptText:
+        "Current runtime sandbox: Unavailable (helper missing)",
+      expectedPopoverDetail: /sandbox helper is missing/i,
+    },
+    {
+      degradedReason: "unknown_future_failure",
+      expectedReceiptText: "Current runtime sandbox: Unavailable",
+      expectedPopoverDetail: null,
+    },
+  ])(
+    "downgrades contradictory enforced=true with degraded_reason=$degradedReason with zero green shields",
+    async ({ degradedReason, expectedPopoverDetail, expectedReceiptText }) => {
+      const payload = {
+        items: [
+          makeComputerWithPassport({
+            backend: "seatbelt",
+            degraded_reason: degradedReason,
+            enforced: true,
+            network_mode: "loopback_only",
+          }),
+        ],
+      };
+      const { Wrapper, queryClient, runtime } = createWrapper({});
+      queryClient.setQueryData(localComputersQueryKey(TENANT_ID), payload);
+      queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+        items: [makeAgent()],
+      });
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/me/proactive-rules", () => ({
+          clues: [],
+          divergences: [],
+          mandates: [],
+          rules: [],
+        }))
+        .on("GET", "/v0/tenants/{tenantId}/local-computers", () => payload);
+
+      const messageId = `msg-contradictory-${degradedReason}`;
+      upsertMessageActionReceipts([makeReceipt(messageId)]);
+      render(
+        <Wrapper>
+          <ActionReceiptBar messageId={messageId} tenantId={TENANT_ID} />
+          <ActiveGuardrailsPill
+            agent={makeAgent()}
+            canEdit
+            embeddedInWorkspaceBar
+            knowledgeSources={[]}
+            tenantId={TENANT_ID}
+          />
+        </Wrapper>,
+      );
+
+      const pill = screen.getByTestId("active-guardrails-pill");
+      expect(pill).toHaveAttribute("data-sandbox-enforced", "false");
+      expect(pill.innerHTML).not.toContain("status-success");
+
+      fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+      const seal = screen.getByTestId("action-receipt-sandbox-seal");
+      expect(seal).toHaveAttribute("data-passport-enforced", "false");
+      expect(seal).toHaveTextContent(expectedReceiptText);
+      expect(seal.innerHTML).not.toContain("text-app-success");
+      expect(seal.innerHTML).not.toContain("status-success");
+
+      fireEvent.click(pill);
+      const popover = await screen.findByTestId("guardrails-hygiene-popover");
+      const statusBadge = await screen.findByTestId(
+        "guardrails-sandbox-passport-status",
+      );
+      expect(statusBadge).toHaveAttribute("data-passport-enforced", "false");
+      expect(statusBadge).toHaveTextContent("Not enforced (degraded)");
+      expect(popover.innerHTML).not.toContain("status-success");
+      expect(popover.innerHTML).not.toContain("text-app-success");
+      if (expectedPopoverDetail) {
+        expect(
+          screen.getByTestId("guardrails-sandbox-degraded-reason"),
+        ).toHaveTextContent(expectedPopoverDetail);
+      } else {
+        expect(
+          screen.queryByTestId("guardrails-sandbox-degraded-reason"),
+        ).toBeNull();
+        expect(document.body.textContent ?? "").not.toContain(degradedReason);
+      }
+    },
+  );
 
   it("renders zh-CN SandboxPassport copy cleanly", async () => {
     await setLanguage("zh-CN");

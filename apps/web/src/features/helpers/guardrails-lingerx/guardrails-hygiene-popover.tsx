@@ -186,16 +186,17 @@ export default function GuardrailsHygienePopover({
     staleTime: 15_000,
   });
 
+  const placement = currentSandboxPlacement(tenantId, agent);
   const localComputersQuery = useQuery({
     ...localComputersQueryOptions(client, tenantId),
     enabled:
       Boolean(tenantId) &&
+      Boolean(placement) &&
       typeof client.listTenantLocalComputers === "function",
     retry: false,
     staleTime: 30_000,
   });
 
-  const placement = currentSandboxPlacement(tenantId, agent);
   const sandboxPassport = useMemo(
     () =>
       extractSandboxPassportFromComputers(
@@ -204,7 +205,7 @@ export default function GuardrailsHygienePopover({
       ),
     [placement, localComputersQuery.data?.items],
   );
-  const sandboxUnconfirmed = !sandboxPassport?.enforced;
+  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
 
   const resolvedKnowledgeSources =
     knowledgeSources !== undefined
@@ -515,13 +516,13 @@ export default function GuardrailsHygienePopover({
               "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md",
               summary.neverRedlines.length > 0
                 ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
-                : sandboxUnconfirmed
+                : sandboxDegraded
                   ? "bg-muted text-app-muted"
                   : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
             )}
           >
             <Icon
-              icon={sandboxUnconfirmed ? Shield01Icon : ShieldCheckIcon}
+              icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
               size={13}
             />
           </span>
