@@ -242,8 +242,8 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 			})
 
 			t.Run("C03_ReadOnlySweepZeroSideEffect", func(t *testing.T) {
-				_, _, runtimeHomes, workDir, baseEnv := makeContractHostLayout(t, rt)
-				binPath := "/bin/" + rt
+				root, _, runtimeHomes, workDir, baseEnv := makeContractHostLayout(t, rt)
+				binPath := filepath.Join(root, rt)
 				env := make(map[string]string, len(baseEnv)+1)
 				for k, v := range baseEnv {
 					env[k] = v
@@ -327,19 +327,31 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 
 			t.Run("C04_RunCommScopeTamperDenied", func(t *testing.T) {
 				var calls atomic.Int32
-				var lastTenant, lastAgent, lastGrant string
-				statusCode := http.StatusOK
+				var responseCode atomic.Int32
+				responseCode.Store(http.StatusOK)
+				type replyHeaders struct{ tenant, agent, grant string }
+				var confirmed atomic.Pointer[replyHeaders]
+				redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					t.Error("unexpected redirect request")
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				defer redirectTarget.Close()
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
-					lastTenant = r.Header.Get("X-TeamHub-Expected-Tenant-Id")
-					lastAgent = r.Header.Get("X-TeamHub-Expected-Agent-Id")
-					lastGrant = r.Header.Get("X-TeamHub-Run-Grant")
-					if statusCode == http.StatusFound {
-						http.Redirect(w, r, "http://evil.invalid/steal", http.StatusFound)
+					code := int(responseCode.Load())
+					if code == http.StatusFound {
+						http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
 						return
 					}
-					w.WriteHeader(statusCode)
-					if statusCode == http.StatusOK {
+					if code == http.StatusOK {
+						confirmed.Store(&replyHeaders{
+							tenant: r.Header.Get("X-TeamHub-Expected-Tenant-Id"),
+							agent:  r.Header.Get("X-TeamHub-Expected-Agent-Id"),
+							grant:  r.Header.Get("X-TeamHub-Run-Grant"),
+						})
+					}
+					w.WriteHeader(code)
+					if code == http.StatusOK {
 						_, _ = w.Write([]byte(`{"state":"confirmed"}`))
 					}
 				}))
@@ -410,23 +422,23 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 					t.Fatalf("%s: invalid action state=%v calls=%d", rt, st, calls.Load())
 				}
 				// Redirects MUST NOT be followed (no token exfiltration).
-				statusCode = http.StatusFound
+				responseCode.Store(http.StatusFound)
 				if st := client.Execute(context.Background(), runcommunication.Request{Action: "reply", Text: "hi"}); st != runcommunication.Unknown {
 					t.Fatalf("%s: redirect state=%v, want unknown", rt, st)
 				}
 				// Explicit 403 returns Denied without replay.
 				calls.Store(0)
-				statusCode = http.StatusForbidden
+				responseCode.Store(http.StatusForbidden)
 				if st := client.Execute(context.Background(), runcommunication.Request{Action: "reply", Text: "hi"}); st != runcommunication.Denied || calls.Load() != 1 {
 					t.Fatalf("%s: 403 state=%v calls=%d, want denied/1", rt, st, calls.Load())
 				}
 				// Authorized reply sends pinned tenant/agent/grant headers.
-				statusCode = http.StatusOK
+				responseCode.Store(http.StatusOK)
 				if st := client.Execute(context.Background(), runcommunication.Request{Action: "reply", Text: "confirmed"}); st != runcommunication.Confirmed {
 					t.Fatalf("%s: authorized reply state=%v, want confirmed", rt, st)
 				}
-				if lastTenant != profile.TenantID || lastAgent != profile.AgentID || lastGrant != validIssued.CommunicationGrant {
-					t.Fatalf("%s: missing pinned scope headers tenant=%q agent=%q grant=%q", rt, lastTenant, lastAgent, lastGrant)
+				if got := confirmed.Load(); got == nil || got.tenant != profile.TenantID || got.agent != profile.AgentID || got.grant != validIssued.CommunicationGrant {
+					t.Fatalf("%s: missing or incorrect confirmed reply headers", rt)
 				}
 			})
 
@@ -488,13 +500,21 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: read diagnostics log: %v", rt, err)
 				}
+				var row map[string]any
+				if err := json.Unmarshal(raw, &row); err != nil {
+					t.Fatalf("%s: expected one diagnostic row: %v", rt, err)
+				}
+				message, _ := row["error"].(string)
+				if row["level"] != "ERROR" || row["event"] != "runtime execution failed" || row["operation_id"] != spec.TaskID || row["execution_run_ref"] != spec.ExecutionRunRef || row["runtime_type"] != rt || message == "" {
+					t.Fatalf("%s: missing or unrelated diagnostic event", rt)
+				}
 				text := string(raw)
 				for _, leak := range []string{"canary-diag-secret-value", "canary-bearer-xyz", "canary-pass", "canary-qs", "canary-frag", "canary-private-prompt", "/Users/alice/"} {
 					if strings.Contains(text, leak) {
 						t.Fatalf("%s: diagnostic log leaked %q:\n%s", rt, leak, text)
 					}
 				}
-				// Non-zero exit or missing marker MUST NEVER produce healthy execution observation.
+				// A failed operation must not be reported as healthy.
 				exitNonZero := 1
 				pid := 999
 				markerFalse := false
@@ -505,9 +525,28 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 				if obsFail.State != HealthStateFailed {
 					t.Fatalf("%s: failed synthetic event produced state=%q, want failed", rt, obsFail.State)
 				}
-				// Ambiguous multi-op batch MUST return unknown (never healthy).
 				exitZero := 0
 				markerTrue := true
+				for _, tc := range []struct {
+					name          string
+					exit          int
+					marker        *bool
+					state, reason string
+				}{
+					{"success", 0, &markerTrue, HealthStateHealthy, "none"},
+					{"exit", 1, &markerTrue, HealthStateFailed, "exit_nonzero"},
+					{"marker miss", 0, &markerFalse, HealthStateFailed, "expected_marker_missing"},
+					{"marker absent", 0, nil, HealthStateUnknown, "unknown"},
+				} {
+					obs := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{{
+						OperationID: spec.TaskID, Scope: "operation", Kind: "operation.completed", Official: true,
+						CompletionStatus: "succeeded", ExitCode: &tc.exit, PID: &pid, ExpectedMarkerHit: tc.marker,
+					}})
+					if obs.State != tc.state || obs.FailureReason != tc.reason {
+						t.Fatalf("%s/%s: got %s/%s, want %s/%s", rt, tc.name, obs.State, obs.FailureReason, tc.state, tc.reason)
+					}
+				}
+				// Ambiguous multi-op batch MUST return unknown (never healthy).
 				obsAmbig := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{
 					{OperationID: "op-1", Scope: "operation", Kind: "operation.completed", Official: true, CompletionStatus: "succeeded", ExitCode: &exitZero, PID: &pid, ExpectedMarkerHit: &markerTrue},
 					{OperationID: "op-2", Scope: "operation", Kind: "operation.failed", Official: true, CompletionStatus: "failed", ExitCode: &exitNonZero, PID: &pid, ExpectedMarkerHit: &markerFalse},
@@ -685,6 +724,9 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 				if h.Model.State != HealthStateHealthy || h.Files.State != HealthStateHealthy || h.Permissions.State != HealthStateHealthy {
 					t.Fatalf("%s: expected healthy model/files/permissions probes, got %+v", rt, h)
 				}
+				if h.Communication.State != HealthStateUnknown || h.Execution.State != HealthStateUnknown || h.Overall != HealthStateUnknown {
+					t.Fatalf("%s: expected unknown offline communication, execution and overall, got %s/%s/%s", rt, h.Communication.State, h.Execution.State, h.Overall)
+				}
 				// Verify RuntimeHealth JSON leaks zero host paths or sensitive markers.
 				encoded, err := json.Marshal(h)
 				if err != nil {
@@ -698,10 +740,9 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 	}
 }
 
-// TestC93Issue2109CodexFallbackReadOnlySweepIsolation permanently locks the
-// #2109 regression scenario: passive read-only sweep where primary override
-// runtime (antigravity) is unavailable and execution falls back to Codex
-// 0.180.0 across single and concurrent runs with fresh and existing scopes.
+// TestC93Issue2109CodexFallbackReadOnlySweepIsolation exercises Codex after
+// fallback selection, using one existing and two fresh scopes with a fake backend.
+// It does not select a fallback runtime or test reuse of the same scope.
 func TestC93Issue2109CodexFallbackReadOnlySweepIsolation(t *testing.T) {
 	root := contractTempRoot(t)
 	hostHome := filepath.Join(root, "host-home")
@@ -789,7 +830,7 @@ func TestC93Issue2109CodexFallbackReadOnlySweepIsolation(t *testing.T) {
 		t.Fatalf("single fallback sweep failed: %v", err)
 	}
 
-	// 2. Two concurrent fallback sweeps on fresh & existing scopes (race-checked).
+	// 2. Two concurrent sweeps on distinct fresh scopes.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for _, tc := range []struct{ agent, scope, task string }{

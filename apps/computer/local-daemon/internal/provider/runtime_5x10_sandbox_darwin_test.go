@@ -21,22 +21,21 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-func canApplyLiveSeatbelt() bool {
+func requireLiveSeatbelt(t *testing.T) {
+	t.Helper()
 	out, err := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").CombinedOutput()
 	if err != nil && strings.Contains(string(out), "sandbox_apply: Operation not permitted") {
-		return false
+		t.Skip("nested Seatbelt is unavailable on this host")
 	}
-	return err == nil
+	if err != nil {
+		t.Fatalf("unexpected Seatbelt prerequisite error: %v", err)
+	}
 }
 
-// TestC93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt permanently locks
-// issue #2109 on macOS: validates Seatbelt SBPL syntax and ephemeral
-// projection isolation unconditionally (even inside an outer Seatbelt
-// container), and when nested Seatbelt is not active runs two live concurrent
-// Seatbelt-confined Codex 0.180.0 read-only sweeps verifying SQLite
-// OperationTemp redirection, zero cross-scope mutation, zero credential/socket
-// access, and complete ephemeral cleanup.
-func TestC93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt(t *testing.T) {
+// TestP0C93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt checks profile
+// construction, then uses a test helper as Codex on hosts supporting Seatbelt.
+// The live branch schedules two sweeps and checks cleanup and persistent files.
+func TestP0C93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt(t *testing.T) {
 	// Part 1 (unconditional): verify Codex 0.180.0 read-only sweep projection
 	// & Seatbelt SBPL profile generation under canonical t.TempDir().
 	canonicalRoot, err := filepath.EvalSymlinks(t.TempDir())
@@ -79,10 +78,7 @@ func TestC93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt(t *testing.T) {
 	}
 
 	// Part 2 (live Seatbelt execution on unsandboxed Darwin hosts / macOS CI):
-	if !canApplyLiveSeatbelt() {
-		t.Log("outer Seatbelt confinement active; skipping nested sandbox-exec live spawn after verifying SBPL profile & projection")
-		return
-	}
+	requireLiveSeatbelt(t)
 
 	// Keep the control socket below Darwin's sun_path limit.
 	root, err := os.MkdirTemp("/private/tmp", "lx-2109-")
