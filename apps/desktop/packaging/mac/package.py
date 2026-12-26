@@ -664,55 +664,108 @@ def _is_valid_code_directory(data, cd_off, cd_end):
     return True
 
 
-def _slice_signature_blobs(data, slice_start, slice_end):
-    """Returns [(slot, blob_off, blob_end), ...] for a thin Mach-O slice's
-    LC_CODE_SIGNATURE superblob, or None if absent or malformed."""
+def _is_code_directory_entry(data, slot, blob_off):
+    return (
+        slot == 0
+        or 0x1000 <= slot < 0x1005
+        or _be32(data, blob_off) == CSMAGIC_CODEDIRECTORY
+    )
+
+
+def _parse_slice_signature(data, slice_start, slice_end):
+    """Parses a thin Mach-O slice's load commands and optional LC_CODE_SIGNATURE.
+
+    Returns:
+      (None, None)   when load commands are well-formed and no LC_CODE_SIGNATURE exists.
+      (blobs, None)  when a single well-formed LC_CODE_SIGNATURE SuperBlob exists.
+      (None, reason) when the slice header, load commands, or SuperBlob is malformed.
+    """
     slice_info = THIN_MACHO_HEADERS.get(data[slice_start:slice_start + 4])
     if slice_info is None:
-        return None
+        return None, "invalid thin Mach-O magic"
     header_size, endian = slice_info
     if slice_end - slice_start < header_size:
-        return None
+        return None, "truncated Mach-O header"
     ncmds = _u32(data, slice_start + 16, endian)
     cursor = slice_start + header_size
     sig_range = None
     for _ in range(ncmds):
         if cursor + 8 > slice_end:
-            break
+            return None, "malformed load commands"
         cmd = _u32(data, cursor, endian)
         cmdsize = _u32(data, cursor + 4, endian)
         if cmdsize < 8 or cursor + cmdsize > slice_end:
-            break
-        if cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
+            return None, "malformed load commands"
+        if cmd == LC_CODE_SIGNATURE:
+            if sig_range is not None:
+                return None, "malformed CodeSignature (duplicate LC_CODE_SIGNATURE)"
+            if cmdsize < 16:
+                return None, "malformed CodeSignature (truncated LC_CODE_SIGNATURE)"
             dataoff = _u32(data, cursor + 8, endian)
             datasize = _u32(data, cursor + 12, endian)
             sig_start = slice_start + dataoff
             sig_end = sig_start + datasize
-            if datasize >= 12 and sig_end <= slice_end:
-                sig_range = (sig_start, sig_end)
+            if datasize < 12 or sig_end > slice_end:
+                return None, "malformed CodeSignature (out-of-bounds LC_CODE_SIGNATURE)"
+            sig_range = (sig_start, sig_end)
         cursor += cmdsize
     if sig_range is None:
-        return None
+        return None, None
     sig_start, sig_end = sig_range
     if _be32(data, sig_start) != CSMAGIC_EMBEDDED_SIGNATURE:
-        return None
+        return None, "malformed CodeSignature (invalid SuperBlob magic)"
     super_len = _be32(data, sig_start + 4)
     blob_count = _be32(data, sig_start + 8)
     index_end = 12 + 8 * blob_count
     if super_len < 12 or super_len > sig_end - sig_start or index_end > super_len:
-        return None
+        return None, "malformed CodeSignature (out-of-bounds SuperBlob)"
     blobs = []
     for index in range(blob_count):
         slot = _be32(data, sig_start + 12 + 8 * index)
         blob_rel = _be32(data, sig_start + 16 + 8 * index)
         if blob_rel < index_end or blob_rel + 8 > super_len:
-            return None
+            return None, "malformed CodeSignature (out-of-bounds blob offset)"
         blob_off = sig_start + blob_rel
         blob_len = _be32(data, blob_off + 4)
         if blob_len < 8 or blob_rel + blob_len > super_len:
-            return None
+            return None, "malformed CodeSignature (out-of-bounds blob length)"
         blobs.append((slot, blob_off, blob_off + blob_len))
-    return blobs
+    return blobs, None
+
+
+def _slice_signature_blobs(data, slice_start, slice_end):
+    """Returns [(slot, blob_off, blob_end), ...] for a thin Mach-O slice's
+    LC_CODE_SIGNATURE superblob, or None if absent or malformed."""
+    blobs, error = _parse_slice_signature(data, slice_start, slice_end)
+    return None if error is not None else blobs
+
+
+def _non_apple_signature_issue(data):
+    """Returns an error description if data is malformed or retains CS_RUNTIME
+    or CS_REQUIRE_LV, or None when every slice is clean (unsigned or validly
+    signed without hardened runtime / library validation)."""
+    slices = list(_macho_slices(data))
+    if not slices:
+        return "malformed Mach-O"
+    for slice_start, slice_end in slices:
+        blobs, error = _parse_slice_signature(data, slice_start, slice_end)
+        if error is not None:
+            return error
+        if blobs is None:
+            continue
+        cd_blobs = [
+            (slot, off, end)
+            for slot, off, end in blobs
+            if _is_code_directory_entry(data, slot, off)
+        ]
+        if not cd_blobs or not any(slot == 0 for slot, _, _ in cd_blobs):
+            return "malformed CodeDirectory (missing primary CodeDirectory)"
+        for _, cd_off, cd_end in cd_blobs:
+            if not _is_valid_code_directory(data, cd_off, cd_end):
+                return "malformed CodeDirectory"
+            if _be32(data, cd_off + 12) & CS_NON_APPLE_STRIP_FLAGS:
+                return "retains hardened runtime or library validation flags"
+    return None
 
 
 def _iter_code_directory_ranges(data):
@@ -801,8 +854,8 @@ def strip_app_runtime_flags(app):
 
 
 def check_no_hardened_runtime(app, excluded_paths=()):
-    """Exits if any non-excluded Mach-O in app retains CS_RUNTIME or
-    CS_REQUIRE_LV after non-Developer-ID signing."""
+    """Exits if any non-excluded Mach-O in app has a malformed signature or
+    retains CS_RUNTIME / CS_REQUIRE_LV after non-Developer-ID signing."""
     excluded = set(excluded_paths)
     offending = []
     for rel in macho_files(app):
@@ -811,12 +864,14 @@ def check_no_hardened_runtime(app, excluded_paths=()):
         full = os.path.join(app, *rel.split("/"))
         with open(full, "rb") as source:
             data = source.read()
-        if has_runtime_or_lv_flags(data):
-            offending.append(rel)
+        issue = _non_apple_signature_issue(data)
+        if issue is not None:
+            offending.append((rel, issue))
     if offending:
+        first_path, first_issue = offending[0]
         sys.exit(
-            f"non-Developer-ID signed bundle retains hardened runtime or library "
-            f"validation flags on {len(offending)} Mach-O files (first: {offending[0]})"
+            f"non-Developer-ID signed bundle failed signature verification on "
+            f"{len(offending)} Mach-O files (first: {first_path}: {first_issue})"
         )
 
 
@@ -834,7 +889,7 @@ def developer_id_signed(data):
         cd_blobs = [
             (slot, off, end)
             for slot, off, end in blobs
-            if _be32(data, off) == CSMAGIC_CODEDIRECTORY or slot == 0
+            if _is_code_directory_entry(data, slot, off)
         ]
         if not cd_blobs or any(
             not _is_valid_code_directory(data, off, end) for _, off, end in cd_blobs

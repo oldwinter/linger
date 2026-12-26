@@ -751,6 +751,109 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         valid_hash = build_v205(b"\0" * 64, hash_offset=128, n_special=1, n_code=1, hash_size=32)
         self.assertTrue(self.mac.developer_id_signed(valid_hash))
 
+    def test_check_no_hardened_runtime_fails_closed_on_malformed_signatures(self):
+        root = tempfile.mkdtemp(prefix="linger-non-apple-check-")
+        self.addCleanup(shutil.rmtree, root)
+
+        def write_app(name, binary):
+            app = os.path.join(root, f"{name}.app")
+            target = os.path.join(app, "Contents", "MacOS", name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as out:
+                out.write(binary)
+            return app
+
+        def patch_be32(data, offset, value):
+            mutated = bytearray(data)
+            mutated[offset:offset + 4] = _be32(value)
+            return bytes(mutated)
+
+        def patch_le32(data, offset, value):
+            mutated = bytearray(data)
+            mutated[offset:offset + 4] = _le32(value)
+            return bytes(mutated)
+
+        sig_start = 48
+        runtime_signed = _signed_macho(0x10000, cms=b"cms-cert")
+        self_signed = _signed_macho(0x0, cms=b"self-cms", version=0x20400)
+        adhoc_signed = _signed_macho(0x2, cms=b"", version=0x20400)
+        self_signed_dual = _signed_macho(0x0, cms=b"self-cms", version=0x20400, alternate_flags=0x0)
+
+        # Clean cases: unsigned stub, valid self-signed (flags=0x0), valid ad-hoc (flags=0x2), dual-CD self-signed.
+        for name, good in (
+            ("unsigned", MACHO_UNSIGNED),
+            ("self-signed", self_signed),
+            ("adhoc", adhoc_signed),
+            ("self-signed-dual", self_signed_dual),
+        ):
+            with self.subTest(valid=name):
+                self.assertIsNone(self.mac._non_apple_signature_issue(good))
+                self.mac.check_no_hardened_runtime(write_app(name, good))
+
+        # Build a SuperBlob with 0 CodeDirectories (only a CMS blob).
+        cms_only_blob = _be32(0xFADE0B01) + _be32(12) + b"cert"
+        super_zero_cd = (
+            _be32(0xFADE0CC0)
+            + _be32(20 + len(cms_only_blob))
+            + _be32(1)
+            + _be32(0x10000)
+            + _be32(20)
+            + cms_only_blob
+        )
+        zero_cd_macho = (
+            b"\xcf\xfa\xed\xfe"
+            + b"\0" * 12
+            + _le32(1)
+            + _le32(16)
+            + b"\0" * 8
+            + _le32(0x1D)
+            + _le32(16)
+            + _le32(48)
+            + _le32(len(super_zero_cd))
+            + super_zero_cd
+        )
+
+        # Build a duplicate LC_CODE_SIGNATURE Mach-O (2 identical LC_CODE_SIGNATURE commands).
+        dup_cmd_super = self_signed[48:]
+        dup_cmd = _le32(0x1D) + _le32(16) + _le32(64) + _le32(len(dup_cmd_super))
+        dup_lc_macho = (
+            b"\xcf\xfa\xed\xfe"
+            + b"\0" * 12
+            + _le32(2)
+            + _le32(32)
+            + b"\0" * 8
+            + dup_cmd
+            + dup_cmd
+            + dup_cmd_super
+        )
+
+        # Build a runtime-signed Mach-O with a trailing truncated load command (ncmds=2, 2nd cmd missing).
+        rt_truncated_lc = patch_le32(runtime_signed, 16, 2)
+        self_truncated_lc = patch_le32(self_signed, 16, 2)
+        self_tiny_cmdsize = patch_le32(self_signed, 36, 4)
+
+        cd_off_rt = sig_start + self.mac._be32(runtime_signed, sig_start + 16)
+        alt_off_dual = sig_start + self.mac._be32(self_signed_dual, sig_start + 24)
+
+        bad_cases = (
+            ("runtime-cd-len-16", patch_be32(runtime_signed, cd_off_rt + 4, 16)),
+            ("self-signed-super-len-oob", patch_be32(self_signed, sig_start + 4, 0x100000)),
+            ("self-signed-alt-cd-truncated", patch_be32(self_signed_dual, alt_off_dual + 4, 16)),
+            ("self-signed-lc-datasize-oob", patch_le32(self_signed, 44, 0x100000)),
+            ("superblob-zero-cds", zero_cd_macho),
+            ("duplicate-lc-code-signature", dup_lc_macho),
+            ("truncated-load-commands-self", self_truncated_lc),
+            ("truncated-load-commands-rt", rt_truncated_lc),
+            ("undersized-cmdsize", self_tiny_cmdsize),
+        )
+        for name, bad in bad_cases:
+            with self.subTest(malformed=name):
+                self.assertIsNotNone(self.mac._non_apple_signature_issue(bad))
+                self.assertFalse(self.mac.developer_id_signed(bad))
+                with self.assertRaises(SystemExit) as stopped:
+                    self.mac.check_no_hardened_runtime(write_app(name, bad))
+                self.assertIn(f"Contents/MacOS/{name}", str(stopped.exception))
+
     def test_stream_slice_validation_matches_bytes_on_truncated_streams(self):
         # Thin streams shorter than header or with mismatched explicit total must return [].
         self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_64)), [])
