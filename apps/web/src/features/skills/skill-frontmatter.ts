@@ -1,9 +1,20 @@
 import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
-import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
+import { iterateGraphemes } from "@/lib/unicode-slice";
 
 export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const MAX_SKILL_NAME_LENGTH = 64;
-export const MAX_SKILL_DESCRIPTION_LENGTH = 1024;
+
+/** TeamHub counts Unicode code points, but the cut must fall between graphemes. */
+export function limitSkillDescription(value: string): string {
+  let remaining = 1024;
+  let description = "";
+  for (const cluster of iterateGraphemes(value)) {
+    remaining -= Array.from(cluster).length;
+    if (remaining < 0) break;
+    description += cluster;
+  }
+  return description;
+}
 
 export interface LocalSkillRuntimeMeta {
   readonly id: TeamHubLocalRuntimeType;
@@ -99,9 +110,8 @@ export function buildSkillMarkdown(input: {
   readonly body: string;
 }): string {
   const safeName = input.name.trim();
-  const safeDescription = sliceUnicodeCodePoints(
+  const safeDescription = limitSkillDescription(
     input.description.trim().replace(/\r?\n/g, " "),
-    MAX_SKILL_DESCRIPTION_LENGTH,
   );
   const quotedDescription = JSON.stringify(safeDescription);
   const trimmedBody = input.body.trim();
