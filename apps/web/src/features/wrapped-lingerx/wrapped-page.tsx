@@ -14,7 +14,12 @@ import {
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router";
+import {
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
@@ -56,10 +61,15 @@ import {
   type WrappedTelemetryStatus,
 } from "./wrapped-stages-finale";
 import {
+  parseWrappedStyleParam,
   readWrappedPrefs,
   targetWrappedBannerYear,
   writeWrappedPrefs,
+  type WrappedStyleId,
 } from "./wrapped-storage";
+import { WrappedHorizonStory } from "./story/wrapped-horizon-story";
+import { wrappedLingerxStoryMessages as sm } from "./story/wrapped-story.messages";
+import { WrappedStyleSwitcher } from "./wrapped-style-switcher";
 import { wrappedLingerxMessages as m } from "./wrapped.messages";
 
 interface DesktopWrappedHost {
@@ -103,6 +113,7 @@ export function WrappedLingerxPage() {
   const { tenantId = "" } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { language, t } = useTranslation();
   const archetypeCopy = useArchetypeCopy();
 
@@ -119,11 +130,31 @@ export function WrappedLingerxPage() {
   >([defaultYear]);
 
   const initialPrefs = useMemo(() => readWrappedPrefs(), []);
+  const urlStyleParam = parseWrappedStyleParam(searchParams.get("style"));
+  const [styleId, setStyleId] = useState<WrappedStyleId>(
+    () => urlStyleParam ?? initialPrefs.style,
+  );
   const [privacyBlur, setPrivacyBlur] = useState<boolean>(
     initialPrefs.privacyBlur,
   );
   const [muted, setMuted] = useState<boolean>(initialPrefs.muted);
   const [popoverOpen, setPopoverOpen] = useState<boolean>(false);
+
+  const handleSelectStyle = useCallback(
+    (next: WrappedStyleId) => {
+      setStyleId(next);
+      setPopoverOpen(false);
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set("style", next);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   const [paletteOverride, setPaletteOverride] =
     useState<WrappedPaletteId | null>(null);
@@ -277,8 +308,8 @@ export function WrappedLingerxPage() {
 
   useEffect(() => {
     audioRef.current?.setMuted(muted);
-    writeWrappedPrefs({ privacyBlur, muted });
-  }, [privacyBlur, muted]);
+    writeWrappedPrefs({ privacyBlur, muted, style: styleId });
+  }, [privacyBlur, muted, styleId]);
 
   useEffect(() => {
     audioRef.current?.setStage(activeStage);
@@ -411,8 +442,9 @@ export function WrappedLingerxPage() {
     audioRef.current?.playReveal();
   }, [isReady, wallpaperRevealed]);
 
-  // Global keyboard shortcuts: Enter, Space, ←, →, 1-5, Esc, M, P
+  // Global keyboard shortcuts for Style 1 Theater: Enter, Space, ←, →, 1-5, Esc, M, P
   useEffect(() => {
+    if (styleId !== "theater") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         shouldIgnoreWrappedKeyboardEvent(event, {
@@ -496,6 +528,7 @@ export function WrappedLingerxPage() {
     isReady,
     popoverOpen,
     stageIndex,
+    styleId,
     wallpaperRevealed,
   ]);
 
@@ -739,10 +772,41 @@ export function WrappedLingerxPage() {
   const hasBottomBar = stageIndex > 0;
   const stageBlockedByLiveState = stageIndex > 0 && !isReady;
 
+  if (styleId === "horizon") {
+    return (
+      <WrappedHorizonStory
+        availableYears={availableYears}
+        hasError={summaryQuery.isError}
+        isLoading={summaryQuery.isPending}
+        onClose={handleClose}
+        onEnableSample={() => setSampleMode(true)}
+        onExitSample={() => setSampleMode(false)}
+        onRetry={() => void summaryQuery.refetch()}
+        onSelectPeriod={(p) => {
+          setPeriod(p);
+          setWallpaperRevealed(false);
+        }}
+        onSelectStyle={handleSelectStyle}
+        onSelectYear={(y) => {
+          setSelectedYear(y);
+          setWallpaperRevealed(false);
+        }}
+        onTogglePrivacy={() => setPrivacyBlur((prev) => !prev)}
+        period={period}
+        privacy={privacyBlur}
+        sampleMode={sampleMode}
+        styleId={styleId}
+        summary={summary}
+        year={selectedYear}
+      />
+    );
+  }
+
   return (
     <div
       className={`lxw-root ${hasBottomBar ? "has-bar" : ""} ${privacyBlur ? "is-privacy" : ""} ${sampleMode ? "has-sample-strip" : ""}`}
       data-stage={activeStage}
+      data-style="theater"
       data-testid="wrapped-lingerx-page"
     >
       {/* Dedicated non-overlapping top strip when Sample Preview Mode is active */}
@@ -781,6 +845,7 @@ export function WrappedLingerxPage() {
             setPeriod(p);
             setWallpaperRevealed(false);
           }}
+          onSelectStyle={handleSelectStyle}
           onSelectYear={(y) => {
             setSelectedYear(y);
             setWallpaperRevealed(false);
@@ -788,6 +853,7 @@ export function WrappedLingerxPage() {
           onStart={() => goToStage(1)}
           period={period}
           sampleMode={sampleMode}
+          styleId={styleId}
           year={selectedYear}
         />
 
@@ -939,6 +1005,37 @@ export function WrappedLingerxPage() {
             </div>
 
             <div className="lxw-popover-row">
+              <div>
+                <div className="lxw-popover-row-title">
+                  {t(sm.popoverStyleLabel)}
+                </div>
+                <div className="lxw-popover-row-sub">
+                  {t(sm.popoverStyleSub)}
+                </div>
+              </div>
+              <div className="lxw-lang-segmented">
+                <button
+                  aria-pressed={true}
+                  className="lxw-lang-opt is-active"
+                  data-testid="wrapped-popover-style-theater"
+                  onClick={() => handleSelectStyle("theater")}
+                  type="button"
+                >
+                  {t(sm.styleTheaterShort)}
+                </button>
+                <button
+                  aria-pressed={false}
+                  className="lxw-lang-opt"
+                  data-testid="wrapped-popover-style-horizon"
+                  onClick={() => handleSelectStyle("horizon")}
+                  type="button"
+                >
+                  {t(sm.styleHorizonShort)}
+                </button>
+              </div>
+            </div>
+
+            <div className="lxw-popover-row">
               <div className="lxw-popover-row-title">
                 {t(m.popoverPeriodLabel)}
               </div>
@@ -989,6 +1086,17 @@ export function WrappedLingerxPage() {
               <Icon icon={ArrowLeft01Icon} size={14} />
             </button>
             <span className="lxw-chapter-label">{chapterLabel}</span>
+            <div
+              className="lxw-theater-bar-switcher lxw-hide-sm"
+              data-testid="wrapped-theater-top-switcher"
+            >
+              <WrappedStyleSwitcher
+                compact
+                onChange={handleSelectStyle}
+                tone="dark"
+                value={styleId}
+              />
+            </div>
           </div>
 
           {/* 5-segment morphing progress pills */}

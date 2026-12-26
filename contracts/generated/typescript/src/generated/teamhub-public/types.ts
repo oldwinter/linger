@@ -379,6 +379,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/account/notification-preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the signed-in Account's notification preferences. */
+    get: operations["getAccountNotificationPreferences"];
+    /** Update the signed-in Account's notification preferences. */
+    put: operations["putAccountNotificationPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/account/password": {
     parameters: {
       query?: never;
@@ -10657,6 +10675,105 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List directed live handoff wires owned by the signed-in Human in this Tenant.
+     * @description Returns all directed live handoff wires owned by the authenticated Human inside the Tenant, including their latest redacted execution receipt and active pending or awaiting-approval runs.
+     */
+    get: operations["listOpsCanvasHandoffWires"];
+    put?: never;
+    /**
+     * Create or idempotently replay a directed live handoff wire on the Agent Operations Canvas.
+     * @description Validates caller visibility of source and target first, rejects self-loops and multi-hop cycles across enabled wires in the Tenant under an atomic cross-process file lock (409 OPS_CANVAS_WIRE_CYCLE_DETECTED), clamps and validates maxHops (1..5, default 5), defaults requireOwnerApproval to true, and preserves per-account idempotency by operationId or Idempotency-Key.
+     */
+    post: operations["createOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cut-to-Cancel and delete a live handoff wire owned by the caller.
+     * @description Immediately cancels all queued and awaiting_approval pending handoff runs on the wire, leaves already-dispatched independent downstream executions untouched, removes the wire, and records a tombstone so stale approval attempts fail closed with 409 OPS_CANVAS_WIRE_CUT.
+     */
+    delete: operations["deleteOpsCanvasHandoffWire"];
+    options?: never;
+    head?: never;
+    /**
+     * Update a live handoff wire owned by the caller with atomic cycle validation and Cut-to-Cancel.
+     * @description Mutates enabled, trigger, handoffPromptTemplate, requireOwnerApproval, maxHops, source, or target under cross-process locking. Re-runs full DAG cycle detection whenever enabling or updating endpoints (409 OPS_CANVAS_WIRE_CYCLE_DETECTED). Transitioning enabled from true to false triggers Cut-to-Cancel: pending queued and awaiting_approval runs cancel immediately while already-dispatched downstream runs remain untouched.
+     */
+    patch: operations["updateOpsCanvasHandoffWire"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Approve a pending awaiting_approval handoff wire run and dispatch it with live re-checks.
+     * @description Human-owner-only approval gate. Rejects stale approvals on cut or disabled wires (409 OPS_CANVAS_WIRE_CUT / OPS_CANVAS_WIRE_DISABLED), re-checks hop limit (<= 5) and runtime cycle guards, and re-verifies live target room and agent participation before dispatching.
+     */
+    post: operations["approveOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Reject a pending awaiting_approval handoff wire run and cancel it without dispatching.
+     * @description Human-owner-only rejection gate. Transitions the specified pending run to cancelled with reasonCode owner_rejected and emits an ops-canvas realtime invalidation event.
+     */
+    post: operations["rejectOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-pulse/moments": {
     parameters: {
       query?: never;
@@ -13384,6 +13501,17 @@ export interface components {
       /** @description Restore a device's saved choice only if the Account has none. */
       only_if_unset?: boolean;
     };
+    AccountNotificationPreferences: {
+      /**
+       * @description When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+       * @default false
+       */
+      subsession_completion_notifications: boolean;
+    };
+    AccountNotificationPreferencesUpdateRequest: {
+      /** @description Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications. */
+      subsession_completion_notifications: boolean;
+    };
     PasswordChangeRequest: {
       current_password: string;
       /** @description 8-1024 UTF-8 bytes. TeamHub counts bytes; minLength and maxLength count characters, so they bound the byte rule only loosely. */
@@ -14975,6 +15103,39 @@ export interface components {
         | "verify_permission_isolation"
         | "refresh_runtime_diagnostics";
     };
+    /** @enum {string} */
+    LocalSandboxPassportBackend:
+      | "none"
+      | "seatbelt"
+      | "landlock"
+      | "bubblewrap"
+      | "windows-dacl-job";
+    /** @enum {string} */
+    LocalSandboxPassportNetworkMode:
+      | "outbound_allowed"
+      | "loopback_only"
+      | "airgap_blocked";
+    LocalSandboxPassportSymbol: string;
+    /** @enum {string} */
+    LocalSandboxPassportDegradedReason:
+      | "enforcement_unverified"
+      | "sandbox_unavailable"
+      | "nested_sandbox"
+      | "helper_missing"
+      | "unsupported_kernel"
+      | "unsupported_os";
+    LocalSandboxPassport: {
+      backend: components["schemas"]["LocalSandboxPassportBackend"];
+      /** @description Backend availability alone does not establish enforcement. */
+      enforced: boolean;
+      read_only_sweep: boolean;
+      network_mode: components["schemas"]["LocalSandboxPassportNetworkMode"];
+      writable_scope_labels: components["schemas"]["LocalSandboxPassportSymbol"][];
+      denied_categories: components["schemas"]["LocalSandboxPassportSymbol"][];
+      /** @description Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease. */
+      git_gateway_repos: string[];
+      degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
+    };
     LocalRuntimeHealth: {
       overall_state: components["schemas"]["LocalRuntimeHealthState"];
       /** @enum {string} */
@@ -14990,6 +15151,7 @@ export interface components {
       execution: components["schemas"]["LocalRuntimeHealthObservation"];
       files: components["schemas"]["LocalRuntimeHealthObservation"];
       permissions: components["schemas"]["LocalRuntimeHealthObservation"];
+      sandbox_passport?: components["schemas"]["LocalSandboxPassport"];
     };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
@@ -19235,6 +19397,11 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
+    /**
+     * @description Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+     * @enum {string}
+     */
+    SubsessionOrigin: "agent_spawned" | "user_initiated" | "unknown";
     /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
@@ -19252,6 +19419,8 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links. */
       bound_work_item_id?: components["schemas"]["Id"];
+      /** @description Optional provenance indicating whether this Side Chat was started by an Agent (agent_spawned) or a Human (user_initiated). Omitted by older servers, which clients treat as unknown (fail-open). */
+      subsession_origin?: components["schemas"]["SubsessionOrigin"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];
@@ -28702,12 +28871,101 @@ export interface components {
       seed: number;
       recommendedPalette: components["schemas"]["WrappedPaletteId"];
     };
+    WrappedDailyActivity: {
+      /** @description Local calendar date (YYYY-MM-DD). */
+      day: string;
+      totalEvents: number;
+      userMessages: number;
+      agentEvents: number;
+    };
+    WrappedFamilyShareBucket: {
+      /** @description Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period). */
+      start: string;
+      totalRuns: number;
+      /** Format: double */
+      local: number;
+      /** Format: double */
+      claude: number;
+      /** Format: double */
+      openai: number;
+      /** Format: double */
+      gemini: number;
+      /** Format: double */
+      other: number;
+    };
+    /**
+     * @description Canonical model family grouping for Story Deck charts.
+     * @enum {string}
+     */
+    WrappedModelFamily: "local" | "claude" | "openai" | "gemini" | "other";
+    WrappedMainModelDay: {
+      day: string;
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+    };
+    WrappedMainModelRank: {
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+      isLocal: boolean;
+      days: number;
+      runs: number;
+      /** Format: int64 */
+      tokens: number;
+    };
+    /**
+     * @description Hardware form factor for connected user devices.
+     * @enum {string}
+     */
+    WrappedDeviceKind: "laptop" | "desktop" | "server" | "mobile";
+    WrappedDevice: {
+      id: string;
+      label: string;
+      kind: components["schemas"]["WrappedDeviceKind"];
+      status: string;
+    };
+    WrappedAgentFlow: {
+      fromName: string;
+      toName: string;
+      count: number;
+    };
+    WrappedHighlightRoomDay: {
+      day: string;
+      count: number;
+    };
+    WrappedPeakWorkdaySegment: {
+      label: string;
+      /** Format: double */
+      hours: number;
+      count: number;
+    };
+    WrappedPeakWorkday: {
+      day: string;
+      /** Format: double */
+      agentHours: number;
+      totalEvents: number;
+      segments: components["schemas"]["WrappedPeakWorkdaySegment"][];
+    };
+    WrappedStoryData: {
+      dailyActivity: components["schemas"]["WrappedDailyActivity"][];
+      familyTimeline: components["schemas"]["WrappedFamilyShareBucket"][];
+      mainModelDays: components["schemas"]["WrappedMainModelDay"][];
+      mainModelRanking: components["schemas"]["WrappedMainModelRank"][];
+      devices: components["schemas"]["WrappedDevice"][];
+      agentFlows: components["schemas"]["WrappedAgentFlow"][];
+      highlightRoomDaily: components["schemas"]["WrappedHighlightRoomDay"][];
+      peakWorkday?: components["schemas"]["WrappedPeakWorkday"];
+      /** Format: int64 */
+      totalTokens: number;
+      /** Format: double */
+      estimatedCostUsd: number;
+    };
     WrappedSummaryResponse: {
       meta: components["schemas"]["WrappedMeta"];
       rhythm: components["schemas"]["WrappedRhythm"];
       crew: components["schemas"]["WrappedCrew"];
       localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
       fingerprint: components["schemas"]["WrappedFingerprint"];
+      story?: components["schemas"]["WrappedStoryData"];
     };
     /**
      * @description Topology node category represented on the Agent Operations Canvas.
@@ -28765,7 +29023,8 @@ export interface components {
       | "blocks"
       | "queued_after"
       | "approval_for"
-      | "conflict";
+      | "conflict"
+      | "handoff_wire";
     OpsCanvasEdge: {
       id: string;
       fromNodeId: string;
@@ -28816,6 +29075,72 @@ export interface components {
       triggeredAt?: string;
       /** Format: date-time */
       cancelledAt?: string;
+    };
+    /**
+     * @description Allowed source entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffSourceKind: "room" | "agent" | "task";
+    OpsCanvasHandoffSource: {
+      kind: components["schemas"]["OpsCanvasHandoffSourceKind"];
+      id: string;
+    };
+    /**
+     * @description Allowed downstream target entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTargetKind: "room" | "agent";
+    OpsCanvasHandoffTarget: {
+      kind: components["schemas"]["OpsCanvasHandoffTargetKind"];
+      id: string;
+    };
+    /**
+     * @description Lifecycle event that triggers evaluation of a live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTrigger: "on_complete" | "on_approval";
+    /**
+     * @description Execution lifecycle status of one handoff wire dispatch attempt.
+     * @enum {string}
+     */
+    OpsCanvasHandoffRunStatus:
+      | "queued"
+      | "awaiting_approval"
+      | "dispatched"
+      | "cancelled"
+      | "blocked_max_hops"
+      | "blocked_cycle"
+      | "failed";
+    OpsCanvasHandoffRunReceipt: {
+      operationId: string;
+      status: components["schemas"]["OpsCanvasHandoffRunStatus"];
+      hopCount: number;
+      chainId?: string;
+      reasonCode?: string;
+      message?: string;
+      /** Format: date-time */
+      updatedAt: string;
+      approvalRequestId?: string;
+    };
+    OpsCanvasNullableHandoffRunReceipt:
+      | components["schemas"]["OpsCanvasHandoffRunReceipt"]
+      | null;
+    OpsCanvasHandoffWire: {
+      wireId: string;
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      requireOwnerApproval: boolean;
+      enabled: boolean;
+      maxHops: number;
+      lastRunReceipt: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+      pendingRuns: components["schemas"]["OpsCanvasHandoffRunReceipt"][];
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
     };
     /**
      * @description Persisted canvas view mode preference.
@@ -28873,6 +29198,7 @@ export interface components {
       edges: components["schemas"]["OpsCanvasEdge"][];
       conflicts: components["schemas"]["OpsCanvasConflict"][];
       queueRules: components["schemas"]["OpsCanvasQueueRule"][];
+      handoffWires?: components["schemas"]["OpsCanvasHandoffWire"][];
       layout: components["schemas"]["OpsCanvasLayout"];
     };
     CreateOpsCanvasQueueAfterRequest: {
@@ -28933,6 +29259,56 @@ export interface components {
     ObsidianJsonCanvasDocument: {
       nodes: components["schemas"]["ObsidianJsonCanvasNode"][];
       edges: components["schemas"]["ObsidianJsonCanvasEdge"][];
+    };
+    OpsCanvasHandoffWireListResponse: {
+      wires: components["schemas"]["OpsCanvasHandoffWire"][];
+    };
+    CreateOpsCanvasHandoffWireRequest: {
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      /** @default true */
+      requireOwnerApproval: boolean;
+      /** @default true */
+      enabled: boolean;
+      /** @default 5 */
+      maxHops: number;
+    };
+    OpsCanvasHandoffWireMutationResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      idempotentReplay: boolean;
+    };
+    DeleteOpsCanvasHandoffWireResponse: {
+      wireId: string;
+      deleted: boolean;
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+      lastRunReceipt?: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+    };
+    UpdateOpsCanvasHandoffWireRequest: {
+      source?: components["schemas"]["OpsCanvasHandoffSource"];
+      target?: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger?: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate?: string;
+      requireOwnerApproval?: boolean;
+      enabled?: boolean;
+      maxHops?: number;
+    };
+    OpsCanvasHandoffWireUpdateResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+    };
+    OpsCanvasHandoffWireDecisionRequest: {
+      operationId: string;
+      reason?: string;
+    };
+    OpsCanvasHandoffWireDecisionResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
+      idempotentReplay: boolean;
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -32457,6 +32833,55 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  putAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AccountNotificationPreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
     };
   };
   changePassword: {
@@ -50750,6 +51175,198 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listOpsCanvasHandoffWires: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped list of live handoff wires. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created handoff wire. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      /** @description Newly created live handoff wire. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted handoff wire confirmation and Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DeleteOpsCanvasHandoffWireResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated handoff wire and honest Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  approveOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Approved and dispatched handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rejectOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Rejected and cancelled handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

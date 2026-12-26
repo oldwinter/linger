@@ -334,7 +334,7 @@ describe("UnifiedDocumentBody beforeunload protection", () => {
 
     const fixButton = await screen.findByRole(
       "button",
-      { name: "Request fix" },
+      { name: /^Request fix for / },
       { timeout: 15_000 },
     );
     fireEvent.click(fixButton);

@@ -249,7 +249,7 @@ describe("LiveCenterPanel", () => {
     );
     expect(handoffAttempt).toBeVisible();
     fireEvent.click(
-      within(handoffAttempt).getByRole("button", { name: "Mark seen" }),
+      within(handoffAttempt).getByRole("button", { name: /^Mark seen:/ }),
     );
     expect(within(handoffAttempt).getByText("Seen")).toBeVisible();
     fireEvent.click(

@@ -198,3 +198,243 @@ tenantOpsCanvasExport:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasHandoffWires:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: listOpsCanvasHandoffWires
+    summary: List directed live handoff wires owned by the signed-in Human in this Tenant.
+    description: >-
+      Returns all directed live handoff wires owned by the authenticated Human
+      inside the Tenant, including their latest redacted execution receipt and
+      active pending or awaiting-approval runs.
+    responses:
+      "200":
+        description: Owner-scoped list of live handoff wires.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [OpsCanvas]
+    operationId: createOpsCanvasHandoffWire
+    summary: Create or idempotently replay a directed live handoff wire on the Agent Operations Canvas.
+    description: >-
+      Validates caller visibility of source and target first, rejects self-loops
+      and multi-hop cycles across enabled wires in the Tenant under an atomic
+      cross-process file lock (409 OPS_CANVAS_WIRE_CYCLE_DETECTED), clamps and
+      validates maxHops (1..5, default 5), defaults requireOwnerApproval to true,
+      and preserves per-account idempotency by operationId or Idempotency-Key.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: Optional client-generated idempotency key equivalent to request body operationId.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/CreateOpsCanvasHandoffWireRequest"
+    responses:
+      "200":
+        description: Idempotent replay of an already created handoff wire.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireMutationResponse"
+      "201":
+        description: Newly created live handoff wire.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasHandoffWire:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: wireId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [OpsCanvas]
+    operationId: updateOpsCanvasHandoffWire
+    summary: Update a live handoff wire owned by the caller with atomic cycle validation and Cut-to-Cancel.
+    description: >-
+      Mutates enabled, trigger, handoffPromptTemplate, requireOwnerApproval,
+      maxHops, source, or target under cross-process locking. Re-runs full DAG
+      cycle detection whenever enabling or updating endpoints (409
+      OPS_CANVAS_WIRE_CYCLE_DETECTED). Transitioning enabled from true to false
+      triggers Cut-to-Cancel: pending queued and awaiting_approval runs cancel
+      immediately while already-dispatched downstream runs remain untouched.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/UpdateOpsCanvasHandoffWireRequest"
+    responses:
+      "200":
+        description: Updated handoff wire and honest Cut-to-Cancel counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireUpdateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [OpsCanvas]
+    operationId: deleteOpsCanvasHandoffWire
+    summary: Cut-to-Cancel and delete a live handoff wire owned by the caller.
+    description: >-
+      Immediately cancels all queued and awaiting_approval pending handoff runs
+      on the wire, leaves already-dispatched independent downstream executions
+      untouched, removes the wire, and records a tombstone so stale approval
+      attempts fail closed with 409 OPS_CANVAS_WIRE_CUT.
+    responses:
+      "200":
+        description: Deleted handoff wire confirmation and Cut-to-Cancel counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/DeleteOpsCanvasHandoffWireResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasHandoffWireApprove:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: wireId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: approveOpsCanvasHandoffWire
+    summary: Approve a pending awaiting_approval handoff wire run and dispatch it with live re-checks.
+    description: >-
+      Human-owner-only approval gate. Rejects stale approvals on cut or
+      disabled wires (409 OPS_CANVAS_WIRE_CUT / OPS_CANVAS_WIRE_DISABLED),
+      re-checks hop limit (<= 5) and runtime cycle guards, and re-verifies live
+      target room and agent participation before dispatching.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireDecisionRequest"
+    responses:
+      "200":
+        description: Approved and dispatched handoff run receipt (or idempotent replay).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireDecisionResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasHandoffWireReject:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: wireId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: rejectOpsCanvasHandoffWire
+    summary: Reject a pending awaiting_approval handoff wire run and cancel it without dispatching.
+    description: >-
+      Human-owner-only rejection gate. Transitions the specified pending run to
+      cancelled with reasonCode owner_rejected and emits an ops-canvas realtime
+      invalidation event.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireDecisionRequest"
+    responses:
+      "200":
+        description: Rejected and cancelled handoff run receipt (or idempotent replay).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireDecisionResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

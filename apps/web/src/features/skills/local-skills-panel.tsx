@@ -14,7 +14,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type KeyboardEvent, useMemo, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { canHandleRovingKey } from "@/lib/roving-key";
@@ -51,6 +51,7 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import { localSkillsA11yMessages as lx } from "./local-skills-a11y.messages";
 import { skillsMessages as m } from "./skills.messages";
 
 interface ScannedLocalSkillEntry {
@@ -77,6 +78,30 @@ interface ImportedSkillBanner {
 export interface LocalInheritedSkillPlacement {
   readonly computerId: string;
   readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+/** Localizes known local Skill source identifiers (user/repo/projected/runtime) while preserving unknown values. */
+export function formatLocalSkillSourceLabel(
+  rawSource: string | null | undefined,
+  t: Translate,
+): string {
+  const trimmed = rawSource?.trim() ?? "";
+  if (!trimmed) return "";
+  const normalized = trimmed.toLocaleLowerCase();
+  switch (normalized) {
+    case "user":
+      return t(lx.sourceUser);
+    case "repo":
+    case "repository":
+      return t(lx.sourceRepository);
+    case "projected":
+      return t(lx.sourceProjected);
+    default:
+      if (isLocalSkillRuntime(normalized)) {
+        return formatLocalSkillRuntimeLabel(normalized);
+      }
+      return trimmed;
+  }
 }
 
 function localizedUnsupportedReason(
@@ -459,13 +484,14 @@ export function LocalSkillsPanel({
         fields: [
           candidate.description,
           candidate.native_source,
+          formatLocalSkillSourceLabel(candidate.native_source, t),
           runtimeType,
           formatLocalSkillRuntimeLabel(runtimeType),
         ],
         slashNames: [candidate.name],
       }),
     );
-  }, [entries, isFiltered, parsedFilter]);
+  }, [entries, isFiltered, parsedFilter, t]);
 
   function rescanAll() {
     for (const query of scanQueries) {
@@ -864,10 +890,50 @@ export function LocalSkillsPanel({
                     candidate.name.trim().toLocaleLowerCase(),
                   );
                   const isImportingThisRow = importingRowKey === rowKey;
+                  const trimmedSource = candidate.native_source?.trim() ?? "";
+                  const localizedSource = formatLocalSkillSourceLabel(
+                    trimmedSource,
+                    t,
+                  );
                   const showSourceText =
-                    Boolean(candidate.native_source) &&
-                    candidate.native_source?.toLocaleLowerCase() !==
+                    Boolean(localizedSource) &&
+                    trimmedSource.toLocaleLowerCase() !==
                       runtimeType.toLocaleLowerCase();
+                  const rawMetadataItems: Array<{
+                    readonly key: string;
+                    readonly label: string;
+                  }> = [];
+                  if (showSourceText) {
+                    rawMetadataItems.push({
+                      key: "source",
+                      label: t(m.localSourceLabel, {
+                        source: localizedSource,
+                      }),
+                    });
+                  }
+                  if (isReady) {
+                    rawMetadataItems.push(
+                      {
+                        key: "files",
+                        label: t(m.filesCount, {
+                          count: candidate.file_count,
+                        }),
+                      },
+                      {
+                        key: "size",
+                        label: formatSkillBytes(candidate.size_bytes),
+                      },
+                    );
+                  }
+                  if (!embedded && !isReady) {
+                    rawMetadataItems.push({
+                      key: "native-only",
+                      label: t(m.localNativeOnly),
+                    });
+                  }
+                  const metadataItems = rawMetadataItems.filter((item) =>
+                    item.label.trim(),
+                  );
 
                   return (
                     <li
@@ -924,31 +990,18 @@ export function LocalSkillsPanel({
                               {localizedUnsupportedReason(candidate, t)}
                             </p>
                           ) : null}
-                          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] tabular-nums text-app-subtle">
-                            {showSourceText ? (
-                              <>
-                                <span>
-                                  {t(m.localSourceLabel, {
-                                    source: candidate.native_source!,
-                                  })}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                              </>
-                            ) : null}
-                            <span>
-                              {t(m.filesCount, { count: candidate.file_count })}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {formatSkillBytes(candidate.size_bytes)}
-                            </span>
-                            {!embedded && !isReady ? (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{t(m.localNativeOnly)}</span>
-                              </>
-                            ) : null}
-                          </div>
+                          {metadataItems.length > 0 ? (
+                            <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] tabular-nums text-app-subtle">
+                              {metadataItems.map((item, index) => (
+                                <Fragment key={item.key}>
+                                  {index > 0 ? (
+                                    <span aria-hidden="true">·</span>
+                                  ) : null}
+                                  <span>{item.label}</span>
+                                </Fragment>
+                              ))}
+                            </div>
+                          ) : null}
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">

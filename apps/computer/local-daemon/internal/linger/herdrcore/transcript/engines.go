@@ -72,7 +72,6 @@ type parserState struct {
 	sourcePath    string
 	auxFullLines  map[int]jsonObj // 0-based line index -> full record for agy backfill
 	images        *ImageStore
-	imageURLBase  string
 	items         []Item
 	toolIndex     map[string]int
 	todos         []TodoItem
@@ -90,10 +89,11 @@ type parserState struct {
 	lineOffset int64
 	lineEnd    int64
 	part       int
+	updates    int
 	lineNum    int
 }
 
-func newParserState(agent, sessionID, homeDir, agyHomeDir, sourcePath string, images *ImageStore, imageURLBase string) *parserState {
+func newParserState(agent, sessionID, homeDir, agyHomeDir, sourcePath string, images *ImageStore) *parserState {
 	return &parserState{
 		agent:         agent,
 		sessionID:     sessionID,
@@ -101,7 +101,6 @@ func newParserState(agent, sessionID, homeDir, agyHomeDir, sourcePath string, im
 		agyHomeDir:    agyHomeDir,
 		sourcePath:    sourcePath,
 		images:        images,
-		imageURLBase:  imageURLBase,
 		toolIndex:     make(map[string]int),
 		subagents:     make(map[string]*PendingSubagent),
 		subagentByCID: make(map[string]string),
@@ -148,7 +147,7 @@ func (p *parserState) seedFromCheckpoint(cp *FileCheckpoint) {
 	p.lineNum = cp.LineNum
 	if cp.HasAskUser {
 		p.pendingAskQ = cp.AskUserPrompt
-		p.pendingAskID = "restored"
+		p.pendingAskID = cp.pendingAskID
 	}
 }
 
@@ -156,6 +155,7 @@ func (p *parserState) feedLine(offset, nextOffset int64, raw []byte) {
 	p.lineOffset = offset
 	p.lineEnd = nextOffset
 	p.part = 0
+	p.updates = 0
 	defer func() { p.lineNum++ }()
 
 	trimmed := bytes.TrimSpace(raw)
@@ -191,10 +191,12 @@ func (p *parserState) nextID() string {
 }
 
 func (p *parserState) addItem(item Item) int {
+	// Each block needs a distinct cursor when a page splits one record.
+	// Keep update positions separate from the part numbers used in IDs.
+	item.ByteOffset = p.lineOffset + int64(p.part+p.updates)
 	if item.ID == "" {
 		item.ID = p.nextID()
 	}
-	item.ByteOffset = p.lineOffset
 	item.ByteEnd = p.lineEnd
 	item.Text = boundRedact(item.Text, maxTextBytes)
 	idx := len(p.items)
@@ -251,6 +253,17 @@ func (p *parserState) addTool(timeStr, id, name string, input jsonObj, backgroun
 	return idx
 }
 
+// A previous response or another reader may still reference the checkpoint's
+// tool. Copy on write and remember where the update appeared in the log.
+func (p *parserState) updateTool(item *Item) {
+	if item.ByteOffset < p.lineOffset {
+		tool := *item.Tool
+		tool.updatedAt = p.lineOffset + int64(p.part+p.updates)
+		p.updates++
+		item.Tool = &tool
+	}
+}
+
 func (p *parserState) completeTool(id string, result string, isError bool, diff string, images []ImageRef) {
 	idx, ok := p.toolIndex[id]
 	if !ok {
@@ -260,6 +273,7 @@ func (p *parserState) completeTool(id string, result string, isError bool, diff 
 	if item.Tool == nil {
 		return
 	}
+	p.updateTool(item)
 	item.Tool.Done = true
 	item.Tool.IsError = isError
 	if result != "" {
@@ -269,7 +283,7 @@ func (p *parserState) completeTool(id string, result string, isError bool, diff 
 		item.Tool.Diff = boundRedact(diff, maxDiffText)
 	}
 	if len(images) > 0 {
-		item.Images = append(item.Images, images...)
+		item.Images = append(slices.Clip(item.Images), images...)
 	}
 	if p.pendingAskID == id {
 		p.pendingAskID = ""
@@ -700,6 +714,7 @@ func (p *parserState) parsePiOrOMP(rec jsonObj, isOMP bool) {
 			diff := firstNonEmptyStr(details.str("diff"), rec.str("diff"))
 			partial, _ := p.extractOutputAndImages(rec["partialResult"])
 			if idx, ok := p.toolIndex[callID]; ok && p.items[idx].Tool != nil {
+				p.updateTool(&p.items[idx])
 				if diff != "" {
 					p.items[idx].Tool.Diff = boundRedact(diff, maxDiffText)
 				}
@@ -974,7 +989,7 @@ func (p *parserState) storeImageBlock(block jsonObj) (ImageRef, bool) {
 	if err != nil || len(decoded) == 0 {
 		return ImageRef{}, false
 	}
-	ref, err := p.images.Put(decoded, mime, p.imageURLBase)
+	ref, err := p.images.Put(decoded, mime, "")
 	if err != nil {
 		return ImageRef{}, false
 	}

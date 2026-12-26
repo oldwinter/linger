@@ -78,6 +78,9 @@ func (s *Service) SetOAuthProvisioning(provider OAuthWebhookProvider, publicWebU
 }
 
 func (s *Service) oauthConfig() (OAuthWebhookProvider, string, *networkactivity.Ledger, bool) {
+	if s == nil {
+		return nil, "", nil, false
+	}
 	s.oauthMu.RLock()
 	defer s.oauthMu.RUnlock()
 	return s.oauthProvider, s.publicWebURL, s.activityLedger, s.allowLoopbackCallbackForTst
@@ -242,10 +245,14 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 	if provider == "linear" && targetScope == "" {
 		targetScope = "*"
 	}
+	safeProvider := provider
+	if safeProvider != "github" && safeProvider != "linear" {
+		safeProvider = RedactAgentText(safeProvider, "")
+	}
 	safeTarget := sanitizeProvisioningTarget(provider, targetScope)
 	makeSummary := func(status, hint string) ProvisioningSummary {
 		return ProvisioningSummary{
-			Provider: provider,
+			Provider: safeProvider,
 			Target:   safeTarget,
 			Status:   status,
 			Hint:     RedactAgentText(hint, ""),
@@ -465,6 +472,15 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 			return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Automatic Linear webhook provisioning failed for %s; configure the webhook manually.", safeTarget))
 		}
 		remoteWebhookID = hook.ID
+	}
+
+	remoteWebhookID = strings.TrimSpace(remoteWebhookID)
+	if remoteWebhookID == "" {
+		// Remote provider returned success without an ID; preserve the
+		// uncertain provision row so callback-URL reconciliation can clean up
+		// any orphaned remote hook instead of activating an un-deletable row.
+		markUncertain()
+		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("Automatic %s webhook provisioning returned an incomplete response for %s; configure the webhook manually.", providerDisplayName(provider), safeTarget))
 	}
 
 	// Step 3: atomically lock external_connections (FOR UPDATE) -> scope lock,
@@ -954,14 +970,19 @@ func (s *Service) ProcessManagedWebhookCleanup(ctx context.Context, cleanupID st
 	}
 	_ = tx.Rollback(ctx)
 
+	oauthClient, _, ledger, _ := s.oauthConfig()
 	if airgap.Enabled() {
+		airgap.RecordBlocked(ledger, networkactivity.Scope{Owner: row.OwnerActorID}, networkactivity.SourceSync, "oauth_webhook_cleanup", oauthProviderHost(row.Provider))
 		return airgap.ErrBlocked
 	}
-	oauthClient, _, _, _ := s.oauthConfig()
 	if oauthClient == nil {
 		return errors.New("oauth webhook client unavailable")
 	}
-	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	callBase := context.WithoutCancel(ctx)
+	if ledger != nil {
+		callBase = ledger.WithScope(callBase, networkactivity.Scope{Owner: row.OwnerActorID}, nil)
+	}
+	callCtx, cancel := context.WithTimeout(callBase, 15*time.Second)
 	defer cancel()
 
 	deleteWithUpstream := func(upstreamID string) error {
@@ -1069,6 +1090,9 @@ func validatePublicWebhookOrigin(raw string, allowLoopbackForTest bool) (string,
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed.Host == "" {
 		return "", errors.New("invalid public web URL")
+	}
+	if err := validateOriginHostAndPort(parsed); err != nil {
+		return "", err
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.ToLower(parsed.Hostname())

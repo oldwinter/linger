@@ -175,7 +175,9 @@ describe("Room Document Comment controls", () => {
     );
 
     expect(screen.getByText("Alice")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit comment by Alice" }),
+    );
     expect(screen.getByLabelText("Edit comment by Alice")).toBeVisible();
   });
 
@@ -197,9 +199,11 @@ describe("Room Document Comment controls", () => {
     );
 
     expect(screen.getByText("Visible comment")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Edit comment" })).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Delete comment" }),
+      screen.getByRole("button", { name: "Edit comment by Alice" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Delete comment by Alice" }),
     ).toBeVisible();
     expect(
       screen.queryByRole("button", { name: /reaction/ }),
@@ -288,7 +292,9 @@ describe("Room Document Comment controls", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit comment by Alice" }),
+    );
     expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Confirm" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -341,7 +347,11 @@ describe("Room Document Comment controls", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Resolve comment thread on selected text",
+      }),
+    );
     await waitFor(() =>
       expect(threadStore.resolveThread).toHaveBeenCalledWith({
         threadId: thread.id,
@@ -371,9 +381,13 @@ describe("Room Document Comment controls", () => {
 
     expect(screen.getByText(/Resolved by Alice/)).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "Resolve" }),
+      screen.queryByRole("button", { name: /^Resolve comment thread on / }),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Reopen comment thread on selected text",
+      }),
+    );
     await waitFor(() =>
       expect(threadStore.unresolveThread).toHaveBeenCalledWith({
         threadId: thread.id,

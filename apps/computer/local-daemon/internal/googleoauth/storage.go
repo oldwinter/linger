@@ -165,7 +165,7 @@ func (p *PrivateFSKeyProvider) LoadOrCreateKey(ctx context.Context) ([]byte, str
 		return nil, "", fmt.Errorf("generate local Google OAuth master key: %w", err)
 	}
 	encoded := base64.StdEncoding.EncodeToString(key) + "\n"
-	if err := privatefs.WriteFile(path, []byte(encoded), true); err != nil {
+	if err := privatefs.WriteFileContext(ctx, path, []byte(encoded), true); err != nil {
 		// Handle concurrent creation by re-reading if another caller created it first.
 		if errors.Is(err, os.ErrExist) {
 			raw, readErr := privatefs.ReadFile(path, maxKeyFileBytes)
@@ -274,11 +274,13 @@ func (s *FileStore) Load(ctx context.Context) (Record, bool, error) {
 	if err != nil {
 		return Record{}, false, err
 	}
+	defer clear(key)
 	s.backend = backend
 	plaintext, err := openAESGCM(key, sealed)
 	if err != nil {
 		return Record{}, false, fmt.Errorf("decrypt Google OAuth store: %w", err)
 	}
+	defer clear(plaintext)
 	var record Record
 	if err := json.Unmarshal(plaintext, &record); err != nil {
 		return Record{}, false, fmt.Errorf("decode Google OAuth store: %w", err)
@@ -288,6 +290,11 @@ func (s *FileStore) Load(ctx context.Context) (Record, bool, error) {
 
 // Save encrypts and atomically writes record to the owner-only file.
 func (s *FileStore) Save(ctx context.Context, record Record) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := privatefs.EnsureDir(s.dir); err != nil {
@@ -297,18 +304,20 @@ func (s *FileStore) Save(ctx context.Context, record Record) error {
 	if err != nil {
 		return err
 	}
+	defer clear(key)
 	s.backend = backend
 	record.Version = recordVersion
 	plaintext, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("encode Google OAuth record: %w", err)
 	}
+	defer clear(plaintext)
 	sealed, err := sealAESGCM(key, plaintext)
 	if err != nil {
 		return fmt.Errorf("encrypt Google OAuth record: %w", err)
 	}
 	path := filepath.Join(s.dir, recordFileName)
-	if err := privatefs.WriteFile(path, sealed, false); err != nil {
+	if err := privatefs.WriteFileContext(ctx, path, sealed, false); err != nil {
 		return fmt.Errorf("write encrypted Google OAuth store: %w", err)
 	}
 	return nil

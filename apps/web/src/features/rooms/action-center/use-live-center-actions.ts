@@ -9,6 +9,7 @@ import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouItemKind,
   TeamHubRoomListItem,
+  TeamHubRoomPage,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import {
@@ -125,7 +126,7 @@ export function markReadCursorForRoom(
   const cursor = roomMarkReadCursor(room);
   if (cursor !== undefined) return cursor;
   if (
-    room.unread_mention_count > 0 &&
+    (room.unread_mention_count > 0 || room.unread_message_count > 0) &&
     Number.isSafeInteger(room.latest_room_seq) &&
     room.latest_room_seq > room.read_through_room_seq
   ) {
@@ -208,7 +209,12 @@ export function useLiveCenterActions({
   const handleDecisionSubmitted = useCallback(() => {
     setActionError(null);
     setActionStatus(t(m.decisionSubmitted));
-  }, [t]);
+    if (queryClient) {
+      void queryClient.invalidateQueries({
+        queryKey: tenantRoomActivityQueryKey(tenantId),
+      });
+    }
+  }, [queryClient, t, tenantId]);
 
   const runInboxAction = useCallback(
     async (action: () => Promise<void>) => {
@@ -459,7 +465,10 @@ export function useLiveCenterActions({
   );
 
   const handleMarkRoomRead = useCallback(
-    async (room: TeamHubRoomListItem) => {
+    async (
+      room: TeamHubRoomListItem,
+      options?: { onFailed?: () => void },
+    ): Promise<void> => {
       const cursor = markReadCursorForRoom(room);
       if (
         !runtime ||
@@ -475,6 +484,41 @@ export function useLiveCenterActions({
         next.add(room.id);
         return next;
       });
+      const roomsKey = tenantRoomsQueryKey(tenantId);
+      let rollbackSnapshot:
+        | {
+            readonly latestRoomSeq: number;
+            readonly readThroughRoomSeq: number;
+            readonly unreadMentionCount: number;
+            readonly unreadMessageCount: number;
+          }
+        | undefined;
+      if (queryClient) {
+        queryClient.setQueryData<TeamHubRoomPage>(roomsKey, (current) => {
+          if (!current) return current;
+          let matched = false;
+          const items = current.items.map((item) => {
+            if (item.id !== room.id) return item;
+            matched = true;
+            rollbackSnapshot = {
+              latestRoomSeq: item.latest_room_seq,
+              readThroughRoomSeq: item.read_through_room_seq,
+              unreadMentionCount: item.unread_mention_count,
+              unreadMessageCount: item.unread_message_count,
+            };
+            return {
+              ...item,
+              read_through_room_seq: Math.max(
+                item.read_through_room_seq,
+                cursor,
+              ),
+              unread_mention_count: 0,
+              unread_message_count: 0,
+            };
+          });
+          return matched ? { ...current, items } : current;
+        });
+      }
       try {
         await markRoomReadRequest(runtime.client, {
           roomId: room.id,
@@ -482,11 +526,38 @@ export function useLiveCenterActions({
         });
         if (queryClient) {
           await queryClient.invalidateQueries({
-            queryKey: tenantRoomsQueryKey(tenantId),
+            queryKey: roomsKey,
           });
         }
       } catch {
+        if (queryClient) {
+          if (rollbackSnapshot) {
+            const snapshot = rollbackSnapshot;
+            queryClient.setQueryData<TeamHubRoomPage>(roomsKey, (current) => {
+              if (!current) return current;
+              let changed = false;
+              const items = current.items.map((item) => {
+                if (item.id !== room.id) return item;
+                if (item.latest_room_seq > snapshot.latestRoomSeq) {
+                  return item;
+                }
+                changed = true;
+                return {
+                  ...item,
+                  read_through_room_seq: snapshot.readThroughRoomSeq,
+                  unread_mention_count: snapshot.unreadMentionCount,
+                  unread_message_count: snapshot.unreadMessageCount,
+                };
+              });
+              return changed ? { ...current, items } : current;
+            });
+          }
+          void queryClient.invalidateQueries({
+            queryKey: roomsKey,
+          });
+        }
         setActionError(t(m.markAsReadFailed));
+        options?.onFailed?.();
       } finally {
         markingReadRoomIdsRef.current.delete(room.id);
         setMarkingReadRoomIds((current) => {

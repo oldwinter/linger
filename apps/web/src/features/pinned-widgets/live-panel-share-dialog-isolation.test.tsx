@@ -16,7 +16,6 @@ import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
-import { livePanelsMessages as m } from "./live-panels.messages";
 import type { PinnedWidget } from "./pinned-widgets-api";
 
 function deferred<T>() {
@@ -263,14 +262,13 @@ describe("LivePanelShareDialog cross-tenant, cross-panel, and reopen isolation",
       </QueryClientProvider>,
     );
 
-    const revokeLabel = translate(m.shareRevoke);
     const closeButtons = () =>
       screen.getAllByRole("button", { name: translate(commonMessages.close) });
     const submitBtn = () => screen.getByTestId("live-panel-share-submit");
 
     // Wait for both existing shares to render.
     const initialRevokes = await screen.findAllByRole("button", {
-      name: revokeLabel,
+      name: /^Revoke share link:/,
     });
     expect(initialRevokes).toHaveLength(2);
 
@@ -307,11 +305,13 @@ describe("LivePanelShareDialog cross-tenant, cross-panel, and reopen isolation",
     });
 
     await waitFor(() =>
-      expect(screen.getAllByRole("button", { name: revokeLabel })).toHaveLength(
-        1,
-      ),
+      expect(
+        screen.getAllByRole("button", { name: /^Revoke share link:/ }),
+      ).toHaveLength(1),
     );
-    const remainingRevoke = screen.getByRole("button", { name: revokeLabel });
+    const remainingRevoke = screen.getByRole("button", {
+      name: /^Revoke share link:/,
+    });
     expect(remainingRevoke).toBeEnabled();
 
     // Order 2: start Revoke first, then start Publish while Revoke is in flight; resolve Revoke first, then Publish.

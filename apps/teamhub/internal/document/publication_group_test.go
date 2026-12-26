@@ -16,7 +16,9 @@ func TestHTMLExcerptSkipsFallbackMarkupAndTitles(t *testing.T) {
 		"<title>Late metadata</title>",
 		"<div style='display: none'>Draft</div>",
 		"<span style='color:red; VISIBILITY: hidden !important'>Draft</span>",
+		"<span style='visibility: collapse'>Draft</span>",
 		"<div style='mso-hide:all'>Draft</div>",
+		"<div hidden style='display:block!important'>Draft</div>",
 		"<div style='display:none /* preview */'>Draft</div>",
 		"<div style=\"content:'unfinished\n;display:none\">Draft</div>",
 		"<div style='content:\"unfinished\n;visibility:hidden'>Draft</div>",
@@ -47,6 +49,122 @@ func TestHTMLExcerptBlockBoundaries(t *testing.T) {
 	raw := "<dl><dt>Status</dt><dd>Ready</dd></dl><p>Re<strong>view</strong></p>"
 	if got := ExtractTextExcerpt("text/html", "file.html", []byte(raw)); got != "Status Ready Review" {
 		t.Errorf("compact HTML excerpt = %q", got)
+	}
+}
+
+func TestHTMLExcerptResolvesInlineVisibilityOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		style string
+		want  string
+	}{
+		{"display:none;display:block", "Orchid budget"},
+		{"display:none;DISPLAY:inline !important", "Orchid budget"},
+		{"visibility:hidden;visibility:visible", "Orchid budget"},
+		{"visibility:collapse;visibility:visible", "Orchid budget"},
+		{"visibility:collapse!important;visibility:visible !important", "Orchid budget"},
+		{"display:block !important;display:none", "Orchid budget"},
+		{"visibility:hidden!important;visibility:visible !important", "Orchid budget"},
+		{"mso-hide:all;mso-hide:none", "Orchid budget"},
+		{"display:none!important;display:block", ""},
+		{"display:block;display:none", ""},
+		{"display:none;display:invalid", ""},
+		{"display:none;display:\u00a0block", ""},
+		{"visibility:collapse", ""},
+		{"visibility:collapse!important;visibility:visible", ""},
+		{"visibility:collapse;visibility:invalid", ""},
+		{"visibility:hidden;visibility:\u00a0visible", ""},
+		{"display:none;visibility:hidden;display:block", ""},
+		{"mso-hide:all;display:block", ""},
+	} {
+		raw := `<p style="` + tc.style + `">Orchid budget</p>`
+		if got := ExtractTextExcerpt("text/html", "report.html", []byte(raw)); got != tc.want {
+			t.Errorf("style %q: excerpt = %q, want %q", tc.style, got, tc.want)
+		}
+	}
+}
+
+func TestHTMLExcerptPropagatesInheritedVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "visibility hidden parent with visibility visible direct child",
+			raw:  `<div style="visibility:hidden"><span style="visibility:visible">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "visibility collapse parent with visibility visible child",
+			raw:  `<div style="visibility:collapse"><span style="visibility:visible">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "table row visibility collapse with visibility visible cell",
+			raw:  `<table><tr style="visibility:collapse"><td>Hidden</td><td style="visibility:visible">Shown</td></tr></table>`,
+			want: "Shown",
+		},
+		{
+			name: "deeply nested visibility visible descendant",
+			raw:  `<div style="visibility:hidden"><section><p><span style="visibility:visible">Deep <strong>shown</strong></span></p></section></div>`,
+			want: "Deep shown",
+		},
+		{
+			name: "sibling hidden text is excluded around visible child",
+			raw:  `<div style="visibility:hidden">Secret lead <span style="visibility:visible">Shown</span> secret tail</div>`,
+			want: "Shown",
+		},
+		{
+			name: "nested re-hide and re-show across hidden and collapse",
+			raw:  `<div style="visibility:hidden">A<span style="visibility:visible">B <em style="visibility:hidden">C<b style="visibility:visible">D</b></em> E <i style="visibility:collapse">F<u style="visibility:visible">G</u></i> H</span>I</div>`,
+			want: "B D E G H",
+		},
+		{
+			name: "block boundaries preserved between visible descendants in hidden container",
+			raw:  `<div style="visibility:hidden"><p><span style="visibility:visible">First</span></p><p><span style="visibility:visible">Second</span></p></div>`,
+			want: "First Second",
+		},
+		{
+			name: "visibility inherit and unset stay hidden inside hidden parent",
+			raw:  `<div style="visibility:hidden"><span style="visibility:inherit">A</span><span style="visibility:unset">B</span><span style="visibility:revert">C</span></div>`,
+			want: "",
+		},
+		{
+			name: "visibility initial overrides inherited hidden",
+			raw:  `<div style="visibility:hidden"><span style="visibility:initial">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "display block override with visibility hidden still allows visible child",
+			raw:  `<div style="display:none;visibility:hidden;display:block">Hidden <span style="visibility:visible">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "display none parent drops visibility visible and display block children",
+			raw:  `<div style="display:none"><span style="visibility:visible">Hidden1</span><div style="display:block !important">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name: "hidden attribute parent drops visibility visible and display block children",
+			raw:  `<div hidden><span style="visibility:visible">Hidden1</span><div style="display:block !important">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name: "mso-hide all parent drops visibility visible and display block children",
+			raw:  `<div style="mso-hide:all"><span style="visibility:visible">Hidden1</span><div style="display:block;mso-hide:none">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name: "fallback element inside hidden parent stays dropped even with visibility visible",
+			raw:  `<div style="visibility:hidden"><script style="visibility:visible">secret()</script><span style="visibility:visible">Shown</span></div>`,
+			want: "Shown",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExtractTextExcerpt("text/html", "report.html", []byte(tc.raw)); got != tc.want {
+				t.Fatalf("excerpt = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -74,10 +74,14 @@ export function skillOptionRecentKey(skill: MessageSkillOption): string {
     : `${skill.skillId}\u0000${skill.manifestVersion}`;
 }
 
-/** Room-level slash action displayed in its own layered section under `/`. */
+export type ComposerSlashCommandMode = "action" | "prefix";
+export type ComposerSlashCommandSection = "room" | "engine" | "session";
+export type ComposerSlashBadge = "quotaHeavy" | "paidPlanOnly";
+
+/** Room-level or runtime slash command displayed in its layered section under `/`. */
 export interface ComposerSlashCommand {
   readonly id: string;
-  /** Canonical trigger token starting with `/`, e.g. `"/jury"`. */
+  /** Canonical trigger token starting with `/`, e.g. `"/jury"` or `"/goal"`. */
   readonly command: string;
   readonly title: string;
   readonly description: string;
@@ -85,40 +89,93 @@ export interface ComposerSlashCommand {
   readonly icon?: IconSvgElement;
   readonly shortcut?: string;
   readonly keywords?: readonly string[];
+  /** `"prefix"` splices `/<cmd> ` into the draft without clearing; default `"action"` runs immediately. */
+  readonly mode?: ComposerSlashCommandMode;
+  readonly section?: ComposerSlashCommandSection;
+  readonly badge?: ComposerSlashBadge;
+  /** Set to `"never"` ONLY for destructive/state-mutating actions (e.g. `/clear`, `/new`, bare `/compact`). */
+  readonly voiceRisk?: "never";
   readonly onSelect: (remainder: string) => void;
 }
 
+export type SlashCommandQuery = MessageMentionQuery & {
+  /** Valid leading `/<slug>` commands already typed before this chained `/` token. */
+  readonly precedingCommands?: readonly string[];
+};
+
+const CHAINED_PREFIX_TOKEN_PATTERN = /^\/([a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
+const MAX_PRECEDING_SLASH_COMMANDS = 7;
+
 /**
- * Detects a room-level slash command query at the start of the composer draft
- * (e.g. `/`, `/j`, `/jury`). Never fires in the middle of a URL or path.
+ * Detects a leading or chained slash command query at the start of the composer
+ * draft (e.g. `/`, `/go`, `/plan /gr`). Never fires in the middle of prose,
+ * URLs, or filesystem paths like `/etc/hosts`.
  */
 export function findSlashCommandQuery(
   body: string,
   cursor: number,
-): MessageMentionQuery | null {
+): SlashCommandQuery | null {
   const boundedCursor = Math.max(0, Math.min(cursor, body.length));
   const beforeCursor = body.slice(0, boundedCursor);
-  const match = beforeCursor.match(/^\s*(\/([\p{L}\p{N}_-]*))$/u);
-  if (!match) return null;
-  const fullToken = match[1]!;
-  const query = match[2] ?? "";
+  const singleMatch = beforeCursor.match(/^\s*(\/([\p{L}\p{N}_-]*))$/u);
+  if (singleMatch) {
+    const fullToken = singleMatch[1]!;
+    const query = singleMatch[2] ?? "";
+    const start = boundedCursor - fullToken.length;
+    return {
+      start,
+      end: boundedCursor,
+      query,
+    };
+  }
+
+  // Chained leading prefix query, e.g. `/plan /gr` or `/plan /grill-me /`.
+  const chainedMatch = beforeCursor.match(
+    /^(\s*(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]*\s+)+)(\/([a-zA-Z0-9_-]*))$/,
+  );
+  if (!chainedMatch) return null;
+  const prefixSegment = chainedMatch[1]!;
+  const fullToken = chainedMatch[2]!;
+  const query = chainedMatch[3] ?? "";
+  const rawTokens = prefixSegment.trim().split(/\s+/);
+  if (
+    rawTokens.length === 0 ||
+    rawTokens.length > MAX_PRECEDING_SLASH_COMMANDS
+  ) {
+    return null;
+  }
+  const precedingCommands: string[] = [];
+  for (const token of rawTokens) {
+    const tokenMatch = token.match(CHAINED_PREFIX_TOKEN_PATTERN);
+    if (!tokenMatch) return null;
+    precedingCommands.push(tokenMatch[1]!.toLowerCase());
+  }
   const start = boundedCursor - fullToken.length;
   return {
     start,
     end: boundedCursor,
     query,
+    precedingCommands,
   };
 }
 
 export function findSlashCommandCandidates(
-  query: MessageMentionQuery | null,
+  query: SlashCommandQuery | null,
   commands: readonly ComposerSlashCommand[],
 ): readonly ComposerSlashCommand[] {
   if (!query || commands.length === 0) return [];
+  const preceding = query.precedingCommands;
+  const isChained = Boolean(preceding && preceding.length > 0);
+  const usedCommands = isChained ? new Set(preceding) : null;
   const normalized = query.query.toLocaleLowerCase();
-  if (!normalized) return commands;
-  return commands.filter((item) => {
+
+  const eligible = commands.filter((item) => {
     const bare = item.command.replace(/^\/+/u, "").toLocaleLowerCase();
+    if (isChained) {
+      if (item.mode !== "prefix") return false;
+      if (usedCommands?.has(bare)) return false;
+    }
+    if (!normalized) return true;
     const haystack = [
       bare,
       item.title,
@@ -129,6 +186,8 @@ export function findSlashCommandCandidates(
       .toLocaleLowerCase();
     return haystack.includes(normalized);
   });
+
+  return eligible;
 }
 
 /** Matches a submitted draft like `/jury` or `/jury Should we adopt X?`. */

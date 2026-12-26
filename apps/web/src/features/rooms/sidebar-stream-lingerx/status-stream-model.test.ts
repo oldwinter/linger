@@ -477,6 +477,24 @@ describe("sidebar-stream-storage cross-tenant isolation & logout cleanup", () =>
     });
   });
 
+  it("retains unsaved preferences across unrelated storage events until reset", () => {
+    const { result, unmount } = renderHook(() =>
+      useSidebarStreamPreferences("acct", "tenant"),
+    );
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    act(() => result.current.setViewMode("status"));
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "unrelated" }));
+    });
+    expect(result.current.preferences.viewMode).toBe("status");
+    expect(hasSidebarStreamPreferences()).toBe(true);
+    act(clearSidebarStreamPreferences);
+    expect(result.current.preferences.viewMode).toBe("default");
+    unmount();
+  });
+
   it("preserves consecutive in-memory updates when localStorage throws SecurityError and resets cleanly on tenant switch", () => {
     const securityError = new DOMException(
       "Access is denied for this document.",

@@ -617,7 +617,7 @@ export function buildVerificationRollupProjection(
     }
     representedWorkItemIds.add(wi.id);
 
-    const targetRoomId = wi.work_room_id || wi.origin_room_id || "";
+    const workRoomId = wi.work_room_id || wi.origin_room_id;
     const runningTask = runningTaskByWorkItemId.get(wi.id);
     const hasPendingDecision = Boolean(
       input.pendingDecisionWorkItemIds?.has(wi.id),
@@ -641,10 +641,8 @@ export function buildVerificationRollupProjection(
         maxCodePoints: MAX_SCOPE_CODE_POINTS,
       }) || helperName;
 
-    const cachedTargetMessages = targetRoomId
-      ? resolveCachedMessageList(
-          input.cachedMessagesByRoomId?.get(targetRoomId),
-        )
+    const cachedTargetMessages = workRoomId
+      ? resolveCachedMessageList(input.cachedMessagesByRoomId?.get(workRoomId))
       : [];
     const latestTargetAgentMsg = [...cachedTargetMessages]
       .reverse()
@@ -660,8 +658,15 @@ export function buildVerificationRollupProjection(
       maxCodePoints: MAX_CONCLUSION_CODE_POINTS,
     });
 
-    const evidenceMessageId =
-      latestTargetAgentMsg?.id ?? wi.origin_message_id ?? undefined;
+    // An origin message belongs to its origin Room, even when the assignee
+    // works elsewhere. Keep navigation and draft staging on the same pair.
+    const source =
+      latestTargetAgentMsg ??
+      (wi.origin_room_id && wi.origin_message_id
+        ? { room_id: wi.origin_room_id, id: wi.origin_message_id }
+        : undefined);
+    const targetRoomId = source?.room_id ?? workRoomId ?? "";
+    const evidenceMessageId = source?.id;
     const followUpMessage =
       latestTargetAgentMsg ??
       (targetRoomId && evidenceMessageId

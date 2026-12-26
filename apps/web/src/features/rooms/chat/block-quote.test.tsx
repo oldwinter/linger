@@ -6,6 +6,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { createRef } from "react";
 import { MemoryRouter } from "react-router";
@@ -490,6 +491,40 @@ describe("Block quotes", () => {
       }
     },
   );
+
+  it("keeps the selection in the visible writing sheet when removing a quoted block", async () => {
+    const source = agentMessage(first);
+    const onSend = vi.fn();
+    const onChange = vi.fn();
+    render(
+      <MessageComposer
+        initialValue="Keep my draft"
+        blockQuotes={{
+          initial: sourceBlock(source, 0)!,
+          messages: [source],
+          onChange,
+          onJump: () => true,
+        }}
+        onSend={onSend}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    const sheet = await screen.findByTestId<HTMLTextAreaElement>(
+      "composer-focus-sheet-textarea",
+    );
+    sheet.setSelectionRange(0, 4);
+    const dialog = screen.getByTestId("composer-focus-sheet");
+    const remove = within(dialog).getByRole("button", {
+      name: "Remove quoted block",
+    });
+    remove.focus();
+    fireEvent.click(remove);
+    expect(onChange).toHaveBeenCalledWith(undefined);
+    expect(sheet).toHaveFocus();
+    expect([sheet.selectionStart, sheet.selectionEnd]).toEqual([0, 4]);
+    expect(sheet).toHaveValue("Keep my draft");
+    expect(onSend).not.toHaveBeenCalled();
+  });
 
   it("does not steal focus after an asynchronous send", async () => {
     const source = agentMessage(first);

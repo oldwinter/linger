@@ -35,6 +35,7 @@
 | **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.gz`                                                      | 解压即用（需 glibc 2.35+）                                                                            |
 
 - **3+1 统一增量、断点续传与本地模型双轨热更新（Schema 3）**：桌面端内置自动更新器支持将 `web`、`backend` 与 `localmodels` / `localmodels-python` 引擎包纳入统一签名清单（Schema 3 manifest）增量升级——当版本仅更新本地模型引擎或 Python 运行时时，桌面端会在后台静默完成热切换（零遮罩、零服务重启），并与 Web/Backend 隔离失败域（失败仅写入本地 `localmodels-denylist.json` 回退而不连带回滚主应用）。更新下载现已加固为 `.part` 断点续传与自动重试，网络或代理中断时保留已缓存进度，在 **Settings › About** 或账户菜单点击检查更新也会就地展示检查时间与下载进度（详见 [06 · 更新排障](./06-cli-and-troubleshooting.md#5-更新卡住等待空闲31-热更新或需要回退)）；**Settings › Models** 详情页不再保留独立的本地模型运行时手动更新界面。
+- **冷启动独立恢复界面与磁盘空间保护**：若桌面端首次启动或重启后本地服务初始化超时、异常中止或触发本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`），桌面端会以独立的 **Local Service Recovery** 恢复界面替代空白屏——保留你的历史对话与本地文件。仅在发生可自动恢复的故障时，页面才会显示重试倒计时。若提示需要手动恢复或重新规划安装，请按页面指引处理。你可以展开脱敏诊断摘要、导出日志，或点击 **Restart Local Service**（也可按 `Enter`）。磁盘写满时不会自动重试，请先腾出空间再重启本地服务，无需重置或删除 LingerX 数据（详见 [06 · 冷启动与 PostgreSQL 磁盘耗尽排查](./06-cli-and-troubleshooting.md#11-冷启动异常postgresql-磁盘耗尽与浏览器网站数据受限)）。
 
 ### 方式二：Android 伴侣与端侧离线 App 安装
 
@@ -46,7 +47,7 @@ Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）在每个 Re
 
 1. **免连电脑先试手机本机离线对话**：在连接页可直接点击 **先在手机本机离线对话**（或在已配对后的会话列表顶部 / **More › 本机端侧模型** 进入），按需下载 `.litertlm` 端侧模型或导入手机本地 `.litertlm` 文件，断网与电脑休眠时也能纯本地零出网对话，并与已配对电脑完全共存（详见 [05 · Android 原生端侧模型与手机 Pi 助手](./05-terminal-and-power-features.md#android-原生端侧模型与手机-pi-助手)）。
 2. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **手机本机离线对话**、**先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
-3. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（已完成扫码确认码流转加固，避免停留在确认码界面；桌面端 **Settings › Phones** 也会清晰区分中继自动重试与飞行模式暂停状态，详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
+3. **统一单二维码扫码配对与 Bot 中心主界面**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（已完成扫码确认码流转加固，避免停留在确认码界面；桌面端 **Settings › Phones** 也会清晰区分中继自动重试与飞行模式暂停状态）。配对后主界面以 **Bot、待你处理请求与会话**为核心聚合呈现，并按已验证的工作区严格隔离离线缓存与附件（详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
 4. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
 5. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
 
@@ -105,7 +106,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
   - 若 Windows NVIDIA 驱动 CUDA 版本过旧，引导会直接提示所需最低驱动版本并提供驱动升级指引或自动更新入口。
   - 若其他程序占用了显存/内存或本地模型网关端口，引导会给出明确原因与 **Check again** 复检按钮。
 - **Model API key（BYOK）**：使用自己的云端 API Key 或已有本地模型服务（如 Ollama / LM Studio / oMLX）。支持常见服务商预设（含 Zhipu GLM、Volcano Engine Ark 及自定义 OpenAI/Anthropic 兼容端点），内置 **List models** 拉取模型列表与 **Test** 连通性检测，API Key 仅保存在本机。
-- **Subscription（订阅制 CLI）**：检测并授权本机已登录的编码 CLI 订阅（如 Codex、Claude Code、Antigravity 等，支持浏览器 OAuth 回调或设备码授权）。
+- **Subscription（订阅制 CLI）**：首次引导可选择 **Codex、Claude Code 或 Antigravity**。按提示登录后即可使用订阅。要检查本机支持的全部 9 种运行时，请参阅 [06 · 本机 CLI 工具参考](./06-cli-and-troubleshooting.md#本机cli工具参考) 中的 `linger-computer runtime check`。
 
 > [!TIP]
 > 在下载体积较大的本地模型期间，引导页面提供 **Use Subscription or a model API key meanwhile** 选项，你可以先用订阅或 API Key 立即开始聊天，本地模型会在后台继续下载。
@@ -131,7 +132,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
 
 ## 极简模式首聊体验
 
-点击 **Start Using LingerX** 后，新账号会默认进入 **极简模式（Simple Mode）**，并自动打开你与 **Another Me** 的专属私聊房间，同时提供无打扰的应用内交互式新手引导与 6 项上手清单（可随时跳过或在 **Settings › Onboarding Guide** 中重新打开）：
+点击 **Start Using LingerX** 后，新账号会默认进入 **日常模式（Everyday Mode，旧称极简模式）**，并自动打开你与 **Another Me** 的专属私聊房间（主导航条保留 **Messages / Action Center / Library / Automations** 四项核心入口，桌面端对话顶栏直接提供 **工作文件夹** 快捷入口，随时可零重启热切换至 **工程模式 Engineering Mode**），同时提供无打扰的应用内交互式新手引导与 6 项上手清单（可随时跳过或在账户菜单 / **Settings › Onboarding Guide** 中重新打开）：
 
 1. **交互式两步引导卡片**：
    - **第 1 步（桌面快捷体感）**：直接试按 **Global Quick Panel** 全局快捷键（支持 `Default` / `Compact` 预设或自定义录制），按需开关菜单栏托盘常驻及默认关闭的 **Dynamic Island** 状态栏预览；屏幕录制、辅助功能、麦克风等敏感系统权限均采用按需申请，不会在首次进入时集中弹窗打扰。
@@ -141,7 +142,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
      - **直接与 Another Me 聊天**：进入简洁专注的首聊界面。
 2. **直接发送需求与 6 项渐进清单**：在底部输入框输入自然语言指令，按 `Enter` 发送（`Shift + Enter` 换行）；可按自己的节奏逐项完成主页的 **Getting started checklist**（首聊并核验 `0 B outbound`、呼出 Quick Panel、挂载本地目录/Obsidian Vault、保存为 Routine 或 Helper、单二维码手机配对、预览专家模式），也可随时隐藏清单胶囊。其中第 5 项会直接打开统一的 **Pair your phone** 单二维码配对弹层——自动按需开启临时局域网通道并出示大尺寸二维码（若未配对即关闭，临时通道自动停用），下方支持一键切换 **LAN Direct（推荐） / Encrypted Relay / 6-Digit Code**，并在弹层内原地完成 Relay 6 位确认码审批。
 3. **拖拽或添加附件与工具**：点击输入框左侧加号按钮（**Add a file or use a tool**）即可上传本地文件，或按需呼出 **Routines / Terminals / Tasks / Collaboration** 临时工具抽屉。
-4. **验证隐私与运行状态**：在输入框旁可以看到当前目标设备、模型来源与绿色本地信任徽章（点击可查看首次安装验签域名、组件数与实时流量）；若本机尚未加载可用模型，系统会提示选择或下载模型，且你已输入的草稿会被完整保留。
+4. **验证隐私与运行状态**：在输入框旁可以看到当前目标设备、模型来源与绿色本地信任徽章（点击可查看首次安装验签域名、组件数与实时流量）；若本机尚未加载可用模型，系统会提示选择或下载模型，且你已输入的草稿会被完整保留。通过独立浏览器访问 Web 端时若浏览器阻止了 Cookie 或网站数据，登录页会明确提示放行网站数据后重试，避免静默白屏。
 
 > [!NOTE]
 > 下一步建议阅读 [02 · 界面导览、极简模式与专家模式](./02-interface-and-modes.md)，了解如何在极简与专家模式间按需切换，以及如何用全局热键与灵动岛 HUD 提升日常效率。

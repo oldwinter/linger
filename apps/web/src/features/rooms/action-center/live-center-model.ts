@@ -14,6 +14,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { normalizeWorkItem } from "@/features/work-items/work-item-queries";
 
+import { sortSubsessionTasksApprovalFirst } from "../subsession-notification-policy";
 import {
   AGENT_SIDEBAR_GROUP_ORDER,
   classifyAgentSidebarGroup,
@@ -37,7 +38,12 @@ import {
 import { collectTeamHubCursorPages } from "./live-center-ui";
 import { normalizeNeedsYouInbox } from "./normalize-needs-you-inbox";
 
-export type LiveCenterView = "all" | "needs-you" | "live" | "schedule";
+export type LiveCenterView =
+  | "all"
+  | "needs-you"
+  | "unreads"
+  | "live"
+  | "schedule";
 
 export type LiveCenterEntryKindFilter =
   | "all"
@@ -664,6 +670,17 @@ export function buildLiveCenterModel({
   for (const groupId of AGENT_SIDEBAR_GROUP_ORDER) {
     groups[groupId].sort((left, right) => {
       if (left.snoozed !== right.snoozed) return left.snoozed ? 1 : -1;
+      if (groupId === "in_progress") {
+        const leftApproval =
+          left.runningTask?.status === "waiting_for_approval" ||
+          left.item.task_execution?.status === "waiting_for_approval" ||
+          left.decisions.length > 0;
+        const rightApproval =
+          right.runningTask?.status === "waiting_for_approval" ||
+          right.item.task_execution?.status === "waiting_for_approval" ||
+          right.decisions.length > 0;
+        if (leftApproval !== rightApproval) return leftApproval ? -1 : 1;
+      }
       const diff = entryTimestamp(right) - entryTimestamp(left);
       if (diff !== 0) return diff;
       return right.item.number - left.item.number;
@@ -782,29 +799,34 @@ export function buildLiveCenterModel({
   );
   const filteredRunningTasks =
     allowRuns && statusAllowsInProgress && !filter.snoozedOnly
-      ? deduplicateInProgressRunningTasks(
-          summary.runningTasks,
-          visibleInProgressWorkItemIds,
-        ).filter((task) => {
-          const originRoom = task.origin_room_id
-            ? roomsById.get(task.origin_room_id)
-            : undefined;
-          if (agentId) {
-            const roomAgentId = agentIdForRoom(originRoom);
-            if (task.assignee_agent_id !== agentId && roomAgentId !== agentId) {
-              return false;
+      ? sortSubsessionTasksApprovalFirst(
+          deduplicateInProgressRunningTasks(
+            summary.runningTasks,
+            visibleInProgressWorkItemIds,
+          ).filter((task) => {
+            const originRoom = task.origin_room_id
+              ? roomsById.get(task.origin_room_id)
+              : undefined;
+            if (agentId) {
+              const roomAgentId = agentIdForRoom(originRoom);
+              if (
+                task.assignee_agent_id !== agentId &&
+                roomAgentId !== agentId
+              ) {
+                return false;
+              }
             }
-          }
-          return matchesQuery(
-            [
-              task.title,
-              task.assignee_name,
-              task.latest_summary,
-              roomNameLabel(originRoom),
-            ],
-            q,
-          );
-        })
+            return matchesQuery(
+              [
+                task.title,
+                task.assignee_name,
+                task.latest_summary,
+                roomNameLabel(originRoom),
+              ],
+              q,
+            );
+          }),
+        )
       : [];
 
   const activeRoomRuns =

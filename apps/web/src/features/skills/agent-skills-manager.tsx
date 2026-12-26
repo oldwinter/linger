@@ -41,6 +41,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  formatLocalSkillSourceLabel,
   LocalSkillsPanel,
   useLocalInheritedSkillsSummary,
 } from "./local-skills-panel";
@@ -65,6 +66,7 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import { localSkillsA11yMessages as lx } from "./local-skills-a11y.messages";
 import { skillsMessages as m } from "./skills.messages";
 import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
 
@@ -445,13 +447,14 @@ function ScopedAgentSkillsManager({
         fields: [
           candidate.description,
           candidate.native_source,
+          formatLocalSkillSourceLabel(candidate.native_source, t),
           localPlacement?.runtimeType,
           runtimeLabel,
         ],
         slashNames: [candidate.name],
       }),
     ).length;
-  }, [isFiltering, localPlacement, localScannedItems, parsedFilter]);
+  }, [isFiltering, localPlacement, localScannedItems, parsedFilter, t]);
 
   const builtinDomainSummary = useMemo(
     () => summarizeBuiltinDomains(defaultSkills, t),
@@ -1293,6 +1296,7 @@ function ScopedAgentSkillsManager({
                       : manifest.access_scope === "tenant"
                         ? t(m.scopeWorkspace)
                         : t(m.scopePersonal);
+                  const displayName = manifest.package_name || manifest.name;
                   return (
                     <li
                       className="flex items-center justify-between gap-3 px-3.5 py-2.5"
@@ -1301,7 +1305,7 @@ function ScopedAgentSkillsManager({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate font-mono text-xs font-medium text-app-ink">
-                            /{manifest.package_name}
+                            /{displayName}
                           </span>
                           <span className="text-[11px] tabular-nums text-app-subtle">
                             {scopeLabel} · v{manifest.manifest_version}
@@ -1314,6 +1318,9 @@ function ScopedAgentSkillsManager({
                         ) : null}
                       </div>
                       <Button
+                        aria-label={t(lx.bindSkillAction, {
+                          name: displayName,
+                        })}
                         disabled={isBusy}
                         onClick={() => {
                           if (!acquireMutationLock()) return;

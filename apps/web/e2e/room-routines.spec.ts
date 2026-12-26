@@ -41,7 +41,9 @@ async function chooseWhen(page: Page, dialog: Locator, label: string) {
 }
 
 async function openSavedRoutine(page: Page, panel: Locator) {
-  await panel.getByRole("button", { name: /Weekly multi-day proof/ }).click();
+  await panel
+    .getByRole("button", { name: /^Weekly multi-day proof\b/ })
+    .click();
   return page.getByRole("dialog", { name: "Edit automation" });
 }
 

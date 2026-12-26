@@ -31,6 +31,7 @@ describe("StorageManagerBridge Tier 2 history reclaim IPC routing", () => {
     await fs.mkdir(userDataDir, { recursive: true });
     await fs.mkdir(lingerHomeDir, { recursive: true });
 
+    let previewUnavailable = false;
     let policyEnabled = false;
     let policyIdleDays = 14;
     const daemonCalls: Array<{
@@ -60,6 +61,7 @@ describe("StorageManagerBridge Tier 2 history reclaim IPC routing", () => {
           };
         }
         if (endpoint.startsWith("/v1/storage/history-reclaim/preview")) {
+          if (previewUnavailable) return { status: 503, body: {} };
           const match = /idle_days=(\d+)/.exec(endpoint);
           const days = match ? Number(match[1]) : policyIdleDays;
           return {
@@ -206,6 +208,14 @@ describe("StorageManagerBridge Tier 2 history reclaim IPC routing", () => {
     };
     expect(initial.historyReclaim?.policy.enabled).toBe(false);
     expect(initial.historyReclaim?.idleDays).toBe(14);
+
+    previewUnavailable = true;
+    const unavailable = (await getSummary({
+      historyReclaimIdleDays: 7,
+      historyReclaimOnly: true,
+    })) as typeof initial;
+    expect(unavailable.historyReclaim).toBeUndefined();
+    previewUnavailable = false;
 
     // 2. Policy update via existing cleanup IPC channel.
     const policyRes = (await cleanup({

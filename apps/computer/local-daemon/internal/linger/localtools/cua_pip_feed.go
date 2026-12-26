@@ -155,6 +155,7 @@ type cuaPipSessionRecord struct {
 type cuaPipCaptureToken struct {
 	sessionID  string
 	op         *operation
+	pid        int
 	windowID   uint32
 	privacyGen uint64
 	sessionGen uint64
@@ -516,6 +517,16 @@ func (c *cuaPipController) RecordWindow(op *operation, pid int, bundleID, appNam
 			stepSummary:       describeCuaStep("cua_control", appName),
 		}
 		c.sessions[sessionID] = rec
+	} else if rec.windowID != windowID || (pid > 0 && rec.pid != pid) {
+		// A new target must invalidate both the daemon frame and the
+		// desktop's copy before the next capture can complete.
+		rec.frameSeq++
+		rec.frameDataURL = ""
+		rec.frameWidth, rec.frameHeight = 0, 0
+		rec.pid, rec.bundleID, rec.appName = 0, "", ""
+		if rec.state != OpenKitchenStateUserTakingOver {
+			rec.stepSummary = ""
+		}
 	}
 	if rec.windowID != 0 && rec.windowID != windowID {
 		rec.captureGeneration++
@@ -625,6 +636,7 @@ func (c *cuaPipController) beginCaptureLocked(sessionID string, op *operation, r
 	return cuaPipCaptureToken{
 		sessionID:  sessionID,
 		op:         op,
+		pid:        rec.pid,
 		windowID:   rec.windowID,
 		privacyGen: c.privacyGeneration,
 		sessionGen: rec.captureGeneration,
@@ -662,6 +674,7 @@ func (c *cuaPipController) commitCapturedFrameLocked(
 	}
 	if c.privacyGeneration != token.privacyGen ||
 		rec.captureGeneration != token.sessionGen ||
+		rec.pid != token.pid ||
 		rec.windowID != token.windowID {
 		return false
 	}

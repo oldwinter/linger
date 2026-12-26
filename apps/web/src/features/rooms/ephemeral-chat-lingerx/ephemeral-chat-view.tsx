@@ -16,6 +16,7 @@ import { isLocalClient } from "@/features/teamhub/network-observation";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
 
 import "../chat/message-markdown.css";
 import { ClearTemporaryChatDialog } from "./clear-temporary-chat-dialog";
@@ -43,6 +44,7 @@ interface ActiveStreamRequest {
   readonly nextMessages: TemporaryTurn[];
   readonly priorMessages: TemporaryTurn[];
   readonly seq: number;
+  readonly submittedDraft: string;
   finalized: boolean;
   partial: string;
   stopReason: "airgap" | "clear" | "user" | null;
@@ -222,6 +224,11 @@ function TemporaryChat({
     }
   }
 
+  function focusComposer() {
+    // A confirmation may have opened while awaiting the stream.
+    if (!hasOpenModalDialog()) input.current?.focus();
+  }
+
   function finalizeStoppedRequest(active: ActiveStreamRequest) {
     if (active.finalized) {
       return;
@@ -231,19 +238,21 @@ function TemporaryChat({
     if (request.current === active) {
       request.current = null;
     }
+    // A retry must start from complete user/assistant pairs.
+    const hasReply = active.partial.trim().length > 0;
     dispatch({
-      assistantTurn:
-        active.partial.length > 0
-          ? {
-              content: active.partial,
-              id: ++nextTurnId.current,
-              role: "assistant",
-            }
-          : null,
-      nextMessages: active.nextMessages,
+      assistantTurn: hasReply
+        ? {
+            content: active.partial,
+            id: ++nextTurnId.current,
+            role: "assistant",
+          }
+        : null,
+      draft: hasReply ? "" : active.submittedDraft,
+      nextMessages: hasReply ? active.nextMessages : active.priorMessages,
       type: "stopStream",
     });
-    input.current?.focus();
+    focusComposer();
   }
 
   function stopGeneration() {
@@ -273,7 +282,7 @@ function TemporaryChat({
   }
 
   async function send() {
-    if (!canSend || !model || request.current) return;
+    if (!canSend || !model || request.current || clearConfirmOpen) return;
     const submittedDraft = draft;
     const next: TemporaryTurn[] = [
       ...messages,
@@ -310,6 +319,7 @@ function TemporaryChat({
       priorMessages: messages,
       seq,
       stopReason: null,
+      submittedDraft,
     };
     request.current = active;
     clearProgrammaticScrollLock();
@@ -355,7 +365,7 @@ function TemporaryChat({
         nextMessages: next,
         type: "finishStream",
       });
-      input.current?.focus();
+      focusComposer();
     } catch (caughtError) {
       if (active.finalized || active.stopReason === "clear") {
         return;
@@ -382,7 +392,7 @@ function TemporaryChat({
         priorMessages: active.priorMessages,
         type: "failStream",
       });
-      input.current?.focus();
+      focusComposer();
     }
   }
 
@@ -494,7 +504,7 @@ function TemporaryChat({
         <ClearTemporaryChatDialog
           onCancel={() => setClearConfirmOpen(false)}
           onConfirm={handleConfirmClear}
-          returnFocusTo={clearButtonRef}
+          returnFocusTo={hasSessionContent ? clearButtonRef : input}
         />
       ) : null}
     </section>

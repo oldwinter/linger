@@ -6,6 +6,8 @@ import {
 } from "@/features/wiki/wiki-display-state";
 import { isWikiCitationHref } from "@/features/wiki/wiki-citation-links";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   MAX_READ_ONLY_LINT_WARNINGS,
@@ -481,6 +483,15 @@ export function WikiLintStrip({
                     )}
 
                     <button
+                      aria-label={
+                        compactAriaTarget(warning.claim || warning.sourceRef)
+                          ? t(uxa.requestFixTarget, {
+                              target: compactAriaTarget(
+                                warning.claim || warning.sourceRef,
+                              ),
+                            })
+                          : undefined
+                      }
                       className={CONTROL_BASE_CLASS}
                       onClick={() => {
                         void handleRequestFix(warning);
@@ -491,6 +502,15 @@ export function WikiLintStrip({
                     </button>
 
                     <button
+                      aria-label={
+                        compactAriaTarget(warning.claim || warning.sourceRef)
+                          ? t(uxa.dismissLintWarningTarget, {
+                              target: compactAriaTarget(
+                                warning.claim || warning.sourceRef,
+                              ),
+                            })
+                          : undefined
+                      }
                       className={GHOST_BUTTON_CLASS}
                       data-voice-close=""
                       onClick={() => handleDismiss(warning.id)}

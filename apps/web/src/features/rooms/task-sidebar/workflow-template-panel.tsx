@@ -11,6 +11,8 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { collaborationMessages as m } from "./collaboration.messages";
 import {
@@ -978,6 +980,13 @@ function WorkflowRunView({
             <div className="mt-2 flex flex-wrap gap-1.5">
               {step.status === "awaiting_confirmation" ? (
                 <Button
+                  aria-label={
+                    compactAriaTarget(step.name)
+                      ? t(uxa.confirmWorkflowStepTarget, {
+                          step: compactAriaTarget(step.name),
+                        })
+                      : undefined
+                  }
                   data-voice-risk="never"
                   onClick={() => onConfirmStep(step.id)}
                   size="compact"
@@ -989,6 +998,13 @@ function WorkflowRunView({
               ) : null}
               {step.status === "running" ? (
                 <Button
+                  aria-label={
+                    compactAriaTarget(step.name)
+                      ? t(uxa.confirmWorkflowResultTarget, {
+                          step: compactAriaTarget(step.name),
+                        })
+                      : undefined
+                  }
                   data-voice-risk="never"
                   onClick={() => onConfirmResult(step.id)}
                   size="compact"
@@ -1000,6 +1016,13 @@ function WorkflowRunView({
               ) : null}
               {step.status === "failed" ? (
                 <Button
+                  aria-label={
+                    compactAriaTarget(step.name)
+                      ? t(uxa.retryWorkflowStepTarget, {
+                          step: compactAriaTarget(step.name),
+                        })
+                      : undefined
+                  }
                   data-voice-risk="never"
                   onClick={() => onRetry(step.id)}
                   size="compact"

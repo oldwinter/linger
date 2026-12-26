@@ -500,6 +500,8 @@ func gatewayErrorType(status int) string {
 	switch status {
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
 		return "invalid_request_error"
+	case http.StatusConflict:
+		return "conflict_error"
 	case http.StatusTooManyRequests:
 		return "rate_limit_error"
 	case http.StatusServiceUnavailable:
@@ -588,8 +590,8 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	if responseFormat == "" {
 		responseFormat = "json"
 	}
-	if responseFormat != "json" && responseFormat != "text" {
-		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_response_format", "Field 'response_format' must be 'json' or 'text'.")
+	if responseFormat != "json" && responseFormat != "text" && responseFormat != "verbose_json" {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_response_format", "Field 'response_format' must be 'json', 'verbose_json', or 'text'.")
 		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -690,11 +692,34 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 
 	var writeErr error
-	if responseFormat == "text" {
+	switch responseFormat {
+	case "text":
 		cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		cw.WriteHeader(http.StatusOK)
 		_, writeErr = cw.WriteString(out.Text)
-	} else {
+	case "verbose_json":
+		cw.Header().Set("Content-Type", "application/json")
+		cw.WriteHeader(http.StatusOK)
+		segments := make([]map[string]any, 0, len(out.Segments))
+		for idx, seg := range out.Segments {
+			segments = append(segments, map[string]any{
+				"id":    idx,
+				"start": seg.Start,
+				"end":   seg.End,
+				"text":  seg.Text,
+			})
+		}
+		payload := map[string]any{
+			"task":     "transcribe",
+			"language": out.Language,
+			"text":     out.Text,
+			"segments": segments,
+		}
+		if out.Duration != nil {
+			payload["duration"] = *out.Duration
+		}
+		writeErr = json.NewEncoder(cw).Encode(payload)
+	default:
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
 		writeErr = json.NewEncoder(cw).Encode(map[string]any{

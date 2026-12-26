@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.Signature
@@ -13,6 +14,8 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.ZipFile
 
 /**
  * Android side of the Go updater's `updater.installApk` / `updater.openUnknownSources`
@@ -88,24 +91,154 @@ object ApkInstaller {
     }
 
     private fun verifyCompatibility(context: Context, apk: File) {
+        verifyBaseApkStructure(apk)
         val archive = archiveInfo(context.packageManager, apk.absolutePath)
             ?: throw InstallFailure("InvalidApk", "Downloaded file is not a valid Android APK package.")
-        if (archive.packageName != context.packageName) {
+        val installed = runCatching { installedInfo(context) }.getOrNull()
+        val installedVersionCode = installed?.let { packageVersionCode(it) }
+        val archiveVersionCode = packageVersionCode(archive)
+        val archiveHasCode = archive.applicationInfo?.let { (it.flags and ApplicationInfo.FLAG_HAS_CODE) != 0 } ?: false
+        verifyArchiveCompatibility(
+            archivePackageName = archive.packageName,
+            archiveVersionCode = archiveVersionCode,
+            archiveHasCode = archiveHasCode,
+            archiveCertDigests = signingDigests(archive),
+            expectedPackageName = context.packageName,
+            installedVersionCode = installedVersionCode,
+            installedCertDigests = signingDigests(installed),
+            requireAllSignersMatch = hasMultipleSigners(installed) || hasMultipleSigners(archive),
+        )
+    }
+
+    /**
+     * Pure JVM-testable ZIP structure guard ensuring a base APK update contains both
+     * `AndroidManifest.xml` and `classes.dex`, rejecting code-less companion Split APKs
+     * (such as `voice_pack` or `infer_pack_base_arm64`) before handing off to Android's installer.
+     */
+    internal fun verifyBaseApkStructure(apk: File) {
+        if (!apk.isFile || apk.length() <= 0L) {
+            throw InstallFailure("FileNotFound", "Downloaded APK file was not found")
+        }
+        try {
+            ZipFile(apk).use { zip ->
+                val manifest = zip.getEntry("AndroidManifest.xml")
+                if (manifest == null || manifest.isDirectory || manifest.size <= 0L) {
+                    throw InstallFailure(
+                        "InvalidApk",
+                        "Downloaded file is missing AndroidManifest.xml and is not a valid Android APK.",
+                    )
+                }
+                val dex = zip.getEntry("classes.dex")
+                if (dex == null || dex.isDirectory || dex.size <= 0L) {
+                    throw InstallFailure(
+                        "InvalidApk",
+                        "Downloaded APK is missing classes.dex and is not a full base app update.",
+                    )
+                }
+            }
+        } catch (failure: InstallFailure) {
+            throw failure
+        } catch (_: Throwable) {
+            throw InstallFailure("InvalidApk", "Downloaded file is not a valid Android APK package.")
+        }
+    }
+
+    /**
+     * Pure JVM-testable compatibility guard for base APK self-updates.
+     * Fails closed on missing host/archive signing certificates, certificate mismatch,
+     * code-less split APKs, package mismatch, and `versionCode` downgrades.
+     */
+    internal fun verifyArchiveCompatibility(
+        archivePackageName: String?,
+        archiveVersionCode: Long,
+        archiveHasCode: Boolean,
+        archiveCertDigests: Set<String>,
+        expectedPackageName: String,
+        installedVersionCode: Long?,
+        installedCertDigests: Set<String>,
+        requireAllSignersMatch: Boolean = false,
+    ) {
+        if (archivePackageName.isNullOrBlank()) {
+            throw InstallFailure("InvalidApk", "Downloaded file is not a valid Android APK package.")
+        }
+        if (archivePackageName != expectedPackageName) {
             throw InstallFailure(
                 "PackageMismatch",
-                "APK package ${archive.packageName} does not match ${context.packageName}.",
+                "APK package $archivePackageName does not match $expectedPackageName.",
             )
         }
-        val installed = runCatching { installedInfo(context) }.getOrNull()
-        val installedDigests = signingDigests(installed)
-        val archiveDigests = signingDigests(archive)
-        if (installedDigests.isNotEmpty() && archiveDigests.isNotEmpty() &&
-            installedDigests.intersect(archiveDigests).isEmpty()
-        ) {
+        if (!archiveHasCode) {
+            throw InstallFailure(
+                "InvalidApk",
+                "Downloaded APK is a code-less split package, not a full base app update.",
+            )
+        }
+        if (archiveVersionCode <= 0L) {
+            throw InstallFailure(
+                "InvalidApk",
+                "Downloaded APK has an invalid versionCode ($archiveVersionCode).",
+            )
+        }
+        if (installedVersionCode == null || installedVersionCode <= 0L) {
+            throw InstallFailure(
+                "SignatureConflict",
+                "Installed app package metadata is unavailable; refusing unverified APK installation.",
+            )
+        }
+        if (archiveVersionCode < installedVersionCode) {
+            throw InstallFailure(
+                "VersionDowngrade",
+                "APK versionCode $archiveVersionCode is older than installed build $installedVersionCode.",
+            )
+        }
+        val normalizedInstalled = normalizeSha256Digests(installedCertDigests)
+        if (normalizedInstalled.isEmpty()) {
+            throw InstallFailure(
+                "SignatureConflict",
+                "Installed app signing certificate is unavailable; refusing unverified APK installation.",
+            )
+        }
+        val normalizedArchive = normalizeSha256Digests(archiveCertDigests)
+        if (normalizedArchive.isEmpty()) {
+            throw InstallFailure(
+                "SignatureConflict",
+                "Downloaded APK has no verifiable signing certificate.",
+            )
+        }
+        val certMatched = if (requireAllSignersMatch) {
+            normalizedInstalled == normalizedArchive
+        } else {
+            normalizedInstalled.intersect(normalizedArchive).isNotEmpty()
+        }
+        if (!certMatched) {
             throw InstallFailure(
                 "SignatureConflict",
                 "This release is signed with a different certificate than the installed build.",
             )
+        }
+    }
+
+    private fun normalizeSha256Digests(digests: Set<String>): Set<String> =
+        digests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { VoicePackCatalog.isHexSha256(it) }
+            .toSet()
+
+    @Suppress("DEPRECATION")
+    internal fun packageVersionCode(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+
+    internal fun hasMultipleSigners(info: PackageInfo?): Boolean {
+        if (info == null) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.hasMultipleSigners() == true
+        } else {
+            @Suppress("DEPRECATION")
+            (info.signatures?.size ?: 0) > 1
         }
     }
 

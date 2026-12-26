@@ -32,7 +32,7 @@ type worktreeCleanVerdict struct {
 // untrusted/out-of-state .git pointer, dirty tracked/untracked file, stashed
 // work, unpushed commit, or detached unique commit.
 func verifyCleanGitWorktree(ctx context.Context, wtPath string, stateRootPath string) worktreeCleanVerdict {
-	cleaned := filepath.Clean(strings.TrimSpace(wtPath))
+	cleaned := filepath.Clean(wtPath)
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return worktreeCleanVerdict{Clean: false, Reason: "invalid_path"}
 	}
@@ -59,12 +59,24 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string, stateRootPath st
 	}
 
 	// 2. Working tree and index MUST be completely clean (zero staged, unstaged, or untracked files).
-	statusOut, err := runBoundedGit(ctx, cleaned, "status", "--porcelain=v1", "--untracked-files=all")
+	statusOut, err := runBoundedGit(ctx, cleaned, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
 	if err != nil {
 		return worktreeCleanVerdict{Clean: false, Reason: "git_status_failed"}
 	}
 	if strings.TrimSpace(statusOut) != "" {
 		return worktreeCleanVerdict{Clean: false, Reason: "dirty_working_tree"}
+	}
+
+	// Removing a standalone clone also removes its other branches, tags
+	// and the metadata of any linked worktrees it owns.
+	if dotGitInfo.IsDir() {
+		if _, err := os.Lstat(filepath.Join(dotGitPath, "worktrees")); !errors.Is(err, os.ErrNotExist) {
+			return worktreeCleanVerdict{Reason: "linked_worktrees"}
+		}
+		local, err := runBoundedGit(ctx, cleaned, "rev-list", "--max-count=1", "--branches", "--tags", "--not", "--remotes")
+		if err != nil || strings.TrimSpace(local) != "" {
+			return worktreeCleanVerdict{Reason: "unpublished_refs"}
+		}
 	}
 
 	// 3. Stashes count as unsaved local work and must block cleanup.

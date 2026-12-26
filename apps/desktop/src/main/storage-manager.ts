@@ -740,7 +740,7 @@ export class StorageManagerBridge {
       return {
         ...this.#cachedSummary,
         cached: true,
-        ...(historyReclaim ? { historyReclaim } : {}),
+        historyReclaim,
       };
     }
 
@@ -823,8 +823,10 @@ export class StorageManagerBridge {
         this.#cachedSummary ?? (await this.getSummary({ forceRefresh: false }));
       const nextSummary: DesktopStorageSummary = {
         ...baseSummary,
-        ...(historyReclaim ? { historyReclaim } : {}),
+        historyReclaim,
       };
+      if (baseSummary === this.#cachedSummary)
+        this.#cachedSummary = nextSummary;
       return {
         beforeBytes: nextSummary.totalLingerBytes,
         afterBytes: nextSummary.totalLingerBytes,

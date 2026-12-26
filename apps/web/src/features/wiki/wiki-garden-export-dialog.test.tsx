@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import {
@@ -157,7 +158,7 @@ describe("WikiGardenExportDialog", () => {
     ).toBeTruthy();
     expect(screen.getByText(/Critical · OpenAI API key/)).toBeTruthy();
     const editLink = screen.getByRole("link", {
-      name: "Open Wiki page to edit",
+      name: /^Edit page with finding:/,
     });
     expect(editLink.getAttribute("href")).toBe(
       "/t/tenant_1/documents/document_wiki_1",
@@ -599,7 +600,7 @@ describe("WikiGardenExportDialog", () => {
     );
     await screen.findByText("Export blocked: potential secrets detected");
     const editLink = screen.getByRole("link", {
-      name: "Open Wiki page to edit",
+      name: /^Edit page with finding:/,
     });
     expect(editLink.getAttribute("href")).toBe(
       "/t/tenant_1/documents/doc_topic_1",
@@ -615,11 +616,15 @@ describe("WikiGardenExportDialog", () => {
     expect(screen.getByText(/\/s\/garden\/garden_share_B+/)).toBeTruthy();
 
     // 3. Revoke requires explicit 2-step confirmation before firing DELETE.
-    const revokeBtn = await screen.findByRole("button", { name: "Revoke" });
+    const revokeBtn = await screen.findByRole("button", {
+      name: /^Revoke snapshot:/,
+    });
     fireEvent.click(revokeBtn);
     expect(deleteCalls).toBe(0);
     await screen.findByText("Revoking permanently invalidates this link.");
-    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const cancelBtn = screen.getByRole("button", {
+      name: /^Cancel revoking snapshot:/,
+    });
     fireEvent.click(cancelBtn);
     expect(deleteCalls).toBe(0);
     expect(
@@ -627,8 +632,10 @@ describe("WikiGardenExportDialog", () => {
     ).toBeNull();
 
     // Re-open confirmation and click Confirm revoke -> fires DELETE once.
-    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
-    fireEvent.click(screen.getByRole("button", { name: "Confirm revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke snapshot:/ }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Confirm revoke snapshot:/ }),
+    );
     await screen.findByText("Revoked");
     expect(deleteCalls).toBe(1);
   });
@@ -693,7 +700,7 @@ describe("WikiGardenExportDialog", () => {
         "Controlled by document publish: true. Remove it from the page to unpublish.",
       ),
     ).toBeTruthy();
-    const editLink = screen.getByRole("link", { name: "Edit page" });
+    const editLink = screen.getByRole("link", { name: /^Edit wiki page:/ });
     expect(editLink.getAttribute("href")).toBe(
       "/t/tenant_1/documents/doc_fm_1",
     );
@@ -764,7 +771,7 @@ describe("WikiGardenExportDialog", () => {
     );
 
     const editLink = await screen.findByRole("link", {
-      name: "Open Wiki page to edit",
+      name: /^Edit page with finding:/,
     });
     fireEvent.click(editLink);
     await screen.findByText("Editing Wiki Document Target");
@@ -1063,12 +1070,18 @@ describe("WikiGardenExportDialog", () => {
         created_at: "2026-12-15T08:00:00Z",
       });
 
+      const revokePrefix =
+        uxA11yW2Zh.uxA11yW2.revokeGardenSnapshotTarget.split("{title}")[0]!;
+      const confirmPrefix =
+        uxA11yW2Zh.uxA11yW2.confirmRevokeGardenSnapshotTarget.split(
+          "{title}",
+        )[0]!;
       const revokeTrigger = screen.getByRole("button", {
-        name: zhCN.wikiLiving.gardenSnapshotRevokeAction,
+        name: (label) => label.startsWith(revokePrefix),
       });
       fireEvent.click(revokeTrigger);
       const confirmRevoke = screen.getByRole("button", {
-        name: zhCN.wikiLiving.gardenSnapshotRevokeConfirmAction,
+        name: (label) => label.startsWith(confirmPrefix),
       });
       fireEvent.click(confirmRevoke);
       fireEvent.click(confirmRevoke);

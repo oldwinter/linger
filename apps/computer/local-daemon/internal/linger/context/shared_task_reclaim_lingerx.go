@@ -158,6 +158,11 @@ func (s *ViewStore) UnlinkAndPruneSharedTaskLinksForTarget(ctx context.Context, 
 	defer func() { _ = delStmt.Close() }()
 
 	for _, row := range matched {
+		// A resume or restore may have recreated the task since the move.
+		if _, err := os.Lstat(cleanedTarget); !errors.Is(err, os.ErrNotExist) {
+			report.SkippedUnsafe++
+			continue
+		}
 		if s.isExecutionKeyActive(row.executionContextKey) {
 			report.SkippedActive++
 			continue

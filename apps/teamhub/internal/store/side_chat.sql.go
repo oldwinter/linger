@@ -398,6 +398,11 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
+       CASE
+         WHEN sc_creator.kind = 'agent' THEN 'agent_spawned'
+         WHEN sc_creator.kind = 'human' THEN 'user_initiated'
+         ELSE 'unknown'
+       END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -455,6 +460,9 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        coalesce(latest.author_kind, '')::text AS latest_message_author_kind,
        coalesce(latest.author_display_name, '')::text AS latest_message_author_display_name
 FROM rooms sc
+LEFT JOIN actors sc_creator
+  ON sc_creator.id = sc.created_by_actor_id
+ AND sc_creator.tenant_id = sc.tenant_id
 JOIN rooms parent
   ON parent.id = sc.side_chat_of_room_id
  AND parent.tenant_id = sc.tenant_id
@@ -514,6 +522,7 @@ type GetSideChatSummaryForAccountRow struct {
 	BoundWorkItemID                string             `json:"bound_work_item_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
 	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
+	SubsessionOrigin               string             `json:"subsession_origin"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -544,6 +553,7 @@ func (q *Queries) GetSideChatSummaryForAccount(ctx context.Context, arg GetSideC
 		&i.BoundWorkItemID,
 		&i.QuickAskEphemeral,
 		&i.ReasoningEffortOverride,
+		&i.SubsessionOrigin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
@@ -940,6 +950,11 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
+       CASE
+         WHEN sc_creator.kind = 'agent' THEN 'agent_spawned'
+         WHEN sc_creator.kind = 'human' THEN 'user_initiated'
+         ELSE 'unknown'
+       END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -997,6 +1012,9 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        coalesce(latest.author_kind, '')::text AS latest_message_author_kind,
        coalesce(latest.author_display_name, '')::text AS latest_message_author_display_name
 FROM rooms sc
+LEFT JOIN actors sc_creator
+  ON sc_creator.id = sc.created_by_actor_id
+ AND sc_creator.tenant_id = sc.tenant_id
 JOIN rooms parent
   ON parent.id = sc.side_chat_of_room_id
  AND parent.tenant_id = sc.tenant_id
@@ -1070,6 +1088,7 @@ type ListSideChatsForDirectRoomRow struct {
 	BoundWorkItemID                string             `json:"bound_work_item_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
 	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
+	SubsessionOrigin               string             `json:"subsession_origin"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -1112,6 +1131,7 @@ func (q *Queries) ListSideChatsForDirectRoom(ctx context.Context, arg ListSideCh
 			&i.BoundWorkItemID,
 			&i.QuickAskEphemeral,
 			&i.ReasoningEffortOverride,
+			&i.SubsessionOrigin,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
@@ -1151,6 +1171,11 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
+       CASE
+         WHEN sc_creator.kind = 'agent' THEN 'agent_spawned'
+         WHEN sc_creator.kind = 'human' THEN 'user_initiated'
+         ELSE 'unknown'
+       END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
          EXISTS (
@@ -1205,6 +1230,9 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        coalesce(latest.author_kind, '')::text AS latest_message_author_kind,
        coalesce(latest.author_display_name, '')::text AS latest_message_author_display_name
 FROM rooms sc
+LEFT JOIN actors sc_creator
+  ON sc_creator.id = sc.created_by_actor_id
+ AND sc_creator.tenant_id = sc.tenant_id
 JOIN rooms parent
   ON parent.id = sc.side_chat_of_room_id
  AND parent.tenant_id = sc.tenant_id
@@ -1273,6 +1301,7 @@ type ListSideChatsForTenantAccountRow struct {
 	BoundWorkItemID                string             `json:"bound_work_item_id"`
 	QuickAskEphemeral              bool               `json:"quick_ask_ephemeral"`
 	ReasoningEffortOverride        string             `json:"reasoning_effort_override"`
+	SubsessionOrigin               string             `json:"subsession_origin"`
 	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                      pgtype.Timestamptz `json:"updated_at"`
 	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
@@ -1314,6 +1343,7 @@ func (q *Queries) ListSideChatsForTenantAccount(ctx context.Context, arg ListSid
 			&i.BoundWorkItemID,
 			&i.QuickAskEphemeral,
 			&i.ReasoningEffortOverride,
+			&i.SubsessionOrigin,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,

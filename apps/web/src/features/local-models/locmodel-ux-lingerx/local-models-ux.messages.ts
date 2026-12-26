@@ -153,15 +153,16 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   storageModelsBusyWarning:
     "A model is running or downloading. Stop it first, then move the folder.",
   storageModelsCancelMove: "Cancel move",
+  storageModelsCancelled: "Move cancelled.",
   storageModelsCurrent: "Current folder",
   storageModelsDesktopOnly:
     "Folder picking runs in the LingerX Desktop app on this computer.",
   storageModelsDescription:
-    "Models you download live in one folder. Move it to another drive to free up this one — if anything goes wrong, your models stay where they are.",
-  storageModelsDoneToast:
-    "Models folder moved. Everything is in the new location.",
-  storageModelsFailedToast:
-    "The move did not finish. Your models are still in the old folder.",
+    "Models you download live in one folder. Move it to another drive to free up space on this one.",
+  storageModelsDismissNotice: "Dismiss notice",
+  storageModelsDoneToast: "Models folder moved.",
+  storageModelsEarlier: "Earlier move · separate from the current status",
+  storageModelsFailedToast: "The move did not finish.",
   storageModelsInsufficientSpace:
     "Not enough free space on that drive for your models.",
   storageModelsInvalidTarget:
@@ -179,6 +180,10 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   storageModelsProgress: "Moving models… {percent}%",
   storageModelsRemoteHint:
     "Move models folder is available on that computer in the LingerX Desktop app.",
+  storageModelsReview:
+    "Save any recovery location now. Reloading shows only the latest move.",
+  storageModelsReviewSimple:
+    "Switch to Engineering Mode on this computer and open the detailed view to check for retained files if you have access. Reloading shows only the latest move.",
   storageModelsShortcut: "Move models to another drive",
   storageModelsSizeFree: "{size} of models · {free} free on that drive",
   storageModelsStartMove: "Start move",

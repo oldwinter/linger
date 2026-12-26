@@ -59,7 +59,7 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeatureDefinition[] = [
     id: "live-studio",
     stage: "preview",
     defaultEnabled: false,
-    allowInSimpleMode: false,
+    allowInSimpleMode: true,
     platforms: ["web", "desktop"],
     routeSuffix: "/studio",
     navItemId: "studio",

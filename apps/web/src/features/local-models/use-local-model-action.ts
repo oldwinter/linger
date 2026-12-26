@@ -18,6 +18,7 @@ import {
   type ModelEntry,
   type ModelStatus,
 } from "./local-models-rules";
+import { refreshLocalModelsStaticMetrics } from "./local-models-static-metrics-queries";
 import type { useLocalModelHandoff } from "./use-local-model-handoff";
 
 export interface AcceptedLocalModelAction {
@@ -137,7 +138,16 @@ export function useLocalModelAction({
         const revision =
           queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
         await queryClient.invalidateQueries({ queryKey });
-        if (!error) handoff.confirm(input, revision);
+        if (!error) {
+          handoff.confirm(input, revision);
+          if (input.action === "load" || input.action === "unload") {
+            void refreshLocalModelsStaticMetrics(
+              queryClient,
+              tenantId,
+              computerId,
+            );
+          }
+        }
       } finally {
         pendingActionsRef.current.delete(`${input.modelId}:${input.action}`);
       }

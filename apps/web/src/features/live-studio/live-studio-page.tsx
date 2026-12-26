@@ -4,12 +4,14 @@ import {
   Film02Icon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { Link, useLocation, useParams } from "react-router";
 
+import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
 
 import "@/app/live-studio.css";
@@ -33,7 +35,54 @@ import { useStudioWhip } from "./studio-whip-nudge";
  * Lazy-loaded Live Studio page hosting the seven-state micro-office radar,
  * in-place approval drawer, and 10-second overnight timelapse exporter.
  */
+const Tower = lazy(
+  () => import("@/features/agent-tower-lingerx/agent-tower-view"),
+);
+const OpsCanvas = lazy(
+  () => import("@/features/agent-ops-canvas-lingerx/ops-canvas-view"),
+);
+
 export function LiveStudioPage() {
+  const location = useLocation();
+  const { resolved } = useTheme();
+  const t = useT();
+  if (location.hash === "#canvas") {
+    return (
+      <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-app-canvas text-app-ink">
+        <Suspense fallback={<Link to={location.pathname}>2D</Link>}>
+          <OpsCanvas StudioApprovalDrawer={StudioApprovalDrawer} />
+        </Suspense>
+      </main>
+    );
+  }
+  if (location.hash === "#tower") {
+    return (
+      <main
+        className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+        style={{
+          background: resolved === "dark" ? "#182441" : "#bad8ea",
+        }}
+      >
+        <Suspense
+          fallback={
+            <Link
+              aria-label={"2D · " + t(m.pageTitle)}
+              className="absolute left-4 top-4 rounded-full bg-app-surface px-3 py-2 text-app-ink"
+              to={location.pathname}
+            >
+              2D
+            </Link>
+          }
+        >
+          <Tower StudioApprovalDrawer={StudioApprovalDrawer} />
+        </Suspense>
+      </main>
+    );
+  }
+  return <StudioCards />;
+}
+
+function StudioCards() {
   const t = useT();
   const { tenantId = "" } = useParams();
   const visible = useDocumentVisibility();
@@ -118,6 +167,20 @@ export function LiveStudioPage() {
             <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
           </div>
 
+          <Link
+            aria-label={t(cm.canvasEntryAria)}
+            className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
+            to="#canvas"
+          >
+            {t(cm.canvasViewTab)}
+          </Link>
+          <Link
+            className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
+            aria-label={"3D · " + t(m.pageTitle)}
+            to="#tower"
+          >
+            3D
+          </Link>
           <Button
             data-voice-risk="confirm"
             loading={snapshotQuery.isFetching}

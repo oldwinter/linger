@@ -911,7 +911,7 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		if tag.RowsAffected() == 0 {
 			return decisionOutcome{}, ErrConflict
 		}
-		return decisionOutcome{}, nil
+		return decisionOutcome{status: status}, nil
 	case authority.Kind == DecisionKindWebSiteAuth && answer.Decision == "approve":
 		clearExpiry = true
 		var stored webSiteAuthView
@@ -934,21 +934,23 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 	switch {
 	case status == "authorizing":
 		// The OAuth the Human started settles the card, or it expires.
-		return decisionOutcome{}, jobs.InsertTx(ctx, tx, DecisionExpireArgs{DecisionID: d.id}, &river.InsertOpts{ScheduledAt: expiresAt.Time})
+		return decisionOutcome{status: status}, jobs.InsertTx(ctx, tx, DecisionExpireArgs{DecisionID: d.id}, &river.InsertOpts{ScheduledAt: expiresAt.Time})
 	case authority.Kind == DecisionKindRoomCreation:
-		return d.roomCreationOutcome(ctx, tx, queries, answer)
+		out, err := d.roomCreationOutcome(ctx, tx, queries, answer)
+		out.status = status
+		return out, err
 	case authority.Kind == DecisionKindProfileSetupApps || authority.Kind == DecisionKindProfileSetupWebSearch || authority.Kind == DecisionKindProfileSetupSources:
 		// An AnotherMe setup card answers with visible Messages, never a handoff.
 		messages, err := d.service.profileSetupOutcome(ctx, tx, queries, authority, answer, d.accountID, d.id)
-		return decisionOutcome{messages: messages}, err
+		return decisionOutcome{status: status, messages: messages}, err
 	case isNonBlockingSearchKeyTip(authority.Kind, authority.View):
 		// Non-blocking search_key tip cards update card state only and never
 		// wake or notify any Agent.
-		return decisionOutcome{}, nil
+		return decisionOutcome{status: status}, nil
 	case decisionRuns(authority.Kind) || authority.AlterEgoTaskID != "" || runtime.Herdr != nil || runtime.HerdrCore != nil:
 		// The run job runs the approved request, hands the answer off to a
 		// delegated Task's AlterEgo, or delivers a herdr / herdr-core answer.
-		return decisionOutcome{}, jobs.InsertTx(ctx, tx, jobs.DecisionRunArgs{DecisionID: d.id}, nil)
+		return decisionOutcome{status: status}, jobs.InsertTx(ctx, tx, jobs.DecisionRunArgs{DecisionID: d.id}, nil)
 	}
 	text, err := decisionNoticeText(d.id, decisionRecord{Kind: authority.Kind, Status: status, View: authority.View, Answer: encoded})
 	if err != nil {
@@ -959,7 +961,7 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 	if err != nil {
 		return decisionOutcome{}, err
 	}
-	return decisionOutcome{messages: []messagecreation.Persisted{handoff}}, nil
+	return decisionOutcome{status: status, messages: []messagecreation.Persisted{handoff}}, nil
 }
 
 // RunDecision runs an approved decision once its executor allows, records the

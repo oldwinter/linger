@@ -12,12 +12,12 @@
     "errorPolicy": "无法保存自动清理设置。",
 
     "receiptTitle": "历史任务整理完成",
-    "receiptTitlePartial": "历史任务整理已完成（已自动跳过受保护项目）",
+    "receiptTitlePartial": "历史任务整理有未完成的项目",
     "receiptDismiss": "关闭",
     "receiptFreedCaches": "已释放缓存 {size}（{count} 项）",
     "receiptMovedToTrash": "已移入废纸篓 {count} 项（共 {size}）",
     "receiptMovedToQuarantine": "已移入 7 天安全回收区 {count} 项（共 {size}）",
-    "receiptSkippedProtected": "已自动保护跳过 {count} 项（含未保存改动或运行中）",
+    "receiptSkippedProtected": "为保护数据，已跳过 {count} 项",
     "receiptUnlinkedHelpers": "已同步清理 {count} 条助手文件夹快捷引用",
 
     "staleCachesTitle": "历史任务临时缓存",

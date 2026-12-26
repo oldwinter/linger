@@ -76,6 +76,9 @@ type WatchOptions struct {
 	OnSnapshot func(terminals []Terminal)
 	// OnRemoved is invoked when a terminal is removed from the watched set.
 	OnRemoved func(address string)
+	// OnTerminalUpdated is invoked with the current terminal after lifecycle or
+	// status updates. The value is a defensive clone owned by the caller.
+	OnTerminalUpdated func(terminal Terminal)
 }
 
 const (
@@ -487,6 +490,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 				address = created.Address
 			}
 			w.current[address] = cloneTerminal(created)
+			w.notifyTerminal(created)
 			return address, w.opts.EmitTerminalChanges || (created.Status != nil && (created.Status.State == StatusBlocked || created.Status.State == StatusError)), nil
 		}
 	case "status":
@@ -505,6 +509,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 				terminal.Records = maps.Clone(data.Records)
 			}
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 			return address, true, nil
 		}
 	case "turn":
@@ -520,6 +525,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 				}
 			}
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 			return address, true, nil
 		}
 	case "title":
@@ -528,6 +534,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal := w.ensureTerminal(address)
 			terminal.Title = data.Title
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 			return address, w.opts.EmitTerminalChanges, nil
 		}
 	case "labels":
@@ -536,6 +543,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal := w.ensureTerminal(address)
 			terminal.Labels = maps.Clone(data.Labels)
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 			return address, w.opts.EmitTerminalChanges, nil
 		}
 	case "foreground":
@@ -544,6 +552,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal := w.ensureTerminal(address)
 			terminal.Foreground = &fg
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 		}
 	case "size":
 		var data SizeEventData
@@ -552,6 +561,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal.Cols = data.Cols
 			terminal.Rows = data.Rows
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 		}
 	case "keep":
 		var data KeepEventData
@@ -559,6 +569,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal := w.ensureTerminal(address)
 			terminal.Keep = data.Keep
 			w.current[address] = terminal
+			w.notifyTerminal(terminal)
 			return address, w.opts.EmitTerminalChanges, nil
 		}
 	case "lost", "restarted":
@@ -577,6 +588,7 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			terminal.Status = nil
 			w.current[address] = terminal
 			w.baseline[address] = cloneTerminal(terminal)
+			w.notifyTerminal(terminal)
 			if w.opts.EmitTerminalChanges {
 				changed := buildEvent(EventTerminalChanged, terminal)
 				return address, false, &changed
@@ -624,6 +636,7 @@ func (w *watcher) reconcileAddresses(ctx context.Context, addresses []string) {
 		if err == nil {
 			authoritative = cloneTerminal(fetched)
 			w.current[address] = cloneTerminal(fetched)
+			w.notifyTerminal(authoritative)
 		} else if IsErrorKind(err, ErrKindNotFound) {
 			delete(w.current, address)
 			delete(w.baseline, address)
@@ -659,6 +672,12 @@ func (w *watcher) reconcileAddresses(ctx context.Context, addresses []string) {
 				slog.Warn("herdrcore.event_dropped", "address", changed.Address, "kind", changed.Kind, "error", err)
 			}
 		}
+	}
+}
+
+func (w *watcher) notifyTerminal(terminal Terminal) {
+	if w.opts.OnTerminalUpdated != nil && terminal.Address != "" {
+		w.opts.OnTerminalUpdated(cloneTerminal(terminal))
 	}
 }
 

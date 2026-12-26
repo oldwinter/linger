@@ -512,17 +512,18 @@ describe("nightly tracking reconciliation", () => {
   it("reviews only idle open matters on their three-month anniversary, even without Sessions", async () => {
     const old = { ...item(1), updated_at: "2026-01-31T12:00:00" };
     const uncertain = { ...old, id: item(2).id };
+    const listed = { ...old, notified_message_ids: [] };
     const { store, apply, plan } = setup([
-      { ...old, notified_message_ids: [] },
-      { ...uncertain, notified_message_ids: [] },
-      { ...old, id: item(3).id, due_at: "2026-09-01T08:00:00Z" },
+      listed,
+      { ...listed, id: uncertain.id },
+      { ...listed, id: item(3).id, due_at: "2026-09-01T08:00:00Z" },
       {
-        ...old,
+        ...listed,
         id: item(4).id,
         routines: [{ routine_id: "r1", purpose: "Wait for the quote" }],
       },
-      { ...old, id: item(5).id, status: "done" },
-      { ...old, id: item(6).id, updated_at: "2026-03-31T12:00:00" },
+      { ...listed, id: item(5).id, status: "done" },
+      { ...listed, id: item(6).id, updated_at: "2026-03-31T12:00:00" },
     ]);
     apply.mockResolvedValue({
       items: [{ ...old, status: "done" }],
@@ -547,6 +548,21 @@ describe("nightly tracking reconciliation", () => {
       close_if_idle: [{ id: old.id, expected_revision: 3 }],
     });
     expect(plan).not.toHaveBeenCalled();
+  });
+
+  it("skips idle review when a legacy list omits notified_message_ids", async () => {
+    const { store, apply } = setup([
+      { ...item(1), updated_at: "2026-01-31T12:00:00" },
+    ]);
+    const model = vi.fn().mockResolvedValue({ close: [] });
+    await updateTrackingItems(
+      { ...input, date: "2026-04-30", sessions: [] },
+      store,
+      model,
+    );
+    expect(model).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0]![1]).not.toHaveProperty("close_if_idle");
   });
 
   it("requests a plan for a rescheduled open item", async () => {

@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
 import {
   ACCOUNT_PREFERENCE_KEY_PREFIXES,
   notifyPreferenceChange,
-  removePreferenceKeys,
-  storedPreferenceKeys,
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
+import { createPreferenceStorage } from "@/lib/preference-storage";
 
 const PREFERENCE_PREFIX =
   ACCOUNT_PREFERENCE_KEY_PREFIXES.sidebarStreamPreferences;
@@ -111,8 +110,9 @@ function storageKey(
   return scope ? `${PREFERENCE_PREFIX}${scope}` : null;
 }
 
-function readStoredPreferencesOrThrow(key: string): SidebarStreamPreferences {
-  const raw = window.localStorage.getItem(key);
+const storage = createPreferenceStorage(() => window.localStorage);
+
+function parsePreferences(raw: string | null): SidebarStreamPreferences {
   if (raw === null) return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
   try {
     return normalizeSidebarStreamPreferences(JSON.parse(raw));
@@ -126,12 +126,7 @@ export function readSidebarStreamPreferences(
   tenantId: string | undefined,
 ): SidebarStreamPreferences {
   const key = storageKey(accountId, tenantId);
-  if (!key) return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-  try {
-    return readStoredPreferencesOrThrow(key);
-  } catch {
-    return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-  }
+  return parsePreferences(key ? storage.read(key) : null);
 }
 
 export function writeSidebarStreamPreferences(
@@ -142,25 +137,22 @@ export function writeSidebarStreamPreferences(
   const key = storageKey(accountId, tenantId);
   if (!key) return false;
   const normalized = normalizeSidebarStreamPreferences(preferences);
-  try {
-    if (isDefaultSidebarStreamPreferences(normalized)) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(normalized));
-    }
-  } catch {
-    return false;
-  }
+  const persisted = storage.write(
+    key,
+    isDefaultSidebarStreamPreferences(normalized)
+      ? null
+      : JSON.stringify(normalized),
+  );
   notifyPreferenceChange(SIDEBAR_STREAM_CHANGED);
-  return true;
+  return persisted;
 }
 
 export function hasSidebarStreamPreferences(): boolean {
-  return storedPreferenceKeys([PREFERENCE_PREFIX]).length > 0;
+  return storage.hasAny(PREFERENCE_PREFIX);
 }
 
 export function clearSidebarStreamPreferences(): void {
-  removePreferenceKeys([PREFERENCE_PREFIX]);
+  storage.clear(PREFERENCE_PREFIX);
   notifyPreferenceChange(SIDEBAR_STREAM_CHANGED);
 }
 
@@ -190,89 +182,35 @@ export function useSidebarStreamPreferences(
   accountId: string | undefined,
   tenantId: string | undefined,
 ) {
-  const scope = preferenceScopeKey(accountId, tenantId) ?? "";
-  const [state, setState] = useState<{
-    readonly scope: string;
-    readonly value: SidebarStreamPreferences;
-  }>(() => ({
-    scope,
-    value: readSidebarStreamPreferences(accountId, tenantId),
-  }));
-  const currentValue =
-    state.scope === scope
-      ? state.value
-      : readSidebarStreamPreferences(accountId, tenantId);
-  const latestRef = useRef<{
-    readonly scope: string;
-    readonly value: SidebarStreamPreferences;
-  }>({
-    scope,
-    value: currentValue,
-  });
-  const storageWritableRef = useRef(true);
-
-  useEffect(() => {
-    const key = storageKey(accountId, tenantId);
-    const refresh = () => {
-      if (!key) {
-        const next =
-          latestRef.current.scope === scope
-            ? latestRef.current.value
-            : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-        latestRef.current = { scope, value: next };
-        setState({ scope, value: next });
-        return;
-      }
-      try {
-        const next = readStoredPreferencesOrThrow(key);
-        storageWritableRef.current = true;
-        latestRef.current = { scope, value: next };
-        setState({ scope, value: next });
-      } catch {
-        storageWritableRef.current = false;
-        const fallback =
-          latestRef.current.scope === scope
-            ? latestRef.current.value
-            : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-        latestRef.current = { scope, value: fallback };
-        setState({ scope, value: fallback });
-      }
-    };
-    storageWritableRef.current = true;
-    refresh();
-    return subscribeSidebarStreamPreferences(refresh);
-  }, [accountId, scope, tenantId]);
+  const key = storageKey(accountId, tenantId);
+  const raw = useSyncExternalStore(
+    subscribeSidebarStreamPreferences,
+    () => (key ? storage.read(key) : null),
+    () => null,
+  );
+  const saved = useMemo(() => parsePreferences(raw), [raw]);
+  const [unscoped, setUnscoped] = useState(DEFAULT_SIDEBAR_STREAM_PREFERENCES);
+  if (key && unscoped !== DEFAULT_SIDEBAR_STREAM_PREFERENCES) {
+    setUnscoped(DEFAULT_SIDEBAR_STREAM_PREFERENCES);
+  }
 
   const updatePreferences = useCallback(
     (
       updater: (current: SidebarStreamPreferences) => SidebarStreamPreferences,
     ) => {
-      const key = storageKey(accountId, tenantId);
-      const inMemoryBase =
-        latestRef.current.scope === scope
-          ? latestRef.current.value
-          : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-      let base = inMemoryBase;
-      if (key && storageWritableRef.current) {
-        try {
-          base = readStoredPreferencesOrThrow(key);
-        } catch {
-          storageWritableRef.current = false;
-          base = inMemoryBase;
-        }
-      }
-      const next = normalizeSidebarStreamPreferences(updater(base));
-      latestRef.current = { scope, value: next };
-      setState({ scope, value: next });
-      if (key) {
-        storageWritableRef.current = writeSidebarStreamPreferences(
-          accountId,
-          tenantId,
-          next,
+      if (!key) {
+        setUnscoped((current) =>
+          normalizeSidebarStreamPreferences(updater(current)),
         );
+        return;
       }
+      writeSidebarStreamPreferences(
+        accountId,
+        tenantId,
+        updater(readSidebarStreamPreferences(accountId, tenantId)),
+      );
     },
-    [accountId, scope, tenantId],
+    [accountId, key, tenantId],
   );
 
   const setViewMode = useCallback(
@@ -300,7 +238,7 @@ export function useSidebarStreamPreferences(
   }, [updatePreferences]);
 
   return {
-    preferences: currentValue,
+    preferences: key ? saved : unscoped,
     resetHiddenSections,
     setViewMode,
     toggleSectionVisibility,

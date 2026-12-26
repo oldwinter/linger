@@ -1,5 +1,3 @@
-import { errorMessage } from "@linger/service-kit";
-
 import type { ModelCallKind, RunKind } from "../model-tasks.js";
 import type {
   LocalRuntimeType,
@@ -7,6 +5,11 @@ import type {
   WorkloadReasoningEffort,
 } from "../runtime-model-call-teamhub.js";
 import { redactSensitiveText } from "../sensitive-text.js";
+import {
+  readBoundedStreamBytes,
+  redactHostPathsAndStacks,
+  sanitizeHardenedErrorMessage,
+} from "./hardening-lingerx.js";
 
 /**
  * Default background workloads redirected onto a cheaper or local Runtime
@@ -243,7 +246,7 @@ export function hasAsciiControlChars(value: string): boolean {
 
 /** Sanitizes an identifier before emitting it into structured logs. */
 export function sanitizeLogIdentifier(value: string, maxLength = 128): string {
-  const redacted = redactSensitiveText(value);
+  const redacted = redactHostPathsAndStacks(redactSensitiveText(value));
   let out = "";
   for (let i = 0; i < redacted.length && out.length < maxLength; i += 1) {
     const code = redacted.charCodeAt(i);
@@ -254,11 +257,11 @@ export function sanitizeLogIdentifier(value: string, maxLength = 128): string {
 
 /** Sanitizes an error message for HTTP responses (redacted, bounded, no control chars). */
 export function sanitizeRouterErrorMessage(error: unknown): string {
-  const cleaned = sanitizeLogIdentifier(
-    errorMessage(error),
+  return sanitizeHardenedErrorMessage(
+    error,
     MAX_ROUTER_ERROR_LENGTH,
+    "Hybrid router request failed",
   );
-  return cleaned || "Hybrid router request failed";
 }
 
 export class HybridRouterPayloadTooLargeError extends Error {
@@ -279,31 +282,15 @@ export async function readBoundedRouterJson(
   if (declared !== null) {
     const parsedLen = Number(declared);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await request.body?.cancel().catch(() => undefined);
       throw new HybridRouterPayloadTooLargeError(maxBytes);
     }
   }
   if (!request.body) {
     throw new SyntaxError("Empty JSON request body");
   }
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new HybridRouterPayloadTooLargeError(maxBytes);
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
-  return JSON.parse(rawText) as unknown;
+  const rawBuffer = await readBoundedStreamBytes(request.body, maxBytes, {
+    onLimitExceeded: (limit) => new HybridRouterPayloadTooLargeError(limit),
+  });
+  return JSON.parse(rawBuffer.toString("utf8")) as unknown;
 }

@@ -163,6 +163,30 @@ describe("useRoomDocumentSession lifecycle", () => {
     );
   });
 
+  it("records a retried direct open in Recent but keeps renewal retries in the background", async () => {
+    const { client, openDocument } = writableClient();
+    openDocument.mockReturnValueOnce(
+      teamHubErrorResponse(503, "UNAVAILABLE", "unavailable"),
+    );
+    const { result } = renderSessionHook(client);
+    await waitFor(() => expect(result.current.canRetryLoad).toBe(true));
+    act(() => result.current.retryLoad());
+    await waitFor(() => expect(result.current.session).not.toBeNull());
+
+    openDocument.mockReturnValueOnce(
+      teamHubErrorResponse(503, "UNAVAILABLE", "unavailable"),
+    );
+    act(() => result.current.resyncSession());
+    await waitFor(() => expect(result.current.canRetryLoad).toBe(true));
+    act(() => result.current.retryLoad());
+    await waitFor(() => expect(fakes.open).toHaveBeenCalledTimes(2));
+    expect(
+      openDocument.mock.calls.map(([request]) =>
+        request.query.get("background"),
+      ),
+    ).toEqual([null, null, "true", "true"]);
+  });
+
   it("opens a read-only native session without requesting write authority", async () => {
     const createReadCredential = vi.fn(() => ({
       collaboration_credential: "read-credential",

@@ -26,3 +26,19 @@ export function settledCardNotice(
   if (runningStatuses.has(card.status) && !finishedApproval) return null;
   return { card, viewerId };
 }
+
+/** An unanswered question becomes a system notice on confirmed timeout.
+ * Other expiries keep the receipt or approval view, including explicit
+ * withdrawals and stops that must not be presented as unanswered. */
+export function timelineCardNotice(
+  card: TeamHubMessageCard,
+  viewerId: string | undefined,
+): CardNotice | null {
+  if (
+    card.status === "expired" &&
+    (card.kind !== "question" || card.outcome_code)
+  ) {
+    return null;
+  }
+  return settledCardNotice(card, viewerId);
+}

@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -791,6 +792,138 @@ object VoicePackCatalog {
         val b = bHex.trim().lowercase(Locale.ROOT)
         if (!isHexSha256(a) || !isHexSha256(b)) return false
         return MessageDigest.isEqual(a.toByteArray(Charsets.US_ASCII), b.toByteArray(Charsets.US_ASCII))
+    }
+
+    /**
+     * Validates host app versionCode and signing certificate digests read from `PackageManager`
+     * so an `installedInfo` lookup failure fails closed before manifest resolution or split install.
+     */
+    fun requireInstalledHostIdentity(
+        installedVersionCode: Long?,
+        installedCertDigests: Set<String>,
+    ): InstalledHostIdentity {
+        if (installedVersionCode == null || installedVersionCode <= 0L) {
+            throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Failed to read installed host package info; refusing unverified Voice Pack.",
+            )
+        }
+        val normalized = installedCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { isHexSha256(it) }
+            .toSet()
+        if (normalized.isEmpty()) {
+            throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Installed app signing certificate is unavailable; refusing unverified Voice Pack.",
+            )
+        }
+        return InstalledHostIdentity(
+            versionCode = installedVersionCode,
+            signingCertDigests = normalized,
+        )
+    }
+
+    /**
+     * Pure JVM-testable verifier for a downloaded Voice Pack Split APK's package name,
+     * versionCode, and signing certificates against the installed host app.
+     * Fails closed when either host or archive signing certificates are unavailable.
+     */
+    fun verifySplitArchiveIdentity(
+        archivePackageName: String?,
+        archiveVersionCode: Long,
+        archiveCertDigests: Set<String>,
+        expectedPackageName: String,
+        expectedVersionCode: Long,
+        installedCertDigests: Set<String>,
+        requireAllSignersMatch: Boolean = false,
+    ) {
+        if (archivePackageName.isNullOrBlank()) {
+            throw VoicePackException(
+                VoicePackErrorCode.INVALID_APK,
+                "Downloaded file is not a valid Android Split APK.",
+            )
+        }
+        if (archivePackageName != expectedPackageName) {
+            throw VoicePackException(
+                VoicePackErrorCode.PACKAGE_MISMATCH,
+                "Split APK package $archivePackageName does not match $expectedPackageName.",
+            )
+        }
+        if (archiveVersionCode != expectedVersionCode) {
+            throw VoicePackException(
+                VoicePackErrorCode.VERSION_MISMATCH,
+                "Split APK versionCode $archiveVersionCode does not match installed build $expectedVersionCode.",
+            )
+        }
+        val normalizedInstalled = installedCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { isHexSha256(it) }
+            .toSet()
+        if (normalizedInstalled.isEmpty()) {
+            throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Installed app signing certificate is unavailable; refusing unverified Voice Pack.",
+            )
+        }
+        val normalizedArchive = archiveCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { isHexSha256(it) }
+            .toSet()
+        if (normalizedArchive.isEmpty()) {
+            throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Voice pack Split APK has no verifiable signing certificate.",
+            )
+        }
+        val certMatched = if (requireAllSignersMatch) {
+            normalizedInstalled == normalizedArchive
+        } else {
+            normalizedInstalled.intersect(normalizedArchive).isNotEmpty()
+        }
+        if (!certMatched) {
+            throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Voice pack APK is signed with a different certificate than the installed app.",
+            )
+        }
+    }
+
+    /**
+     * Re-computes SHA-256 over a staged Split APK file before committing it via `PackageInstaller`
+     * to prevent TOCTOU tampering while waiting for unknown-sources permission.
+     */
+    fun verifyStagedApkDigest(apkFile: File, expectedSha256: String) {
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            throw VoicePackException(
+                VoicePackErrorCode.CHECKSUM_MISMATCH,
+                "Staged voice pack APK is missing or empty prior to install.",
+            )
+        }
+        val actualSha = try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(apkFile).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+        } catch (err: Throwable) {
+            throw VoicePackException(
+                VoicePackErrorCode.CHECKSUM_MISMATCH,
+                "Failed to hash staged voice pack APK prior to install.",
+                err,
+            )
+        }
+        if (!digestsEqual(actualSha, expectedSha256)) {
+            throw VoicePackException(
+                VoicePackErrorCode.CHECKSUM_MISMATCH,
+                "Staged voice pack SHA-256 verification failed prior to install.",
+            )
+        }
     }
 }
 

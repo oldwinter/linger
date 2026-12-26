@@ -93,7 +93,10 @@ import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
 import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
 import { matchStaticMetricsForModel } from "./local-model-performance";
-import { localModelsStaticMetricsQueryOptions } from "./local-models-static-metrics-queries";
+import {
+  localModelsStaticMetricsQueryOptions,
+  refreshLocalModelsStaticMetrics,
+} from "./local-models-static-metrics-queries";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
@@ -518,6 +521,11 @@ function ComputerModels({
   // Only the owner switches sources, and only their own Computers carry a
   // display name here.
   const hasOwnedSource = displayName !== undefined;
+  const moveViewer = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: false,
+    select: (identity) => identity.account.id,
+  });
   const source = useQuery({
     ...modelSourceQueryOptions(client, tenantId, computerId),
     enabled: hasOwnedSource,
@@ -797,6 +805,9 @@ function ComputerModels({
       });
     },
     onSuccess: (_data, options) => {
+      if (!options?.automatic) {
+        void refreshLocalModelsStaticMetrics(queryClient, tenantId, computerId);
+      }
       if (options?.reconnected && hasOwnedSource) {
         void queryClient.invalidateQueries({
           queryKey: modelSourceQueryKey(tenantId, computerId),
@@ -1021,6 +1032,23 @@ function ComputerModels({
                   <ModelSourceTabs
                     active={status.mode}
                     computerId={computerId}
+                    moveDetailsScope={{
+                      id: JSON.stringify([
+                        tenantId,
+                        moveViewer.data,
+                        status.mode,
+                        shownTab,
+                      ]),
+                      allowed: Boolean(
+                        moveViewer.isSuccess &&
+                        moveViewer.data &&
+                        hasOwnedSource &&
+                        view?.viewer_is_owner &&
+                        !offline &&
+                        !query.isError &&
+                        !source.isError,
+                      ),
+                    }}
                     isLocalDesktop={isLocalDesktop}
                     activeSummary={
                       resolvedSubscription?.activeRuntimeReady
@@ -1517,7 +1545,8 @@ function Library({
     setFitsOnly(readPersistedFitsOnly(computerId));
     setSelectedVariantByGroup({});
   }
-  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const effectiveAngle = showModelEngineering ? selectedAngle : "all";
+  const applyVisionFilter = effectiveAngle === "chat_vision" && visionOnly;
   const activeFilterCriteria = {
     fitsOnly,
     visionOnly: applyVisionFilter,
@@ -2316,16 +2345,12 @@ function Library({
   const filteredBlockedGroups = fitsOnly
     ? []
     : blockedGroups.filter(matchesChatFilters);
-  const hasActiveChatFilter =
-    (selectedAngle === "chat_vision" && visionOnly) || fitsOnly;
+  const hasActiveChatFilter = applyVisionFilter || fitsOnly;
   const filteredSpotlightNode = hasActiveChatFilter
     ? sections.spotlight && matchesChatFilters(sections.spotlight)
       ? spotlightNode
       : null
     : spotlightNode;
-  const effectiveAngle: LocalModelAngle = showModelEngineering
-    ? selectedAngle
-    : "all";
   const showAllOverview = effectiveAngle === "all";
   const showChatList =
     effectiveAngle === "all" || effectiveAngle === "chat_vision";
@@ -2991,7 +3016,7 @@ function Library({
           {showChatList ? (
             <>
               {entries.length > 0 ? (
-                selectedAngle === "chat_vision" ? (
+                effectiveAngle === "chat_vision" ? (
                   <div className="mt-4 flex flex-wrap items-center gap-1.5 [&>[data-chat-vision-filter]]:mt-0">
                     <ChatVisionFilterBar
                       onChangeVisionOnly={setVisionOnly}
@@ -3030,8 +3055,7 @@ function Library({
                     setVisionOnly(false);
                   }}
                 />
-              ) : selectedAngle === "chat_vision" &&
-                visionOnly &&
+              ) : applyVisionFilter &&
                 filteredMyModels.length === 0 &&
                 !filteredSpotlightNode &&
                 filteredMarketGroups.length === 0 &&

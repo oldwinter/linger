@@ -3,9 +3,30 @@ const PREFS_KEY = "lingerx.wrapped.prefs.v1";
 
 export const WRAPPED_BANNER_CHANGE_EVENT = "lingerx:wrapped-banner-changed";
 
+export type WrappedStyleId = "theater" | "horizon";
+
+export const DEFAULT_WRAPPED_STYLE: WrappedStyleId = "theater";
+
+export function parseWrappedStyleParam(
+  raw: string | null | undefined,
+): WrappedStyleId | null {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "theater" || normalized === "1") return "theater";
+  if (
+    normalized === "horizon" ||
+    normalized === "story" ||
+    normalized === "2"
+  ) {
+    return "horizon";
+  }
+  return null;
+}
+
 export interface WrappedLocalPrefs {
   readonly privacyBlur: boolean;
   readonly muted: boolean;
+  readonly style: WrappedStyleId;
 }
 
 function getStorage(storage?: Storage | null): Storage | null {
@@ -59,28 +80,58 @@ export function subscribeWrappedBannerChange(listener: () => void): () => void {
 
 export function readWrappedPrefs(storage?: Storage | null): WrappedLocalPrefs {
   const s = getStorage(storage);
-  if (!s) return { privacyBlur: false, muted: false };
+  if (!s) {
+    return {
+      privacyBlur: false,
+      muted: false,
+      style: DEFAULT_WRAPPED_STYLE,
+    };
+  }
   try {
     const raw = s.getItem(PREFS_KEY);
-    if (!raw) return { privacyBlur: false, muted: false };
+    if (!raw) {
+      return {
+        privacyBlur: false,
+        muted: false,
+        style: DEFAULT_WRAPPED_STYLE,
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<WrappedLocalPrefs> | null;
+    const style =
+      parseWrappedStyleParam(
+        typeof parsed?.style === "string" ? parsed.style : null,
+      ) ?? DEFAULT_WRAPPED_STYLE;
     return {
       privacyBlur: Boolean(parsed?.privacyBlur),
       muted: Boolean(parsed?.muted),
+      style,
     };
   } catch {
-    return { privacyBlur: false, muted: false };
+    return {
+      privacyBlur: false,
+      muted: false,
+      style: DEFAULT_WRAPPED_STYLE,
+    };
   }
 }
 
 export function writeWrappedPrefs(
-  prefs: WrappedLocalPrefs,
+  prefs: Partial<WrappedLocalPrefs> & {
+    readonly privacyBlur: boolean;
+    readonly muted: boolean;
+  },
   storage?: Storage | null,
 ): void {
   const s = getStorage(storage);
   if (!s) return;
   try {
-    s.setItem(PREFS_KEY, JSON.stringify(prefs));
+    const existing = readWrappedPrefs(s);
+    const next: WrappedLocalPrefs = {
+      privacyBlur: prefs.privacyBlur,
+      muted: prefs.muted,
+      style: prefs.style ?? existing.style,
+    };
+    s.setItem(PREFS_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage write errors.
   }

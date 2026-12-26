@@ -135,6 +135,39 @@ export interface CuaHumanTakeoverPreferences {
   readonly resumeDelaySeconds: CuaHumanTakeoverResumeDelaySeconds;
 }
 
+export interface CuaHumanTakeoverHintCapsule {
+  readonly capsuleId?: string;
+  readonly pauseId?: string;
+  readonly roomId?: string;
+  readonly agentId?: string;
+  readonly appBundleId?: string;
+  readonly appName?: string;
+  readonly windowTitlePattern?: string;
+  readonly summary?: string;
+  readonly sensitiveSkipped: boolean;
+  readonly createdAt?: string;
+  readonly expiresAt?: string;
+}
+
+export interface CuaHumanTakeoverCapsuleOutcome {
+  readonly pauseId?: string;
+  readonly roomId?: string;
+  readonly sensitiveSkipped: boolean;
+  readonly hasCapsule: boolean;
+  readonly updatedAt?: string;
+}
+
+export interface CuaTakeoverHintEntry {
+  readonly id: string;
+  readonly appBundleId: string;
+  readonly appName?: string;
+  readonly windowTitlePattern: string;
+  readonly conciseHint: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+  readonly useCount: number;
+}
+
 export interface CuaHumanTakeoverRoomState {
   readonly status: CuaHumanTakeoverStatus;
   readonly paused: boolean;
@@ -144,6 +177,8 @@ export interface CuaHumanTakeoverRoomState {
   readonly remainingMs: number;
   readonly lastInputKind?: CuaHumanTakeoverInputKind;
   readonly activeOperations: number;
+  readonly pendingCapsule?: CuaHumanTakeoverHintCapsule;
+  readonly lastCapsuleOutcome?: CuaHumanTakeoverCapsuleOutcome;
 }
 
 export interface CuaHumanTakeoverState {
@@ -167,6 +202,8 @@ export interface CuaHumanTakeoverState {
   readonly listenerHealth?: CuaHumanTakeoverListenerHealth;
   readonly listenerDegraded?: boolean;
   readonly listenerDegradedReason?: string;
+  readonly pendingCapsule?: CuaHumanTakeoverHintCapsule;
+  readonly lastCapsuleOutcome?: CuaHumanTakeoverCapsuleOutcome;
   readonly pausedAt?: string;
   readonly updatedAt: string;
 }
@@ -217,6 +254,14 @@ export type OpenKitchenTakeoverInput =
       readonly reason?: "listener_unavailable";
       readonly faultStopToken?: string;
       readonly monitorGeneration?: number;
+    }
+  | {
+      readonly type: "human_takeover_hint_action";
+      readonly action: "remember" | "dismiss" | "list" | "delete" | "clear_all";
+      readonly capsuleId?: string;
+      readonly hintId?: string;
+      readonly roomId?: string;
+      readonly agentId?: string;
     };
 
 export interface OpenKitchenProfileSite {
@@ -293,6 +338,8 @@ export interface OpenKitchenProfileSitesSnapshot {
 export interface OpenKitchenActionResult {
   readonly ok: boolean;
   readonly snapshot?: OpenKitchenSnapshot;
+  readonly hint?: CuaTakeoverHintEntry;
+  readonly hints?: readonly CuaTakeoverHintEntry[];
   readonly error?: string;
   readonly code?: string;
 }

@@ -178,6 +178,10 @@ func available(dir *os.Root, name string) bool {
 func key(name string) string { return strings.ToLower(norm.NFC.String(name)) }
 
 func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, error) {
+	return previewWithPolicy(root, id, rules, exclude, detectNamePolicy(root))
+}
+
+func previewWithPolicy(root *os.Root, id string, rules []rule, exclude []string, policy namePolicy) (*plan, error) {
 	if !validRules(rules) {
 		return nil, errInvalid
 	}
@@ -193,8 +197,12 @@ func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, e
 	}
 	slices.Sort(names)
 	reserved := map[string]bool{}
+	folderNames := map[string]string{}
 	remaining := int64(maxBytes)
 	for _, name := range names {
+		if isInternalArtifactName(name) {
+			continue
+		}
 		if !leaf(name) || len(p.Items) >= maxFiles {
 			p.Skipped++
 			continue
@@ -216,7 +224,8 @@ func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, e
 		} else if !leaf(it.Name) {
 			it.Issue = "invalid"
 		} else {
-			k := key(it.Folder) + "/" + key(it.Name)
+			fk := policy.fold(it.Folder)
+			k := fk + "/" + policy.fold(it.Name)
 			sub, dirID, openErr := child(root, r.Folder)
 			if sub != nil {
 				it.DirID = dirID
@@ -226,6 +235,11 @@ func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, e
 				_ = sub.Close()
 			} else if !errors.Is(openErr, os.ErrNotExist) {
 				it.Issue = "occupied"
+			}
+			if prev, ok := folderNames[fk]; ok && prev != it.Folder {
+				it.Issue = "occupied"
+			} else if !ok {
+				folderNames[fk] = it.Folder
 			}
 			if reserved[k] {
 				it.Issue = "occupied"

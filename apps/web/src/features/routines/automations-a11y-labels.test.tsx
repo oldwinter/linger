@@ -12,12 +12,17 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  collectVoiceElements,
+  offeredVoiceElement,
+  voiceRiskyTarget,
+} from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
 } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhA11yShard from "@/i18n/locales/lingerx/automations-a11y-labels-lingerx.zh-CN.json";
 import zhDiagShard from "@/i18n/locales/lingerx/automation-source-diagnostics.zh-CN.json";
 import zhBase from "@/i18n/locales/zh-CN.json";
@@ -738,6 +743,64 @@ describe.each(LOCALE_EXPECTATIONS)(
           name: expected.openRoomFor(expected.newAgentSecond),
         }),
       ).toBeVisible();
+    });
+
+    it("offers view and picker controls without offering automation writes", async () => {
+      await setLanguage(expected.language);
+      const name =
+        expected.language === "en" ? "Send draft" : "\u53d1\u9001\u8349\u7a3f";
+      const room = { ...buildRooms()[2]!, name };
+      const routine = { ...buildRoutines()[1]!, name, room_id: room.id };
+      renderRoutinesPage([room], [routine]);
+      await screen.findByTestId("routines-grouped-view");
+      fireEvent.click(screen.getByTestId("routines-view-upcoming"));
+      const row = within(
+        screen.getByTestId("global-routine-row-" + routine.id),
+      );
+      const title = row.getByRole("button", { name });
+      fireEvent.click(title);
+      const links = row.getAllByRole("link", {
+        name: translate(m.openSourceRoom, { name }),
+      });
+      expect(links).toHaveLength(2);
+      const views = [
+        title,
+        row.getByTitle(translate(m.collapseAction)),
+        row.getByTitle(translate(rm.historyAction)),
+        row.getByTitle(translate(m.editAction)),
+        ...links,
+      ];
+      const writes = [
+        row.getByTitle(translate(m.runNowAction)),
+        row.getByTitle(translate(rm.deleteRoutine)),
+        row.getByRole("switch"),
+      ];
+      for (const control of [...views, ...writes]) {
+        control.getBoundingClientRect = () => new DOMRect(10, 10, 100, 30);
+      }
+      const offered = collectVoiceElements().map(({ id }) =>
+        offeredVoiceElement(id),
+      );
+      for (const view of views) {
+        expect(offered).toContain(view);
+        expect(voiceRiskyTarget(view, name)).toBe(false);
+      }
+      for (const write of writes) {
+        expect(write).toHaveAttribute("data-voice-risk", "never");
+        expect(offered).not.toContain(write);
+        expect(voiceRiskyTarget(write, "Weekly review")).toBe(true);
+      }
+      fireEvent.click(screen.getByTestId("global-new-routine-button"));
+      const option = await screen.findByTestId(
+        "routine-target-room-" + room.id,
+      );
+      option.getBoundingClientRect = () => new DOMRect(10, 10, 100, 30);
+      expect(
+        collectVoiceElements().some(
+          ({ id }) => offeredVoiceElement(id) === option,
+        ),
+      ).toBe(true);
+      expect(voiceRiskyTarget(option, name)).toBe(false);
     });
 
     it("matches both localized display names and raw English target names in search", async () => {

@@ -81,6 +81,7 @@ var allowedApprovalExportTitles = map[string]struct{}{
 	"External access approval":     {},
 	"Secure form awaiting input":   {},
 	"Connection setup approval":    {},
+	"Handoff approval required":    {},
 	"Pending approval":             {},
 }
 
@@ -296,6 +297,8 @@ func ExportJSONCanvas(snapshot Snapshot) ObsidianCanvasDocument {
 			color = "2"
 		} else if edge.Kind == EdgeKindQueuedAfter {
 			color = "3"
+		} else if edge.Kind == EdgeKindHandoffWire {
+			color = "6"
 		}
 		addEdge(edge.ID, edge.FromNodeID, edge.ToNodeID, color, label)
 	}
@@ -488,6 +491,8 @@ func defaultEdgeLabel(kind EdgeKind) string {
 		return "approval for"
 	case EdgeKindConflict:
 		return "conflict"
+	case EdgeKindHandoffWire:
+		return "handoff"
 	default:
 		return ""
 	}

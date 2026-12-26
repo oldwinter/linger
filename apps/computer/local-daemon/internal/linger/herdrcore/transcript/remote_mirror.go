@@ -94,12 +94,19 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 		return ref, nil
 	}
 	var fromOffset int64
+	var fromPath string
 	if existing != nil {
 		fromOffset = existing.localOffset
+		fromPath = existing.remotePath
 	}
 	m.mu.Unlock()
 
 	chunk, err := m.source.FetchRemoteChunk(ctx, machine, term, fromOffset, m.maxChunk)
+	// A different, longer session can satisfy the old offset. Its suffix
+	// cannot be used as the beginning of a new mirror.
+	if err == nil && chunk.Offset > 0 && fromPath != "" && chunk.RemotePath != "" && chunk.RemotePath != fromPath {
+		chunk, err = m.source.FetchRemoteChunk(ctx, machine, term, 0, m.maxChunk)
+	}
 	if err != nil {
 		// Return cached mirror on transient remote error when available.
 		m.mu.Lock()
@@ -129,6 +136,10 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry := m.entries[key]
+	// Another reader may have advanced or replaced the mirror during I/O.
+	if entry != existing || (entry != nil && (entry.localOffset != fromOffset || entry.remotePath != fromPath)) {
+		return m.refFromEntry(machine, entry), nil
+	}
 	sessionSwitched := entry != nil && chunk.RemotePath != "" && entry.remotePath != "" && entry.remotePath != chunk.RemotePath
 	needReset := entry == nil || chunk.Reset || sessionSwitched || chunk.Offset == 0 || (chunk.TotalSize > 0 && chunk.TotalSize < entry.localOffset)
 
@@ -163,7 +174,7 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 		// Read existing mirror via safe root, append chunk atomically (0600).
 		prev, _, readErr := ReadRegularBounded(mirrorRoot, fileName, 64<<20)
 		if readErr != nil {
-			prev = nil
+			return nil, readErr
 		}
 		combined := make([]byte, len(prev)+len(chunk.Data))
 		copy(combined, prev)

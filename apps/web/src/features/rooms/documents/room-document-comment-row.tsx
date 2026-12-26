@@ -9,6 +9,8 @@ import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { MessageMarkdown } from "../chat/message-markdown";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { ActorAvatar } from "../members/actor-avatar";
@@ -115,6 +117,7 @@ export function RoomDocumentCommentRow({
       </div>
       {!editing ? (
         <CommentActions
+          authorName={authorName}
           comment={comment}
           onEdit={() => setEditing(true)}
           threadId={threadId}
@@ -126,11 +129,13 @@ export function RoomDocumentCommentRow({
 }
 
 function CommentActions({
+  authorName,
   comment,
   onEdit,
   threadId,
   threadStore,
 }: {
+  authorName?: string;
   comment: CommentData;
   onEdit: () => void;
   threadId: string;
@@ -138,6 +143,7 @@ function CommentActions({
 }) {
   const t = useT();
   const [error, setError] = useState<string>();
+  const safeAuthor = compactAriaTarget(authorName);
 
   async function remove() {
     setError(undefined);
@@ -155,7 +161,11 @@ function CommentActions({
       <div className="room-document-comment-actions">
         {threadStore.auth.canUpdateComment(comment) ? (
           <Button
-            aria-label={t(m.editComment)}
+            aria-label={
+              safeAuthor
+                ? t(uxa.editCommentByTarget, { author: safeAuthor })
+                : t(m.editComment)
+            }
             onClick={(event) => {
               event.stopPropagation();
               onEdit();
@@ -169,7 +179,11 @@ function CommentActions({
         ) : null}
         {threadStore.auth.canDeleteComment(comment) ? (
           <Button
-            aria-label={t(m.deleteComment)}
+            aria-label={
+              safeAuthor
+                ? t(uxa.deleteCommentByTarget, { author: safeAuthor })
+                : t(m.deleteComment)
+            }
             data-voice-risk="never"
             onClick={() => void remove()}
             size="compactIcon"

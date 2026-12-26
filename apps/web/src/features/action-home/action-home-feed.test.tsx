@@ -438,13 +438,15 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       <LiveCenterActionHomeStrip tenantId="tenant_1" />,
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Archive done" }),
+      await screen.findByRole("button", { name: /^Archive done:/ }),
     );
     const receipt = await screen.findByTestId("action-home-receipt");
     await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(1));
     expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("status")).toBe(receipt);
-    expect(screen.getByRole("button", { name: "Approve & run" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: /^Approve & run:/ }),
+    ).toBeEnabled();
     expectStaticTotal(1, "1 item");
     expect(harness.calls).toEqual(["tracking:trk_1:complete"]);
   });

@@ -17,6 +17,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { useT } from "@/i18n/use-translation";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import type {
@@ -751,7 +752,13 @@ export function VoiceCloneStudio({
                     </div>
                   </div>
                   <Button
-                    aria-label={t(ux.deleteProfileAria, { name: profile.name })}
+                    aria-label={
+                      compactAriaTarget(profile.name)
+                        ? t(ux.deleteProfileAria, {
+                            name: compactAriaTarget(profile.name),
+                          })
+                        : t(m.deleteProfileButton)
+                    }
                     data-voice-risk="never"
                     disabled={isDeleting}
                     onClick={() => setDeleteTarget(profile)}
