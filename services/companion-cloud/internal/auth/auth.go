@@ -613,7 +613,9 @@ func (s *Service) effectivePlanForUser(ctx context.Context, userID, storedPlan s
 			}
 			return config.PlanFree, nil
 		}
-		return subPlan, nil
+		// Never treat an active/trialing cloud subscription without a bounded
+		// current_period_end or grace_until as permanently valid.
+		return config.PlanFree, nil
 	case "past_due", "canceled", "cancelled":
 		if hasPeriodEnd && periodEnd.After(now) {
 			return subPlan, nil

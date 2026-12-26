@@ -158,7 +158,11 @@ func (p *StripeProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 				Subscription      string            `json:"subscription"`
 				ClientReferenceID string            `json:"client_reference_id"`
 				Status            string            `json:"status"`
+				PaymentStatus     string            `json:"payment_status"`
+				Paid              *bool             `json:"paid"`
+				Refunded          *bool             `json:"refunded"`
 				CurrentPeriodEnd  int64             `json:"current_period_end"`
+				PeriodEnd         int64             `json:"period_end"`
 				Metadata          map[string]string `json:"metadata"`
 				Items             struct {
 					Data []struct {
@@ -167,6 +171,21 @@ func (p *StripeProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 						} `json:"price"`
 					} `json:"data"`
 				} `json:"items"`
+				Lines struct {
+					Data []struct {
+						Price struct {
+							ID string `json:"id"`
+						} `json:"price"`
+						Pricing struct {
+							PriceDetails struct {
+								Price string `json:"price"`
+							} `json:"price_details"`
+						} `json:"pricing"`
+						Period struct {
+							End int64 `json:"end"`
+						} `json:"period"`
+					} `json:"data"`
+				} `json:"lines"`
 			} `json:"object"`
 		} `json:"data"`
 	}
@@ -178,7 +197,10 @@ func (p *StripeProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 		return nil, fmt.Errorf("%w: missing id, type, or data.object.id", ErrInvalidWebhookPayload)
 	}
 
-	externalID := obj.Subscription
+	externalID := strings.TrimSpace(obj.Subscription)
+	if externalID == "" {
+		externalID = strings.TrimSpace(obj.Metadata["subscription_id"])
+	}
 	if externalID == "" {
 		externalID = obj.ID
 	}
@@ -188,31 +210,37 @@ func (p *StripeProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 	}
 
 	var priceID string
-	if len(obj.Items.Data) > 0 {
-		priceID = obj.Items.Data[0].Price.ID
+	switch {
+	case len(obj.Items.Data) > 0 && strings.TrimSpace(obj.Items.Data[0].Price.ID) != "":
+		priceID = strings.TrimSpace(obj.Items.Data[0].Price.ID)
+	case len(obj.Lines.Data) > 0 && strings.TrimSpace(obj.Lines.Data[0].Price.ID) != "":
+		priceID = strings.TrimSpace(obj.Lines.Data[0].Price.ID)
+	case len(obj.Lines.Data) > 0 && strings.TrimSpace(obj.Lines.Data[0].Pricing.PriceDetails.Price) != "":
+		priceID = strings.TrimSpace(obj.Lines.Data[0].Pricing.PriceDetails.Price)
+	default:
+		priceID = strings.TrimSpace(obj.Metadata["price_id"])
 	}
-	plan := p.pricePlans[priceID]
-	if plan == "" {
-		plan = obj.Metadata["plan"]
-	}
-	if !config.IsValidPlan(plan) {
-		plan = config.PlanCompanionSync
+	plan := resolvePaidPlan(p.pricePlans, priceID)
+
+	status, ignored := classifyStripeEvent(payload.Type, obj.Status, obj.PaymentStatus, obj.Paid, obj.Refunded)
+	if !ignored && status == "active" && priceID != "" && plan == "" {
+		status = "ignored"
+		ignored = true
 	}
 
-	status := normalizeStripeStatus(payload.Type, obj.Status)
 	var periodEnd *time.Time
-	if obj.CurrentPeriodEnd > 0 {
+	switch {
+	case obj.CurrentPeriodEnd > 0:
 		t := time.Unix(obj.CurrentPeriodEnd, 0).UTC()
 		periodEnd = &t
+	case len(obj.Lines.Data) > 0 && obj.Lines.Data[0].Period.End > 0:
+		t := time.Unix(obj.Lines.Data[0].Period.End, 0).UTC()
+		periodEnd = &t
+	case obj.PeriodEnd > 0:
+		t := time.Unix(obj.PeriodEnd, 0).UTC()
+		periodEnd = &t
 	}
-	var graceUntil *time.Time
-	if periodEnd != nil {
-		g := periodEnd.Add(p.gracePeriod)
-		graceUntil = &g
-	} else if status == "past_due" || status == "canceled" {
-		g := p.now().UTC().Add(p.gracePeriod)
-		graceUntil = &g
-	}
+	graceUntil := computeWebhookGraceUntil(status, periodEnd, p.gracePeriod)
 
 	return &WebhookEvent{
 		Provider:         p.Name(),
@@ -222,6 +250,7 @@ func (p *StripeProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 		ExternalID:       externalID,
 		Plan:             plan,
 		Status:           status,
+		Ignored:          ignored,
 		CurrentPeriodEnd: periodEnd,
 		GraceUntil:       graceUntil,
 		Metadata: map[string]string{
@@ -238,25 +267,63 @@ func (p *StripeProvider) RedeemCode(_ context.Context, _ RedeemRequest) (*Redeem
 	return nil, ErrUnsupportedOperation
 }
 
-func normalizeStripeStatus(eventType, objStatus string) string {
-	switch strings.ToLower(strings.TrimSpace(eventType)) {
-	case "checkout.session.completed", "invoice.paid":
-		return "active"
+func classifyStripeEvent(eventType, objStatus, paymentStatus string, paid, refunded *bool) (string, bool) {
+	ev := strings.ToLower(strings.TrimSpace(eventType))
+	st := strings.ToLower(strings.TrimSpace(objStatus))
+	ps := strings.ToLower(strings.TrimSpace(paymentStatus))
+
+	switch ev {
+	case "checkout.session.completed", "checkout.session.async_payment_succeeded":
+		if ps != "paid" {
+			return "ignored", true
+		}
+		if st != "" && st != "complete" {
+			return "ignored", true
+		}
+		return "active", false
+	case "checkout.session.expired":
+		return "ignored", true
+	case "checkout.session.async_payment_failed":
+		return "expired", false
+	case "invoice.paid", "invoice.payment_succeeded":
+		if paid != nil && !*paid {
+			return "ignored", true
+		}
+		if st != "" && st != "paid" {
+			return "ignored", true
+		}
+		return "active", false
 	case "invoice.payment_failed":
-		return "past_due"
+		return "past_due", false
+	case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.resumed":
+		switch st {
+		case "active", "trialing":
+			return "active", false
+		case "past_due", "unpaid":
+			return "past_due", false
+		case "paused":
+			return "paused", false
+		case "canceled":
+			return "canceled", false
+		case "incomplete_expired":
+			return "expired", false
+		default:
+			// incomplete, empty, or unknown subscription statuses fail closed.
+			return "ignored", true
+		}
 	case "customer.subscription.deleted":
-		return "canceled"
-	}
-	switch strings.ToLower(strings.TrimSpace(objStatus)) {
-	case "active", "trialing":
-		return "active"
-	case "past_due", "unpaid", "incomplete":
-		return "past_due"
-	case "canceled":
-		return "canceled"
-	case "incomplete_expired":
-		return "expired"
+		if st == "incomplete_expired" {
+			return "expired", false
+		}
+		return "canceled", false
+	case "charge.refunded":
+		if refunded != nil && !*refunded {
+			return "ignored", true
+		}
+		return "refunded", false
+	case "charge.dispute.created":
+		return "refunded", false
 	default:
-		return "active"
+		return "ignored", true
 	}
 }

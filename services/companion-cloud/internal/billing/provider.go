@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 )
 
 var (
@@ -47,6 +50,7 @@ type WebhookEvent struct {
 	ExternalID       string            `json:"external_id"`
 	Plan             string            `json:"plan"`
 	Status           string            `json:"status"`
+	Ignored          bool              `json:"ignored,omitempty"`
 	CurrentPeriodEnd *time.Time        `json:"current_period_end,omitempty"`
 	GraceUntil       *time.Time        `json:"grace_until,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
@@ -87,4 +91,41 @@ type Provider interface {
 	ParseAndVerifyWebhook(ctx context.Context, headers http.Header, body []byte) (*WebhookEvent, error)
 	GetSubscriptionStatus(ctx context.Context, externalID string) (*SubscriptionStatus, error)
 	RedeemCode(ctx context.Context, req RedeemRequest) (*RedeemResult, error)
+}
+
+func isPaidCloudPlan(plan string) bool {
+	switch plan {
+	case config.PlanCompanionSync, config.PlanCompanionPro:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvePaidPlan(catalog map[string]string, itemID string) string {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return ""
+	}
+	plan := strings.TrimSpace(catalog[id])
+	if isPaidCloudPlan(plan) {
+		return plan
+	}
+	return ""
+}
+
+func computeWebhookGraceUntil(status string, periodEnd *time.Time, gracePeriod time.Duration) *time.Time {
+	if periodEnd == nil {
+		return nil
+	}
+	switch status {
+	case "active", "past_due":
+		g := periodEnd.Add(gracePeriod)
+		return &g
+	case "canceled":
+		g := *periodEnd
+		return &g
+	default:
+		return nil
+	}
 }

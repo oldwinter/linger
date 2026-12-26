@@ -194,3 +194,50 @@ func TestAuthenticateAndLoginDowngradeExpiredProSubscription(t *testing.T) {
 		t.Fatalf("in-grace plan = %q, want companion_pro", inGracePrincipal.Plan)
 	}
 }
+
+func TestActiveSubscriptionWithoutPeriodEndFailsClosedToFree(t *testing.T) {
+	ctx := context.Background()
+	svc, db := newTestAuthService(t, config.ModeCloud)
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+
+	reg, err := svc.Register(ctx, RegisterRequest{
+		Email:      "unbounded-sub@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-1",
+		Platform:   "darwin",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionSync, reg.User.ID); err != nil {
+		t.Fatalf("update user plan: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_unbounded', ?, 'stripe', 'ext_unbounded', ?, 'active', NULL, NULL, ?, ?)`,
+		reg.User.ID, config.PlanCompanionSync, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("insert unbounded sub: %v", err)
+	}
+
+	principal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if principal.Plan != config.PlanFree {
+		t.Fatalf("Authenticate plan = %q for active sub missing current_period_end, want %q", principal.Plan, config.PlanFree)
+	}
+
+	svc.SetClock(func() time.Time { return now.AddDate(10, 0, 0) })
+	futurePrincipal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate +10y: %v", err)
+	}
+	if futurePrincipal.Plan != config.PlanFree {
+		t.Fatalf("Authenticate(+10y) plan = %q for active sub missing current_period_end, want %q", futurePrincipal.Plan, config.PlanFree)
+	}
+}

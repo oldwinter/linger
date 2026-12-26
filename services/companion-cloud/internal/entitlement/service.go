@@ -181,7 +181,9 @@ func (s *Service) resolvePlanWindow(ctx context.Context, userID string, now time
 			}
 			return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
 		}
-		return subPlan, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
+		// Never treat an active/trialing cloud subscription without a bounded
+		// current_period_end or grace_until as permanently valid.
+		return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
 	case "past_due", "canceled", "cancelled":
 		if hasPeriodEnd && periodEnd.After(now) {
 			graceEnd := periodEnd.Add(s.cfg.GracePeriod)

@@ -51,6 +51,13 @@ func NewLemonSqueezyProvider(cfg config.BillingConfig, gracePeriod time.Duration
 	}
 }
 
+// SetClock overrides the provider clock for deterministic tests.
+func (p *LemonSqueezyProvider) SetClock(fn func() time.Time) {
+	if fn != nil {
+		p.now = fn
+	}
+}
+
 func (p *LemonSqueezyProvider) Name() string { return "lemon_squeezy" }
 
 func (p *LemonSqueezyProvider) CreateCheckoutSession(_ context.Context, req CheckoutRequest) (*CheckoutSession, error) {
@@ -115,11 +122,14 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 		Data struct {
 			ID         string `json:"id"`
 			Attributes struct {
-				Status    string          `json:"status"`
-				VariantID json.RawMessage `json:"variant_id"`
-				RenewsAt  string          `json:"renews_at"`
-				EndsAt    string          `json:"ends_at"`
-				UpdatedAt string          `json:"updated_at"`
+				Status         string          `json:"status"`
+				SubscriptionID json.RawMessage `json:"subscription_id"`
+				VariantID      json.RawMessage `json:"variant_id"`
+				RenewsAt       string          `json:"renews_at"`
+				EndsAt         string          `json:"ends_at"`
+				TrialEndsAt    string          `json:"trial_ends_at"`
+				UpdatedAt      string          `json:"updated_at"`
+				Refunded       *bool           `json:"refunded"`
 			} `json:"attributes"`
 		} `json:"data"`
 	}
@@ -130,14 +140,13 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 		return nil, fmt.Errorf("%w: missing event_name or data.id", ErrInvalidWebhookPayload)
 	}
 
-	variantID := rawJSONToString(payload.Data.Attributes.VariantID)
-	plan := p.variantPlans[variantID]
-	if plan == "" {
-		plan = payload.Meta.CustomData["plan"]
+	externalID := strings.TrimSpace(rawJSONToString(payload.Data.Attributes.SubscriptionID))
+	if externalID == "" {
+		externalID = payload.Data.ID
 	}
-	if !config.IsValidPlan(plan) {
-		plan = config.PlanCompanionSync
-	}
+
+	variantID := strings.TrimSpace(rawJSONToString(payload.Data.Attributes.VariantID))
+	plan := resolvePaidPlan(p.variantPlans, variantID)
 
 	eventID := strings.TrimSpace(payload.Meta.WebhookID)
 	if eventID == "" {
@@ -148,28 +157,30 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 		eventID = payload.Meta.EventName + ":" + payload.Data.ID + ":" + hex.EncodeToString(sum[:8])
 	}
 
-	status := normalizeLemonSqueezyStatus(payload.Meta.EventName, payload.Data.Attributes.Status)
+	status, ignored := classifyLemonSqueezyEvent(payload.Meta.EventName, payload.Data.Attributes.Status, payload.Data.Attributes.Refunded)
+	if !ignored && status == "active" && variantID != "" && plan == "" {
+		status = "ignored"
+		ignored = true
+	}
+
 	periodEnd := parseTimestampPtr(payload.Data.Attributes.RenewsAt)
 	if periodEnd == nil {
 		periodEnd = parseTimestampPtr(payload.Data.Attributes.EndsAt)
 	}
-	var graceUntil *time.Time
-	if periodEnd != nil {
-		g := periodEnd.Add(p.gracePeriod)
-		graceUntil = &g
-	} else if status == "past_due" || status == "canceled" {
-		g := p.now().UTC().Add(p.gracePeriod)
-		graceUntil = &g
+	if periodEnd == nil {
+		periodEnd = parseTimestampPtr(payload.Data.Attributes.TrialEndsAt)
 	}
+	graceUntil := computeWebhookGraceUntil(status, periodEnd, p.gracePeriod)
 
 	return &WebhookEvent{
 		Provider:         p.Name(),
 		EventID:          eventID,
 		EventType:        payload.Meta.EventName,
 		UserID:           strings.TrimSpace(payload.Meta.CustomData["user_id"]),
-		ExternalID:       payload.Data.ID,
+		ExternalID:       externalID,
 		Plan:             plan,
 		Status:           status,
+		Ignored:          ignored,
 		CurrentPeriodEnd: periodEnd,
 		GraceUntil:       graceUntil,
 		Metadata: map[string]string{
@@ -186,28 +197,49 @@ func (p *LemonSqueezyProvider) RedeemCode(_ context.Context, _ RedeemRequest) (*
 	return nil, ErrUnsupportedOperation
 }
 
-func normalizeLemonSqueezyStatus(eventName, attrStatus string) string {
-	switch strings.ToLower(strings.TrimSpace(eventName)) {
-	case "subscription_created", "subscription_resumed", "subscription_payment_success":
-		return "active"
+func classifyLemonSqueezyEvent(eventName, attrStatus string, refunded *bool) (string, bool) {
+	ev := strings.ToLower(strings.TrimSpace(eventName))
+	st := strings.ToLower(strings.TrimSpace(attrStatus))
+
+	switch ev {
+	case "subscription_created", "subscription_updated", "subscription_resumed", "subscription_unpaused":
+		switch st {
+		case "active", "on_trial":
+			return "active", false
+		case "past_due", "unpaid":
+			return "past_due", false
+		case "paused":
+			return "paused", false
+		case "cancelled", "canceled":
+			return "canceled", false
+		case "expired":
+			return "expired", false
+		default:
+			return "ignored", true
+		}
+	case "subscription_payment_success", "subscription_payment_recovered":
+		if refunded != nil && *refunded {
+			return "ignored", true
+		}
+		if st != "" && st != "paid" && st != "active" && st != "on_trial" {
+			return "ignored", true
+		}
+		return "active", false
 	case "subscription_payment_failed":
-		return "past_due"
+		return "past_due", false
+	case "subscription_paused":
+		return "paused", false
 	case "subscription_cancelled":
-		return "canceled"
+		return "canceled", false
 	case "subscription_expired":
-		return "expired"
-	}
-	switch strings.ToLower(strings.TrimSpace(attrStatus)) {
-	case "active", "on_trial":
-		return "active"
-	case "past_due", "unpaid", "paused":
-		return "past_due"
-	case "cancelled", "canceled":
-		return "canceled"
-	case "expired":
-		return "expired"
+		return "expired", false
+	case "order_refunded", "subscription_payment_refunded":
+		if refunded != nil && !*refunded {
+			return "ignored", true
+		}
+		return "refunded", false
 	default:
-		return "active"
+		return "ignored", true
 	}
 }
 
