@@ -38,6 +38,28 @@ func (h *piResidentHome) withExtension() string {
 	return extension
 }
 
+func TestPiPrestartRunCommunicationPlaceholderRebindsWithoutRespawn(t *testing.T) {
+	h := piNewResidentHome(t, map[string]string{piResidentSyncMCPEnv: "ok"})
+	h.withExtension()
+	placeholder := piMCPFixture("linger_run_comm", "http://127.0.0.1:0")
+	if out := h.prestart(RunSpec{AssignSessionID: "prestart-run-communication", MCPServers: placeholder}); !out.Parked {
+		h.t.Fatalf("pre-start = %+v", out)
+	}
+	data, err := os.ReadFile(filepath.Join(h.sessionDir("prestart-run-communication"), piMCPConfigName))
+	if err != nil || strings.Contains(string(data), "127.0.0.1:0") || !strings.Contains(string(data), "/mcp/") {
+		h.t.Fatalf("pre-start MCP config=%q err=%v", data, err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer target.Close()
+	real := piMCPFixture("linger_run_comm", target.URL)
+	if _, out := h.turn("hello", RunSpec{AssignSessionID: "prestart-run-communication", MCPServers: real}); out.Status != statusCompleted {
+		h.t.Fatalf("adopted run = %+v", out)
+	}
+	if got := h.lines("spawn"); got != 1 {
+		h.t.Fatalf("spawns=%d, want 1", got)
+	}
+}
+
 func TestPiPrestartAdoptedByCreateRunAndAttachesMCP(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "attached") }))
 	t.Cleanup(upstream.Close)

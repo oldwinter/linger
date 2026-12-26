@@ -323,6 +323,12 @@ type Daemon struct {
 	// contentURL is the current connection's context_content_url, read by
 	// dispatch workers that bring a Context to its View.
 	contentURL atomic.Pointer[string]
+	// runCommunicationMu protects the last validated TeamHub capability and the
+	// per-room grant observations used to decide resident prepare shaping.
+	runCommunicationMu            sync.Mutex
+	runCommunicationServerID      string
+	runCommunicationServerCapable bool
+	runCommunicationContextGrants map[string]bool
 	// byokEndpoint holds whether the current Agent Service declared
 	// serviceFeatureByokEndpoint in its welcome.
 	byokEndpoint atomic.Bool

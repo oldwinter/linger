@@ -263,7 +263,7 @@ func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 			var logBuf bytes.Buffer
 			var logMu sync.Mutex
 			h := newAgyHarness(t, mode, nil)
-			base := h.runtime.(*antigravityRuntime).profile
+			base := runtimeProfileForTest(h.runtime)
 			base.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			rt := newAntigravityRuntime(base)
 			run, err := rt.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ResumeRequired: true, ExposeTurnStarted: true})
@@ -977,7 +977,7 @@ func TestAntigravityDroppedStaleSessionReportsNewIDOnRunStartedAndCancel(t *test
 		agyFakeGateEnv:      gate,
 		agyFakeSessionIDEnv: "healed-session-1",
 	})
-	base := h.runtime.(*antigravityRuntime).profile
+	base := runtimeProfileForTest(h.runtime)
 	base.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rt := newAntigravityRuntime(base)
 

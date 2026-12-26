@@ -443,6 +443,36 @@ func (b failingStartBackend) Start(context.Context, string, native.RunSpec) (*na
 	return nil, b.err
 }
 
+func TestExecutorPrepareProviderPropagatesRunCommunicationShapeSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		environment map[string]string
+		want        bool
+	}{
+		{name: "default policy", want: true},
+		{name: "read only sweep", environment: map[string]string{permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen native.RunSpec
+			executor := Executor{
+				NewBackend: func(string, native.Profile) (native.Runtime, error) {
+					return fakeBackend{session: finishedRun(native.Outcome{Status: "completed", Parked: true}), onExecute: func(spec native.RunSpec) { seen = spec }}, nil
+				},
+			}
+			_, err := executor.PrepareProvider(t.Context(), OperationSpec{
+				Provider: "claude", ExecutablePath: "/bin/claude", WorkingDirectory: t.TempDir(),
+				Environment: tc.environment, PrepareRunCommunicationShape: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seen.PrepareRunCommunicationShape != tc.want {
+				t.Fatalf("PrepareRunCommunicationShape=%v, want %v", seen.PrepareRunCommunicationShape, tc.want)
+			}
+		})
+	}
+}
+
 func TestExecutorPrepareProviderAntigravityAndNotEligiblePropagation(t *testing.T) {
 	t.Run("not_eligible", func(t *testing.T) {
 		executor := Executor{

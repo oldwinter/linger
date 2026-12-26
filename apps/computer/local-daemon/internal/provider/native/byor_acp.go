@@ -1363,8 +1363,14 @@ func (t *byorACPTurn) capturePermissionSnapshot(params json.RawMessage) (byorPer
 
 func (t *byorACPTurn) reviewPermissionSnapshot(conn *acpConn, id json.RawMessage, snapshot byorPermissionSnapshot) {
 	allow := false
+	toolName := byorToolName(t.spec.Kind, snapshot.toolCall)
+	if isActiveRunCommunicationTool(t.runSpec, toolName) {
+		if conn != nil {
+			_ = conn.respond(id, acpPermissionOutcome(snapshot.options, true))
+		}
+		return
+	}
 	if reviewer := t.runSpec.PermissionReviewer; reviewer != nil {
-		toolName := byorToolName(t.spec.Kind, snapshot.toolCall)
 		input := normalizeToolInput(antigravityInput(snapshot.toolCall.RawInput))
 		isCmd := isACPCommandCall(snapshot.toolCall, toolName, input)
 		prepared := prepareToolReview(
