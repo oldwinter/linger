@@ -180,6 +180,43 @@ func assertOfflineWriteRejected(t *testing.T, rt *Runtime) {
 	}
 }
 
+func TestPocketQueueCountsFollowOfflineReplacementAndReplay(t *testing.T) {
+	rt, _ := startConnectedWorkFakeRuntime(t)
+	dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
+	checkCounts := func(want int64) {
+		t.Helper()
+		raw, err := rt.Snapshot([]byte(`{"scopes":["settings","diagnostics"]}`))
+		var out struct {
+			Data struct {
+				Settings    SettingsScopeDTO
+				Diagnostics DiagnosticsScopeDTO
+			}
+		}
+		if err != nil || json.Unmarshal(raw, &out) != nil {
+			t.Fatal("failed to read queue projections")
+		}
+		settings, diagnostics := out.Data.Settings.CacheStats.Outbox, out.Data.Diagnostics.CacheStats.Outbox
+		stats, err := rt.store.Cache().Stats(t.Context())
+		if err != nil || stats.Outbox != want || settings != want || diagnostics != want {
+			t.Fatalf("outbox: want %d, cache=%d settings=%d diagnostics=%d err=%v", want, stats.Outbox, settings, diagnostics, err)
+		}
+	}
+	rt.store.SetOnline(false)
+	for _, text := range []string{"first", "replacement"} {
+		note := dispatchWorkTestAction[WorkPocketSaveResultDTO](t, rt, "work.pocket.save", map[string]string{"text": text})
+		if !note.QueuedOffline || note.OutboxPending != 1 {
+			t.Fatal("expected one pending pocket note")
+		}
+		checkCounts(1)
+	}
+	rt.store.SetOnline(true)
+	result := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
+	if result.OutboxPending != 0 || result.TodayText != "replacement" {
+		t.Fatal("expected the replacement to be replayed")
+	}
+	checkCounts(0)
+}
+
 func TestPocketRepeatedConflictsPreserveDraft(t *testing.T) {
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	baseline := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)

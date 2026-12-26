@@ -1,0 +1,10 @@
+{
+  "desktopHapticsLingerx": {
+    "title": "触控板轻触反馈",
+    "description": "在触控板上滑过对话刻度条或完成关键操作时，提供轻微触感提示（需支持力度触控的触控板）",
+    "modeSmart": "智能（推荐）",
+    "modeSubtle": "轻柔",
+    "modeOff": "关闭",
+    "saveFailed": "无法更新触控板轻触反馈设置，请重试。"
+  }
+}

@@ -1,5 +1,8 @@
 import {
   Alert01Icon,
+  Archive02Icon,
+  BellIcon,
+  BellOffIcon,
   Cancel01Icon,
   ClipboardCopyIcon,
   CloudServerIcon,
@@ -8,10 +11,18 @@ import {
   Folder01Icon,
   LaptopIcon,
   Layers01Icon,
+  PinIcon,
+  PinOffIcon,
   Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -19,8 +30,22 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  CrossSessionSearchResults,
+  useCrossSessionSearch,
+} from "./alma-ux-lingerx/cross-session-search";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { SidebarHealthBadge } from "./alma-ux-lingerx/pane-health-banner";
+import {
+  PaneMutePinBadges,
+  SleepingPaneBadge,
+} from "./alma-ux-lingerx/sleep-settings-panel";
+import {
+  hasArchiveFeature,
+  hasSearchFeature,
+  sortNodesPinnedFirst,
+} from "./alma-ux-lingerx/wave-3a-capabilities";
+import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreStatusPill } from "./status-pill";
 import {
@@ -42,6 +67,8 @@ import {
 import type {
   HerdrAppParsedDoc,
   HerdrCoreMachine,
+  HerdrCoreSearchHit,
+  HerdrCoreStatusResponse,
   HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
@@ -55,8 +82,14 @@ interface TerminalSidebarListProps {
   readonly groupBySpace: boolean;
   readonly selectedAddress: string | null;
   readonly roomId?: string;
+  readonly client?: HerdrCoreClient;
+  readonly status?: HerdrCoreStatusResponse | null;
+  readonly simple?: boolean;
   readonly syncingAddress?: string | null;
   readonly quickKeyBusyAddress?: string | null;
+  readonly mutatingMuteAddress?: string | null;
+  readonly mutatingPinAddress?: string | null;
+  readonly archivingAddress?: string | null;
   readonly onFiltersChange: (patch: Partial<TerminalFilterCriteria>) => void;
   readonly onGroupBySpaceChange: (value: boolean) => void;
   readonly onSelect: (address: string) => void;
@@ -69,6 +102,15 @@ interface TerminalSidebarListProps {
     terminal: HerdrCoreTerminal,
     spaceName: string,
   ) => Promise<void> | void;
+  readonly onToggleMute?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
+  readonly onTogglePin?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
+  readonly onArchiveTerminal?: (
+    terminal: HerdrCoreTerminal,
+  ) => Promise<void> | void;
+  readonly onOpenArchiveDrawer?: (
+    triggerEl?: HTMLElement | null,
+    entryId?: string | null,
+  ) => void;
 }
 
 type SidebarGroupMode = "tree" | "status" | "time" | "space";
@@ -140,19 +182,43 @@ export function TerminalSidebarList({
   groupBySpace,
   selectedAddress,
   roomId,
+  client,
+  status = null,
+  simple = false,
   syncingAddress,
   quickKeyBusyAddress,
+  mutatingMuteAddress,
+  mutatingPinAddress,
+  archivingAddress,
   onFiltersChange,
   onGroupBySpaceChange,
   onSelect,
   onQuickKeys,
   writableAddress,
   onSyncToSpace,
+  onToggleMute,
+  onTogglePin,
+  onArchiveTerminal,
+  onOpenArchiveDrawer,
 }: TerminalSidebarListProps) {
   const t = useT();
   const [adoptingAddress, setAdoptingAddress] = useState<string | null>(null);
   const [spaceInput, setSpaceInput] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
+  const [searchScope, setSearchScope] = useState<"full_text" | "names">(
+    "full_text",
+  );
+  const canSearchFullText = Boolean(
+    hasSearchFeature(status) && typeof client?.searchSessions === "function",
+  );
+  const canArchive = hasArchiveFeature(status);
+  const canMutePin = hasSearchFeature(status);
+  const crossSearch = useCrossSessionSearch({
+    client,
+    enabled: canSearchFullText && searchScope === "full_text",
+    query: filters.search,
+    simple,
+  });
   const [showExtraFilters, setShowExtraFilters] = useState(
     Boolean(filters.workItemId.trim()),
   );
@@ -193,7 +259,10 @@ export function TerminalSidebarList({
   );
 
   const treeNodes = useMemo(() => buildTerminalTree(terminals), [terminals]);
-  const flatNodes = useMemo(() => flattenTerminalTree(treeNodes), [treeNodes]);
+  const flatNodes = useMemo(
+    () => sortNodesPinnedFirst(flattenTerminalTree(treeNodes)),
+    [treeNodes],
+  );
   const spaceGroups = useMemo(
     () =>
       effectiveViewMode === "space"
@@ -214,11 +283,13 @@ export function TerminalSidebarList({
     }
     const ordered: SidebarBucket[] = [];
     if (needsYou.length > 0) {
-      const rankedNeedsYou = [...needsYou].sort((a, b) => {
-        const aBlocked = terminalStatusWord(a.terminal) === "blocked" ? 0 : 1;
-        const bBlocked = terminalStatusWord(b.terminal) === "blocked" ? 0 : 1;
-        return aBlocked - bBlocked;
-      });
+      const rankedNeedsYou = sortNodesPinnedFirst(
+        [...needsYou].sort((a, b) => {
+          const aBlocked = terminalStatusWord(a.terminal) === "blocked" ? 0 : 1;
+          const bBlocked = terminalStatusWord(b.terminal) === "blocked" ? 0 : 1;
+          return aBlocked - bBlocked;
+        }),
+      );
       ordered.push({
         id: "needs_you",
         label: t(ux.sidebarStatusNeedsYou),
@@ -229,14 +300,14 @@ export function TerminalSidebarList({
       ordered.push({
         id: "working",
         label: t(ux.sidebarStatusWorking),
-        nodes: working,
+        nodes: sortNodesPinnedFirst(working),
       });
     }
     if (done.length > 0) {
       ordered.push({
         id: "done",
         label: t(ux.sidebarStatusDone),
-        nodes: done,
+        nodes: sortNodesPinnedFirst(done),
       });
     }
     return ordered;
@@ -335,6 +406,60 @@ export function TerminalSidebarList({
     addressCopy.copy(address);
   }
 
+  function handleOpenSearchHit(hit: HerdrCoreSearchHit) {
+    if (hit.archive_id && onOpenArchiveDrawer) {
+      onOpenArchiveDrawer(searchRef.current, hit.archive_id);
+      return;
+    }
+    if (hit.address) {
+      onFiltersChange({
+        search: "",
+        status: "all",
+        machine: "all",
+        roomOnly: false,
+      });
+      crossSearch.clear();
+      onSelect(hit.address);
+    }
+  }
+
+  function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const showHits =
+      canSearchFullText &&
+      searchScope === "full_text" &&
+      filters.search.trim().length > 0;
+    if (event.key === "ArrowDown" && showHits && crossSearch.hits.length > 0) {
+      event.preventDefault();
+      crossSearch.setActiveIndex(
+        (prev) => (prev + 1) % crossSearch.hits.length,
+      );
+      return;
+    }
+    if (event.key === "ArrowUp" && showHits && crossSearch.hits.length > 0) {
+      event.preventDefault();
+      crossSearch.setActiveIndex(
+        (prev) =>
+          (prev - 1 + crossSearch.hits.length) % crossSearch.hits.length,
+      );
+      return;
+    }
+    if (event.key === "Enter" && showHits && crossSearch.hits.length > 0) {
+      const selectedHit = crossSearch.hits[crossSearch.activeIndex];
+      if (selectedHit) {
+        event.preventDefault();
+        handleOpenSearchHit(selectedHit);
+      }
+      return;
+    }
+    if (event.key === "Escape" && filters.search) {
+      event.preventDefault();
+      event.stopPropagation();
+      onFiltersChange({ search: "" });
+      crossSearch.clear();
+    }
+  }
+
   const onlyFinished = sourceList.length > 0 && statusCounts.liveTotal === 0;
   const hasFilters =
     (onlyFinished && !filters.showFinished) ||
@@ -396,12 +521,21 @@ export function TerminalSidebarList({
               size={13}
             />
             <input
-              aria-label={t(m.searchPlaceholder)}
+              aria-label={
+                canSearchFullText && searchScope === "full_text"
+                  ? t(ux.searchFullTextPlaceholder)
+                  : t(m.searchPlaceholder)
+              }
               className="h-8 w-full rounded-lg border border-border bg-card pl-7 pr-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
               onChange={(event) =>
                 onFiltersChange({ search: event.target.value })
               }
-              placeholder={t(m.searchPlaceholder)}
+              onKeyDown={handleSearchKeyDown}
+              placeholder={
+                canSearchFullText && searchScope === "full_text"
+                  ? t(ux.searchFullTextPlaceholder)
+                  : t(m.searchPlaceholder)
+              }
               ref={searchRef}
               type="search"
               value={filters.search}
@@ -412,6 +546,7 @@ export function TerminalSidebarList({
                 className="absolute inset-y-0 right-0 inline-flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => {
                   onFiltersChange({ search: "" });
+                  crossSearch.clear();
                   searchRef.current?.focus();
                 }}
                 type="button"
@@ -436,6 +571,51 @@ export function TerminalSidebarList({
             <Icon icon={FilterHorizontalIcon} size={13} />
           </button>
         </div>
+
+        {canSearchFullText ? (
+          <div className="flex flex-col gap-1.5">
+            <div
+              aria-label={t(ux.searchModeToggleLabel)}
+              className="inline-flex w-fit items-center rounded-md border border-border bg-muted/40 p-0.5"
+              data-testid="herdr-search-mode-switcher"
+              role="group"
+            >
+              {(
+                [
+                  { id: "full_text", label: t(ux.searchModeFullText) },
+                  { id: "names", label: t(ux.searchModeNames) },
+                ] as const
+              ).map((opt) => (
+                <button
+                  aria-pressed={searchScope === opt.id}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    searchScope === opt.id
+                      ? "bg-card text-foreground shadow-outline"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  data-testid={`herdr-search-mode-${opt.id}`}
+                  key={opt.id}
+                  onClick={() => setSearchScope(opt.id)}
+                  type="button"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {searchScope === "full_text" && filters.search.trim().length > 0 ? (
+              <CrossSessionSearchResults
+                activeIndex={crossSearch.activeIndex}
+                error={crossSearch.error}
+                hits={crossSearch.hits}
+                loading={crossSearch.loading}
+                onHoverIndex={crossSearch.setActiveIndex}
+                onOpenHit={handleOpenSearchHit}
+                query={filters.search}
+              />
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Status filter chips */}
         <div className="flex flex-wrap items-center gap-1" role="group">
@@ -719,6 +899,11 @@ export function TerminalSidebarList({
                   {bucket.nodes.map((node) => (
                     <TerminalRowItem
                       adopting={adoptingAddress === node.terminal.address}
+                      archiving={archivingAddress === node.terminal.address}
+                      canArchive={Boolean(canArchive && onArchiveTerminal)}
+                      canMutePin={Boolean(
+                        canMutePin && (onToggleMute || onTogglePin),
+                      )}
                       copied={
                         addressCopy.state.status === "copied" &&
                         addressCopy.state.target === node.terminal.address
@@ -729,7 +914,16 @@ export function TerminalSidebarList({
                       }
                       herdrAppDoc={herdrAppDoc}
                       key={node.terminal.address}
+                      mutatingMute={
+                        mutatingMuteAddress === node.terminal.address
+                      }
+                      mutatingPin={mutatingPinAddress === node.terminal.address}
                       node={node}
+                      onArchive={
+                        onArchiveTerminal
+                          ? () => void onArchiveTerminal(node.terminal)
+                          : undefined
+                      }
                       onCancelAdopt={() => setAdoptingAddress(null)}
                       onCopyAddress={() =>
                         handleCopyAddress(node.terminal.address)
@@ -739,6 +933,16 @@ export function TerminalSidebarList({
                       onSpaceInputChange={setSpaceInput}
                       onSubmitAdopt={(event) =>
                         submitAdopt(event, node.terminal)
+                      }
+                      onToggleMute={
+                        onToggleMute
+                          ? () => void onToggleMute(node.terminal)
+                          : undefined
+                      }
+                      onTogglePin={
+                        onTogglePin
+                          ? () => void onTogglePin(node.terminal)
+                          : undefined
                       }
                       roomId={roomId}
                       selected={selectedAddress === node.terminal.address}
@@ -768,36 +972,64 @@ export function TerminalSidebarList({
                   </span>
                 </div>
                 <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-                  {flattenTerminalTree(group.nodes).map((node) => (
-                    <TerminalRowItem
-                      adopting={adoptingAddress === node.terminal.address}
-                      copied={
-                        addressCopy.state.status === "copied" &&
-                        addressCopy.state.target === node.terminal.address
-                      }
-                      copyFailed={
-                        addressCopy.state.status === "failed" &&
-                        addressCopy.state.target === node.terminal.address
-                      }
-                      herdrAppDoc={herdrAppDoc}
-                      key={node.terminal.address}
-                      node={node}
-                      onCancelAdopt={() => setAdoptingAddress(null)}
-                      onCopyAddress={() =>
-                        handleCopyAddress(node.terminal.address)
-                      }
-                      onOpenAdopt={() => openAdopt(node.terminal)}
-                      onSelect={() => onSelect(node.terminal.address)}
-                      onSpaceInputChange={setSpaceInput}
-                      onSubmitAdopt={(event) =>
-                        submitAdopt(event, node.terminal)
-                      }
-                      roomId={roomId}
-                      selected={selectedAddress === node.terminal.address}
-                      spaceInput={spaceInput}
-                      syncing={syncingAddress === node.terminal.address}
-                    />
-                  ))}
+                  {sortNodesPinnedFirst(flattenTerminalTree(group.nodes)).map(
+                    (node) => (
+                      <TerminalRowItem
+                        adopting={adoptingAddress === node.terminal.address}
+                        archiving={archivingAddress === node.terminal.address}
+                        canArchive={Boolean(canArchive && onArchiveTerminal)}
+                        canMutePin={Boolean(
+                          canMutePin && (onToggleMute || onTogglePin),
+                        )}
+                        copied={
+                          addressCopy.state.status === "copied" &&
+                          addressCopy.state.target === node.terminal.address
+                        }
+                        copyFailed={
+                          addressCopy.state.status === "failed" &&
+                          addressCopy.state.target === node.terminal.address
+                        }
+                        herdrAppDoc={herdrAppDoc}
+                        key={node.terminal.address}
+                        mutatingMute={
+                          mutatingMuteAddress === node.terminal.address
+                        }
+                        mutatingPin={
+                          mutatingPinAddress === node.terminal.address
+                        }
+                        node={node}
+                        onArchive={
+                          onArchiveTerminal
+                            ? () => void onArchiveTerminal(node.terminal)
+                            : undefined
+                        }
+                        onCancelAdopt={() => setAdoptingAddress(null)}
+                        onCopyAddress={() =>
+                          handleCopyAddress(node.terminal.address)
+                        }
+                        onOpenAdopt={() => openAdopt(node.terminal)}
+                        onSelect={() => onSelect(node.terminal.address)}
+                        onSpaceInputChange={setSpaceInput}
+                        onSubmitAdopt={(event) =>
+                          submitAdopt(event, node.terminal)
+                        }
+                        onToggleMute={
+                          onToggleMute
+                            ? () => void onToggleMute(node.terminal)
+                            : undefined
+                        }
+                        onTogglePin={
+                          onTogglePin
+                            ? () => void onTogglePin(node.terminal)
+                            : undefined
+                        }
+                        roomId={roomId}
+                        selected={selectedAddress === node.terminal.address}
+                        spaceInput={spaceInput}
+                        syncing={syncingAddress === node.terminal.address}
+                      />
+                    ),
+                  )}
                 </ul>
               </section>
             ))}
@@ -807,6 +1039,11 @@ export function TerminalSidebarList({
             {flatNodes.map((node) => (
               <TerminalRowItem
                 adopting={adoptingAddress === node.terminal.address}
+                archiving={archivingAddress === node.terminal.address}
+                canArchive={Boolean(canArchive && onArchiveTerminal)}
+                canMutePin={Boolean(
+                  canMutePin && (onToggleMute || onTogglePin),
+                )}
                 copied={
                   addressCopy.state.status === "copied" &&
                   addressCopy.state.target === node.terminal.address
@@ -817,13 +1054,30 @@ export function TerminalSidebarList({
                 }
                 herdrAppDoc={herdrAppDoc}
                 key={node.terminal.address}
+                mutatingMute={mutatingMuteAddress === node.terminal.address}
+                mutatingPin={mutatingPinAddress === node.terminal.address}
                 node={node}
+                onArchive={
+                  onArchiveTerminal
+                    ? () => void onArchiveTerminal(node.terminal)
+                    : undefined
+                }
                 onCancelAdopt={() => setAdoptingAddress(null)}
                 onCopyAddress={() => handleCopyAddress(node.terminal.address)}
                 onOpenAdopt={() => openAdopt(node.terminal)}
                 onSelect={() => onSelect(node.terminal.address)}
                 onSpaceInputChange={setSpaceInput}
                 onSubmitAdopt={(event) => submitAdopt(event, node.terminal)}
+                onToggleMute={
+                  onToggleMute
+                    ? () => void onToggleMute(node.terminal)
+                    : undefined
+                }
+                onTogglePin={
+                  onTogglePin
+                    ? () => void onTogglePin(node.terminal)
+                    : undefined
+                }
                 roomId={roomId}
                 selected={selectedAddress === node.terminal.address}
                 spaceInput={spaceInput}
@@ -833,6 +1087,22 @@ export function TerminalSidebarList({
           </ul>
         )}
       </div>
+
+      {canArchive && onOpenArchiveDrawer ? (
+        <div className="shrink-0 border-t border-border pt-2">
+          <button
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="herdr-archive-drawer-trigger"
+            onClick={(event) => onOpenArchiveDrawer(event.currentTarget, null)}
+            type="button"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <Icon className="shrink-0" icon={Archive02Icon} size={13} />
+              <span className="truncate">{t(ux.archiveDrawerTrigger)}</span>
+            </span>
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -929,12 +1199,20 @@ function TerminalRowItem({
   adopting,
   spaceInput,
   syncing,
+  canMutePin,
+  canArchive,
+  mutatingMute,
+  mutatingPin,
+  archiving,
   onSelect,
   onCopyAddress,
   onOpenAdopt,
   onCancelAdopt,
   onSpaceInputChange,
   onSubmitAdopt,
+  onToggleMute,
+  onTogglePin,
+  onArchive,
 }: {
   readonly node: TerminalTreeNode;
   readonly herdrAppDoc: HerdrAppParsedDoc;
@@ -945,15 +1223,24 @@ function TerminalRowItem({
   readonly adopting: boolean;
   readonly spaceInput: string;
   readonly syncing: boolean;
+  readonly canMutePin: boolean;
+  readonly canArchive: boolean;
+  readonly mutatingMute: boolean;
+  readonly mutatingPin: boolean;
+  readonly archiving: boolean;
   readonly onSelect: () => void;
   readonly onCopyAddress: () => void;
   readonly onOpenAdopt: () => void;
   readonly onCancelAdopt: () => void;
   readonly onSpaceInputChange: (value: string) => void;
   readonly onSubmitAdopt: (event: FormEvent<HTMLFormElement>) => void;
+  readonly onToggleMute?: () => void;
+  readonly onTogglePin?: () => void;
+  readonly onArchive?: () => void;
 }) {
   const t = useT();
   const { terminal, depth, descendantCount } = node;
+  const displayName = terminalDisplayName(terminal);
   const isBlocked =
     terminal.state === "live" && terminalStatusWord(terminal) === "blocked";
   const machine = extractMachineName(terminal.address);
@@ -993,8 +1280,12 @@ function TerminalRowItem({
                 size={13}
               />
               <span className="truncate text-xs font-semibold text-foreground">
-                {terminalDisplayName(terminal)}
+                {displayName}
               </span>
+              <PaneMutePinBadges
+                muted={terminal.muted}
+                pinned={terminal.pinned}
+              />
               {machine !== "local" ? (
                 <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[10px] font-medium text-muted-foreground">
                   {machine}
@@ -1003,6 +1294,7 @@ function TerminalRowItem({
             </div>
             <div className="flex flex-wrap items-center gap-1">
               <HerdrCoreStatusPill terminal={terminal} />
+              {terminal.sleeping ? <SleepingPaneBadge /> : null}
               {terminal.state === "live" ? (
                 <SidebarHealthBadge health={terminal.health} />
               ) : null}
@@ -1100,7 +1392,7 @@ function TerminalRowItem({
             </Button>
           </form>
         ) : (
-          <div className="flex items-center justify-between pt-0.5">
+          <div className="flex items-center justify-between gap-1 pt-0.5">
             <button
               className="inline-flex min-w-0 max-w-full items-center gap-1 text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               onClick={onOpenAdopt}
@@ -1114,6 +1406,79 @@ function TerminalRowItem({
                   : t(m.syncToSpace)}
               </span>
             </button>
+
+            {canMutePin || canArchive ? (
+              <div className="flex shrink-0 items-center gap-0.5">
+                {canMutePin && onTogglePin ? (
+                  <button
+                    aria-label={t(
+                      terminal.pinned ? ux.paneUnpinTarget : ux.panePinTarget,
+                      { target: displayName },
+                    )}
+                    aria-pressed={Boolean(terminal.pinned)}
+                    className={cn(
+                      "inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                      terminal.pinned && "text-foreground",
+                    )}
+                    data-testid={`herdr-sidebar-pin-${terminal.address}`}
+                    data-voice-risk="never"
+                    disabled={mutatingPin}
+                    onClick={onTogglePin}
+                    title={t(
+                      terminal.pinned ? ux.paneUnpinAction : ux.panePinAction,
+                    )}
+                    type="button"
+                  >
+                    <Icon
+                      icon={terminal.pinned ? PinOffIcon : PinIcon}
+                      size={11}
+                    />
+                  </button>
+                ) : null}
+                {canMutePin && onToggleMute ? (
+                  <button
+                    aria-label={t(
+                      terminal.muted ? ux.paneUnmuteTarget : ux.paneMuteTarget,
+                      { target: displayName },
+                    )}
+                    aria-pressed={Boolean(terminal.muted)}
+                    className={cn(
+                      "inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                      terminal.muted && "text-foreground",
+                    )}
+                    data-testid={`herdr-sidebar-mute-${terminal.address}`}
+                    data-voice-risk="never"
+                    disabled={mutatingMute}
+                    onClick={onToggleMute}
+                    title={t(
+                      terminal.muted ? ux.paneUnmuteAction : ux.paneMuteAction,
+                    )}
+                    type="button"
+                  >
+                    <Icon
+                      icon={terminal.muted ? BellOffIcon : BellIcon}
+                      size={11}
+                    />
+                  </button>
+                ) : null}
+                {canArchive && onArchive ? (
+                  <button
+                    aria-label={t(ux.archiveActiveTarget, {
+                      target: displayName,
+                    })}
+                    className="inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                    data-testid={`herdr-sidebar-archive-${terminal.address}`}
+                    data-voice-risk="never"
+                    disabled={archiving}
+                    onClick={onArchive}
+                    title={t(ux.archiveActiveAction)}
+                    type="button"
+                  >
+                    <Icon icon={Archive02Icon} size={11} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         )}
       </div>

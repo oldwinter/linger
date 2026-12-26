@@ -38,6 +38,13 @@ func (s *Service) RoomRunStatuses(ctx context.Context, accountID, roomID string)
 	if err := s.enrichRoomRunRecoveryMetadata(ctx, items); err != nil {
 		return nil, err
 	}
+	runStatusMeta := make(map[string]roomRunGoalLookupMeta, len(rows))
+	for _, row := range rows {
+		runStatusMeta[row.RunID] = roomRunGoalLookupMeta{status: row.Status, finishedAt: row.FinishedAt}
+	}
+	if err := s.enrichRoomRunGoalStates(ctx, items, runStatusMeta); err != nil {
+		return nil, err
+	}
 	return items, nil
 }
 
@@ -68,7 +75,56 @@ func (s *Service) RuntimePresentationRuns(ctx context.Context, accountID, roomID
 	if err := s.enrichRoomRunRecoveryMetadata(ctx, items); err != nil {
 		return nil, internal("enrich Runtime presentation recovery metadata", err)
 	}
+	runStatusMeta := make(map[string]roomRunGoalLookupMeta, len(rows))
+	for _, row := range rows {
+		runStatusMeta[row.RunID] = roomRunGoalLookupMeta{status: row.Status, finishedAt: row.FinishedAt}
+	}
+	if err := s.enrichRoomRunGoalStates(ctx, items, runStatusMeta); err != nil {
+		return nil, internal("enrich Runtime presentation goal states", err)
+	}
 	return items, nil
+}
+
+type roomRunGoalLookupMeta struct {
+	status     string
+	finishedAt pgtype.Timestamptz
+}
+
+func (s *Service) enrichRoomRunGoalStates(ctx context.Context, items []httpapi.RoomRunStatus, meta map[string]roomRunGoalLookupMeta) error {
+	if len(items) == 0 {
+		return nil
+	}
+	runIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.RunId != "" {
+			runIDs = append(runIDs, item.RunId)
+		}
+	}
+	if len(runIDs) == 0 {
+		return nil
+	}
+	rows, err := s.queries.ListLatestAgentRuntimeGoalStateEventsByRunIDs(ctx, runIDs)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	byRunID := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		byRunID[row.LocalRunID] = row.Payload
+	}
+	for i := range items {
+		payload, ok := byRunID[items[i].RunId]
+		if !ok {
+			continue
+		}
+		info := meta[items[i].RunId]
+		if goalState := agentruntimestate.ExtractGoalStateFromEventPayload(payload, info.status, info.finishedAt); goalState != nil {
+			items[i].GoalState = goalState
+		}
+	}
+	return nil
 }
 
 func (s *Service) enrichRoomRunRecoveryMetadata(ctx context.Context, items []httpapi.RoomRunStatus) error {

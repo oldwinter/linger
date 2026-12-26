@@ -33,6 +33,10 @@ import {
   type AtAppDiscoveryMenuState,
   useAtAppDiscovery,
 } from "./at-app-discovery-lingerx";
+import {
+  type AtRearviewMenuState,
+  useAtRearviewMentions,
+} from "@/features/rearview-lingerx/use-at-rearview-mentions";
 import type { RoomDraftScope } from "../room-drafts";
 import type { ComposerDraft } from "./use-composer-draft";
 
@@ -140,6 +144,14 @@ export function useComposerPicker({
     historyScope,
     open: Boolean(mentionQuery),
     query: mentionQuery?.query ?? "",
+    tab: normalizedMentionTab,
+  });
+  const rearviewRaw = useAtRearviewMentions({
+    closePicker,
+    draft,
+    historyScope,
+    mentionQuery,
+    open: Boolean(mentionQuery),
     tab: normalizedMentionTab,
   });
   const availableMentionTabs: readonly MentionTab[] = documentMentionsEnabled
@@ -392,18 +404,24 @@ export function useComposerPicker({
     const baseIndices = atPickerItems.flatMap((item, index) =>
       isAtPickerItemSelectable(item) ? [index] : [],
     );
-    if (appDiscoveryRaw.selectableCount === 0) {
-      return baseIndices;
+    if (appDiscoveryRaw.selectableCount > 0) {
+      const offset = atPickerItems.length;
+      for (let index = 0; index < appDiscoveryRaw.selectableCount; index += 1) {
+        baseIndices.push(offset + index);
+      }
     }
-    const offset = atPickerItems.length;
-    for (let index = 0; index < appDiscoveryRaw.selectableCount; index += 1) {
-      baseIndices.push(offset + index);
+    if (rearviewRaw.selectableCount > 0) {
+      const offset = atPickerItems.length + appDiscoveryRaw.selectableCount;
+      for (let index = 0; index < rearviewRaw.selectableCount; index += 1) {
+        baseIndices.push(offset + index);
+      }
     }
     return baseIndices;
   }, [
     appDiscoveryRaw.selectableCount,
     atPickerItems,
     mentionQuery,
+    rearviewRaw.selectableCount,
     slashPickerItems,
     slashPickerOpen,
   ]);
@@ -434,12 +452,38 @@ export function useComposerPicker({
         }
       : undefined;
 
+  const rearviewOffset = atPickerItems.length + appDiscoveryRaw.selectableCount;
+  const rearviewMentions: AtRearviewMenuState | undefined =
+    rearviewRaw.hasContent
+      ? {
+          activeIndex: activeMentionIndex,
+          desktopAvailable: rearviewRaw.desktopAvailable,
+          entries: rearviewRaw.visibleEntries,
+          hasContent: rearviewRaw.hasContent,
+          isLoading: rearviewRaw.isLoading,
+          listId: mentionListId,
+          offset: rearviewOffset,
+          onSelectionChange: setMentionSelection,
+          query: mentionQuery?.query ?? "",
+          registerNavigate: rearviewRaw.registerNavigate,
+          selectEntry: rearviewRaw.selectEntry,
+        }
+      : undefined;
+
   function wrapInsertion<
     T extends { insertAtPickerItem: (item: AtPickerItem) => void },
   >(insertion: T): T {
     return {
       ...insertion,
       insertAtPickerItem(item: AtPickerItem) {
+        if (activeMentionIndex >= rearviewOffset) {
+          const entry =
+            rearviewRaw.visibleEntries[activeMentionIndex - rearviewOffset];
+          if (entry) {
+            rearviewRaw.selectEntry(entry);
+          }
+          return;
+        }
         if (activeMentionIndex >= atPickerItems.length) {
           const app =
             appDiscoveryRaw.visibleApps[
@@ -554,6 +598,15 @@ export function useComposerPicker({
     mentionListId,
     mentionQuery,
     mentionTab: effectiveMentionTab,
+    rearviewComposer: {
+      appendPublicTrailToBody: rearviewRaw.appendPublicTrailToBody,
+      attachedEntries: rearviewRaw.attachedEntries,
+      clearAttachedEntries: rearviewRaw.clearAttachedEntries,
+      jumpToSourceRoom: rearviewRaw.jumpToSourceRoom,
+      registerNavigate: rearviewRaw.registerNavigate,
+      removeAttachedEntry: rearviewRaw.removeAttachedEntry,
+    },
+    rearviewMentions,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,

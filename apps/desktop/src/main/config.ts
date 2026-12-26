@@ -24,6 +24,7 @@ import {
   POWER_AWAKE_MODES,
   type PowerAwakeMode,
 } from "../shared/power-awake-api.js";
+import { HAPTICS_MODES, type HapticsMode } from "../shared/haptics-api.js";
 import {
   DEFAULT_WATCH_PIP_PREFERENCES,
   WATCH_PIP_MAX_HEIGHT,
@@ -68,6 +69,7 @@ export const APP_MODES = ["full", "gateway"] as const;
 export type AppMode = (typeof APP_MODES)[number];
 
 export { POWER_AWAKE_MODES, type PowerAwakeMode };
+export { HAPTICS_MODES, type HapticsMode };
 
 export const GATEWAY_CONSOLE_THEMES = [
   "system",
@@ -737,7 +739,27 @@ const desktopCompanionEndpointField = z
   .refine(isValidCompanionEndpointUrl)
   .optional();
 const desktopCompanionAutoSyncField = z.boolean().optional();
+const companionConfigStrict = z.object({
+  manualVirtualNetHosts: z
+    .array(z.string().trim().min(1).max(253))
+    .max(8)
+    .optional(),
+  manualVirtualNetHostsPendingSync: z.boolean().optional(),
+});
+const companionConfigTolerant = z
+  .object({
+    manualVirtualNetHosts: z
+      .array(z.string().trim().min(1).max(253))
+      .max(8)
+      .optional()
+      .catch(undefined),
+    manualVirtualNetHostsPendingSync: z.boolean().optional().catch(undefined),
+  })
+  .optional()
+  .catch(undefined);
+export type CompanionConfig = z.infer<typeof companionConfigStrict>;
 const desktopHideDockOnCloseField = z.boolean().default(false);
+const desktopHapticsModeField = z.enum(HAPTICS_MODES).optional();
 
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
@@ -811,9 +833,11 @@ export const strictDesktopConfig = z.object({
   shortcuts: desktopShortcutsStrictField,
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
+  companion: companionConfigStrict.optional(),
   developerMode: developerModeConfigSchema.optional(),
   assistantWorkspaces: assistantWorkspacesConfig.optional(),
   hideDockOnClose: desktopHideDockOnCloseField,
+  hapticsMode: desktopHapticsModeField,
   powerAwake: powerAwakeConfigStrictField,
 });
 
@@ -911,6 +935,9 @@ export const desktopConfig = z.object({
   // itself is owned separately so Companion stays conflict-free.
   companionEndpoint: desktopCompanionEndpointField.catch(undefined),
   companionAutoSync: desktopCompanionAutoSyncField.catch(undefined),
+  // Host-managed manual virtual LAN hosts (EasyTier/ZeroTier/WireGuard/etc.)
+  // synced to TeamHub mobilegateway for direct phone pairing.
+  companion: companionConfigTolerant,
   // LingerX Developer Mode preferences and opt-in loopback CDP port.
   developerMode: developerModeConfigSchema.optional().catch(undefined),
   // LingerX Assistant visible working folder root and per-assistant overrides.
@@ -918,6 +945,7 @@ export const desktopConfig = z.object({
   // macOS-only preference: hide the Dock icon after closing the main window so
   // LingerX stays in the menu bar only (never hides when the tray is unavailable).
   hideDockOnClose: desktopHideDockOnCloseField.catch(false),
+  hapticsMode: desktopHapticsModeField.catch(undefined),
   // Smart Power Awake Guard preferences (on-demand sleep prevention while
   // assistants or local models are active, with low-battery auto-pause).
   powerAwake: powerAwakeConfigTolerantField,

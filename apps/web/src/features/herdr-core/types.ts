@@ -33,6 +33,100 @@ export type HerdrCoreConversationPendingSubagent =
 export type HerdrCoreConversationPageResponse =
   components["schemas"]["HerdrCoreConversationPageResponse"];
 
+export type HerdrCorePermissionMode =
+  components["schemas"]["HerdrCorePermissionMode"];
+
+export type HerdrCoreSleepSettings =
+  components["schemas"]["HerdrCoreSleepSettings"];
+
+export type HerdrCoreSleepSettingsUpdateRequest =
+  components["schemas"]["HerdrCoreSleepSettingsUpdateRequest"];
+
+export type HerdrCoreArchiveEntry =
+  components["schemas"]["HerdrCoreArchiveEntry"];
+
+export type HerdrCoreArchiveListResponse =
+  components["schemas"]["HerdrCoreArchiveListResponse"];
+
+export type HerdrCoreArchiveCreateRequest =
+  components["schemas"]["HerdrCoreArchiveCreateRequest"];
+
+export type HerdrCoreArchiveCreateResponse =
+  components["schemas"]["HerdrCoreArchiveCreateResponse"];
+
+export type HerdrCoreArchiveReopenRequest =
+  components["schemas"]["HerdrCoreArchiveReopenRequest"];
+
+export interface HerdrCoreArchiveReopenResponse {
+  readonly reopened_id: string;
+  readonly cwd: string;
+  readonly terminal: HerdrCoreTerminal;
+}
+
+export type HerdrCoreArchiveDeleteResponse =
+  components["schemas"]["HerdrCoreArchiveDeleteResponse"];
+
+export interface HerdrCoreArchiveConversationQuery {
+  readonly id: string;
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export type HerdrCoreCheckpointPoint =
+  components["schemas"]["HerdrCoreCheckpointPoint"];
+
+export type HerdrCoreRewindMode = components["schemas"]["HerdrCoreRewindMode"];
+
+export interface HerdrCoreRewindPointsQuery {
+  readonly address: string;
+  readonly cwd?: string;
+}
+
+export type HerdrCoreRewindPointsResponse =
+  components["schemas"]["HerdrCoreRewindPointsResponse"];
+
+export interface HerdrCoreRewindPreviewQuery {
+  readonly address: string;
+  readonly message_id: string;
+  readonly cwd?: string;
+}
+
+export type HerdrCoreRewindPreviewResponse =
+  components["schemas"]["HerdrCoreRewindPreviewResponse"];
+
+export type HerdrCoreRewindRequest =
+  components["schemas"]["HerdrCoreRewindRequest"];
+
+export type HerdrCoreRewindResponse =
+  components["schemas"]["HerdrCoreRewindResponse"];
+
+export type HerdrCoreBranchMode = components["schemas"]["HerdrCoreBranchMode"];
+
+export type HerdrCoreBranchRequest =
+  components["schemas"]["HerdrCoreBranchRequest"];
+
+export type HerdrCoreBranchResponse =
+  components["schemas"]["HerdrCoreBranchResponse"];
+
+export interface HerdrCoreSearchQuery {
+  readonly q: string;
+  readonly limit?: number;
+}
+
+export type HerdrCoreSearchHit = components["schemas"]["HerdrCoreSearchHit"];
+
+export type HerdrCoreSearchResponse =
+  components["schemas"]["HerdrCoreSearchResponse"];
+
+export type HerdrCoreMutesUpdateRequest =
+  components["schemas"]["HerdrCoreMutesUpdateRequest"];
+
+export type HerdrCorePinsUpdateRequest =
+  components["schemas"]["HerdrCorePinsUpdateRequest"];
+
+export type HerdrCoreMutesPinsResponse =
+  components["schemas"]["HerdrCoreMutesPinsResponse"];
+
 export interface HerdrCoreConversationQuery {
   readonly address: string;
   readonly before?: number;
@@ -196,6 +290,10 @@ export interface HerdrCoreTerminal {
   readonly status_ms?: number | null;
   readonly foreground?: HerdrCoreTerminalForeground | null;
   readonly health?: HerdrCoreTerminalHealth | null;
+  readonly muted?: boolean;
+  readonly pinned?: boolean;
+  readonly sleeping?: boolean;
+  readonly permission_mode?: HerdrCorePermissionMode;
 }
 
 export interface HerdrCoreMachine {

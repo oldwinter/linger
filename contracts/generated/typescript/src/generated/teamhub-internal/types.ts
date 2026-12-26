@@ -3153,6 +3153,21 @@ export interface components {
       room_id?: components["schemas"]["Id"];
     };
     AgentRuntimeCommandId: string;
+    /** @enum {string} */
+    GoalStateStatus: "active" | "completed" | "cancelled";
+    /**
+     * Format: date-time
+     * @description UTC timestamp in RFC 3339 format with an explicit offset.
+     * @example 2026-07-21T10:15:30Z
+     */
+    Timestamp: string;
+    /** @description Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives. */
+    GoalState: {
+      status: components["schemas"]["GoalStateStatus"];
+      objective?: string;
+      started_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
     AgentRuntimeWorkingStatusChangedEvent: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -3173,6 +3188,7 @@ export interface components {
       queue_ahead?: number;
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
       title?: string;
+      goal_state?: components["schemas"]["GoalState"];
     };
     AgentRuntimePlanStep: {
       content: string;
@@ -3604,12 +3620,6 @@ export interface components {
       /** @description Diagnostic text for display; never matched on. */
       detail?: string;
     };
-    /**
-     * Format: date-time
-     * @description UTC timestamp in RFC 3339 format with an explicit offset.
-     * @example 2026-07-21T10:15:30Z
-     */
-    Timestamp: string;
     LocalModelGpu: {
       index: number;
       uuid?: string;

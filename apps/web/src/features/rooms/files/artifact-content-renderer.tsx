@@ -1,7 +1,7 @@
 import { PreviewZoom } from "./preview-zoom-lingerx";
 import { MinusSignIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -87,6 +87,7 @@ export function ArtifactContentRenderer({
       <ImagePreview
         filename={filename}
         fill={kind === "svg"}
+        key={`${kind}:${objectUrl}:${filename}`}
         objectUrl={objectUrl}
       />
     );
@@ -107,11 +108,17 @@ function ImagePreview({
   objectUrl: string;
 }) {
   const t = useT();
-  const [zoom, setZoom] = useState(1);
+  const imageKey = `${objectUrl}\0${filename}`;
+  const [zoomState, setZoomState] = useState<{ key: string; zoom: number }>({
+    key: imageKey,
+    zoom: 1,
+  });
+  const zoom = zoomState.key === imageKey ? zoomState.zoom : 1;
   const zoomPercentage = Math.round(zoom * 100);
 
   function updateZoom(nextZoom: number) {
-    setZoom(Math.min(2, Math.max(0.5, Number(nextZoom.toFixed(1)))));
+    const clamped = Math.min(2, Math.max(0.5, Number(nextZoom.toFixed(1))));
+    setZoomState({ key: imageKey, zoom: clamped });
   }
 
   return (
@@ -150,7 +157,7 @@ function ImagePreview({
         <button
           aria-label={t(m.resetImageZoom)}
           className="h-8 min-w-12 border-x border-app-border px-2 text-xs font-medium tabular-nums text-app-body transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          onClick={() => setZoom(1)}
+          onClick={() => updateZoom(1)}
           type="button"
         >
           {zoomPercentage}%
@@ -169,6 +176,14 @@ function ImagePreview({
   );
 }
 
+type MermaidRenderResult =
+  | {
+      readonly kind: "error";
+      readonly message: string;
+      readonly source: string;
+    }
+  | { readonly kind: "ready"; readonly source: string; readonly svg: string };
+
 function MermaidPreview({
   filename,
   onError,
@@ -179,27 +194,35 @@ function MermaidPreview({
   source: string;
 }) {
   const t = useT();
-  const [rendered, setRendered] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<MermaidRenderResult | null>(null);
+  const renderSeqRef = useRef(0);
+  const onErrorRef = useRef(onError);
+
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
 
   useEffect(() => {
     let active = true;
+    const seq = ++renderSeqRef.current;
     const controller = new AbortController();
 
     void (async () => {
       try {
-        const result = await renderMermaidSvg(source, {
+        const renderedSvg = await renderMermaidSvg(source, {
           signal: controller.signal,
         });
-        if (active) setRendered(result);
+        if (active && seq === renderSeqRef.current) {
+          setResult({ kind: "ready", source, svg: renderedSvg });
+        }
       } catch (renderError) {
-        if (active) {
+        if (active && seq === renderSeqRef.current) {
           const message =
             renderError instanceof Error
               ? renderError.message
               : translate(m.mermaidRenderFailed);
-          setError(message);
-          onError?.(message);
+          setResult({ kind: "error", message, source });
+          onErrorRef.current?.(message);
         }
       }
     })();
@@ -208,20 +231,24 @@ function MermaidPreview({
       active = false;
       controller.abort();
     };
-  }, [onError, source]);
+  }, [source]);
 
-  if (error) {
+  const currentResult = result?.source === source ? result : null;
+
+  if (currentResult?.kind === "error") {
     return (
       <div className="flex min-h-full items-center justify-center p-6 text-center">
         <div>
           <p className="text-sm font-semibold">{t(m.diagramPreviewFailed)}</p>
-          <p className="mt-1 max-w-lg text-xs text-app-subtle">{error}</p>
+          <p className="mt-1 max-w-lg text-xs text-app-subtle">
+            {currentResult.message}
+          </p>
         </div>
       </div>
     );
   }
 
-  if (!rendered) {
+  if (currentResult?.kind !== "ready") {
     return (
       <div
         aria-label={t(m.renderingMermaid)}
@@ -235,9 +262,9 @@ function MermaidPreview({
 
   return (
     <MermaidSvgPreview
-      key={rendered}
+      key={currentResult.svg}
       title={t(m.previewFile, { name: filename })}
-      svg={rendered}
+      svg={currentResult.svg}
     />
   );
 }

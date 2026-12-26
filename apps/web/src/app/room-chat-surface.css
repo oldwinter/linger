@@ -2239,6 +2239,7 @@ button.question-choice:focus-visible {
 
 .room-chat-column {
   container-type: inline-size;
+  width: 100%;
 }
 
 .room-chat-column .room-readable {
@@ -3445,9 +3446,10 @@ button.question-choice:focus-visible {
     right: auto;
     left: 0;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    max-width: none;
+    gap: 4px 6px;
+    max-width: min(calc(100cqi - 44px), calc(100vw - 56px));
     margin: 0;
     transform: none;
   }
@@ -3643,9 +3645,10 @@ button.question-choice:focus-visible {
     right: auto;
     left: 0;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    max-width: none;
+    gap: 4px 6px;
+    max-width: min(calc(100cqi - 44px), calc(100vw - 56px));
     margin: 0;
     transform: none;
   }
@@ -3773,9 +3776,10 @@ button.question-choice:focus-visible {
     right: auto;
     left: 0;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    max-width: none;
+    gap: 2px 6px;
+    max-width: min(calc(100cqi - 44px), calc(100vw - 56px));
     margin: 0;
     transform: none;
   }
@@ -3787,7 +3791,9 @@ button.question-choice:focus-visible {
     right: 0;
     left: auto;
     flex-direction: row-reverse;
+    flex-wrap: wrap;
     align-items: center;
+    max-width: min(calc(100cqi - 44px), calc(100vw - 56px));
     margin: 0;
     transform: none;
   }
@@ -3799,7 +3805,9 @@ button.question-choice:focus-visible {
   }
 
   .message-row-actions {
+    flex-wrap: wrap;
     gap: 2px;
+    max-width: 100%;
     padding: 0;
     background: transparent;
     pointer-events: auto;
@@ -3841,6 +3849,34 @@ button.question-choice:focus-visible {
 
   .message-action-tooltip {
     display: none;
+  }
+}
+
+@media (max-width: 430px) {
+  .room-message-bubble > .message-row-meta,
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-meta {
+    gap: 2px 4px;
+    max-width: calc(100vw - 56px);
+  }
+
+  .message-row-actions {
+    gap: 1px;
+  }
+
+  .message-row-actions button {
+    min-width: 32px;
+    min-height: 36px;
+  }
+
+  .message-row-actions .message-inline-action-button {
+    width: 32px !important;
+    height: 36px !important;
+  }
+
+  .message-row-actions .message-inline-action-button::before {
+    inset: 4px 2px;
   }
 }
 

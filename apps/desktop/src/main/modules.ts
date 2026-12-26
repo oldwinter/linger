@@ -5,6 +5,7 @@ import type {
   ConfiguredUpdateChannel,
   DesktopUpdateOpenPanelPayload,
   DockVisibilityStateSnapshot,
+  HapticsStateSnapshot,
   IMessageStatus,
   PowerAwakeStateSnapshot,
   WatchPipDesktopState,
@@ -67,6 +68,7 @@ export interface BusEvents {
   "driver-update.changed": [];
   "gateway-mode.changed": [];
   "grants.changed": [];
+  "haptics.changed": [state: HapticsStateSnapshot];
   "hud-island.changed": [];
   // Active account interface mode ("simple" | "expert") synced from the main window.
   "interface-mode.changed": [mode: "simple" | "expert" | null];

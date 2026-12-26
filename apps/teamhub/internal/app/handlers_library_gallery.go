@@ -35,14 +35,19 @@ func (a *App) listLibraryGalleryImages(c *gin.Context) {
 	if params.Q != nil {
 		query = *params.Q
 	}
+	hiddenOnly := false
+	if params.HiddenOnly != nil {
+		hiddenOnly = *params.HiddenOnly
+	}
 	page, err := a.documents.ListGallery(c.Request.Context(), document.ListGalleryInput{
-		AccountID: currentPrincipal(c).Session.AccountID,
-		TenantID:  c.Param("tenantId"),
-		Origin:    origin,
-		RoomID:    roomID,
-		Query:     query,
-		Cursor:    cursor,
-		Limit:     limit,
+		AccountID:  currentPrincipal(c).Session.AccountID,
+		TenantID:   c.Param("tenantId"),
+		Origin:     origin,
+		RoomID:     roomID,
+		Query:      query,
+		HiddenOnly: hiddenOnly,
+		Cursor:     cursor,
+		Limit:      limit,
 	})
 	if a.writeUnifiedDocumentError(c, "list Library Gallery images", err) {
 		return
@@ -80,11 +85,13 @@ func (a *App) listLibraryGalleryImages(c *gin.Context) {
 			ImageCount: room.ImageCount,
 		})
 	}
+	hiddenCount := page.HiddenCount
 	c.JSON(http.StatusOK, httpapi.LibraryGalleryPage{
-		Items:      items,
-		TotalCount: page.TotalCount,
-		Rooms:      rooms,
-		Page:       documentPageMeta(page.NextCursor, page.HasMore),
+		Items:       items,
+		TotalCount:  page.TotalCount,
+		HiddenCount: &hiddenCount,
+		Rooms:       rooms,
+		Page:        documentPageMeta(page.NextCursor, page.HasMore),
 	})
 }
 
@@ -98,6 +105,34 @@ func (a *App) hideLibraryGalleryImage(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func (a *App) restoreLibraryGalleryImage(c *gin.Context) {
+	result, err := a.documents.RestoreGalleryItem(c.Request.Context(), document.RestoreGalleryItemInput{
+		AccountID:         currentPrincipal(c).Session.AccountID,
+		TenantID:          c.Param("tenantId"),
+		DocumentVersionID: c.Param("documentVersionId"),
+	})
+	if a.writeUnifiedDocumentError(c, "restore Library Gallery image", err) {
+		return
+	}
+	c.JSON(http.StatusOK, httpapi.LibraryGalleryRestoreResult{
+		DocumentVersionId: result.DocumentVersionID,
+		Restored:          result.Restored,
+	})
+}
+
+func (a *App) restoreAllLibraryGalleryImages(c *gin.Context) {
+	result, err := a.documents.RestoreAllGallery(c.Request.Context(), document.RestoreAllGalleryInput{
+		AccountID: currentPrincipal(c).Session.AccountID,
+		TenantID:  c.Param("tenantId"),
+	})
+	if a.writeUnifiedDocumentError(c, "restore all Library Gallery images", err) {
+		return
+	}
+	c.JSON(http.StatusOK, httpapi.LibraryGalleryRestoreAllResult{
+		RestoredCount: result.RestoredCount,
+	})
 }
 
 func (a *App) clearLibraryGalleryImages(c *gin.Context) {

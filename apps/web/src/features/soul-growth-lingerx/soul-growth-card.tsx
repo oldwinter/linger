@@ -118,7 +118,16 @@ function mapRunNowFeedback(
  * Desktop preload bridge (`window.lingerDesktop.soulGrowth`) and degrades
  * gracefully in plain browser sessions without errors.
  */
-export function SoulGrowthCard({
+export function SoulGrowthCard(props: SoulGrowthCardProps) {
+  return (
+    <ScopedSoulGrowthCard
+      key={JSON.stringify([props.tenantId, props.agentId])}
+      {...props}
+    />
+  );
+}
+
+function ScopedSoulGrowthCard({
   agentId,
   compact = false,
   context = "helper",
@@ -143,12 +152,19 @@ export function SoulGrowthCard({
     staleTime: 15_000,
   });
 
+  function applyStatus(status: SoulGrowthStatusResponse) {
+    const queryKey = soulGrowthQueryKey(tenantId, agentId);
+    // A background read started before this write may resolve after it.
+    void queryClient.cancelQueries({ queryKey, exact: true });
+    queryClient.setQueryData(queryKey, status);
+  }
+
   const updateConfigMutation = useMutation({
     mutationFn: (patch: Omit<SoulGrowthConfigPatchInput, "tenantId">) =>
       bridge!.updateConfig({ tenantId, ...patch }),
     onSuccess: (nextConfig) => {
-      queryClient.setQueryData<SoulGrowthStatusResponse>(
-        soulGrowthQueryKey(tenantId, agentId),
+      queryClient.setQueriesData<SoulGrowthStatusResponse>(
+        { queryKey: ["soul-growth-lingerx", tenantId] },
         (prev) => (prev ? { ...prev, config: nextConfig } : prev),
       );
       setFeedback(null);
@@ -164,10 +180,7 @@ export function SoulGrowthCard({
   const runNowMutation = useMutation({
     mutationFn: () => bridge!.runNow({ tenantId, agentId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+      applyStatus(result.status);
       setFeedback(mapRunNowFeedback(result.outcome, t));
     },
     onError: () => {
@@ -182,10 +195,7 @@ export function SoulGrowthCard({
     mutationFn: (traitId: string) =>
       bridge!.deleteTrait({ tenantId, agentId, traitId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+      applyStatus(result.status);
       setFeedback(null);
     },
     onError: () => {
@@ -201,10 +211,7 @@ export function SoulGrowthCard({
     mutationFn: (traitId: string) =>
       bridge!.toggleLockTrait({ tenantId, agentId, traitId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+      applyStatus(result.status);
       setFeedback(null);
     },
     onError: () => {
@@ -219,10 +226,7 @@ export function SoulGrowthCard({
   const restoreReplacedMutation = useMutation({
     mutationFn: () => bridge!.restoreReplacedTrait({ tenantId, agentId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+      applyStatus(result.status);
       if (result.restored) {
         setReplacedOpen(false);
         setFeedback({ tone: "success", text: t(m.feedbackRestored) });

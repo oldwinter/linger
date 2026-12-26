@@ -322,6 +322,8 @@
     version: "0.13.0",
     tag: "v0.13.0",
     copyTimer: null,
+    copyRequest: 0,
+    previewRequest: 0,
     scriptCache: {},
   };
 
@@ -444,6 +446,14 @@
   }
 
   function applyOsTab(tab) {
+    if (tab !== state.osTab) {
+      state.copyRequest++;
+      if (state.copyTimer) clearTimeout(state.copyTimer);
+      var copyBtn = document.getElementById("copy-cmd-btn");
+      var label = document.getElementById("copy-cmd-label");
+      if (copyBtn) copyBtn.classList.remove("is-copied");
+      if (label) label.textContent = t("copyBtn");
+    }
     state.osTab = tab === "windows" ? "windows" : "unix";
     var cfg = INSTALL_COMMANDS[state.osTab];
     var tabButtons = document.querySelectorAll("[data-os-tab]");
@@ -528,12 +538,13 @@
   }
 
   function copyInstallCommand() {
+    var request = ++state.copyRequest;
     var cmd = INSTALL_COMMANDS[state.osTab].command;
     var btn = document.getElementById("copy-cmd-btn");
     var label = document.getElementById("copy-cmd-label");
 
     function showCopied() {
-      if (!btn || !label) return;
+      if (request !== state.copyRequest || !btn || !label) return;
       btn.classList.add("is-copied");
       label.textContent = t("copiedBtn");
       if (state.copyTimer) clearTimeout(state.copyTimer);
@@ -550,6 +561,7 @@
     }
 
     function fallbackCopy() {
+      if (request !== state.copyRequest) return;
       var area = document.createElement("textarea");
       area.value = cmd;
       area.setAttribute("readonly", "");
@@ -558,8 +570,7 @@
       document.body.appendChild(area);
       area.select();
       try {
-        document.execCommand("copy");
-        showCopied();
+        if (document.execCommand("copy")) showCopied();
       } catch {
         // Ignore clipboard failure in locked-down contexts.
       } finally {
@@ -569,6 +580,7 @@
   }
 
   function loadScriptPreview(scriptPath) {
+    var request = ++state.previewRequest;
     var titleEl = document.getElementById("script-preview-title");
     var codeEl = document.getElementById("script-preview-code");
     if (titleEl) titleEl.textContent = scriptPath;
@@ -585,10 +597,12 @@
         return res.text();
       })
       .then(function (text) {
+        if (request !== state.previewRequest) return;
         state.scriptCache[scriptPath] = text;
         codeEl.textContent = text;
       })
       .catch(function () {
+        if (request !== state.previewRequest) return;
         codeEl.textContent =
           "Unable to preview inline. Open " + scriptPath + " directly.";
       });
