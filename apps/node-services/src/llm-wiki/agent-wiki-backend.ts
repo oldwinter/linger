@@ -1118,8 +1118,8 @@ ${renderExcerpts(
           page.definition,
           payload,
           this.#previous(page.path),
-          meta?.model,
           page.removedRefs,
+          meta?.model,
         );
         if (result.ok) done.add(page.path);
         return result;
@@ -1139,8 +1139,8 @@ ${renderExcerpts(
     definition: PersonalWikiNodeType,
     payload: Readonly<Record<string, unknown>>,
     previous: string | undefined,
-    compilerModel?: string,
     deletedRefs?: readonly string[],
+    compilerModel?: string,
   ): Promise<AgentObservation> {
     try {
       const markdown = renderWikiPage(
@@ -1873,6 +1873,7 @@ ${renderExcerpts(
           task.definition,
           payload,
           previous,
+          undefined,
           meta?.model,
         );
         if (result.ok) accepted = true;
