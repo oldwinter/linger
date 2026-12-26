@@ -1,10 +1,11 @@
+import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   C9_2_SOAK_THRESHOLDS,
@@ -19,6 +20,8 @@ import {
   parseArgs,
   runMultimodalSoak,
   sanitizeLedgerText,
+  startSupervisedMockGateway,
+  localFetch,
   serializeLedger,
   writeLedger,
   validateLoopbackGatewayUrl,
@@ -747,7 +750,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         report.metrics.crashRecovery.staleEpochRejections,
       ).toBeGreaterThanOrEqual(3);
       expect(report.metrics.orphans.count).toBe(0);
-      expect(report.metrics.memory.oomEvents).toBe(0);
+      expect(report.metrics.memory.oomEvents).toBeNull();
       expect(report.hardwareFitFeedback.llmEvictionMeasured).toBe(true);
 
       const savedJson = JSON.parse(await readFile(jsonPath, "utf8"));
@@ -795,5 +798,200 @@ describe("soak ledger inputs", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// All handles, IPC events and proxy traffic in this suite are in memory.
+describe("managed worker lifecycle", () => {
+  function harness({
+    start = "ready",
+    listenError = false,
+    fallback = false,
+    rss = 1024,
+  } = {}) {
+    const handles = [];
+    let proxy;
+    const spawnChild = vi.fn((_bin, _args, options) => {
+      const epoch = Number(options.env.SOAK_EPOCH);
+      const child = Object.assign(new EventEmitter(), {
+        pid: 42,
+        connected: true,
+        exitCode: null,
+        signalCode: null,
+        kill: vi.fn((signal) => {
+          if (fallback)
+            throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+          child.emit("exit", null, signal);
+          return true;
+        }),
+        send: vi.fn(() => child.emit("exit", 137, null)),
+        disconnect: vi.fn(() => {
+          child.connected = false;
+          child.emit("exit", 0, null);
+        }),
+      });
+      handles.push(child);
+      queueMicrotask(() => {
+        if (start === "error") child.emit("error", new Error("spawn failed"));
+        else if (start === "timeout") return;
+        else if (start === "early" && epoch > 1) child.emit("exit", 1, null);
+        else
+          child.emit("message", {
+            event: "ready",
+            pid: 42,
+            epoch,
+            port: 8000 + epoch,
+          });
+      });
+      return child;
+    });
+    const createProxy = (handler) => {
+      proxy = handler;
+      const server = Object.assign(new EventEmitter(), {
+        listening: false,
+        listen: (_port, _host, cb) => {
+          if (listenError) server.emit("error", new Error("listen failed"));
+          else {
+            server.listening = true;
+            cb();
+          }
+        },
+        close: (done) => {
+          server.listening = false;
+          done();
+        },
+        address: () => ({ port: 9000 }),
+      });
+      return server;
+    };
+    const request = vi.fn(async (url, init) => {
+      expect(init.redirect).toBe("error");
+      const { port, pathname } = new URL(url);
+      if (port !== "9000") {
+        const epoch = Number(port) - 8000;
+        return Response.json(
+          { epoch, rssBytes: rss },
+          { headers: { "x-linger-worker-epoch": String(epoch) } },
+        );
+      }
+      return new Promise((resolve) => {
+        let status;
+        const res = Object.assign(new EventEmitter(), {
+          writeHead(code) {
+            status = code;
+          },
+          end(body) {
+            resolve(new Response(body, { status }));
+          },
+        });
+        proxy(
+          Object.assign([], { method: "GET", url: pathname, headers: {} }),
+          res,
+        );
+      });
+    });
+    return {
+      handles,
+      launch: () =>
+        startSupervisedMockGateway({ spawnChild, createProxy, request }),
+    };
+  }
+
+  it.each(["error", "timeout", "listen"])(
+    "closes provisional handles on %s failure",
+    async (start) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fixture = harness({ start, listenError: start === "listen" });
+        const failed = expect(fixture.launch()).rejects.toThrow(
+          /spawn failed|listen failed|timed out/,
+        );
+        await vi.advanceTimersByTimeAsync(10_000);
+        await failed;
+        expect(fixture.handles[0].disconnect).toHaveBeenCalledOnce();
+        expect(fixture.handles[0].kill).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("never signals an already exited replacement, including reused PID labels", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const fixture = harness({ start: "early" });
+      const gateway = await fixture.launch();
+      const failed = expect(gateway.injectSigkill()).rejects.toThrow(
+        /before ready/,
+      );
+      await vi.advanceTimersByTimeAsync(120);
+      await failed;
+      expect((await gateway.close()).orphanPids).toEqual([]);
+      expect(fixture.handles[1].kill).not.toHaveBeenCalled();
+      expect(fixture.handles[1].disconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])(
+    "requires a proxy rejection per epoch and separates fallback %s",
+    async (fallback) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fixture = harness({ fallback, rss: NaN });
+        const gateway = await fixture.launch();
+        expect(await gateway.sampleWorkerRssBytes()).toBeNull();
+        for (let i = 0; i < 3; i++) {
+          const injection = gateway.injectSigkill();
+          await vi.advanceTimersByTimeAsync(120 * 2 ** i);
+          expect(await injection).toMatchObject({
+            epoch: i + 1,
+            epochAfter: i + 2,
+            fenced: true,
+            killed: !fallback,
+          });
+        }
+        const summary = gateway.getRecoverySummary();
+        expect(summary.staleEpochRejections).toBe(3);
+        expect(summary.recoveryHistory.map((event) => event.signal)).toEqual(
+          Array(3).fill(fallback ? "exit_137" : "SIGKILL"),
+        );
+        expect((await gateway.close()).orphanPids).toEqual([]);
+        expect(fixture.handles[3].disconnect).toHaveBeenCalledOnce();
+        expect(fixture.handles[3].kill).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+describe("soak observations", () => {
+  it("rejects partial or non-finite tree RSS instead of accepting parent-only totals", () => {
+    expect(
+      computeProcessTreeMetrics("42 1 1024 Ss\n43 42 NaN S", [42])
+        .totalRssBytes,
+    ).toBeNull();
+    expect(
+      computeProcessTreeMetrics("42 1 1024 Ss\n43 42 2048 S", [42])
+        .totalRssBytes,
+    ).toBe(3072 * 1024);
+  });
+
+  it("requires redirect errors and closes a failed response body", async () => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }), {
+      status: 503,
+    });
+    const request = vi.fn(async () => response);
+    await localFetch("http://127.0.0.1:8000/health", {}, request);
+    expect(request).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ redirect: "error" }),
+    );
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

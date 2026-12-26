@@ -567,11 +567,11 @@ export function computeProcessTreeMetrics(psOutput, rootPids) {
   for (const rawLine of String(psOutput ?? "").split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    const match = trimmed.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)/u);
+    const match = trimmed.match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)/u);
     if (!match) continue;
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
-    const rssKiB = Number(match[3]);
+    const rssKiB = /^\d+$/u.test(match[3]) ? Number(match[3]) : NaN;
     const procStat = match[4];
     if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue;
     const row = { pid, ppid, rssBytes: rssKiB * 1024, stat: procStat };
@@ -621,7 +621,7 @@ export function computeProcessTreeMetrics(psOutput, rootPids) {
     treePids: [...visited],
     descendantPids,
     defunctPids,
-    totalRssBytes,
+    totalRssBytes: Number.isSafeInteger(totalRssBytes) ? totalRssBytes : null,
   };
 }
 
@@ -848,20 +848,31 @@ function sampleVmStatDarwin() {
   }
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+// Place the redirect policy and a hard upper bound on each local request,
+// including response body reads. Callers may supply a shorter sampling signal.
+export async function localFetch(url, init = {}, request = fetch) {
+  const timeout = AbortSignal.timeout(30_000);
+  const signal = init.signal
+    ? AbortSignal.any([init.signal, timeout])
+    : timeout;
+  signal.throwIfAborted();
+  const response = await request(url, { ...init, redirect: "error", signal });
+  if (!response.ok) await response.body?.cancel().catch(() => {});
+  return response;
+}
+
+function validRss(value) {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 function buildWorkerInlineScript() {
   // Real child Node HTTP worker serving all 5 local multimodal protocols on 127.0.0.1:0.
   return `
 const http = require("node:http");
+process.once("disconnect", () => process.exit(0));
+process.on("message", (msg) => {
+  if (msg?.type === "exit_137") process.exit(137);
+});
 const epoch = Number(process.env.SOAK_EPOCH || "1");
 const ocrTexts = ${JSON.stringify(OCR_QUALITY_CORPUS.map((c) => c.expectedText))};
 const asrTexts = ${JSON.stringify(ASR_QUALITY_CORPUS.map((c) => c.expectedText))};
@@ -889,21 +900,6 @@ function readBody(req, limitBytes) {
 const server = http.createServer(async (req, res) => {
   res.setHeader("X-Linger-Worker-Epoch", String(epoch));
   try {
-    if (req.url === "/_internal/crash-137" && req.method === "POST") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, exiting: 137 }), () => {
-        process.exit(137);
-      });
-      return;
-    }
-    if (req.url === "/_internal/shutdown" && req.method === "POST") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, exiting: 0 }), () => {
-        server.close(() => process.exit(0));
-        setTimeout(() => process.exit(0), 50).unref();
-      });
-      return;
-    }
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", epoch, rssBytes: process.memoryUsage().rss }));
@@ -1022,9 +1018,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+server.once("error", () => process.exit(1));
 server.listen(0, "127.0.0.1", () => {
   const addr = server.address();
-  process.stdout.write(JSON.stringify({ event: "ready", port: addr.port, pid: process.pid, epoch }) + "\\n");
+  process.send({ event: "ready", port: addr.port, pid: process.pid, epoch });
 });
 `;
 }
@@ -1039,282 +1036,366 @@ export function isCurrentWorkerResponse(dispatched, received, current) {
  * Starts a supervised real child-process sidecar + loopback Unified Gateway
  * facade implementing #2011 bounded backoff auto-restart and epoch fencing.
  */
-export async function startSupervisedMockGateway() {
+// Only the returned ChildProcess owns a worker. Numeric PIDs are ledger data.
+function liveWorker(record) {
+  return (
+    record &&
+    !record.exited &&
+    record.child.pid > 0 &&
+    record.child.exitCode === null &&
+    record.child.signalCode === null
+  );
+}
+
+async function within(promise, ms, message) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function startSupervisedMockGateway({
+  spawnChild = spawn,
+  createProxy = createServer,
+  request = fetch,
+} = {}) {
   const workerCode = buildWorkerInlineScript();
+  const owned = new Set();
   const spawnedPids = [];
-  const exitedPids = new Set();
-  const workerPortsByPid = new Map();
+  const recoveryHistory = [];
   let currentEpoch = 0;
   let worker = null;
-  let workerPort = 0;
   let closing = false;
-  let restartingPromise = null;
+  let restarting = null;
   let staleEpochRejections = 0;
-  const recoveryHistory = [];
+  let replay = null;
+  let proxyServer;
 
   async function spawnWorker() {
-    currentEpoch += 1;
-    const epoch = currentEpoch;
+    const epoch = ++currentEpoch;
     const startMs = performance.now();
-    const child = spawn(process.execPath, ["-e", workerCode], {
-      env: { ...process.env, SOAK_EPOCH: String(epoch) },
-      stdio: ["ignore", "pipe", "pipe"],
+    const child = spawnChild(process.execPath, ["-e", workerCode], {
+      env: { SOAK_EPOCH: String(epoch) },
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
       windowsHide: true,
     });
-    spawnedPids.push(child.pid);
-
-    const ready = await new Promise((resolve, reject) => {
-      let buf = "";
-      const timer = setTimeout(
-        () => reject(new Error("Mock worker startup timed out")),
-        10_000,
-      );
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => {
-        buf += chunk;
-        const nl = buf.indexOf("\n");
-        if (nl >= 0) {
-          clearTimeout(timer);
-          try {
-            resolve(JSON.parse(buf.slice(0, nl)));
-          } catch (err) {
-            reject(err);
-          }
-        }
-      });
-      child.once("exit", (code, sig) => {
-        clearTimeout(timer);
-        reject(
-          new Error(
-            `Mock worker exited before ready (code=${code}, sig=${sig})`,
-          ),
-        );
-      });
-    });
-
-    worker = child;
-    workerPort = ready.port;
-    workerPortsByPid.set(child.pid, ready.port);
-    const startupMs = roundNum(performance.now() - startMs, 1);
-
-    child.once("exit", (code, signal) => {
-      exitedPids.add(child.pid);
-      if (closing || worker !== child) return;
+    const ready = Promise.withResolvers();
+    const exit = Promise.withResolvers();
+    const record = { child, epoch, exited: false, exit: exit.promise, port: 0 };
+    owned.add(record);
+    const onExit = (code, signal) => {
+      if (record.exited) return;
+      record.exited = true;
+      owned.delete(record);
+      exit.resolve({ code, signal });
+      ready.reject(new Error("Mock worker exited before ready"));
+      if (worker !== record) return;
       worker = null;
-      workerPort = 0;
-      const isUnexpectedCrash =
-        signal === "SIGKILL" || signal === "SIGTERM" || code === 137;
-      if (isUnexpectedCrash) {
-        // #2011 bounded exponential backoff recovery (scaled for fast mock soak).
-        const attempt = recoveryHistory.length + 1;
-        const backoffMs = Math.min(120 * 2 ** (attempt - 1), 480);
-        const triggerReason = signal || `exit_${code}`;
-        const promise = (async () => {
-          const recStart = performance.now();
-          await new Promise((r) => setTimeout(r, backoffMs));
-          if (closing) return;
-          await spawnWorker();
-          recoveryHistory.push({
-            attempt,
-            signal: triggerReason,
-            backoffMs,
-            recoveryMs: roundNum(performance.now() - recStart, 1),
-            newEpoch: currentEpoch,
-            newPid: worker?.pid ?? null,
-          });
-        })().finally(() => {
-          if (restartingPromise === promise) {
-            restartingPromise = null;
-          }
+      if (
+        closing ||
+        !(signal === "SIGKILL" || signal === "SIGTERM" || code === 137)
+      )
+        return;
+      const attempt = recoveryHistory.length + 1;
+      if (attempt > C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts) return;
+      const backoffMs = Math.min(120 * 2 ** (attempt - 1), 480);
+      const recStart = performance.now();
+      restarting = (async () => {
+        await new Promise((r) => setTimeout(r, backoffMs));
+        if (closing) return;
+        const next = await spawnWorker();
+        recoveryHistory.push({
+          attempt,
+          signal: signal || `exit_${code}`,
+          backoffMs,
+          recoveryMs: roundNum(performance.now() - recStart, 1),
+          epoch,
+          pid: child.pid,
+          newEpoch: next.epoch,
+          newPid: next.pid,
         });
-        restartingPromise = promise;
-      }
+      })();
+      // Also observe a replacement failure when no probe is awaiting it.
+      void restarting.catch(() => {});
+    };
+    child.once("exit", onExit);
+    child.once("close", onExit);
+    child.on("error", (err) => {
+      record.error = err;
+      ready.reject(err);
+      if (!child.pid) onExit(null, null);
     });
-    return { epoch, pid: child.pid, startupMs };
+    if (child.pid) spawnedPids.push(child.pid);
+    child.once("message", (msg) => {
+      if (
+        msg?.event === "ready" &&
+        msg.epoch === epoch &&
+        msg.pid === child.pid &&
+        Number.isInteger(msg.port) &&
+        msg.port > 0 &&
+        msg.port <= 65535
+      )
+        ready.resolve(msg.port);
+      else ready.reject(new Error("Invalid mock worker readiness message"));
+    });
+    try {
+      record.port = await within(
+        ready.promise,
+        10_000,
+        "Mock worker startup timed out",
+      );
+      if (closing || !liveWorker(record))
+        throw new Error("Mock worker stopped during startup");
+      worker = record;
+      return {
+        epoch,
+        pid: child.pid,
+        startupMs: roundNum(performance.now() - startMs, 1),
+      };
+    } catch (err) {
+      await reap(record);
+      throw err;
+    }
   }
 
-  const initialWorker = await spawnWorker();
+  async function reap(record) {
+    if (!liveWorker(record)) return;
+    // A managed worker exits on IPC disconnect, including parent loss.
+    if (record.child.connected) {
+      try {
+        record.child.disconnect();
+      } catch {
+        /* Wait for exit before escalating. */
+      }
+    }
+    try {
+      await within(record.exit, 2000, "Worker still running");
+    } catch {
+      if (liveWorker(record)) {
+        try {
+          record.child.kill("SIGKILL");
+        } catch {
+          /* Report the outstanding handle below. */
+        }
+        await within(record.exit, 1000, "Worker did not exit").catch(() => {});
+      }
+    }
+  }
 
-  const proxyServer = createServer(async (req, res) => {
+  async function close() {
+    closing = true;
+    if (proxyServer?.listening) {
+      const closed = new Promise((resolve) => proxyServer.close(resolve));
+      proxyServer.closeAllConnections?.();
+      await within(closed, 1000, "Proxy still closing").catch(() => {});
+    }
+    for (const record of owned) await reap(record);
+    return {
+      spawnedPids,
+      orphanPids: [...owned].filter(liveWorker).map(({ child }) => child.pid),
+    };
+  }
+
+  async function proxy(req, res) {
     const reqChunks = [];
     for await (const chunk of req) reqChunks.push(chunk);
-    const reqBody = Buffer.concat(reqChunks);
-
-    if (restartingPromise) {
-      try {
-        await restartingPromise;
-      } catch {
-        // Fall through to 503 check below.
-      }
-    }
-    if (!workerPort) {
-      res.writeHead(503, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: { code: "worker_restarting", message: "Sidecar restarting" },
-        }),
-      );
+    if (restarting) await restarting;
+    if (!liveWorker(worker)) {
+      res.writeHead(503);
+      res.end();
       return;
     }
-
-    const expectedEpoch = currentEpoch;
+    // Replay a health response actually dispatched before the replacement
+    // through the same fence as ordinary proxy responses.
+    const held = req.url === "/_internal/replay-health" ? replay : null;
+    const expectedEpoch = held?.epoch ?? currentEpoch;
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
-      const lk = k.toLowerCase();
       if (
-        lk === "host" ||
-        lk === "connection" ||
-        lk === "keep-alive" ||
-        lk === "transfer-encoding" ||
-        lk === "content-length" ||
-        lk === "accept-encoding"
-      ) {
-        continue;
-      }
-      if (v !== undefined) headers[k] = v;
+        ![
+          "host",
+          "connection",
+          "keep-alive",
+          "transfer-encoding",
+          "content-length",
+          "accept-encoding",
+        ].includes(k.toLowerCase()) &&
+        v !== undefined
+      )
+        headers[k] = v;
     }
     const controller = new AbortController();
     res.once("close", () => {
       if (!res.writableEnded) controller.abort();
     });
-
-    try {
-      const upstream = await fetch(`http://127.0.0.1:${workerPort}${req.url}`, {
-        method: req.method,
-        headers,
-        body:
-          req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
-        signal: controller.signal,
-      });
-      const respEpoch = Number(
-        upstream.headers.get("x-linger-worker-epoch") || "0",
-      );
-      // Epoch fencing: reject any response emitted by a superseded worker epoch.
-      if (!isCurrentWorkerResponse(expectedEpoch, respEpoch, currentEpoch)) {
-        staleEpochRejections += 1;
-        res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: { code: "stale_epoch", message: "Superseded worker epoch" },
-          }),
-        );
-        return;
-      }
-      const outHeaders = {};
-      for (const [k, v] of upstream.headers.entries()) {
-        const lk = k.toLowerCase();
-        if (
-          lk === "transfer-encoding" ||
-          lk === "content-length" ||
-          lk === "connection"
-        ) {
-          continue;
-        }
-        outHeaders[k] = v;
-      }
-      res.writeHead(upstream.status, outHeaders);
-      if (upstream.body) {
-        for await (const part of upstream.body) {
-          if (res.writableEnded || res.destroyed) break;
-          res.write(part);
-        }
-      }
-      if (!res.writableEnded) res.end();
-    } catch {
-      if (!res.headersSent && !res.destroyed) {
-        res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: {
-              code: "worker_disconnected",
-              message: "Worker disconnected during crash recovery",
-            },
-          }),
-        );
-      }
+    const upstream =
+      held?.response ??
+      (await localFetch(
+        `http://127.0.0.1:${worker.port}${req.url}`,
+        {
+          method: req.method,
+          headers,
+          body:
+            req.method === "GET" || req.method === "HEAD"
+              ? undefined
+              : Buffer.concat(reqChunks),
+          signal: controller.signal,
+        },
+        request,
+      ));
+    const received = Number(upstream.headers.get("x-linger-worker-epoch"));
+    if (!isCurrentWorkerResponse(expectedEpoch, received, currentEpoch)) {
+      await upstream.body?.cancel().catch(() => {});
+      staleEpochRejections++;
+      if (held && received === held.epoch && held.epoch + 1 === currentEpoch)
+        held.rejected = true;
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "stale_epoch" } }));
+      return;
     }
-  });
+    const outHeaders = {};
+    for (const [k, v] of upstream.headers) {
+      if (
+        !["transfer-encoding", "content-length", "connection"].includes(
+          k.toLowerCase(),
+        )
+      )
+        outHeaders[k] = v;
+    }
+    res.writeHead(upstream.status, outHeaders);
+    if (upstream.body && !upstream.bodyUsed)
+      for await (const part of upstream.body) {
+        if (res.writableEnded || res.destroyed) break;
+        res.write(part);
+      }
+    if (!res.writableEnded) res.end();
+  }
 
-  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
-  const addr = proxyServer.address();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  let initialWorker, baseUrl;
+  try {
+    initialWorker = await spawnWorker();
+    proxyServer = createProxy((req, res) => {
+      void proxy(req, res).catch(() => {
+        if (res.destroyed) return;
+        if (!res.headersSent) res.writeHead(503);
+        res.end();
+      });
+    });
+    await new Promise((resolve, reject) => {
+      proxyServer.once("error", reject);
+      proxyServer.listen(0, "127.0.0.1", () => {
+        proxyServer.off("error", reject);
+        proxyServer.on("error", () => {
+          void close();
+        });
+        resolve();
+      });
+    });
+    baseUrl = `http://127.0.0.1:${proxyServer.address().port}`;
+  } catch (err) {
+    await close();
+    throw err;
+  }
+
+  async function injectSigkill() {
+    const target = worker;
+    if (!liveWorker(target)) throw new Error("No live managed worker");
+    const { child, epoch, port } = target;
+    const response = await localFetch(
+      `http://127.0.0.1:${port}/health`,
+      {},
+      request,
+    );
+    const held = { epoch, response, rejected: false };
+    try {
+      if (
+        !response.ok ||
+        Number(response.headers.get("x-linger-worker-epoch")) !== epoch ||
+        target !== worker ||
+        !liveWorker(target)
+      )
+        throw new Error("Worker changed before injection");
+      let method = "os_sigkill";
+      try {
+        if (!child.kill("SIGKILL"))
+          throw target.error ?? new Error("Worker did not accept signal");
+      } catch (err) {
+        if (err.code !== "EPERM" || !liveWorker(target) || !child.connected)
+          throw err;
+        method = "sandbox_exit_137_fallback";
+        child.send({ type: "exit_137" });
+      }
+      const exit = await within(target.exit, 8000, "Worker exit timed out");
+      await restarting;
+      const recovered = recoveryHistory.find(
+        (e) =>
+          e.epoch === epoch &&
+          e.pid === child.pid &&
+          e.newEpoch === epoch + 1 &&
+          e.newPid === worker?.child.pid,
+      );
+      if (!recovered || !liveWorker(worker))
+        throw new Error("Missing worker recovery");
+      replay = held;
+      const check = await localFetch(
+        baseUrl + "/_internal/replay-health",
+        {},
+        request,
+      );
+      await check.body?.cancel().catch(() => {});
+      const fenced = check.status === 503 && held.rejected;
+      const killed = method === "os_sigkill" && exit.signal === "SIGKILL";
+      Object.assign(recovered, { method, killed, fenced });
+      return {
+        method,
+        killed,
+        fenced,
+        epoch,
+        epochAfter: worker.epoch,
+        pid: child.pid,
+        newPid: worker.child.pid,
+      };
+    } finally {
+      replay = null;
+      await response.body?.cancel().catch(() => {});
+    }
+  }
 
   return {
     baseUrl,
     apiKey: "sk-lx-mock-soak-local-only-0123456789",
     initialColdStartMs: initialWorker.startupMs,
-    getWorkerPid: () => worker?.pid ?? null,
+    getWorkerPid: () => worker?.child.pid ?? null,
     getCurrentEpoch: () => currentEpoch,
-    injectSigkill: async () => {
-      const targetPid = worker?.pid;
-      const targetPort = workerPort;
-      const epochBefore = currentEpoch;
-      const recoveredBefore = recoveryHistory.length;
-      if (!targetPid) return { killed: false, pid: null };
-      let method = "os_sigkill";
-      try {
-        process.kill(targetPid, "SIGKILL");
-      } catch (err) {
-        if (err && err.code === "EPERM" && targetPort) {
-          // Inside strict macOS Seatbelt sandboxes where cross-process kill(SIGKILL)
-          // returns EPERM, trigger immediate exit code 137 (128+SIGKILL) inside the
-          // real child process to exercise identical crash-recovery + epoch fencing.
-          method = "sandbox_exit_137_fallback";
-          try {
-            await fetch(`http://127.0.0.1:${targetPort}/_internal/crash-137`, {
-              method: "POST",
-            });
-          } catch {
-            // Expected if socket closes immediately during process.exit(137).
-          }
-        } else {
-          throw err;
-        }
-      }
-      // Wait for supervisor recovery to advance epoch, bring up a replacement PID,
-      // and record its recovery history entry deterministically.
-      const waitDeadline = Date.now() + 8000;
-      while (Date.now() < waitDeadline) {
-        if (restartingPromise) {
-          await restartingPromise;
-        }
-        if (
-          currentEpoch > epochBefore &&
-          recoveryHistory.length > recoveredBefore &&
-          worker &&
-          workerPort > 0
-        ) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      return {
-        killed: true,
-        method,
-        pid: targetPid,
-        epochAfter: currentEpoch,
-        newPid: worker?.pid ?? null,
-      };
-    },
-    verifyStaleEpochFencing: () => {
-      // Simulate a stale epoch envelope arriving after SIGKILL bump.
-      const staleEpoch = Math.max(0, currentEpoch - 1);
-      const rejected = !isCurrentWorkerResponse(
-        staleEpoch,
-        staleEpoch,
-        currentEpoch,
-      );
-      if (rejected) staleEpochRejections += 1;
-      return rejected;
-    },
+    injectSigkill,
     sampleWorkerRssBytes: async () => {
-      if (!workerPort) return process.memoryUsage().rss;
+      const target = worker;
+      if (!liveWorker(target)) return null;
       try {
-        const resp = await fetch(`http://127.0.0.1:${workerPort}/health`);
+        const resp = await localFetch(
+          `http://127.0.0.1:${target.port}/health`,
+          {},
+          request,
+        );
+        if (!resp.ok) return null;
         const json = await resp.json();
-        return process.memoryUsage().rss + Number(json?.rssBytes ?? 0);
+        if (
+          target !== worker ||
+          !liveWorker(target) ||
+          json.epoch !== target.epoch ||
+          !validRss(json.rssBytes)
+        )
+          return null;
+        return process.memoryUsage().rss + json.rssBytes;
       } catch {
-        return process.memoryUsage().rss;
+        return null;
       }
     },
     getRecoverySummary: () => ({
@@ -1323,53 +1404,7 @@ export async function startSupervisedMockGateway() {
       staleEpochRejections,
       spawnedPids: [...spawnedPids],
     }),
-    close: async () => {
-      closing = true;
-      const closeDone = new Promise((resolve) => proxyServer.close(resolve));
-      if (typeof proxyServer.closeAllConnections === "function") {
-        proxyServer.closeAllConnections();
-      }
-      await Promise.race([closeDone, new Promise((r) => setTimeout(r, 1000))]);
-      for (const pid of spawnedPids) {
-        if (exitedPids.has(pid)) continue;
-        try {
-          process.kill(pid, "SIGTERM");
-        } catch (err) {
-          if (err && err.code === "EPERM") {
-            const p = workerPortsByPid.get(pid);
-            if (p) {
-              try {
-                await fetch(`http://127.0.0.1:${p}/_internal/shutdown`, {
-                  method: "POST",
-                });
-              } catch {
-                // Expected if worker exits immediately.
-              }
-            }
-          }
-        }
-      }
-      const reapDeadline = Date.now() + 2000;
-      while (
-        Date.now() < reapDeadline &&
-        spawnedPids.some((pid) => !exitedPids.has(pid))
-      ) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      for (const pid of spawnedPids) {
-        if (exitedPids.has(pid)) continue;
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // already exited or EPERM under sandbox
-        }
-      }
-      await new Promise((r) => setTimeout(r, 80));
-      const orphans = spawnedPids.filter(
-        (pid) => !exitedPids.has(pid) && isPidAlive(pid),
-      );
-      return { spawnedPids, orphanPids: orphans };
-    },
+    close,
   };
 }
 
@@ -1380,7 +1415,7 @@ function buildAuthHeaders(apiKey, extra = {}) {
 }
 
 async function discoverModels(baseUrl, apiKey, overrides) {
-  const resp = await fetch(`${baseUrl}/v1/models`, {
+  const resp = await localFetch(`${baseUrl}/v1/models`, {
     headers: buildAuthHeaders(apiKey),
   });
   if (!resp.ok) {
@@ -1416,7 +1451,7 @@ function chatModelState(data, chatModelId) {
 async function pollChatModelState(baseUrl, apiKey, chatModelId) {
   if (!chatModelId) return null;
   try {
-    const resp = await fetch(`${baseUrl}/v1/models`, {
+    const resp = await localFetch(`${baseUrl}/v1/models`, {
       headers: buildAuthHeaders(apiKey),
     });
     if (!resp.ok) return null;
@@ -1449,7 +1484,7 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
   let completionTokens = null;
   let finished = false;
   try {
-    const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const resp = await localFetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
       body,
@@ -1509,7 +1544,7 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
 
 async function runEmbeddingProbe(baseUrl, apiKey, model) {
   const started = performance.now();
-  const resp = await fetch(`${baseUrl}/v1/embeddings`, {
+  const resp = await localFetch(`${baseUrl}/v1/embeddings`, {
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -1551,7 +1586,7 @@ async function runAsrProbe(
   const url = isMock
     ? `${baseUrl}/v1/audio/transcriptions?fixture=${fixtureIdx}`
     : `${baseUrl}/v1/audio/transcriptions`;
-  const resp = await fetch(url, {
+  const resp = await localFetch(url, {
     method: "POST",
     headers: buildAuthHeaders(apiKey),
     body: form,
@@ -1571,7 +1606,7 @@ async function runAsrProbe(
 
 async function runTtsProbe(baseUrl, apiKey, model) {
   const started = performance.now();
-  const resp = await fetch(`${baseUrl}/v1/audio/speech`, {
+  const resp = await localFetch(`${baseUrl}/v1/audio/speech`, {
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -1616,7 +1651,7 @@ async function runOcrProbe(
     const url = fixtureQuery
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
-    resp = await fetch(url, {
+    resp = await localFetch(url, {
       method: "POST",
       headers: buildAuthHeaders(apiKey),
       body: form,
@@ -1625,7 +1660,7 @@ async function runOcrProbe(
     const url = fixtureQuery
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
-    resp = await fetch(url, {
+    resp = await localFetch(url, {
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
       body: JSON.stringify({
@@ -1637,7 +1672,7 @@ async function runOcrProbe(
   } else {
     const params = new URLSearchParams({ model });
     if (isMock) params.set("fixture", String(fixtureIdx));
-    resp = await fetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
+    resp = await localFetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": effectiveMime }),
       body: imageBuf,
@@ -1687,7 +1722,9 @@ export function formatMarkdownLedger(report) {
 
   const crashMeasuredText =
     g.crashRecovery === "unmeasured"
-      ? "N/A (unmeasured — live mode is non-destructive; use --mode mock for SIGKILL)"
+      ? m.crashRecovery.fallbackRecoveries
+        ? `N/A (exit-137 fallback recoveries: ${m.crashRecovery.fallbackRecoveries})`
+        : "N/A (no managed SIGKILL observations)"
       : `${m.crashRecovery.recovered}/${m.crashRecovery.injected} recovered (epoch=${m.crashRecovery.finalEpoch}, staleRejected=${m.crashRecovery.staleEpochRejections})`;
 
   const orphansMeasuredText =
@@ -1713,7 +1750,7 @@ export function formatMarkdownLedger(report) {
     `| Local OCR CER & Latency | ${ocrMeasuredText} | CER <= ${report.thresholds.maxOcrCer} | ${formatGateBadge(g.ocr)} |`,
     `| Local ASR WER & Latency | ${asrMeasuredText} | WER <= ${report.thresholds.maxAsrWer} | ${formatGateBadge(g.asr)} |`,
     `| Local TTS Latency | ${m.tts.total === 0 ? "N/A (no TTS model)" : `${m.tts.p50Ms} ms / ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total})`} | error <= 2% | ${formatGateBadge(g.tts)} |`,
-    `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & ${report.mode === "mock" ? "0 OOM" : "continuous target sampling"} | ${formatGateBadge(g.memory)} |`,
+    `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & continuous target sampling | ${formatGateBadge(g.memory)} |`,
     `| SIGKILL Self-Heal & Epoch Fence | ${crashMeasuredText} | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${formatGateBadge(g.crashRecovery)} |`,
     `| Post-Exit Orphan Processes | ${orphansMeasuredText} | === 0 | ${formatGateBadge(g.orphans)} |`,
     "",
@@ -1769,12 +1806,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
   let ocrTotal = 0;
 
   let clientPeakRssBytes = process.memoryUsage().rss;
-  let measuredPeakRssBytes = isMock ? process.memoryUsage().rss : null;
+  let measuredPeakRssBytes = null;
   let targetRootDisappeared = false;
   let missedTreeSample = false;
   let defunctTargetPids = [];
   const sigkillEvents = [];
-  let staleEpochFenced = false;
 
   let chatStateObservations = 0;
   let llmEvictionTransitions = 0;
@@ -1803,7 +1839,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
     targetRootDisappeared = initialTree.missingRootPids.length > 0;
     defunctTargetPids = [...initialTree.defunctPids];
     hasLiveTargetPidSampling = true;
-    measuredPeakRssBytes = initialTree.totalRssBytes;
+    if (validRss(initialTree.totalRssBytes))
+      measuredPeakRssBytes = initialTree.totalRssBytes;
+    else missedTreeSample = true;
   }
 
   try {
@@ -1846,9 +1884,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
       ) {
         const res = await mockGw.injectSigkill();
         sigkillEvents.push(res);
-        if (mockGw.verifyStaleEpochFencing()) {
-          staleEpochFenced = true;
-        }
+
         nextKillIdx += 1;
       }
 
@@ -1991,7 +2027,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
       if (isMock) {
         const workerRss = await mockGw.sampleWorkerRssBytes();
-        if (measuredPeakRssBytes === null || workerRss > measuredPeakRssBytes) {
+        if (!validRss(workerRss)) missedTreeSample = true;
+        else if (
+          measuredPeakRssBytes === null ||
+          workerRss > measuredPeakRssBytes
+        ) {
           measuredPeakRssBytes = workerRss;
         }
       } else if (hasLiveTargetPidSampling) {
@@ -2007,7 +2047,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
               ...new Set([...defunctTargetPids, ...tree.defunctPids]),
             ];
           }
-          if (
+          if (!validRss(tree.totalRssBytes)) missedTreeSample = true;
+          else if (
             measuredPeakRssBytes === null ||
             tree.totalRssBytes > measuredPeakRssBytes
           ) {
@@ -2027,7 +2068,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
         while (nextKillIdx < sigkillSchedule.length) {
           const res = await mockGw.injectSigkill();
           sigkillEvents.push(res);
-          if (mockGw.verifyStaleEpochFencing()) staleEpochFenced = true;
+
           nextKillIdx += 1;
         }
       }
@@ -2075,10 +2116,18 @@ export async function runMultimodalSoak(opts, deps = {}) {
         : null;
 
     const injectedCount = isMock ? sigkillEvents.length : 0;
-    const recoveredCount = isMock ? recoverySummary.recoveryHistory.length : 0;
+    const recoveredCount = recoverySummary.recoveryHistory.filter(
+      (event) => event.killed && event.fenced,
+    ).length;
+    const fallbackCount = recoverySummary.recoveryHistory.filter(
+      (event) =>
+        event.method === "sandbox_exit_137_fallback" &&
+        event.signal === "exit_137" &&
+        event.fenced,
+    ).length;
     // A missing root is a continuity failure, not evidence of an OOM kill.
     // ps alone cannot attribute exits to memory pressure.
-    const oomEvents = isMock ? 0 : null;
+    const oomEvents = null;
 
     // Tri-state gate evaluation: "pass" | "fail" | "unmeasured" (zero false greens).
     const chatStatus =
@@ -2136,27 +2185,23 @@ export async function runMultimodalSoak(opts, deps = {}) {
               : "fail";
 
     const memoryStatus =
-      measuredPeakRssBytes === null
+      targetRootDisappeared ||
+      measuredPeakRssBytes > C9_2_SOAK_THRESHOLDS.maxPeakRssGiB * GIB
+        ? "fail"
+        : measuredPeakRssBytes === null || missedTreeSample
+          ? "unmeasured"
+          : "pass";
+
+    const crashRecoveryStatus =
+      !isMock || opts.sigkillCount === 0
         ? "unmeasured"
-        : measuredPeakRssBytes > C9_2_SOAK_THRESHOLDS.maxPeakRssGiB * GIB ||
-            targetRootDisappeared ||
-            (oomEvents !== null &&
-              oomEvents > C9_2_SOAK_THRESHOLDS.maxOomEvents)
+        : injectedCount !== opts.sigkillCount ||
+            recoverySummary.recoveryHistory.length !== injectedCount ||
+            recoveredCount + fallbackCount !== injectedCount
           ? "fail"
-          : missedTreeSample
+          : fallbackCount
             ? "unmeasured"
             : "pass";
-
-    const crashRecoveryStatus = !isMock
-      ? "unmeasured"
-      : opts.sigkillCount === 0
-        ? "unmeasured"
-        : injectedCount === opts.sigkillCount &&
-            recoveredCount === opts.sigkillCount &&
-            recoveredCount <= C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts &&
-            staleEpochFenced
-          ? "pass"
-          : "fail";
 
     const orphansStatus = isMock
       ? orphanPids.length <= C9_2_SOAK_THRESHOLDS.maxOrphanProcesses
@@ -2305,7 +2350,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
               : null,
         },
         crashRecovery: {
-          measured: isMock && opts.sigkillCount > 0,
+          measured: crashRecoveryStatus !== "unmeasured",
+          fallbackRecoveries: fallbackCount,
           injected: injectedCount,
           recovered: recoveredCount,
           finalEpoch: recoverySummary.currentEpoch,
