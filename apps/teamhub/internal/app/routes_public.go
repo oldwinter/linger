@@ -21,6 +21,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
 		route(http.MethodPost, "/channels/v1/:provider/:relayRouteId", nil, a.receiveExternalChannelCallback),
 		route(http.MethodPut, "/v0/account/generation-language", nil, session, a.setAccountGenerationLanguage),
+		route(http.MethodGet, "/v0/account/notification-preferences", nil, session, a.getAccountNotificationPreferences),
+		route(http.MethodPut, "/v0/account/notification-preferences", nil, session, a.putAccountNotificationPreferences),
 		route(http.MethodPost, "/v0/account/email", nil, session, a.changeEmail),
 		route(http.MethodPost, "/v0/account/password", nil, session, a.changePassword),
 		route(http.MethodPost, "/v0/auth/login", nil, a.login),

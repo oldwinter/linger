@@ -26,7 +26,7 @@ import { DesktopUpdateEntry } from "@/features/desktop-update/desktop-update-ent
 import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { setLanguage } from "@/i18n/language";
+import { getTranslation, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -34,6 +34,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   AboutSettingsPage,
   buildTroubleshootingSummary,
+  formatDaemonStatus,
+  formatLastErrorCategory,
 } from "./about-settings-page";
 
 function sampleAboutInfo(
@@ -468,6 +470,169 @@ describe("AboutSettingsPage", () => {
     expect(text).toContain("category=timeout");
     expect(text).toContain("Language: zh-CN");
   });
+
+  it.each([
+    ["stopped", "\u5df2\u505c\u6b62", "Stopped"],
+    ["starting", "\u542f\u52a8\u4e2d", "Starting"],
+    ["ready", "\u5c31\u7eea", "Ready"],
+    ["draining", "\u6392\u7a7a\u4e2d", "Draining"],
+    ["crashed", "\u5df2\u5d29\u6e83", "Crashed"],
+  ] as const)(
+    "localizes daemon runtime status %s in Chinese and English",
+    async (status, zhStatus, enStatus) => {
+      await setLanguage("zh-CN");
+      expect(
+        formatDaemonStatus(status, "online", "zh-CN", getTranslation().t),
+      ).toBe(`${zhStatus}\uFF08\u5728\u7EBF\uFF09`);
+      await setLanguage("en");
+      expect(
+        formatDaemonStatus(status, "online", "en", getTranslation().t),
+      ).toBe(`${enStatus} (Online)`);
+    },
+  );
+
+  it.each([
+    ["online", "\u5728\u7ebf", "Online"],
+    ["offline", "\u79bb\u7ebf", "Offline"],
+    ["connecting", "\u8fde\u63a5\u4e2d", "Connecting"],
+    ["reconnecting", "\u91cd\u65b0\u8fde\u63a5\u4e2d", "Reconnecting"],
+    ["disconnected", "\u5df2\u65ad\u5f00", "Disconnected"],
+    ["disabled", "\u5df2\u7981\u7528", "Disabled"],
+  ] as const)(
+    "localizes daemon bridge status %s in Chinese and English",
+    async (status, zhStatus, enStatus) => {
+      await setLanguage("zh-CN");
+      expect(
+        formatDaemonStatus("ready", status, "zh-CN", getTranslation().t),
+      ).toBe(`\u5C31\u7EEA\uFF08${zhStatus}\uFF09`);
+      await setLanguage("en");
+      expect(
+        formatDaemonStatus("ready", status, "en", getTranslation().t),
+      ).toBe(`Ready (${enStatus})`);
+    },
+  );
+
+  it.each([
+    ["timeout", "\u8d85\u65f6", "Timeout"],
+    ["dns", "DNS", "DNS"],
+    ["http_403", "HTTP 403", "HTTP 403"],
+    ["http_4xx", "HTTP 4xx", "HTTP 4xx"],
+    ["http_5xx", "HTTP 5xx", "HTTP 5xx"],
+    [
+      "redirect_blocked",
+      "\u91cd\u5b9a\u5411\u88ab\u963b\u6b62",
+      "Redirect blocked",
+    ],
+    ["restricted_ip", "\u53d7\u9650 IP", "Restricted IP"],
+    ["tls", "TLS", "TLS"],
+    ["network", "\u7f51\u7edc", "Network"],
+    ["manifest", "\u6e05\u5355", "Manifest"],
+    ["http", "HTTP", "HTTP"],
+    ["verification", "\u9a8c\u8bc1", "Verification"],
+    ["unknown", "\u672a\u77e5", "Unknown"],
+  ] as const)(
+    "localizes last error category %s in Chinese and English",
+    async (category, zhCategory, enCategory) => {
+      await setLanguage("zh-CN");
+      expect(formatLastErrorCategory(category, getTranslation().t)).toBe(
+        zhCategory,
+      );
+      await setLanguage("en");
+      expect(formatLastErrorCategory(category, getTranslation().t)).toBe(
+        enCategory,
+      );
+    },
+  );
+
+  it("keeps unknown diagnostic values unchanged and omits an absent error category", async () => {
+    await setLanguage("zh-CN");
+    expect(
+      formatDaemonStatus(
+        "new-runtime",
+        "new-bridge",
+        "zh-CN",
+        getTranslation().t,
+      ),
+    ).toBe("new-runtime\uFF08new-bridge\uFF09");
+    expect(formatLastErrorCategory("new-category", getTranslation().t)).toBe(
+      "new-category",
+    );
+    for (const value of ["constructor", "toString", "__proto__"]) {
+      expect(
+        formatDaemonStatus(value, value, "zh-CN", getTranslation().t),
+      ).toBe(`${value}\uFF08${value}\uFF09`);
+      expect(formatLastErrorCategory(value, getTranslation().t)).toBe(value);
+    }
+    expect(
+      formatLastErrorCategory(undefined, getTranslation().t),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ["auth_failed", "\u8ba4\u8bc1\u5931\u8d25"],
+    ["identity_conflict", "\u8eab\u4efd\u51b2\u7a81"],
+    ["upgrade_required", "\u9700\u8981\u5347\u7ea7"],
+  ] as const)(
+    "renders the Chinese daemon bridge status %s in About diagnostics",
+    async (bridge, expectedBridge) => {
+      await setLanguage("zh-CN");
+      vi.stubGlobal("lingerDesktop", {
+        about: {
+          getInfo: vi
+            .fn()
+            .mockResolvedValue(sampleAboutInfo({ daemonBridge: bridge })),
+          revealPath: vi.fn().mockResolvedValue(undefined),
+          openExternal: vi.fn().mockResolvedValue(undefined),
+          restartApp: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+      renderAboutPage();
+      fireEvent.click(
+        await screen.findByText(zhCN.aboutSettings.technicalDetailsSummary),
+      );
+      expect(
+        await screen.findByText(`\u5c31\u7eea\uFF08${expectedBridge}\uFF09`),
+      ).toBeVisible();
+    },
+  );
+
+  it.each([
+    ["timeout", "\u8d85\u65f6"],
+    ["dns", "DNS"],
+    ["http_403", "HTTP 403"],
+    ["redirect_blocked", "\u91cd\u5b9a\u5411\u88ab\u963b\u6b62"],
+    ["restricted_ip", "\u53d7\u9650 IP"],
+    ["tls", "TLS"],
+    ["manifest", "\u6e05\u5355"],
+  ] as const)(
+    "renders the Chinese last error category %s in About diagnostics",
+    async (category, expectedCategory) => {
+      await setLanguage("zh-CN");
+      vi.stubGlobal("lingerDesktop", {
+        about: {
+          getInfo: vi.fn().mockResolvedValue(
+            sampleAboutInfo({
+              updateDiagnostics: {
+                ...sampleAboutInfo().updateDiagnostics,
+                lastError: "demo error",
+                lastErrorCategory: category,
+              },
+            }),
+          ),
+          revealPath: vi.fn().mockResolvedValue(undefined),
+          openExternal: vi.fn().mockResolvedValue(undefined),
+          restartApp: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+      renderAboutPage();
+      fireEvent.click(
+        await screen.findByText(zhCN.aboutSettings.technicalDetailsSummary),
+      );
+      expect(
+        await screen.findByTitle(`${expectedCategory} · demo error`),
+      ).toBeVisible();
+    },
+  );
 
   it("mounts the update guard report and rollback panel inside About when available", async () => {
     const info = sampleAboutInfo({ channel: "daily" });

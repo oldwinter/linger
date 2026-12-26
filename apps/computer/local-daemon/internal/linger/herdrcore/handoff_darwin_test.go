@@ -176,3 +176,25 @@ func TestRestartHerdrCoreServerStartsFreshAquaCoreForZeroHolders(t *testing.T) {
 		t.Fatalf("expected restart + Aqua startServer(work), got restart=%v start=%d session=%q alive=%v", restartCalled, startCalled, startSession, socketAlive)
 	}
 }
+
+func TestRestartHerdrCoreServerPreservesBothErrors(t *testing.T) {
+	restartErr := errors.New("restart unavailable")
+	startErr := errors.New("start failed")
+	err := restartHerdrCoreServerWith(
+		t.Context(),
+		&Client{
+			Executable: "hc",
+			Dial: func(context.Context) (io.ReadWriteCloser, error) {
+				return nil, restartErr
+			},
+		},
+		func(context.Context, string, string, []string) error { return startErr },
+		nil,
+	)
+	if !errors.Is(err, restartErr) || !errors.Is(err, startErr) {
+		t.Fatalf("expected both restart and start errors, got %v", err)
+	}
+	if got, want := err.Error(), "server.restart: restart unavailable; server start: start failed"; got != want {
+		t.Fatalf("error message = %q, want %q", got, want)
+	}
+}

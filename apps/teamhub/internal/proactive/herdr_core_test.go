@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -355,6 +356,80 @@ func TestHerdrCoreReportIsBlocked(t *testing.T) {
 	}
 }
 
+func TestEvaluateHerdrCoreSubsessionPolicyMatrix(t *testing.T) {
+	t.Parallel()
+
+	type originCase struct {
+		name           string
+		labels         map[string]string
+		parent         string
+		isAgentSpawned bool
+	}
+	origins := []originCase{
+		{
+			name:           "explicit agent label",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "agent"},
+			isAgentSpawned: true,
+		},
+		{
+			name:           "agent_spawned label",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "agent_spawned"},
+			isAgentSpawned: true,
+		},
+		{
+			name:           "bare child parent without explicit origin fails open",
+			labels:         map[string]string{HerdrCoreLabelRoom: "room-1"},
+			parent:         "parent-term-1",
+			isAgentSpawned: false,
+		},
+		{
+			name:           "user_initiated label overrides parent",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "user_initiated"},
+			parent:         "parent-term-1",
+			isAgentSpawned: false,
+		},
+		{
+			name:           "unknown origin fails open",
+			labels:         map[string]string{HerdrCoreLabelRoom: "room-1"},
+			parent:         "",
+			isAgentSpawned: false,
+		},
+	}
+	kinds := []string{HerdrCoreAgentFinished, HerdrCoreAgentError, HerdrCoreAgentBlocked}
+
+	for _, origin := range origins {
+		for _, kind := range kinds {
+			for _, settingEnabled := range []bool{false, true} {
+				report := blockedHerdrCoreReport(2, 200)
+				report.Kind = kind
+				report.Labels = origin.labels
+				report.Parent = origin.parent
+				ev := HerdrCoreEvent("tenant_1", "owner_1", report)
+				if ev.HerdrCore == nil || ev.HerdrCore.Parent != origin.parent {
+					t.Fatalf("HerdrCoreEvent lost Parent=%q: %+v", origin.parent, ev.HerdrCore)
+				}
+
+				decision := EvaluateHerdrCoreSubsessionPolicy(ev, settingEnabled)
+				if !decision.RecordHistory {
+					t.Fatalf("%s/%s/enabled=%v: RecordHistory=false", origin.name, kind, settingEnabled)
+				}
+
+				wantSuppress := origin.isAgentSpawned &&
+					(kind == HerdrCoreAgentFinished || kind == HerdrCoreAgentError) &&
+					!settingEnabled
+				if decision.Suppress != wantSuppress {
+					t.Fatalf("%s/%s/enabled=%v: Suppress=%v Reason=%q, want %v",
+						origin.name, kind, settingEnabled, decision.Suppress, decision.Reason, wantSuppress)
+				}
+				if kind == HerdrCoreAgentBlocked && decision.Reason != notificationprefs.ReasonMandatoryBypassActionable {
+					t.Fatalf("%s/blocked/enabled=%v: Reason=%q, want mandatory bypass",
+						origin.name, settingEnabled, decision.Reason)
+				}
+			}
+		}
+	}
+}
+
 func TestSetBlockedTerminalPushEnqueuerPreservedAcrossWithClock(t *testing.T) {
 	t.Parallel()
 	service := New(nil, nil, nil)
@@ -374,5 +449,18 @@ func TestSetBlockedTerminalPushEnqueuerPreservedAcrossWithClock(t *testing.T) {
 	clocked.SetBlockedTerminalPushEnqueuer(nil)
 	if clocked.HasBlockedTerminalPushEnqueuer() {
 		t.Fatal("expected clearing push enqueuer to disable it")
+	}
+}
+
+func TestSetNotificationPreferencesPreservedAcrossWithClock(t *testing.T) {
+	service := New(nil, nil, nil)
+	if service.subsessionNotificationPrefs() != nil {
+		t.Fatal("default service should start with nil notification preferences reader")
+	}
+	prefs := notificationprefs.New(notificationprefs.Config{})
+	service.SetNotificationPreferences(prefs)
+	clocked := service.WithClock(func() time.Time { return receivedAt })
+	if clocked.subsessionNotificationPrefs() != prefs {
+		t.Fatal("WithClock dropped notification preferences reader")
 	}
 }

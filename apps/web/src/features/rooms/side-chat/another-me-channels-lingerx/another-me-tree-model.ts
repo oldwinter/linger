@@ -4,6 +4,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import type { RoomFilterMode } from "../../room-unread-filter";
+import { sortSubsessionTasksApprovalFirst } from "../../subsession-notification-policy";
 import type { TenantRunningTask } from "../../use-room-activity";
 import {
   isSideChatRunning,
@@ -152,7 +153,9 @@ export function buildAnotherMeTreeModel({
   readonly sideChats: readonly TeamHubSideChatSummary[];
   readonly threads: readonly TeamHubRoomListItem[];
 }): AnotherMeTreeModel {
-  const safeTasks = Array.isArray(runningTasks) ? runningTasks : [];
+  const safeTasks = Array.isArray(runningTasks)
+    ? sortSubsessionTasksApprovalFirst(runningTasks)
+    : [];
   const safeSideChats = Array.isArray(sideChats)
     ? sideChats.filter((item): item is TeamHubSideChatSummary => Boolean(item))
     : [];

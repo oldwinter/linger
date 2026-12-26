@@ -19,6 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { StatusDot } from "@/features/local-computer/computer-row";
 import { DesktopPreventSleep } from "@/features/local-computer/desktop-prevent-sleep";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -42,6 +43,7 @@ import {
   removePairedPhone,
 } from "./phone-queries";
 import { phonesMessages as m } from "./phones-settings.messages";
+import { phonesCompanionUxMessages as ux } from "./phones-companion-ux.messages";
 import { AwayFromWifiSection } from "./relay-nodes-section";
 import { settingsMessages } from "./settings.messages";
 import {
@@ -57,10 +59,51 @@ const phonesListPollMs = 3_000;
 /** Settings › Phones: pair the Mobile App with this computer and manage phones. */
 export function PhonesSettingsPage() {
   const companion = desktopMobileCompanion();
+  const { client } = useTeamHubRuntime();
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
+  const relayPhones = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    enabled: Boolean(companion) && companionMeshEnabled,
+  });
   const [desktopTab, setDesktopTab] = useState<"companion" | "relay">(
     "companion",
   );
+  const [companionPairedCount, setCompanionPairedCount] = useState(0);
   const t = useT();
+  useEffect(() => {
+    if (!companion) {
+      setCompanionPairedCount(0);
+      return undefined;
+    }
+    let active = true;
+    const updateCount = (
+      next?: {
+        readonly devices?: readonly unknown[] | null;
+      } | null,
+    ) => {
+      if (!active) return;
+      setCompanionPairedCount(
+        Array.isArray(next?.devices) ? next.devices.length : 0,
+      );
+    };
+    let receivedPush = false;
+    const unsubscribe = companion.onState((next) => {
+      receivedPush = true;
+      updateCount(next);
+    });
+    void companion
+      .getState()
+      .then((next) => {
+        if (!receivedPush) updateCount(next);
+      })
+      .catch(() => {
+        // The companion section owns the detailed error state. Keep the tab count at zero.
+      });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [companion]);
   if (companion) {
     // In Electron on macOS, inactive tabs expose a writable AXValue that
     // can crash the main process (electron/electron#56395). Ordinary buttons
@@ -80,8 +123,20 @@ export function PhonesSettingsPage() {
             ] as const
           ).map(([id, label]) => {
             const active = desktopTab === id;
+            const count =
+              id === "companion"
+                ? companionPairedCount
+                : Array.isArray(relayPhones.data?.items)
+                  ? relayPhones.data.items.length
+                  : 0;
+            const tabLabel = t(label);
             return (
               <button
+                aria-label={
+                  count > 0
+                    ? t(ux.tabWithCount, { label: tabLabel, count })
+                    : undefined
+                }
                 aria-current={isMacDesktop && active ? "page" : undefined}
                 aria-selected={isMacDesktop ? undefined : active}
                 className={
@@ -94,13 +149,31 @@ export function PhonesSettingsPage() {
                 role={isMacDesktop ? undefined : "tab"}
                 type="button"
               >
-                {t(label)}
+                {tabLabel}
+                {count > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className="ml-1 tabular-nums"
+                    data-tab-count={id}
+                    data-testid={`desktop-tab-count-${id}`}
+                  >
+                    {count}
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </div>
         {desktopTab === "companion" ? (
-          <DesktopMobileCompanionSection bridge={companion} />
+          <DesktopMobileCompanionSection
+            bridge={companion}
+            onOpenRelayTab={() => setDesktopTab("relay")}
+            relayPairedCount={
+              Array.isArray(relayPhones.data?.items)
+                ? relayPhones.data.items.length
+                : 0
+            }
+          />
         ) : (
           <RelayPhonesSettingsPage embedded />
         )}

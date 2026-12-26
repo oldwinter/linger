@@ -4312,7 +4312,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		pools = []wire.LocalModelPool{}
 	}
 
-	host := omlxHostInfo(cfg.ModelDir)
+	host := omlxHostInfo(cfg.ModelDir, DiskFreeBytes)
 	if cfg.TotalMemoryBytes > 0 {
 		host.RamTotalBytes = min(cfg.TotalMemoryBytes, maxWireInteger)
 	}
@@ -4480,7 +4480,7 @@ func omlxEngineLabel() string {
 	return "oMLX"
 }
 
-func omlxHostInfo(modelDir string) wire.LocalModelHost {
+func omlxHostInfo(modelDir string, freeBytes func(string) (uint64, error)) wire.LocalModelHost {
 	platform := runtime.GOOS
 	if !slices.Contains([]string{"linux", "darwin", "windows"}, platform) {
 		platform = "linux"
@@ -4506,14 +4506,17 @@ func omlxHostInfo(modelDir string) wire.LocalModelHost {
 		EngineLabel: omlxEngineLabel(),
 		Gpus:        []wire.LocalModelGpu{},
 	}
-	if cleaned := clip(strings.TrimSpace(modelDir), 4096); cleaned != "" {
-		host.ModelsDir = cleaned
-		if info, err := os.Stat(cleaned); err == nil && info.IsDir() {
-			exists := true
-			host.ModelsDirExists = &exists
-		} else {
-			exists := false
-			host.ModelsDirExists = &exists
+	if dir := strings.TrimSpace(modelDir); dir != "" {
+		host.ModelsDir = clip(dir, 4096)
+		info, err := os.Stat(dir)
+		exists := err == nil && info.IsDir()
+		host.ModelsDirExists = &exists
+		// When the legacy library is unavailable this is the Computer's
+		// only host snapshot. Probe the model volume, not the working directory.
+		if exists {
+			if free, err := freeBytes(dir); err == nil {
+				host.DiskFreeBytes = min(free, maxWireInteger)
+			}
 		}
 	}
 	return host

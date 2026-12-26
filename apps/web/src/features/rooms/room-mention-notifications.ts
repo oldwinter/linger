@@ -17,6 +17,14 @@ import {
   useRoomMentionMute,
   useRoomMentionSnooze,
 } from "./room-mention-snooze";
+import {
+  classifyRoomNotificationEventKind,
+  evaluateSubsessionNotification,
+  filterSubsessionActivityNotices,
+  type SubsessionNotificationEventKind,
+  type SubsessionOrigin,
+} from "./subsession-notification-policy";
+import type { TenantRunningTask } from "./use-room-activity";
 
 const BODY_LIMIT = 160;
 
@@ -37,6 +45,14 @@ export interface NeedsYouNotice {
   readonly body: string;
   readonly roomId?: string;
   readonly messageId?: string;
+}
+
+export interface RoomMentionNoticePolicyOptions {
+  readonly failedRoomIds?: readonly string[];
+  readonly needsYouInbox?: TeamHubNeedsYouInbox | null;
+  readonly runningTasks?: readonly TenantRunningTask[];
+  readonly subsessionCompletionNotifications?: boolean;
+  readonly subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
 }
 
 /**
@@ -62,15 +78,24 @@ export function roomMentionMessages(
  * joining a Room or learning about Threads never replays old mentions. Threads,
  * the Room already on screen, and Rooms whose mentions are quiet have their
  * own place in the UI.
+ *
+ * Every candidate is classified from structured TeamHub signals (pending
+ * approvals, question cards, blocked terminals, waiting-for-approval tasks,
+ * failed runs) and routed through `filterSubsessionActivityNotices` so
+ * approvals always bypass quiet mode and unknown origins fail open.
  */
 export function roomMentionNotices(
   rooms: readonly TeamHubRoomListItem[],
   activeRoomId: string | undefined,
   seen: RoomMentionMessages | undefined,
   quietRooms: ReadonlySet<string> = NO_QUIET_ROOMS,
+  options?: RoomMentionNoticePolicyOptions,
 ): RoomMentionNotice[] {
   if (!seen) return [];
-  return rooms.flatMap((room) => {
+  const subsessionEnabled = Boolean(options?.subsessionCompletionNotifications);
+  const originsByRoomId = options?.subsessionOriginsByRoomId;
+
+  const candidates = rooms.flatMap((room) => {
     const message = room.latest_message;
     if (
       !message ||
@@ -80,20 +105,42 @@ export function roomMentionNotices(
       room.unread_mention_count === 0 ||
       !seen.has(room.id) ||
       seen.get(room.id) === message.id
-    )
+    ) {
       return [];
+    }
     const text = markdownPlainText(message.raw_message).trim();
     if (!text) return [];
+    const origin: SubsessionOrigin = originsByRoomId?.get(room.id) ?? "unknown";
+    const eventKind = classifyRoomNotificationEventKind({
+      failedRoomIds: options?.failedRoomIds,
+      messageId: message.id,
+      needsYouInbox: options?.needsYouInbox,
+      roomId: room.id,
+      runningTasks: options?.runningTasks,
+    });
     return [
       {
         body: text.length > BODY_LIMIT ? `${text.slice(0, BODY_LIMIT)}…` : text,
+        eventKind,
         messageId: message.id,
+        origin,
         roomId: room.id,
         title: room.name,
       },
     ];
   });
+
+  return filterSubsessionActivityNotices(candidates, subsessionEnabled).map(
+    ({ body, messageId, roomId, title }) => ({
+      body,
+      messageId,
+      roomId,
+      title,
+    }),
+  );
 }
+
+export { filterSubsessionActivityNotices, needsYouInboxCount };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -102,8 +149,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-
-export { needsYouInboxCount };
 
 function truncateNoticeBody(text: string): string {
   const normalized = markdownPlainText(text).replace(/\s+/gu, " ").trim();
@@ -143,16 +188,27 @@ export function needsYouNoticeKeys(
 /**
  * Newly arrived unsnoozed pending decisions and blocked terminals compared to
  * the previously seen baseline. Returns nothing until a baseline exists so app
- * startup never replays older items.
+ * startup never replays older items. Every item is explicitly typed as
+ * `approval` or `question_card` and passed through the unified sub-session
+ * policy, guaranteeing unconditional bypass even for `agent_spawned` rooms.
  */
 export function needsYouNotices(
   inbox: TeamHubNeedsYouInbox | null | undefined,
   seen: ReadonlySet<string> | undefined,
+  options?: {
+    readonly subsessionCompletionNotifications?: boolean;
+    readonly subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
+  },
 ): NeedsYouNotice[] {
   if (!isRecord(inbox) || !nonEmptyString(inbox.generated_at) || !seen) {
     return [];
   }
-  const notices: NeedsYouNotice[] = [];
+  const candidates: Array<
+    NeedsYouNotice & {
+      readonly eventKind: SubsessionNotificationEventKind;
+      readonly origin: SubsessionOrigin;
+    }
+  > = [];
   const emittedKeys = new Set<string>();
   const decisions = Array.isArray(inbox.decisions) ? inbox.decisions : [];
   for (const item of decisions) {
@@ -167,13 +223,24 @@ export function needsYouNotices(
     if (!body) continue;
     emittedKeys.add(key);
     const requester = isRecord(card.requester) ? card.requester : undefined;
-    notices.push({
+    const rawRoomId = nonEmptyString(item.room_id);
+    const targetRoomId = nonEmptyString(item.parent_room_id) ?? rawRoomId;
+    const origin =
+      (rawRoomId
+        ? options?.subsessionOriginsByRoomId?.get(rawRoomId)
+        : undefined) ??
+      (targetRoomId
+        ? options?.subsessionOriginsByRoomId?.get(targetRoomId)
+        : undefined) ??
+      "unknown";
+    candidates.push({
       body,
+      eventKind: card.kind === "question" ? "question_card" : "approval",
       key,
       kind: "decision",
       messageId: nonEmptyString(item.message_id),
-      roomId:
-        nonEmptyString(item.parent_room_id) ?? nonEmptyString(item.room_id),
+      origin,
+      roomId: targetRoomId,
       title:
         nonEmptyString(item.room_name) ??
         nonEmptyString(requester?.display_name) ??
@@ -197,11 +264,17 @@ export function needsYouNotices(
     const body = rawBody ? truncateNoticeBody(rawBody) : "";
     if (!body) continue;
     emittedKeys.add(key);
-    notices.push({
+    const terminalRoomId = nonEmptyString(terminal.room_id);
+    candidates.push({
       body,
+      eventKind: "approval",
       key,
       kind: "herdr_terminal",
-      roomId: nonEmptyString(terminal.room_id),
+      origin:
+        (terminalRoomId
+          ? options?.subsessionOriginsByRoomId?.get(terminalRoomId)
+          : undefined) ?? "unknown",
+      roomId: terminalRoomId,
       title:
         nonEmptyString(terminal.name) ??
         nonEmptyString(terminal.title) ??
@@ -209,7 +282,17 @@ export function needsYouNotices(
         "",
     });
   }
-  return notices;
+  return filterSubsessionActivityNotices(
+    candidates,
+    Boolean(options?.subsessionCompletionNotifications),
+  ).map(({ body, key, kind, messageId, roomId, title }) => ({
+    body,
+    key,
+    kind,
+    ...(messageId !== undefined ? { messageId } : {}),
+    roomId,
+    title,
+  }));
 }
 
 interface DesktopBadge {
@@ -231,13 +314,28 @@ function desktopBadge(): DesktopBadge | undefined {
  * a notification raises and focuses the Desktop window (even when hidden to
  * the tray) before opening its Room or Action Center.
  */
+export interface MentionNotificationObservedProps {
+  readonly failedRoomIds?: readonly string[];
+  readonly needsYouInbox?: TeamHubNeedsYouInbox;
+  readonly open: (roomId: string, messageId?: string) => void;
+  readonly runningTasks?: readonly TenantRunningTask[];
+  readonly subsessionCompletionNotifications?: boolean;
+  readonly subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
+}
+
 let mentionNotificationOpenObserverForTest:
-  | ((open: (roomId: string, messageId?: string) => void) => void)
+  | ((
+      open: (roomId: string, messageId?: string) => void,
+      props: MentionNotificationObservedProps,
+    ) => void)
   | null = null;
 
 export function setMentionNotificationOpenObserverForTest(
   observer:
-    | ((open: (roomId: string, messageId?: string) => void) => void)
+    | ((
+        open: (roomId: string, messageId?: string) => void,
+        props: MentionNotificationObservedProps,
+      ) => void)
     | null,
 ): void {
   mentionNotificationOpenObserverForTest = observer;
@@ -253,21 +351,36 @@ if (import.meta.env.MODE === "test") {
 
 export function useRoomMentionNotifications({
   accountId,
+  failedRoomIds,
   needsYouInbox,
   open,
   openActionCenter,
   roomId,
   rooms,
+  runningTasks,
+  subsessionCompletionNotifications = false,
+  subsessionOriginsByRoomId,
 }: {
   accountId?: string;
+  failedRoomIds?: readonly string[];
   needsYouInbox?: TeamHubNeedsYouInbox;
   open: (roomId: string, messageId?: string) => void;
   openActionCenter?: () => void;
   roomId: string | undefined;
   rooms: readonly TeamHubRoomListItem[] | undefined;
+  runningTasks?: readonly TenantRunningTask[];
+  subsessionCompletionNotifications?: boolean;
+  subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
 }) {
   if (import.meta.env.MODE === "test") {
-    mentionNotificationOpenObserverForTest?.(open);
+    mentionNotificationOpenObserverForTest?.(open, {
+      failedRoomIds,
+      needsYouInbox,
+      open,
+      runningTasks,
+      subsessionCompletionNotifications,
+      subsessionOriginsByRoomId,
+    });
   }
   // undefined until the first reading, which is the baseline.
   const seen = useRef<RoomMentionMessages | undefined>(undefined);
@@ -290,6 +403,13 @@ export function useRoomMentionNotifications({
       roomId,
       seen.current,
       quietRoomIds(snooze, mute, new Date()),
+      {
+        failedRoomIds,
+        needsYouInbox,
+        runningTasks,
+        subsessionCompletionNotifications,
+        subsessionOriginsByRoomId,
+      },
     );
     seen.current = roomMentionMessages(rooms);
     if (paused) return;
@@ -311,7 +431,19 @@ export function useRoomMentionNotifications({
         notification.close();
       };
     }
-  }, [mute, open, paused, roomId, rooms, snooze]);
+  }, [
+    failedRoomIds,
+    mute,
+    needsYouInbox,
+    open,
+    paused,
+    roomId,
+    rooms,
+    runningTasks,
+    snooze,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
+  ]);
 
   const needsYouGeneratedAt = isRecord(needsYouInbox)
     ? nonEmptyString(needsYouInbox.generated_at)
@@ -320,7 +452,10 @@ export function useRoomMentionNotifications({
   useEffect(() => {
     if (!needsYouInbox || !needsYouGeneratedAt) return;
     if (paused && seenNeedsYou.current !== undefined) return;
-    const notices = needsYouNotices(needsYouInbox, seenNeedsYou.current);
+    const notices = needsYouNotices(needsYouInbox, seenNeedsYou.current, {
+      subsessionCompletionNotifications,
+      subsessionOriginsByRoomId,
+    });
     seenNeedsYou.current = needsYouNoticeKeys(needsYouInbox);
     if (paused) return;
     if (
@@ -345,18 +480,42 @@ export function useRoomMentionNotifications({
         notification.close();
       };
     }
-  }, [needsYouGeneratedAt, needsYouInbox, open, openActionCenter, paused]);
+  }, [
+    needsYouGeneratedAt,
+    needsYouInbox,
+    open,
+    openActionCenter,
+    paused,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
+  ]);
 
   const needsYouCount = needsYouInboxCount(needsYouInbox);
 
   useEffect(() => {
     if (!rooms && !needsYouGeneratedAt) return;
     const quiet = quietRoomIds(snooze, mute, new Date());
-    const mentionTotal = (rooms ?? []).reduce(
-      (sum, room) =>
-        quiet.has(room.id) ? sum : sum + room.unread_mention_count,
-      0,
-    );
+    const mentionTotal = (rooms ?? []).reduce((sum, room) => {
+      if (quiet.has(room.id) || room.unread_mention_count <= 0) return sum;
+      const origin = subsessionOriginsByRoomId?.get(room.id) ?? "unknown";
+      const eventKind = classifyRoomNotificationEventKind({
+        failedRoomIds,
+        messageId: room.latest_message?.id,
+        needsYouInbox,
+        roomId: room.id,
+        runningTasks,
+      });
+      if (
+        evaluateSubsessionNotification(
+          origin,
+          eventKind,
+          subsessionCompletionNotifications,
+        ).suppress
+      ) {
+        return sum;
+      }
+      return sum + room.unread_mention_count;
+    }, 0);
     const total = paused ? 0 : mentionTotal + needsYouCount;
     // The Room list updates on every Message; the badge only changes when a
     // mention or Needs You item arrives, clears, or its Room turns quiet.
@@ -368,5 +527,17 @@ export function useRoomMentionNotifications({
         () => undefined,
       );
     }
-  }, [mute, needsYouCount, needsYouGeneratedAt, paused, rooms, snooze]);
+  }, [
+    failedRoomIds,
+    mute,
+    needsYouCount,
+    needsYouGeneratedAt,
+    needsYouInbox,
+    paused,
+    rooms,
+    runningTasks,
+    snooze,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
+  ]);
 }
