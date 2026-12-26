@@ -1,4 +1,8 @@
-import { Clock01Icon, RefreshIcon } from "@hugeicons/core-free-icons";
+import {
+  Clock01Icon,
+  RefreshIcon,
+  RotateLeft01Icon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
@@ -13,6 +17,10 @@ import type { TeamHubDocumentVersion } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { WikiRollbackConfirmDialog } from "./version-rollback-lingerx/wiki-rollback-confirm-dialog";
+import { wikiRollbackMessages as rm } from "./version-rollback-lingerx/wiki-rollback.messages";
+import type { WikiRollbackSettledOutcome } from "./version-rollback-lingerx/wiki-rollback-model";
+import { WikiRollbackProvenanceBadge } from "./version-rollback-lingerx/wiki-rollback-provenance-badge";
 import { extractWikiChangeLogEntries } from "./wiki-diff";
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
@@ -45,21 +53,26 @@ function versionLabel(
  * lets the user compare any two versions side-by-side or inline.
  */
 export function WikiEvolutionTimeline({
+  canRestore = true,
   documentId,
   tenantId,
   title,
   onClose,
+  onRollbackSettled,
 }: {
+  canRestore?: boolean;
   documentId: string;
   tenantId: string;
   title: string;
   onClose: () => void;
+  onRollbackSettled?: (outcome: WikiRollbackSettledOutcome) => void;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const [selectedBaseId, setSelectedBaseId] = useState<string | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const [diffMode, setDiffMode] = useState<WikiDiffViewMode>("inline");
+  const [rollbackTargetId, setRollbackTargetId] = useState<string | null>(null);
 
   const versionsQuery = useQuery({
     queryFn: () =>
@@ -94,6 +107,8 @@ export function WikiEvolutionTimeline({
 
   const baseVersion = versions.find((item) => item.id === effectiveBaseId);
   const targetVersion = versions.find((item) => item.id === effectiveTargetId);
+  const rollbackTarget =
+    versions.find((item) => item.id === rollbackTargetId) ?? null;
 
   const baseContentQuery = useQuery({
     enabled: Boolean(effectiveBaseId),
@@ -190,13 +205,16 @@ export function WikiEvolutionTimeline({
                   const isBase = version.id === effectiveBaseId;
                   const isTarget = version.id === effectiveTargetId;
                   return (
-                    <li key={version.id}>
+                    <li
+                      className={`rounded-lg border transition-colors ${
+                        isBase || isTarget
+                          ? "border-primary/40 bg-secondary/70 text-foreground"
+                          : "border-transparent bg-transparent text-app-ink hover:bg-accent"
+                      }`}
+                      key={version.id}
+                    >
                       <button
-                        className={`flex w-full flex-col items-start gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                          isBase || isTarget
-                            ? "border-primary/40 bg-secondary/70 text-foreground"
-                            : "border-transparent bg-transparent text-app-ink hover:bg-accent"
-                        }`}
+                        className="flex w-full flex-col items-start gap-1 px-2.5 py-2 text-left"
                         onClick={() => {
                           if (
                             latestVersion &&
@@ -211,12 +229,12 @@ export function WikiEvolutionTimeline({
                         }}
                         type="button"
                       >
-                        <div className="flex w-full items-center justify-between gap-2">
+                        <div className="flex w-full flex-wrap items-center justify-between gap-1.5">
                           <span className="inline-flex items-center gap-1 text-xs font-semibold tabular-nums">
                             <Icon icon={Clock01Icon} size={13} />
                             {versionLabel(version, t)}
                           </span>
-                          <div className="flex items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             {isLatest ? (
                               <span className="rounded-full bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--app-status-success-text)]">
                                 {t(m.latestBadge)}
@@ -227,6 +245,9 @@ export function WikiEvolutionTimeline({
                                 {t(m.baseVersionLabel)}
                               </span>
                             ) : null}
+                            <WikiRollbackProvenanceBadge
+                              sourceInvocationId={version.source_invocation_id}
+                            />
                           </div>
                         </div>
                         <span className="text-[11px] text-app-muted">
@@ -237,6 +258,18 @@ export function WikiEvolutionTimeline({
                           {formatSizeBytes(version.size_bytes)}
                         </span>
                       </button>
+                      {canRestore && !isLatest ? (
+                        <div className="flex justify-end px-2.5 pb-2">
+                          <Button
+                            onClick={() => setRollbackTargetId(version.id)}
+                            size="compact"
+                            tone="secondary"
+                          >
+                            <Icon icon={RotateLeft01Icon} size={12} />
+                            {t(rm.restoreThisVersion)}
+                          </Button>
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}
@@ -380,6 +413,20 @@ export function WikiEvolutionTimeline({
           </div>
         )}
       </div>
+      {rollbackTarget && latestVersion ? (
+        <WikiRollbackConfirmDialog
+          currentVersion={latestVersion}
+          documentId={documentId}
+          onClose={() => setRollbackTargetId(null)}
+          onRefreshVersions={() => versionsQuery.refetch()}
+          onSettled={(outcome) => {
+            setRollbackTargetId(null);
+            onRollbackSettled?.(outcome);
+          }}
+          targetVersion={rollbackTarget}
+          tenantId={tenantId}
+        />
+      ) : null}
     </ModalDialog>
   );
 }
