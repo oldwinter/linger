@@ -32,7 +32,16 @@ const catalogLoaders: Record<
   Exclude<Language, typeof SOURCE_LANGUAGE>,
   () => Promise<Catalog>
 > = {
-  "zh-CN": async () => (await import("./locales/zh-CN.json")).default,
+  "zh-CN": async () => {
+    const [base, wikiRollback] = await Promise.all([
+      import("./locales/zh-CN.json"),
+      import("./locales/lingerx/wiki-rollback-lingerx.zh-CN.json"),
+    ]);
+    return {
+      ...base.default,
+      ...wikiRollback.default,
+    };
+  },
 };
 
 /** Formats one message in the language of the snapshot it belongs to. */

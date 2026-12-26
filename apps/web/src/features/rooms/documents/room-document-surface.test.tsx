@@ -403,6 +403,7 @@ describe("Unified Document legacy convergence", () => {
       expect(actions).not.toBeNull();
       expect(within(actions as HTMLElement).getAllByRole("button")).toEqual([
         screen.getByRole("button", { name: "Table of contents" }),
+        screen.getByRole("button", { name: "Version history" }),
       ]);
       expect(body).toHaveAttribute("data-editable", "false");
       expect(body).toHaveAttribute("data-knowledge-title", "Casey example");
@@ -478,6 +479,8 @@ describe("Unified Document legacy convergence", () => {
     ) as HTMLElement;
     expect(within(actions).getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Table of contents" }),
+      screen.getByRole("button", { name: "Version history" }),
+      screen.getByRole("button", { name: "Export" }),
     ]);
     expect(
       within(actions).queryByRole("status", {

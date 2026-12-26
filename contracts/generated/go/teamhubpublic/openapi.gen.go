@@ -4574,6 +4574,24 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiDocumentVersionRollbackStatus.
+const (
+	PersonalWikiDocumentVersionRollbackStatusAlreadyCurrent PersonalWikiDocumentVersionRollbackStatus = "already_current"
+	PersonalWikiDocumentVersionRollbackStatusRestored       PersonalWikiDocumentVersionRollbackStatus = "restored"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDocumentVersionRollbackStatus enum.
+func (e PersonalWikiDocumentVersionRollbackStatus) Valid() bool {
+	switch e {
+	case PersonalWikiDocumentVersionRollbackStatusAlreadyCurrent:
+		return true
+	case PersonalWikiDocumentVersionRollbackStatusRestored:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiFailureReason.
 const (
 	ComputerOffline     PersonalWikiFailureReason = "computer_offline"
@@ -11341,6 +11359,27 @@ type PersonalWiki struct {
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
 }
 
+// PersonalWikiDocumentVersionRollbackRequest defines model for PersonalWikiDocumentVersionRollbackRequest.
+type PersonalWikiDocumentVersionRollbackRequest struct {
+	// ExpectedCurrentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExpectedCurrentVersionId Id `json:"expected_current_version_id"`
+}
+
+// PersonalWikiDocumentVersionRollbackResult defines model for PersonalWikiDocumentVersionRollbackResult.
+type PersonalWikiDocumentVersionRollbackResult struct {
+	// RestoredFromVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RestoredFromVersionId     Id                                        `json:"restored_from_version_id"`
+	RestoredFromVersionNumber int                                       `json:"restored_from_version_number"`
+	Status                    PersonalWikiDocumentVersionRollbackStatus `json:"status"`
+	Version                   DocumentVersion                           `json:"version"`
+
+	// WikiRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiRevisionId Id `json:"wiki_revision_id"`
+}
+
+// PersonalWikiDocumentVersionRollbackStatus defines model for PersonalWikiDocumentVersionRollbackStatus.
+type PersonalWikiDocumentVersionRollbackStatus string
+
 // PersonalWikiFailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
 type PersonalWikiFailureReason string
 
@@ -14208,6 +14247,12 @@ type UploadPersonalWikiDocumentParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// RollbackPersonalWikiDocumentVersionParams defines parameters for RollbackPersonalWikiDocumentVersion.
+type RollbackPersonalWikiDocumentVersionParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetPersonalWikiPreviewParams defines parameters for GetPersonalWikiPreview.
 type GetPersonalWikiPreviewParams struct {
 	RefreshId string `form:"refresh_id" json:"refresh_id"`
@@ -14663,6 +14708,9 @@ type ReplacePersonalProfileJSONRequestBody = PersonalProfileReplaceRequest
 
 // UploadPersonalWikiDocumentMultipartRequestBody defines body for UploadPersonalWikiDocument for multipart/form-data ContentType.
 type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
+
+// RollbackPersonalWikiDocumentVersionJSONRequestBody defines body for RollbackPersonalWikiDocumentVersion for application/json ContentType.
+type RollbackPersonalWikiDocumentVersionJSONRequestBody = PersonalWikiDocumentVersionRollbackRequest
 
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest

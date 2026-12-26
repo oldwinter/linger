@@ -4236,6 +4236,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Conflict'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback:
+    $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/personalWikiDocumentVersionRollback'
   /v0/documents/{documentId}:
     parameters:
       - $ref: '#/components/parameters/DocumentId'
@@ -6251,6 +6253,12 @@ components:
       $ref: '../components/room-documents.yaml#/components/schemas/Document'
     DocumentVersion:
       $ref: '../components/room-documents.yaml#/components/schemas/DocumentVersion'
+    PersonalWikiDocumentVersionRollbackRequest:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackRequest'
+    PersonalWikiDocumentVersionRollbackStatus:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackStatus'
+    PersonalWikiDocumentVersionRollbackResult:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackResult'
     DocumentRevisionInput:
       $ref: '../components/room-documents.yaml#/components/schemas/DocumentRevisionInput'
     DocumentPublicationGroupItemsResponse:

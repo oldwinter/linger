@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { LANGUAGES, SOURCE_LANGUAGE } from "./language";
 import zhCN from "./locales/zh-CN.json";
+import wikiRollbackZhCN from "./locales/lingerx/wiki-rollback-lingerx.zh-CN.json";
 import type { Catalog, Message, MessageSource } from "./messages";
 
 // Every namespace of the client, found by file name so that a new
@@ -23,7 +24,9 @@ for (const exports of Object.values(modules)) {
   }
 }
 
-const catalogs: Record<string, Catalog> = { "zh-CN": zhCN };
+const catalogs: Record<string, Catalog> = {
+  "zh-CN": { ...zhCN, ...wikiRollbackZhCN },
+};
 
 /**
  * English messages a catalog may still lack, as `namespace.name`. A message

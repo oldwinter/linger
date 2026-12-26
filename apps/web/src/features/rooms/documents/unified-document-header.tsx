@@ -46,6 +46,7 @@ import type { RoomDocumentCollaborationSession } from "./room-document-collabora
 import { RoomDocumentPresence } from "./room-document-presence";
 import { collaborationColor } from "./room-document-presence-model";
 import { DocumentActionsMenu } from "./room-document-actions-menu";
+import { WikiLivingActions } from "@/features/wiki/version-rollback-lingerx/wiki-living-actions";
 import { RoomDocumentSaveIndicator } from "./unified-document-body";
 import type { UnifiedDocumentPageModel } from "./use-unified-document-page-model";
 import { MailCanvasStatus } from "./canvas/canvas-mail-status";
@@ -312,6 +313,15 @@ function UnifiedDocumentHeader({
         >
           <Icon icon={TableOfContentsIcon} />
         </Button>
+      ) : null}
+      {isWikiPage && document?.capabilities.read ? (
+        <WikiLivingActions
+          canExport={document.capabilities.export}
+          canRead={document.capabilities.read}
+          exportPending={exportPending}
+          onExport={onExport}
+          onOpenTimeline={onHistory}
+        />
       ) : null}
       {!sidebar ? actionsMenu : null}
       {!mailCanvas &&

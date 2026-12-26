@@ -20,6 +20,11 @@ import { useSidebarWidth } from "@/components/ui/use-sidebar-width";
 import { DocumentDeleteDialog } from "@/features/library/document-delete-dialog";
 import { documentLogicalTitle } from "@/features/library/document-display-name";
 import { useWikiDocumentLinks } from "@/features/wiki/wiki-document-links";
+import {
+  WikiRollbackUndoBar,
+  type WikiRollbackNotice,
+} from "@/features/wiki/version-rollback-lingerx/wiki-rollback-undo-bar";
+import type { WikiRollbackSettledOutcome } from "@/features/wiki/version-rollback-lingerx/wiki-rollback-model";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import { libraryMessages } from "@/features/library/library.messages";
@@ -39,6 +44,14 @@ const UnifiedDocumentTimelineDialog = lazy(() =>
   import("./unified-document-timeline-dialog").then((module) => ({
     default: module.UnifiedDocumentTimelineDialog,
   })),
+);
+
+const WikiVersionTimelineDialog = lazy(() =>
+  import("@/features/wiki/version-rollback-lingerx/wiki-version-timeline-dialog").then(
+    (module) => ({
+      default: module.WikiVersionTimelineDialog,
+    }),
+  ),
 );
 
 const DocumentCommentsPanel = lazy(() =>
@@ -123,6 +136,8 @@ function UnifiedDocumentPageView({
     trashError,
     trashPending,
   } = model;
+  const [rollbackNotice, setRollbackNotice] =
+    useState<WikiRollbackNotice | null>(null);
   const documentContentRef = useRef<HTMLDivElement>(null);
   const previewOutline = Boolean(
     document &&
@@ -234,6 +249,13 @@ function UnifiedDocumentPageView({
           documentId={documentId}
           historyOpen={historyOpen}
           isWikiPage={isWikiPage}
+          onWikiRollbackSettled={(outcome) =>
+            setRollbackNotice(
+              outcome.status === "already_current"
+                ? { kind: "already_current" }
+                : { kind: "restored", outcome },
+            )
+          }
           setHistoryOpen={setHistoryOpen}
           setTrashConfirmOpen={setTrashConfirmOpen}
           tenantId={tenantId}
@@ -242,6 +264,15 @@ function UnifiedDocumentPageView({
           trashError={trashError}
           trashPending={trashPending}
         />
+        {isWikiPage && document ? (
+          <WikiRollbackUndoBar
+            client={client}
+            documentId={document.id}
+            notice={rollbackNotice}
+            onNoticeChange={setRollbackNotice}
+            tenantId={tenantId}
+          />
+        ) : null}
       </main>
     </div>
   );
@@ -283,6 +314,7 @@ function UnifiedDocumentPageDialogs({
   documentId,
   historyOpen,
   isWikiPage,
+  onWikiRollbackSettled,
   setHistoryOpen,
   setTrashConfirmOpen,
   tenantId,
@@ -296,6 +328,7 @@ function UnifiedDocumentPageDialogs({
   documentId: string;
   historyOpen: boolean;
   isWikiPage: boolean;
+  onWikiRollbackSettled: (outcome: WikiRollbackSettledOutcome) => void;
   setHistoryOpen: (open: boolean) => void;
   setTrashConfirmOpen: (open: boolean) => void;
   tenantId: string;
@@ -319,12 +352,22 @@ function UnifiedDocumentPageDialogs({
             </div>
           }
         >
-          <UnifiedDocumentTimelineDialog
-            client={client}
-            documentId={documentId}
-            onClose={() => setHistoryOpen(false)}
-            tenantId={tenantId}
-          />
+          {isWikiPage && document ? (
+            <WikiVersionTimelineDialog
+              client={client}
+              document={document}
+              onClose={() => setHistoryOpen(false)}
+              onRollbackSettled={onWikiRollbackSettled}
+              tenantId={tenantId}
+            />
+          ) : (
+            <UnifiedDocumentTimelineDialog
+              client={client}
+              documentId={documentId}
+              onClose={() => setHistoryOpen(false)}
+              tenantId={tenantId}
+            />
+          )}
         </Suspense>
       ) : null}
       {trashConfirmOpen && document && !isWikiPage ? (

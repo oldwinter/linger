@@ -248,6 +248,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-wiki/preview", httpapi.GetPersonalWikiPreviewParams{}, session, a.getPersonalWikiPreview),
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-wiki/documents", httpapi.ListPersonalWikiDocumentsParams{}, session, a.listPersonalWikiDocuments),
 		route(http.MethodPut, "/v0/tenants/:tenantId/personal-wiki/documents/:documentId", nil, session, a.bindDocumentToPersonalWiki),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/documents/:documentId/versions/:documentVersionId/rollback", httpapi.RollbackPersonalWikiDocumentVersionParams{}, session, idempotencyKeyRequired, a.rollbackPersonalWikiDocumentVersion),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/documents/uploads", httpapi.UploadPersonalWikiDocumentParams{}, session, idempotencyKeyRequired, a.uploadPersonalWikiDocument),
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-wiki/graph", nil, session, a.getPersonalKnowledgeGraphVisualization),
 		route(http.MethodGet, "/v0/tenants/:tenantId/room-activity", nil, session, a.getTenantRoomActivity),
