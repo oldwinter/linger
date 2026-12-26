@@ -6,7 +6,7 @@ import path from "node:path";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, type TestContext } from "vitest";
 import { serviceCredential } from "@linger/service-kit/node";
 
 const secretSeed = "test-seed-0123456789abcdef0123456789";
@@ -41,14 +41,15 @@ afterEach(async () => {
   );
 });
 
-describe("AgentManager process", () => {
-  it.each(["503", "timeout", "body-timeout"])(
+describe.concurrent("AgentManager process", () => {
+  it.for(["503", "timeout", "body-timeout"] as const)(
     "keeps the real Agent Service alive and unready through a temporary epoch start %s",
-    async (failure) => {
+    { timeout: PROCESS_TEST_TIMEOUT_MS },
+    async (failure, { onTestFinished, expect }) => {
       const runtimeRoot = await mkdtemp(
         path.join(os.tmpdir(), "agent-startup-retry-"),
       );
-      temporaryDirectories.push(runtimeRoot);
+      onTestFinished(() => rm(runtimeRoot, { force: true, recursive: true }));
       const environment = agentServiceEnvironment(runtimeRoot);
       const portProbe = createServer();
       await new Promise<void>((resolve) =>
@@ -62,33 +63,37 @@ describe("AgentManager process", () => {
         requested = resolve;
       });
       let starts = 0;
-      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub({
-        epochResponse: (response) => {
-          starts++;
-          if (starts > 1) {
-            response.end(
-              JSON.stringify({
-                interrupted_run_ids: [],
-                waiting_context_keys: [],
-              }),
-            );
-            return;
-          }
-          requested();
-          if (failure === "503") {
-            response.statusCode = 503;
-            response.end(JSON.stringify({ error: { code: "unavailable" } }));
-          }
-          if (failure === "body-timeout") {
-            response.writeHead(200);
-            response.write('{"interrupted_run_ids":');
-          }
-          // A missing response or a stalled body exceeds the transport timeout.
+      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub(
+        {
+          epochResponse: (response) => {
+            starts++;
+            if (starts > 1) {
+              response.end(
+                JSON.stringify({
+                  interrupted_run_ids: [],
+                  waiting_context_keys: [],
+                }),
+              );
+              return;
+            }
+            requested();
+            if (failure === "503") {
+              response.statusCode = 503;
+              response.end(JSON.stringify({ error: { code: "unavailable" } }));
+            }
+            if (failure === "body-timeout") {
+              response.writeHead(200);
+              response.write('{"interrupted_run_ids":');
+            }
+            // A missing response or a stalled body exceeds the transport timeout.
+          },
         },
-      });
+        onTestFinished,
+      );
       const child = startAgentManager(
         environment,
         "tests/agent/fixtures/agent-service-process.ts",
+        onTestFinished,
       );
       const pid = child.pid;
       const ready = waitForStartup(child);
@@ -102,25 +107,32 @@ describe("AgentManager process", () => {
       expect((await fetch(`${address}/readyz`)).status).toBe(200);
       expect((await fetch(`${address}/startupz`)).status).toBe(200);
     },
-    PROCESS_TEST_TIMEOUT_MS,
   );
 
-  it.skipIf(process.platform === "win32").each([false, true])(
+  it.skipIf(process.platform === "win32").for([false, true] as const)(
     "exits with a bounded result when stopping the real entrypoint (startup=%s)",
-    async (duringStartup) => {
+    { timeout: PROCESS_TEST_TIMEOUT_MS },
+    async (duringStartup, { onTestFinished, expect }) => {
       const runtimeRoot = await mkdtemp(
         path.join(os.tmpdir(), "agent-shutdown-main-"),
       );
-      temporaryDirectories.push(runtimeRoot);
+      onTestFinished(() => rm(runtimeRoot, { force: true, recursive: true }));
       const environment = agentServiceEnvironment(runtimeRoot);
       let requested!: () => void;
       const requestStarted = new Promise<void>((resolve) => {
         requested = resolve;
       });
-      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub({
-        blockReconcile: duringStartup ? requested : undefined,
-      });
-      const child = startAgentManager(environment);
+      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub(
+        {
+          blockReconcile: duringStartup ? requested : undefined,
+        },
+        onTestFinished,
+      );
+      const child = startAgentManager(
+        environment,
+        "src/main.ts",
+        onTestFinished,
+      );
       let output = "";
       child.stdout!.on("data", (chunk) => {
         output += chunk;
@@ -150,22 +162,26 @@ describe("AgentManager process", () => {
       expect(result.stderr).not.toContain("shutdown.timeout");
       expect(output).toContain('"event":"shutdown.complete","exitCode":0');
     },
-    PROCESS_TEST_TIMEOUT_MS,
   );
 
   it(
     "stays ready when Local lifecycle initialization fails",
-    async () => {
+    async ({ onTestFinished, expect }) => {
       const runtimeRoot = await mkdtemp(
         path.join(os.tmpdir(), "mirror-agent-manager-"),
       );
-      temporaryDirectories.push(runtimeRoot);
+      onTestFinished(() => rm(runtimeRoot, { force: true, recursive: true }));
       const environment = agentServiceEnvironment(runtimeRoot);
-      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub();
+      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub(
+        {},
+        onTestFinished,
+      );
       environment.AGENT_RUNNER_PUBLIC_GATEWAY_URL =
         "ws://127.0.0.1:4319/v1/runner-gateway";
 
-      const address = await waitForStartup(startAgentManager(environment));
+      const address = await waitForStartup(
+        startAgentManager(environment, "src/main.ts", onTestFinished),
+      );
       const ready = await fetch(`${address}/readyz`);
 
       expect(ready.status).toBe(200);
@@ -195,17 +211,22 @@ describe("AgentManager process", () => {
 
   it(
     "requires TeamHub readiness without probing the retired internal MCP service",
-    async () => {
+    async ({ onTestFinished, expect }) => {
       const runtimeRoot = await mkdtemp(
         path.join(os.tmpdir(), "mirror-agent-manager-"),
       );
-      temporaryDirectories.push(runtimeRoot);
+      onTestFinished(() => rm(runtimeRoot, { force: true, recursive: true }));
       let teamHubReady = true;
       const environment = agentServiceEnvironment(runtimeRoot);
-      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub({
-        healthReady: () => teamHubReady,
-      });
-      const address = await waitForStartup(startAgentManager(environment));
+      environment.TEAMHUB_BASE_URL = await startTeamHubRuntimeStateStub(
+        {
+          healthReady: () => teamHubReady,
+        },
+        onTestFinished,
+      );
+      const address = await waitForStartup(
+        startAgentManager(environment, "src/main.ts", onTestFinished),
+      );
       expect((await fetch(`${address}/readyz`)).status).toBe(200);
 
       teamHubReady = false;
@@ -225,15 +246,17 @@ describe("AgentManager process", () => {
 
   it(
     "rejects an ephemeral port outside the test environment",
-    async () => {
+    async ({ onTestFinished, expect }) => {
       const runtimeRoot = await mkdtemp(
         path.join(os.tmpdir(), "mirror-agent-manager-"),
       );
-      temporaryDirectories.push(runtimeRoot);
+      onTestFinished(() => rm(runtimeRoot, { force: true, recursive: true }));
       const environment = agentServiceEnvironment(runtimeRoot);
       environment.NODE_ENV = "production";
 
-      const result = await waitForExit(startAgentManager(environment));
+      const result = await waitForExit(
+        startAgentManager(environment, "src/main.ts", onTestFinished),
+      );
 
       expect(result.code).toBe(1);
       expect(result.stderr).toContain(
@@ -264,6 +287,7 @@ const startTeamHubRuntimeStateStub = async (
     blockReconcile?: () => void;
     epochResponse?: (response: ServerResponse) => void;
   } = {},
+  onTestFinished?: TestContext["onTestFinished"],
 ): Promise<string> => {
   const server = createServer((request, response) => {
     void (async () => {
@@ -327,7 +351,8 @@ const startTeamHubRuntimeStateStub = async (
       response.end(JSON.stringify({ error: { code: "not_found" } }));
     })();
   });
-  servers.push(server);
+  if (onTestFinished) onTestFinished(() => closeServer(server));
+  else servers.push(server);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -339,13 +364,15 @@ const startTeamHubRuntimeStateStub = async (
 const startAgentManager = (
   environment: NodeJS.ProcessEnv,
   entrypoint = "src/main.ts",
+  onTestFinished?: TestContext["onTestFinished"],
 ): ChildProcess => {
   const child = spawn(process.execPath, ["--import", "tsx", entrypoint], {
     cwd: packageRoot,
     env: environment,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  children.push(child);
+  if (onTestFinished) onTestFinished(() => stopProcess(child));
+  else children.push(child);
   return child;
 };
 
@@ -420,16 +447,17 @@ const closeServer = async (server: Server): Promise<void> => {
   });
 };
 
-describe("Agent shutdown process supervisor", () => {
+describe.concurrent("Agent shutdown process supervisor", () => {
   it
     .skipIf(process.platform === "win32")
-    .each(["success", "slow-log", "failure", "hang", "startup"])(
+    .for(["success", "slow-log", "failure", "hang", "startup"] as const)(
     "bounds %s shutdown and reports its exit code",
-    async (mode) => {
+    { timeout: 10_000 },
+    async (mode, { onTestFinished, expect }) => {
       const logRoot = await mkdtemp(
         path.join(os.tmpdir(), "agent-shutdown-logs-"),
       );
-      temporaryDirectories.push(logRoot);
+      onTestFinished(() => rm(logRoot, { force: true, recursive: true }));
       const child = spawn(
         process.execPath,
         [
@@ -451,7 +479,7 @@ describe("Agent shutdown process supervisor", () => {
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
-      children.push(child);
+      onTestFinished(() => stopProcess(child));
       let output = "";
       let errors = "";
       const ready = deferred();
@@ -499,7 +527,6 @@ describe("Agent shutdown process supervisor", () => {
         ).toContain('"event":"fixture.closed"');
       }
     },
-    10_000,
   );
 });
 

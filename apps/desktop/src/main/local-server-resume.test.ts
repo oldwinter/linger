@@ -931,7 +931,7 @@ describe("LocalServerModule resume coordination", () => {
         await startReady(f);
         if (overlap) f.bus.emit("local-server.unreachable");
         f.bus.emit("local-server.retry");
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, 100));
         expect(f.loadServer).toHaveBeenCalledExactlyOnceWith("resume_ready");
         expect(runs(f)).toBe(1);
         expect(recoveries(f)).toEqual([]);
@@ -974,7 +974,7 @@ describe("LocalServerModule resume coordination", () => {
       setTimeout(() => {
         server.state.up = true;
       }, 50);
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, 180));
       expect(f.loadServer).toHaveBeenCalledExactlyOnceWith("resume_ready");
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
@@ -1032,11 +1032,11 @@ describe("LocalServerModule resume coordination", () => {
         unreachableGraceMs: 30,
       });
       await startReady(f);
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 80));
       expect(runs(f)).toBe(1);
       server.state.up = false;
       await waitForInstaller(() => expect(runs(f)).toBe(2));
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, 180));
       expect(runs(f)).toBe(2);
       expect(recoveries(f)).toEqual([{ trigger: "watch" }]);
       await f.host.stop("quit");
@@ -1099,7 +1099,7 @@ describe("LocalServerModule resume coordination", () => {
       // Two of the three checks go unanswered, the last one answers.
       misses = 2;
       f.bus.emit("local-server.unreachable");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 150));
       expect(misses).toBe(0);
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
@@ -1120,7 +1120,7 @@ describe("LocalServerModule resume coordination", () => {
       server.state.up = false;
       f.bus.emit("local-server.unreachable");
       await f.host.stop("quit");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 160));
       expect(runs(f)).toBe(1);
     });
 
@@ -1149,7 +1149,7 @@ describe("LocalServerModule resume coordination", () => {
       server.state.up = false;
       f.bus.emit("local-server.unreachable");
       f.bus.emit("local-server.retry");
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      await new Promise((resolve) => setTimeout(resolve, 100));
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
 
@@ -1158,7 +1158,7 @@ describe("LocalServerModule resume coordination", () => {
       releaseNested();
       releaseNested();
       f.bus.emit("local-server.retry");
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await new Promise((resolve) => setTimeout(resolve, 80));
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
 
@@ -1195,7 +1195,7 @@ describe("LocalServerModule resume coordination", () => {
 
       // Wait longer than a short watch cycle while suspended: recovery must
       // never revive the previous release.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 100));
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
 

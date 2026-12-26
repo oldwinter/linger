@@ -2,19 +2,22 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   queryPersonalKnowledge,
   readPersonalKnowledgeEvidence,
 } from "../../src/memory/knowledge-query.js";
 import { agentWorkspaceRoot, memoryFilePath } from "../../src/memory/paths.js";
-import {
-  collectRecordingSession,
-  recordingCollection,
-  recordingSourceVersion,
-  renderRecordingPrivateContext,
-  type RecordingCandidate,
-} from "../../src/memory/recording-collector.js";
+import type { RecordingCandidate } from "../../src/memory/recording-collector.js";
 import {
   listRawSourcesForAgent,
   readRawSource,
@@ -24,46 +27,80 @@ import {
   sourceVersionCoversTranscript,
   writeSessionlyCheckpoint,
 } from "../../src/memory/sessionly-checkpoint.js";
-import { TrackingRevisionConflict } from "../../src/memory/tracking-items.js";
-import { runMemoryTask } from "../../src/memory/tasks.js";
-import {
-  followMeetingInTrackingItems,
-  runWikiSessionSources,
-} from "../../src/memory/sync-runners.js";
 import { isSessionTrackingCompleted } from "../../src/memory/tracking-checkpoint.js";
 import type { AnotherMeSubject } from "../../src/memory/types.js";
 import { SessionTriggerMonitor } from "../../src/memory/session-triggers.js";
 import { SessionTriggerFixture } from "./scheduler-state-fixture.js";
 import { RawDatabaseFixture } from "./raw-database-fixture.js";
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   subjects: vi.fn(),
   recordings: vi.fn(),
   daily: vi.fn(),
   model: vi.fn(),
   tracking: vi.fn(),
-}));
-vi.mock("../../src/memory/tracking-items.js", async (importOriginal) => ({
-  ...(await importOriginal<
+};
+
+let collectRecordingSession: typeof import("../../src/memory/recording-collector.js").collectRecordingSession;
+let recordingCollection: typeof import("../../src/memory/recording-collector.js").recordingCollection;
+let recordingSourceVersion: typeof import("../../src/memory/recording-collector.js").recordingSourceVersion;
+let renderRecordingPrivateContext: typeof import("../../src/memory/recording-collector.js").renderRecordingPrivateContext;
+let TrackingRevisionConflict: typeof import("../../src/memory/tracking-items.js").TrackingRevisionConflict;
+let runMemoryTask: typeof import("../../src/memory/tasks.js").runMemoryTask;
+let followMeetingInTrackingItems: typeof import("../../src/memory/sync-runners.js").followMeetingInTrackingItems;
+let runWikiSessionSources: typeof import("../../src/memory/sync-runners.js").runWikiSessionSources;
+
+beforeAll(async () => {
+  vi.resetModules();
+  const actualTracking = await vi.importActual<
     typeof import("../../src/memory/tracking-items.js")
-  >()),
-  updateDailyTrackingItems: mocks.tracking,
-}));
-vi.mock("../../src/memory/collector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/memory/collector.js")>()),
-  loadAnotherMeSubjects: mocks.subjects,
-  collectDaily: mocks.daily,
-}));
-vi.mock("../../src/memory/recording-collector.js", async (importOriginal) => ({
-  ...(await importOriginal<
+  >("../../src/memory/tracking-items.js");
+  vi.doMock("../../src/memory/tracking-items.js", () => ({
+    ...actualTracking,
+    updateDailyTrackingItems: mocks.tracking,
+  }));
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    loadAnotherMeSubjects: mocks.subjects,
+    collectDaily: mocks.daily,
+  }));
+  const actualRecording = await vi.importActual<
     typeof import("../../src/memory/recording-collector.js")
-  >()),
-  loadRecordingCandidates: mocks.recordings,
-}));
-vi.mock("../../src/memory/llm.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/memory/llm.js")>()),
-  runValidatedMemoryModelUpdate: mocks.model,
-}));
+  >("../../src/memory/recording-collector.js");
+  vi.doMock("../../src/memory/recording-collector.js", () => ({
+    ...actualRecording,
+    loadRecordingCandidates: mocks.recordings,
+  }));
+  const actualLlm = await vi.importActual<
+    typeof import("../../src/memory/llm.js")
+  >("../../src/memory/llm.js");
+  vi.doMock("../../src/memory/llm.js", () => ({
+    ...actualLlm,
+    runValidatedMemoryModelUpdate: mocks.model,
+  }));
+  ({
+    collectRecordingSession,
+    recordingCollection,
+    recordingSourceVersion,
+    renderRecordingPrivateContext,
+  } = await import("../../src/memory/recording-collector.js"));
+  ({ TrackingRevisionConflict } =
+    await import("../../src/memory/tracking-items.js"));
+  ({ runMemoryTask } = await import("../../src/memory/tasks.js"));
+  ({ followMeetingInTrackingItems, runWikiSessionSources } =
+    await import("../../src/memory/sync-runners.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/tracking-items.js");
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/recording-collector.js");
+  vi.doUnmock("../../src/memory/llm.js");
+  vi.resetModules();
+});
 
 const subject: AnotherMeSubject = {
   tenantId: "tenant_1",

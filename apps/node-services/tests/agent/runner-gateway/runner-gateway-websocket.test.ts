@@ -423,11 +423,11 @@ describe("Runner Gateway WebSocket", () => {
         );
       heartbeat();
       await vi.waitFor(() => expect(touch).toHaveBeenCalled());
-      // Send heartbeats for 800 ms (> 600 ms timeout) so the connection stays
+      // Send heartbeats for 250 ms (> 200 ms timeout) so the connection stays
       // open only if received heartbeats refresh liveness while touch blocks.
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         heartbeat();
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
       expect(socket.readyState).toBe(WebSocket.OPEN);
     } finally {
@@ -442,7 +442,7 @@ describe("Runner Gateway WebSocket", () => {
 
   it("counts WebSocket ping frames as liveness only after runner.hello is accepted", async () => {
     // Pre-hello ping frames must not extend the runner.hello handshake timeout.
-    const handshakeFixture = await startFixture({ helloTimeoutMs: 150 });
+    const handshakeFixture = await startFixture({ helloTimeoutMs: 120 });
     const preHelloSocket = new WebSocket(handshakeFixture.url, {
       headers: { Authorization: "Bearer runner-secret" },
     });
@@ -456,7 +456,7 @@ describe("Runner Gateway WebSocket", () => {
       }
     };
     sendPreHelloPing();
-    const preHelloPingTimer = setInterval(sendPreHelloPing, 25);
+    const preHelloPingTimer = setInterval(sendPreHelloPing, 20);
     try {
       await expect(preHelloClosed).resolves.toMatchObject({
         code: 1002,
@@ -469,7 +469,7 @@ describe("Runner Gateway WebSocket", () => {
     }
 
     // Post-hello ping frames keep the connection alive past heartbeatTimeoutMs.
-    const fixture = await startFixture({ heartbeatTimeoutMs: 600 });
+    const fixture = await startFixture({ heartbeatTimeoutMs: 200 });
     const socket = new WebSocket(fixture.url, {
       headers: { Authorization: "Bearer runner-secret" },
     });
@@ -477,9 +477,9 @@ describe("Runner Gateway WebSocket", () => {
     await opened(socket);
     try {
       await waitForAcceptedConnection(fixture, socket, incoming);
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         socket.ping();
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
       expect(socket.readyState).toBe(WebSocket.OPEN);
       await expect(onceClosed(socket)).resolves.toMatchObject({
@@ -495,9 +495,9 @@ describe("Runner Gateway WebSocket", () => {
     // Live peer answering Pong stays OPEN past the grace window.
     let liveClockOffsetMs = 0;
     const liveFixture = await startFixture({
-      heartbeatTimeoutMs: 1_000,
+      heartbeatTimeoutMs: 320,
       heartbeatWakeDriftThresholdMs: 1_000,
-      heartbeatWakeGraceMs: 200,
+      heartbeatWakeGraceMs: 80,
       now: () => Date.now() + liveClockOffsetMs,
     });
     const liveSocket = new WebSocket(liveFixture.url, {
@@ -511,8 +511,8 @@ describe("Runner Gateway WebSocket", () => {
       const liveClosed = onceClosed(liveSocket);
       liveClockOffsetMs += 5_000;
       await livePing;
-      // Past heartbeatWakeGraceMs (200ms) with comfortable headroom before the refreshed 1000ms timeout.
-      await new Promise((resolve) => setTimeout(resolve, 280));
+      // Past heartbeatWakeGraceMs (80ms) with comfortable headroom before the refreshed 320ms timeout.
+      await new Promise((resolve) => setTimeout(resolve, 120));
       expect(liveSocket.readyState).toBe(WebSocket.OPEN);
       await expect(liveClosed).resolves.toEqual({
         code: RUNNER_HEARTBEAT_TIMEOUT_CLOSE_CODE,
@@ -525,9 +525,9 @@ describe("Runner Gateway WebSocket", () => {
     // Silent peer that does not answer Pong closes with 4000 after grace expires.
     let silentClockOffsetMs = 0;
     const silentFixture = await startFixture({
-      heartbeatTimeoutMs: 250,
+      heartbeatTimeoutMs: 120,
       heartbeatWakeDriftThresholdMs: 1_000,
-      heartbeatWakeGraceMs: 250,
+      heartbeatWakeGraceMs: 120,
       now: () => Date.now() + silentClockOffsetMs,
     });
     const silentSocket = new WebSocket(silentFixture.url, {
@@ -558,11 +558,11 @@ describe("Runner Gateway WebSocket", () => {
 
   it("drops frames that arrive after a heartbeat timeout while the close is pending", async () => {
     const onSessionError = vi.fn();
-    // The close stays pending from the 200 ms timeout until 600 ms, so the
-    // heartbeat sent at 300 ms lands while the gateway is CLOSING.
+    // The close stays pending from the 100 ms timeout until 300 ms, so the
+    // heartbeat sent at 150 ms lands while the gateway is CLOSING.
     const fixture = await startFixture({
-      heartbeatTimeoutMs: 200,
-      closeTimeoutMs: 400,
+      heartbeatTimeoutMs: 100,
+      closeTimeoutMs: 200,
       onSessionError,
     });
     const socket = new WebSocket(fixture.url, {
@@ -577,7 +577,7 @@ describe("Runner Gateway WebSocket", () => {
     // The client stops reading, so the gateway's close frame stays unanswered
     // and the gateway remains CLOSING until its own close timer terminates it.
     (socket as unknown as { _socket: { pause(): void } })._socket.pause();
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => setTimeout(resolve, 150));
     socket.send(JSON.stringify(heartbeatFrame()));
     await vi.waitFor(
       async () => expect(await serverConnectionCount(fixture.server)).toBe(0),

@@ -9,7 +9,7 @@ import {
 
 describe("Document realtime session expiry", () => {
   // The short lifetime leaves the handshake time to finish before expiry.
-  it.each([2_000, 30 * 24 * 60 * 60_000])(
+  it.each([300, 30 * 24 * 60 * 60_000])(
     "honors the connection token expiry without overflowing a %i ms lifetime",
     async (expiresInMs) => {
       const { bodies } = await memoryBodies();
@@ -29,8 +29,8 @@ describe("Document realtime session expiry", () => {
       });
 
       try {
-        if (expiresInMs > 2_000) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
+        if (expiresInMs > 300) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
           expect(onClose).not.toHaveBeenCalled();
           return;
         }

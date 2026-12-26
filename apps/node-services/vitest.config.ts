@@ -6,10 +6,9 @@ export default defineConfig({
   root: import.meta.dirname,
   test: {
     // Real conversion workers run alongside the existing process tests; use 3
-    // workers on 4-vCPU CI runners while keeping document and agent-process
-    // isolated via fileParallelism: false and groupOrder.
+    // workers on 4-vCPU CI runners while keeping agent-process isolated via
+    // fileParallelism: false and groupOrder.
     maxWorkers: process.env.CI ? 3 : 2,
-    retry: 2,
     slowTestThreshold: 300,
     testTimeout: 5_000,
     setupFiles: ["tests/wait-for-interval.ts"],
@@ -22,6 +21,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "roles",
+          isolate: false,
           include: ["tests/**/*.test.ts", "src/**/*.test.ts"],
           exclude: [
             ...configDefaults.exclude,
@@ -34,18 +34,20 @@ export default defineConfig({
         extends: true,
         test: {
           name: "agent",
+          isolate: false,
           include: ["tests/agent/**/*.test.ts"],
           exclude: [...configDefaults.exclude, AGENT_PROCESS_TEST],
         },
       },
       {
-        // Document Runtime tests drive real WebSocket and HTTP servers, so
-        // they run one file at a time after the other roles' tests.
+        // Document Runtime tests isolate temp directories and ephemeral
+        // listen(0) ports per file, so they run in parallel across workers.
         extends: true,
         test: {
           name: "document",
+          isolate: false,
           include: ["tests/document/**/*.test.ts"],
-          fileParallelism: false,
+          fileParallelism: true,
           sequence: { groupOrder: 1 },
         },
       },

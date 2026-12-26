@@ -9,11 +9,11 @@ import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import { DocumentChangeCoordinator } from "../../src/document/document-changes.js";
 import { DocumentOrderingQueue } from "../../src/document/realtime-ordering.js";
 import { installDocumentRuntimeDOM } from "../../src/document/server-dom.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 import { documentDurability } from "./document-state-test-support.js";
 import { MemoryDocumentBodies } from "./realtime-test-support.js";
 
-const computation = useDocumentComputation();
+const computation = useInlineDocumentComputation();
 const teamHubToken = "teamhub-to-runtime-apply-token";
 const documentId = "document_apply_01";
 

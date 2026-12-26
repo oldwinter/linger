@@ -1076,7 +1076,12 @@ export function runAllAntiRegressionRatchets(
 function main() {
   const args = process.argv.slice(2);
   const asJson = args.includes("--json");
-  const result = runAllAntiRegressionRatchets();
+  const repoFlagIdx = args.indexOf("--repo");
+  const repoRoot =
+    repoFlagIdx >= 0 && args[repoFlagIdx + 1]
+      ? path.resolve(args[repoFlagIdx + 1])
+      : DEFAULT_REPO_ROOT;
+  const result = runAllAntiRegressionRatchets(repoRoot);
 
   if (asJson) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

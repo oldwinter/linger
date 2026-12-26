@@ -179,16 +179,16 @@ it("aborts promptly during the default retry sleep", async () => {
       signal: controller.signal,
       rename: async () => {
         attempts += 1;
-        if (attempts === 5) {
-          // On attempt 5 the backoff sleep is 800ms; abort shortly after it begins.
+        if (attempts === 3) {
+          // On attempt 3 the backoff sleep is 200ms; abort shortly after it begins.
           setTimeout(() => controller.abort(reason), 15);
         }
         throw locked();
       },
     }),
   ).rejects.toBe(reason);
-  expect(attempts).toBe(5);
-  expect(Date.now() - startedAt).toBeLessThan(1_250);
+  expect(attempts).toBe(3);
+  expect(Date.now() - startedAt).toBeLessThan(800);
 });
 
 it("renames a real folder under a non-ASCII path", async () => {

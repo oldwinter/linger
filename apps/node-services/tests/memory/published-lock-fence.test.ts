@@ -1,23 +1,34 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 
-const locks = vi.hoisted(() => ({
+const locks = {
   compromised: (_error: Error) => {
     void _error;
   },
   release: vi.fn(async () => {}),
-}));
-vi.mock("proper-lockfile", () => ({
-  default: {
-    lock: vi.fn(async (_path, options) => {
-      locks.compromised = options.onCompromised;
-      return locks.release;
-    }),
-  },
-}));
-import { publishMemoryWiki } from "../../src/memory/published-memory-files.js";
+};
+let publishMemoryWiki: typeof import("../../src/memory/published-memory-files.js").publishMemoryWiki;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("proper-lockfile", () => ({
+    default: {
+      lock: vi.fn(async (_path, options) => {
+        locks.compromised = options.onCompromised;
+        return locks.release;
+      }),
+    },
+  }));
+  ({ publishMemoryWiki } =
+    await import("../../src/memory/published-memory-files.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("proper-lockfile");
+  vi.resetModules();
+});
 
 const roots: string[] = [];
 afterEach(async () => {

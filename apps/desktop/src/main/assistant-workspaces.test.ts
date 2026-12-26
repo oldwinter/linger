@@ -1096,6 +1096,10 @@ describe("AssistantWorkspacesBridge", () => {
 
       const pickQueue = [dir1, dir2, dir3];
       const receivedPayloads: Record<string, unknown>[] = [];
+      let signalFirstPutEntered!: () => void;
+      const firstPutEntered = new Promise<void>((resolve) => {
+        signalFirstPutEntered = resolve;
+      });
       let releaseFirstPut!: () => void;
       let firstPutInFlight = false;
       let callCount = 0;
@@ -1111,6 +1115,7 @@ describe("AssistantWorkspacesBridge", () => {
           receivedPayloads.push(payload);
           if (callCount === 1) {
             firstPutInFlight = true;
+            signalFirstPutEntered();
             await new Promise<void>((resolve) => {
               releaseFirstPut = resolve;
             });
@@ -1185,9 +1190,11 @@ describe("AssistantWorkspacesBridge", () => {
       });
 
       const p1 = bridge.pickAndSetDefaultRoot();
+      // Wait for p1 to enter requestDaemon before starting p2 so p1 deterministically
+      // claims slot #1 while p2 queues behind it in the per-instance mutation queue.
+      await firstPutEntered;
       const p2 = bridge.pickAndSetDefaultRoot();
-      // Give p1 a tick to enter requestDaemon while p2 waits in the per-instance queue.
-      await new Promise((r) => setTimeout(r, 20));
+      await Promise.resolve();
       expect(receivedPayloads.length).toBe(1);
       releaseFirstPut();
 

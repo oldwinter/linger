@@ -107,6 +107,9 @@ function findGoCasefoldSliceHitsInSource(strippedGo) {
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
+    if (!line.includes("ToLower") && !line.includes("ToUpper")) {
+      continue;
+    }
 
     // Collect the enclosing Go function body and its remainder after line i.
     let fnStart = i;
@@ -700,8 +703,14 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const emitJson = process.argv.slice(2).includes("--json");
-  const report = runV060HardeningRatchets();
+  const args = process.argv.slice(2);
+  const emitJson = args.includes("--json");
+  const repoFlagIdx = args.indexOf("--repo");
+  const repoRoot =
+    repoFlagIdx >= 0 && args[repoFlagIdx + 1]
+      ? path.resolve(args[repoFlagIdx + 1])
+      : REPO_ROOT_DEFAULT;
+  const report = runV060HardeningRatchets(repoRoot);
   if (emitJson) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {

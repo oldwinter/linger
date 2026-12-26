@@ -82,16 +82,29 @@ describe("Document role", () => {
       DOCUMENT_RUNTIME_HTTP_ADDRESS: `127.0.0.1:${port}`,
     });
 
-    const role = await startDocumentService(testLogger());
+    const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const savedDocument = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "document",
+    );
+    delete (globalThis as Record<string, unknown>).window;
+    delete (globalThis as Record<string, unknown>).document;
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/healthz`);
-      expect(response.status).toBe(200);
-      expect("window" in globalThis).toBe(false);
-      expect("document" in globalThis).toBe(false);
+      const role = await startDocumentService(testLogger());
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/healthz`);
+        expect(response.status).toBe(200);
+        expect("window" in globalThis).toBe(false);
+        expect("document" in globalThis).toBe(false);
+      } finally {
+        await role.stop();
+      }
+      await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
     } finally {
-      await role.stop();
+      if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+      if (savedDocument)
+        Object.defineProperty(globalThis, "document", savedDocument);
     }
-    await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
   });
 
   it("fails startup with the thread's configuration error", async () => {

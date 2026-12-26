@@ -2,11 +2,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  bootstrapAgentManager,
-  type AgentManagerApplication,
-} from "../../../src/agent/bootstrap/bootstrap-agent-manager.js";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import type { AgentManagerApplication } from "../../../src/agent/bootstrap/bootstrap-agent-manager.js";
 import { RunWakeDispatcher } from "../../../src/agent/agent-features/inbox-source/run-wake-dispatcher.js";
 import type { createTeamHubAgentWakeStream } from "../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js";
 import type { RunWakeKind } from "../../../src/agent/agent-features/inbox-source/types.js";
@@ -20,7 +26,7 @@ const ref = {
   roomId: "room-test",
 };
 const contextKey = encodeExecutionContextRef(ref);
-const harness = vi.hoisted(() => ({
+const harness = {
   runWakes: null as RunWakeDispatcher | null,
   refresh: vi.fn<() => Promise<void>>(),
   refreshContext:
@@ -30,50 +36,77 @@ const harness = vi.hoisted(() => ({
   streamClose: vi.fn<() => Promise<void>>(),
   closeManager: vi.fn<() => Promise<void>>(),
   taskWake: vi.fn<() => void>(),
-}));
-vi.mock("../../../src/agent/task-manager/index.js", async (original) => ({
-  ...(await original<object>()),
-  createTaskWorker: () => ({
-    start() {},
-    runOnce: async () => false,
-    wake: () => harness.taskWake(),
-    close: async () => undefined,
-  }),
-}));
-vi.mock("../../../src/agent/executor/application.js", async (original) => ({
-  ...(await original<object>()),
-  createAgentManagerApplication: () => ({
-    agentManager: {
-      updateAgent: vi.fn(),
-      close: () => harness.closeManager(),
-    },
-    runWakes: harness.runWakes,
-    refreshRuntimeState: () => harness.refresh(),
-    refreshRuntimeContext: (key: string, stateRevision?: string) =>
-      harness.refreshContext(key, stateRevision),
-    closeRuntimeHosts: async () => undefined,
-  }),
-}));
-vi.mock(
-  "../../../src/agent/executor/http/agent-manager-http-server.js",
-  async (original) => ({
-    ...(await original<object>()),
-    createAgentManagerHttpServer: () => ({
-      start: async () => ({ host: "127.0.0.1", port: 0 }),
-      drain: async () => undefined,
+};
+
+let bootstrapAgentManager: typeof import("../../../src/agent/bootstrap/bootstrap-agent-manager.js").bootstrapAgentManager;
+
+beforeAll(async () => {
+  vi.resetModules();
+  const actualTaskManager = await vi.importActual<object>(
+    "../../../src/agent/task-manager/index.js",
+  );
+  vi.doMock("../../../src/agent/task-manager/index.js", () => ({
+    ...actualTaskManager,
+    createTaskWorker: () => ({
+      start() {},
+      runOnce: async () => false,
+      wake: () => harness.taskWake(),
       close: async () => undefined,
     }),
-  }),
-);
-vi.mock(
-  "../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js",
-  () => ({
-    createTeamHubAgentWakeStream: (options: Callbacks) => {
-      harness.callbacks = options;
-      return { start() {}, close: () => harness.streamClose() };
-    },
-  }),
-);
+  }));
+  const actualApplication = await vi.importActual<object>(
+    "../../../src/agent/executor/application.js",
+  );
+  vi.doMock("../../../src/agent/executor/application.js", () => ({
+    ...actualApplication,
+    createAgentManagerApplication: () => ({
+      agentManager: {
+        updateAgent: vi.fn(),
+        close: () => harness.closeManager(),
+      },
+      runWakes: harness.runWakes,
+      refreshRuntimeState: () => harness.refresh(),
+      refreshRuntimeContext: (key: string, stateRevision?: string) =>
+        harness.refreshContext(key, stateRevision),
+      closeRuntimeHosts: async () => undefined,
+    }),
+  }));
+  const actualHttp = await vi.importActual<object>(
+    "../../../src/agent/executor/http/agent-manager-http-server.js",
+  );
+  vi.doMock(
+    "../../../src/agent/executor/http/agent-manager-http-server.js",
+    () => ({
+      ...actualHttp,
+      createAgentManagerHttpServer: () => ({
+        start: async () => ({ host: "127.0.0.1", port: 0 }),
+        drain: async () => undefined,
+        close: async () => undefined,
+      }),
+    }),
+  );
+  vi.doMock(
+    "../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js",
+    () => ({
+      createTeamHubAgentWakeStream: (options: Callbacks) => {
+        harness.callbacks = options;
+        return { start() {}, close: () => harness.streamClose() };
+      },
+    }),
+  );
+  ({ bootstrapAgentManager } =
+    await import("../../../src/agent/bootstrap/bootstrap-agent-manager.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../../src/agent/task-manager/index.js");
+  vi.doUnmock("../../../src/agent/executor/application.js");
+  vi.doUnmock("../../../src/agent/executor/http/agent-manager-http-server.js");
+  vi.doUnmock(
+    "../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js",
+  );
+  vi.resetModules();
+});
 
 let application: AgentManagerApplication | undefined;
 let root: string;

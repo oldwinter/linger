@@ -33,16 +33,17 @@ SCRIPT_INSTALLER_TEST := scripts/local-computer-installer.test.ts
 SCRIPT_COMPUTER_RELEASE_TEST := scripts/prepare-local-computer-release.test.ts
 COMPUTER_TEST_RUNNER := bash "$(CURDIR)/apps/computer/run-test.sh"
 # Reviewed readers/private mkdtemp fixtures, no shared ports or process state.
-SCRIPT_ISOLATED_PROCESS_TESTS := scripts/local-runner-smoke-entrypoints.test.ts
-# New scripts/ci tests join the process group and must use private temp dirs
-# and listen(0) ports.
-SCRIPT_FAST_PROCESS_TESTS := $(filter-out $(SCRIPT_ISOLATED_PROCESS_TESTS),$(wildcard scripts/ci/*.test.ts)) \
+SCRIPT_ISOLATED_PROCESS_TESTS := \
+	$(wildcard scripts/ci/*.test.ts) \
+	scripts/local-runner-smoke-entrypoints.test.ts \
 	scripts/managed-tools-install.test.ts \
 	scripts/managed-tools-runtime.test.ts \
 	scripts/local-env.test.ts \
 	scripts/computer-test-isolation.test.ts \
-	scripts/check-web.test.ts \
 	scripts/development-workflow.test.ts
+# Shared-state process tests that must run serially; keep new scripts/ci tests
+# isolated with private temp dirs and listen(0) ports.
+SCRIPT_FAST_PROCESS_TESTS :=
 SCRIPT_HEAVY_OTHER_TESTS := \
 	scripts/local-computer-windows-installer.test.ts \
 	scripts/local-computer-windows-native.test.ts \
@@ -295,7 +296,7 @@ ifneq ($(strip $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_SPAWN_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_FAST_WORKERS:-4}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_SPAWN_TESTS))
 endif
 ifneq ($(strip $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))),)
-	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_ISOLATED_WORKERS:-2}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))
+	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_ISOLATED_WORKERS:-4}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))
 endif
 ifneq ($(strip $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_PROCESS_WORKERS:-1}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))

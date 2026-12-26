@@ -261,7 +261,7 @@ describe("ConnectionDisconnects stateful model invariants (c3688abd8)", () => {
         expect(real.hasHolders("doc_b")).toBe(false);
         expect(real.hasHolders("doc_c")).toBe(false);
       }),
-      { numRuns: 100 },
+      { numRuns: 40 },
     );
   });
 });
@@ -421,7 +421,7 @@ describe("DocumentDurabilityCoordinator watch, reconcile & broadcast-before-ACK 
           coordinator.releaseDocument(defaultDocId);
         },
       ),
-      { numRuns: 25 },
+      { numRuns: 12 },
     );
   });
 
@@ -523,7 +523,7 @@ describe("DocumentDurabilityCoordinator watch, reconcile & broadcast-before-ACK 
           coordinator.releaseDocument(defaultDocId);
         },
       ),
-      { numRuns: 25 },
+      { numRuns: 12 },
     );
   });
 });

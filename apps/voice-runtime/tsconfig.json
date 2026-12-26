@@ -4,5 +4,10 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "acceptance/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "acceptance/**/*.ts",
+    "vitest.config.ts"
+  ]
 }

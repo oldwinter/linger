@@ -1,24 +1,35 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
-const locks = vi.hoisted(() => ({
+const locks = {
   compromised: (_error: Error) => {
     void _error;
   },
   release: vi.fn(async () => {}),
-}));
-vi.mock("proper-lockfile", () => ({
-  default: {
-    lock: vi.fn(async (_path, options) => {
-      locks.compromised = options.onCompromised;
-      return locks.release;
-    }),
-  },
-}));
-import { withDirectoryLock } from "../../src/memory/filesystem-lock.js";
-import { writeAtomicJsonFile } from "../../src/memory/fs-utils.js";
+};
+let withDirectoryLock: typeof import("../../src/memory/filesystem-lock.js").withDirectoryLock;
+let writeAtomicJsonFile: typeof import("../../src/memory/fs-utils.js").writeAtomicJsonFile;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("proper-lockfile", () => ({
+    default: {
+      lock: vi.fn(async (_path, options) => {
+        locks.compromised = options.onCompromised;
+        return locks.release;
+      }),
+    },
+  }));
+  ({ withDirectoryLock } = await import("../../src/memory/filesystem-lock.js"));
+  ({ writeAtomicJsonFile } = await import("../../src/memory/fs-utils.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("proper-lockfile");
+  vi.resetModules();
+});
 
 it("fences a compromised writer without crashing Memory or releasing its successor's lock", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "wiki-lock-lost-"));

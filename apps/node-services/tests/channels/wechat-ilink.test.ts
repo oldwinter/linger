@@ -18,6 +18,23 @@ function silentLogger() {
   return createJsonLogger({ service: "test", write: () => {} });
 }
 
+const fastSleep = (_ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, 0);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
 describe("parseWeixinApiJson", () => {
   it("preserves uint64 message_id fields losslessly via JSON.parse source context", () => {
     const raw =
@@ -357,6 +374,7 @@ describe("WeChatClawBotAdapter", () => {
       remoteUserId: "u1@im.wechat",
       initialState: { get_updates_buf: "buf_1" },
       fetchImpl: fetchMock,
+      sleepImpl: fastSleep,
       logger: silentLogger(),
     });
 
@@ -481,6 +499,7 @@ describe("WeChatClawBotAdapter", () => {
       botToken: "tok",
       remoteUserId: "u1@im.wechat",
       fetchImpl: fetchMock,
+      sleepImpl: fastSleep,
       logger: silentLogger(),
     });
 
@@ -551,6 +570,7 @@ describe("WeChatClawBotAdapter", () => {
       botToken: "tok",
       remoteUserId: "u1@im.wechat",
       fetchImpl: fetchMock,
+      sleepImpl: fastSleep,
       logger: silentLogger(),
     });
 
@@ -655,6 +675,7 @@ describe("WeChatClawBotAdapter", () => {
       bindingId: "imc_retry",
       botToken: "tok",
       logger: silentLogger(),
+      sleepImpl: fastSleep,
       fetchImpl: vi.fn(async (input) => {
         const url = String(input);
         if (url.includes("sendmessage") && send403) {
@@ -731,6 +752,7 @@ describe("WeChatClawBotAdapter", () => {
       botToken: "tok",
       remoteUserId: "u1@im.wechat",
       logger: silentLogger(),
+      sleepImpl: fastSleep,
       fetchImpl: vi.fn(async (input) => {
         const url = String(input);
         if (url.includes("sendmessage")) {
@@ -790,6 +812,7 @@ describe("WeChatClawBotAdapter", () => {
       bindingId: "imc_persist_remote",
       botToken: "tok",
       logger: silentLogger(),
+      sleepImpl: fastSleep,
       fetchImpl: vi.fn(async (input) => {
         const url = String(input);
         if (url.includes("getupdates")) {
@@ -939,6 +962,7 @@ describe("WeChatClawBotAdapter", () => {
       botToken: "tok",
       remoteUserId: "u1@im.wechat",
       logger: silentLogger(),
+      sleepImpl: fastSleep,
       fetchImpl: vi.fn(async (input) => {
         const url = String(input);
         if (url.includes("notifystart")) {

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { createDocumentRuntimeApp } from "../../src/document/app.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 
 const options = {
-  computation: useDocumentComputation(),
+  computation: useInlineDocumentComputation(),
   teamHubToken: "teamhub-to-runtime-test-token",
 };
 

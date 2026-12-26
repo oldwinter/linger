@@ -1,4 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import { createRuntimeContextRefresh } from "../../../src/agent/bootstrap/runtime-context-refresh.js";
 import type { ExecutionContextRecord } from "../../../src/agent/executor/context-ref.js";
@@ -9,15 +17,12 @@ import {
 } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
-// Native Promise timers do not follow Vitest's global fake clock.
-vi.mock("node:timers/promises", async (importOriginal) => {
-  const timers = await importOriginal<typeof import("node:timers/promises")>();
-  const { fakeTimerDelay } =
-    await import("../test-support/fake-timer-delay.js");
-  return {
-    ...timers,
-    setTimeout: fakeTimerDelay,
-  };
+beforeAll(() => {
+  (globalThis as Record<string, unknown>).__lingerFakePromiseTimers = true;
+});
+
+afterAll(() => {
+  (globalThis as Record<string, unknown>).__lingerFakePromiseTimers = false;
 });
 
 afterEach(() => {

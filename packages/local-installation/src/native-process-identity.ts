@@ -1,4 +1,5 @@
 import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -754,30 +755,54 @@ export async function nativeLeaseProcesses(
     }
     return owned;
   }
-  let candidates: number[];
-  if (process.platform === "linux")
-    // nativeProcessIdentity still checks the real owner and lease per candidate.
-    candidates = (await linuxProcessStates(true)).flatMap(({ pid, state }) =>
-      pid !== process.pid && state !== "Z" ? [pid] : [],
-    );
-  else {
-    const result = await runProcess("/bin/ps", ["-axo", "pid=,uid=,stat="], {
-      timeoutMs: 15_000,
-    });
-    if (result.code !== 0)
-      throw new Error("Native processes could not be enumerated.");
-    candidates = result.stdout
-      .trim()
-      .split("\n")
-      .flatMap((line) => {
-        const [pid, uid, state] = line.trim().split(/\s+/);
-        return Number(uid) === process.getuid?.() &&
-          Number(pid) !== process.pid &&
-          !state?.startsWith("Z")
-          ? [Number(pid)]
-          : [];
-      });
+  if (process.platform === "linux") {
+    const uid = process.getuid?.();
+    const marker = Buffer.from(`${leaseKey}=${lease}`);
+    let entries: string[];
+    try {
+      entries = readdirSync("/proc");
+    } catch {
+      entries = [];
+    }
+    const matchedPids: number[] = [];
+    for (const entry of entries) {
+      const first = entry.charCodeAt(0);
+      if (first < 48 || first > 57 || !/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      const info = statSync(`/proc/${entry}`, { throwIfNoEntry: false });
+      if (!info || (uid !== undefined && info.uid !== uid)) continue;
+      try {
+        if (readFileSync(`/proc/${entry}/environ`).includes(marker)) {
+          matchedPids.push(pid);
+        }
+      } catch {
+        // Process exited or permission changed while scanning.
+      }
+    }
+    const owned: Array<{ pid: number; birth: string }> = [];
+    for (const pid of matchedPids) {
+      const birth = await nativeProcessIdentity(pid, lease, false);
+      if (birth) owned.push({ pid, birth });
+    }
+    return owned;
   }
+  const result = await runProcess("/bin/ps", ["-axo", "pid=,uid=,stat="], {
+    timeoutMs: 15_000,
+  });
+  if (result.code !== 0)
+    throw new Error("Native processes could not be enumerated.");
+  const candidates = result.stdout
+    .trim()
+    .split("\n")
+    .flatMap((line) => {
+      const [pid, uid, state] = line.trim().split(/\s+/);
+      return Number(uid) === process.getuid?.() &&
+        Number(pid) !== process.pid &&
+        !state?.startsWith("Z")
+        ? [Number(pid)]
+        : [];
+    });
   const owned: Array<{ pid: number; birth: string }> = [];
   // Bound ps concurrency on hosts with many processes; their environment stays private.
   for (let offset = 0; offset < candidates.length; offset += 8) {

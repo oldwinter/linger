@@ -1,29 +1,49 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  browseMeetings,
-  meetingDisplayPath,
-  readStagedMeetingSummary,
-} from "../../src/memory/meeting-browser.js";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { MeetingRow } from "../../src/memory/ready-meetings.js";
 import { writeSessionlyCheckpoint } from "../../src/memory/sessionly-checkpoint.js";
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   query: vi.fn(),
   subjects: vi.fn(),
   wiki: vi.fn(),
-}));
-vi.mock("../../src/memory/collector.js", () => ({
-  loadWikiGraphSubjectsForActor: mocks.subjects,
-}));
-vi.mock("../../src/memory/database.js", () => ({
-  memoryDatabase: () => mocks.query,
-}));
-vi.mock("../../src/memory/wiki-index.js", () => ({
-  readIndexedWiki: mocks.wiki,
-}));
+};
+let browseMeetings: typeof import("../../src/memory/meeting-browser.js").browseMeetings;
+let meetingDisplayPath: typeof import("../../src/memory/meeting-browser.js").meetingDisplayPath;
+let readStagedMeetingSummary: typeof import("../../src/memory/meeting-browser.js").readStagedMeetingSummary;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/collector.js", () => ({
+    loadWikiGraphSubjectsForActor: mocks.subjects,
+  }));
+  vi.doMock("../../src/memory/database.js", () => ({
+    memoryDatabase: () => mocks.query,
+  }));
+  vi.doMock("../../src/memory/wiki-index.js", () => ({
+    readIndexedWiki: mocks.wiki,
+  }));
+  ({ browseMeetings, meetingDisplayPath, readStagedMeetingSummary } =
+    await import("../../src/memory/meeting-browser.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/database.js");
+  vi.doUnmock("../../src/memory/wiki-index.js");
+  vi.resetModules();
+});
 let root: string;
 /** The indexed published Wiki: page path to Markdown. */
 let published: Map<string, string>;

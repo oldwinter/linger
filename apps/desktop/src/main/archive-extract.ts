@@ -150,6 +150,13 @@ export function nativeSourceAvailable(
   });
 }
 
+const TAR_C_LOCALE_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  LC_ALL: "C",
+  LANG: "C",
+  LANGUAGE: "",
+};
+
 function runTarWithZstdStdin(
   tarBin: string,
   args: readonly string[],
@@ -158,6 +165,7 @@ function runTarWithZstdStdin(
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const child = spawn(tarBin, [...args], {
+      env: TAR_C_LOCALE_ENV,
       stdio: ["pipe", options.collectStdout ? "pipe" : "ignore", "pipe"],
       windowsHide: true,
     });
@@ -300,6 +308,7 @@ export async function extractMacUpdateArchive(
   }
 
   const { stdout } = await execFileAsync(tarBin, ["-tvzf", resolvedArchive], {
+    env: TAR_C_LOCALE_ENV,
     maxBuffer: MAX_TAR_LISTING_BYTES,
     windowsHide: true,
   });

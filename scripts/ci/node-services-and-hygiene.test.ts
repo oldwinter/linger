@@ -156,7 +156,7 @@ describe("CI node-services split and build/test hygiene invariants", () => {
         project.test,
       ]),
     );
-    expect(byName.document?.fileParallelism).toBe(false);
+    expect(byName.document?.fileParallelism).toBe(true);
     expect(byName.document?.sequence?.groupOrder).toBe(1);
     expect(byName["agent-process"]?.fileParallelism).toBe(false);
     expect(byName["agent-process"]?.sequence?.groupOrder).toBe(3);

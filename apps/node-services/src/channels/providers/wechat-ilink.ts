@@ -88,6 +88,7 @@ export interface WeChatAdapterOptions {
   readonly initialCooldownUntilMs?: number;
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Runs one WeChat ClawBot iLink long-poll loop and outbound sender. */
@@ -105,6 +106,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   readonly #allowedOrigin: string;
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
+  readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
 
   #remoteUserId: string | undefined;
   #remoteUserIdPersisted: boolean;
@@ -132,6 +134,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     this.#remoteUserIdPersisted = Boolean(this.#remoteUserId);
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#getUpdatesBuf =
       typeof options.initialState?.get_updates_buf === "string"
         ? options.initialState.get_updates_buf
@@ -227,13 +230,17 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         const remainingCooldown = this.#cooldownUntilMs - Date.now();
         if (remainingCooldown > 0) {
           markedConnected = false;
-          await sleep(remainingCooldown, ctx.signal).catch(() => undefined);
+          await this.#sleepImpl(remainingCooldown, ctx.signal).catch(
+            () => undefined,
+          );
           continue;
         }
         const remainingConflict = this.#conflictUntilMs - Date.now();
         if (remainingConflict > 0) {
           markedConnected = false;
-          await sleep(remainingConflict, ctx.signal).catch(() => undefined);
+          await this.#sleepImpl(remainingConflict, ctx.signal).catch(
+            () => undefined,
+          );
           continue;
         }
 
@@ -313,7 +320,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
                 binding_id: this.#bindingId,
                 errcode: STALE_TOKEN_ERRCODE,
               });
-              await sleep(COOLDOWN_DURATION_MS, ctx.signal).catch(
+              await this.#sleepImpl(COOLDOWN_DURATION_MS, ctx.signal).catch(
                 () => undefined,
               );
               continue;
@@ -336,7 +343,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
               consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
                 ? BACKOFF_DELAY_MS
                 : RETRY_DELAY_MS;
-            await sleep(delayMs, ctx.signal).catch(() => undefined);
+            await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
             continue;
           }
 
@@ -406,7 +413,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
             this.#logger.log("warn", "channels.wechat_poll_conflict", {
               binding_id: this.#bindingId,
             });
-            await sleep(CONFLICT_BACKOFF_MS, ctx.signal).catch(() => undefined);
+            await this.#sleepImpl(CONFLICT_BACKOFF_MS, ctx.signal).catch(
+              () => undefined,
+            );
             continue;
           }
           // Preserve cooldown/conflict status already reported by a send inside
@@ -444,7 +453,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
             consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
               ? BACKOFF_DELAY_MS
               : RETRY_DELAY_MS;
-          await sleep(delayMs, ctx.signal).catch(() => undefined);
+          await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
         }
       }
     } finally {
