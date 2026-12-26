@@ -438,6 +438,11 @@ func sweepContextViewsStartup(db *sql.DB, root string, logger *slog.Logger) (Con
 }
 
 func sweepContextViewsStartupWithOptions(db *sql.DB, root string, logger *slog.Logger, opts contextViewsSweepOptions) (ContextViewsSweepReport, error) {
+	referencedHashes, refErr := loadReferencedContextViewHashes(db, filepath.Clean(root))
+	return sweepContextViewsStartupWithRefs(root, logger, opts, referencedHashes, refErr)
+}
+
+func sweepContextViewsStartupWithRefs(root string, logger *slog.Logger, opts contextViewsSweepOptions, referencedHashes map[string]struct{}, refErr error) (ContextViewsSweepReport, error) {
 	var report ContextViewsSweepReport
 	nowFn := opts.now
 	if nowFn == nil {
@@ -469,8 +474,6 @@ func sweepContextViewsStartupWithOptions(db *sql.DB, root string, logger *slog.L
 	if err != nil || !os.SameFile(rootInfo, openedInfo) {
 		return report, err
 	}
-
-	referencedHashes, refErr := loadReferencedContextViewHashes(db, cleanRoot)
 
 	entries, err := readRootDirNames(viewRoot)
 	if err != nil {

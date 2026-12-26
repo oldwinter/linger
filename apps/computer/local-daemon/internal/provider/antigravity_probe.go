@@ -143,11 +143,26 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		}
 	}
 	if len(probe.Models.Models) == 0 {
-		logFailure("runner.runtime_auth.empty_catalog")
+		code, message := antigravityEmptyCatalogOutcome(probe.CatalogFailure)
+		deadline, _ := ctx.Deadline()
+		fields := []any{
+			"runtime_type", "antigravity",
+			"stage", probe.Stage,
+			"duration_ms", time.Since(started).Milliseconds(),
+			"budget_ms", max(0, deadline.Sub(started).Milliseconds()),
+			"error_code", code,
+		}
+		if probe.CatalogFailure != nil {
+			fields = append(fields,
+				"failure_kind", string(probe.CatalogFailure.Kind),
+				"summary", probe.CatalogFailure.Summary,
+			)
+		}
+		slog.Warn("runner.runtime_auth.empty_catalog", fields...)
 		return runtimeProbeOutcome{
 			Status:  "error",
-			Code:    "RUNTIME_DIAGNOSTIC_FAILED",
-			Message: "Antigravity returned no selectable models",
+			Code:    code,
+			Message: message,
 		}
 	}
 	return runtimeProbeOutcome{
@@ -162,6 +177,27 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		catalog:                     &probe.Models,
 		availableCommands:           newRuntimeCommandList(probe.AvailableCommands),
 	}
+}
+
+func antigravityEmptyCatalogOutcome(failure *native.AntigravityCatalogFailure) (code, message string) {
+	code = RuntimeErrorCodeCatalogEmpty
+	if failure != nil {
+		switch failure.Kind {
+		case native.CatalogFailureProxyRefused, native.CatalogFailureProxyError:
+			code = RuntimeErrorCodeProxyUnreachable
+		case native.CatalogFailureUpstreamNetwork, native.CatalogFailureUpstreamQuotaOrServer:
+			code = RuntimeErrorCodeCatalogUpstreamFailed
+		case native.CatalogFailureWaitTimeout:
+			code = RuntimeErrorCodeCatalogTimeout
+		case native.CatalogFailureEmptyResponse:
+			code = RuntimeErrorCodeCatalogEmpty
+		}
+	}
+	base := "Antigravity returned no selectable models"
+	if failure == nil || failure.Kind == native.CatalogFailureEmptyResponse || strings.TrimSpace(failure.Summary) == "" {
+		return code, base
+	}
+	return code, truncateRunes(base+": "+strings.TrimSpace(failure.Summary), 240)
 }
 
 // antigravityLiveReply runs the live-check prompt as one ACP turn in HOME.

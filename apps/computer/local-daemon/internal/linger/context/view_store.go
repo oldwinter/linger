@@ -627,10 +627,21 @@ func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSn
 }
 
 func OpenViewStore(path, root string, client *http.Client) (*ViewStore, error) {
-	return openViewStore(path, root, client, defaultDownloadWarm)
+	return openViewStoreWithOptions(path, root, client, defaultDownloadWarm, false)
+}
+
+// OpenViewStoreDeferredMaintenance opens the Context View store without running
+// synchronous startup disk sweep or SQLite VACUUM hygiene so the caller can
+// bind control sockets first and run RunStartupMaintenance asynchronously.
+func OpenViewStoreDeferredMaintenance(path, root string, client *http.Client) (*ViewStore, error) {
+	return openViewStoreWithOptions(path, root, client, defaultDownloadWarm, true)
 }
 
 func openViewStore(path, root string, client *http.Client, warm downloadWarmSettings) (*ViewStore, error) {
+	return openViewStoreWithOptions(path, root, client, warm, false)
+}
+
+func openViewStoreWithOptions(path, root string, client *http.Client, warm downloadWarmSettings, deferStartupMaintenance bool) (*ViewStore, error) {
 	if !filepath.IsAbs(root) {
 		return nil, errors.New("Context View store requires an absolute root")
 	}
@@ -668,14 +679,49 @@ func openViewStore(path, root string, client *http.Client, warm downloadWarmSett
 		verifiedProjectionFiles: make(map[string]verifiedProjectionFile), connected: time.Now(),
 		skills: skillPackageCache{root: skillPackages, locks: make(map[string]*sync.Mutex)},
 	}
-	if _, sweepErr := sweepContextViewsStartup(db, root, store.logger); sweepErr != nil {
-		store.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
-	}
-	if _, hygieneErr := store.RunSharedTaskHygiene(context.Background(), SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil {
-		store.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
+	if !deferStartupMaintenance {
+		store.RunStartupMaintenance(context.Background())
 	}
 	store.startDownloadWarmer(warm)
 	return store, nil
+}
+
+// RunStartupMaintenance executes the startup Context View staging/orphan sweep
+// and shared-task link hygiene/VACUUM pass. Safe to call asynchronously after
+// OpenViewStoreDeferredMaintenance and respects ctx cancellation and Close().
+func (s *ViewStore) RunStartupMaintenance(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, sweepErr := s.sweepContextViewsStartupSafe(ctx); sweepErr != nil && !errors.Is(sweepErr, ErrContextClosed) && !errors.Is(sweepErr, context.Canceled) {
+		s.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, hygieneErr := s.RunSharedTaskHygiene(ctx, SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil && !errors.Is(hygieneErr, ErrContextClosed) && !errors.Is(hygieneErr, context.Canceled) {
+		s.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
+	}
+}
+
+func (s *ViewStore) sweepContextViewsStartupSafe(ctx context.Context) (ContextViewsSweepReport, error) {
+	if ctx.Err() != nil {
+		return ContextViewsSweepReport{}, ctx.Err()
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ContextViewsSweepReport{}, ErrContextClosed
+	}
+	referencedHashes, refErr := loadReferencedContextViewHashes(s.db, filepath.Clean(s.root))
+	s.mu.Unlock()
+	return sweepContextViewsStartupWithRefs(s.root, s.logger, contextViewsSweepOptions{}, referencedHashes, refErr)
 }
 
 const (

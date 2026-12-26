@@ -471,8 +471,9 @@ type Daemon struct {
 	runtimeIdentityDiagnostics atomic.Bool
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
-	runtimeHealth   atomic.Bool
-	runtimeCommands atomic.Bool
+	runtimeHealth                 atomic.Bool
+	runtimeCommands               atomic.Bool
+	runtimeCatalogDiagnosticCodes atomic.Bool
 	// dshRuntime holds whether the current Agent Service declared
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.

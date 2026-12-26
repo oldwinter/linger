@@ -1,15 +1,24 @@
-import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  RefreshIcon,
+  Settings01Icon,
+} from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
 import {
   type PropsWithChildren,
+  useCallback,
   useEffect,
   useId,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { resolveLocalRuntimeMessage } from "@/features/local-computer/local-runtime-message";
 import { runtimeDiagnosticsLingerxMessages as rdm } from "@/features/local-computer/runtime-diagnostics-lingerx.messages";
@@ -31,6 +40,15 @@ import {
 } from "./chat-notice-dismissal";
 import { composerMessages } from "./composer.messages";
 
+const SYNC_RETRY_COOLDOWN_MS = 600;
+
+function tenantIdFromScope(scopeId: string): string | undefined {
+  const separator = scopeId.indexOf(":");
+  if (separator <= 0) return undefined;
+  const tenantId = scopeId.slice(0, separator).trim();
+  return tenantId.length > 0 ? tenantId : undefined;
+}
+
 export function projectDirectPeerState(
   room: TeamHubRoom,
   agents: TeamHubTenantAgent[] | undefined,
@@ -43,11 +61,18 @@ export function projectDirectPeerState(
   const runtimeStatus = availabilitySnapshots?.find(
     (snapshot) => snapshot.actor_id === directAgent?.actor.id,
   )?.local_runtime_status;
+  const runtimeCatalogStale =
+    directAgent?.runtime.placement?.type === "local" &&
+    runtimeStatus?.status === "ready" &&
+    (!runtimeStatus.connection_status ||
+      runtimeStatus.connection_status === "connected") &&
+    runtimeStatus.error_code === "RUNTIME_CATALOG_STALE";
   const runtimeHealthy =
     directAgent?.runtime.placement?.type === "local" &&
     runtimeStatus?.status === "ready" &&
     (!runtimeStatus.connection_status ||
-      runtimeStatus.connection_status === "connected");
+      runtimeStatus.connection_status === "connected") &&
+    !runtimeCatalogStale;
 
   return {
     scopeId: `${room.tenant_id}:${room.id}`,
@@ -89,7 +114,7 @@ function DirectPeerAvailability({
   onRetry,
   state,
 }: PropsWithChildren<{
-  onRetry: () => void;
+  onRetry: () => unknown;
   state: ReturnType<typeof projectDirectPeerState>;
 }>) {
   const t = useT();
@@ -99,6 +124,7 @@ function DirectPeerAvailability({
     () => readDismissedRuntimeNotice(state.scopeId),
     () => undefined,
   );
+  const tenantId = tenantIdFromScope(state.scopeId);
 
   // Clear persisted dismissal once the local runtime is confirmed healthy so a
   // later outage or auth drop surfaces again.
@@ -110,7 +136,7 @@ function DirectPeerAvailability({
 
   if (state.deleted) return null;
   if (state.directoryUnavailable) {
-    return <AgentDirectoryUnavailableNotice onRetry={onRetry} />;
+    return <AgentDirectoryUnavailableNotice onRetry={() => void onRetry()} />;
   }
   const dismissed = Boolean(signature && dismissedSignature === signature);
   return (
@@ -135,7 +161,9 @@ function DirectPeerAvailability({
               ? () => dismissRuntimeNotice(state.scopeId, signature)
               : undefined
           }
+          onRetry={onRetry}
           status={state.runtimeIssue}
+          tenantId={tenantId}
         />
       ) : null}
       {children}
@@ -149,7 +177,7 @@ export function RoomComposerDock({
   outboxError,
   state,
 }: PropsWithChildren<{
-  onRetry: () => void;
+  onRetry: () => unknown;
   outboxError?: string;
   state: ReturnType<typeof projectDirectPeerState>;
 }>) {
@@ -192,22 +220,85 @@ function AgentDirectoryUnavailableNotice({ onRetry }: { onRetry: () => void }) {
   );
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 function LocalRuntimeAttentionNotice({
   onDismiss,
+  onRetry,
   status,
+  tenantId,
 }: {
   onDismiss?: () => void;
+  onRetry?: () => unknown;
   status: NonNullable<
     TeamHubTenantAgentAvailabilitySnapshot["local_runtime_status"]
   >;
+  tenantId?: string;
 }) {
   const { language, t } = useTranslation();
+  const inRouter = useInRouterContext();
   const detailPanelId = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (retryTimerRef.current !== undefined) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = undefined;
+      }
+    };
+  }, []);
+
+  const handleRetry = useCallback(() => {
+    if (!onRetry || retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+
+    const finish = () => {
+      retryingRef.current = false;
+      if (mountedRef.current) {
+        setRetrying(false);
+      }
+    };
+
+    try {
+      const result = onRetry();
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).finally(finish);
+        return;
+      }
+    } catch {
+      finish();
+      return;
+    }
+
+    retryTimerRef.current = setTimeout(() => {
+      retryTimerRef.current = undefined;
+      finish();
+    }, SYNC_RETRY_COOLDOWN_MS);
+  }, [onRetry]);
+
   const reconnecting = status.connection_status === "reconnecting";
   const unknown =
     status.status === "unknown" || status.connection_status === "unknown";
+  const isCatalogStale =
+    status.status === "ready" && status.error_code === "RUNTIME_CATALOG_STALE";
   const transient =
+    !isCatalogStale &&
     (reconnecting || unknown) &&
     (status.status === "ready" || status.status === "unknown");
   const resolved = transient
@@ -227,6 +318,7 @@ function LocalRuntimeAttentionNotice({
       )
     : (resolved?.text ?? t(composerMessages.checkLocalRuntime));
   const rawDiagnostic =
+    resolved?.kind === "catalog_diagnostic" ||
     resolved?.kind === "empty_model_catalog"
       ? resolved.rawDiagnostic
       : undefined;
@@ -241,59 +333,127 @@ function LocalRuntimeAttentionNotice({
     : undefined;
   const noticeTitle =
     observedAtTitle ??
-    (resolved?.kind === "empty_model_catalog" || resolved?.kind === "coded"
+    (resolved?.kind === "catalog_diagnostic" ||
+    resolved?.kind === "empty_model_catalog" ||
+    resolved?.kind === "coded"
       ? reason
       : status.message);
 
+  const settingsHref =
+    tenantId && status.computer_id
+      ? `/t/${encodeURIComponent(tenantId)}/settings/models?computer=${encodeURIComponent(status.computer_id)}`
+      : tenantId
+        ? `/t/${encodeURIComponent(tenantId)}/settings/models`
+        : undefined;
+
+  const actionButtonClass =
+    "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 motion-reduce:transition-none";
+
+  const showActionRow =
+    !transient &&
+    (Boolean(onRetry) || Boolean(settingsHref) || Boolean(rawDiagnostic));
+
+  const actionControls = showActionRow ? (
+    <div
+      className="flex shrink-0 flex-wrap items-center gap-1"
+      data-runtime-stale={isCatalogStale ? "true" : undefined}
+    >
+      {onRetry ? (
+        <button
+          aria-busy={retrying || undefined}
+          aria-label={t(rdm.retryDiagnosticAria)}
+          className={actionButtonClass}
+          data-testid="runtime-diagnostic-retry-button"
+          disabled={retrying}
+          onClick={handleRetry}
+          title={t(rdm.retryDiagnosticAria)}
+          type="button"
+        >
+          <Icon
+            className={cn(
+              retrying && "animate-spin motion-reduce:animate-none",
+            )}
+            icon={RefreshIcon}
+            size={12}
+          />
+          <span>{t(retrying ? rdm.retryingAction : rdm.retryAction)}</span>
+        </button>
+      ) : null}
+      {settingsHref ? (
+        inRouter ? (
+          <Link
+            aria-label={t(rdm.openModelSettingsAria)}
+            className={actionButtonClass}
+            data-testid="runtime-diagnostic-settings-link"
+            title={t(rdm.openModelSettingsAria)}
+            to={settingsHref}
+          >
+            <Icon icon={Settings01Icon} size={12} />
+            <span>{t(rdm.settingsAction)}</span>
+          </Link>
+        ) : (
+          <a
+            aria-label={t(rdm.openModelSettingsAria)}
+            className={actionButtonClass}
+            data-testid="runtime-diagnostic-settings-link"
+            href={settingsHref}
+            title={t(rdm.openModelSettingsAria)}
+          >
+            <Icon icon={Settings01Icon} size={12} />
+            <span>{t(rdm.settingsAction)}</span>
+          </a>
+        )
+      ) : null}
+      {rawDiagnostic ? (
+        <button
+          aria-controls={detailsOpen ? detailPanelId : undefined}
+          aria-expanded={detailsOpen}
+          aria-label={t(
+            detailsOpen
+              ? rdm.hideDiagnosticDetailsAria
+              : rdm.showDiagnosticDetailsAria,
+          )}
+          className={actionButtonClass}
+          data-testid="runtime-diagnostic-details-toggle"
+          data-voice-close={detailsOpen || undefined}
+          onClick={() => setDetailsOpen((open) => !open)}
+          title={t(
+            detailsOpen
+              ? rdm.hideDiagnosticDetailsAria
+              : rdm.showDiagnosticDetailsAria,
+          )}
+          type="button"
+        >
+          <Icon
+            icon={detailsOpen ? ArrowDown01Icon : ArrowRight01Icon}
+            size={12}
+          />
+          <span>
+            {t(
+              detailsOpen
+                ? rdm.hideDiagnosticDetails
+                : rdm.showDiagnosticDetails,
+            )}
+          </span>
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
   return (
     <ChatComposerNotice
-      action={
-        rawDiagnostic ? (
-          <button
-            aria-controls={detailsOpen ? detailPanelId : undefined}
-            aria-expanded={detailsOpen}
-            aria-label={t(
-              detailsOpen
-                ? rdm.hideDiagnosticDetailsAria
-                : rdm.showDiagnosticDetailsAria,
-            )}
-            className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-[11px] font-medium text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-            data-testid="runtime-diagnostic-details-toggle"
-            data-voice-close={detailsOpen || undefined}
-            onClick={() => setDetailsOpen((open) => !open)}
-            title={t(
-              detailsOpen
-                ? rdm.hideDiagnosticDetailsAria
-                : rdm.showDiagnosticDetailsAria,
-            )}
-            type="button"
-          >
-            <Icon
-              icon={detailsOpen ? ArrowDown01Icon : ArrowRight01Icon}
-              size={12}
-            />
-            <span>
-              {t(
-                detailsOpen
-                  ? rdm.hideDiagnosticDetails
-                  : rdm.showDiagnosticDetails,
-              )}
-            </span>
-          </button>
-        ) : undefined
-      }
       ariaLabel={reason}
       details={
         detailsOpen && rawDiagnostic ? (
           <div
-            className="rounded-md border border-border/75 bg-card/85 px-2.5 py-1.5"
+            className="rounded-md border border-border/75 bg-card/85 px-2.5 py-2 max-h-36 overflow-y-auto select-text"
             data-testid="runtime-diagnostic-details-panel"
             id={detailPanelId}
           >
             <p className="text-[10px] font-medium text-muted-foreground">
               {t(rdm.diagnosticDetailsHeading)}
             </p>
-            <p className="mt-0.5 font-mono text-[11px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+            <p className="mt-1 font-mono text-[11px] leading-5 text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
               {rawDiagnostic}
             </p>
           </div>
@@ -305,11 +465,17 @@ function LocalRuntimeAttentionNotice({
       title={noticeTitle}
       tone={transient ? "neutral" : "warning"}
     >
-      <span
-        className={transient ? "text-app-muted" : "font-medium text-app-ink"}
-      >
-        {reason}
-      </span>
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span
+          className={cn(
+            "min-w-0 flex-1 basis-48",
+            transient ? "text-app-muted" : "font-medium text-app-ink",
+          )}
+        >
+          {reason}
+        </span>
+        {actionControls}
+      </div>
     </ChatComposerNotice>
   );
 }

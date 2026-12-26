@@ -120,6 +120,71 @@ type DiagnosticError struct {
 	Message string `json:"message"`
 }
 
+const (
+	RuntimeErrorCodeDiagnosticFailed      = "RUNTIME_DIAGNOSTIC_FAILED"
+	RuntimeErrorCodeProxyUnreachable      = "RUNTIME_PROXY_UNREACHABLE"
+	RuntimeErrorCodeCatalogUpstreamFailed = "RUNTIME_CATALOG_UPSTREAM_FAILED"
+	RuntimeErrorCodeCatalogTimeout        = "RUNTIME_CATALOG_TIMEOUT"
+	RuntimeErrorCodeCatalogEmpty          = "RUNTIME_CATALOG_EMPTY"
+	RuntimeErrorCodeCatalogStale          = "RUNTIME_CATALOG_STALE"
+)
+
+func isRuntimeDiagnosticErrorCode(code string) bool {
+	switch code {
+	case RuntimeErrorCodeDiagnosticFailed,
+		RuntimeErrorCodeProxyUnreachable,
+		RuntimeErrorCodeCatalogUpstreamFailed,
+		RuntimeErrorCodeCatalogTimeout,
+		RuntimeErrorCodeCatalogEmpty:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRuntimeCatalogSpecificErrorCode(code string) bool {
+	switch code {
+	case RuntimeErrorCodeProxyUnreachable,
+		RuntimeErrorCodeCatalogUpstreamFailed,
+		RuntimeErrorCodeCatalogTimeout,
+		RuntimeErrorCodeCatalogEmpty,
+		RuntimeErrorCodeCatalogStale:
+		return true
+	default:
+		return false
+	}
+}
+
+// StripRuntimeCatalogDiagnosticCodes downgrades structured catalog diagnostic
+// error codes to legacy wire values for Agent Services that have not advertised
+// runtime_catalog_diagnostic_codes.
+func StripRuntimeCatalogDiagnosticCodes(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, observation := range observations {
+		if observation.Error != nil && isRuntimeCatalogSpecificErrorCode(observation.Error.Code) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	filtered := slices.Clone(observations)
+	for i := range filtered {
+		if filtered[i].Error == nil || !isRuntimeCatalogSpecificErrorCode(filtered[i].Error.Code) {
+			continue
+		}
+		if filtered[i].Status == "ready" && filtered[i].Error.Code == RuntimeErrorCodeCatalogStale {
+			filtered[i].Error = nil
+			continue
+		}
+		copied := *filtered[i].Error
+		copied.Code = RuntimeErrorCodeDiagnosticFailed
+		filtered[i].Error = &copied
+	}
+	return filtered, true
+}
+
 type DiscoveryResult struct {
 	Diagnostics   []RuntimeDiagnostic
 	Installations map[string]RuntimeDiagnostic
@@ -885,8 +950,8 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		defaultTimeout:                options.Timeout <= 0,
 	})
 	observation.Status = outcome.Status
-	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
-	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
+	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && isRuntimeDiagnosticErrorCode(outcome.Code)
+	observation.authProbeTimedOut = outcome.Status == "error" && isRuntimeDiagnosticErrorCode(outcome.Code) && outcome.timedOut
 	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
 		observation.applyReadyIdentity(outcome)

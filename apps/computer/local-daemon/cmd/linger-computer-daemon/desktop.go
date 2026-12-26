@@ -14,9 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -120,6 +122,22 @@ type desktopPermissionRequest struct {
 	Permission string `json:"permission,omitempty"`
 }
 
+// desktopRuntimeProxy carries runtime proxy overrides pushed by Desktop over
+// Desktop Bridge (either in `hello.runtime_proxy` or `update_runtime_proxy`).
+type desktopRuntimeProxy struct {
+	HTTPSProxy string `json:"https_proxy,omitempty"`
+	HTTPProxy  string `json:"http_proxy,omitempty"`
+	NoProxy    string `json:"no_proxy,omitempty"`
+}
+
+func (p desktopRuntimeProxy) toOverride() computerconfig.RuntimeProxyOverride {
+	return computerconfig.RuntimeProxyOverride{
+		HTTPSProxy: strings.TrimSpace(p.HTTPSProxy),
+		HTTPProxy:  strings.TrimSpace(p.HTTPProxy),
+		NoProxy:    strings.TrimSpace(p.NoProxy),
+	}
+}
+
 // desktopLine is any line the Desktop app writes to the Daemon's stdin or
 // Desktop control socket.
 type desktopLine struct {
@@ -139,6 +157,24 @@ type desktopLine struct {
 	Mode                  string                        `json:"mode,omitempty"`
 	Source                string                        `json:"source,omitempty"`
 	StopManagedServices   bool                          `json:"stop_managed_services"`
+	HTTPSProxy            string                        `json:"https_proxy,omitempty"`
+	HTTPProxy             string                        `json:"http_proxy,omitempty"`
+	NoProxy               string                        `json:"no_proxy,omitempty"`
+	RuntimeProxy          *desktopRuntimeProxy          `json:"runtime_proxy,omitempty"`
+}
+
+func (l desktopLine) runtimeProxyOverride() (computerconfig.RuntimeProxyOverride, bool) {
+	if l.RuntimeProxy != nil {
+		return l.RuntimeProxy.toOverride(), true
+	}
+	if l.Type == "update_runtime_proxy" {
+		return computerconfig.RuntimeProxyOverride{
+			HTTPSProxy: strings.TrimSpace(l.HTTPSProxy),
+			HTTPProxy:  strings.TrimSpace(l.HTTPProxy),
+			NoProxy:    strings.TrimSpace(l.NoProxy),
+		}, true
+	}
+	return computerconfig.RuntimeProxyOverride{}, false
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -166,6 +202,7 @@ type desktopChannel struct {
 	onModuleSet              func(module string, enabled bool) error
 	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
+	onRuntimeProxyUpdate     func(override computerconfig.RuntimeProxyOverride)
 	onPrepareShutdown        func(stopManagedServices bool)
 }
 
@@ -225,7 +262,19 @@ func (c *desktopChannel) receive(line desktopLine) {
 		_ = c.encode(networkSnapshot(line))
 	case "hello":
 		c.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
+		proxyOverride, hasProxy := line.runtimeProxyOverride()
+		proxyCb := c.onRuntimeProxyUpdate
 		c.mu.Unlock()
+		if hasProxy && proxyCb != nil {
+			proxyCb(proxyOverride)
+		}
+	case "update_runtime_proxy":
+		proxyOverride, _ := line.runtimeProxyOverride()
+		proxyCb := c.onRuntimeProxyUpdate
+		c.mu.Unlock()
+		if proxyCb != nil {
+			proxyCb(proxyOverride)
+		}
 	case "shutdown":
 		if line.Reason != "" {
 			c.shutdownReason = line.Reason

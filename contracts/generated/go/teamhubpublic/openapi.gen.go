@@ -9628,9 +9628,14 @@ const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTERUPGRADEREQUIRED  LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_UPGRADE_REQUIRED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED LocalRuntimeDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_EMPTY"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_STALE"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT         LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_TIMEOUT"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED  LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_UPSTREAM_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED       LocalRuntimeDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED           LocalRuntimeDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE       LocalRuntimeDiagnosticErrorCode = "RUNTIME_PROXY_UNREACHABLE"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeDiagnosticErrorCode enum.
@@ -9642,11 +9647,21 @@ func (e LocalRuntimeDiagnosticErrorCode) Valid() bool {
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED:
 		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED:
+		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE:
 		return true
 	default:
 		return false

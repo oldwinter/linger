@@ -337,8 +337,15 @@ func (b *runtimeProbeBackoff) recordAuthRequired(runtimeType string) {
 }
 
 func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, startedAt, finishedAt time.Time, refreshInterval, stabilityWindow time.Duration) (attempt int, delay time.Duration, exhausted bool) {
+	return b.recordFailureWithCap(runtimeType, timedOut, startedAt, finishedAt, refreshInterval, stabilityWindow, maxAuthProbeBackoff, true)
+}
+
+func (b *runtimeProbeBackoff) recordFailureWithCap(runtimeType string, timedOut bool, startedAt, finishedAt time.Time, refreshInterval, stabilityWindow, capDelay time.Duration, allowExhaust bool) (attempt int, delay time.Duration, exhausted bool) {
 	if b == nil {
 		return 1, 0, false
+	}
+	if capDelay <= 0 {
+		capDelay = maxAuthProbeBackoff
 	}
 	if finishedAt.Before(startedAt) {
 		finishedAt = startedAt
@@ -357,12 +364,12 @@ func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, s
 	if timedOut {
 		entry.consecutiveTimeouts++
 		attempt = entry.consecutiveTimeouts
-		if attempt >= maxConsecutiveAuthProbeTimeouts {
+		if allowExhaust && attempt >= maxConsecutiveAuthProbeTimeouts {
 			entry.exhausted = true
 			entry.nextAllowedAt = time.Time{}
 			return attempt, 0, true
 		}
-		delay = exponentialAuthProbeBackoff(refreshInterval, attempt-1, maxAuthProbeBackoff)
+		delay = exponentialAuthProbeBackoff(refreshInterval, attempt-1, capDelay)
 		entry.lastDelay = delay
 		entry.nextAllowedAt = finishedAt.Add(delay)
 		entry.exhausted = false
@@ -375,7 +382,7 @@ func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, s
 		entry.nextAllowedAt = time.Time{}
 		return attempt, 0, false
 	}
-	delay = exponentialAuthProbeBackoff(refreshInterval, attempt-authProbeErrorBackoffThreshold, maxAuthProbeBackoff)
+	delay = exponentialAuthProbeBackoff(refreshInterval, attempt-authProbeErrorBackoffThreshold, capDelay)
 	entry.lastDelay = delay
 	entry.nextAllowedAt = finishedAt.Add(delay)
 	return attempt, delay, false

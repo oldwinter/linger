@@ -132,6 +132,10 @@ type RuntimeMonitorOptions struct {
 	// that must be reconciled on the next fresh accepted Antigravity probe even
 	// when diagnostics match what was last published.
 	HasPendingAntigravityCredentialReconciliation func() bool
+	// CatalogLKGCache optionally persists and serves Last-Known-Good (LKG)
+	// Antigravity model catalogs across transient probe failures and restarts,
+	// capping degraded retry backoff at RuntimeCatalogLKGMaxBackoff (5m).
+	CatalogLKGCache *AntigravityLKGCache
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -163,6 +167,11 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		return options.Shape(result)
 	}
 	current := options.Initial
+	if options.CatalogLKGCache != nil {
+		if agy := findRuntimeDiagnostic(current.Diagnostics, "antigravity"); agy != nil {
+			options.CatalogLKGCache.SaveFromDiagnostic(*agy)
+		}
+	}
 	published := shape(current)
 	if options.InitialPublished != nil {
 		published = *options.InitialPublished
@@ -291,9 +300,12 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				}
 			} else {
 				now := time.Now()
-				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow)
+				updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 				observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, options.BackfillRuntimes, probeStarted, false)
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+				if options.CatalogLKGCache != nil {
+					merged = reconcileMonitorAntigravityLKG(current, merged, activeDiscovery.Environment, options.CatalogLKGCache)
+				}
 				backfillFresh := antigravityObservationAccepted(found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes)
 				merged = withAntigravityObservationCached(merged, !backfillFresh)
 				antigravityTracker.recordBackfill(backfillFresh, merged.Diagnostics)
@@ -365,6 +377,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		if accountCredentialChanged {
 			previousAntigravityCred := prevAntigravityCred
 			prevAntigravityCred = nextAntigravityCred
+			if options.CatalogLKGCache != nil {
+				options.CatalogLKGCache.Invalidate("antigravity")
+			}
 			backoff.reset("antigravity")
 			delete(lastReadyVerifiedAt, "antigravity")
 			requestedRuntimes["antigravity"] = true
@@ -452,7 +467,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					rawObserved = next.Diagnostics
 					antigravityProbed = findRuntimeDiagnostic(next.Diagnostics, "antigravity") != nil
 					antigravityConclusive = antigravityResultConclusive(next)
-					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, probeStarted, now, options.RefreshInterval, stabilityWindow)
+					updateBackoffForDiagnosticsWithLKG(backoff, current, published, next.Diagnostics, nil, envChanged, probeStarted, now, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, probeStarted, catalogReconciled)
 				}
 			} else {
@@ -477,7 +492,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						rawObserved = next.Diagnostics
 						antigravityProbed = findRuntimeDiagnostic(next.Diagnostics, "antigravity") != nil
 						antigravityConclusive = antigravityResultConclusive(next)
-						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
+						updateBackoffForDiagnosticsWithLKG(backoff, current, published, next.Diagnostics, nil, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, now, catalogReconciled)
 					}
 				case len(dueRuntimes) == 0:
@@ -497,7 +512,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						rawObserved = found.Diagnostics
 						antigravityProbed = slices.Contains(dueRuntimes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
 						antigravityConclusive = antigravityResultConclusive(found)
-						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
+						updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, dueRuntimes, now, catalogReconciled)
 						next = MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					}
@@ -512,6 +527,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				prevPinned = maps.Clone(activeDiscovery.PinnedVersions)
 				if !antigravityProbed && findRuntimeDiagnostic(current.Diagnostics, "antigravity") != nil {
 					skippedAuthRefresh["antigravity"] = true
+				}
+				if options.CatalogLKGCache != nil && !skippedAuthRefresh["antigravity"] {
+					next = reconcileMonitorAntigravityLKG(current, next, activeDiscovery.Environment, options.CatalogLKGCache)
 				}
 				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged, skippedAuthRefresh)
 				if transientFailures["antigravity"] > 0 {
@@ -545,11 +563,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						delete(requestedRuntimes, kind)
 					}
 					doneNow := time.Now()
-					updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, urgentFullTypes, envChanged, urgentStarted, doneNow, options.RefreshInterval, stabilityWindow)
+					updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, urgentFullTypes, envChanged, urgentStarted, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, urgentFullTypes, urgentStarted, catalogReconciled)
 					antigravityProbed = slices.Contains(urgentFullTypes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
 					antigravityConclusive = antigravityResultConclusive(found)
 					merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+					if options.CatalogLKGCache != nil && antigravityProbed {
+						merged = reconcileMonitorAntigravityLKG(current, merged, activeDiscovery.Environment, options.CatalogLKGCache)
+					}
 					baseResult = retainReadyRuntimesDuringTransientFailures(current, published, merged, transientFailures, envChanged)
 					antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes)
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes, transientFailures, doneNow)
@@ -604,7 +625,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 								antigravityProbed = true
 								antigravityConclusive = antigravityResultConclusive(DiscoveryResult{Diagnostics: rawAuthObserved})
 							}
-							updateBackoffForDiagnostics(backoff, baseResult, published, rawAuthObserved, authProbed, envChanged, authStarted, doneNow, options.RefreshInterval, stabilityWindow)
+							updateBackoffForDiagnosticsWithLKG(backoff, baseResult, published, rawAuthObserved, authProbed, envChanged, authStarted, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 						}
 						catalogReconciled = observeReadyCatalogsByRuntime(options.OnCatalogObserved, rawAuthObserved, authCatalogObserved, catalogReconciled)
 						if options.RuntimeBusy != nil && options.RuntimeBusy() {
@@ -612,6 +633,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						}
 						if !antigravityProbed && findRuntimeDiagnostic(baseResult.Diagnostics, "antigravity") != nil {
 							skippedAuthRefresh["antigravity"] = true
+						}
+						if options.CatalogLKGCache != nil && !skippedAuthRefresh["antigravity"] {
+							next = reconcileMonitorAntigravityLKG(baseResult, next, activeDiscovery.Environment, options.CatalogLKGCache)
 						}
 						next = retainReadyRuntimesDuringTransientFailures(baseResult, published, next, transientFailures, envChanged, skippedAuthRefresh)
 						if transientFailures["antigravity"] > 0 {
@@ -640,9 +664,12 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					var found DiscoveryResult
 					if found, err = discover(ctx, targeted, false); err == nil {
 						doneNow := time.Now()
-						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow)
+						updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, changed, installStarted, catalogReconciled)
 						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
+						if options.CatalogLKGCache != nil && slices.Contains(changed, "antigravity") {
+							next = reconcileMonitorAntigravityLKG(current, next, activeDiscovery.Environment, options.CatalogLKGCache)
+						}
 						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, changed)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
@@ -789,6 +816,12 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 		// already-ready Runtime into an authentication failure. A definite
 		// authentication_required result never sets this failure kind and
 		// transitions immediately.
+		if !envChanged && sameExecutable && diagnostics[index].Status == "ready" &&
+			diagnostics[index].Error != nil && diagnostics[index].Error.Code == RuntimeErrorCodeCatalogStale &&
+			len(diagnostics[index].Models) > 0 {
+			delete(failures, diagnostics[index].Type)
+			continue
+		}
 		if !envChanged && sameExecutable && publishedReady(current, published, diagnostics[index].Type) &&
 			diagnostics[index].Status == "error" && isInconclusiveRuntimeProbeFailure(diagnostics[index]) {
 			retained := *previous
@@ -1222,6 +1255,19 @@ func updateBackoffForDiagnostics(
 	startedAt, finishedAt time.Time,
 	refreshInterval, stabilityWindow time.Duration,
 ) {
+	updateBackoffForDiagnosticsWithLKG(backoff, current, published, observed, onlyTypes, envChanged, startedAt, finishedAt, refreshInterval, stabilityWindow, false)
+}
+
+func updateBackoffForDiagnosticsWithLKG(
+	backoff *runtimeProbeBackoff,
+	current, published DiscoveryResult,
+	observed []RuntimeDiagnostic,
+	onlyTypes []string,
+	envChanged bool,
+	startedAt, finishedAt time.Time,
+	refreshInterval, stabilityWindow time.Duration,
+	antigravityLKGEnabled bool,
+) {
 	if backoff == nil {
 		return
 	}
@@ -1233,6 +1279,19 @@ func updateBackoffForDiagnostics(
 		case diagnostic.Status == "ready" && diagnostic.AccountIdentityInconclusive:
 			// A session without an identity observation cannot prove recovery.
 			continue
+		case diagnostic.Status == "ready" && diagnostic.Error != nil && diagnostic.Error.Code == RuntimeErrorCodeCatalogStale:
+			// Stale LKG fallback still counts as a transient failure for retry
+			// backoff (capped at 5 minutes, never permanently exhausted).
+			attempt, delay, _ := backoff.recordFailureWithCap(diagnostic.Type, diagnostic.authProbeTimedOut, startedAt, finishedAt, refreshInterval, stabilityWindow, RuntimeCatalogLKGMaxBackoff, false)
+			if delay > 0 {
+				slog.Warn("runner.runtime_auth.probe_backoff",
+					"runtime_type", diagnostic.Type,
+					"reason", probeFailureReason(diagnostic.authProbeTimedOut, false),
+					"attempt", attempt,
+					"backoff_ms", delay.Milliseconds(),
+					"retained_ready", true,
+				)
+			}
 		case diagnostic.Status == "ready":
 			if backoff.recordSuccess(diagnostic.Type, finishedAt, stabilityWindow) {
 				slog.Info("runner.runtime_auth.probe_recovered", "runtime_type", diagnostic.Type)
@@ -1251,7 +1310,13 @@ func updateBackoffForDiagnostics(
 				isInconclusiveRuntimeProbeFailure(diagnostic) {
 				retainedReady = true
 			}
-			attempt, delay, exhausted := backoff.recordFailure(diagnostic.Type, diagnostic.authProbeTimedOut, startedAt, finishedAt, refreshInterval, stabilityWindow)
+			capDelay := maxAuthProbeBackoff
+			allowExhaust := true
+			if antigravityLKGEnabled && diagnostic.Type == "antigravity" {
+				capDelay = RuntimeCatalogLKGMaxBackoff
+				allowExhaust = false
+			}
+			attempt, delay, exhausted := backoff.recordFailureWithCap(diagnostic.Type, diagnostic.authProbeTimedOut, startedAt, finishedAt, refreshInterval, stabilityWindow, capDelay, allowExhaust)
 			switch {
 			case exhausted:
 				slog.Warn("runner.runtime_auth.probe_backoff_exhausted",
@@ -1272,6 +1337,47 @@ func updateBackoffForDiagnostics(
 		default:
 			backoff.reset(diagnostic.Type)
 		}
+	}
+}
+
+func reconcileMonitorAntigravityLKG(current, next DiscoveryResult, env map[string]string, cache *AntigravityLKGCache) DiscoveryResult {
+	if cache == nil {
+		return next
+	}
+	idx := slices.IndexFunc(next.Diagnostics, func(d RuntimeDiagnostic) bool {
+		return d.Type == "antigravity"
+	})
+	if idx < 0 {
+		return next
+	}
+	diag := next.Diagnostics[idx]
+	prev := findRuntimeDiagnostic(current.Diagnostics, "antigravity")
+	prevHash := ""
+	if prev != nil {
+		// Invalidate immediately if canonical executable or version changed.
+		if (prev.ExecutablePath != "" && diag.ExecutablePath != "" && prev.ExecutablePath != diag.ExecutablePath) ||
+			(prev.Version != "" && diag.Version != "" && prev.Version != diag.Version) {
+			cache.Invalidate("antigravity")
+		} else {
+			prevHash = prev.AccountKeyHash
+		}
+	}
+	updated, applied := cache.ReconcileAntigravityDiagnostic(diag, env, prevHash)
+	if !applied {
+		return next
+	}
+	if prev != nil && updated.AccountEmail == "" && prev.AccountEmail != "" && prev.AccountKeyHash == updated.AccountKeyHash {
+		updated.AccountEmail = prev.AccountEmail
+		updated.AccountIdentityKnown = prev.AccountIdentityKnown
+		updated.AntigravityLoginSource = prev.AntigravityLoginSource
+		updated.AntigravityFileLogin = prev.AntigravityFileLogin
+		updated.AntigravityFileRetry = prev.AntigravityFileRetry
+	}
+	diagnostics := slices.Clone(next.Diagnostics)
+	diagnostics[idx] = updated
+	return DiscoveryResult{
+		Diagnostics:   diagnostics,
+		Installations: InstallationsFromDiagnostics(diagnostics),
 	}
 }
 
@@ -1402,7 +1508,7 @@ func refreshRuntimeAuthenticationScheduled(
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
 		diagnostic.AccountObservationCached = false
-		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
+		diagnostic.authProbeFailed = outcome.Status == "error" && isRuntimeDiagnosticErrorCode(outcome.Code)
 		diagnostic.authProbeTimedOut = diagnostic.authProbeFailed && outcome.timedOut
 		diagnostic.authProbeFailureKind = outcome.failureKind
 		diagnostic.CheckedAt = time.Now().UTC()

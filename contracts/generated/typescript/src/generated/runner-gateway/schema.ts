@@ -444,6 +444,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_catalog_diagnostic_codes",
       ],
     },
     ReasoningEffort: {
@@ -552,6 +553,11 @@ export const runnerGatewayEnvelopeSchema = {
                 "RUNTIME_AUTHENTICATION_REQUIRED",
                 "RUNTIME_INCOMPATIBLE",
                 "RUNTIME_DIAGNOSTIC_FAILED",
+                "RUNTIME_PROXY_UNREACHABLE",
+                "RUNTIME_CATALOG_UPSTREAM_FAILED",
+                "RUNTIME_CATALOG_TIMEOUT",
+                "RUNTIME_CATALOG_EMPTY",
+                "RUNTIME_CATALOG_STALE",
               ],
             },
             message: {

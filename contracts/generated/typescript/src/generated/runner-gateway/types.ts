@@ -120,7 +120,8 @@ export type ServiceFeature =
   | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
-  | "system_telemetry_pinned_source";
+  | "system_telemetry_pinned_source"
+  | "runtime_catalog_diagnostic_codes";
 export type JsonValue =
   | null
   | boolean
@@ -2897,7 +2898,12 @@ export interface RuntimeDiagnostic {
       | "RUNTIME_NOT_INSTALLED"
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
-      | "RUNTIME_DIAGNOSTIC_FAILED";
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE";
     message: string;
   };
   managed_services?: ManagedServices;

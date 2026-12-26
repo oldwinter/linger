@@ -5,8 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,17 +20,48 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-const maxAntigravityContextWindow = 100_000_000
+const (
+	maxAntigravityContextWindow            = 100_000_000
+	defaultAntigravityProbeCatalogWait     = 1200 * time.Millisecond
+	defaultAntigravityProbeCatalogRetry    = 4800 * time.Millisecond
+	antigravityACPLogTailBytes             = 64 * 1024
+	antigravityCatalogFailureSummaryMaxLen = 200
+)
 
 var (
-	antigravityProbeUsageWait        = 250 * time.Millisecond
-	antigravityProbeUsageSettle      = 40 * time.Millisecond
-	antigravityProbeCatalogWait      = 1200 * time.Millisecond
-	antigravityProbeCatalogRetryWait = 4800 * time.Millisecond
+	antigravityProbeUsageWait             = 250 * time.Millisecond
+	antigravityProbeUsageSettle           = 40 * time.Millisecond
+	antigravityProbeCatalogWait           = defaultAntigravityProbeCatalogWait
+	antigravityProbeCatalogRetryWait      = defaultAntigravityProbeCatalogRetry
+	antigravityProbeCatalogDynamicMaxWait = 10 * time.Second
+	antigravityProxyFallbackMinRemaining  = 10 * time.Second
 )
+
+// AntigravityCatalogFailureKind classifies why an authenticated `agy acp`
+// session/new returned zero selectable models based on sanitized acp.log and
+// stderr forensics.
+type AntigravityCatalogFailureKind string
+
+const (
+	CatalogFailureNone                  AntigravityCatalogFailureKind = ""
+	CatalogFailureProxyRefused          AntigravityCatalogFailureKind = "proxy_refused"
+	CatalogFailureProxyError            AntigravityCatalogFailureKind = "proxy_error"
+	CatalogFailureUpstreamNetwork       AntigravityCatalogFailureKind = "upstream_network"
+	CatalogFailureUpstreamQuotaOrServer AntigravityCatalogFailureKind = "upstream_quota_or_server"
+	CatalogFailureWaitTimeout           AntigravityCatalogFailureKind = "wait_timeout"
+	CatalogFailureEmptyResponse         AntigravityCatalogFailureKind = "empty_response"
+)
+
+// AntigravityCatalogFailure records the classified cause and redacted
+// single-line summary for an empty-catalog Antigravity probe.
+type AntigravityCatalogFailure struct {
+	Kind    AntigravityCatalogFailureKind
+	Summary string
+}
 
 // ErrAntigravityProbePrepare marks failures preparing the isolated local
 // temporary environment for an Antigravity probe before launching `agy acp`.
@@ -51,6 +88,7 @@ type AntigravityProbe struct {
 	LoginSource                 localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	FileLogin                   localworkspace.AntigravityFileLogin             `json:"-"`
 	FileRetry                   bool                                            `json:"-"`
+	CatalogFailure              *AntigravityCatalogFailure                      `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -60,7 +98,7 @@ type AntigravityProbe struct {
 // tempBase; when empty, it falls back to the hardened OS temporary directory.
 // Preparation failures wrap ErrAntigravityProbePrepare.
 func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) {
-	args, _, _, release, err := prepareAntigravityProbeWithAppData(tempBase)
+	args, _, _, _, release, err := prepareAntigravityProbeWithAppData(tempBase)
 	return args, release, err
 }
 
@@ -94,24 +132,24 @@ func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seed *
 	return geminiDir, localworkspace.AntigravityACPLogPath(baseDir), nil
 }
 
-func prepareAntigravityProbeWithAppData(tempBase string) ([]string, string, string, func(), error) {
+func prepareAntigravityProbeWithAppData(tempBase string) ([]string, string, string, string, func(), error) {
 	root, removeRoot, err := localworkspace.PrivateTempRoot(tempBase, "linger-antigravity-probe-")
 	if err != nil {
-		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	release := func() { _ = removeRoot() }
 	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, nil, nil)
 	if err != nil {
 		release()
-		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	workDir := filepath.Join(root, "workspace")
 	if err := privatefs.EnsureDir(workDir); err != nil {
 		release()
-		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	args := []string{"--gemini-dir", geminiDir, "--log-file", logFile}
-	return args, workDir, localworkspace.AntigravityAppDataDir(root), release, nil
+	return args, workDir, localworkspace.AntigravityAppDataDir(root), logFile, release, nil
 }
 
 // AntigravityProbeOptions controls how ProbeAntigravityWithOptions probes
@@ -177,15 +215,40 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		tryFile = keychain && opts.CustomWrapper && localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists
 		return tryFile
 	}
-	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, source, preferFile)
+	effectiveSource := source
+	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, effectiveSource, preferFile)
 	if tryFile {
 		if pending := errors.Join(err, ctx.Err()); pending != nil {
 			return result.pendingFileChallenge(pending)
 		}
 		// Only an explicit ACP authentication challenge warrants a second
 		// empty session in a fresh file-backed home. Never retry a prompt.
-		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
+		effectiveSource = localworkspace.AntigravityStorageFileStore
+		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, effectiveSource, nil)
 		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
+	}
+	// Single immediate direct-connect self-heal retry when a dead loopback
+	// proxy caused agy acp to return an empty model catalog.
+	if err == nil && !result.AuthenticationRequired && !opts.SkipModelCatalog &&
+		len(result.Models.Models) == 0 &&
+		result.CatalogFailure != nil && result.CatalogFailure.Kind == CatalogFailureProxyRefused &&
+		envHasLoopbackProxy(env) && antigravityHasRemainingBudget(ctx, antigravityProxyFallbackMinRemaining) {
+		cleanEnv := stripLoopbackProxyEnv(env)
+		cleanInv := inv.WithEnvironment(cleanEnv)
+		retryResult, retryErr := probeAntigravityLogin(ctx, cleanInv, opts, cleanEnv, identity, state, effectiveSource, nil)
+		if retryErr == nil && !retryResult.AuthenticationRequired && len(retryResult.Models.Models) > 0 {
+			slog.Info("runner.runtime_auth.proxy_fallback_recovered",
+				"runtime_type", "antigravity",
+				"models", len(retryResult.Models.Models),
+			)
+			if tryFile {
+				retryResult.FileRetry = retryResult.LoginSource == localworkspace.AntigravityStorageAPIKey
+			}
+			return retryResult, nil
+		}
+		if retryResult.AuthenticationRequired {
+			return retryResult, retryErr
+		}
 	}
 	return result, err
 }
@@ -203,7 +266,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 	source localworkspace.AntigravityCredentialStorageMode, preferFile func() bool,
 ) (AntigravityProbe, error) {
 	result := AntigravityProbe{Stage: "prepare"}
-	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
+	probeArgs, workDir, appDataDir, logFile, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
 	if err != nil {
 		return result, err
 	}
@@ -268,10 +331,16 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			return err
 		}
 		if !antigravitySessionHasModels(session) {
+			if envHasLoopbackProxy(env) && classifyAntigravityEmptyCatalog(logFile, "", env).Kind == CatalogFailureProxyRefused {
+				return ctx.Err()
+			}
 			result.Stage = "catalog"
 			session = observer.waitConfigOptions(ctx, session)
 		}
 		hasModels := antigravitySessionHasModels(session)
+		if !hasModels && envHasLoopbackProxy(env) && classifyAntigravityEmptyCatalog(logFile, "", env).Kind == CatalogFailureProxyRefused {
+			return ctx.Err()
+		}
 		if (!hasModels || !antigravitySessionHasAvailableModels(session)) && ctx.Err() == nil {
 			// An isolated CLI may publish families late. One retry can
 			// recover both families and availableModels (reasoning efforts).
@@ -295,7 +364,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			case !hasModels && !retryHasModels:
 				// Either session can publish its catalog while the retry is in flight.
 				result.Stage = "catalog_retry"
-				session = observer.waitConfigOptionsFor(ctx, antigravityCatalogRetryWait(ctx), retry, session)
+				session = observer.waitConfigOptionsFor(ctx, antigravityDynamicCatalogRetryWait(ctx), retry, session)
 			case retryHasModels && (!hasModels || antigravitySessionHasAvailableModels(retry)):
 				session = retry
 			case antigravitySessionHasAvailableModels(retry):
@@ -321,6 +390,16 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 	if !proc.stop() && err == nil {
 		result.Stage = "shutdown"
 		err = errors.New("Antigravity probe process did not exit")
+	}
+	if err == nil && !result.AuthenticationRequired && !opts.SkipModelCatalog && len(result.Models.Models) == 0 {
+		failure := classifyAntigravityEmptyCatalog(logFile, proc.sanitizedStderr(), env)
+		result.CatalogFailure = &failure
+		slog.Warn("runner.runtime_auth.empty_catalog",
+			"runtime_type", "antigravity",
+			"stage", result.Stage,
+			"failure_kind", string(failure.Kind),
+			"summary", failure.Summary,
+		)
 	}
 	if err == nil && !result.AuthenticationRequired {
 		if proc.conn.apiKeySelected.Load() {
@@ -537,6 +616,31 @@ func antigravityCatalogRetryWait(ctx context.Context) time.Duration {
 		return min(headroom, maxRetry)
 	}
 	return wait
+}
+
+// antigravityDynamicCatalogRetryWait widens the catalog_retry patience up to
+// min(time.Until(deadline)/2, antigravityProbeCatalogDynamicMaxWait) under
+// production defaults while preserving shortened test budgets and immediate
+// wake-up on config_option_update.
+func antigravityDynamicCatalogRetryWait(ctx context.Context) time.Duration {
+	base := antigravityCatalogRetryWait(ctx)
+	if antigravityProbeCatalogWait != defaultAntigravityProbeCatalogWait ||
+		antigravityProbeCatalogRetryWait != defaultAntigravityProbeCatalogRetry {
+		return base
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return base
+	}
+	half := time.Until(deadline) / 2
+	if half <= 0 || antigravityProbeCatalogDynamicMaxWait <= 0 {
+		return base
+	}
+	dynamic := min(half, antigravityProbeCatalogDynamicMaxWait)
+	if dynamic > base {
+		return dynamic
+	}
+	return base
 }
 
 func (o *antigravityUsageObserver) waitConfigOptions(ctx context.Context, primary acpSession, fallbacks ...acpSession) acpSession {
@@ -986,12 +1090,18 @@ func (p *antigravityWindowProber) resolveDeferred(
 // Antigravity selects a model family and a thinking level separately, and
 // names each family-and-level pair "<family>-<level>" in availableModels;
 // a family's explicit pairs take precedence over the session selector.
+// When configOptions omits a populated "model" entry, it falls back to
+// inferring model families and effort options from session.Models.AvailableModels.
 func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 	families := antigravityConfigOption(session.ConfigOptions, "model")
-	var catalog catalogModels
-	if families == nil {
-		return catalog.list()
+	var choices []acpFlattenedConfigChoice
+	if families != nil {
+		choices = families.flattenedChoices()
 	}
+	if len(choices) == 0 {
+		return antigravityCatalogFromAvailableModels(session, windows)
+	}
+	var catalog catalogModels
 	var pairs []string
 	current := ""
 	if session.Models != nil {
@@ -1013,7 +1123,7 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 			fallbackDefault = strings.TrimSpace(thought.CurrentValue)
 		}
 	}
-	for _, family := range families.flattenedChoices() {
+	for _, family := range choices {
 		var efforts effortCatalog
 		for _, level := range antigravityLevels {
 			if slices.Contains(pairs, family.Value+"-"+level) {
@@ -1037,6 +1147,351 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 		})
 	}
 	return catalog.list()
+}
+
+func antigravityCatalogFromAvailableModels(session acpSession, windows map[string]int) ModelList {
+	var catalog catalogModels
+	if session.Models == nil || len(session.Models.AvailableModels) == 0 {
+		return catalog.list()
+	}
+	type inferredFamily struct {
+		id      string
+		label   string
+		efforts map[string]bool
+	}
+	order := make([]string, 0, len(session.Models.AvailableModels))
+	byFamily := make(map[string]*inferredFamily, len(session.Models.AvailableModels))
+	for _, entry := range session.Models.AvailableModels {
+		modelID := strings.TrimSpace(entry.ModelID)
+		if modelID == "" {
+			continue
+		}
+		familyID, level := splitAntigravityModelEffort(modelID)
+		label := deriveAntigravityFamilyLabel(strings.TrimSpace(entry.Name), familyID, level)
+		fam, exists := byFamily[familyID]
+		if !exists {
+			fam = &inferredFamily{
+				id:      familyID,
+				label:   label,
+				efforts: make(map[string]bool),
+			}
+			byFamily[familyID] = fam
+			order = append(order, familyID)
+		} else if fam.label == "" || fam.label == fam.id {
+			if label != "" && label != familyID {
+				fam.label = label
+			}
+		}
+		if level != "" {
+			fam.efforts[level] = true
+		}
+	}
+	currentID := strings.TrimSpace(session.Models.CurrentModelID)
+	currentFamily, currentLevel := splitAntigravityModelEffort(currentID)
+	for _, familyID := range order {
+		fam := byFamily[familyID]
+		var efforts effortCatalog
+		for _, level := range antigravityLevels {
+			if fam.efforts[level] {
+				efforts.add(level, "")
+			}
+		}
+		isCurrent := currentID != "" && (currentID == fam.id || currentFamily == fam.id)
+		defaultEffort := ""
+		if isCurrent && len(efforts.options) > 0 && currentLevel != "" && fam.efforts[currentLevel] {
+			defaultEffort = currentLevel
+		}
+		label := fam.label
+		if label == "" {
+			label = fam.id
+		}
+		catalog.add(ModelOption{
+			ID: fam.id, Label: label, Provider: "antigravity",
+			Default: isCurrent, Effort: efforts.support(defaultEffort),
+			ContextWindow: windows[fam.id],
+		})
+	}
+	return catalog.list()
+}
+
+func splitAntigravityModelEffort(modelID string) (familyID, level string) {
+	for _, candidate := range antigravityLevels {
+		suffix := "-" + candidate
+		if strings.HasSuffix(modelID, suffix) && len(modelID) > len(suffix) {
+			return modelID[:len(modelID)-len(suffix)], candidate
+		}
+	}
+	return modelID, ""
+}
+
+func deriveAntigravityFamilyLabel(rawName, familyID, level string) string {
+	name := strings.TrimSpace(rawName)
+	if name == "" {
+		return familyID
+	}
+	if level == "" {
+		return name
+	}
+	lower := strings.ToLower(name)
+	for _, suffix := range []string{
+		" (" + level + ")",
+		" [" + level + "]",
+		" - " + level,
+	} {
+		if strings.HasSuffix(lower, suffix) && len(name) > len(suffix) {
+			return strings.TrimSpace(name[:len(name)-len(suffix)])
+		}
+	}
+	return name
+}
+
+var (
+	antigravityEmailRedactRe       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	antigravityQuerySecretRedactRe = regexp.MustCompile(`(?i)([?&](?:key|api_key|apikey|token|access_token|refresh_token|id_token|auth|secret|signature|sig|password|code)=)[^&\s"'<>]+`)
+)
+
+func sanitizeAntigravityCatalogSummary(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := redact.Text(trimmed)
+	cleaned = antigravityQuerySecretRedactRe.ReplaceAllString(cleaned, "${1}[REDACTED]")
+	cleaned = antigravityEmailRedactRe.ReplaceAllString(cleaned, "[REDACTED EMAIL]")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	runes := []rune(cleaned)
+	if len(runes) > antigravityCatalogFailureSummaryMaxLen {
+		return string(runes[:antigravityCatalogFailureSummaryMaxLen-3]) + "..."
+	}
+	return cleaned
+}
+
+func readAntigravityLogTail(path string, maxBytes int64) string {
+	if strings.TrimSpace(path) == "" || maxBytes <= 0 {
+		return ""
+	}
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return ""
+	}
+	offset := int64(0)
+	if info.Size() > maxBytes {
+		offset = info.Size() - maxBytes
+	}
+	if offset > 0 {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func classifyAntigravityEmptyCatalog(logFile, sanitizedStderr string, env map[string]string) AntigravityCatalogFailure {
+	logTail := readAntigravityLogTail(logFile, antigravityACPLogTailBytes)
+	combined := strings.TrimSpace(logTail + "\n" + sanitizedStderr)
+	if combined == "" {
+		return AntigravityCatalogFailure{Kind: CatalogFailureEmptyResponse}
+	}
+	rawLines := strings.Split(combined, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	hasLoopbackProxy := envHasLoopbackProxy(env)
+	matchBottomUp := func(pred func(lower string) bool) (string, bool) {
+		for i := len(lines) - 1; i >= 0; i-- {
+			lower := strings.ToLower(lines[i])
+			if pred(lower) {
+				return sanitizeAntigravityCatalogSummary(lines[i]), true
+			}
+		}
+		return "", false
+	}
+
+	// 1. Loopback / proxy connection refused.
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		refused := strings.Contains(lower, "connection refused") ||
+			strings.Contains(lower, "actively refused") ||
+			strings.Contains(lower, "econnrefused")
+		if !refused {
+			return false
+		}
+		if strings.Contains(lower, "proxyconnect") || strings.Contains(lower, "proxy") {
+			return true
+		}
+		return hasLoopbackProxy && (strings.Contains(lower, "127.0.0.1") ||
+			strings.Contains(lower, "localhost") ||
+			strings.Contains(lower, "::1"))
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureProxyRefused, Summary: summary}
+	}
+
+	// 2. Other proxy errors (407, 502 via proxy, proxyconnect, SOCKS errors).
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		if strings.Contains(lower, "proxyconnect") ||
+			strings.Contains(lower, "proxy authentication") ||
+			strings.Contains(lower, "proxy error") {
+			return true
+		}
+		if strings.Contains(lower, "proxy") &&
+			(strings.Contains(lower, "407") || strings.Contains(lower, "502") || strings.Contains(lower, "bad gateway") || strings.Contains(lower, "socks")) {
+			return true
+		}
+		return strings.Contains(lower, "socks5") || strings.Contains(lower, "socks4")
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureProxyError, Summary: summary}
+	}
+
+	// 3. Upstream quota (429) or 5xx server failure.
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		return strings.Contains(lower, "429") ||
+			strings.Contains(lower, "resource_exhausted") ||
+			strings.Contains(lower, "too many requests") ||
+			strings.Contains(lower, "rate limit") ||
+			strings.Contains(lower, "http 500") ||
+			strings.Contains(lower, "http 502") ||
+			strings.Contains(lower, "http 503") ||
+			strings.Contains(lower, "http 504") ||
+			strings.Contains(lower, "status 500") ||
+			strings.Contains(lower, "status 502") ||
+			strings.Contains(lower, "status 503") ||
+			strings.Contains(lower, "status 504") ||
+			strings.Contains(lower, "statuscode=500") ||
+			strings.Contains(lower, "statuscode=502") ||
+			strings.Contains(lower, "statuscode=503") ||
+			strings.Contains(lower, "statuscode=504") ||
+			strings.Contains(lower, "internal server error") ||
+			strings.Contains(lower, "service unavailable") ||
+			strings.Contains(lower, "bad gateway") ||
+			strings.Contains(lower, "gateway timeout")
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureUpstreamQuotaOrServer, Summary: summary}
+	}
+
+	// 4. Upstream network / TLS / DNS / EOF failures.
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		if strings.Contains(lower, "i/o timeout") ||
+			strings.Contains(lower, "no such host") ||
+			strings.Contains(lower, "tls:") ||
+			strings.Contains(lower, "x509:") ||
+			strings.Contains(lower, "connection reset") ||
+			strings.Contains(lower, "network is unreachable") ||
+			strings.Contains(lower, "dial tcp") ||
+			strings.Contains(lower, "broken pipe") ||
+			strings.Contains(lower, "unexpected eof") ||
+			strings.Contains(lower, ": eof") ||
+			strings.HasSuffix(lower, " eof") {
+			return true
+		}
+		if (strings.Contains(lower, "loadcodeassist") || strings.Contains(lower, "fetchavailablemodels") || strings.Contains(lower, "cloudcode")) &&
+			(strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "eof") || strings.Contains(lower, "timeout")) {
+			return true
+		}
+		return false
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureUpstreamNetwork, Summary: summary}
+	}
+
+	// 5. Explicit empty response (upstream succeeded with 0 models).
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		return strings.Contains(lower, "availablemodels: []") ||
+			strings.Contains(lower, "\"availablemodels\":[]") ||
+			strings.Contains(lower, "0 models") ||
+			strings.Contains(lower, "models=0") ||
+			strings.Contains(lower, "returned no models") ||
+			strings.Contains(lower, "empty model")
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureEmptyResponse, Summary: summary}
+	}
+
+	// 6. Fetch still in flight / wait timeout before models arrived.
+	if summary, ok := matchBottomUp(func(lower string) bool {
+		return strings.Contains(lower, "loadcodeassist") ||
+			strings.Contains(lower, "fetchavailablemodels") ||
+			strings.Contains(lower, "fetching models") ||
+			strings.Contains(lower, "in flight") ||
+			strings.Contains(lower, "in-flight") ||
+			strings.Contains(lower, "pending") ||
+			strings.Contains(lower, "timed out") ||
+			strings.Contains(lower, "wait timeout")
+	}); ok {
+		return AntigravityCatalogFailure{Kind: CatalogFailureWaitTimeout, Summary: summary}
+	}
+
+	return AntigravityCatalogFailure{
+		Kind:    CatalogFailureEmptyResponse,
+		Summary: sanitizeAntigravityCatalogSummary(lines[len(lines)-1]),
+	}
+}
+
+func isLoopbackProxyValue(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func envHasLoopbackProxy(env map[string]string) bool {
+	for key, val := range env {
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "LINGER_RUNTIME_HTTPS_PROXY", "LINGER_RUNTIME_HTTP_PROXY":
+			if isLoopbackProxyValue(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripLoopbackProxyEnv(env map[string]string) map[string]string {
+	cleaned := maps.Clone(env)
+	for key, val := range cleaned {
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "LINGER_RUNTIME_HTTPS_PROXY", "LINGER_RUNTIME_HTTP_PROXY":
+			if isLoopbackProxyValue(val) {
+				delete(cleaned, key)
+			}
+		}
+	}
+	return cleaned
+}
+
+func antigravityHasRemainingBudget(ctx context.Context, minRemaining time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) >= minRemaining
 }
 
 // antigravityLevels are the product reasoning efforts Antigravity also
