@@ -530,13 +530,15 @@ describe("QuestionDecision", () => {
       expect.objectContaining({ answers: { choice: "b" } }),
     );
 
-    // Pressing Enter inside Other… submits custom answer and announces status.
+    // Plain Enter inserts a newline inside multi-line Other…; Cmd/Ctrl+Enter submits and announces status.
     fireEvent.click(screen.getByRole("button", { name: "Other…" }));
     const input = screen.getByRole("textbox", {
       name: "Your own answer to Pick one",
     });
     fireEvent.change(input, { target: { value: "Custom choice" } });
     fireEvent.keyDown(input, { key: "Enter" });
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
 
     await vi.waitFor(() => expect(onDecision).toHaveBeenCalledTimes(2));
     expect(onDecision).toHaveBeenLastCalledWith(

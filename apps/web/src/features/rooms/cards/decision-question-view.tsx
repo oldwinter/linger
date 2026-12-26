@@ -5,13 +5,20 @@ import {
   Note01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/cn";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { AutoHeight } from "@/components/ui/auto-height";
+
+import { QuestionAnswerTextarea } from "../chat/question-context-lingerx/question-answer-textarea";
+import {
+  QuestionBackToDraftBar,
+  QuestionStickyContextStrip,
+} from "../chat/question-context-lingerx/question-sticky-strip";
+import { useQuestionStickyContext } from "../chat/question-context-lingerx/use-question-sticky-context";
 
 import {
   displayAgentOpeningQuestion,
@@ -56,48 +63,109 @@ export function QuestionDecision(props: DecisionProps) {
     error: decisionError,
     submit,
   } = useCardDecision(props);
-  const [answers, setAnswers] = useState<AnswerMap>({});
-  const [stepIndex, setStepIndex] = useState(0);
-  const [submitted, setSubmitted] = useState(false);
-  // Fade a step in only once the card has moved, not when it first shows.
-  const [stepped, setStepped] = useState(false);
+  const entityScopeKey = `${props.tenantId ?? ""}:${props.roomId ?? ""}:${card.decision_id}`;
+  const [formState, setFormState] = useState<{
+    readonly answers: AnswerMap;
+    readonly scopeKey: string;
+    readonly stepIndex: number;
+    readonly stepped: boolean;
+    readonly submitted: boolean;
+  }>(() => ({
+    answers: {},
+    scopeKey: entityScopeKey,
+    stepIndex: 0,
+    stepped: false,
+    submitted: false,
+  }));
+  const activeFormState =
+    formState.scopeKey === entityScopeKey
+      ? formState
+      : {
+          answers: {},
+          scopeKey: entityScopeKey,
+          stepIndex: 0,
+          stepped: false,
+          submitted: false,
+        };
+  const { answers, stepIndex, stepped, submitted } = activeFormState;
   const pending = card.status === "pending";
   const questions: InteractionQuestion[] = card.question?.questions ?? [];
   const question = questions[stepIndex];
   const activeQuestion =
     question && displayAgentOpeningQuestion(card, question, t);
   const isFinalStep = stepIndex >= questions.length - 1;
+  const cardRootRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stemRef = useRef<HTMLDivElement>(null);
+  const otherTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const stickyContext = useQuestionStickyContext({
+    cardRootRef,
+    enabled: Boolean(pending && activeQuestion),
+    scopeKey: `${entityScopeKey}:${activeQuestion?.id ?? stepIndex}`,
+    scrollContainerRef,
+    stemRef,
+    textareaRef: otherTextareaRef,
+  });
+
+  function updateForm(
+    updater: (
+      current: typeof activeFormState,
+    ) => Partial<typeof activeFormState>,
+  ) {
+    setFormState((previous) => {
+      const base =
+        previous.scopeKey === entityScopeKey
+          ? previous
+          : {
+              answers: {},
+              scopeKey: entityScopeKey,
+              stepIndex: 0,
+              stepped: false,
+              submitted: false,
+            };
+      return { ...base, ...updater(base), scopeKey: entityScopeKey };
+    });
+  }
 
   function goToStep(next: number) {
-    setStepped(true);
-    setStepIndex(Math.max(0, Math.min(next, questions.length - 1)));
+    updateForm(() => ({
+      stepIndex: Math.max(0, Math.min(next, questions.length - 1)),
+      stepped: true,
+    }));
   }
 
   function toggleCheckbox(question: InteractionQuestion, optionId: string) {
-    const current = Array.isArray(answers[question.id])
-      ? (answers[question.id] as string[])
-      : [];
-    setAnswers({
-      ...answers,
-      [question.id]: current.includes(optionId)
-        ? current.filter((value) => value !== optionId)
-        : [...current, optionId],
+    updateForm((current) => {
+      const currentValue = Array.isArray(current.answers[question.id])
+        ? (current.answers[question.id] as string[])
+        : [];
+      return {
+        answers: {
+          ...current.answers,
+          [question.id]: currentValue.includes(optionId)
+            ? currentValue.filter((value) => value !== optionId)
+            : [...currentValue, optionId],
+        },
+      };
     });
   }
 
   // A written answer replaces a radio choice and joins checkbox choices.
   function writeAnswer(question: InteractionQuestion, text: string) {
-    if (question.input !== "checkbox") {
-      setAnswers({ ...answers, [question.id]: text });
-      return;
-    }
-    const current = answers[question.id];
-    const chosen = (Array.isArray(current) ? current : []).filter((item) =>
-      isOptionId(question, item),
-    );
-    setAnswers({
-      ...answers,
-      [question.id]: text.trim() ? [...chosen, text] : chosen,
+    updateForm((current) => {
+      if (question.input !== "checkbox") {
+        return { answers: { ...current.answers, [question.id]: text } };
+      }
+      const currentValue = current.answers[question.id];
+      const chosen = (Array.isArray(currentValue) ? currentValue : []).filter(
+        (item) => isOptionId(question, item),
+      );
+      return {
+        answers: {
+          ...current.answers,
+          [question.id]: text.trim() ? [...chosen, text] : chosen,
+        },
+      };
     });
   }
 
@@ -243,11 +311,11 @@ export function QuestionDecision(props: DecisionProps) {
       goToStep(stepIndex + 1);
       return;
     }
-    setSubmitted(false);
+    updateForm(() => ({ submitted: false }));
     void submit({
       decision: "submit",
       answers: openingSubmissionAnswers(card, answers, language, t),
-    }).then(setSubmitted);
+    }).then((didSubmit) => updateForm(() => ({ submitted: didSubmit })));
   }
 
   const leadingControl =
@@ -275,78 +343,116 @@ export function QuestionDecision(props: DecisionProps) {
     ) : undefined;
 
   return (
-    <CardBox label={t(cardsMessages.labelHumanInteraction)}>
+    <CardBox
+      data-decision-id={card.decision_id}
+      label={t(cardsMessages.labelHumanInteraction)}
+    >
       <AutoHeight>
-        <div className={stepped ? "card-step-in" : undefined} key={stepIndex}>
-          <CardHeader
-            badge={
-              questions.length > 1 ? (
-                <span className="card-hero-badge tabular-nums">
-                  {stepIndex + 1}/{questions.length}
-                </span>
-              ) : undefined
-            }
-            icon={<Icon icon={Note01Icon} size={19} />}
-            iconVariant="system"
-            subtitle={secondaryPrompt}
-            title={primaryPrompt}
-          />
-          <CardFlushList className="mt-3">
-            {(activeQuestion.options ?? []).map((option) => (
-              <ChoiceRow
-                checkbox={checkbox}
-                disabled={submitting || !canDecide}
-                key={option.id}
-                onConfirm={!checkbox && canDecide ? advanceOrSubmit : undefined}
-                onSelect={
-                  canDecide
-                    ? () =>
-                        checkbox
-                          ? toggleCheckbox(activeQuestion, option.id)
-                          : writeAnswer(activeQuestion, option.id)
-                    : undefined
-                }
-                selected={
-                  Array.isArray(value)
-                    ? value.includes(option.id)
-                    : value === option.id
-                }
-              >
-                {option.label}
-              </ChoiceRow>
-            ))}
-            {canDecide ? (
-              <OtherRow
-                checkbox={checkbox}
-                disabled={submitting}
-                key={activeQuestion.id}
-                onConfirm={advanceOrSubmit}
-                onWrite={(text) => writeAnswer(activeQuestion, text)}
-                question={activeQuestion}
-                value={writtenAnswer(activeQuestion, value)}
-              />
-            ) : null}
-          </CardFlushList>
-        </div>
-        {canDecide ? (
-          <CardActions leading={leadingControl}>
-            <CardButton
-              data-voice-risk={isFinalStep ? "never" : undefined}
-              disabled={submitting || !answered}
-              loading={submitting}
-              onClick={advanceOrSubmit}
-              tone="primary"
+        <div className="flex flex-col" ref={cardRootRef}>
+          <div
+            className="relative overflow-y-auto overscroll-contain"
+            data-testid="question-card-scroll-body"
+            onScroll={stickyContext.handleScroll}
+            ref={scrollContainerRef}
+            style={{
+              maxHeight: "min(26rem, 55vh)",
+              paddingInline: "6px",
+            }}
+          >
+            <QuestionStickyContextStrip
+              currentStep={stepIndex + 1}
+              expanded={stickyContext.expanded}
+              onToggle={stickyContext.handleStripClick}
+              previewHeightPx={stickyContext.previewHeightPx}
+              questionPrompt={primaryPrompt}
+              secondaryPrompt={secondaryPrompt}
+              totalSteps={questions.length}
+              visible={stickyContext.showStickyStrip}
+            />
+            <div
+              className={stepped ? "card-step-in" : undefined}
+              key={stepIndex}
             >
-              {t(isFinalStep ? cardsMessages.send : cardsMessages.next)}
-            </CardButton>
-          </CardActions>
-        ) : null}
-        {submitted ? (
-          <p className="card-inset text-xs text-app-success" role="status">
-            {t(cardsMessages.answerSent)}
-          </p>
-        ) : null}
-        {decisionError ? <CardError>{decisionError}</CardError> : null}
+              <div ref={stemRef}>
+                <CardHeader
+                  badge={
+                    questions.length > 1 ? (
+                      <span className="card-hero-badge tabular-nums">
+                        {stepIndex + 1}/{questions.length}
+                      </span>
+                    ) : undefined
+                  }
+                  icon={<Icon icon={Note01Icon} size={19} />}
+                  iconVariant="system"
+                  subtitle={secondaryPrompt}
+                  title={primaryPrompt}
+                />
+              </div>
+              <CardFlushList className="mt-3">
+                {(activeQuestion.options ?? []).map((option) => (
+                  <ChoiceRow
+                    checkbox={checkbox}
+                    disabled={submitting || !canDecide}
+                    key={option.id}
+                    onConfirm={
+                      !checkbox && canDecide ? advanceOrSubmit : undefined
+                    }
+                    onSelect={
+                      canDecide
+                        ? () =>
+                            checkbox
+                              ? toggleCheckbox(activeQuestion, option.id)
+                              : writeAnswer(activeQuestion, option.id)
+                        : undefined
+                    }
+                    selected={
+                      Array.isArray(value)
+                        ? value.includes(option.id)
+                        : value === option.id
+                    }
+                  >
+                    {option.label}
+                  </ChoiceRow>
+                ))}
+                {canDecide ? (
+                  <OtherRow
+                    checkbox={checkbox}
+                    disabled={submitting}
+                    key={`${entityScopeKey}:${activeQuestion.id}`}
+                    onConfirm={advanceOrSubmit}
+                    onWrite={(text) => writeAnswer(activeQuestion, text)}
+                    question={activeQuestion}
+                    textareaRef={otherTextareaRef}
+                    value={writtenAnswer(activeQuestion, value)}
+                  />
+                ) : null}
+              </CardFlushList>
+            </div>
+          </div>
+          <QuestionBackToDraftBar
+            onBackToDraft={stickyContext.handleBackToDraft}
+            visible={stickyContext.backToDraftVisible}
+          />
+          {canDecide ? (
+            <CardActions className="shrink-0" leading={leadingControl}>
+              <CardButton
+                data-voice-risk={isFinalStep ? "never" : undefined}
+                disabled={submitting || !answered}
+                loading={submitting}
+                onClick={advanceOrSubmit}
+                tone="primary"
+              >
+                {t(isFinalStep ? cardsMessages.send : cardsMessages.next)}
+              </CardButton>
+            </CardActions>
+          ) : null}
+          {submitted ? (
+            <p className="card-inset text-xs text-app-success" role="status">
+              {t(cardsMessages.answerSent)}
+            </p>
+          ) : null}
+          {decisionError ? <CardError>{decisionError}</CardError> : null}
+        </div>
       </AutoHeight>
     </CardBox>
   );
@@ -362,6 +468,7 @@ function OtherRow({
   onConfirm,
   onWrite,
   question,
+  textareaRef,
   value,
 }: {
   checkbox: boolean;
@@ -369,14 +476,14 @@ function OtherRow({
   onConfirm: () => void;
   onWrite: (text: string) => void;
   question: InteractionQuestion;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
   value: string;
 }) {
   const t = useT();
   const [writing, setWriting] = useState(value !== "");
-  const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (writing) field.current?.focus();
-  }, [writing]);
+    if (writing) textareaRef.current?.focus();
+  }, [textareaRef, writing]);
   if (!writing) {
     return (
       <button
@@ -394,11 +501,11 @@ function OtherRow({
     );
   }
   return (
-    <label className="question-choice question-choice-writing">
+    <label className="question-choice question-choice-writing items-start">
       <span
         aria-hidden="true"
         className={cn(
-          "question-choice-indicator",
+          "question-choice-indicator mt-1",
           checkbox && "is-checkbox",
           value.trim() && "border-app-ink bg-app-ink text-app-surface",
         )}
@@ -411,27 +518,16 @@ function OtherRow({
           )
         ) : null}
       </span>
-      <input
-        aria-label={t(cardsMessages.ownAnswerTo, {
+      <QuestionAnswerTextarea
+        ariaLabel={t(cardsMessages.ownAnswerTo, {
           question: question.prompt,
         })}
-        className="min-w-0 flex-1 bg-transparent text-sm text-app-ink outline-none placeholder:text-app-placeholder"
         disabled={disabled}
         maxLength={question.input === "checkbox" ? 200 : 10000}
-        onChange={(event) => onWrite(event.target.value)}
-        onKeyDown={(event) => {
-          if (
-            event.key !== "Enter" ||
-            event.nativeEvent.isComposing ||
-            event.repeat ||
-            disabled
-          )
-            return;
-          event.preventDefault();
-          onConfirm();
-        }}
+        onChange={onWrite}
+        onConfirm={onConfirm}
         placeholder={t(cardsMessages.ownAnswer)}
-        ref={field}
+        textareaRef={textareaRef}
         value={value}
       />
     </label>

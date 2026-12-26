@@ -1750,6 +1750,7 @@ export function RoomNavigation({
               ) : (
                 <InlineRoomSecondaryNavigation
                   accountId={accountId}
+                  activeNeedsYouDecisions={actionCenterSummary.activeDecisions}
                   activeRoomId={effectiveRoomId}
                   activityHealthy={activityHealthy}
                   actorId={actorId}
