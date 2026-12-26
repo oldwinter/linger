@@ -727,9 +727,24 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 			if auth.IsEventTrigger || auth.Grant != nil || computerID != "" || webhookEndpointID != "" {
 				source = SourceEvent
 			}
+			body := scheduleLabel(record.Name) + bodyInstruction
+			if source != SourceEvent && utf8.RuneCountInString(body) > 20_000 {
+				// The queue already stores the full fired instruction separately.
+				// A one-shot may have advanced its revision before this fire.
+				current, err := queries.GetRoomReminder(ctx, store.GetRoomReminderParams{
+					ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID,
+				})
+				if err != nil {
+					return deliveryResult{}, err
+				}
+				guidance := strings.TrimSuffix(body, StripWatchPRState(record.Instruction))
+				body = fmt.Sprintf(routineInstructionRef+"Read the full saved instruction with `teamhub automation show %s --json`. "+
+					"Use all %d characters of routine.instruction at revision %d. If unavailable, incomplete, redacted or changed, stop and report it.\n",
+					record.ID, utf8.RuneCountInString(origin.Instruction), current.Revision) + guidance
+			}
 			if err := EnqueueTx(ctx, tx, Wake{
 				Source: source, TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Agent: *mention,
-				Body: scheduleLabel(record.Name) + bodyInstruction, TrackingItemID: record.TrackingItemID.String,
+				Body: body, TrackingItemID: record.TrackingItemID.String,
 				Grant: auth.Grant, ComputerID: computerID, WebhookEndpointID: webhookEndpointID,
 				ExternalTrigger: externalTrigger,
 				FiredRoutine:    origin, RoutineRunID: routineRunID,
