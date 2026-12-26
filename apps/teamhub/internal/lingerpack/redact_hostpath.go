@@ -49,6 +49,12 @@ func isKnownNetworkURLScheme(scheme string) bool {
 }
 
 func findWindowsHostPathSpans(text string) [][2]int {
+	driveSpans := findWindowsDrivePathSpans(text)
+	uncSpans := findWindowsUNCPathSpans(text)
+	return mergeSortedSpans(driveSpans, uncSpans)
+}
+
+func findWindowsDrivePathSpans(text string) [][2]int {
 	var netSpans [][2]int
 	netSpansComputed := false
 	netIdx := 0
@@ -125,10 +131,114 @@ func findWindowsHostPathSpans(text string) [][2]int {
 			}
 		}
 
-		spans = append(spans, [2]int{start, end})
+		spans = appendOverlappingSpan(spans, start, end)
 		i = end
 	}
 	return spans
+}
+
+// findWindowsUNCPathSpans locates backslash UNC user paths such as
+// \\server\Users\alice\.ssh\id_rsa (and JSON-escaped \\\\server\\Users\\...)
+// in a single O(n) pass while avoiding false positives on regular non-UNC
+// Windows backslash paths (e.g. "C:\\docs\\users\\guide.md" in raw JSON).
+func findWindowsUNCPathSpans(text string) [][2]int {
+	var spans [][2]int
+	for i := 0; i < len(text); {
+		rel := strings.Index(text[i:], `\\`)
+		if rel < 0 {
+			break
+		}
+		uncStart := i + rel
+		if uncStart > 0 && (isWordByte(text[uncStart-1]) || text[uncStart-1] == ':') {
+			i = uncStart + 2
+			for i < len(text) && text[i] == '\\' {
+				i++
+			}
+			continue
+		}
+		hostStart := uncStart + 2
+		for hostStart < len(text) && text[hostStart] == '\\' {
+			hostStart++
+		}
+		hostEnd := hostStart
+		hasAlnum := false
+		for hostEnd < len(text) && isUsernameByte(text[hostEnd]) {
+			if isASCIILetterOrDigit(text[hostEnd]) {
+				hasAlnum = true
+			}
+			hostEnd++
+		}
+		if hostEnd == hostStart || !hasAlnum || hostEnd >= len(text) || text[hostEnd] != '\\' {
+			i = max(hostEnd, uncStart+2)
+			continue
+		}
+		afterHostSep := hostEnd
+		for afterHostSep < len(text) && text[afterHostSep] == '\\' {
+			afterHostSep++
+		}
+		if !hasASCIIFoldPrefix(text[afterHostSep:], "users") {
+			i = hostEnd
+			continue
+		}
+		afterUsers := afterHostSep + len("users")
+		userStart := afterUsers
+		for userStart < len(text) && (text[userStart] == '\\' || text[userStart] == '/') {
+			userStart++
+		}
+		if userStart == afterUsers {
+			i = afterUsers
+			continue
+		}
+		userEnd := userStart
+		for userEnd < len(text) && isUsernameByte(text[userEnd]) {
+			userEnd++
+		}
+		if userEnd == userStart {
+			i = userStart
+			continue
+		}
+		end := scanWindowsPathTail(text, userEnd)
+		spans = appendOverlappingSpan(spans, uncStart, end)
+		i = end
+	}
+	return spans
+}
+
+func appendOverlappingSpan(spans [][2]int, start, end int) [][2]int {
+	if n := len(spans); n > 0 && start < spans[n-1][1] {
+		if end > spans[n-1][1] {
+			spans[n-1][1] = end
+		}
+		return spans
+	}
+	return append(spans, [2]int{start, end})
+}
+
+func mergeSortedSpans(a, b [][2]int) [][2]int {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	merged := make([][2]int, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i][0] <= b[j][0] {
+			merged = appendOverlappingSpan(merged, a[i][0], a[i][1])
+			i++
+		} else {
+			merged = appendOverlappingSpan(merged, b[j][0], b[j][1])
+			j++
+		}
+	}
+	for ; i < len(a); i++ {
+		merged = appendOverlappingSpan(merged, a[i][0], a[i][1])
+	}
+	for ; j < len(b); j++ {
+		merged = appendOverlappingSpan(merged, b[j][0], b[j][1])
+	}
+	return merged
 }
 
 func findUnixHostPathSpans(text string) [][2]int {
@@ -189,7 +299,7 @@ func findUnixHostPathSpans(text string) [][2]int {
 				i = end
 				continue
 			}
-			spans = append(spans, [2]int{start, end})
+			spans = appendOverlappingSpan(spans, start, end)
 			i = end
 			continue
 		}
@@ -208,15 +318,19 @@ func findUnixHostPathSpans(text string) [][2]int {
 
 		if start > 0 {
 			prev := text[start-1]
-			// Skip non-file URL authorities like custom://users/alice where
-			// "users"/"home" is the host rather than a rooted filesystem path.
-			if prev == ':' && strings.HasPrefix(match, "//") && !strings.HasPrefix(match, "///") {
+			// Skip only allowlisted remote network schemes whose authority is
+			// "users" or "home" (e.g. https://users/alice, ssh://users/alice,
+			// ftp://users/alice), never scheme-less ://, :://, @://, C://home/...,
+			// or unknown x://home/....
+			if prev == ':' && strings.HasPrefix(match, "//") && !strings.HasPrefix(match, "///") && hasKnownNetworkSchemeBeforeColon(text, start-1) {
 				i = end
 				continue
 			}
 			// Defer Windows drive paths like c:/users/... and file:///C:/users/...
-			// to host_path_windows so ScanPack does not emit a duplicate finding.
-			if prev == ':' && hasUsersPathPrefix(match) && isWindowsDriveMatchPrefix(text, start, match) {
+			// to host_path_windows when findWindowsDrivePathSpans actually owns
+			// driveStart (i.e. driveStart is not inside netSpans, as in
+			// https://example.com/a:/Users/alice/...).
+			if prev == ':' && hasUsersPathPrefix(match) && isWindowsDriveMatchPrefix(text, start, match) && !offsetInAdjacentNetSpan(start-2, netSpans, netIdx) {
 				i = end
 				continue
 			}
@@ -227,10 +341,26 @@ func findUnixHostPathSpans(text string) [][2]int {
 			}
 		}
 
-		spans = append(spans, [2]int{start, end})
+		spans = appendOverlappingSpan(spans, start, end)
 		i = end
 	}
 	return spans
+}
+
+func offsetInAdjacentNetSpan(offset int, netSpans [][2]int, netIdx int) bool {
+	if netIdx > 0 {
+		prev := netSpans[netIdx-1]
+		if offset >= prev[0] && offset < prev[1] {
+			return true
+		}
+	}
+	if netIdx < len(netSpans) {
+		cur := netSpans[netIdx]
+		if offset >= cur[0] && offset < cur[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // unixTokenCursor tracks the start and URI-scheme state of the current
@@ -327,9 +457,7 @@ func findNetworkURLSpans(text string) [][2]int {
 		if slashPos > 0 && text[slashPos-1] == ':' {
 			if schemeStart, ok := matchNetworkURLSchemeBefore(text, slashPos-1); ok {
 				if end, ok := scanNetworkURLAuthorityAndPath(text, slashPos+2, false); ok {
-					if len(spans) == 0 || schemeStart >= spans[len(spans)-1][1] {
-						spans = append(spans, [2]int{schemeStart, end})
-					}
+					spans = appendOverlappingSpan(spans, schemeStart, end)
 					pos = end
 					continue
 				}
@@ -350,9 +478,7 @@ func findNetworkURLSpans(text string) [][2]int {
 		}
 		if isProtocolRelativeBoundary(text, slashPos) {
 			if end, ok := scanNetworkURLAuthorityAndPath(text, slashPos+2, true); ok {
-				if len(spans) == 0 || slashPos >= spans[len(spans)-1][1] {
-					spans = append(spans, [2]int{slashPos, end})
-				}
+				spans = appendOverlappingSpan(spans, slashPos, end)
 				pos = end
 				continue
 			}
@@ -440,9 +566,12 @@ func scanNetworkURLAuthorityAndPath(text string, i int, requireRemoteHost bool) 
 	if requireRemoteHost && (i >= len(text) || text[i] != '/') {
 		return 0, false
 	}
+	// Align URL path bytes strictly with unixTokenCursor path-token bytes
+	// ([A-Za-z0-9._/-]) so punctuation glue like /a=/Users/..., /a@/Users/...,
+	// or /a:/Users/... terminates URL exemption cleanly.
 	if i < len(text) && text[i] == '/' {
 		i++
-		for i < len(text) && text[i] != '\\' && !isPathEndDelimiter(text[i]) {
+		for i < len(text) && isUnixPathTokenByte(text[i]) {
 			i++
 		}
 	}

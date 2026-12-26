@@ -71,20 +71,55 @@ func (r piiRule) matchSpans(text string) [][2]int {
 	return spans
 }
 
-func replaceSpans(text string, spans [][2]int, replacement string) string {
+func coalesceSpans(spans [][2]int) [][2]int {
+	if len(spans) <= 1 {
+		return spans
+	}
+	sortedAndDisjoint := true
+	for i := 1; i < len(spans); i++ {
+		if spans[i][0] < spans[i-1][1] || spans[i][0] < spans[i-1][0] {
+			sortedAndDisjoint = false
+			break
+		}
+	}
+	if sortedAndDisjoint {
+		return spans
+	}
+	ordered := slices.Clone(spans)
+	slices.SortFunc(ordered, func(a, b [2]int) int {
+		if a[0] != b[0] {
+			return a[0] - b[0]
+		}
+		return a[1] - b[1]
+	})
+	merged := make([][2]int, 0, len(ordered))
+	for _, sp := range ordered {
+		if n := len(merged); n > 0 && sp[0] < merged[n-1][1] {
+			if sp[1] > merged[n-1][1] {
+				merged[n-1][1] = sp[1]
+			}
+			continue
+		}
+		merged = append(merged, sp)
+	}
+	return merged
+}
+
+func replaceSpans(text string, spans [][2]int, replacement string) (string, int) {
+	merged := coalesceSpans(spans)
+	if len(merged) == 0 {
+		return text, 0
+	}
 	var sb strings.Builder
 	sb.Grow(len(text))
 	cursor := 0
-	for _, sp := range spans {
-		if sp[0] < cursor {
-			continue
-		}
+	for _, sp := range merged {
 		sb.WriteString(text[cursor:sp[0]])
 		sb.WriteString(replacement)
 		cursor = sp[1]
 	}
 	sb.WriteString(text[cursor:])
-	return sb.String()
+	return sb.String(), len(merged)
 }
 
 // RedactionEntry summarizes sanitized spans in one declarative field without
@@ -189,15 +224,28 @@ func redactFieldString(fieldPath, value string) (string, RedactionEntry) {
 	}
 
 	// Stage 2: LingerPack-specific host paths, emails, private hosts/IPs, and
-	// internal daemon/gateway context tokens.
-	for _, rule := range lingerPackPIIRules {
-		spans := rule.matchSpans(cur)
-		if len(spans) == 0 {
-			continue
+	// internal daemon/gateway context tokens. Iterate up to a bounded fixed
+	// point so redacting a private host/IP inside a URL exposes and redacts any
+	// trailing /users/... or /home/... path cleanly on the next pass.
+	const maxRedactionPasses = 3
+	for range maxRedactionPasses {
+		passRedactions := 0
+		for _, rule := range lingerPackPIIRules {
+			spans := rule.matchSpans(cur)
+			if len(spans) == 0 {
+				continue
+			}
+			var count int
+			cur, count = replaceSpans(cur, spans, rule.replacement)
+			if count > 0 {
+				ruleSet[rule.name] = struct{}{}
+				totalCount += count
+				passRedactions += count
+			}
 		}
-		cur = replaceSpans(cur, spans, rule.replacement)
-		ruleSet[rule.name] = struct{}{}
-		totalCount += len(spans)
+		if passRedactions == 0 {
+			break
+		}
 	}
 
 	rules := make([]string, 0, len(ruleSet))
