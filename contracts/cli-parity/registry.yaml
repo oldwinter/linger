@@ -3572,6 +3572,17 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Personal Wiki UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate
+    operation_id: regenerateMeetingSummary
+    domain: personal-wiki
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - regenerate
+    server_action: regenerate_meeting_summary
+    notes: Queues regeneration of an unavailable personal meeting summary; mapped to teamhub meetings regenerate.
   - method: GET
     path: /v0/tenants/{tenantId}/me/pocket-notes
     operation_id: listPocketNotes

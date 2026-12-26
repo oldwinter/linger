@@ -171,6 +171,77 @@ func TestAncestorComputerToolsSymlinkRefusedForScanAndCleanup(t *testing.T) {
 	}
 }
 
+func TestRuntimeHomeSummaryExcludesOnlyTruncatedHome(t *testing.T) {
+	stateDir := t.TempDir()
+	root := filepath.Join(stateDir, "runtime-homes", "codex")
+	for _, tag := range []string{"a", "b"} {
+		home := filepath.Join(root, strings.Repeat(tag, 64))
+		writeBytes(t, filepath.Join(home, "state_1.sqlite"), 64)
+		writeBytes(t, filepath.Join(home, "thread_history_1.sqlite"), 64)
+	}
+	// One provider, two homes and three files, regardless of traversal order.
+	svc := NewService(Dependencies{StateDirectory: stateDir, MaxScanEntries: 6})
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Truncated || summary.TotalBytes != 192 || summary.ReclaimableBytes != 128 {
+		t.Errorf("mixed scan: truncated=%t bytes=%d reclaimable=%d", summary.Truncated, summary.TotalBytes, summary.ReclaimableBytes)
+	}
+}
+
+func TestRuntimeHomeUnreadableSessionIsSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory permission enforcement required")
+	}
+	stateDir := t.TempDir()
+	home := filepath.Join(stateDir, "runtime-homes", "codex", strings.Repeat("a", 64))
+	session := filepath.Join(home, "sessions", "2026")
+	writeBytes(t, filepath.Join(home, "state_1.sqlite"), 128)
+	writeBytes(t, filepath.Join(session, "rollout.jsonl"), 64)
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		BeforeRemoveRuntimeHome: func(_, _ string) error {
+			t.Error("unreadable session reached removal")
+			return os.ErrPermission
+		},
+	})
+	if err := os.Chmod(session, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(session, 0o700) })
+
+	ctx := context.Background()
+	summary, err := svc.Summary(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Incomplete || summary.TotalBytes != 128 || summary.ReclaimableBytes != 0 {
+		t.Errorf("incomplete scan: incomplete=%t bytes=%d reclaimable=%d", summary.Incomplete, summary.TotalBytes, summary.ReclaimableBytes)
+	}
+	if len(summary.Contexts) != 1 || summary.Contexts[0].ReclaimableBytes != 0 || summary.Contexts[0].Active {
+		t.Errorf("unreadable home should be neither reclaimable nor active: %+v", summary.Contexts)
+	}
+	result, err := svc.Cleanup(ctx, CleanupRequest{Categories: []CleanupCategory{CategoryRuntimeHomesIdle}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.CleanedItems != 0 || result.FreedBytes != 0 || result.SkippedItems != 1 || result.SkippedActiveItems != 0 ||
+		len(result.Results) != 1 || result.Results[0].Status != CleanupStatusSkipped {
+		t.Errorf("expected one non-active skip: %+v", result.Results)
+	}
+	if err := os.Chmod(session, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := svc.Summary(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry.Incomplete || retry.ReclaimableBytes != 192 {
+		t.Errorf("readable again: incomplete=%t reclaimable=%d", retry.Incomplete, retry.ReclaimableBytes)
+	}
+}
+
 func TestCleanupProtectsActiveRuntimeLockAndExcludesWorktrees(t *testing.T) {
 	stateDir := t.TempDir()
 

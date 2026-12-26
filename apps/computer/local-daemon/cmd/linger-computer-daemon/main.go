@@ -1393,11 +1393,21 @@ func run(args []string) (resultErr error) {
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts)
 	if desktopBridgeServer != nil {
+		desktopBridgeServer.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		if err := desktopBridgeServer.Start(ctx, desktopStatusSrc, controller.ShutdownWithReason); err != nil {
 			return err
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
+		desktop.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, desktopStatusSrc, desktopStatusInterval)
 	}
@@ -1410,6 +1420,13 @@ func run(args []string) (resultErr error) {
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()
+	if controller.stopManagedServices.Load() && controller.services != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := controller.services.StopAll(stopCtx); err != nil {
+			slog.Warn("managed_services.shutdown_stop_failed", "error", err)
+		}
+		stopCancel()
+	}
 	if controller.stopLocalModels.Load() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), localmodels.DefaultStopAllTimeout)
 		stopOpts := localmodels.StopOptions{
@@ -1493,6 +1510,7 @@ type controlController struct {
 	localModelsStateDir string
 	kitUpdater          *localmodels.KitUpdater
 	stopLocalModels     atomic.Bool
+	stopManagedServices atomic.Bool
 }
 
 func (c *controlController) Status(ctx context.Context) (map[string]any, error) {
@@ -1666,6 +1684,9 @@ func (c *controlController) ShutdownWithReason(reason string) {
 func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
 	if opts.StopLocalModels {
 		c.stopLocalModels.Store(true)
+	}
+	if opts.StopManagedServices {
+		c.stopManagedServices.Store(true)
 	}
 	c.Shutdown()
 }

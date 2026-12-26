@@ -1,3 +1,4 @@
+import { sleep } from "@linger/service-kit";
 import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import {
   formatChannelPairedGreeting,
@@ -9,6 +10,7 @@ import {
   isNodeAirgapBlockingOutbound,
   onNodeAirgapChange,
 } from "../../../airgap-runtime.js";
+import { computeJitteredBackoffMs } from "../../channel-resilience-lingerx.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
@@ -57,6 +59,8 @@ export interface MatrixAdapterOptions {
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
   readonly lookupImpl?: SelfHostedLookup;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly randomImpl?: () => number;
   readonly nowMs?: () => number;
 }
 
@@ -76,6 +80,8 @@ export class MatrixAdapter implements ChannelAdapter {
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch | undefined;
   readonly #lookupImpl: SelfHostedLookup | undefined;
+  readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #randomImpl: () => number;
   readonly #nowMs: () => number;
   #botUserId = "";
   #remoteUserId: string | undefined;
@@ -99,6 +105,8 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl;
     this.#lookupImpl = options.lookupImpl;
+    this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#randomImpl = options.randomImpl ?? Math.random;
     this.#nowMs = options.nowMs ?? (() => Date.now());
     this.#remoteUserId =
       typeof options.remoteUserId === "string" && options.remoteUserId.trim()
@@ -150,132 +158,249 @@ export class MatrixAdapter implements ChannelAdapter {
     if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) abort();
     else ctx.signal.addEventListener("abort", abort, { once: true });
     this.#runSignal = controller.signal;
+    let consecutiveFailures = 0;
+    let markedConnected = false;
     try {
-      const me = await matrixWhoAmI({
-        homeserverUrl: this.#homeserverUrl,
-        accessToken: this.#accessToken,
-        allowPrivateNetwork: this.#allowPrivateNetwork,
-        abortSignal: controller.signal,
-        fetchImpl: this.#fetchImpl,
-        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-      });
-      this.#botUserId = me.user_id;
-      if (!this.#syncSince) {
-        const first = await matrixSync({
-          homeserverUrl: this.#homeserverUrl,
-          accessToken: this.#accessToken,
-          allowPrivateNetwork: this.#allowPrivateNetwork,
-          timeoutMs: 0,
-          filter: { room: { timeline: { limit: 0 } } },
-          abortSignal: controller.signal,
-          fetchImpl: this.#fetchImpl,
-          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-        });
-        this.#updateAccountData(first);
-        const processed = await this.#processSync(
-          first,
-          ctx,
-          controller.signal,
-        );
-        if (processed) this.#syncSince = first.next_batch;
-        if (this.#syncSince)
-          await ctx.onStatus({
-            runtimeStatus: "connected",
-            errorCode: null,
-            cooldownUntil: null,
-            adapterStatePatch: { sync_since: this.#syncSince },
-          });
-      }
-      await ctx.onStatus({
-        runtimeStatus: "connected",
-        errorCode: null,
-        cooldownUntil: null,
-      });
       while (
         !controller.signal.aborted &&
         !ctx.signal.aborted &&
         !isNodeAirgapBlockingOutbound()
       ) {
-        const response = await matrixSync({
-          homeserverUrl: this.#homeserverUrl,
-          accessToken: this.#accessToken,
-          allowPrivateNetwork: this.#allowPrivateNetwork,
-          ...(this.#syncSince ? { since: this.#syncSince } : {}),
-          timeoutMs: 30_000,
-          abortSignal: controller.signal,
-          fetchImpl: this.#fetchImpl,
-          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-        });
-        const processed = await this.#processSync(
-          response,
-          ctx,
-          controller.signal,
-        );
-        if (processed && response.next_batch) {
-          this.#syncSince = response.next_batch;
-          await ctx.onStatus({
-            runtimeStatus: "connected",
-            errorCode: null,
-            cooldownUntil: null,
-            adapterStatePatch: { sync_since: this.#syncSince },
+        try {
+          if (!this.#botUserId) {
+            const me = await matrixWhoAmI({
+              homeserverUrl: this.#homeserverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              abortSignal: controller.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            this.#botUserId = me.user_id;
+          }
+          if (!this.#syncSince) {
+            const first = await matrixSync({
+              homeserverUrl: this.#homeserverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              timeoutMs: 0,
+              filter: { room: { timeline: { limit: 0 } } },
+              abortSignal: controller.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            this.#updateAccountData(first);
+            const processed = await this.#processSync(
+              first,
+              ctx,
+              controller.signal,
+            );
+            if (processed) {
+              consecutiveFailures = 0;
+              this.#syncSince = first.next_batch;
+              if (this.#syncSince) {
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                  adapterStatePatch: { sync_since: this.#syncSince },
+                });
+                markedConnected = true;
+              }
+            } else {
+              if (
+                controller.signal.aborted ||
+                ctx.signal.aborted ||
+                isNodeAirgapBlockingOutbound()
+              ) {
+                return;
+              }
+              consecutiveFailures += 1;
+              const backoffMs = computeJitteredBackoffMs({
+                attempt: consecutiveFailures,
+                baseMs: 1_000,
+                maxMs: 30_000,
+                random: this.#randomImpl,
+              });
+              this.#logger.log(
+                "warn",
+                "channels.matrix_inbound_retry_backoff",
+                {
+                  binding_id: this.#bindingId,
+                  failures: consecutiveFailures,
+                  backoff_ms: backoffMs,
+                },
+              );
+              await this.#sleepImpl(backoffMs, controller.signal).catch(
+                () => undefined,
+              );
+              continue;
+            }
+          }
+          if (!markedConnected) {
+            await ctx.onStatus({
+              runtimeStatus: "connected",
+              errorCode: null,
+              cooldownUntil: null,
+            });
+            markedConnected = true;
+          }
+          while (
+            !controller.signal.aborted &&
+            !ctx.signal.aborted &&
+            !isNodeAirgapBlockingOutbound()
+          ) {
+            const response = await matrixSync({
+              homeserverUrl: this.#homeserverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              ...(this.#syncSince ? { since: this.#syncSince } : {}),
+              timeoutMs: 30_000,
+              abortSignal: controller.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            const processed = await this.#processSync(
+              response,
+              ctx,
+              controller.signal,
+            );
+            if (processed) {
+              consecutiveFailures = 0;
+              if (response.next_batch) {
+                this.#syncSince = response.next_batch;
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                  adapterStatePatch: { sync_since: this.#syncSince },
+                });
+                markedConnected = true;
+              } else if (!markedConnected) {
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                });
+                markedConnected = true;
+              }
+            } else {
+              if (
+                controller.signal.aborted ||
+                ctx.signal.aborted ||
+                isNodeAirgapBlockingOutbound()
+              ) {
+                break;
+              }
+              consecutiveFailures += 1;
+              const backoffMs = computeJitteredBackoffMs({
+                attempt: consecutiveFailures,
+                baseMs: 1_000,
+                maxMs: 30_000,
+                random: this.#randomImpl,
+              });
+              this.#logger.log(
+                "warn",
+                "channels.matrix_inbound_retry_backoff",
+                {
+                  binding_id: this.#bindingId,
+                  failures: consecutiveFailures,
+                  backoff_ms: backoffMs,
+                },
+              );
+              await this.#sleepImpl(backoffMs, controller.signal).catch(
+                () => undefined,
+              );
+            }
+          }
+        } catch (error) {
+          if (
+            controller.signal.aborted ||
+            ctx.signal.aborted ||
+            isNodeAirgapBlockingOutbound() ||
+            error instanceof AirgapBlockedError
+          )
+            return;
+          if (error instanceof SelfHostedUrlError) {
+            this.#clearRuntimeState();
+            await ctx.onStatus({
+              runtimeStatus: "error",
+              errorCode: error.errorCode,
+              cooldownUntil: null,
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          if (error instanceof MatrixPermanentError) {
+            this.#clearRuntimeState();
+            await ctx.onStatus({
+              runtimeStatus:
+                error.errorCode === "MATRIX_AUTH_EXPIRED"
+                  ? "auth_expired"
+                  : "error",
+              errorCode: error.errorCode,
+              cooldownUntil: null,
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          const isAuthError =
+            error instanceof MatrixApiError &&
+            (error.httpStatus === 401 || error.httpStatus === 403);
+          if (isAuthError) {
+            await ctx.onStatus({
+              runtimeStatus: "auth_expired",
+              errorCode: "MATRIX_AUTH_EXPIRED",
+              cooldownUntil: null,
+            });
+            this.#logger.log("warn", "channels.matrix_sync_failed", {
+              binding_id: this.#bindingId,
+              error_code: "MATRIX_AUTH_EXPIRED",
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          consecutiveFailures += 1;
+          markedConnected = false;
+          const backoffMs = computeJitteredBackoffMs({
+            attempt: consecutiveFailures,
+            baseMs: 2_000,
+            maxMs: 60_000,
+            random: this.#randomImpl,
           });
+          await ctx.onStatus({
+            runtimeStatus: "error",
+            errorCode: "MATRIX_NETWORK_ERROR",
+            cooldownUntil: null,
+          });
+          this.#logger.log("warn", "channels.matrix_sync_failed", {
+            binding_id: this.#bindingId,
+            error_code: "MATRIX_NETWORK_ERROR",
+            failures: consecutiveFailures,
+            backoff_ms: backoffMs,
+          });
+          await this.#sleepImpl(backoffMs, controller.signal).catch(
+            () => undefined,
+          );
         }
       }
-    } catch (error) {
-      if (
-        controller.signal.aborted ||
-        ctx.signal.aborted ||
-        isNodeAirgapBlockingOutbound() ||
-        error instanceof AirgapBlockedError
-      )
-        return;
-      if (error instanceof SelfHostedUrlError) {
-        this.#clearRuntimeState();
-        await ctx.onStatus({
-          runtimeStatus: "error",
-          errorCode: error.errorCode,
-          cooldownUntil: null,
-        });
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) return resolve();
-          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return;
-      }
-      if (error instanceof MatrixPermanentError) {
-        this.#clearRuntimeState();
-        await ctx.onStatus({
-          runtimeStatus: "error",
-          errorCode: error.errorCode,
-          cooldownUntil: null,
-        });
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) return resolve();
-          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return;
-      }
-      const status =
-        error instanceof MatrixApiError &&
-        (error.httpStatus === 401 || error.httpStatus === 403)
-          ? "auth_expired"
-          : "error";
-      await ctx.onStatus({
-        runtimeStatus: status,
-        errorCode:
-          status === "auth_expired"
-            ? "MATRIX_AUTH_EXPIRED"
-            : "MATRIX_NETWORK_ERROR",
-        cooldownUntil: null,
-      });
-      this.#logger.log("warn", "channels.matrix_sync_failed", {
-        binding_id: this.#bindingId,
-        error_code:
-          status === "auth_expired"
-            ? "MATRIX_AUTH_EXPIRED"
-            : "MATRIX_NETWORK_ERROR",
-      });
     } finally {
+      ctx.signal.removeEventListener("abort", abort);
       this.#offAirgap?.();
       this.#offAirgap = undefined;
       this.#runSignal = undefined;
@@ -296,11 +421,18 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#retryAttempts.clear();
   }
 
+  #markEventCompleted(externalId: string): void {
+    this.#completed.add(externalId);
+    while (this.#completed.size > 2_000) {
+      this.#completed.delete(this.#completed.values().next().value!);
+    }
+  }
+
   #transientEventResult(externalId: string, markCompleted = true): boolean {
     const attempts = (this.#retryAttempts.get(externalId) ?? 0) + 1;
     if (attempts >= 3) {
       this.#retryAttempts.delete(externalId);
-      if (markCompleted) this.#completed.add(externalId);
+      if (markCompleted) this.#markEventCompleted(externalId);
       return true;
     }
     this.#retryAttempts.set(externalId, attempts);
@@ -369,7 +501,6 @@ export class MatrixAdapter implements ChannelAdapter {
     if (this.#remoteUserId && event.sender !== this.#remoteUserId) return true;
     this.#inFlight.add(externalId);
     try {
-      let transientFailure = false;
       const content = event.content ?? {};
       const body = typeof content.body === "string" ? content.body : "";
       const code = extractMatrixPairingCode(body);
@@ -452,7 +583,6 @@ export class MatrixAdapter implements ChannelAdapter {
             !(error instanceof SelfHostedUrlError) &&
             (!(error instanceof MatrixApiError) || error.retryable)
           ) {
-            transientFailure = true;
             if (!this.#transientEventResult(externalId, false)) return false;
           }
           // The bounded retry budget is exhausted. Deliver the text with its
@@ -473,17 +603,23 @@ export class MatrixAdapter implements ChannelAdapter {
       };
       const accepted = await ctx.onInbound(message);
       if (!accepted) {
-        this.#transientEventResult(externalId, false);
+        if (this.#transientEventResult(externalId, true)) {
+          this.#logger.log("warn", "channels.matrix_inbound_dropped", {
+            binding_id: this.#bindingId,
+            reason: "inbound_rejected",
+          });
+          return true;
+        }
         return false;
       }
-      if (transientFailure) return false;
       this.#roomId = item.roomId;
       this.#retryAttempts.delete(externalId);
-      this.#completed.add(externalId);
-      while (this.#completed.size > 2_000)
-        this.#completed.delete(this.#completed.values().next().value!);
+      this.#markEventCompleted(externalId);
       return true;
     } catch (error) {
+      // Thrown onInbound errors represent transient TeamHub/upload failures
+      // where the adapter MUST hold its sync cursor and retry with backoff
+      // rather than silently dropping the event after a fixed attempt cap.
       this.#logger.log("warn", "channels.matrix_inbound_failed", {
         binding_id: this.#bindingId,
         error_code:
@@ -491,7 +627,6 @@ export class MatrixAdapter implements ChannelAdapter {
             ? `HTTP_${String(error.httpStatus)}`
             : "MATRIX_INBOUND_ERROR",
       });
-      this.#transientEventResult(externalId, false);
       return false;
     } finally {
       this.#inFlight.delete(externalId);
@@ -639,19 +774,39 @@ export class MatrixAdapter implements ChannelAdapter {
         confirmedNotSent: true,
         errorCode: error.errorCode,
       };
-    if (error instanceof MatrixApiError)
+    if (error instanceof MatrixApiError) {
+      const permanentRejection =
+        !error.retryable &&
+        !error.ambiguousDelivery &&
+        !error.intentCasConflict &&
+        error.confirmedNotSent &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.httpStatus !== 401 &&
+        error.httpStatus !== 403 &&
+        error.httpStatus !== 408 &&
+        error.httpStatus !== 409 &&
+        error.httpStatus !== 429;
+      const rateLimited =
+        !error.ambiguousDelivery &&
+        !error.intentCasConflict &&
+        error.httpStatus === 429;
       return {
         ok: false,
         retryable: error.retryable,
         confirmedNotSent: error.confirmedNotSent,
         ambiguousDelivery: error.ambiguousDelivery,
+        ...(permanentRejection ? { permanentRejection: true } : {}),
         ...(error.intentCasConflict ? { intentCasConflict: true } : {}),
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
           : error.intentCasConflict
             ? "CHANNEL_INTENT_CAS_CONFLICT"
-            : `MATRIX_HTTP_${String(error.httpStatus)}`,
+            : rateLimited
+              ? "MATRIX_RATE_LIMITED"
+              : `MATRIX_HTTP_${String(error.httpStatus)}`,
       };
+    }
     if (error instanceof MatrixPermanentError)
       return {
         ok: false,

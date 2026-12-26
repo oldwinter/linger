@@ -180,6 +180,38 @@ func TestLocalModelsStaticMetricsCommandEnforcesConfirmedKeyBounds(t *testing.T)
 	}
 }
 
+func TestLocalModelsStaticMetricsCommandCapsConfirmedKeysAcrossModels(t *testing.T) {
+	keys := make([]string, 501)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%d:10", i+1)
+	}
+	for _, tc := range []struct{ sent, want int }{{499, 499}, {500, 500}, {501, 500}} {
+		lib := &fakeStaticMetricsLibrary{}
+		daemon := &Daemon{
+			computerID:  "comp-1",
+			owners:      []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+			localModels: lib,
+		}
+		// Keep each model within its own 200-key limit.
+		byModel := map[string][]string{
+			"model-0": keys[:200],
+			"model-1": keys[200:400],
+			"model-2": keys[400:tc.sent],
+		}
+		cmd := staticMetricsCommandFor(t, "comp-1", "tenant-1", "owner-1", byModel, time.Now().Add(time.Minute))
+		if err := daemon.handleLocalModelsStaticMetricsCommand(t.Context(), &downloadSourceStream{}, cmd); err != nil {
+			t.Fatal(err)
+		}
+		total := 0
+		for _, list := range lib.confirmedKeysByModel {
+			total += len(list)
+		}
+		if total != tc.want {
+			t.Fatalf("sent %d confirmed keys, forwarded %d, want %d", tc.sent, total, tc.want)
+		}
+	}
+}
+
 func TestLocalModelsStaticMetricsCommandRejectsUnauthorizedAndExpired(t *testing.T) {
 	daemon := &Daemon{
 		computerID: "comp-1",

@@ -132,7 +132,7 @@ export function LibraryGalleryView({
         const nextItem = items[currentIdx + 1] ?? items[currentIdx - 1] ?? null;
         setLightboxVersionId(nextItem?.document_version_id ?? null);
       }
-      hideMutation.mutate(item, {
+      hideMutation.mutate(item.document_version_id, {
         onError: () => {
           showToast({ message: t(m.removeFailedToast), tone: "danger" });
         },
@@ -248,11 +248,11 @@ export function LibraryGalleryView({
     [accountId, client, navigate, t, tenantId],
   );
 
+  const { fetchNextPage, hasNextPage, isFetching } = query;
   const handleLoadMore = useCallback(() => {
-    if (query.hasNextPage && !query.isFetchingNextPage) {
-      void query.fetchNextPage();
-    }
-  }, [query]);
+    if (hasNextPage && !isFetching)
+      void fetchNextPage({ cancelRefetch: false });
+  }, [fetchNextPage, hasNextPage, isFetching]);
 
   const handleConfirmClear = useCallback(() => {
     clearMutation.mutate(
@@ -392,7 +392,7 @@ export function LibraryGalleryView({
           <Spinner size={16} />
           <span>{t(m.loadingGallery)}</span>
         </div>
-      ) : query.isError && items.length === 0 ? (
+      ) : query.isError && items.length === 0 && !query.isFetchNextPageError ? (
         <div
           className="flex min-h-56 flex-col items-center justify-center gap-3 rounded-2xl border border-border bg-card px-6 py-10 text-center"
           data-testid="gallery-error-state"
@@ -411,7 +411,7 @@ export function LibraryGalleryView({
             <span>{t(m.retry)}</span>
           </Button>
         </div>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && !query.hasNextPage ? (
         <div
           className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center"
           data-testid="gallery-empty-state"
@@ -480,6 +480,7 @@ export function LibraryGalleryView({
       {lightboxIndex >= 0 ? (
         <GalleryLightbox
           activeIndex={lightboxIndex}
+          isFetchNextPageError={query.isFetchNextPageError}
           canAnnotate={Boolean(accountId)}
           hasMore={Boolean(query.hasNextPage)}
           items={items}

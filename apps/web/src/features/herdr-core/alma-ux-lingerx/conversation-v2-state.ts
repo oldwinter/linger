@@ -372,11 +372,7 @@ export function useConversationV2Stream({
   );
 
   const applyInitialPage = useCallback(
-    (
-      page: HerdrCoreConversationPageResponse,
-      epoch: number,
-      bumpGeneration: boolean,
-    ): boolean => {
+    (page: HerdrCoreConversationPageResponse, epoch: number): boolean => {
       if (requestEpochRef.current !== epoch) return false;
       if (!page.supported) {
         retainedItemsRef.current = [];
@@ -399,7 +395,7 @@ export function useConversationV2Stream({
 
       if (incomingItems.length > 0) {
         commitNonEmptyItems(incomingItems);
-      } else if (!bumpGeneration && retainedItemsRef.current.length > 0) {
+      } else if (retainedItemsRef.current.length > 0) {
         displayedItems = retainedItemsRef.current;
         retainingGrace = true;
         if (emptyGraceTimerRef.current === null) {
@@ -434,9 +430,7 @@ export function useConversationV2Stream({
           streamStatus: prev.streamStatus,
           agent: page.agent,
           sessionId: page.session_id,
-          sessionGeneration: bumpGeneration
-            ? prev.sessionGeneration + 1
-            : prev.sessionGeneration,
+          sessionGeneration: prev.sessionGeneration,
           start: page.start,
           end: page.end,
           hasMore: page.has_more,
@@ -569,7 +563,6 @@ export function useConversationV2Stream({
 
     const reloadAfterSessionChange = async () => {
       if (requestEpochRef.current !== epoch || !client.getConversation) return;
-      const abortedEarlier = earlierAbortRef.current !== null;
       activeAbortRef.current?.abort();
       earlierAbortRef.current?.abort();
       earlierAbortRef.current = null;
@@ -582,11 +575,15 @@ export function useConversationV2Stream({
       itemsRef.current = [];
       startRef.current = 0;
       endRef.current = 0;
-      if (abortedEarlier) {
-        setState((prev) =>
-          prev.isLoadingEarlier ? { ...prev, isLoadingEarlier: false } : prev,
-        );
-      }
+      sessionIdRef.current = undefined;
+      // The new page can be slow or fail. Drop the previous session immediately,
+      // including queued messages, child tools, optimistic bubbles and cursors.
+      setState((prev) => ({
+        ...EMPTY_STATE,
+        mode: "active",
+        streamStatus: autoRefreshRef.current ? "connecting" : "idle",
+        sessionGeneration: prev.sessionGeneration + 1,
+      }));
 
       const controller = new AbortController();
       activeAbortRef.current = controller;
@@ -598,7 +595,7 @@ export function useConversationV2Stream({
         if (requestEpochRef.current !== epoch || controller.signal.aborted) {
           return;
         }
-        const active = applyInitialPage(page, epoch, true);
+        const active = applyInitialPage(page, epoch);
         if (active && autoRefreshRef.current) {
           retryAttempt = 0;
           void openStream();
@@ -636,11 +633,9 @@ export function useConversationV2Stream({
 
       try {
         const page = await client.getConversation(
-          {
-            address,
-            since: lastEnd,
-            limit: 200,
-          },
+          lastEnd === 0 && !prevSessionId
+            ? { address, limit: CONVERSATION_V2_PAGE_LIMIT }
+            : { address, since: lastEnd, limit: 200 },
           controller.signal,
         );
         if (requestEpochRef.current !== epoch || controller.signal.aborted) {
@@ -651,6 +646,12 @@ export function useConversationV2Stream({
           itemsRef.current = [];
           clearEmptyGraceTimer();
           setState({ ...EMPTY_STATE, mode: "unsupported" });
+          return;
+        }
+
+        if (lastEnd === 0 && !prevSessionId) {
+          if (applyInitialPage(page, epoch) && autoRefreshRef.current)
+            void openStream();
           return;
         }
 
@@ -762,6 +763,20 @@ export function useConversationV2Stream({
               ) {
                 return;
               }
+              // The stream's first poll may already refer to a different session
+              // than the HTTP page, before any session_changed event is possible.
+              if (
+                (message.kind === "items" ||
+                  (message.kind === "tick" &&
+                    message.data.supported !== false)) &&
+                sessionIdRef.current &&
+                message.data.session_id &&
+                message.data.session_id !== sessionIdRef.current
+              ) {
+                sessionSwitchTriggered = true;
+                void reloadAfterSessionChange();
+                return;
+              }
               switch (message.kind) {
                 case "items": {
                   const data = message.data;
@@ -836,7 +851,6 @@ export function useConversationV2Stream({
                   break;
                 case "session_changed":
                   sessionSwitchTriggered = true;
-                  sessionIdRef.current = message.data.session_id;
                   controller.abort();
                   void reloadAfterSessionChange();
                   break;
@@ -850,6 +864,8 @@ export function useConversationV2Stream({
                     setState({ ...EMPTY_STATE, mode: "unsupported" });
                     return;
                   }
+                  if (message.data.session_id)
+                    sessionIdRef.current = message.data.session_id;
                   if (
                     typeof message.data.offset === "number" &&
                     message.data.offset > endRef.current
@@ -903,7 +919,7 @@ export function useConversationV2Stream({
         if (requestEpochRef.current !== epoch || controller.signal.aborted) {
           return;
         }
-        const active = applyInitialPage(page, epoch, false);
+        const active = applyInitialPage(page, epoch);
         if (active && autoRefreshRef.current) {
           void openStream();
         }
@@ -1102,7 +1118,7 @@ export function useConversationV2Stream({
         return;
       }
       if (requestedSince === 0) {
-        applyInitialPage(page, epoch, false);
+        applyInitialPage(page, epoch);
         return;
       }
       if (page.end > endRef.current) {
