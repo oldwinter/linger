@@ -60,6 +60,8 @@ export function MeetingMemoPanel({
   const mountedRef = useRef(true);
   const scopeKeyRef = useRef(scopeKey);
   const saveSeqRef = useRef(0);
+  const knownVersionRef = useRef(knownVersion);
+  const knownUpdatedAtRef = useRef(knownUpdatedAt);
   const saveRef = useRef<
     (
       nextDraft: string,
@@ -76,12 +78,20 @@ export function MeetingMemoPanel({
     mountedRef.current = true;
     scopeKeyRef.current = scopeKey;
     saveSeqRef.current += 1;
+    knownVersionRef.current = 0;
+    knownUpdatedAtRef.current = undefined;
     window.clearTimeout(debounceRef.current);
     return () => {
       mountedRef.current = false;
       window.clearTimeout(debounceRef.current);
     };
   }, [scopeKey]);
+
+  // Keep version refs synced after hydration or scope transitions.
+  useEffect(() => {
+    knownVersionRef.current = knownVersion;
+    knownUpdatedAtRef.current = knownUpdatedAt;
+  }, [scopeKey, knownVersion, knownUpdatedAt]);
 
   // Hydrate initial server memo once per meeting scope without overwriting active edits.
   if (memoQuery.data && hydratedKey !== scopeKey) {
@@ -136,6 +146,8 @@ export function MeetingMemoPanel({
           },
         });
         if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
+        knownVersionRef.current = saved.version;
+        knownUpdatedAtRef.current = saved.updated_at;
         setKnownVersion(saved.version);
         setKnownUpdatedAt(saved.updated_at);
         if (saveSeqRef.current === requestSeq) {
@@ -186,8 +198,8 @@ export function MeetingMemoPanel({
     debounceRef.current = window.setTimeout(() => {
       void saveRef.current(
         clamped,
-        knownVersion,
-        knownUpdatedAt,
+        knownVersionRef.current,
+        knownUpdatedAtRef.current,
         requestSeq,
         boundTenantId,
         boundCaptureId,
@@ -203,8 +215,8 @@ export function MeetingMemoPanel({
         const requestSeq = ++saveSeqRef.current;
         void commitSave(
           draft,
-          knownVersion,
-          knownUpdatedAt,
+          knownVersionRef.current,
+          knownUpdatedAtRef.current,
           requestSeq,
           tenantId,
           captureId,
@@ -252,6 +264,8 @@ export function MeetingMemoPanel({
       ) {
         return;
       }
+      knownVersionRef.current = latest.version;
+      knownUpdatedAtRef.current = latest.updated_at;
       setDraft(latest.memo_markdown);
       setKnownVersion(latest.version);
       setKnownUpdatedAt(latest.updated_at);
@@ -276,6 +290,10 @@ export function MeetingMemoPanel({
         serverLatest ??
         (await getMeetingMemo(client, boundTenantId, boundCaptureId));
       if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
+      knownVersionRef.current = latest.version;
+      knownUpdatedAtRef.current = latest.updated_at;
+      setKnownVersion(latest.version);
+      setKnownUpdatedAt(latest.updated_at);
       await commitSave(
         draft,
         latest.version,
@@ -336,8 +354,8 @@ export function MeetingMemoPanel({
               const requestSeq = ++saveSeqRef.current;
               void commitSave(
                 draft,
-                knownVersion,
-                knownUpdatedAt,
+                knownVersionRef.current,
+                knownUpdatedAtRef.current,
                 requestSeq,
                 tenantId,
                 captureId,

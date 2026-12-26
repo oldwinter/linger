@@ -1143,7 +1143,15 @@ describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
 
   it("cancels Meeting A debounce on switch to Meeting B, drops late PUT/edit responses, and preserves dirty state while typing mid-flight", async () => {
     const runtime = createTestTeamHubRuntime();
-    const putByCapture: Array<{ captureId: string; text: string }> = [];
+    const putByCapture: Array<{
+      captureId: string;
+      expectedVersion: number;
+      text: string;
+    }> = [];
+    const serverVersionByCapture = new Map<string, number>([
+      ["cap_A", 1],
+      ["cap_B", 1],
+    ]);
     let resolveInflightPut!: (value: MeetingMemo) => void;
     let deferFirstPut = true;
 
@@ -1151,14 +1159,14 @@ describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
       runtime,
       "GET",
       "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
-      ({ params }) => ({
-        capture_session_id: params.captureSessionId ?? "",
-        memo_markdown:
-          params.captureSessionId === "cap_A"
-            ? "Memo A initial"
-            : "Memo B initial",
-        version: 1,
-      }),
+      ({ params }) => {
+        const cid = params.captureSessionId ?? "";
+        return {
+          capture_session_id: cid,
+          memo_markdown: cid === "cap_A" ? "Memo A initial" : "Memo B initial",
+          version: serverVersionByCapture.get(cid) ?? 1,
+        };
+      },
     );
     onWorkspaceRoute(
       runtime,
@@ -1167,17 +1175,34 @@ describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
       ({ body, params }) => {
         const req = body as { memo_markdown: string; expected_version: number };
         const cid = params.captureSessionId ?? "";
-        putByCapture.push({ captureId: cid, text: req.memo_markdown });
+        putByCapture.push({
+          captureId: cid,
+          expectedVersion: req.expected_version,
+          text: req.memo_markdown,
+        });
         if (deferFirstPut) {
           deferFirstPut = false;
           return new Promise<MeetingMemo>((resolve) => {
-            resolveInflightPut = resolve;
+            resolveInflightPut = (saved) => {
+              serverVersionByCapture.set(cid, saved.version);
+              resolve(saved);
+            };
           });
         }
+        const currentVersion = serverVersionByCapture.get(cid) ?? 1;
+        if (req.expected_version !== currentVersion) {
+          return teamHubErrorResponse(
+            409,
+            "MEETING_MEMO_CONFLICT",
+            "Memo version conflict",
+          );
+        }
+        const nextVersion = currentVersion + 1;
+        serverVersionByCapture.set(cid, nextVersion);
         return {
           capture_session_id: cid,
           memo_markdown: req.memo_markdown,
-          version: req.expected_version + 1,
+          version: nextVersion,
         };
       },
     );
@@ -1200,37 +1225,67 @@ describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
     });
     await waitFor(() => expect(textarea).toHaveValue("Memo A initial"));
 
-    // Start an in-flight save on Meeting A, then keep typing before it resolves -> dirty must stay true.
+    // Start an in-flight save on Meeting A, then keep typing before it resolves ->
+    // dirty must stay true and follow-up debounced autosave must read version 2 (not stale 1).
     fireEvent.change(textarea, { target: { value: "Memo A draft 1" } });
     fireEvent.click(screen.getByRole("button", { name: "Save memo" }));
     await waitFor(() => expect(putByCapture).toHaveLength(1));
-
-    fireEvent.change(textarea, { target: { value: "Memo A draft 2" } });
-    await act(async () => {
-      resolveInflightPut({
-        capture_session_id: "cap_A",
-        memo_markdown: "Memo A draft 1",
-        version: 2,
-      });
+    expect(putByCapture[0]).toEqual({
+      captureId: "cap_A",
+      expectedVersion: 1,
+      text: "Memo A draft 1",
     });
-    expect(screen.getByRole("status")).toHaveTextContent("Unsaved changes");
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(textarea, { target: { value: "Memo A draft 2" } });
+      await act(async () => {
+        resolveInflightPut({
+          capture_session_id: "cap_A",
+          memo_markdown: "Memo A draft 1",
+          version: 2,
+        });
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Unsaved changes");
+
+      // Advance debounce by 1200ms: PUT #2 must send expected_version 2 and settle cleanly to Saved with zero 409 alert.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1200);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await waitFor(() => expect(putByCapture).toHaveLength(2));
+    expect(putByCapture[1]).toEqual({
+      captureId: "cap_A",
+      expectedVersion: 2,
+      text: "Memo A draft 2",
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Saved"),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     // Queue a debounced edit on Meeting A, then immediately switch to Meeting B before 1200ms fires.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    fireEvent.change(textarea, { target: { value: "Memo A debounced" } });
-    rerender(
-      <StrictMode>
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <MeetingMemoPanel captureId="cap_B" tenantId={TENANT_ID} />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>
-      </StrictMode>,
-    );
-    await act(async () => {
-      vi.advanceTimersByTime(1500);
-    });
-    vi.useRealTimers();
+    try {
+      fireEvent.change(textarea, { target: { value: "Memo A debounced" } });
+      rerender(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MeetingMemoPanel captureId="cap_B" tenantId={TENANT_ID} />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Meeting A's debounced timer was cancelled and NEVER wrote to Meeting B.
     expect(putByCapture.filter((call) => call.captureId === "cap_B")).toEqual(
