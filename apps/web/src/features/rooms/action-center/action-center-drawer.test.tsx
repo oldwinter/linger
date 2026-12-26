@@ -604,10 +604,24 @@ describe("ActionCenterDrawer", () => {
       ]),
     );
 
-    // Inline Approve submits decision directly from the drawer.
+    // Inline Approve requires expanding the collapsed shell command and waiting
+    // past the 500ms anti-misclick cooldown before submitting from the drawer.
+    const allowOnceButton = within(decisionCard).getByRole("button", {
+      name: "Allow once",
+    });
+    expect(allowOnceButton).toBeDisabled();
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Allow once" }),
+      within(decisionCard).getByRole("button", {
+        name: "Expand to review full details",
+      }),
     );
+    expect(
+      within(decisionCard).getByText("git push origin feat/test"),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(allowOnceButton).toBeEnabled(), {
+      timeout: 2000,
+    });
+    fireEvent.click(allowOnceButton);
     await waitFor(() =>
       expect(decidedCalls).toEqual([
         { decision: "approve", decisionId: "dec-perm-1" },
