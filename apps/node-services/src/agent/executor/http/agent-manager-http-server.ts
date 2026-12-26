@@ -72,6 +72,10 @@ import {
   type ModelCallErrorKind,
 } from "../../../runtime-model-call.js";
 import {
+  ACTIVITY_GROUP_SUMMARY_PATH,
+  handleActivityGroupSummary,
+} from "../../../activity-group-summary-lingerx.js";
+import {
   EPHEMERAL_CHAT_PATH,
   ephemeralChat,
 } from "../../../ephemeral-chat-lingerx.js";
@@ -295,6 +299,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         "/internal/v1/voice/local-tts/synthesize",
         "/internal/v1/voice/local-tts/stream",
         "/internal/v1/local-mcp-relay/revoke",
+        ACTIVITY_GROUP_SUMMARY_PATH,
         EPHEMERAL_CHAT_PATH,
         PROMPT_OPTIMIZE_PATH,
         VOICE_LIVE_LLM_STREAM_PATH,
@@ -443,6 +448,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     | "callComputerTool"
     | "callHerdrCore"
     | "invokeModel"
+    | "localModelsSnapshot"
     | "runtimeModels"
     | "supportsModelInvokeModel"
     | "supportsModelInvokeDelta"
@@ -480,6 +486,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/voice/local-tts/synthesize", admissionGuard);
   app.use("/internal/v1/voice/local-tts/stream", admissionGuard);
   app.use("/internal/v1/local-mcp-relay/revoke", admissionGuard);
+  app.use(ACTIVITY_GROUP_SUMMARY_PATH, admissionGuard);
   app.use(EPHEMERAL_CHAT_PATH, admissionGuard);
   app.use(PROMPT_OPTIMIZE_PATH, admissionGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, admissionGuard);
@@ -540,6 +547,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     const revokedCount = localMcpRelay?.revokeByMcpId(mcpServerId) ?? 0;
     return context.json({ revoked_count: revokedCount }, 200);
   });
+  app.use(ACTIVITY_GROUP_SUMMARY_PATH, bearerGuard);
   app.use(EPHEMERAL_CHAT_PATH, bearerGuard);
   app.use(PROMPT_OPTIMIZE_PATH, bearerGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, bearerGuard);
@@ -950,6 +958,20 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     return writeJson(context, 200, { status: status ?? "unavailable" });
   });
   app.all(compactPath, (context) => methodNotAllowed(context, "POST"));
+  app.post(ACTIVITY_GROUP_SUMMARY_PATH, async (context) => {
+    const input = await readJsonBody(context, 128 * 1024);
+    return handleActivityGroupSummary({
+      modelCall,
+      gateway: computerTools,
+      body: input,
+      signal: context.req.raw.signal,
+      fail: (status, code, message) =>
+        writeProtocolError(context, status, code, message),
+    });
+  });
+  app.all(ACTIVITY_GROUP_SUMMARY_PATH, (context) =>
+    methodNotAllowed(context, "POST"),
+  );
   app.post(EPHEMERAL_CHAT_PATH, async (context) => {
     const input = await readJsonBody(context, 512 * 1024);
     return ephemeralChat(

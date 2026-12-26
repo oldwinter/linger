@@ -51,13 +51,14 @@ func TestInvalidatePublishesOnTheTenantTopic(t *testing.T) {
 		t.Fatalf("sent=%+v want %+v and %+v", notifier.sent, wantRoomRunStatus, wantBackgroundTasks)
 	}
 	for name, hint := range map[string]Invalidation{
-		"unknown resource":                    {TenantID: "tenant_1", Resource: "secrets", ID: "x"},
-		"missing tenant":                      {Resource: InvalidateDocument, ID: "document_1"},
-		"missing id":                          {TenantID: "tenant_1", Resource: InvalidateDocument},
-		"room_seq on a Tenant hint":           {TenantID: "tenant_1", Resource: InvalidateDirectory, ID: "tenant_1", RoomSeq: 1},
-		"room_seq on a room-run-status":       {TenantID: "tenant_1", Resource: InvalidateRoomRunStatus, ID: "room_1", RoomSeq: 1},
-		"room_seq on a room-background-tasks": {TenantID: "tenant_1", Resource: InvalidateRoomBackgroundTasks, ID: "room_1", RoomSeq: 1},
-		"line break in the identity":          {TenantID: "tenant_1", Resource: InvalidateDocument, ID: "a\nb"},
+		"unknown resource":                      {TenantID: "tenant_1", Resource: "secrets", ID: "x"},
+		"missing tenant":                        {Resource: InvalidateDocument, ID: "document_1"},
+		"missing id":                            {TenantID: "tenant_1", Resource: InvalidateDocument},
+		"room_seq on a Tenant hint":             {TenantID: "tenant_1", Resource: InvalidateDirectory, ID: "tenant_1", RoomSeq: 1},
+		"room_seq on a room-run-status":         {TenantID: "tenant_1", Resource: InvalidateRoomRunStatus, ID: "room_1", RoomSeq: 1},
+		"room_seq on a room-activity-summaries": {TenantID: "tenant_1", Resource: InvalidateRoomActivitySummaries, ID: "room_1", RoomSeq: 1},
+		"room_seq on a room-background-tasks":   {TenantID: "tenant_1", Resource: InvalidateRoomBackgroundTasks, ID: "room_1", RoomSeq: 1},
+		"line break in the identity":            {TenantID: "tenant_1", Resource: InvalidateDocument, ID: "a\nb"},
 	} {
 		if err := Invalidate(context.Background(), notifier, hint); err == nil {
 			t.Fatalf("%s accepted", name)

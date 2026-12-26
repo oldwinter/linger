@@ -6136,3 +6136,10 @@ operations:
     status: exempt
     exemption_reason: binary_or_media_transport
     notes: Redacted Obsidian JSON Canvas 1.0 (.canvas) downloadable attachment export.
+  - method: POST
+    path: /v0/rooms/{roomId}/activity-group-summaries/batch
+    operation_id: batchActivityGroupSummaries
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.

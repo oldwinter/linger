@@ -206,6 +206,42 @@ func (e ActionHomeVerbKind) Valid() bool {
 	}
 }
 
+// Defines values for ActivityGroupSummaryEntryKind.
+const (
+	ActivityGroupSummaryEntryKindAgentComm      ActivityGroupSummaryEntryKind = "agent_comm"
+	ActivityGroupSummaryEntryKindAgentDispatch  ActivityGroupSummaryEntryKind = "agent_dispatch"
+	ActivityGroupSummaryEntryKindAgentProgress  ActivityGroupSummaryEntryKind = "agent_progress"
+	ActivityGroupSummaryEntryKindBackgroundTask ActivityGroupSummaryEntryKind = "background_task"
+	ActivityGroupSummaryEntryKindMemoryUpdate   ActivityGroupSummaryEntryKind = "memory_update"
+	ActivityGroupSummaryEntryKindRoomNotice     ActivityGroupSummaryEntryKind = "room_notice"
+	ActivityGroupSummaryEntryKindSettledCard    ActivityGroupSummaryEntryKind = "settled_card"
+	ActivityGroupSummaryEntryKindWorkItem       ActivityGroupSummaryEntryKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the ActivityGroupSummaryEntryKind enum.
+func (e ActivityGroupSummaryEntryKind) Valid() bool {
+	switch e {
+	case ActivityGroupSummaryEntryKindAgentComm:
+		return true
+	case ActivityGroupSummaryEntryKindAgentDispatch:
+		return true
+	case ActivityGroupSummaryEntryKindAgentProgress:
+		return true
+	case ActivityGroupSummaryEntryKindBackgroundTask:
+		return true
+	case ActivityGroupSummaryEntryKindMemoryUpdate:
+		return true
+	case ActivityGroupSummaryEntryKindRoomNotice:
+		return true
+	case ActivityGroupSummaryEntryKindSettledCard:
+		return true
+	case ActivityGroupSummaryEntryKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActorKind.
 const (
 	ActorKindAgent ActorKind = "agent"
@@ -18751,6 +18787,48 @@ type ActionHomeWorkItemTarget struct {
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId Id `json:"work_item_id"`
+}
+
+// ActivityGroupSummaryBatchRequest defines model for ActivityGroupSummaryBatchRequest.
+type ActivityGroupSummaryBatchRequest struct {
+	Items []ActivityGroupSummaryItem `json:"items"`
+
+	// ReadOnly When true, return cached summaries only without enqueueing background generation.
+	ReadOnly *bool `json:"read_only,omitempty"`
+}
+
+// ActivityGroupSummaryBatchResponse defines model for ActivityGroupSummaryBatchResponse.
+type ActivityGroupSummaryBatchResponse struct {
+	Pending   []string                             `json:"pending"`
+	Summaries map[string]ActivityGroupSummaryValue `json:"summaries"`
+}
+
+// ActivityGroupSummaryEntry Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces.
+type ActivityGroupSummaryEntry struct {
+	Action  *string                       `json:"action,omitempty"`
+	Actor   *string                       `json:"actor,omitempty"`
+	Id      string                        `json:"id"`
+	Kind    ActivityGroupSummaryEntryKind `json:"kind"`
+	Status  *string                       `json:"status,omitempty"`
+	Subject *string                       `json:"subject,omitempty"`
+	Target  *string                       `json:"target,omitempty"`
+}
+
+// ActivityGroupSummaryEntryKind defines model for ActivityGroupSummaryEntryKind.
+type ActivityGroupSummaryEntryKind string
+
+// ActivityGroupSummaryItem defines model for ActivityGroupSummaryItem.
+type ActivityGroupSummaryItem struct {
+	Entries        []ActivityGroupSummaryEntry `json:"entries"`
+	EntrySignature *string                     `json:"entry_signature,omitempty"`
+	SegmentKey     string                      `json:"segment_key"`
+}
+
+// ActivityGroupSummaryValue defines model for ActivityGroupSummaryValue.
+type ActivityGroupSummaryValue struct {
+	En    string  `json:"en"`
+	Model *string `json:"model,omitempty"`
+	Zh    string  `json:"zh"`
 }
 
 // Actor defines model for Actor.
@@ -42196,6 +42274,9 @@ type UpdateMobileRelayNodeJSONRequestBody = UpdateMobileRelayNodeRequest
 
 // UpdateRoomJSONRequestBody defines body for UpdateRoom for application/json ContentType.
 type UpdateRoomJSONRequestBody = RoomUpdateRequest
+
+// BatchActivityGroupSummariesJSONRequestBody defines body for BatchActivityGroupSummaries for application/json ContentType.
+type BatchActivityGroupSummariesJSONRequestBody = ActivityGroupSummaryBatchRequest
 
 // UpdateRoomArchiveJSONRequestBody defines body for UpdateRoomArchive for application/json ContentType.
 type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest

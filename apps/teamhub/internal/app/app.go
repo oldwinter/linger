@@ -286,6 +286,7 @@ type App struct {
 	lifeAlchemy                lifeAlchemyService
 	wrappedLingerX             wrappedLingerXService
 	opsCanvas                  opsCanvasService
+	activitySummaries          activitySummaryService
 	personalPulse              personalPulseService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
@@ -808,6 +809,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerTeamBots(cfg, deps); err != nil {
 		return err
 	}
+	a.registerActivitySummaryLingerX(cfg)
 	return nil
 }
 
@@ -1416,6 +1418,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.restartResume != nil {
 				a.restartResume.Close()
+			}
+			if a.activitySummaries != nil {
+				a.activitySummaries.Close()
 			}
 			if a.vaultMirror != nil {
 				a.vaultMirror.Close()

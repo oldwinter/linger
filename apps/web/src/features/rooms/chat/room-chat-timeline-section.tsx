@@ -610,6 +610,8 @@ export function RoomChatTimelineSection({
             })
           }
           roomCreatedAt={room.created_at}
+          roomId={room.id}
+          roomWorking={conversation.streamingRunStatuses.some(isRunWorking)}
           agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
           agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
           awayFromLatest={asOf !== undefined || timeline.awayFromLatest}

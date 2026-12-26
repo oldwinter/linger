@@ -677,6 +677,7 @@ export type TeamHubTenant = components["schemas"]["Tenant"];
 export type TeamHubInvalidationResource =
   | "room"
   | "room-run-status"
+  | "room-activity-summaries"
   | "room-background-tasks"
   | "directory"
   | "agents"

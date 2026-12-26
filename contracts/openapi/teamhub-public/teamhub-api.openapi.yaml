@@ -4505,6 +4505,39 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '500':
           $ref: '../components/common.yaml#/components/responses/InternalError'
+  /v0/rooms/{roomId}/activity-group-summaries/batch:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    post:
+      tags: [Messages]
+      operationId: batchActivityGroupSummaries
+      summary: Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+      description: >-
+        Non-blocking batch lookup scoped to the authenticated Room member.
+        Returns persisted summaries immediately and queues up to 12 cache misses
+        (newest first) for asynchronous background generation unless read_only
+        is true or Air-Gapped mode has no loaded local model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchRequest'
+      responses:
+        '200':
+          description: Cached summaries and pending segment keys.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '500':
+          $ref: '../components/common.yaml#/components/responses/InternalError'
   /v0/rooms/{roomId}/runtime-presentation-runs:
     parameters:
       - $ref: '#/components/parameters/RoomId'

@@ -3991,6 +3991,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/activity-group-summaries/batch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+     * @description Non-blocking batch lookup scoped to the authenticated Room member. Returns persisted summaries immediately and queues up to 12 cache misses (newest first) for asynchronous background generation unless read_only is true or Air-Gapped mode has no loaded local model.
+     */
+    post: operations["batchActivityGroupSummaries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/runtime-presentation-runs": {
     parameters: {
       query?: never;
@@ -21815,6 +21837,47 @@ export interface components {
     RoomRunStatusList: {
       items: components["schemas"]["RoomRunStatus"][];
     };
+    /** @enum {string} */
+    ActivityGroupSummaryEntryKind:
+      | "agent_comm"
+      | "agent_dispatch"
+      | "agent_progress"
+      | "room_notice"
+      | "settled_card"
+      | "background_task"
+      | "work_item"
+      | "memory_update";
+    /** @description Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces. */
+    ActivityGroupSummaryEntry: {
+      id: string;
+      kind: components["schemas"]["ActivityGroupSummaryEntryKind"];
+      actor?: string;
+      action?: string;
+      subject?: string;
+      status?: string;
+      target?: string;
+    };
+    ActivityGroupSummaryItem: {
+      segment_key: string;
+      entry_signature?: string;
+      entries: components["schemas"]["ActivityGroupSummaryEntry"][];
+    };
+    ActivityGroupSummaryBatchRequest: {
+      /** @description When true, return cached summaries only without enqueueing background generation. */
+      read_only?: boolean;
+      items: components["schemas"]["ActivityGroupSummaryItem"][];
+    };
+    ActivityGroupSummaryValue: {
+      zh: string;
+      en: string;
+      model?: string;
+    };
+    ActivityGroupSummaryBatchResponse: {
+      summaries: {
+        [key: string]: components["schemas"]["ActivityGroupSummaryValue"];
+      };
+      pending: string[];
+    };
     AgentRuntimePositiveInt64: string;
     AgentRuntimeWorkingStatusChangedEvent: {
       /** @constant */
@@ -38780,6 +38843,36 @@ export interface operations {
           "application/json": components["schemas"]["RoomRunStatusList"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  batchActivityGroupSummaries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActivityGroupSummaryBatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Cached summaries and pending segment keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActivityGroupSummaryBatchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       500: components["responses"]["InternalError"];
