@@ -275,3 +275,74 @@ it("captures a preview from the active conversation for desktop archive requests
     await bridge.stop();
   }
 });
+
+it.each([256, 1048575, 1048576, 1048577, 1100000, 2097155])(
+  "reads a %i-byte middle record without gaps at archive window boundaries",
+  async (bytes) => {
+    const { service, stateDir } = setup();
+    const dir = path.join(stateDir, ".claude", "projects", "demo");
+    mkdirSync(dir, { recursive: true });
+    const record = (text: string, metadata = "") =>
+      JSON.stringify({
+        type: "user",
+        sessionId: "window",
+        cwd: stateDir,
+        text,
+        metadata,
+      }) + "\n";
+    const first = record("first");
+    const middle = record(
+      "middle \u2603",
+      "x".repeat(bytes - Buffer.byteLength(record("middle \u2603"))),
+    );
+    const last = record("last");
+    const content = first + middle + last;
+    const file = path.join(dir, "window.jsonl");
+    writeFileSync(file, content);
+    const id = (await service.listArchive()).entries.find(
+      (e) => e.session_id === "window",
+    )!.id;
+    const firstEnd = Buffer.byteLength(first);
+    const middleEnd = firstEnd + bytes;
+    const end = Buffer.byteLength(content);
+    const lastPage = await service.getArchiveConversation(id, 1);
+    expect(lastPage).toMatchObject({
+      supported: true,
+      items: [{ id: "arc." + middleEnd, text: "last" }],
+      start: middleEnd,
+      end,
+      has_more: true,
+    });
+    const middlePage = await service.getArchiveConversation(
+      id,
+      1,
+      Number(lastPage!.start),
+    );
+    expect(middlePage).toMatchObject({
+      supported: true,
+      items: [{ id: "arc." + firstEnd, text: "middle \u2603" }],
+      start: firstEnd,
+      end: middleEnd,
+      has_more: true,
+    });
+    const firstPage = await service.getArchiveConversation(
+      id,
+      1,
+      Number(middlePage!.start),
+    );
+    expect(firstPage).toMatchObject({
+      supported: true,
+      items: [{ id: "arc.0", text: "first" }],
+      start: 0,
+      end: firstEnd,
+      has_more: false,
+    });
+    expect(await service.getArchiveConversation(id, 3)).toMatchObject({
+      start: 0,
+      end,
+      has_more: false,
+      items: [{ text: "first" }, { text: "middle \u2603" }, { text: "last" }],
+    });
+    expect(readFileSync(file, "utf8")).toBe(content);
+  },
+);

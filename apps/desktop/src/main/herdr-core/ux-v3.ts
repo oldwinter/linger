@@ -8,6 +8,7 @@ import {
 import { constants as fsConstants } from "node:fs";
 import {
   chmod,
+  type FileHandle,
   lstat,
   mkdir,
   open,
@@ -1162,64 +1163,45 @@ export class HerdrCoreUxV3Service {
     const entry = await this.getArchiveEntry(id);
     if (!entry) return null;
     const safeLimit = Math.min(200, Math.max(1, limit || 60));
-    const items: Record<string, unknown>[] = [];
-    let start = 0;
-    let end = 0;
-    if (entry.source_path && before !== 0) {
-      // A bounded, read-only window ending at the exclusive byte cursor.
-      // Decode complete JSONL records only. Stable offsets survive page overlap.
-      const window = await readRegularNoFollowBounded(
-        entry.source_path,
-        1024 * 1024,
-        before ?? Number.MAX_SAFE_INTEGER,
-      );
-      if (window) {
-        const { buf, offset } = window;
-        end = offset + buf.length;
-        let right = buf.length;
-        start = offset;
-        while (right > 0) {
-          const newline = buf.lastIndexOf(10, right - 1);
-          const left = newline + 1;
-          if (left === 0 && offset !== 0) {
-            // Carry the leading partial record into the next page.
-            start = right >= buf.length - 1 ? offset : offset + right + 1;
-            break;
-          }
-          const recordEnd = right;
-          const line = buf.toString("utf8", left, right).trim();
-          right = newline;
-          if (!line.startsWith("{")) continue;
-          try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            const rawText = extractPastLineText(parsed);
-            if (!rawText) continue;
-            if (items.length === safeLimit) {
-              start = offset + recordEnd + 1;
-              break;
+    const page =
+      entry.source_path && before !== 0
+        ? await withRegularFile(entry.source_path, async (fh, size) => {
+            const end = Math.min(before ?? size, size);
+            const items: Record<string, unknown>[] = [];
+            let start = 0;
+            let earliest = 0;
+            for await (const { offset, line } of reverseArchiveLines(fh, end)) {
+              if (!line.startsWith("{")) continue;
+              try {
+                const parsed = JSON.parse(line) as Record<string, unknown>;
+                const rawText = extractPastLineText(parsed);
+                if (!rawText) continue;
+                // Only advertise earlier history after seeing an actual extra item.
+                if (items.length === safeLimit) {
+                  start = earliest;
+                  break;
+                }
+                earliest = offset;
+                items.push({
+                  id: `arc.${offset}`,
+                  kind: parsed.type === "user" ? "user" : "assistant",
+                  time:
+                    typeof parsed.timestamp === "string"
+                      ? parsed.timestamp
+                      : entry.archived_at,
+                  text: redactSensitiveText(rawText),
+                });
+              } catch {
+                // Skip malformed JSONL lines without losing the byte boundary.
+              }
             }
-            items.push({
-              id: `arc.${offset + left}`,
-              kind: parsed.type === "user" ? "user" : "assistant",
-              time:
-                typeof parsed.timestamp === "string"
-                  ? parsed.timestamp
-                  : entry.archived_at,
-              text: redactSensitiveText(rawText),
-            });
-          } catch {
-            // Skip malformed JSONL lines without losing the byte boundary.
-          }
-        }
-        items.reverse();
-      }
-    }
-    if (
-      items.length === 0 &&
-      entry.preview &&
-      before === undefined &&
-      start === 0
-    ) {
+            return { start, end, items: items.reverse() };
+          })
+        : null;
+    const start = page?.start ?? 0;
+    const items = page?.items ?? [];
+    let end = page?.end ?? 0;
+    if (items.length === 0 && entry.preview && before === undefined) {
       end = 1;
       items.push({
         id: "snapshot.0",
@@ -1508,13 +1490,14 @@ export class HerdrCoreUxV3Service {
       this.#putPastMetaLru(fullPath, cached);
       return cached.record;
     }
-    const headBuf = await readRegularNoFollowBounded(
-      fullPath,
-      MAX_PAST_SESSION_PROBE_BYTES,
-    );
+    const headBuf = await withRegularFile(fullPath, async (fh, size) => {
+      const buf = Buffer.alloc(Math.min(MAX_PAST_SESSION_PROBE_BYTES, size));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      return buf.subarray(0, bytesRead);
+    });
     if (!headBuf) return null;
 
-    const meta = extractPastSessionMetadata(agent, relPath, headBuf.buf);
+    const meta = extractPastSessionMetadata(agent, relPath, headBuf);
     const id = `ps-${createHash("sha256")
       .update(`${agent}|${fullPath}`)
       .digest("hex")
@@ -2547,11 +2530,46 @@ function stripInternalArchive(
   return publicFields;
 }
 
-async function readRegularNoFollowBounded(
+// Read backwards on one open file. A window boundary is not a JSONL
+// boundary. Carry undecoded bytes so a split UTF-8 sequence stays intact.
+async function* reverseArchiveLines(fh: FileHandle, end: number) {
+  const chunkBytes = 1024 * 1024;
+  const maxLineBytes = 16 * chunkBytes;
+  let parts: Buffer[] = [];
+  let length = 0;
+  let cursor = end;
+  while (cursor > 0) {
+    const size = Math.min(chunkBytes, cursor);
+    cursor -= size;
+    const buf = Buffer.alloc(size);
+    const { bytesRead } = await fh.read(buf, 0, size, cursor);
+    if (bytesRead !== size) throw new Error("Archive changed during read");
+    let right = size;
+    while (right > 0) {
+      const newline = buf.lastIndexOf(10, right - 1);
+      const left = newline + 1;
+      length += right - left;
+      if (length <= maxLineBytes && right > left)
+        parts.push(buf.subarray(left, right));
+      if (newline < 0 && cursor > 0) break;
+      if (length > 0 && length <= maxLineBytes) {
+        const bytes =
+          parts.length === 1
+            ? parts[0]!
+            : Buffer.concat(parts.reverse(), length);
+        yield { offset: cursor + left, line: bytes.toString("utf8").trim() };
+      }
+      parts = [];
+      length = 0;
+      right = newline;
+    }
+  }
+}
+
+async function withRegularFile<T>(
   fullPath: string,
-  maxBytes: number,
-  before?: number,
-): Promise<{ buf: Buffer; offset: number } | null> {
+  read: (fh: FileHandle, size: number) => Promise<T>,
+): Promise<T | null> {
   try {
     const linfo = await lstat(fullPath);
     if (!linfo.isFile() || linfo.isSymbolicLink()) return null;
@@ -2568,12 +2586,7 @@ async function readRegularNoFollowBounded(
       ) {
         return null;
       }
-      const end = Math.min(before ?? finfo.size, finfo.size);
-      const cap = Math.min(maxBytes, end);
-      const offset = before === undefined ? 0 : end - cap;
-      const buf = Buffer.alloc(cap);
-      const { bytesRead } = await fh.read(buf, 0, cap, offset);
-      return { buf: buf.subarray(0, bytesRead), offset };
+      return await read(fh, finfo.size);
     } finally {
       await fh.close();
     }
