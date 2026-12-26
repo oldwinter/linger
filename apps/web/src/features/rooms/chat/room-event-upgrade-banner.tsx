@@ -15,6 +15,8 @@ import { useT } from "@/i18n/use-translation";
 
 import { roomRoutinesQueryOptions } from "../room-queries";
 
+import { useRoomTransientState } from "./use-room-transient-state";
+
 const COMPACT_VIEWPORT_QUERY = "(max-width: 639px)";
 
 function readIsCompactViewport(): boolean {
@@ -48,8 +50,11 @@ export function RoomEventUpgradeBanner({
 }) {
   const t = useT();
   const [compactViewport, setCompactViewport] = useState(readIsCompactViewport);
-  const [expandedRoomId, setExpandedRoomId] = useState<string | null>(null);
-  const mobileExpanded = expandedRoomId === roomId;
+  const [mobileExpanded, setMobileExpanded] = useRoomTransientState(
+    tenantId,
+    roomId,
+    false,
+  );
 
   useEffect(() => {
     if (
@@ -94,7 +99,7 @@ export function RoomEventUpgradeBanner({
           aria-expanded={false}
           className="flex w-full items-center gap-2 rounded-lg border border-border bg-app-surface-soft/90 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-testid="room-event-upgrade-banner-toggle"
-          onClick={() => setExpandedRoomId(roomId)}
+          onClick={() => setMobileExpanded(true)}
           type="button"
         >
           <span className="flex size-5 shrink-0 items-center justify-center rounded-md border border-border bg-card text-(--app-info)">
@@ -132,7 +137,7 @@ export function RoomEventUpgradeBanner({
               aria-expanded={true}
               className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="room-event-upgrade-banner-toggle"
-              onClick={() => setExpandedRoomId(null)}
+              onClick={() => setMobileExpanded(false)}
               type="button"
             >
               <span>{t(m.eventUpgradeCollapseBanner)}</span>

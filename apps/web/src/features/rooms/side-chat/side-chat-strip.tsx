@@ -683,7 +683,13 @@ export function SideChatStrip({
     },
   });
 
-  if (closedStack.length === 0 && !isSideChat && activeItems.length === 0) {
+  // Only direct chats have an alternative archived menu in the Room header.
+  if (
+    closedStack.length === 0 &&
+    !isSideChat &&
+    activeItems.length === 0 &&
+    !(isGroup && archivedItems.length > 0)
+  ) {
     return null;
   }
 
