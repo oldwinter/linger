@@ -30,6 +30,7 @@ import {
   RuntimeFailureDiagnosticsDetails,
 } from "./runtime-status/failure-diagnostics-card";
 import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
+import { sortSubsessionTasksApprovalFirst } from "./subsession-notification-policy";
 import type {
   TenantFailedRoomRun,
   TenantRunningTask,
@@ -204,10 +205,11 @@ export function RoomRunningTasksBadge({
 
   if (tasks.length === 0) return null;
 
-  const allWaitingApproval = tasks.every(
+  const orderedTasks = sortSubsessionTasksApprovalFirst(tasks);
+  const allWaitingApproval = orderedTasks.every(
     (task) => task.status === "waiting_for_approval",
   );
-  const visibleTasks = tasks.slice(0, MAX_BADGE_PREVIEW_TASKS);
+  const visibleTasks = orderedTasks.slice(0, MAX_BADGE_PREVIEW_TASKS);
   const extraCount = tasks.length - visibleTasks.length;
   const badgeAria = t(m.runningTasksBadgeAria, {
     count: tasks.length,

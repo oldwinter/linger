@@ -1,6 +1,8 @@
 import http from "node:http";
 
 import type {
+  CuaHumanTakeoverCapsuleOutcome,
+  CuaHumanTakeoverHintCapsule,
   CuaHumanTakeoverInputKind,
   CuaHumanTakeoverListenerHealth,
   CuaHumanTakeoverPreferences,
@@ -8,6 +10,7 @@ import type {
   CuaHumanTakeoverRoomState,
   CuaHumanTakeoverState,
   CuaHumanTakeoverStatus,
+  CuaTakeoverHintEntry,
   NativeCuaPipState,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
@@ -26,6 +29,7 @@ import type {
   WatchPipScreenRect,
 } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
+import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import {
   type DaemonControlHttpResult,
@@ -102,6 +106,8 @@ export interface OpenKitchenBridgeOptions {
     OptionalPackState | undefined
   >;
   readonly isAirgapEnabled?: () => boolean;
+  readonly getPrivacyExclusions?: () => readonly PointChatPrivacyExclusion[];
+  readonly isPrivacyExclusionsCorrupted?: () => boolean;
 }
 
 interface RawEnvelope {
@@ -336,6 +342,81 @@ function asStringRecord(value: unknown): Record<string, string> | undefined {
   return count > 0 ? out : undefined;
 }
 
+function normalizeHumanTakeoverHintCapsule(
+  value: unknown,
+): CuaHumanTakeoverHintCapsule | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const sensitiveSkipped = Boolean(obj.sensitive_skipped);
+  if (sensitiveSkipped) {
+    // Fail-closed: never forward any metadata when sensitive_skipped is true.
+    return undefined;
+  }
+  const capsuleId = asString(obj.capsule_id);
+  const summary = asString(obj.summary);
+  if (!capsuleId || !summary) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const agentId = asString(obj.agent_id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const appName = asString(obj.app_name);
+  const windowTitlePattern = asString(obj.window_title_pattern);
+  const createdAt = asString(obj.created_at);
+  const expiresAt = asString(obj.expires_at);
+  return {
+    capsuleId,
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(appBundleId ? { appBundleId } : {}),
+    ...(appName ? { appName } : {}),
+    ...(windowTitlePattern ? { windowTitlePattern } : {}),
+    summary,
+    sensitiveSkipped: false,
+    ...(createdAt ? { createdAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+}
+
+function normalizeHumanTakeoverCapsuleOutcome(
+  value: unknown,
+): CuaHumanTakeoverCapsuleOutcome | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const updatedAt = asString(obj.updated_at);
+  return {
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    sensitiveSkipped: Boolean(obj.sensitive_skipped),
+    hasCapsule: Boolean(obj.has_capsule),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function normalizeTakeoverHintEntry(
+  value: unknown,
+): CuaTakeoverHintEntry | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const id = asString(obj.id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const conciseHint = asString(obj.concise_hint);
+  if (!id || !appBundleId || !conciseHint) return undefined;
+  const appName = asString(obj.app_name);
+  return {
+    id,
+    appBundleId,
+    ...(appName ? { appName } : {}),
+    windowTitlePattern: asString(obj.window_title_pattern) ?? "",
+    conciseHint,
+    createdAt: asString(obj.created_at) ?? "",
+    lastUsedAt: asString(obj.last_used_at) ?? "",
+    useCount: Math.max(0, Math.floor(asNumber(obj.use_count) ?? 0)),
+  };
+}
+
 function normalizeHumanTakeoverRoomStates(
   value: unknown,
 ): Record<string, CuaHumanTakeoverRoomState> | undefined {
@@ -363,6 +444,12 @@ function normalizeHumanTakeoverRoomStates(
         : undefined;
     const pauseId = asString(entry.pause_id);
     const faultStopToken = asString(entry.fault_stop_token);
+    const pendingCapsule = normalizeHumanTakeoverHintCapsule(
+      entry.pending_capsule,
+    );
+    const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+      entry.last_capsule_outcome,
+    );
     out[roomId] = {
       status,
       paused: Boolean(entry.paused),
@@ -375,6 +462,8 @@ function normalizeHumanTakeoverRoomStates(
         0,
         Math.floor(asNumber(entry.active_operations) ?? 0),
       ),
+      ...(pendingCapsule ? { pendingCapsule } : {}),
+      ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     };
     count += 1;
   }
@@ -416,6 +505,10 @@ function normalizeHumanTakeoverState(
   const activeOperationIds = asStringArray(obj.active_operation_ids);
   const monitorGeneration = asNumber(obj.monitor_generation);
   const listenerDegradedReason = asString(obj.listener_degraded_reason);
+  const pendingCapsule = normalizeHumanTakeoverHintCapsule(obj.pending_capsule);
+  const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+    obj.last_capsule_outcome,
+  );
   const pausedAt = asString(obj.paused_at);
   return {
     ...(daemonInstanceId ? { daemonInstanceId } : {}),
@@ -445,6 +538,8 @@ function normalizeHumanTakeoverState(
     ...(listenerHealth ? { listenerHealth } : {}),
     ...(obj.listener_degraded ? { listenerDegraded: true } : {}),
     ...(listenerDegradedReason ? { listenerDegradedReason } : {}),
+    ...(pendingCapsule ? { pendingCapsule } : {}),
+    ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     ...(pausedAt ? { pausedAt } : {}),
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
   };
@@ -564,9 +659,83 @@ export class OpenKitchenBridge {
   #lastSnapshot: OpenKitchenSnapshot | undefined;
   #connectionEpoch = 0;
   #appliedVersion = 0;
+  #syncedPrivacyExclusionsSig: string | undefined;
+  #privacySyncChain: Promise<boolean> = Promise.resolve(true);
+  #privacySyncSeq = 0;
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
+  }
+
+  /**
+   * Pushes the user's #1952 Point & Chat Privacy Shield exclusion rules to the
+   * Local Daemon's human-takeover privacy fuse. Deduplicates identical rule
+   * sets and re-syncs automatically across daemon restarts or live changes.
+   */
+  async syncPrivacyExclusions(
+    exclusions?: readonly PointChatPrivacyExclusion[],
+    options?: { readonly failClosed?: boolean },
+  ): Promise<boolean> {
+    const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
+    const failClosed =
+      options?.failClosed ??
+      (exclusions === undefined
+        ? Boolean(this.#options.isPrivacyExclusionsCorrupted?.())
+        : false);
+    const wire = rawList
+      .filter(
+        (item) =>
+          typeof item.pattern === "string" && item.pattern.trim().length > 0,
+      )
+      .map((item) => ({
+        id: item.id,
+        pattern: item.pattern.trim(),
+        policy: item.policy,
+      }));
+    const sig = JSON.stringify({ exclusions: wire, failClosed });
+    if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
+      return this.#privacySyncChain;
+    }
+    // Once another write is queued the last acknowledged value may no longer
+    // be current, even if the next edit restores that exact value.
+    this.#syncedPrivacyExclusionsSig = undefined;
+    const seq = ++this.#privacySyncSeq;
+
+    const run = this.#privacySyncChain
+      .catch(() => false)
+      .then(async (): Promise<boolean> => {
+        // Coalesce superseded updates so older rule sets never overwrite newer
+        // ones on the daemon.
+        if (seq !== this.#privacySyncSeq) {
+          return true;
+        }
+        if (this.#syncedPrivacyExclusionsSig === sig) {
+          return true;
+        }
+        try {
+          const payload = failClosed
+            ? { exclusions: wire, fail_closed: true }
+            : { exclusions: wire };
+          const res = await this.#options.requestDaemon(
+            "PUT",
+            "/open-kitchen/human-takeover/privacy-exclusions",
+            payload,
+          );
+          const env = asRecord(res.body) as RawEnvelope | null;
+          if (res.status >= 200 && res.status < 300 && env?.ok) {
+            if (seq === this.#privacySyncSeq) {
+              this.#syncedPrivacyExclusionsSig = sig;
+            }
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      });
+
+    this.#privacySyncChain = run;
+    return run;
   }
 
   #syncEnrichment(): {
@@ -650,6 +819,7 @@ export class OpenKitchenBridge {
         this.#retiredDaemonInstanceIds.add(this.#lastDaemonInstanceId);
         this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
         this.#lastStateSeq = snapshot.stateSeq;
+        this.#syncedPrivacyExclusionsSig = undefined;
       } else if (this.#lastDaemonInstanceId === snapshot.daemonInstanceId) {
         const isStale = options?.strictGreater
           ? snapshot.stateSeq <= this.#lastStateSeq
@@ -665,6 +835,12 @@ export class OpenKitchenBridge {
     }
     this.#appliedVersion += 1;
     this.#lastSnapshot = snapshot;
+    if (
+      this.#options.getPrivacyExclusions ||
+      this.#options.isPrivacyExclusionsCorrupted
+    ) {
+      void this.syncPrivacyExclusions().catch(() => undefined);
+    }
     return true;
   }
 
@@ -680,6 +856,8 @@ export class OpenKitchenBridge {
 
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
+    this.#syncedPrivacyExclusionsSig = undefined;
+    this.#privacySyncSeq += 1;
     this.#appliedVersion += 1;
     if (!this.#sseActive) return;
     const enrichment = this.#syncEnrichment();
@@ -902,10 +1080,106 @@ export class OpenKitchenBridge {
     }
   }
 
+  async #requestHumanTakeoverHints(
+    method: "GET" | "POST",
+    subpath: string,
+    payload?: Record<string, unknown>,
+  ): Promise<OpenKitchenActionResult> {
+    const reqEpoch = this.#connectionEpoch;
+    const daemon = this.#lastDaemonInstanceId;
+    const reqAppliedVersion = this.#appliedVersion;
+    const enrichment = this.#syncEnrichment();
+    try {
+      const res = await this.#options.requestDaemon(
+        method,
+        `/open-kitchen/human-takeover/${subpath}`,
+        payload,
+      );
+      if (
+        reqEpoch !== this.#connectionEpoch ||
+        (daemon && daemon !== this.#lastDaemonInstanceId)
+      ) {
+        return { ok: false, code: "DAEMON_REPLACED" };
+      }
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const dataObj = asRecord(env.data);
+        const rawSnapshot = dataObj?.snapshot;
+        const snapshot = rawSnapshot
+          ? normalizeOpenKitchenSnapshot(rawSnapshot, enrichment)
+          : undefined;
+        const accepted =
+          snapshot !== undefined &&
+          this.#acceptSnapshotOrder(snapshot, {
+            reqEpoch,
+            reqAppliedVersion,
+            source: "mutation",
+          });
+        const hint = normalizeTakeoverHintEntry(dataObj?.hint);
+        const rawHints = Array.isArray(dataObj?.hints)
+          ? dataObj.hints
+          : undefined;
+        const hints = rawHints
+          ? rawHints
+              .map(normalizeTakeoverHintEntry)
+              .filter((v): v is CuaTakeoverHintEntry => v !== undefined)
+          : undefined;
+        return {
+          ok: true,
+          ...(accepted ? { snapshot } : {}),
+          ...(hint ? { hint } : {}),
+          ...(hints ? { hints } : {}),
+        };
+      }
+      const err = extractError(res);
+      return {
+        ok: false,
+        code: err.code,
+        error: err.message,
+      };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
   sendTakeoverInput(
     sessionId: string,
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult> {
+    if (input.type === "human_takeover_hint_action") {
+      if (input.action === "list") {
+        const params = new URLSearchParams();
+        if (input.agentId) params.set("agent_id", input.agentId);
+        if (input.roomId) params.set("room_id", input.roomId);
+        const qs = params.toString();
+        return this.#requestHumanTakeoverHints(
+          "GET",
+          qs ? `hints?${qs}` : "hints",
+        );
+      }
+      if (input.action === "remember") {
+        return this.#requestHumanTakeoverHints("POST", "hints/remember", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      if (input.action === "dismiss") {
+        return this.#requestHumanTakeoverHints("POST", "hints/dismiss", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      return this.#requestHumanTakeoverHints("POST", "hints/delete", {
+        ...(input.hintId ? { hint_id: input.hintId } : {}),
+        ...(input.action === "clear_all" ? { clear_all: true } : {}),
+        ...(input.agentId ? { agent_id: input.agentId } : {}),
+        ...(input.roomId ? { room_id: input.roomId } : {}),
+      });
+    }
     if (input.type === "human_takeover_prefs") {
       const wire: Record<string, unknown> = {};
       if (input.enabled !== undefined) wire.enabled = input.enabled;
@@ -1155,6 +1429,13 @@ export class OpenKitchenBridge {
           return;
         }
         this.#sseAttempt = 0;
+        if (
+          this.#options.getPrivacyExclusions ||
+          this.#options.isPrivacyExclusionsCorrupted
+        ) {
+          this.#syncedPrivacyExclusionsSig = undefined;
+          void this.syncPrivacyExclusions().catch(() => undefined);
+        }
         let buffer = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {

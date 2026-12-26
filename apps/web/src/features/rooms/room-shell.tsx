@@ -103,7 +103,10 @@ import {
   useNeedsYouInbox,
 } from "./action-center/use-needs-you-inbox";
 import { pocketNotesQueryKey } from "./pocket-notes/pocket-note-queries";
-import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
+import {
+  tenantSideChatsQueryKey,
+  tenantSideChatsQueryOptions,
+} from "./side-chat/side-chat-queries";
 import { teamHubQueryRoot } from "./room-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
@@ -123,8 +126,11 @@ import {
 } from "./route-loading-surface";
 import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
+import { useAccountNotificationPreferences } from "@/features/settings/notification-preferences";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
+import { deriveSubsessionOriginsByRoomId } from "./subsession-notification-policy";
+import { useRoomActivity } from "./use-room-activity";
 import { resolveShellPageTitle, useRoomWindowTitle } from "./room-unread-title";
 import { useReturnToArrivedRoom } from "./use-return-to-arrived-room";
 import { clearDismissedBackgroundFailure } from "./chat/chat-notice-dismissal";
@@ -265,16 +271,43 @@ function RoomShellReady({
     },
     [navigate, tenantId],
   );
-  useAnotherMeNotifications({
-    accountId: identity.account.id,
-    rooms: roomsQuery.data?.items,
-    roomId: anotherMeRoomId,
-    agentActorId: anotherMe?.agent_actor_id,
-    open: openRoom,
-  });
   // The shell is above the Room route, so it reads the open Room from the URL.
   const activeRoomId = useMatch("/t/:tenantId/rooms/:roomId/*")?.params.roomId;
   const onRoomRoute = useMatch("/t/:tenantId/rooms/*") !== null;
+  const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
+  const { subsessionCompletionNotifications } =
+    useAccountNotificationPreferences(identity.account.id);
+  const tenantSideChatsQuery = useQuery({
+    ...tenantSideChatsQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId) && typeof client.api?.GET === "function",
+  });
+  const roomActivity = useRoomActivity(
+    tenantId,
+    Boolean(tenantId) && (roomsQuery.data?.items?.length ?? 0) > 0,
+  );
+  const subsessionOriginsByRoomId = useMemo(
+    () =>
+      deriveSubsessionOriginsByRoomId({
+        anotherMeRoomId,
+        rooms: roomsQuery.data?.items,
+        sideChats: tenantSideChatsQuery.data?.items,
+      }),
+    [anotherMeRoomId, roomsQuery.data?.items, tenantSideChatsQuery.data?.items],
+  );
+  useAnotherMeNotifications({
+    accountId: identity.account.id,
+    activeRoomId,
+    failedRoomIds: roomActivity.failedRoomIds,
+    needsYouInbox: needsYouInbox.data,
+    rooms: roomsQuery.data?.items,
+    roomId: anotherMeRoomId,
+    runningTasks: roomActivity.runningTasks,
+    sideChats: tenantSideChatsQuery.data?.items,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
+    agentActorId: anotherMe?.agent_actor_id,
+    open: openRoom,
+  });
   const lastRoomRef = useRef<{ roomId: string; tenantId: string } | null>(null);
   useEffect(() => {
     if (activeRoomId) {
@@ -406,14 +439,17 @@ function RoomShellReady({
     }),
     [actionCenterState.overlay, actionCenterState.seq, actionCenterState.tab],
   );
-  const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
   useRoomMentionNotifications({
     accountId: identity.account.id,
+    failedRoomIds: roomActivity.failedRoomIds,
     needsYouInbox: needsYouInbox.data,
     open: openRoom,
     openActionCenter: openActionCenterForNotification,
     roomId: activeRoomId,
     rooms: roomsQuery.data?.items,
+    runningTasks: roomActivity.runningTasks,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
   });
   useEffect(
     () =>

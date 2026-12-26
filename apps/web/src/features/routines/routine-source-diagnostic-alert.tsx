@@ -165,6 +165,7 @@ export function RoutineSourceDiagnosticAlert({
                   className="inline-flex items-center gap-1 rounded px-1 py-0.5 -ml-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                   data-testid={`global-routine-missing-source-toggle-${routineId}`}
                   data-voice-close={detailsOpen || undefined}
+                  data-voice-readonly=""
                   onClick={() => setDetailsOpen((current) => !current)}
                   type="button"
                 >
@@ -193,6 +194,7 @@ export function RoutineSourceDiagnosticAlert({
               ? "border-border text-muted-foreground hover:bg-accent hover:text-foreground"
               : "border-(--app-status-danger-border) text-(--app-status-danger-text) hover:bg-(--app-status-danger-surface)",
           )}
+          data-voice-readonly=""
           to={appsSettingsHref}
         >
           <span>{t(rm.sourceReconnectAction)}</span>

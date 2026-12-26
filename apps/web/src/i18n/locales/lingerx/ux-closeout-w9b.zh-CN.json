@@ -1,0 +1,10 @@
+{
+  "uxCloseoutW9b": {
+    "locateCommandTarget": "定位命令：{target}",
+    "paneViewTerminalTarget": "查看 {target} 的终端",
+    "paneViewChangesTarget": "查看 {target} 的改动",
+    "paneViewTranscriptTarget": "查看 {target} 的输出记录",
+    "paneViewConversationTarget": "查看 {target} 的对话记录",
+    "paneOpenWorkItemTarget": "打开 {target} 关联的工作项 {id}"
+  }
+}

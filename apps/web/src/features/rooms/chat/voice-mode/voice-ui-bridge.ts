@@ -159,8 +159,9 @@ const clickable =
  * only after the Human agreed to that click; `data-voice-risk="never"` is
  * that too, and the voice command pipeline never clicks it (deleting,
  * removing, sending, leaving, signing out, paying, archiving, discarding).
- * A control without the marker is judged by its English name, as before the
- * interface had languages; a translated control always carries the marker.
+ * Use `data-voice-readonly=""` only on the control that opens a view, reveals
+ * a menu or filters a list. Its label can contain a task title or status.
+ * Risk markers take precedence and neither marker applies to descendants.
  */
 export type VoiceRisk = "confirm" | "never";
 
@@ -231,24 +232,31 @@ function markedRisk(element: HTMLElement | undefined): VoiceRisk | undefined {
   return risk === "confirm" || risk === "never" ? risk : undefined;
 }
 
-/**
- * Whether clicking this control needs the Human's yes first. `name` is the
- * name the control was offered under; it decides only when the control has
- * no marker or is no longer on screen.
- */
+function targetRisk(
+  element: HTMLElement | undefined,
+  name: string,
+): VoiceRisk | undefined {
+  const risk = markedRisk(element);
+  if (risk) return risk;
+  if (element?.dataset.voiceReadonly === "") return undefined;
+  const trimmed = name.trim();
+  if (leavesVoiceMode.test(trimmed) || isSafeReadOnlyName(trimmed))
+    return undefined;
+  if (
+    destructiveName.test(name) ||
+    extendedEnglishHighRiskName.test(name) ||
+    zhHighRiskName.test(name)
+  )
+    return "never";
+  return riskyName.test(name) ? "confirm" : undefined;
+}
+
+/** Whether clicking this control needs the Human's yes first. */
 export function voiceRiskyTarget(
   element: HTMLElement | undefined,
   name: string,
 ) {
-  if (markedRisk(element)) return true;
-  const trimmed = name.trim();
-  if (leavesVoiceMode.test(trimmed) || isSafeReadOnlyName(trimmed))
-    return false;
-  return (
-    riskyName.test(name) ||
-    extendedEnglishHighRiskName.test(name) ||
-    zhHighRiskName.test(name)
-  );
+  return targetRisk(element, name) !== undefined;
 }
 
 /**
@@ -262,18 +270,6 @@ export function voiceRiskOfEnglishName(name: string): VoiceRisk | undefined {
   return undefined;
 }
 
-function destructive(element: HTMLElement, name: string) {
-  const risk = markedRisk(element);
-  if (risk) return risk === "never";
-  const trimmed = name.trim();
-  if (leavesVoiceMode.test(trimmed) || isSafeReadOnlyName(trimmed))
-    return false;
-  return (
-    destructiveName.test(name) ||
-    extendedEnglishHighRiskName.test(name) ||
-    zhHighRiskName.test(name)
-  );
-}
 const areaOrder: VoiceElementArea[] = [
   "dialog",
   "navigation",
@@ -449,7 +445,10 @@ export function collectVoiceElements(
     )
       continue;
     const name = elementName(element);
-    if (!name || (!options.riskyTargets && destructive(element, name)))
+    if (
+      !name ||
+      (!options.riskyTargets && targetRisk(element, name) === "never")
+    )
       continue;
     found.push({
       area: elementArea(element, rect),
@@ -908,7 +907,11 @@ function closeButton(overlay: HTMLElement) {
   ).filter((button) => markedRisk(button) !== "never");
   return (
     buttons.find((button) => button.hasAttribute("data-voice-close")) ??
-    buttons.find((button) => closeName.test(elementName(button)))
+    buttons.find(
+      (button) =>
+        button.dataset.voiceReadonly !== "" &&
+        closeName.test(elementName(button)),
+    )
   );
 }
 

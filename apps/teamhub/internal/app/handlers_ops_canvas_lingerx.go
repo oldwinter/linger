@@ -175,7 +175,232 @@ func (a *App) exportOpsCanvasDocument(c *gin.Context) {
 	c.JSON(http.StatusOK, toPublicObsidianCanvasDocument(doc))
 }
 
+func (a *App) listOpsCanvasHandoffWires(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	wires, err := a.opsCanvas.ListHandoffWires(c.Request.Context(), scope)
+	if err != nil {
+		a.writeOpsCanvasError(c, "list ops canvas handoff wires", err)
+		return
+	}
+	out := make([]httpapi.OpsCanvasHandoffWire, 0, len(wires))
+	for _, w := range wires {
+		out = append(out, toPublicOpsCanvasHandoffWire(w))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusOK, httpapi.OpsCanvasHandoffWireListResponse{Wires: out})
+}
+
+func (a *App) createOpsCanvasHandoffWire(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	var req httpapi.CreateOpsCanvasHandoffWireRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "handoff wire request body is invalid")
+		return
+	}
+	headerKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	bodyOpID := ""
+	if req.OperationId != nil {
+		bodyOpID = strings.TrimSpace(*req.OperationId)
+	}
+	if headerKey != "" && bodyOpID != "" && headerKey != bodyOpID {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Idempotency-Key header does not match body operationId")
+		return
+	}
+	opID := bodyOpID
+	if opID == "" {
+		opID = headerKey
+	}
+	res, err := a.opsCanvas.CreateHandoffWire(c.Request.Context(), scope, opscanvas.CreateHandoffWireInput{
+		OperationID: opID,
+		Source: opscanvas.HandoffEndpoint{
+			Kind: opscanvas.HandoffEndpointKind(req.Source.Kind),
+			ID:   req.Source.Id,
+		},
+		Target: opscanvas.HandoffEndpoint{
+			Kind: opscanvas.HandoffEndpointKind(req.Target.Kind),
+			ID:   req.Target.Id,
+		},
+		Trigger:               opscanvas.HandoffTrigger(req.Trigger),
+		HandoffPromptTemplate: req.HandoffPromptTemplate,
+		RequireOwnerApproval:  req.RequireOwnerApproval,
+		Enabled:               req.Enabled,
+		MaxHops:               req.MaxHops,
+	})
+	if err != nil {
+		a.writeOpsCanvasError(c, "create ops canvas handoff wire", err)
+		return
+	}
+	status := http.StatusCreated
+	if res.IdempotentReplay {
+		status = http.StatusOK
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(status, httpapi.OpsCanvasHandoffWireMutationResponse{
+		Wire:             toPublicOpsCanvasHandoffWire(res.Wire),
+		IdempotentReplay: res.IdempotentReplay,
+	})
+}
+
+func (a *App) updateOpsCanvasHandoffWire(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	var req httpapi.UpdateOpsCanvasHandoffWireRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "handoff wire update request body is invalid")
+		return
+	}
+	input := opscanvas.UpdateHandoffWireInput{
+		HandoffPromptTemplate: req.HandoffPromptTemplate,
+		RequireOwnerApproval:  req.RequireOwnerApproval,
+		Enabled:               req.Enabled,
+		MaxHops:               req.MaxHops,
+	}
+	if req.Source != nil {
+		src := opscanvas.HandoffEndpoint{
+			Kind: opscanvas.HandoffEndpointKind(req.Source.Kind),
+			ID:   req.Source.Id,
+		}
+		input.Source = &src
+	}
+	if req.Target != nil {
+		dst := opscanvas.HandoffEndpoint{
+			Kind: opscanvas.HandoffEndpointKind(req.Target.Kind),
+			ID:   req.Target.Id,
+		}
+		input.Target = &dst
+	}
+	if req.Trigger != nil {
+		tr := opscanvas.HandoffTrigger(*req.Trigger)
+		input.Trigger = &tr
+	}
+	res, err := a.opsCanvas.UpdateHandoffWire(c.Request.Context(), scope, c.Param("wireId"), input)
+	if err != nil {
+		a.writeOpsCanvasError(c, "update ops canvas handoff wire", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusOK, httpapi.OpsCanvasHandoffWireUpdateResponse{
+		Wire:                            toPublicOpsCanvasHandoffWire(res.Wire),
+		CancelledPendingCount:           res.CancelledPendingCount,
+		UntouchedRunningDownstreamCount: res.UntouchedRunningDownstreamCount,
+	})
+}
+
+func (a *App) deleteOpsCanvasHandoffWire(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	res, err := a.opsCanvas.DeleteHandoffWire(c.Request.Context(), scope, c.Param("wireId"))
+	if err != nil {
+		a.writeOpsCanvasError(c, "delete ops canvas handoff wire", err)
+		return
+	}
+	resp := httpapi.DeleteOpsCanvasHandoffWireResponse{
+		WireId:                          res.WireID,
+		Deleted:                         res.Deleted,
+		CancelledPendingCount:           res.CancelledPendingCount,
+		UntouchedRunningDownstreamCount: res.UntouchedRunningDownstreamCount,
+	}
+	if res.LastRunReceipt != nil {
+		receipt := toPublicOpsCanvasHandoffRunReceipt(*res.LastRunReceipt)
+		receiptPtr := &receipt
+		resp.LastRunReceipt = &receiptPtr
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) approveOpsCanvasHandoffWire(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	var req httpapi.OpsCanvasHandoffWireDecisionRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "handoff wire approval request body is invalid")
+		return
+	}
+	res, err := a.opsCanvas.ApproveHandoffWireRun(c.Request.Context(), scope, c.Param("wireId"), req.OperationId)
+	if err != nil {
+		a.writeOpsCanvasError(c, "approve ops canvas handoff wire run", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusOK, httpapi.OpsCanvasHandoffWireDecisionResponse{
+		Wire:             toPublicOpsCanvasHandoffWire(res.Wire),
+		Receipt:          toPublicOpsCanvasHandoffRunReceipt(res.Receipt),
+		IdempotentReplay: res.IdempotentReplay,
+	})
+}
+
+func (a *App) rejectOpsCanvasHandoffWire(c *gin.Context) {
+	scope, ok := a.opsCanvasScope(c)
+	if !ok {
+		return
+	}
+	var req httpapi.OpsCanvasHandoffWireDecisionRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "handoff wire rejection request body is invalid")
+		return
+	}
+	reason := ""
+	if req.Reason != nil {
+		reason = *req.Reason
+	}
+	res, err := a.opsCanvas.RejectHandoffWireRun(c.Request.Context(), scope, c.Param("wireId"), req.OperationId, reason)
+	if err != nil {
+		a.writeOpsCanvasError(c, "reject ops canvas handoff wire run", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusOK, httpapi.OpsCanvasHandoffWireDecisionResponse{
+		Wire:             toPublicOpsCanvasHandoffWire(res.Wire),
+		Receipt:          toPublicOpsCanvasHandoffRunReceipt(res.Receipt),
+		IdempotentReplay: res.IdempotentReplay,
+	})
+}
+
 func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
+	var wireCycleErr *opscanvas.WireCycleError
+	if errors.As(err, &wireCycleErr) {
+		detailCode := "wire_cycle"
+		if wireCycleErr.SelfLoop {
+			detailCode = "self_loop"
+		}
+		pathText := strings.Join(wireCycleErr.Path, " -> ")
+		reason := "Cycle path: " + pathText
+		msg := "Handoff wire would create a directed cycle: " + pathText
+		if wireCycleErr.SelfLoop {
+			msg = "Handoff wire self-loop is not allowed: " + pathText
+		}
+		a.writeErrorWithDetails(
+			c,
+			http.StatusConflict,
+			"OPS_CANVAS_WIRE_CYCLE_DETECTED",
+			msg,
+			[]httpapi.ErrorDetail{{
+				Field:  "target",
+				Code:   &detailCode,
+				Reason: reason,
+			}},
+		)
+		return
+	}
 	var cycleErr *opscanvas.CycleError
 	if errors.As(err, &cycleErr) {
 		code := "dependency_cycle"
@@ -219,6 +444,30 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_NODE_NOT_FOUND", err.Error())
 	case errors.Is(err, opscanvas.ErrRuleNotFound):
 		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_RULE_NOT_FOUND", err.Error())
+	case errors.Is(err, opscanvas.ErrWireNotFound):
+		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_WIRE_NOT_FOUND", err.Error())
+	case errors.Is(err, opscanvas.ErrDuplicateHandoffWire):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_DUPLICATE_HANDOFF_WIRE", err.Error())
+	case errors.Is(err, opscanvas.ErrWireLimitExceeded):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_WIRE_LIMIT_EXCEEDED", err.Error())
+	case errors.Is(err, opscanvas.ErrWireDisabled):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_WIRE_DISABLED", err.Error())
+	case errors.Is(err, opscanvas.ErrWireCut):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_WIRE_CUT", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunNotFound):
+		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunNotAwaitingReview):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunAlreadyDispatched):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunInFlight):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_IN_FLIGHT", err.Error())
+	case errors.Is(err, opscanvas.ErrMaxHopsExceeded):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_MAX_HOPS_EXCEEDED", err.Error())
+	case errors.Is(err, opscanvas.ErrWakeUnauthorized):
+		a.writeError(c, http.StatusForbidden, "OPS_CANVAS_TARGET_UNAUTHORIZED", err.Error())
+	case errors.Is(err, opscanvas.ErrWakeTargetUnavailable):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_TARGET_UNAVAILABLE", err.Error())
 	case errors.Is(err, opscanvas.ErrPayloadTooLarge):
 		limit := int64(opscanvas.MaxLayoutBodyBytes)
 		code := "too_large"
@@ -393,15 +642,82 @@ func toPublicOpsCanvasSnapshot(snap opscanvas.Snapshot) httpapi.OpsCanvasSnapsho
 		queueRules = append(queueRules, toPublicOpsCanvasQueueRule(r))
 	}
 
-	return httpapi.OpsCanvasSnapshotResponse{
-		GeneratedAt: snap.GeneratedAt.UTC(),
-		Revision:    snap.Revision,
-		Nodes:       nodes,
-		Edges:       edges,
-		Conflicts:   conflicts,
-		QueueRules:  queueRules,
-		Layout:      toPublicOpsCanvasLayout(snap.Layout),
+	handoffWires := make([]httpapi.OpsCanvasHandoffWire, 0, len(snap.HandoffWires))
+	for _, w := range snap.HandoffWires {
+		handoffWires = append(handoffWires, toPublicOpsCanvasHandoffWire(w))
 	}
+
+	return httpapi.OpsCanvasSnapshotResponse{
+		GeneratedAt:  snap.GeneratedAt.UTC(),
+		Revision:     snap.Revision,
+		Nodes:        nodes,
+		Edges:        edges,
+		Conflicts:    conflicts,
+		QueueRules:   queueRules,
+		HandoffWires: &handoffWires,
+		Layout:       toPublicOpsCanvasLayout(snap.Layout),
+	}
+}
+
+func toPublicOpsCanvasHandoffRunReceipt(r opscanvas.HandoffRunReceipt) httpapi.OpsCanvasHandoffRunReceipt {
+	out := httpapi.OpsCanvasHandoffRunReceipt{
+		OperationId: r.OperationID,
+		Status:      httpapi.OpsCanvasHandoffRunStatus(r.Status),
+		HopCount:    r.HopCount,
+		UpdatedAt:   r.UpdatedAt.UTC(),
+	}
+	if r.ChainID != "" {
+		v := r.ChainID
+		out.ChainId = &v
+	}
+	if r.ReasonCode != "" {
+		v := r.ReasonCode
+		out.ReasonCode = &v
+	}
+	if r.Message != "" {
+		v := r.Message
+		out.Message = &v
+	}
+	if r.ApprovalRequestID != "" {
+		v := r.ApprovalRequestID
+		out.ApprovalRequestId = &v
+	}
+	return out
+}
+
+func toPublicOpsCanvasHandoffWire(w opscanvas.HandoffWire) httpapi.OpsCanvasHandoffWire {
+	pending := make([]httpapi.OpsCanvasHandoffRunReceipt, 0, len(w.PendingRuns))
+	for _, r := range w.PendingRuns {
+		pending = append(pending, toPublicOpsCanvasHandoffRunReceipt(r))
+	}
+	out := httpapi.OpsCanvasHandoffWire{
+		WireId: w.WireID,
+		Source: httpapi.OpsCanvasHandoffSource{
+			Kind: httpapi.OpsCanvasHandoffSourceKind(w.Source.Kind),
+			Id:   w.Source.ID,
+		},
+		Target: httpapi.OpsCanvasHandoffTarget{
+			Kind: httpapi.OpsCanvasHandoffTargetKind(w.Target.Kind),
+			Id:   w.Target.ID,
+		},
+		Trigger:               httpapi.OpsCanvasHandoffTrigger(w.Trigger),
+		HandoffPromptTemplate: w.HandoffPromptTemplate,
+		RequireOwnerApproval:  w.RequireOwnerApproval,
+		Enabled:               w.Enabled,
+		MaxHops:               w.MaxHops,
+		PendingRuns:           pending,
+		CreatedAt:             w.CreatedAt.UTC(),
+		UpdatedAt:             w.UpdatedAt.UTC(),
+	}
+	if w.OperationID != "" {
+		v := w.OperationID
+		out.OperationId = &v
+	}
+	if w.LastRunReceipt != nil {
+		receipt := toPublicOpsCanvasHandoffRunReceipt(*w.LastRunReceipt)
+		out.LastRunReceipt = &receipt
+	}
+	return out
 }
 
 func toPublicOpsCanvasQueueRule(r opscanvas.QueueRule) httpapi.OpsCanvasQueueRule {

@@ -19,6 +19,7 @@ import {
 } from "@/features/rooms/cards/decision-card";
 import { DraftOutboundEditor } from "@/features/rooms/cards/draft-outbound-card";
 import {
+  notifyCommittedIdempotencyKey,
   readRoomComposerDraft,
   writeRoomComposerDraft,
 } from "@/features/rooms/room-drafts";
@@ -28,6 +29,7 @@ import {
   clearAllLocalQueuedPrompts,
   enqueueLocalQueueItem,
   getLocalQueueRuntimeState,
+  getLocalQueueSnapshot,
   localQueueStorageKey,
   type LocalQueueScope,
   setLocalQueuePauseReason,
@@ -418,6 +420,84 @@ describe("F11 edit-target loss auto-exit & lossless draft recovery", () => {
     clearAllLocalQueuedPrompts();
     clearEditTargetRecoveryState();
   });
+
+  it.each(["", "Existing draft"])(
+    "keeps a retry replacement in the same editor until a real switch or removal (composer %j)",
+    async (initialDraftBody) => {
+      const first = enqueueLocalQueueItem(QUEUE_SCOPE, { body: "Original" });
+      const other = enqueueLocalQueueItem(QUEUE_SCOPE, { body: "Other" });
+      if (!first.ok || !other.ok) throw new Error("expected enqueue ok");
+      setLocalQueuePauseReason(QUEUE_SCOPE, "send_failed");
+      const { draftScope, props } = buildComposerSectionProps({
+        initialDraftBody,
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <AirgapProvider>
+            <RoomChatComposerSection {...props} />
+          </AirgapProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId(`local-queue-edit-${first.item.id}`),
+      );
+      const editor = screen.getByTestId<HTMLTextAreaElement>(
+        "local-queue-edit-textarea",
+      );
+      fireEvent.change(editor, { target: { value: "Unconfirmed edit" } });
+      editor.setSelectionRange(2, 5);
+      const receipt = {
+        idempotencyKey: first.item.idempotencyKey,
+        roomId: QUEUE_SCOPE.roomId,
+      };
+      act(() =>
+        notifyCommittedIdempotencyKey({ ...receipt, kind: "retry_started" }),
+      );
+      act(() =>
+        notifyCommittedIdempotencyKey({
+          ...receipt,
+          messageId: "original-committed",
+        }),
+      );
+
+      const { items, pauseReason } = getLocalQueueSnapshot(QUEUE_SCOPE);
+      const [replacement] = items;
+      if (!replacement) throw new Error("expected paused replacement");
+      expect(replacement.id).not.toBe(first.item.id);
+      expect(replacement.idempotencyKey).not.toBe(first.item.idempotencyKey);
+      expect(replacement.body).toBe("Unconfirmed edit");
+      expect(pauseReason).toBe("send_failed");
+      expect(readRoomComposerDraft(draftScope).body).toBe(initialDraftBody);
+      expect(getRecoveredEditDraft(RECOVERY_SCOPE)).toBeNull();
+      expect(screen.queryByTestId("recovered-edit-draft-banner")).toBeNull();
+      expect(composerMocks.replaceBodySpy).not.toHaveBeenCalled();
+      expect(editor).toHaveFocus();
+      expect(editor).toHaveValue("Unconfirmed edit");
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+
+      if (initialDraftBody) {
+        act(() => {
+          tryRemoveLocalQueueItem(QUEUE_SCOPE, replacement.id);
+        });
+        expect(screen.queryByTestId("local-queue-edit-textarea")).toBeNull();
+        expect(
+          await screen.findByTestId("edit-recovery-preview"),
+        ).toHaveTextContent("Unconfirmed edit");
+        expect(readRoomComposerDraft(draftScope).body).toBe(initialDraftBody);
+      } else {
+        fireEvent.change(editor, { target: { value: "Latest edit" } });
+        fireEvent.click(
+          screen.getByTestId(`local-queue-edit-${other.item.id}`),
+        );
+        expect(screen.getByTestId("local-queue-edit-textarea")).toHaveValue(
+          "Other",
+        );
+        expect(readRoomComposerDraft(draftScope).body).toBe("Latest edit");
+        expect(composerMocks.replaceBodySpy).toHaveBeenCalledTimes(1);
+      }
+      expect(composerMocks.sendSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it("Tier 1 (LocalQueueBar): cross-tab removal while editing exits edit, auto-backfills empty composer, shows dismissible notice, and never sends", async () => {
     const added = enqueueLocalQueueItem(QUEUE_SCOPE, {

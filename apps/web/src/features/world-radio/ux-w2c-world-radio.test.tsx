@@ -33,6 +33,7 @@ import {
   initWorldRadioSession,
   pauseWorldRadio,
   resetWorldRadioForTest,
+  resetWorldRadioSession,
   setWorldRadioAudioEngineFactoryForTest,
   setWorldRadioPopoverOpen,
   translateWorldRadioRecent15s,
@@ -107,6 +108,120 @@ afterEach(() => {
 });
 
 describe("Wave 2C World Radio & Bot FM UX polish regressions", () => {
+  it.each([
+    ["Canberra ACT", -35.28, 149.13, "03:00"],
+    ["Brisbane", -27.47, 153.03, "02:00"],
+  ] as const)(
+    "updates the %s HUD clock at the minute boundary without a metadata event",
+    async (city, lat, lon, after) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-10-03T15:59:50Z"));
+      const syncState = vi.fn();
+      vi.stubGlobal("lingerDesktop", {
+        worldRadio: { getBridge: async () => null, syncState },
+      });
+      vi.spyOn(worldRadioClient, "fetchWorldRadioWeather").mockResolvedValue(
+        null,
+      );
+      setWorldRadioAudioEngineFactoryForTest(() => createFakeAudioEngine());
+      initWorldRadioSession({ accountId: "clock-demo", labEnabled: true });
+      const station = { ...makeStation("clock", city, "AU"), lat, lon };
+      await tuneWorldRadioStation(station, { playStatic: false });
+      expect(syncState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ localTime: "01:59" }),
+      );
+      syncState.mockClear();
+      vi.advanceTimersByTime(10_100);
+      expect(syncState).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ localTime: after }),
+      );
+      expect(getWorldRadioState().totalMinutes).toBe(0);
+      pauseWorldRadio();
+      syncState.mockClear();
+      vi.advanceTimersByTime(60_000);
+      expect(syncState).not.toHaveBeenCalled();
+    },
+  );
+
+  it("clears pending translation state on session reset even when the old response arrives late", async () => {
+    vi.spyOn(desktopBridge, "getWorldRadioDaemonBridge").mockResolvedValue(
+      null,
+    );
+    const pending = translateWorldRadioRecent15s("en");
+    expect(getWorldRadioState().translationBusy).toBe(true);
+    resetWorldRadioSession();
+    expect(getWorldRadioState().translationBusy).toBe(false);
+    expect((await pending).unavailableReason).toBe("stale");
+    expect(getWorldRadioState().lastTranslation).toBeNull();
+    expect((await translateWorldRadioRecent15s("en")).unavailableReason).toBe(
+      "bridge_unavailable",
+    );
+  });
+
+  it("moves the clock description with the latest postcard and clears it for missing locations", async () => {
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(postcardModule, "renderWorldRadioPostcard").mockImplementation(
+      async (canvas, options) => {
+        if (options.station.lat !== 0)
+          canvas.setAttribute("aria-description", "Estimated time 10:32");
+      },
+    );
+    const props = {
+      exploredCountriesCount: 1,
+      onClose: vi.fn(),
+      station: makeStation("preview", "Sample Bay", "AU"),
+      theme: "nocturne-brass",
+    } as const;
+    const view = render(<WorldRadioPostcardModal {...props} />);
+    const preview = screen.getByLabelText(
+      "Travel postcard preview for Sample Bay",
+    );
+    await waitFor(() => expect(drawImage).toHaveBeenCalledOnce());
+    expect(preview).toHaveAccessibleDescription("Estimated time 10:32");
+    view.rerender(
+      <WorldRadioPostcardModal
+        {...props}
+        station={{ ...props.station, lat: 0, lon: 0 }}
+      />,
+    );
+    await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(2));
+    expect(preview).not.toHaveAccessibleDescription();
+  });
+
+  it("releases the downloaded PNG even when the postcard is closed immediately", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    vi.spyOn(postcardModule, "renderWorldRadioPostcard").mockResolvedValue(
+      undefined,
+    );
+    vi.spyOn(postcardModule, "exportPostcardPngBlob").mockResolvedValue(
+      new Blob(["png"]),
+    );
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const revoke = vi.fn();
+    defineGlobalProperty(URL, "createObjectURL", {
+      value: () => "blob:sample",
+    });
+    defineGlobalProperty(URL, "revokeObjectURL", { value: revoke });
+    const view = render(
+      <WorldRadioPostcardModal
+        exploredCountriesCount={1}
+        onClose={vi.fn()}
+        station={makeStation("png", "Sample Bay", "AU")}
+        theme="nocturne-brass"
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Download PNG" }));
+    });
+    view.unmount();
+    vi.advanceTimersByTime(1_000);
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:sample");
+  });
+
   it("implements aria-modal, focus trap, focus restoration, Escape stopPropagation + IME guard, and localized zh-CN AI chips in WorldRadioPopover", async () => {
     initWorldRadioSession({ accountId: "acc-pop-a11y", labEnabled: true });
     setWorldRadioAudioEngineFactoryForTest(() => createFakeAudioEngine());

@@ -282,6 +282,7 @@ export function ToolComputerUsePanel() {
                 <Link
                   className="group/row flex min-h-14 w-full items-center gap-3.5 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none"
                   data-testid="tool-computer-use-permissions-link"
+                  data-voice-readonly=""
                   to={canDoHref}
                 >
                   <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">

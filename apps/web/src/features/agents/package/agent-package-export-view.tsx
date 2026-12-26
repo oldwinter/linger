@@ -674,14 +674,16 @@ export function AgentPackageExportView({
                           onChange={() => toggleAgentSelection(agent.actor.id)}
                           type="checkbox"
                         />
-                        <ActorAvatar
-                          actorId={agent.actor.id}
-                          avatarKey={agent.avatar_key}
-                          kind="agent"
-                          name={displayName}
-                          showTitle={false}
-                          size="sm"
-                        />
+                        <span aria-hidden="true" className="shrink-0">
+                          <ActorAvatar
+                            actorId={agent.actor.id}
+                            avatarKey={agent.avatar_key}
+                            kind="agent"
+                            name={displayName}
+                            showTitle={false}
+                            size="sm"
+                          />
+                        </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="truncate text-sm font-medium text-foreground">

@@ -45,6 +45,7 @@ components:
         - queued_after
         - approval_for
         - conflict
+        - handoff_wire
       x-enum-varnames:
         - OpsCanvasEdgeKindContains
         - OpsCanvasEdgeKindSideChatOf
@@ -54,6 +55,7 @@ components:
         - OpsCanvasEdgeKindQueuedAfter
         - OpsCanvasEdgeKindApprovalFor
         - OpsCanvasEdgeKindConflict
+        - OpsCanvasEdgeKindHandoffWire
       description: Directed relationship kind connecting two topology nodes.
 
     OpsCanvasConflictReasonKind:
@@ -503,6 +505,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/OpsCanvasQueueRule"
+        handoffWires:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasHandoffWire"
         layout:
           $ref: "#/components/schemas/OpsCanvasLayout"
 
@@ -685,3 +691,336 @@ components:
       description: >-
         JSON Canvas 1.0 specification document containing only redacted titles,
         minimal-disclosure status summaries, group frames, and safe edge labels.
+
+    OpsCanvasHandoffSourceKind:
+      type: string
+      enum:
+        - room
+        - agent
+        - task
+      x-enum-varnames:
+        - OpsCanvasHandoffSourceKindRoom
+        - OpsCanvasHandoffSourceKindAgent
+        - OpsCanvasHandoffSourceKindTask
+      description: Allowed source entity kinds for a directed live handoff wire.
+
+    OpsCanvasHandoffTargetKind:
+      type: string
+      enum:
+        - room
+        - agent
+      x-enum-varnames:
+        - OpsCanvasHandoffTargetKindRoom
+        - OpsCanvasHandoffTargetKindAgent
+      description: Allowed downstream target entity kinds for a directed live handoff wire.
+
+    OpsCanvasHandoffTrigger:
+      type: string
+      enum:
+        - on_complete
+        - on_approval
+      x-enum-varnames:
+        - OpsCanvasHandoffTriggerOnComplete
+        - OpsCanvasHandoffTriggerOnApproval
+      description: Lifecycle event that triggers evaluation of a live handoff wire.
+
+    OpsCanvasHandoffRunStatus:
+      type: string
+      enum:
+        - queued
+        - awaiting_approval
+        - dispatched
+        - cancelled
+        - blocked_max_hops
+        - blocked_cycle
+        - failed
+      x-enum-varnames:
+        - OpsCanvasHandoffRunStatusQueued
+        - OpsCanvasHandoffRunStatusAwaitingApproval
+        - OpsCanvasHandoffRunStatusDispatched
+        - OpsCanvasHandoffRunStatusCancelled
+        - OpsCanvasHandoffRunStatusBlockedMaxHops
+        - OpsCanvasHandoffRunStatusBlockedCycle
+        - OpsCanvasHandoffRunStatusFailed
+      description: Execution lifecycle status of one handoff wire dispatch attempt.
+
+    OpsCanvasHandoffSource:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - id
+      properties:
+        kind:
+          $ref: "#/components/schemas/OpsCanvasHandoffSourceKind"
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    OpsCanvasHandoffTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - id
+      properties:
+        kind:
+          $ref: "#/components/schemas/OpsCanvasHandoffTargetKind"
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    OpsCanvasHandoffRunReceipt:
+      type: object
+      additionalProperties: false
+      required:
+        - operationId
+        - status
+        - hopCount
+        - updatedAt
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          $ref: "#/components/schemas/OpsCanvasHandoffRunStatus"
+        hopCount:
+          type: integer
+          minimum: 0
+          maximum: 6
+        chainId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        reasonCode:
+          type: string
+          minLength: 1
+          maxLength: 80
+        message:
+          type: string
+          maxLength: 240
+        updatedAt:
+          type: string
+          format: date-time
+        approvalRequestId:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    OpsCanvasNullableHandoffRunReceipt:
+      oneOf:
+        - $ref: "#/components/schemas/OpsCanvasHandoffRunReceipt"
+        - type: "null"
+      x-go-type: "*OpsCanvasHandoffRunReceipt"
+
+    OpsCanvasHandoffWire:
+      type: object
+      additionalProperties: false
+      required:
+        - wireId
+        - source
+        - target
+        - trigger
+        - handoffPromptTemplate
+        - requireOwnerApproval
+        - enabled
+        - maxHops
+        - lastRunReceipt
+        - pendingRuns
+        - createdAt
+        - updatedAt
+      properties:
+        wireId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source:
+          $ref: "#/components/schemas/OpsCanvasHandoffSource"
+        target:
+          $ref: "#/components/schemas/OpsCanvasHandoffTarget"
+        trigger:
+          $ref: "#/components/schemas/OpsCanvasHandoffTrigger"
+        handoffPromptTemplate:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        requireOwnerApproval:
+          type: boolean
+        enabled:
+          type: boolean
+        maxHops:
+          type: integer
+          minimum: 1
+          maximum: 5
+        lastRunReceipt:
+          $ref: "#/components/schemas/OpsCanvasNullableHandoffRunReceipt"
+        pendingRuns:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasHandoffRunReceipt"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasHandoffWireListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wires
+      properties:
+        wires:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasHandoffWire"
+
+    CreateOpsCanvasHandoffWireRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - source
+        - target
+        - trigger
+        - handoffPromptTemplate
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        source:
+          $ref: "#/components/schemas/OpsCanvasHandoffSource"
+        target:
+          $ref: "#/components/schemas/OpsCanvasHandoffTarget"
+        trigger:
+          $ref: "#/components/schemas/OpsCanvasHandoffTrigger"
+        handoffPromptTemplate:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        requireOwnerApproval:
+          type: boolean
+          default: true
+        enabled:
+          type: boolean
+          default: true
+        maxHops:
+          type: integer
+          minimum: 1
+          maximum: 5
+          default: 5
+
+    OpsCanvasHandoffWireMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wire
+        - idempotentReplay
+      properties:
+        wire:
+          $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        idempotentReplay:
+          type: boolean
+
+    UpdateOpsCanvasHandoffWireRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        source:
+          $ref: "#/components/schemas/OpsCanvasHandoffSource"
+        target:
+          $ref: "#/components/schemas/OpsCanvasHandoffTarget"
+        trigger:
+          $ref: "#/components/schemas/OpsCanvasHandoffTrigger"
+        handoffPromptTemplate:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        requireOwnerApproval:
+          type: boolean
+        enabled:
+          type: boolean
+        maxHops:
+          type: integer
+          minimum: 1
+          maximum: 5
+
+    OpsCanvasHandoffWireUpdateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wire
+        - cancelledPendingCount
+        - untouchedRunningDownstreamCount
+      properties:
+        wire:
+          $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        cancelledPendingCount:
+          type: integer
+          minimum: 0
+        untouchedRunningDownstreamCount:
+          type: integer
+          minimum: 0
+
+    DeleteOpsCanvasHandoffWireResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wireId
+        - deleted
+        - cancelledPendingCount
+        - untouchedRunningDownstreamCount
+      properties:
+        wireId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        deleted:
+          type: boolean
+        cancelledPendingCount:
+          type: integer
+          minimum: 0
+        untouchedRunningDownstreamCount:
+          type: integer
+          minimum: 0
+        lastRunReceipt:
+          $ref: "#/components/schemas/OpsCanvasNullableHandoffRunReceipt"
+
+    OpsCanvasHandoffWireDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - operationId
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        reason:
+          type: string
+          maxLength: 240
+
+    OpsCanvasHandoffWireDecisionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wire
+        - receipt
+        - idempotentReplay
+      properties:
+        wire:
+          $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        receipt:
+          $ref: "#/components/schemas/OpsCanvasHandoffRunReceipt"
+        idempotentReplay:
+          type: boolean

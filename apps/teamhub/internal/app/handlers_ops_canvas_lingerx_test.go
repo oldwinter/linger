@@ -537,3 +537,279 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 		t.Fatalf("unexpected exported .canvas counts: nodes=%d edges=%d", len(exported.Nodes), len(exported.Edges))
 	}
 }
+
+type opsCanvasAllowRiskAssessor struct{}
+
+func (opsCanvasAllowRiskAssessor) AssessHandoffRisk(_ context.Context, _ opscanvas.HandoffRiskRequest) (opscanvas.HandoffRiskDecision, error) {
+	return opscanvas.HandoffRiskDecision{}, nil
+}
+
+func TestOpsCanvasHandoffWireHandlersCRUDCycleApproveRejectCutAndAuth(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	syntheticSecret := "sk-" + "proj-WirePromptSecretToken1234567890"
+	broker := realtime.NewBroker(32)
+	var handoffDispatches atomic.Int32
+
+	a := &App{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker: broker,
+	}
+	reader := &opsCanvasHandlerTestReader{
+		raw: map[string]opscanvas.RawState{
+			"ten_1": {
+				Rooms: []opscanvas.RoomRecord{
+					{ID: "r1", Name: "Room 1", UpdatedAt: now},
+					{ID: "r2", Name: "Room 2", ActiveRunCount: 1, UpdatedAt: now},
+				},
+				Agents: []opscanvas.AgentRecord{
+					{ActorID: "a1", DisplayName: "Agent 1", UpdatedAt: now},
+					{ActorID: "a2", DisplayName: "Agent 2", ActiveRunID: "run_live", ActiveRunStatus: "running", UpdatedAt: now},
+				},
+				Tasks: []opscanvas.TaskRecord{
+					{ID: "t1", Title: "Task 1", State: "in_progress", OriginRoomID: "r1", UpdatedAt: now},
+				},
+			},
+		},
+	}
+	svc := opscanvas.New(opscanvas.Config{
+		Reader:   reader,
+		DataRoot: t.TempDir(),
+		HandoffDispatchCallback: func(_ context.Context, _ opscanvas.HandoffDispatchEvent) (opscanvas.HandoffDispatchReceipt, error) {
+			handoffDispatches.Add(1)
+			return opscanvas.HandoffDispatchReceipt{}, nil
+		},
+		HandoffRiskAssessor: opsCanvasAllowRiskAssessor{},
+		EventPublisher:      a.publishOpsCanvasInvalidation,
+		Logger:              a.logger,
+		Now:                 func() time.Time { return now },
+	})
+	a.opsCanvas = svc
+
+	sessionA := localAiTestSessionFor("acc_1", "human_1", "ten_1")
+	sessionB := localAiTestSessionFor("acc_2", "human_2", "ten_1")
+	sub := broker.Subscribe(realtime.HumanEventsTenantTopic("ten_1"))
+	defer sub.Close()
+
+	// 1. Auth (401) & cross-tenant (404) checks across all 6 handoff-wire endpoints.
+	endpoints := []struct {
+		name   string
+		method string
+		path   string
+		body   []byte
+		params gin.Params
+		call   func(*gin.Context)
+	}{
+		{
+			name: "list", method: http.MethodGet, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires",
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}}, call: a.listOpsCanvasHandoffWires,
+		},
+		{
+			name: "create", method: http.MethodPost, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires",
+			body:   []byte(`{"source":{"kind":"room","id":"r1"},"target":{"kind":"agent","id":"a1"},"trigger":"on_complete","handoffPromptTemplate":"Go"}`),
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}}, call: a.createOpsCanvasHandoffWire,
+		},
+		{
+			name: "patch", method: http.MethodPatch, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires/hwire_1",
+			body:   []byte(`{"enabled":false}`),
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}, {Key: "wireId", Value: "hwire_1"}}, call: a.updateOpsCanvasHandoffWire,
+		},
+		{
+			name: "delete", method: http.MethodDelete, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires/hwire_1",
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}, {Key: "wireId", Value: "hwire_1"}}, call: a.deleteOpsCanvasHandoffWire,
+		},
+		{
+			name: "approve", method: http.MethodPost, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires/hwire_1/approve",
+			body:   []byte(`{"operationId":"op_1"}`),
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}, {Key: "wireId", Value: "hwire_1"}}, call: a.approveOpsCanvasHandoffWire,
+		},
+		{
+			name: "reject", method: http.MethodPost, path: "/v0/tenants/ten_other/ops-canvas/handoff-wires/hwire_1/reject",
+			body:   []byte(`{"operationId":"op_1"}`),
+			params: gin.Params{{Key: "tenantId", Value: "ten_other"}, {Key: "wireId", Value: "hwire_1"}}, call: a.rejectOpsCanvasHandoffWire,
+		},
+	}
+	for _, ep := range endpoints {
+		c401, rec401 := opsCanvasTestContext(ep.method, ep.path, ep.body, ep.params, store.GetActiveSessionRow{})
+		ep.call(c401)
+		if rec401.Code != http.StatusUnauthorized {
+			t.Fatalf("%s unauth status=%d want 401", ep.name, rec401.Code)
+		}
+		c404, rec404 := opsCanvasTestContext(ep.method, ep.path, ep.body, ep.params, sessionA)
+		ep.call(c404)
+		if rec404.Code != http.StatusNotFound {
+			t.Fatalf("%s cross-tenant status=%d want 404", ep.name, rec404.Code)
+		}
+	}
+
+	// 2. Self-loop rejected with 409 OPS_CANVAS_WIRE_CYCLE_DETECTED.
+	cSelf, recSelf := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires",
+		[]byte(`{"source":{"kind":"room","id":"r1"},"target":{"kind":"room","id":"r1"},"trigger":"on_complete","handoffPromptTemplate":"Self"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA,
+	)
+	a.createOpsCanvasHandoffWire(cSelf)
+	if recSelf.Code != http.StatusConflict || !strings.Contains(recSelf.Body.String(), "OPS_CANVAS_WIRE_CYCLE_DETECTED") {
+		t.Fatalf("self-loop status=%d body=%s", recSelf.Code, recSelf.Body.String())
+	}
+
+	// 3. Create wire 1 (r1 -> a1) using Idempotency-Key header, then replay -> 200 idempotentReplay=true.
+	cW1, recW1 := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires",
+		[]byte(`{"source":{"kind":"room","id":"r1"},"target":{"kind":"agent","id":"a1"},"trigger":"on_complete","handoffPromptTemplate":"Handoff with `+syntheticSecret+`"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA,
+	)
+	cW1.Request.Header.Set("Idempotency-Key", "idem-wire-http-1")
+	a.createOpsCanvasHandoffWire(cW1)
+	if recW1.Code != http.StatusCreated {
+		t.Fatalf("create wire 1 status=%d body=%s", recW1.Code, recW1.Body.String())
+	}
+	if strings.Contains(recW1.Body.String(), syntheticSecret) {
+		t.Fatalf("create response leaked secret: %s", recW1.Body.String())
+	}
+	var w1Resp httpapi.OpsCanvasHandoffWireMutationResponse
+	if err := json.Unmarshal(recW1.Body.Bytes(), &w1Resp); err != nil {
+		t.Fatalf("unmarshal w1: %v", err)
+	}
+	if !w1Resp.Wire.RequireOwnerApproval || w1Resp.Wire.MaxHops != 5 || w1Resp.Wire.LastRunReceipt != nil {
+		t.Fatalf("unexpected wire 1 defaults: %+v", w1Resp.Wire)
+	}
+
+	// Confirm SSE invalidation fired on create.
+	select {
+	case ev := <-sub.Events():
+		hint, ok := realtime.InvalidationFromEvent(ev)
+		if !ok || hint.Resource != realtime.InvalidateOpsCanvas {
+			t.Fatalf("unexpected SSE event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ops-canvas SSE invalidation on wire create")
+	}
+
+	// Replay with same Idempotency-Key -> 200 idempotentReplay=true.
+	cW1Rep, recW1Rep := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires",
+		[]byte(`{"source":{"kind":"room","id":"r1"},"target":{"kind":"agent","id":"a1"},"trigger":"on_complete","handoffPromptTemplate":"Handoff with `+syntheticSecret+`"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA,
+	)
+	cW1Rep.Request.Header.Set("Idempotency-Key", "idem-wire-http-1")
+	a.createOpsCanvasHandoffWire(cW1Rep)
+	if recW1Rep.Code != http.StatusOK || !strings.Contains(recW1Rep.Body.String(), `"idempotentReplay":true`) {
+		t.Fatalf("replay status=%d body=%s", recW1Rep.Code, recW1Rep.Body.String())
+	}
+
+	// 4. Create wire 2 (a1 -> r2), then attempt closing cycle r2 -> r1 => 409 OPS_CANVAS_WIRE_CYCLE_DETECTED!
+	cW2, recW2 := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires",
+		[]byte(`{"source":{"kind":"agent","id":"a1"},"target":{"kind":"room","id":"r2"},"trigger":"on_complete","handoffPromptTemplate":"Stage 2"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA,
+	)
+	a.createOpsCanvasHandoffWire(cW2)
+	if recW2.Code != http.StatusCreated {
+		t.Fatalf("create wire 2 status=%d body=%s", recW2.Code, recW2.Body.String())
+	}
+
+	cCycle, recCycle := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires",
+		[]byte(`{"source":{"kind":"room","id":"r2"},"target":{"kind":"room","id":"r1"},"trigger":"on_complete","handoffPromptTemplate":"Close 3-node cycle"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}}, sessionA,
+	)
+	a.createOpsCanvasHandoffWire(cCycle)
+	var cycleErrResp httpapi.ErrorResponse
+	if err := json.Unmarshal(recCycle.Body.Bytes(), &cycleErrResp); err != nil {
+		t.Fatalf("unmarshal cycle error response: %v (body=%s)", err, recCycle.Body.String())
+	}
+	if recCycle.Code != http.StatusConflict ||
+		cycleErrResp.Error.Code != "OPS_CANVAS_WIRE_CYCLE_DETECTED" ||
+		!strings.Contains(cycleErrResp.Error.Message, "room:r2 -> room:r1 -> agent:a1 -> room:r2") ||
+		cycleErrResp.Error.Details == nil || len(*cycleErrResp.Error.Details) == 0 ||
+		!strings.Contains((*cycleErrResp.Error.Details)[0].Reason, "room:r2 -> room:r1 -> agent:a1 -> room:r2") {
+		t.Fatalf("3-node cycle status=%d resp=%+v", recCycle.Code, cycleErrResp)
+	}
+
+	// 5. Trigger wire 1 (suspends awaiting_approval) -> cross-account approve gets 404 -> owner approve gets 200 dispatched!
+	receipts, err := svc.TriggerHandoff(context.Background(), opscanvas.HandoffTriggerEvent{
+		TenantID:      "ten_1",
+		Source:        opscanvas.HandoffEndpoint{Kind: opscanvas.HandoffEndpointKindRoom, ID: "r1"},
+		Trigger:       opscanvas.HandoffTriggerOnComplete,
+		SourceEventID: "http-evt-1",
+	})
+	if err != nil || len(receipts) != 1 || receipts[0].Status != opscanvas.HandoffRunStatusAwaitingApproval {
+		t.Fatalf("TriggerHandoff = (%+v, %v), want awaiting_approval", receipts, err)
+	}
+	opID := receipts[0].OperationID
+
+	// Cross-account approve MUST fail with 404 OPS_CANVAS_WIRE_NOT_FOUND.
+	cCrossApp, recCrossApp := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires/"+w1Resp.Wire.WireId+"/approve",
+		[]byte(`{"operationId":"`+opID+`"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "wireId", Value: w1Resp.Wire.WireId}}, sessionB,
+	)
+	a.approveOpsCanvasHandoffWire(cCrossApp)
+	if recCrossApp.Code != http.StatusNotFound || !strings.Contains(recCrossApp.Body.String(), "OPS_CANVAS_WIRE_NOT_FOUND") {
+		t.Fatalf("cross-account approve status=%d body=%s", recCrossApp.Code, recCrossApp.Body.String())
+	}
+
+	// Owner approve succeeds (200 dispatched).
+	cApp, recApp := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires/"+w1Resp.Wire.WireId+"/approve",
+		[]byte(`{"operationId":"`+opID+`"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "wireId", Value: w1Resp.Wire.WireId}}, sessionA,
+	)
+	a.approveOpsCanvasHandoffWire(cApp)
+	if recApp.Code != http.StatusOK || !strings.Contains(recApp.Body.String(), `"status":"dispatched"`) || handoffDispatches.Load() != 1 {
+		t.Fatalf("owner approve status=%d body=%s dispatches=%d", recApp.Code, recApp.Body.String(), handoffDispatches.Load())
+	}
+
+	// Trigger a second awaiting_approval run on wire 1, then Cut-to-Cancel via DELETE ->
+	// a1 is currently idle so untouchedRunningDownstreamCount MUST be honestly 0 (not historical dispatched count 1!),
+	// while cancelledPendingCount=1 and stale approve returns 409 OPS_CANVAS_WIRE_CUT!
+	rec2, err := svc.TriggerHandoff(context.Background(), opscanvas.HandoffTriggerEvent{
+		TenantID:      "ten_1",
+		Source:        opscanvas.HandoffEndpoint{Kind: opscanvas.HandoffEndpointKindRoom, ID: "r1"},
+		Trigger:       opscanvas.HandoffTriggerOnComplete,
+		SourceEventID: "http-evt-2",
+	})
+	if err != nil || len(rec2) != 1 {
+		t.Fatalf("second trigger = (%+v, %v)", rec2, err)
+	}
+	cDel, recDel := opsCanvasTestContext(
+		http.MethodDelete, "/v0/tenants/ten_1/ops-canvas/handoff-wires/"+w1Resp.Wire.WireId,
+		nil,
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "wireId", Value: w1Resp.Wire.WireId}}, sessionA,
+	)
+	a.deleteOpsCanvasHandoffWire(cDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("delete wire status=%d body=%s", recDel.Code, recDel.Body.String())
+	}
+	var delResp httpapi.DeleteOpsCanvasHandoffWireResponse
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("unmarshal delete response: %v", err)
+	}
+	if !delResp.Deleted || delResp.CancelledPendingCount != 1 || delResp.UntouchedRunningDownstreamCount != 0 {
+		t.Fatalf("unexpected delete Cut-to-Cancel counts for idle target a1: %+v", delResp)
+	}
+
+	cStaleApp, recStaleApp := opsCanvasTestContext(
+		http.MethodPost, "/v0/tenants/ten_1/ops-canvas/handoff-wires/"+w1Resp.Wire.WireId+"/approve",
+		[]byte(`{"operationId":"`+rec2[0].OperationID+`"}`),
+		gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "wireId", Value: w1Resp.Wire.WireId}}, sessionA,
+	)
+	a.approveOpsCanvasHandoffWire(cStaleApp)
+	if recStaleApp.Code != http.StatusConflict || !strings.Contains(recStaleApp.Body.String(), "OPS_CANVAS_WIRE_CUT") {
+		t.Fatalf("stale approve after delete status=%d body=%s", recStaleApp.Code, recStaleApp.Body.String())
+	}
+
+	// 6. Verify registerOpsCanvas wires production HandoffDispatchCallback as well.
+	prodApp := &App{
+		cfg:            config.Config{ArtifactStorageRoot: filepath.Join(t.TempDir(), "artifacts")},
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker:         realtime.NewBroker(16),
+		workItems:      workitem.New(nil),
+		taskExecutions: taskexecution.New(nil),
+		reminders:      reminder.New(nil),
+	}
+	prodApp.registerOpsCanvas()
+	if !prodApp.opsCanvas.HasHandoffDispatchCallback() {
+		t.Fatal("registerOpsCanvas MUST inject production HandoffDispatchCallback")
+	}
+}

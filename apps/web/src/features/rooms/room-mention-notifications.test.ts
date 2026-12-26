@@ -20,6 +20,7 @@ import {
   setDesktopNotificationPause,
 } from "./desktop-notification-pause";
 import {
+  filterSubsessionActivityNotices,
   needsYouInboxCount,
   needsYouNoticeKeys,
   needsYouNotices,
@@ -833,5 +834,223 @@ describe("needsYouInbox helpers defensive guards", () => {
     renderNotifications([room("a", { mentions: 3 })], open);
     expect(setBadgeCount).toHaveBeenCalledWith(3);
     await Promise.resolve();
+  });
+
+  it("silences agent_spawned sub-session completion mentions by default while failing open for user_initiated and unknown origins and bypassing approvals", () => {
+    const seen = roomMentionMessages([
+      room("bg_agent", { message: { id: "m1", text: "started" } }),
+      room("user_chat", { message: { id: "m2", text: "started" } }),
+      room("unknown_room", { message: { id: "m3", text: "started" } }),
+    ]);
+    const origins = new Map([
+      ["bg_agent", "agent_spawned" as const],
+      ["user_chat", "user_initiated" as const],
+      ["unknown_room", "unknown" as const],
+    ]);
+    const updatedRooms = [
+      room("bg_agent", {
+        mentions: 1,
+        message: { id: "m4", text: "@Bo background task finished" },
+      }),
+      room("user_chat", {
+        mentions: 1,
+        message: { id: "m5", text: "@Bo user side chat update" },
+      }),
+      room("unknown_room", {
+        mentions: 1,
+        message: { id: "m6", text: "@Bo unknown origin update" },
+      }),
+    ];
+
+    const quietDefault = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        subsessionCompletionNotifications: false,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(quietDefault.map((notice) => notice.roomId)).toEqual([
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    const optedIn = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        subsessionCompletionNotifications: true,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(optedIn.map((notice) => notice.roomId)).toEqual([
+      "bg_agent",
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    const activityFiltered = filterSubsessionActivityNotices(
+      [
+        {
+          body: "Done",
+          eventKind: "completion",
+          id: "n1",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Timed out",
+          eventKind: "failure",
+          id: "n2",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Approve external write",
+          eventKind: "approval",
+          id: "n3",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Which account?",
+          eventKind: "question_card",
+          id: "n4",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Finished",
+          eventKind: "completion",
+          id: "n5",
+          origin: "unknown",
+          title: "Unknown worker",
+        },
+      ],
+      false,
+    );
+    expect(activityFiltered.map((item) => item.id)).toEqual(["n3", "n4", "n5"]);
+
+    // When an agent_spawned room has a pending approval or waiting_for_approval
+    // task, roomMentionNotices MUST NOT hardcode "completion" or suppress it!
+    const approvalPenetration = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        needsYouInbox: {
+          counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+          decisions: [
+            {
+              card: {
+                card_type: "personal_notice",
+                decision_id: "dec_bg_1",
+                decision_owner: human,
+                intent: "decision_requested",
+                kind: "connector_write",
+                requester: agent,
+                status: "pending",
+                title: "Approve external write",
+                version: 1,
+              },
+              created_at: "2026-11-11T00:01:00Z",
+              decision_id: "dec_bg_1",
+              message_id: "m4",
+              room_id: "bg_agent",
+              room_kind: "direct",
+              room_member_decision_allowed: false,
+              room_name: "Room bg_agent",
+              snoozed: false,
+            },
+          ],
+          due_tracking_items: [],
+          generated_at: "2026-11-11T00:02:00Z",
+          herdr_terminals: [],
+          waiting_work_items: [],
+        },
+        subsessionCompletionNotifications: false,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(approvalPenetration.map((notice) => notice.roomId)).toEqual([
+      "bg_agent",
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    // Waiting-for-approval sub-task on an agent_spawned room also penetrates.
+    const waitingTaskPenetration = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        runningTasks: [
+          {
+            assignee_agent_id: agent.id,
+            origin_room_id: "bg_agent",
+            started_at: "2026-11-11T00:01:00Z",
+            status: "waiting_for_approval",
+            task_id: "task_bg_wait",
+            title: "Approve deploy",
+            work_item_id: "wi_bg_wait",
+          },
+        ],
+        subsessionCompletionNotifications: false,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(waitingTaskPenetration.map((notice) => notice.roomId)).toEqual([
+      "bg_agent",
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    // needsYouNotices on an agent_spawned room ALWAYS bypasses quiet mode.
+    const bypassNeedsYou = needsYouNotices(
+      {
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              card_type: "personal_notice",
+              decision_id: "dec_bg_2",
+              decision_owner: human,
+              intent: "decision_requested",
+              kind: "question",
+              requester: agent,
+              status: "pending",
+              title: "Pick target environment",
+              version: 1,
+            },
+            created_at: "2026-11-11T00:01:00Z",
+            decision_id: "dec_bg_2",
+            message_id: "m_dec_2",
+            room_id: "bg_agent",
+            room_kind: "direct",
+            room_member_decision_allowed: false,
+            room_name: "Background Sub-session",
+            snoozed: false,
+          },
+        ],
+        due_tracking_items: [],
+        generated_at: "2026-11-11T00:02:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      },
+      new Set(),
+      {
+        subsessionCompletionNotifications: false,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(bypassNeedsYou.map((item) => item.key)).toEqual([
+      "decision:dec_bg_2",
+    ]);
   });
 });

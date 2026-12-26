@@ -17,11 +17,13 @@ import {
   skillOptionIdentityKey,
   skillOptionRecentKey,
   type ComposerSlashCommand,
+  type ComposerSlashCommandSection,
   type MessageDocumentOption,
   type MessageSkillOption,
   type MessageSkillQuery,
   type MessageSkillSource,
   type SkillSourceFilter,
+  type SlashCommandQuery,
   type SlashPickerItem,
 } from "./message-composer-references";
 import {
@@ -107,7 +109,7 @@ export function useComposerPicker({
   const [skillSourceFilter, setSkillSourceFilter] =
     useState<SkillSourceFilter>("all");
   const [slashCommandQuery, setSlashCommandQuery] =
-    useState<MessageMentionQuery | null>(null);
+    useState<SlashCommandQuery | null>(null);
   const mentionListId = useId();
   const hasNonEmptyMentionQuery = Boolean(mentionQuery?.query);
 
@@ -348,43 +350,58 @@ export function useComposerPicker({
     () => findSlashCommandCandidates(slashCommandQuery, slashCommands),
     [slashCommandQuery, slashCommands],
   );
+  const isChainedSlashQuery = Boolean(
+    slashCommandQuery?.precedingCommands?.length,
+  );
   const slashPickerItems = useMemo<readonly SlashPickerItem[]>(() => {
     const items: SlashPickerItem[] = [];
     const seenRecent = new Set<string>();
-    if (
-      skillQuery &&
-      !skillQuery.query &&
-      effectiveSkillSourceFilter === "all" &&
-      recentSkillKeys.length > 0
-    ) {
-      const rankByKey = new Map(
-        recentSkillKeys.map((key, index) => [key, index] as const),
-      );
-      const recentMatches = matchingSkills
-        .filter((skill) => rankByKey.has(skillOptionRecentKey(skill)))
-        .sort(
-          (left, right) =>
-            (rankByKey.get(skillOptionRecentKey(left)) ?? 999) -
-            (rankByKey.get(skillOptionRecentKey(right)) ?? 999),
-        )
-        .slice(0, MAX_RECENT_PICKER_SKILLS);
-      for (const skill of recentMatches) {
-        seenRecent.add(skillOptionIdentityKey(skill));
-        items.push({ kind: "skill", section: "recent", skill });
+    if (!isChainedSlashQuery) {
+      if (
+        skillQuery &&
+        !skillQuery.query &&
+        effectiveSkillSourceFilter === "all" &&
+        recentSkillKeys.length > 0
+      ) {
+        const rankByKey = new Map(
+          recentSkillKeys.map((key, index) => [key, index] as const),
+        );
+        const recentMatches = matchingSkills
+          .filter((skill) => rankByKey.has(skillOptionRecentKey(skill)))
+          .sort(
+            (left, right) =>
+              (rankByKey.get(skillOptionRecentKey(left)) ?? 999) -
+              (rankByKey.get(skillOptionRecentKey(right)) ?? 999),
+          )
+          .slice(0, MAX_RECENT_PICKER_SKILLS);
+        for (const skill of recentMatches) {
+          seenRecent.add(skillOptionIdentityKey(skill));
+          items.push({ kind: "skill", section: "recent", skill });
+        }
+      }
+      for (const skill of matchingSkills) {
+        if (seenRecent.has(skillOptionIdentityKey(skill))) continue;
+        items.push({ kind: "skill", section: "skills", skill });
       }
     }
-    for (const skill of matchingSkills) {
-      if (seenRecent.has(skillOptionIdentityKey(skill))) continue;
-      items.push({ kind: "skill", section: "skills", skill });
-    }
-    if (!skillQuery?.explicitAgent) {
-      for (const command of matchingSlashCommands) {
-        items.push({ kind: "command", command });
+    if (!skillQuery?.explicitAgent && matchingSlashCommands.length > 0) {
+      const sectionOrder: readonly ComposerSlashCommandSection[] = [
+        "engine",
+        "room",
+        "session",
+      ];
+      for (const section of sectionOrder) {
+        for (const command of matchingSlashCommands) {
+          if ((command.section ?? "room") === section) {
+            items.push({ kind: "command", command });
+          }
+        }
       }
     }
     return items;
   }, [
     effectiveSkillSourceFilter,
+    isChainedSlashQuery,
     matchingSkills,
     matchingSlashCommands,
     recentSkillKeys,
@@ -531,8 +548,13 @@ export function useComposerPicker({
       ? findSlashCommandCandidates(candidateSlashQuery, slashCommands)
       : [];
 
+    const chainedCommandActive = Boolean(
+      candidateSlashQuery?.precedingCommands?.length &&
+      matchingCommands.length > 0,
+    );
+
     let resolvedSkillQuery: MessageSkillQuery | null = null;
-    if (rawSkillQuery && scopedHasSkills) {
+    if (rawSkillQuery && scopedHasSkills && !chainedCommandActive) {
       if (rawSkillQuery.explicitAgent) {
         resolvedSkillQuery = rawSkillQuery;
       } else {

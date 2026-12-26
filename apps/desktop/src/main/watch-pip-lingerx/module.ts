@@ -355,9 +355,10 @@ export class WatchPipModule implements Module {
     this.#platform = options.platform ?? process.platform;
     this.#now = options.now ?? (() => Date.now());
     this.#policySyncer = new WatchPipPolicySyncer((patch) => {
-      const syncFn = this.#options.openKitchen?.syncWatchPipPolicy;
-      if (!syncFn) return Promise.resolve(false);
-      return syncFn(patch);
+      return (
+        this.#options.openKitchen?.syncWatchPipPolicy?.(patch) ??
+        Promise.resolve(false)
+      );
     });
   }
 
@@ -661,6 +662,7 @@ export class WatchPipModule implements Module {
       this.#manualOpen = false;
       this.#releaseWatchingLease();
       this.#destroyWindow();
+      this.#syncDaemonPolicy();
       this.#emitDesktopState(true);
       return { ok: true, state: this.desktopState() };
     }
@@ -1035,6 +1037,17 @@ export class WatchPipModule implements Module {
     let inputYieldActive = false;
 
     if (isCuaFeed) {
+      // An advancing sequence without an image invalidates the old target.
+      if (
+        !incomingFrame &&
+        existing &&
+        sessionView.frameSeq > existing.item.frameSeq
+      ) {
+        this.#recordFramePurgeBarrier(
+          sessionView.sessionId,
+          sessionView.frameSeq,
+        );
+      }
       const evaluated = this.#cuaFeed.evaluate(
         {
           sessionId: sessionView.sessionId,
@@ -1058,9 +1071,9 @@ export class WatchPipModule implements Module {
       feedStatus = evaluated.feedStatus;
       feedDegraded = evaluated.feedDegraded;
       inputYieldActive = evaluated.inputYieldActive;
-      if (privacySuppressed) {
+      if (!safeFrame) {
         this.#lastSafeFrames.delete(sessionView.sessionId);
-      } else if (safeFrame) {
+      } else {
         this.#lastSafeFrames.set(sessionView.sessionId, safeFrame);
       }
     } else if (privacySuppressed) {
@@ -1158,6 +1171,7 @@ export class WatchPipModule implements Module {
       if (!current || !current.item.completing) return;
       this.#stack.delete(sessionId);
       this.#lastSafeFrames.delete(sessionId);
+      this.#cuaFeed.removeSession(sessionId);
       if (!this.#knownSessions.has(sessionId)) {
         this.#minAcceptedFrameSeq.delete(sessionId);
       }
@@ -1239,6 +1253,7 @@ export class WatchPipModule implements Module {
       if (this.#stopping || !this.#airgapPaused) return;
       this.#airgapPaused = false;
       this.#destroyWindow();
+      this.#syncDaemonPolicy();
       this.#emitDesktopState(true);
     }, WATCH_PIP_AIRGAP_AUTO_CLOSE_MS);
     this.#airgapCloseTimer.unref?.();
@@ -1512,6 +1527,7 @@ export class WatchPipModule implements Module {
         this.#windowMinimized = true;
         this.#windowVisible = false;
         this.#releaseWatchingLease();
+        this.#syncDaemonPolicy();
         this.#emitDesktopState();
       }
     });
@@ -1520,6 +1536,7 @@ export class WatchPipModule implements Module {
         this.#windowMinimized = false;
         this.#windowVisible = win.isVisible();
         this.#syncWatchLease();
+        this.#syncDaemonPolicy();
         this.#emitDesktopState();
       }
     });
@@ -1531,6 +1548,7 @@ export class WatchPipModule implements Module {
         this.#windowMinimized = false;
         this.#lastPushedSignature = undefined;
         this.#releaseWatchingLease();
+        this.#syncDaemonPolicy();
         this.#emitDesktopState();
       }
     });
@@ -1702,11 +1720,14 @@ export class WatchPipModule implements Module {
     this.#clearAllTimers();
     this.#releaseWatchingLease();
     this.#lastSafeFrames.clear();
+    this.#cuaFeed.clear();
+    this.#knownSessions.clear();
     this.#stack.clear();
     this.#selectedSessionId = undefined;
     this.#manualOpen = false;
     this.#airgapPaused = false;
     this.#destroyWindow();
+    this.#syncDaemonPolicy();
     this.#emitDesktopState(true);
   }
 
@@ -2163,18 +2184,12 @@ export class WatchPipModule implements Module {
     if (this.#locked) {
       return { privacyVeil: true, privacyReason: "locked" };
     }
-    for (const entry of this.#stack.values()) {
-      if (!entry.item.completing && entry.item.privacyVeil) {
-        return {
-          privacyVeil: true,
-          ...(entry.item.privacyReason
-            ? { privacyReason: entry.item.privacyReason }
-            : {}),
-        };
-      }
-    }
+    // CUA snapshots already include the daemon's effective veil, including
+    // our last lock policy. Echoing it would keep the feed paused on unlock.
+    // Keep displaying that veil locally until the daemon sends a clear frame.
     for (const known of this.#knownSessions.values()) {
-      if (!isActiveOpenKitchenSession(known)) continue;
+      if (known.sourceKind === "cua" || !isActiveOpenKitchenSession(known))
+        continue;
       const privacy = resolveWatchPipPrivacyState(known, false);
       if (privacy.privacyVeil) {
         return privacy;

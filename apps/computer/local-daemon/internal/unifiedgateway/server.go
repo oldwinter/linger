@@ -45,6 +45,7 @@ type Options struct {
 	Catalog                ModelCatalog
 	Speech                 SpeechProvider
 	TTS                    TTSProvider
+	OCR                    OCRProvider
 	Lifecycle              ModelLifecycleController
 	OnIdleUnloadTTLChanged func(ttlSec int)
 	NetworkActivitySnap    func() []networkactivity.Event
@@ -72,6 +73,7 @@ type EndpointURLs struct {
 	OpenAIEmbeddings    string `json:"openai_embeddings"`
 	AudioTranscriptions string `json:"audio_transcriptions"`
 	AudioSpeech         string `json:"audio_speech"`
+	OCR                 string `json:"ocr,omitempty"`
 	Models              string `json:"models"`
 }
 
@@ -181,6 +183,7 @@ type Service struct {
 	catalog                ModelCatalog
 	speech                 SpeechProvider
 	tts                    TTSProvider
+	ocr                    OCRProvider
 	lifecycle              ModelLifecycleController
 	onIdleUnloadTTLChanged func(ttlSec int)
 	networkActivitySnap    func() []networkactivity.Event
@@ -319,6 +322,7 @@ func NewService(opts Options) (*Service, error) {
 		catalog:                opts.Catalog,
 		speech:                 opts.Speech,
 		tts:                    opts.TTS,
+		ocr:                    opts.OCR,
 		lifecycle:              lifecycleCtrl,
 		onIdleUnloadTTLChanged: opts.OnIdleUnloadTTLChanged,
 		networkActivitySnap:    netSnapFn,
@@ -1802,86 +1806,6 @@ func (s *Service) runtimeSecuritySnapshot() (lanEffective bool, port int, boundL
 	return lanEffective, port, boundLANIPs, cfg, key
 }
 
-func (s *Service) listCatalogModels(ctx context.Context) []ModelInfo {
-	if s.catalog == nil {
-		return nil
-	}
-	return s.catalog.ListModels(ctx)
-}
-
-// listAllModels merges installed LLM/Embedding models from ModelCatalog with
-// installed ASR models from SpeechProvider and TTS models from TTSProvider.
-func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
-	var out []ModelInfo
-	seen := make(map[string]struct{})
-	appendUnique := func(items []ModelInfo) {
-		for _, m := range items {
-			id := strings.TrimSpace(m.ID)
-			if id == "" {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, m)
-		}
-	}
-	if s.catalog != nil {
-		// Preserve duplicate-ID rows emitted by the primary catalog so
-		// FindCanonicalModel / ResolveUniqueModel still fail closed on
-		// catalog ambiguity in unit tests and production.
-		primary := s.catalog.ListModels(ctx)
-		out = append(out, primary...)
-		for _, m := range primary {
-			if id := strings.TrimSpace(m.ID); id != "" {
-				seen[id] = struct{}{}
-			}
-		}
-	}
-	if s.speech != nil {
-		appendUnique(s.speech.ListSpeechModels(ctx))
-	}
-	if s.tts != nil {
-		appendUnique(s.tts.ListTTSModels(ctx))
-	}
-	return out
-}
-
-// Models returns valid installed models (canonical ID <= 160 bytes) with
-// exposure status, capabilities, and live request counts.
-func (s *Service) Models(ctx context.Context) []ModelEntry {
-	cfg := s.Config()
-	all := s.listAllModels(ctx)
-	entries := make([]ModelEntry, 0, len(all))
-	for _, m := range all {
-		if !isValidCatalogModel(m) {
-			continue
-		}
-		entries = append(entries, ModelEntry{
-			ID:             m.ID,
-			Name:           m.Name,
-			Kind:           m.EffectiveKind(),
-			Capabilities:   m.EffectiveCapabilities(),
-			PiModel:        m.PiModel,
-			State:          m.State,
-			Engine:         m.Engine,
-			ContextTokens:  m.ContextTokens,
-			SizeBytes:      m.SizeBytes,
-			VRAMBytes:      m.VRAMBytes,
-			Vision:         m.Vision,
-			Reasoning:      m.Reasoning,
-			Efforts:        m.Efforts,
-			Voices:         m.Voices,
-			DefaultVoice:   m.DefaultVoice,
-			MaxConcurrency: m.EffectiveMaxConcurrency(),
-			Exposed:        cfg.IsModelExposed(m.ID),
-			ActiveRequests: s.limiter.ActiveFor(m.ID),
-		})
-	}
-	return entries
-}
-
 // SetActivityHook registers a non-blocking callback invoked whenever in-flight
 // Unified Gateway request activity changes (start/end) so callers such as the
 // Desktop power awake guard can react immediately without polling delay.
@@ -1916,75 +1840,6 @@ func (s *Service) ActiveModelIDs() []string {
 		return nil
 	}
 	return s.limiter.ActiveModelIDs()
-}
-
-// LoadModel loads an installed LLM, embedding, ASR, or TTS model directly via
-// the Daemon without requiring TeamHub (used by the standalone Gateway Console).
-func (s *Service) LoadModel(ctx context.Context, modelID string) error {
-	id := strings.TrimSpace(modelID)
-	if id == "" || len(id) > maxModelIDBytes {
-		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
-	}
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
-	if ambiguous {
-		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
-	}
-	if !found || !model.Installed {
-		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
-	}
-	switch model.EffectiveKind() {
-	case ModelKindAudioTranscription:
-		if s.speech == nil {
-			return &GatewayError{Code: "SPEECH_UNAVAILABLE", Message: "Local speech engine is unavailable.", Status: 503}
-		}
-		return s.speech.LoadModel(ctx, model.ID)
-	case ModelKindAudioSpeech:
-		if s.tts == nil {
-			return &GatewayError{Code: "TTS_UNAVAILABLE", Message: "Local TTS engine is unavailable.", Status: 503}
-		}
-		return s.tts.LoadModel(ctx, model.ID)
-	default:
-		if s.lifecycle != nil {
-			return s.lifecycle.LoadModel(ctx, model.ID)
-		}
-		if s.catalog != nil {
-			return s.catalog.EnsureLoaded(ctx, model.ID)
-		}
-		return &GatewayError{Code: "LOCAL_MODELS_UNAVAILABLE", Message: "Local model library is unavailable.", Status: 503}
-	}
-}
-
-// UnloadModel unloads a loaded LLM, embedding, ASR, or TTS model directly via
-// the Daemon without requiring TeamHub (used by the standalone Gateway Console).
-func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
-	id := strings.TrimSpace(modelID)
-	if id == "" || len(id) > maxModelIDBytes {
-		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
-	}
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
-	if ambiguous {
-		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
-	}
-	if !found || !model.Installed {
-		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
-	}
-	switch model.EffectiveKind() {
-	case ModelKindAudioTranscription:
-		if s.speech == nil {
-			return &GatewayError{Code: "SPEECH_UNAVAILABLE", Message: "Local speech engine is unavailable.", Status: 503}
-		}
-		return s.speech.UnloadModel(ctx, model.ID)
-	case ModelKindAudioSpeech:
-		if s.tts == nil {
-			return &GatewayError{Code: "TTS_UNAVAILABLE", Message: "Local TTS engine is unavailable.", Status: 503}
-		}
-		return s.tts.UnloadModel(ctx, model.ID)
-	default:
-		if s.lifecycle != nil {
-			return s.lifecycle.UnloadModel(ctx, model.ID)
-		}
-		return &GatewayError{Code: "UNLOAD_UNSUPPORTED", Message: "Local model unload controller is unavailable.", Status: 503}
-	}
 }
 
 // NetworkActivitySnapshot returns sanitized process-local network activity events.
@@ -2086,6 +1941,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 			OpenAIEmbeddings:    baseURL + "/embeddings",
 			AudioTranscriptions: baseURL + "/audio/transcriptions",
 			AudioSpeech:         baseURL + "/audio/speech",
+			OCR:                 baseURL + "/ocr",
 			Models:              baseURL + "/models",
 		},
 		LANEnabled:                    cfg.LANEnabled,

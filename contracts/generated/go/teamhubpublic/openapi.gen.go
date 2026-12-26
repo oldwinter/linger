@@ -9953,6 +9953,84 @@ func (e LocalRuntimeType) Valid() bool {
 	}
 }
 
+// Defines values for LocalSandboxPassportBackend.
+const (
+	LocalSandboxPassportBackendBubblewrap     LocalSandboxPassportBackend = "bubblewrap"
+	LocalSandboxPassportBackendLandlock       LocalSandboxPassportBackend = "landlock"
+	LocalSandboxPassportBackendNone           LocalSandboxPassportBackend = "none"
+	LocalSandboxPassportBackendSeatbelt       LocalSandboxPassportBackend = "seatbelt"
+	LocalSandboxPassportBackendWindowsDaclJob LocalSandboxPassportBackend = "windows-dacl-job"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportBackend enum.
+func (e LocalSandboxPassportBackend) Valid() bool {
+	switch e {
+	case LocalSandboxPassportBackendBubblewrap:
+		return true
+	case LocalSandboxPassportBackendLandlock:
+		return true
+	case LocalSandboxPassportBackendNone:
+		return true
+	case LocalSandboxPassportBackendSeatbelt:
+		return true
+	case LocalSandboxPassportBackendWindowsDaclJob:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportDegradedReason.
+const (
+	EnforcementUnverified LocalSandboxPassportDegradedReason = "enforcement_unverified"
+	HelperMissing         LocalSandboxPassportDegradedReason = "helper_missing"
+	NestedSandbox         LocalSandboxPassportDegradedReason = "nested_sandbox"
+	SandboxUnavailable    LocalSandboxPassportDegradedReason = "sandbox_unavailable"
+	UnsupportedKernel     LocalSandboxPassportDegradedReason = "unsupported_kernel"
+	UnsupportedOs         LocalSandboxPassportDegradedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportDegradedReason enum.
+func (e LocalSandboxPassportDegradedReason) Valid() bool {
+	switch e {
+	case EnforcementUnverified:
+		return true
+	case HelperMissing:
+		return true
+	case NestedSandbox:
+		return true
+	case SandboxUnavailable:
+		return true
+	case UnsupportedKernel:
+		return true
+	case UnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportNetworkMode.
+const (
+	AirgapBlocked   LocalSandboxPassportNetworkMode = "airgap_blocked"
+	LoopbackOnly    LocalSandboxPassportNetworkMode = "loopback_only"
+	OutboundAllowed LocalSandboxPassportNetworkMode = "outbound_allowed"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportNetworkMode enum.
+func (e LocalSandboxPassportNetworkMode) Valid() bool {
+	switch e {
+	case AirgapBlocked:
+		return true
+	case LoopbackOnly:
+		return true
+	case OutboundAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSkillCandidateImportability.
 const (
 	LocalSkillCandidateReady       LocalSkillCandidateImportability = "ready"
@@ -11577,6 +11655,7 @@ const (
 	OpsCanvasEdgeKindBlocks      OpsCanvasEdgeKind = "blocks"
 	OpsCanvasEdgeKindConflict    OpsCanvasEdgeKind = "conflict"
 	OpsCanvasEdgeKindContains    OpsCanvasEdgeKind = "contains"
+	OpsCanvasEdgeKindHandoffWire OpsCanvasEdgeKind = "handoff_wire"
 	OpsCanvasEdgeKindQueuedAfter OpsCanvasEdgeKind = "queued_after"
 	OpsCanvasEdgeKindSideChatOf  OpsCanvasEdgeKind = "side_chat_of"
 	OpsCanvasEdgeKindTriggers    OpsCanvasEdgeKind = "triggers"
@@ -11595,11 +11674,103 @@ func (e OpsCanvasEdgeKind) Valid() bool {
 		return true
 	case OpsCanvasEdgeKindContains:
 		return true
+	case OpsCanvasEdgeKindHandoffWire:
+		return true
 	case OpsCanvasEdgeKindQueuedAfter:
 		return true
 	case OpsCanvasEdgeKindSideChatOf:
 		return true
 	case OpsCanvasEdgeKindTriggers:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasHandoffRunStatus.
+const (
+	OpsCanvasHandoffRunStatusAwaitingApproval OpsCanvasHandoffRunStatus = "awaiting_approval"
+	OpsCanvasHandoffRunStatusBlockedCycle     OpsCanvasHandoffRunStatus = "blocked_cycle"
+	OpsCanvasHandoffRunStatusBlockedMaxHops   OpsCanvasHandoffRunStatus = "blocked_max_hops"
+	OpsCanvasHandoffRunStatusCancelled        OpsCanvasHandoffRunStatus = "cancelled"
+	OpsCanvasHandoffRunStatusDispatched       OpsCanvasHandoffRunStatus = "dispatched"
+	OpsCanvasHandoffRunStatusFailed           OpsCanvasHandoffRunStatus = "failed"
+	OpsCanvasHandoffRunStatusQueued           OpsCanvasHandoffRunStatus = "queued"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasHandoffRunStatus enum.
+func (e OpsCanvasHandoffRunStatus) Valid() bool {
+	switch e {
+	case OpsCanvasHandoffRunStatusAwaitingApproval:
+		return true
+	case OpsCanvasHandoffRunStatusBlockedCycle:
+		return true
+	case OpsCanvasHandoffRunStatusBlockedMaxHops:
+		return true
+	case OpsCanvasHandoffRunStatusCancelled:
+		return true
+	case OpsCanvasHandoffRunStatusDispatched:
+		return true
+	case OpsCanvasHandoffRunStatusFailed:
+		return true
+	case OpsCanvasHandoffRunStatusQueued:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasHandoffSourceKind.
+const (
+	OpsCanvasHandoffSourceKindAgent OpsCanvasHandoffSourceKind = "agent"
+	OpsCanvasHandoffSourceKindRoom  OpsCanvasHandoffSourceKind = "room"
+	OpsCanvasHandoffSourceKindTask  OpsCanvasHandoffSourceKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasHandoffSourceKind enum.
+func (e OpsCanvasHandoffSourceKind) Valid() bool {
+	switch e {
+	case OpsCanvasHandoffSourceKindAgent:
+		return true
+	case OpsCanvasHandoffSourceKindRoom:
+		return true
+	case OpsCanvasHandoffSourceKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasHandoffTargetKind.
+const (
+	OpsCanvasHandoffTargetKindAgent OpsCanvasHandoffTargetKind = "agent"
+	OpsCanvasHandoffTargetKindRoom  OpsCanvasHandoffTargetKind = "room"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasHandoffTargetKind enum.
+func (e OpsCanvasHandoffTargetKind) Valid() bool {
+	switch e {
+	case OpsCanvasHandoffTargetKindAgent:
+		return true
+	case OpsCanvasHandoffTargetKindRoom:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasHandoffTrigger.
+const (
+	OpsCanvasHandoffTriggerOnApproval OpsCanvasHandoffTrigger = "on_approval"
+	OpsCanvasHandoffTriggerOnComplete OpsCanvasHandoffTrigger = "on_complete"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasHandoffTrigger enum.
+func (e OpsCanvasHandoffTrigger) Valid() bool {
+	switch e {
+	case OpsCanvasHandoffTriggerOnApproval:
+		return true
+	case OpsCanvasHandoffTriggerOnComplete:
 		return true
 	default:
 		return false
@@ -12724,16 +12895,16 @@ func (e ProactiveMandate) Valid() bool {
 
 // Defines values for ProactiveMandateStrength.
 const (
-	ProactiveMandateStrengthCreate            ProactiveMandateStrength = "create"
-	ProactiveMandateStrengthCreateAndDelegate ProactiveMandateStrength = "create_and_delegate"
+	Create            ProactiveMandateStrength = "create"
+	CreateAndDelegate ProactiveMandateStrength = "create_and_delegate"
 )
 
 // Valid indicates whether the value is a known member of the ProactiveMandateStrength enum.
 func (e ProactiveMandateStrength) Valid() bool {
 	switch e {
-	case ProactiveMandateStrengthCreate:
+	case Create:
 		return true
-	case ProactiveMandateStrengthCreateAndDelegate:
+	case CreateAndDelegate:
 		return true
 	default:
 		return false
@@ -14990,6 +15161,27 @@ func (e StudioLighting) Valid() bool {
 	}
 }
 
+// Defines values for SubsessionOrigin.
+const (
+	SubsessionOriginAgentSpawned  SubsessionOrigin = "agent_spawned"
+	SubsessionOriginUnknown       SubsessionOrigin = "unknown"
+	SubsessionOriginUserInitiated SubsessionOrigin = "user_initiated"
+)
+
+// Valid indicates whether the value is a known member of the SubsessionOrigin enum.
+func (e SubsessionOrigin) Valid() bool {
+	switch e {
+	case SubsessionOriginAgentSpawned:
+		return true
+	case SubsessionOriginUnknown:
+		return true
+	case SubsessionOriginUserInitiated:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SystemModelReasoningEffort.
 const (
 	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
@@ -16348,19 +16540,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
-	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
-	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
+	Allowed UrlPreviewFramingFraming = "allowed"
+	Refused UrlPreviewFramingFraming = "refused"
+	Unknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case UrlPreviewFramingFramingAllowed:
+	case Allowed:
 		return true
-	case UrlPreviewFramingFramingRefused:
+	case Refused:
 		return true
-	case UrlPreviewFramingFramingUnknown:
+	case Unknown:
 		return true
 	default:
 		return false
@@ -18489,6 +18681,18 @@ type Account struct {
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
+}
+
+// AccountNotificationPreferences defines model for AccountNotificationPreferences.
+type AccountNotificationPreferences struct {
+	// SubsessionCompletionNotifications When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
+}
+
+// AccountNotificationPreferencesUpdateRequest defines model for AccountNotificationPreferencesUpdateRequest.
+type AccountNotificationPreferencesUpdateRequest struct {
+	// SubsessionCompletionNotifications Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
 }
 
 // AccountProfile defines model for AccountProfile.
@@ -22016,6 +22220,20 @@ type CreateMobileRelayNodeRequest struct {
 	Url string `json:"url"`
 }
 
+// CreateOpsCanvasHandoffWireRequest defines model for CreateOpsCanvasHandoffWireRequest.
+type CreateOpsCanvasHandoffWireRequest struct {
+	Enabled               *bool                  `json:"enabled,omitempty"`
+	HandoffPromptTemplate string                 `json:"handoffPromptTemplate"`
+	MaxHops               *int                   `json:"maxHops,omitempty"`
+	OperationId           *string                `json:"operationId,omitempty"`
+	RequireOwnerApproval  *bool                  `json:"requireOwnerApproval,omitempty"`
+	Source                OpsCanvasHandoffSource `json:"source"`
+	Target                OpsCanvasHandoffTarget `json:"target"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+}
+
 // CreateOpsCanvasQueueAfterRequest defines model for CreateOpsCanvasQueueAfterRequest.
 type CreateOpsCanvasQueueAfterRequest struct {
 	Note          *string `json:"note,omitempty"`
@@ -23049,6 +23267,15 @@ type DecisionStatus string
 
 // DecisionTriggerSource Whether this approval card was requested from an interactive foreground chat (waits indefinitely) or a background/automation run (auto-expires after the configured background approval TTL).
 type DecisionTriggerSource string
+
+// DeleteOpsCanvasHandoffWireResponse defines model for DeleteOpsCanvasHandoffWireResponse.
+type DeleteOpsCanvasHandoffWireResponse struct {
+	CancelledPendingCount           int                                 `json:"cancelledPendingCount"`
+	Deleted                         bool                                `json:"deleted"`
+	LastRunReceipt                  *OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt,omitempty"`
+	UntouchedRunningDownstreamCount int                                 `json:"untouchedRunningDownstreamCount"`
+	WireId                          string                              `json:"wireId"`
+}
 
 // DesktopHandoffAction defines model for DesktopHandoffAction.
 type DesktopHandoffAction string
@@ -30331,13 +30558,14 @@ type LocalRuntimeDiagnosticStatus string
 
 // LocalRuntimeHealth defines model for LocalRuntimeHealth.
 type LocalRuntimeHealth struct {
-	Communication LocalRuntimeHealthObservation `json:"communication"`
-	Execution     LocalRuntimeHealthObservation `json:"execution"`
-	Files         LocalRuntimeHealthObservation `json:"files"`
-	Model         LocalRuntimeHealthObservation `json:"model"`
-	OverallState  LocalRuntimeHealthState       `json:"overall_state"`
-	Permissions   LocalRuntimeHealthObservation `json:"permissions"`
-	Trigger       LocalRuntimeHealthTrigger     `json:"trigger"`
+	Communication   LocalRuntimeHealthObservation `json:"communication"`
+	Execution       LocalRuntimeHealthObservation `json:"execution"`
+	Files           LocalRuntimeHealthObservation `json:"files"`
+	Model           LocalRuntimeHealthObservation `json:"model"`
+	OverallState    LocalRuntimeHealthState       `json:"overall_state"`
+	Permissions     LocalRuntimeHealthObservation `json:"permissions"`
+	SandboxPassport *LocalSandboxPassport         `json:"sandbox_passport,omitempty"`
+	Trigger         LocalRuntimeHealthTrigger     `json:"trigger"`
 }
 
 // LocalRuntimeHealthTrigger defines model for LocalRuntimeHealth.Trigger.
@@ -30375,6 +30603,34 @@ type LocalRuntimeModulesUpdateRequest struct {
 
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
+
+// LocalSandboxPassport defines model for LocalSandboxPassport.
+type LocalSandboxPassport struct {
+	Backend          LocalSandboxPassportBackend         `json:"backend"`
+	DegradedReason   *LocalSandboxPassportDegradedReason `json:"degraded_reason,omitempty"`
+	DeniedCategories []LocalSandboxPassportSymbol        `json:"denied_categories"`
+
+	// Enforced Backend availability alone does not establish enforcement.
+	Enforced bool `json:"enforced"`
+
+	// GitGatewayRepos Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease.
+	GitGatewayRepos     []string                        `json:"git_gateway_repos"`
+	NetworkMode         LocalSandboxPassportNetworkMode `json:"network_mode"`
+	ReadOnlySweep       bool                            `json:"read_only_sweep"`
+	WritableScopeLabels []LocalSandboxPassportSymbol    `json:"writable_scope_labels"`
+}
+
+// LocalSandboxPassportBackend defines model for LocalSandboxPassportBackend.
+type LocalSandboxPassportBackend string
+
+// LocalSandboxPassportDegradedReason defines model for LocalSandboxPassportDegradedReason.
+type LocalSandboxPassportDegradedReason string
+
+// LocalSandboxPassportNetworkMode defines model for LocalSandboxPassportNetworkMode.
+type LocalSandboxPassportNetworkMode string
+
+// LocalSandboxPassportSymbol defines model for LocalSandboxPassportSymbol.
+type LocalSandboxPassportSymbol = string
 
 // LocalSessionRequest defines model for LocalSessionRequest.
 type LocalSessionRequest struct {
@@ -32115,6 +32371,98 @@ type OpsCanvasGroupGeometry struct {
 	Y       float64   `json:"y"`
 }
 
+// OpsCanvasHandoffRunReceipt defines model for OpsCanvasHandoffRunReceipt.
+type OpsCanvasHandoffRunReceipt struct {
+	ApprovalRequestId *string `json:"approvalRequestId,omitempty"`
+	ChainId           *string `json:"chainId,omitempty"`
+	HopCount          int     `json:"hopCount"`
+	Message           *string `json:"message,omitempty"`
+	OperationId       string  `json:"operationId"`
+	ReasonCode        *string `json:"reasonCode,omitempty"`
+
+	// Status Execution lifecycle status of one handoff wire dispatch attempt.
+	Status    OpsCanvasHandoffRunStatus `json:"status"`
+	UpdatedAt time.Time                 `json:"updatedAt"`
+}
+
+// OpsCanvasHandoffRunStatus Execution lifecycle status of one handoff wire dispatch attempt.
+type OpsCanvasHandoffRunStatus string
+
+// OpsCanvasHandoffSource defines model for OpsCanvasHandoffSource.
+type OpsCanvasHandoffSource struct {
+	Id string `json:"id"`
+
+	// Kind Allowed source entity kinds for a directed live handoff wire.
+	Kind OpsCanvasHandoffSourceKind `json:"kind"`
+}
+
+// OpsCanvasHandoffSourceKind Allowed source entity kinds for a directed live handoff wire.
+type OpsCanvasHandoffSourceKind string
+
+// OpsCanvasHandoffTarget defines model for OpsCanvasHandoffTarget.
+type OpsCanvasHandoffTarget struct {
+	Id string `json:"id"`
+
+	// Kind Allowed downstream target entity kinds for a directed live handoff wire.
+	Kind OpsCanvasHandoffTargetKind `json:"kind"`
+}
+
+// OpsCanvasHandoffTargetKind Allowed downstream target entity kinds for a directed live handoff wire.
+type OpsCanvasHandoffTargetKind string
+
+// OpsCanvasHandoffTrigger Lifecycle event that triggers evaluation of a live handoff wire.
+type OpsCanvasHandoffTrigger string
+
+// OpsCanvasHandoffWire defines model for OpsCanvasHandoffWire.
+type OpsCanvasHandoffWire struct {
+	CreatedAt             time.Time                          `json:"createdAt"`
+	Enabled               bool                               `json:"enabled"`
+	HandoffPromptTemplate string                             `json:"handoffPromptTemplate"`
+	LastRunReceipt        OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt"`
+	MaxHops               int                                `json:"maxHops"`
+	OperationId           *string                            `json:"operationId,omitempty"`
+	PendingRuns           []OpsCanvasHandoffRunReceipt       `json:"pendingRuns"`
+	RequireOwnerApproval  bool                               `json:"requireOwnerApproval"`
+	Source                OpsCanvasHandoffSource             `json:"source"`
+	Target                OpsCanvasHandoffTarget             `json:"target"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
+	UpdatedAt time.Time               `json:"updatedAt"`
+	WireId    string                  `json:"wireId"`
+}
+
+// OpsCanvasHandoffWireDecisionRequest defines model for OpsCanvasHandoffWireDecisionRequest.
+type OpsCanvasHandoffWireDecisionRequest struct {
+	OperationId string  `json:"operationId"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+// OpsCanvasHandoffWireDecisionResponse defines model for OpsCanvasHandoffWireDecisionResponse.
+type OpsCanvasHandoffWireDecisionResponse struct {
+	IdempotentReplay bool                       `json:"idempotentReplay"`
+	Receipt          OpsCanvasHandoffRunReceipt `json:"receipt"`
+	Wire             OpsCanvasHandoffWire       `json:"wire"`
+}
+
+// OpsCanvasHandoffWireListResponse defines model for OpsCanvasHandoffWireListResponse.
+type OpsCanvasHandoffWireListResponse struct {
+	Wires []OpsCanvasHandoffWire `json:"wires"`
+}
+
+// OpsCanvasHandoffWireMutationResponse defines model for OpsCanvasHandoffWireMutationResponse.
+type OpsCanvasHandoffWireMutationResponse struct {
+	IdempotentReplay bool                 `json:"idempotentReplay"`
+	Wire             OpsCanvasHandoffWire `json:"wire"`
+}
+
+// OpsCanvasHandoffWireUpdateResponse defines model for OpsCanvasHandoffWireUpdateResponse.
+type OpsCanvasHandoffWireUpdateResponse struct {
+	CancelledPendingCount           int                  `json:"cancelledPendingCount"`
+	UntouchedRunningDownstreamCount int                  `json:"untouchedRunningDownstreamCount"`
+	Wire                            OpsCanvasHandoffWire `json:"wire"`
+}
+
 // OpsCanvasLayout defines model for OpsCanvasLayout.
 type OpsCanvasLayout struct {
 	Groups    []OpsCanvasGroupGeometry         `json:"groups"`
@@ -32181,6 +32529,9 @@ type OpsCanvasNodeKind string
 // OpsCanvasNodeStatus Real observable lifecycle status of a topology node.
 type OpsCanvasNodeStatus string
 
+// OpsCanvasNullableHandoffRunReceipt defines model for OpsCanvasNullableHandoffRunReceipt.
+type OpsCanvasNullableHandoffRunReceipt = *OpsCanvasHandoffRunReceipt
+
 // OpsCanvasQueueAfterCancelResponse defines model for OpsCanvasQueueAfterCancelResponse.
 type OpsCanvasQueueAfterCancelResponse struct {
 	CancelledAt time.Time          `json:"cancelledAt"`
@@ -32218,13 +32569,14 @@ type OpsCanvasQueueRuleStatus string
 
 // OpsCanvasSnapshotResponse defines model for OpsCanvasSnapshotResponse.
 type OpsCanvasSnapshotResponse struct {
-	Conflicts   []OpsCanvasConflict  `json:"conflicts"`
-	Edges       []OpsCanvasEdge      `json:"edges"`
-	GeneratedAt time.Time            `json:"generatedAt"`
-	Layout      OpsCanvasLayout      `json:"layout"`
-	Nodes       []OpsCanvasNode      `json:"nodes"`
-	QueueRules  []OpsCanvasQueueRule `json:"queueRules"`
-	Revision    string               `json:"revision"`
+	Conflicts    []OpsCanvasConflict     `json:"conflicts"`
+	Edges        []OpsCanvasEdge         `json:"edges"`
+	GeneratedAt  time.Time               `json:"generatedAt"`
+	HandoffWires *[]OpsCanvasHandoffWire `json:"handoffWires,omitempty"`
+	Layout       OpsCanvasLayout         `json:"layout"`
+	Nodes        []OpsCanvasNode         `json:"nodes"`
+	QueueRules   []OpsCanvasQueueRule    `json:"queueRules"`
+	Revision     string                  `json:"revision"`
 }
 
 // OpsCanvasTrigger defines model for OpsCanvasTrigger.
@@ -36042,6 +36394,9 @@ type SideChatSummary struct {
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
 
+	// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+	SubsessionOrigin *SubsessionOrigin `json:"subsession_origin,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId           Id     `json:"tenant_id"`
 	Title              string `json:"title"`
@@ -36369,6 +36724,9 @@ type SubmitTeamBotKnowledgeContributionRequest struct {
 	Tags            *[]string `json:"tags,omitempty"`
 	Title           string    `json:"title"`
 }
+
+// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+type SubsessionOrigin string
 
 // SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
 type SystemModelReasoningEffort string
@@ -38164,6 +38522,19 @@ type UpdateMobileRelaysRequest struct {
 
 	// ManualVirtualNetHosts Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE.
 	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+}
+
+// UpdateOpsCanvasHandoffWireRequest defines model for UpdateOpsCanvasHandoffWireRequest.
+type UpdateOpsCanvasHandoffWireRequest struct {
+	Enabled               *bool                   `json:"enabled,omitempty"`
+	HandoffPromptTemplate *string                 `json:"handoffPromptTemplate,omitempty"`
+	MaxHops               *int                    `json:"maxHops,omitempty"`
+	RequireOwnerApproval  *bool                   `json:"requireOwnerApproval,omitempty"`
+	Source                *OpsCanvasHandoffSource `json:"source,omitempty"`
+	Target                *OpsCanvasHandoffTarget `json:"target,omitempty"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
 }
 
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
@@ -41515,6 +41886,12 @@ type SearchTenantMessagesParams struct {
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
+// CreateOpsCanvasHandoffWireParams defines parameters for CreateOpsCanvasHandoffWire.
+type CreateOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // ListPersonalGoalsParams defines parameters for ListPersonalGoals.
 type ListPersonalGoalsParams struct {
 	Status *ListPersonalGoalsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
@@ -42010,6 +42387,9 @@ type ChangeEmailJSONRequestBody = EmailChangeRequest
 
 // SetAccountGenerationLanguageJSONRequestBody defines body for SetAccountGenerationLanguage for application/json ContentType.
 type SetAccountGenerationLanguageJSONRequestBody = GenerationLanguageRequest
+
+// PutAccountNotificationPreferencesJSONRequestBody defines body for PutAccountNotificationPreferences for application/json ContentType.
+type PutAccountNotificationPreferencesJSONRequestBody = AccountNotificationPreferencesUpdateRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = PasswordChangeRequest
@@ -42688,6 +43068,18 @@ type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 
 // ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
 type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest
+
+// CreateOpsCanvasHandoffWireJSONRequestBody defines body for CreateOpsCanvasHandoffWire for application/json ContentType.
+type CreateOpsCanvasHandoffWireJSONRequestBody = CreateOpsCanvasHandoffWireRequest
+
+// UpdateOpsCanvasHandoffWireJSONRequestBody defines body for UpdateOpsCanvasHandoffWire for application/json ContentType.
+type UpdateOpsCanvasHandoffWireJSONRequestBody = UpdateOpsCanvasHandoffWireRequest
+
+// ApproveOpsCanvasHandoffWireJSONRequestBody defines body for ApproveOpsCanvasHandoffWire for application/json ContentType.
+type ApproveOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRequest
+
+// RejectOpsCanvasHandoffWireJSONRequestBody defines body for RejectOpsCanvasHandoffWire for application/json ContentType.
+type RejectOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRequest
 
 // PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
 type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest

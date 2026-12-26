@@ -49,6 +49,10 @@ type Spec struct {
 	AgentsAuthorized bool
 	// SuppressAgentMetaContexts leaves the Agents' Room Contexts to the caller.
 	SuppressAgentMetaContexts bool
+	// ExcludeCreatorFromMembers records Creator as rooms.created_by_actor_id
+	// without admitting Creator as a member when an Agent spawns a Side Chat
+	// on behalf of its Sponsor for another target peer.
+	ExcludeCreatorFromMembers bool
 }
 
 type Result struct {
@@ -263,7 +267,7 @@ func Create(ctx context.Context, queries *store.Queries, spec Spec) (Result, err
 	}); err != nil {
 		return Result{}, err
 	}
-	if spec.Creator.ID != spec.Owner.ID {
+	if spec.Creator.ID != spec.Owner.ID && !spec.ExcludeCreatorFromMembers {
 		if err := addMember(ctx, queries, room, spec.Creator, spec.Creator, spec.SuppressAgentMetaContexts); err != nil {
 			return Result{}, err
 		}

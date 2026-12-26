@@ -162,6 +162,31 @@ describe("Wave 2B recovery interactions", () => {
   });
 
   describe("Expired approval safe re-request", () => {
+    it.each([
+      ["withdrawn_by_agent", "Withdrawn"],
+      ["stopped_by_user", "Stopped"],
+      ["future_terminal_reason", "Expired"],
+    ])("keeps %s read-only even with a composer", (outcome_code, label) => {
+      const insertComposerDraft = vi.fn();
+      const onDecision = vi.fn();
+      renderWithQuery(
+        <RoomChromeProvider value={makeOutletContext({ insertComposerDraft })}>
+          <DecisionCard
+            card={makeExpiredConnectorCard({ outcome_code })}
+            currentActorId={ACTOR_ALICE.id}
+            messageId="msg-1"
+            onDecision={onDecision}
+            roomId={ROOM_ID}
+            tenantId={TENANT_ID}
+          />
+        </RoomChromeProvider>,
+      );
+      expect(screen.getByText(label)).toBeVisible();
+      expect(screen.queryByText("Request again")).toBeNull();
+      expect(insertComposerDraft).not.toHaveBeenCalled();
+      expect(onDecision).not.toHaveBeenCalled();
+    });
+
     it("appends a sanitized draft into an existing composer draft without calling onDecision or reusing payload digest", async () => {
       const onDecision = vi.fn();
       const card = makeExpiredConnectorCard();

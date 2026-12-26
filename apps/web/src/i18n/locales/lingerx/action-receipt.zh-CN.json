@@ -21,5 +21,16 @@
     "received": "接收 {traffic}",
     "receivedUnknown": "接收 {traffic} · 去向未确认",
     "unknown": "无法确认最终去向。"
+  },
+  "receiptSandbox": {
+    "available": "当前运行时沙箱：{backend} 可用",
+    "degraded": "当前运行时沙箱：不可用",
+    "degradedWithReason": "当前运行时沙箱：不可用（{reason}）",
+    "reasonHelperMissing": "缺少组件",
+    "reasonNestedSandbox": "嵌套沙箱",
+    "reasonUnavailable": "暂不可用",
+    "reasonUnsupportedKernel": "内核不支持",
+    "reasonUnsupportedOs": "系统不支持",
+    "unverified": "当前运行时沙箱：生效状态未验证"
   }
 }

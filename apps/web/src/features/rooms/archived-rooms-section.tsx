@@ -108,6 +108,7 @@ function ArchivedRoomsSectionBody({
         <button
           aria-expanded={expanded}
           className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-voice-readonly=""
           onClick={toggleExpanded}
           type="button"
         >
@@ -142,6 +143,7 @@ function ArchivedRoomsSectionBody({
           <button
             aria-label={t(helperUiMsg.archivedHelpersTitle)}
             className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-readonly=""
             onClick={onOpenArchivedHelpers}
             title={t(helperUiMsg.archivedHelpersTitle)}
             type="button"

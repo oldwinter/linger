@@ -1158,6 +1158,7 @@ export function EvolutionAtlasPage() {
             {hasActiveFilters && visibleNodes.length > 0 ? (
               <Button
                 data-testid="evolution-reset-filters"
+                data-voice-readonly=""
                 onClick={handleResetFilters}
                 size="compact"
                 tone="ghost"
@@ -1291,6 +1292,7 @@ export function EvolutionAtlasPage() {
                 </p>
                 <Button
                   data-testid="evolution-empty-reset"
+                  data-voice-readonly=""
                   onClick={handleResetFilters}
                   size="compact"
                   tone="secondary"

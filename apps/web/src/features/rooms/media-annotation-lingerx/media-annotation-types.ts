@@ -1,4 +1,4 @@
-export type AnnotationTool = "pin" | "box";
+export type AnnotationTool = "pin" | "box" | "redact" | "ocr";
 
 export interface PinAnnotation {
   readonly kind: "pin";
@@ -24,9 +24,29 @@ export interface BoxAnnotation {
   /** Normalized height in (0, 1]. */
   readonly height: number;
   readonly note: string;
+  readonly noteSource?: "ocr";
 }
 
-export type MediaAnnotationItem = PinAnnotation | BoxAnnotation;
+export interface RedactAnnotation {
+  readonly kind: "redact";
+  readonly id: string;
+  /** 1-based display index among redaction masks (separate from numbered pins/boxes). */
+  readonly number: number;
+  /** Normalized top-left horizontal coordinate in [0, 1]. */
+  readonly x: number;
+  /** Normalized top-left vertical coordinate in [0, 1]. */
+  readonly y: number;
+  /** Normalized width in (0, 1]. */
+  readonly width: number;
+  /** Normalized height in (0, 1]. */
+  readonly height: number;
+  readonly note: string;
+}
+
+export type MediaAnnotationItem =
+  | PinAnnotation
+  | BoxAnnotation
+  | RedactAnnotation;
 
 export interface CapturedFrameData {
   readonly dataUrl: string;

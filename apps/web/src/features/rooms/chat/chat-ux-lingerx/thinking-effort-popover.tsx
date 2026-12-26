@@ -35,11 +35,14 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { triggerHistoryTick } from "@/lib/haptics-lingerx";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   agentRuntimeUpdate,
   type LocalComputer,
 } from "../../members/agent-move-target";
+import { isCoarseOrNoHoverDevice } from "../../members/model-picker-ux-lingerx/model-detail-positioning";
 import {
   reasoningEffortLabel,
   reasoningEffortShortLabel,
@@ -57,9 +60,15 @@ import {
   tryAcquireModelSwitchLock,
 } from "../model-recovery-lingerx/model-recovery-turn-store";
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
+import {
+  THINKING_EFFORT_SLIDER_MAX_STOPS,
+  THINKING_EFFORT_SLIDER_MIN_STOPS,
+  ThinkingEffortSlider,
+} from "./thinking-effort-slider";
 
 const POPOVER_MAX_WIDTH_PX = 240;
 const POPOVER_ESTIMATED_HEIGHT_PX = 232;
+const POPOVER_ESTIMATED_HEIGHT_WITH_SLIDER_PX = 268;
 const VIEWPORT_MARGIN_PX = 12;
 const COMPACT_VIEWPORT_MARGIN_PX = 8;
 const POPOVER_GAP_PX = 6;
@@ -112,7 +121,10 @@ interface ErrorState {
   readonly revisionKey: string;
 }
 
-function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
+function computePopoverCoords(
+  triggerRect: DOMRect,
+  showSlider: boolean,
+): PopoverCoords {
   const vw =
     typeof window !== "undefined" && window.innerWidth > 0
       ? window.innerWidth
@@ -155,8 +167,10 @@ function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
     };
   }
 
-  const openAbove =
-    spaceAbove >= POPOVER_ESTIMATED_HEIGHT_PX || spaceAbove >= spaceBelow;
+  const estimatedHeight = showSlider
+    ? POPOVER_ESTIMATED_HEIGHT_WITH_SLIDER_PX
+    : POPOVER_ESTIMATED_HEIGHT_PX;
+  const openAbove = spaceAbove >= estimatedHeight || spaceAbove >= spaceBelow;
 
   if (openAbove) {
     const maxHeight = Math.min(spaceAbove, viewportBudget);
@@ -320,9 +334,24 @@ function ThinkingEffortMenu({
 }: ThinkingEffortMenuProps) {
   const t = useT();
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [focusedEffort, setFocusedEffort] =
+    useState<TeamHubAgentReasoningEffort | null>(null);
   const foundIndex = allowed.indexOf(activeEffort);
   const initialFocusIndex = foundIndex >= 0 ? foundIndex : 0;
   const initialFocusIndexRef = useRef(initialFocusIndex);
+  const optionsDisabled = busy || isPending || workspaceGrantInvalid;
+  const coarsePointer = isCoarseOrNoHoverDevice();
+  const showSlider =
+    allowed.length >= THINKING_EFFORT_SLIDER_MIN_STOPS &&
+    allowed.length <= THINKING_EFFORT_SLIDER_MAX_STOPS;
+
+  const chooseEffort = useCallback(
+    (effort: TeamHubAgentReasoningEffort) => {
+      setFocusedEffort(null);
+      onChooseEffort(effort);
+    },
+    [onChooseEffort],
+  );
 
   // Move focus into the menu on mount only if focus still belongs to the
   // trigger/body/menu — never steal focus from another input or search field.
@@ -345,6 +374,60 @@ function ThinkingEffortMenu({
   }, [allowed.length, menuRef, triggerRef]);
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (isImeComposition(event)) return;
+
+    const noModifier =
+      !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+
+    if (
+      noModifier &&
+      !optionsDisabled &&
+      event.key >= "1" &&
+      event.key <= "4"
+    ) {
+      const slotIndex = Number(event.key) - 1;
+      if (slotIndex < Math.min(4, allowed.length)) {
+        const chosen = allowed[slotIndex];
+        if (chosen) {
+          event.preventDefault();
+          chooseEffort(chosen);
+          return;
+        }
+      }
+    }
+
+    if (
+      noModifier &&
+      !optionsDisabled &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    ) {
+      const effortButtons = itemRefs.current.slice(0, allowed.length);
+      const focusedIndex = effortButtons.findIndex(
+        (node) => node === document.activeElement,
+      );
+      const currentEffortIndex =
+        focusedIndex >= 0
+          ? focusedIndex
+          : Math.max(0, allowed.indexOf(activeEffort));
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const nextEffortIndex = Math.max(
+        0,
+        Math.min(allowed.length - 1, currentEffortIndex + delta),
+      );
+      event.preventDefault();
+      if (nextEffortIndex !== currentEffortIndex) {
+        triggerHistoryTick(
+          nextEffortIndex === 0 || nextEffortIndex === allowed.length - 1,
+        );
+      }
+      const target = effortButtons[nextEffortIndex];
+      if (target && !target.disabled) {
+        setFocusedEffort(allowed[nextEffortIndex] ?? null);
+        target.focus({ preventScroll: true });
+      }
+      return;
+    }
+
     const focusable = itemRefs.current.filter(
       (node): node is HTMLButtonElement => node !== null && !node.disabled,
     );
@@ -370,8 +453,6 @@ function ThinkingEffortMenu({
     focusable[nextIndex]?.focus({ preventScroll: true });
   }
 
-  const optionsDisabled = busy || isPending || workspaceGrantInvalid;
-
   const content = (
     <div
       aria-label={t(m.thinkingPopoverHeading)}
@@ -389,6 +470,7 @@ function ThinkingEffortMenu({
           : { top: coords.top }),
         left: coords.left,
         maxHeight: coords.maxHeight,
+        ...(showSlider ? { width: "min(236px, calc(100vw - 2rem))" } : {}),
       }}
       tabIndex={-1}
     >
@@ -408,54 +490,34 @@ function ThinkingEffortMenu({
         ) : null}
       </div>
 
+      {showSlider ? (
+        <div className="px-1.5 pt-0.5 pb-1.5">
+          <ThinkingEffortSlider
+            activeEffort={activeEffort}
+            allowed={allowed}
+            disabled={optionsDisabled}
+            onChooseEffort={chooseEffort}
+            previewEffort={focusedEffort}
+          />
+        </div>
+      ) : null}
+
       <div className="space-y-0.5">
-        {allowed.map((effort, index) => {
-          const selected = effort === activeEffort;
-          const isDefault = effort === defaultEffort;
-          const label = reasoningEffortShortLabel(effort, t);
-          return (
-            <button
-              aria-checked={selected}
-              className={cn(
-                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-100 focus-visible:bg-accent focus-visible:outline-none motion-reduce:transition-none",
-                selected
-                  ? "bg-accent/70 font-medium text-foreground"
-                  : "text-foreground/90 hover:bg-accent",
-                optionsDisabled && "cursor-not-allowed opacity-55",
-              )}
-              data-effort-option={effort}
-              data-voice-risk="never"
-              disabled={optionsDisabled}
-              key={effort}
-              onClick={() => onChooseEffort(effort)}
-              ref={(node) => {
-                itemRefs.current[index] = node;
-              }}
-              role="menuitemradio"
-              tabIndex={selected && !optionsDisabled ? 0 : -1}
-              type="button"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate">{label}</span>
-                {isDefault ? (
-                  <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
-                    {t(m.thinkingDefaultBadge)}
-                  </span>
-                ) : null}
-              </span>
-              <span className="inline-flex size-4 shrink-0 items-center justify-center">
-                {selected ? (
-                  <Icon
-                    aria-hidden="true"
-                    className="text-foreground"
-                    icon={Tick02Icon}
-                    size={13}
-                  />
-                ) : null}
-              </span>
-            </button>
-          );
-        })}
+        {allowed.map((effort, index) => (
+          <ThinkingEffortOptionRow
+            buttonRef={(node) => {
+              itemRefs.current[index] = node;
+            }}
+            effort={effort}
+            isDefault={effort === defaultEffort}
+            key={effort}
+            onChoose={() => chooseEffort(effort)}
+            onFocus={() => setFocusedEffort(effort)}
+            optionsDisabled={optionsDisabled}
+            selected={effort === activeEffort}
+            shortcutIndex={index < 4 && !coarsePointer ? index + 1 : undefined}
+          />
+        ))}
       </div>
 
       {workspaceGrantInvalid ? (
@@ -491,6 +553,7 @@ function ThinkingEffortMenu({
         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:outline-none motion-reduce:transition-none"
         data-testid="thinking-effort-open-settings"
         onClick={onOpenFullSettings}
+        onFocus={() => setFocusedEffort(null)}
         ref={(node) => {
           itemRefs.current[allowed.length] = node;
         }}
@@ -511,6 +574,80 @@ function ThinkingEffortMenu({
 
   if (typeof document === "undefined") return content;
   return createPortal(content, document.body);
+}
+
+function ThinkingEffortOptionRow({
+  buttonRef,
+  effort,
+  isDefault,
+  onChoose,
+  onFocus,
+  optionsDisabled,
+  selected,
+  shortcutIndex,
+}: {
+  readonly buttonRef: (node: HTMLButtonElement | null) => void;
+  readonly effort: TeamHubAgentReasoningEffort;
+  readonly isDefault: boolean;
+  readonly onChoose: () => void;
+  readonly onFocus: () => void;
+  readonly optionsDisabled: boolean;
+  readonly selected: boolean;
+  readonly shortcutIndex: number | undefined;
+}) {
+  const t = useT();
+  const label = reasoningEffortShortLabel(effort, t);
+  return (
+    <button
+      aria-checked={selected}
+      className={cn(
+        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-100 focus-visible:bg-accent focus-visible:outline-none motion-reduce:transition-none",
+        selected
+          ? "bg-accent/70 font-medium text-foreground"
+          : "text-foreground/90 hover:bg-accent",
+        optionsDisabled && "cursor-not-allowed opacity-55",
+      )}
+      data-effort-option={effort}
+      data-voice-risk="never"
+      disabled={optionsDisabled}
+      onClick={onChoose}
+      onFocus={onFocus}
+      ref={buttonRef}
+      role="menuitemradio"
+      tabIndex={selected && !optionsDisabled ? 0 : -1}
+      type="button"
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="truncate">{label}</span>
+        {isDefault ? (
+          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+            {t(m.thinkingDefaultBadge)}
+          </span>
+        ) : null}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        {shortcutIndex !== undefined ? (
+          <kbd
+            aria-hidden="true"
+            className="pointer-events-none inline-flex size-4 shrink-0 items-center justify-center rounded border border-border bg-muted/60 font-mono text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
+            data-effort-shortcut={shortcutIndex}
+          >
+            {shortcutIndex}
+          </kbd>
+        ) : null}
+        <span className="inline-flex size-4 shrink-0 items-center justify-center">
+          {selected ? (
+            <Icon
+              aria-hidden="true"
+              className="text-foreground"
+              icon={Tick02Icon}
+              size={13}
+            />
+          ) : null}
+        </span>
+      </span>
+    </button>
+  );
 }
 
 interface UpdateEffortInput {
@@ -711,13 +848,22 @@ export function ThinkingEffortPopover({
     tenantId,
   });
 
+  const showSlider = Boolean(
+    resolved &&
+    resolved.allowed.length >= THINKING_EFFORT_SLIDER_MIN_STOPS &&
+    resolved.allowed.length <= THINKING_EFFORT_SLIDER_MAX_STOPS,
+  );
+
   // Sync portal coordinates on open, window resize, and ancestor scroll.
   useLayoutEffect(() => {
     if (!isOpen || !triggerRef.current) return;
     const syncCoords = () => {
       if (!triggerRef.current) return;
       setCoords(
-        computePopoverCoords(triggerRef.current.getBoundingClientRect()),
+        computePopoverCoords(
+          triggerRef.current.getBoundingClientRect(),
+          showSlider,
+        ),
       );
     };
     syncCoords();
@@ -727,7 +873,7 @@ export function ThinkingEffortPopover({
       window.removeEventListener("resize", syncCoords);
       window.removeEventListener("scroll", syncCoords, true);
     };
-  }, [isOpen]);
+  }, [isOpen, showSlider]);
 
   const closePopover = useCallback(() => setOpen(false), []);
   usePopoverDismiss({

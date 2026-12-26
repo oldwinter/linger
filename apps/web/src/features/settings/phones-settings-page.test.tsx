@@ -703,7 +703,10 @@ describe("Settings › Phones", () => {
       },
       devices: [],
     };
-    let listener: ((next: unknown) => void) | undefined;
+    const listeners = new Set<(next: unknown) => void>();
+    const listener = (next: unknown) => {
+      for (const callback of listeners) callback(next);
+    };
     const run = vi.fn(async (command: { op: string }) => {
       if (command.op === "pairing.open") {
         currentState = {
@@ -725,10 +728,8 @@ describe("Settings › Phones", () => {
       mobileCompanion: {
         getState: vi.fn(async () => currentState),
         onState: vi.fn((cb: (next: unknown) => void) => {
-          listener = cb;
-          return () => {
-            if (listener === cb) listener = undefined;
-          };
+          listeners.add(cb);
+          return () => listeners.delete(cb);
         }),
         openWindow,
         run,
@@ -751,7 +752,7 @@ describe("Settings › Phones", () => {
       expect(
         await screen.findByText(/https:\/\/192\.168\.1\.42:48210/),
       ).toBeVisible();
-      expect(listPhones).not.toHaveBeenCalled();
+      expect(listPhones).toHaveBeenCalled();
 
       // Open pairing shows formatted 6-digit PIN and safe SVG QR code.
       fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));

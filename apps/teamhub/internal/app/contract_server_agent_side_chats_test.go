@@ -24,19 +24,20 @@ import (
 )
 
 type fakeAgentSideChatService struct {
-	rooms        map[string]httpapi.Room
-	memberRooms  map[string]bool
-	list         httpapi.SideChatList
-	created      httpapi.SideChatSummary
-	createErr    error
-	updated      httpapi.SideChatSummary
-	comparison   httpapi.ChatBranchComparison
-	listCalls    int
-	createCalls  int
-	updateCalls  int
-	recapCalls   int
-	compareCalls int
-	deleteCalls  int
+	rooms            map[string]httpapi.Room
+	memberRooms      map[string]bool
+	list             httpapi.SideChatList
+	created          httpapi.SideChatSummary
+	createErr        error
+	createdByAgentID string
+	updated          httpapi.SideChatSummary
+	comparison       httpapi.ChatBranchComparison
+	listCalls        int
+	createCalls      int
+	updateCalls      int
+	recapCalls       int
+	compareCalls     int
+	deleteCalls      int
 }
 
 func (f *fakeAgentSideChatService) IsAgentActiveRoomMember(_ context.Context, _, _, roomID string) (bool, error) {
@@ -61,6 +62,11 @@ func (f *fakeAgentSideChatService) ListSideChats(context.Context, string, string
 }
 func (f *fakeAgentSideChatService) CreateSideChat(context.Context, string, string, httpapi.SideChatCreateRequest) (httpapi.SideChatSummary, error) {
 	f.createCalls++
+	return f.created, f.createErr
+}
+func (f *fakeAgentSideChatService) CreateSideChatByAgentWithOperationID(_ context.Context, _, creatorAgentActorID, _ string, _ httpapi.SideChatCreateRequest, _ string) (httpapi.SideChatSummary, error) {
+	f.createCalls++
+	f.createdByAgentID = creatorAgentActorID
 	return f.created, f.createErr
 }
 func (f *fakeAgentSideChatService) UpdateSideChat(context.Context, string, string, string, httpapi.SideChatUpdateRequest) (httpapi.SideChatSummary, error) {
@@ -171,6 +177,9 @@ func TestAgentSideChatFacadeSecurityAndProjection(t *testing.T) {
 	create := invokeAgentJSON(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", map[string]any{"kind": "standard"})
 	if create.Code != http.StatusCreated || svc.createCalls != 1 {
 		t.Fatalf("Side Chat create status=%d calls=%d body=%s", create.Code, svc.createCalls, create.Body.String())
+	}
+	if svc.createdByAgentID != auth.AgentActorID {
+		t.Fatalf("Side Chat agent creator=%q, want %q", svc.createdByAgentID, auth.AgentActorID)
 	}
 	delete := invokeSideChatJSONWithOperationID(app.deleteAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/delete", map[string]any{"side_chat_id": "side_one", "room_id": "room_ctx"}, "delete-op-1")
 	if delete.Code != http.StatusOK || !strings.Contains(delete.Body.String(), "pending_confirmation") || len(*cards) != 1 {
@@ -319,6 +328,11 @@ func (f *fakeIdempotentAgentSideChatService) CreateSideChatWithOperationID(_ con
 	}
 	f.createCalls++
 	return f.created, nil
+}
+
+func (f *fakeIdempotentAgentSideChatService) CreateSideChatByAgentWithOperationID(ctx context.Context, accountID, creatorAgentActorID, roomID string, req httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
+	f.createdByAgentID = creatorAgentActorID
+	return f.CreateSideChatWithOperationID(ctx, accountID, roomID, req, operationID)
 }
 
 func (f *fakeIdempotentAgentSideChatService) UpdateSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, req httpapi.SideChatUpdateRequest, _ string) (httpapi.SideChatSummary, error) {

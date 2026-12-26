@@ -9,6 +9,9 @@ export const editRecoveryLingerxMessages = defineMessages(
   {
     tier1NoticeRegionAria: "Edit exited and saved to draft",
     tier2NoticeRegionAria: "Recovered unsaved edit",
+    tier1NoticeNavigated: "Your previous edit was saved to the draft",
+    tier2HeadingNavigated:
+      "Your previous edit was kept without overwriting your draft",
     tier1NoticeRemoved:
       "Original message was removed — exited editing and kept your changes as a draft",
     tier1NoticeOutbound:

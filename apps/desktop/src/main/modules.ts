@@ -111,6 +111,8 @@ export interface BusEvents {
       readonly modelInvokes: number;
       readonly gatewayActiveRequests: number | undefined;
       readonly localModelBusyIds: readonly string[] | undefined;
+      readonly herdrCoreWorkingIds?: readonly string[];
+      readonly herdrCoreWatchOnline?: boolean;
     },
   ];
   "runtime.executing_activity": [executing: number];

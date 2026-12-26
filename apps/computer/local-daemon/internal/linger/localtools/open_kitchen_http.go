@@ -184,6 +184,10 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 			m.handleHumanTakeoverControlRequest(w, r, "")
 			return
 
+		case path == "/human-takeover/hints" || strings.HasPrefix(path, "/human-takeover/hints/") || path == "/human-takeover/privacy-exclusions":
+			m.handleHumanTakeoverHintsRequest(w, r, path)
+			return
+
 		case strings.HasPrefix(path, "/sessions/"):
 			m.handleOpenKitchenSessionAction(w, r, strings.TrimPrefix(path, "/sessions/"))
 			return
