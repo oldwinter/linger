@@ -1,6 +1,7 @@
 import type { Audience } from "../privacy-hold-lingerx/membership";
 import type {
   TeamHubMessageDeliveryMode,
+  TeamHubRuntimeDirectives,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
@@ -37,6 +38,7 @@ export type PersistedRoomMessageIntent = PendingRoomMessage & {
   /** After a successful POST, only local cleanup is allowed. */
   confirmedMessageId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
+  runtimeDirectives?: TeamHubRuntimeDirectives;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   attachmentInputs: TeamHubCompositionAttachmentInput[];
   contextDocumentVersionIds: string[];

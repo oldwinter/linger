@@ -591,6 +591,9 @@ export function useRoomMessageDelivery({
         body: sending.wireBody,
         expectedMembership: sending.expectedMembership,
         deliveryMode: sending.deliveryMode,
+        ...(sending.runtimeDirectives
+          ? { runtimeDirectives: sending.runtimeDirectives }
+          : {}),
         voiceLiveTurn: sending.voiceLiveTurn,
         contextDocumentVersionIds: sending.contextDocumentVersionIds,
         documentReferences: sending.documentReferences,
@@ -816,6 +819,9 @@ export function useRoomMessageDelivery({
       mentions: value.mentions,
       ...(value.mentionTokens && Object.keys(value.mentionTokens).length > 0
         ? { mentionTokens: value.mentionTokens }
+        : {}),
+      ...(value.runtimeDirectives
+        ? { runtimeDirectives: value.runtimeDirectives }
         : {}),
       scope: outboxScope,
       documentReferences: value.documentReferences ?? [],

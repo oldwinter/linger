@@ -115,6 +115,9 @@ export type TeamHubTaskSubscription = components["schemas"]["TaskSubscription"];
 export type TeamHubTaskSubscriptionSourceType =
   components["schemas"]["TaskSubscriptionSourceType"];
 export type TeamHubLocalRuntimeType = components["schemas"]["LocalRuntimeType"];
+export type TeamHubRuntimeCommand = components["schemas"]["RuntimeCommand"];
+export type TeamHubRuntimeDirectives =
+  components["schemas"]["RuntimeDirectives"];
 export type TeamHubLocalRuntimeHealth =
   components["schemas"]["LocalRuntimeHealth"];
 export type TeamHubLocalRuntimeHealthObservation =

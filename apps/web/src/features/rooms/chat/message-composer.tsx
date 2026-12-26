@@ -2,6 +2,7 @@ import type { Audience } from "../privacy-hold-lingerx/membership";
 import "@/app/room-chat-surface.css";
 import type {
   TeamHubMessageDeliveryMode,
+  TeamHubRuntimeDirectives,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -165,6 +166,7 @@ import {
 import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-optimize-client";
 import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
 import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
+import { resolveActivePrefixInlineHint } from "./runtime-slash-lingerx/parse-runtime-slash-submission";
 
 export interface MessageComposition {
   expectedMembership?: Audience;
@@ -172,6 +174,7 @@ export interface MessageComposition {
   validateQueuedSend?: () => boolean;
   clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
+  runtimeDirectives?: TeamHubRuntimeDirectives;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
   messageIdempotencyKey?: string;
@@ -831,6 +834,28 @@ function useMessageComposer(
       : undefined;
   function selectSlashCommand(command: ComposerSlashCommand) {
     const query = picker.slashCommandQuery;
+    if (command.mode === "prefix") {
+      if (query) {
+        const before = draft.body.slice(0, query.start);
+        const after = draft.body.slice(query.end);
+        const needsSpace = !after.startsWith(" ");
+        const inserted = `${command.command}${needsSpace ? " " : ""}`;
+        const nextBody = `${before}${inserted}${after}`;
+        const nextCaret = Math.min(
+          before.length + command.command.length + 1,
+          nextBody.length,
+        );
+        draft.pendingCaretRef.current = nextCaret;
+        draft.updateBody(nextBody);
+      } else {
+        const inserted = `${command.command} `;
+        draft.pendingCaretRef.current = inserted.length;
+        draft.updateBody(inserted);
+      }
+      picker.closePicker();
+      draft.textareaRef.current?.focus();
+      return;
+    }
     const remainder = query ? draft.body.slice(query.end).trim() : "";
     draft.updateBody("");
     picker.closePicker();
@@ -1207,6 +1232,7 @@ function MessageComposerView({
           body:
             controller.slashCommands &&
             controller.slashCommands.some((cmd) => {
+              if (cmd.mode === "prefix") return false;
               const trimmed = body.trimStart().toLocaleLowerCase();
               const token = cmd.command.toLocaleLowerCase();
               return trimmed === token || trimmed.startsWith(`${token} `);
@@ -1489,6 +1515,15 @@ function ComposerEditor({
     !voiceMode.entered &&
     !mentionQuery &&
     !slashPickerOpen;
+  const inlinePrefixHint =
+    !slashPickerOpen &&
+    !mentionQuery &&
+    !composition &&
+    !disabled &&
+    !submitting &&
+    !voiceMode.entered
+      ? resolveActivePrefixInlineHint(visibleBody, slashCommands)
+      : null;
   return (
     <div className="message-composer-editor group/editor relative">
       <textarea
@@ -1583,6 +1618,7 @@ function ComposerEditor({
         documentReferences={documentReferences}
         everyoneMentionEnabled={everyoneMentionEnabled}
         highlightContentRef={highlightContentRef}
+        inlinePrefixHint={inlinePrefixHint}
         mentions={mentions}
         mentionTokens={mentionTokens}
         skillOptions={skillOptions}
@@ -1896,6 +1932,7 @@ function ComposerHighlight({
   documentReferences,
   everyoneMentionEnabled,
   highlightContentRef,
+  inlinePrefixHint,
   mentions,
   mentionTokens,
   skillOptions,
@@ -1908,6 +1945,7 @@ function ComposerHighlight({
   documentReferences: RoomComposerDocumentReference[];
   everyoneMentionEnabled?: boolean;
   highlightContentRef: RefObject<HTMLDivElement | null>;
+  inlinePrefixHint?: string | null;
   mentions: TeamHubActorRef[];
   mentionTokens?: Readonly<Record<string, string>>;
   skillOptions: MessageSkillOption[];
@@ -2031,6 +2069,14 @@ function ComposerHighlight({
         ref={highlightContentRef}
       >
         {content}
+        {inlinePrefixHint ? (
+          <span
+            className="pointer-events-none select-none font-normal text-app-placeholder"
+            data-testid="composer-prefix-inline-hint"
+          >
+            {inlinePrefixHint}
+          </span>
+        ) : null}
       </div>
     </div>
   );
