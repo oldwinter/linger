@@ -987,9 +987,501 @@ describe("MeetingReader 3-tab and split view integration", () => {
     const splitBtn = within(reader).getByRole("button", {
       name: "Side-by-side",
     });
+    expect(splitBtn).toHaveAttribute("data-voice-readonly", "");
     await act(async () => {
       fireEvent.click(splitBtn);
     });
     expect(splitBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("handles empty or whitespace-only capture_id safely without mounting workspace hooks", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const entry: TeamHubMemoryEntry = {
+      id: "meeting_empty_capture",
+      kind: "meeting",
+      title: "Draft Sync",
+      path: "Meetings/2026/12/26/Meeting 11-00-00",
+      content: "## Decisions\n\nPending capture metadata.",
+      summary: "",
+      updated_at: "2026-12-26T11:00:00Z",
+      meeting: {
+        capture_id: "   ",
+        started_at: "2026-12-26T11:00:00Z",
+        recording_document_id: "audio_doc",
+        recording_version_id: "audio_v1",
+        recording_filename: "recording.m4a",
+        transcript_document_id: "transcript_doc",
+        transcript_version_id: "transcript_v1",
+        summary_ready: true,
+      },
+    };
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/",
+          element: (
+            <MeetingReader
+              entry={entry}
+              file="summary"
+              onHidden={vi.fn()}
+              onSelectTab={vi.fn()}
+              tenantId={TENANT_ID}
+            />
+          ),
+        },
+      ],
+      { initialEntries: ["/"] },
+    );
+
+    renderWithRuntime(runtime, <RouterProvider router={router} />);
+    const reader = await screen.findByRole("article", { name: "Meeting" });
+    expect(within(reader).queryByRole("button", { name: "Share" })).toBeNull();
+    expect(
+      within(reader).queryByRole("button", { name: "Side-by-side" }),
+    ).toBeNull();
+  });
+});
+
+describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetLanguageForTest();
+  });
+
+  it("omits summary_markdown on POST /share, exports exported_json, shows stripped-memo notice, and errors on includeMemo=true + 501", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const shareBodies: Array<Record<string, unknown>> = [];
+
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share",
+      ({ body }) => {
+        const req = body as Record<string, unknown>;
+        shareBodies.push(req);
+        return {
+          capture_session_id: CAPTURE_ID,
+          title: "Launch Sync",
+          summary_markdown: "Safe summary",
+          memo_included: false,
+          memo_excluded_from_summary: true,
+          exported_markdown: "# Launch Sync\n\nSafe summary",
+          exported_json: {
+            title: "Launch Sync",
+            decisions: ["Ship Wave 1"],
+          },
+          format: "json",
+        };
+      },
+    );
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderWithRuntime(
+      runtime,
+      <MeetingPrivacyShareDialog
+        captureId={CAPTURE_ID}
+        onClose={vi.fn()}
+        summaryMarkdown="Client-side summary that must not be sent"
+        tenantId={TENANT_ID}
+        title="Launch Sync"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "JSON" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    await waitFor(() => expect(shareBodies).toHaveLength(1));
+    expect(shareBodies[0]).not.toHaveProperty("summary_markdown");
+    expect(shareBodies[0]).toEqual({
+      format: "json",
+      include_memo: false,
+      title: "Launch Sync",
+    });
+
+    // Must serialize exported_json ONLY, not outer API response envelope.
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = JSON.parse(String(writeText.mock.calls[0]?.[0])) as Record<
+      string,
+      unknown
+    >;
+    expect(copied).toEqual({
+      title: "Launch Sync",
+      decisions: ["Ship Wave 1"],
+    });
+    expect(copied).not.toHaveProperty("capture_session_id");
+    expect(
+      screen.getByText(
+        "Private-memo content was automatically stripped from the shared summary.",
+      ),
+    ).toBeVisible();
+
+    // When backend returns 501 and user explicitly opted into includeMemo=true, show error and do NOT fake success.
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share",
+      () => teamHubErrorResponse(501, "NOT_IMPLEMENTED", "Unsupported"),
+    );
+
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Include my private memo/ }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    expect(
+      await screen.findByText(
+        "This server version does not support sharing with your private memo yet.",
+      ),
+    ).toBeVisible();
+    expect(writeText).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels Meeting A debounce on switch to Meeting B, drops late PUT/edit responses, and preserves dirty state while typing mid-flight", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const putByCapture: Array<{ captureId: string; text: string }> = [];
+    let resolveInflightPut!: (value: MeetingMemo) => void;
+    let deferFirstPut = true;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      ({ params }) => ({
+        capture_session_id: params.captureSessionId ?? "",
+        memo_markdown:
+          params.captureSessionId === "cap_A"
+            ? "Memo A initial"
+            : "Memo B initial",
+        version: 1,
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "PUT",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      ({ body, params }) => {
+        const req = body as { memo_markdown: string; expected_version: number };
+        const cid = params.captureSessionId ?? "";
+        putByCapture.push({ captureId: cid, text: req.memo_markdown });
+        if (deferFirstPut) {
+          deferFirstPut = false;
+          return new Promise<MeetingMemo>((resolve) => {
+            resolveInflightPut = resolve;
+          });
+        }
+        return {
+          capture_session_id: cid,
+          memo_markdown: req.memo_markdown,
+          version: req.expected_version + 1,
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MeetingMemoPanel captureId="cap_A" tenantId={TENANT_ID} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const textarea = await screen.findByRole("textbox", {
+      name: "Private meeting memo",
+    });
+    await waitFor(() => expect(textarea).toHaveValue("Memo A initial"));
+
+    // Start an in-flight save on Meeting A, then keep typing before it resolves -> dirty must stay true.
+    fireEvent.change(textarea, { target: { value: "Memo A draft 1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save memo" }));
+    await waitFor(() => expect(putByCapture).toHaveLength(1));
+
+    fireEvent.change(textarea, { target: { value: "Memo A draft 2" } });
+    await act(async () => {
+      resolveInflightPut({
+        capture_session_id: "cap_A",
+        memo_markdown: "Memo A draft 1",
+        version: 2,
+      });
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Unsaved changes");
+
+    // Queue a debounced edit on Meeting A, then immediately switch to Meeting B before 1200ms fires.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.change(textarea, { target: { value: "Memo A debounced" } });
+    rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MeetingMemoPanel captureId="cap_B" tenantId={TENANT_ID} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    vi.useRealTimers();
+
+    // Meeting A's debounced timer was cancelled and NEVER wrote to Meeting B.
+    expect(putByCapture.filter((call) => call.captureId === "cap_B")).toEqual(
+      [],
+    );
+    await waitFor(() => expect(textarea).toHaveValue("Memo B initial"));
+
+    // Verify late transcript edit response from Meeting A does not pollute Meeting B's cache.
+    let resolveLateTranscriptEdit:
+      | ((value: MeetingTranscriptWorkspace) => void)
+      | undefined;
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
+      ({ params }) => ({
+        ...createSampleTranscript(),
+        capture_session_id: params.captureSessionId ?? "",
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits",
+      () =>
+        new Promise<MeetingTranscriptWorkspace>((resolve) => {
+          resolveLateTranscriptEdit = resolve;
+        }),
+    );
+
+    const transcriptRender = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MeetingTranscriptCorrector
+              captureId="cap_A"
+              mode="correcting"
+              onModeChange={vi.fn()}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const editBtns = await transcriptRender.findAllByRole("button", {
+      name: "Edit text",
+    });
+    fireEvent.click(editBtns[0]!);
+    fireEvent.change(
+      transcriptRender.getByRole("textbox", { name: "Edit text" }),
+      { target: { value: "Late edit A" } },
+    );
+    fireEvent.click(
+      transcriptRender.getByRole("button", { name: "Save line" }),
+    );
+    await waitFor(() => expect(resolveLateTranscriptEdit).toBeDefined());
+
+    // Switch to Meeting B before Meeting A's edit resolves.
+    transcriptRender.rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MeetingTranscriptCorrector
+              captureId="cap_B"
+              mode="correcting"
+              onModeChange={vi.fn()}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      resolveLateTranscriptEdit?.({
+        ...createSampleTranscript(),
+        capture_session_id: "cap_A",
+        revision_version: 2,
+      });
+    });
+
+    // Meeting B's cached transcript must remain clean (revision_version 1, never overwritten by cap_A's version 2).
+    const cachedB = queryClient.getQueryData<MeetingTranscriptWorkspace>([
+      "teamhub",
+      TENANT_ID,
+      "meeting-workspace",
+      "transcript",
+      "cap_B",
+    ]);
+    expect(cachedB?.revision_version ?? 1).toBe(1);
+    expect(
+      transcriptRender.queryByRole("textbox", { name: "Edit text" }),
+    ).toBeNull();
+  });
+
+  it("keeps MeetingSpeakerPopover open with inline error and preserved input when speaker API fails", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const transcript = createSampleTranscript();
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
+      () => transcript,
+    );
+    onWorkspaceRoute(
+      runtime,
+      "PUT",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}",
+      () => teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Memory offline"),
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingTranscriptCorrector
+        captureId={CAPTURE_ID}
+        mode="correcting"
+        onModeChange={vi.fn()}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const speakerBtn = (
+      await screen.findAllByRole("button", { name: /Speaker 1/ })
+    )[0]!;
+    fireEvent.click(speakerBtn);
+    const popover = screen.getByRole("dialog", { name: "Speaker settings" });
+    const nameInput = within(popover).getByRole("textbox", {
+      name: "Display name",
+    });
+    fireEvent.change(nameInput, { target: { value: "Preserved Name" } });
+    fireEvent.click(within(popover).getByRole("button", { name: "Apply" }));
+
+    // Popover stays open, shows inline error, and preserves the user's typed name.
+    expect(await within(popover).findByRole("alert")).toHaveTextContent(
+      /Personal memory service is temporarily unavailable/,
+    );
+    expect(nameInput).toHaveValue("Preserved Name");
+  });
+
+  it("invalidates preferences on custom template delete, falls back cleanly if selected, and handles delete rejection inline", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let templates: MeetingSummaryTemplate[] = [
+      ...createBuiltinTemplates(),
+      {
+        id: "custom_tpl_1",
+        slug: "custom-arch",
+        is_builtin: false,
+        is_favorite: false,
+        name: { en: "Custom Arch", zh_cn: "" },
+        description: { en: "Custom review template", zh_cn: "" },
+        sections: [],
+        prompt_instructions: "",
+        allowed_variables: [],
+        default_length_mode: "standard",
+      },
+    ];
+    let prefsFetchCount = 0;
+    let shouldFailDelete = true;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/templates",
+      () => ({
+        items: templates,
+        series_defaults: [],
+        allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/preferences",
+      () => {
+        prefsFetchCount += 1;
+        return {
+          auto_summarize_meetings: true,
+          default_template_id: templates.some((t) => t.id === "custom_tpl_1")
+            ? "custom_tpl_1"
+            : "auto",
+          default_length_mode: "standard",
+          auto_format_preference: { instructions: "", variables: [] },
+          allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+        };
+      },
+    );
+    onWorkspaceRoute(
+      runtime,
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}",
+      ({ params }) => {
+        if (shouldFailDelete) {
+          return teamHubErrorResponse(
+            503,
+            "MEMORY_UNAVAILABLE",
+            "Delete failed",
+          );
+        }
+        templates = templates.filter((item) => item.id !== params.templateId);
+        return undefined;
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingSummaryControls
+        captureId={CAPTURE_ID}
+        entryId="entry_1"
+        summaryReady
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    // Wait for custom template to be active, then open Template Manager dialog.
+    expect(
+      await screen.findByRole("button", { name: /Template:.*Custom Arch/ }),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Template:.*Custom Arch/ }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /Customize templates/ }),
+    );
+    const deleteBtn = await screen.findByRole("button", {
+      name: "Delete template",
+    });
+    fireEvent.click(deleteBtn);
+
+    // First delete attempt rejects -> inline error inside ConfirmDialog, no unhandled rejection.
+    const confirmDeleteBtn = screen.getByRole("button", { name: "Delete" });
+    fireEvent.click(confirmDeleteBtn);
+    expect(
+      await screen.findByText(
+        /Personal memory service is temporarily unavailable/,
+      ),
+    ).toBeVisible();
+
+    // Retry succeeds -> preferences query is invalidated and SummaryControls falls back to Auto.
+    const fetchesBeforeSuccess = prefsFetchCount;
+    shouldFailDelete = false;
+    fireEvent.click(confirmDeleteBtn);
+
+    await waitFor(() =>
+      expect(prefsFetchCount).toBeGreaterThan(fetchesBeforeSuccess),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Template:.*Auto/ }),
+      ).toBeVisible(),
+    );
   });
 });

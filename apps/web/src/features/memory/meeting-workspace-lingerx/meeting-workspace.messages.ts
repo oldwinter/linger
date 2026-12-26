@@ -55,8 +55,10 @@ export const meetingWorkspaceMessages = defineMessages("meetingWorkspace", {
   shareRoomEmpty: "No Rooms available",
   shareSendToRoomAction: "Send to Room",
   shareSentToRoomStatus: "Shared to {room}",
-  sharePreviewLabel: "Preview",
-  shareGeneratingPreview: "Preparing share payload…",
+  shareMemoStrippedNotice:
+    "Private-memo content was automatically stripped from the shared summary.",
+  shareWithMemoUnsupportedError:
+    "This server version does not support sharing with your private memo yet.",
 
   // Transcript corrector
   transcriptModeLabel: "Transcript mode",
@@ -88,6 +90,7 @@ export const meetingWorkspaceMessages = defineMessages("meetingWorkspace", {
     "The transcript changed elsewhere. Your draft is kept — refresh to load the latest version.",
   transcriptConflictRefresh: "Refresh latest",
   transcriptSeekTimestamp: "Jump recording to {time}",
+  transcriptDefaultSpeaker: "Speaker",
 
   // Speaker popover
   speakerPopoverLabel: "Speaker settings",
@@ -209,7 +212,6 @@ export const meetingWorkspaceMessages = defineMessages("meetingWorkspace", {
   prefSelfProfileSummary: "{name} (default slot: {slot})",
   prefSelfProfileClear: "Clear profile",
   prefSeriesDefaultsHeading: "Recurring series defaults",
-  prefSeriesDefaultsEmpty: "No recurring series overrides configured.",
   prefSeriesRemoveDefault: "Remove override",
   prefSaveAction: "Save preferences",
   prefSavedStatus: "Preferences saved",

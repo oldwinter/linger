@@ -114,6 +114,8 @@ export function MeetingTemplateManagerDialog({
   const [formError, setFormError] = useState<string | null>(null);
   const [deletingTemplate, setDeletingTemplate] =
     useState<MeetingSummaryTemplate | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [templatesError, setTemplatesError] = useState<string | null>(null);
 
   const prefs = preferencesQuery.data;
   const templates = useMemo(
@@ -137,7 +139,9 @@ export function MeetingTemplateManagerDialog({
   const [autoInstructions, setAutoInstructions] = useState(
     prefs?.auto_format_preference.instructions ?? "",
   );
-  const [autoHydrated, setAutoHydrated] = useState(Boolean(prefs));
+  const [autoHydratedTenantId, setAutoHydratedTenantId] = useState<
+    string | null
+  >(prefs ? tenantId : null);
   const [autoError, setAutoError] = useState<string | null>(null);
   const [autoSaved, setAutoSaved] = useState(false);
 
@@ -151,19 +155,45 @@ export function MeetingTemplateManagerDialog({
     useState<MeetingSummaryLengthMode>(
       prefs?.default_length_mode ?? "standard",
     );
-  const [prefsHydrated, setPrefsHydrated] = useState(Boolean(prefs));
+  const [prefsHydratedTenantId, setPrefsHydratedTenantId] = useState<
+    string | null
+  >(prefs ? tenantId : null);
   const [prefsError, setPrefsError] = useState<string | null>(null);
   const [prefsSaved, setPrefsSaved] = useState(false);
 
-  if (prefs && !autoHydrated) {
-    setAutoHydrated(true);
+  if (prefs && autoHydratedTenantId !== tenantId) {
+    setAutoHydratedTenantId(tenantId);
     setAutoInstructions(prefs.auto_format_preference.instructions);
+    setAutoError(null);
+    setAutoSaved(false);
+  } else if (
+    !prefs &&
+    autoHydratedTenantId !== null &&
+    autoHydratedTenantId !== tenantId
+  ) {
+    setAutoHydratedTenantId(null);
+    setAutoInstructions("");
+    setAutoError(null);
+    setAutoSaved(false);
   }
-  if (prefs && !prefsHydrated) {
-    setPrefsHydrated(true);
+  if (prefs && prefsHydratedTenantId !== tenantId) {
+    setPrefsHydratedTenantId(tenantId);
     setAutoSummarize(prefs.auto_summarize_meetings);
     setDefaultTemplateId(prefs.default_template_id);
     setDefaultLengthMode(prefs.default_length_mode);
+    setPrefsError(null);
+    setPrefsSaved(false);
+  } else if (
+    !prefs &&
+    prefsHydratedTenantId !== null &&
+    prefsHydratedTenantId !== tenantId
+  ) {
+    setPrefsHydratedTenantId(null);
+    setAutoSummarize(true);
+    setDefaultTemplateId("auto");
+    setDefaultLengthMode("standard");
+    setPrefsError(null);
+    setPrefsSaved(false);
   }
 
   function templateDisplayName(template: MeetingSummaryTemplate): string {
@@ -242,6 +272,9 @@ export function MeetingTemplateManagerDialog({
       .map((sec) => ({
         key: sec.key.trim(),
         heading_en: sec.heading_en.trim(),
+        ...(sec.heading_zh_cn?.trim()
+          ? { heading_zh_cn: sec.heading_zh_cn.trim() }
+          : {}),
         ...(sec.guidance?.trim() ? { guidance: sec.guidance.trim() } : {}),
       }));
 
@@ -251,12 +284,8 @@ export function MeetingTemplateManagerDialog({
           templateId: form.editingId,
           body: {
             name_en: trimmedName,
-            ...(form.nameZhCn.trim()
-              ? { name_zh_cn: form.nameZhCn.trim() }
-              : {}),
-            ...(form.descriptionEn.trim()
-              ? { description_en: form.descriptionEn.trim() }
-              : {}),
+            name_zh_cn: form.nameZhCn.trim(),
+            description_en: form.descriptionEn.trim(),
             default_length_mode: form.defaultLengthMode,
             prompt_instructions: form.promptInstructions,
             sections: cleanedSections,
@@ -687,6 +716,12 @@ export function MeetingTemplateManagerDialog({
               </div>
             ) : null}
 
+            {templatesError ? (
+              <p className="text-xs text-app-danger" role="alert">
+                {templatesError}
+              </p>
+            ) : null}
+
             <div className="max-h-80 space-y-2 overflow-y-auto pr-0.5">
               {templates.map((template) => (
                 <div
@@ -723,12 +758,19 @@ export function MeetingTemplateManagerDialog({
                           ? "text-app-warning"
                           : "text-app-muted"
                       }`}
-                      onClick={() =>
-                        toggleFavorite.mutate({
-                          templateId: template.id,
-                          body: { is_favorite: !template.is_favorite },
-                        })
-                      }
+                      onClick={() => {
+                        setTemplatesError(null);
+                        void toggleFavorite
+                          .mutateAsync({
+                            templateId: template.id,
+                            body: { is_favorite: !template.is_favorite },
+                          })
+                          .catch((error: unknown) => {
+                            setTemplatesError(
+                              formatMeetingWorkspaceError(error, t),
+                            );
+                          });
+                      }}
                       type="button"
                     >
                       <Icon icon={StarIcon} size={14} />
@@ -746,7 +788,10 @@ export function MeetingTemplateManagerDialog({
                         <Button
                           aria-label={t(m.templateDeleteAction)}
                           data-voice-risk="never"
-                          onClick={() => setDeletingTemplate(template)}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeletingTemplate(template);
+                          }}
                           size="compactIcon"
                           tone="ghost"
                           type="button"
@@ -979,15 +1024,22 @@ export function MeetingTemplateManagerDialog({
                       <div className="flex flex-wrap items-center gap-2">
                         <Select
                           aria-label={t(m.prefDefaultTemplateLabel)}
-                          onValueChange={(nextTemplateId) =>
-                            putSeriesDefault.mutate({
-                              calendarSeriesId: series.calendar_series_id,
-                              body: {
-                                template_id: nextTemplateId,
-                                length_mode: series.length_mode,
-                              },
-                            })
-                          }
+                          onValueChange={(nextTemplateId) => {
+                            setPrefsError(null);
+                            void putSeriesDefault
+                              .mutateAsync({
+                                calendarSeriesId: series.calendar_series_id,
+                                body: {
+                                  template_id: nextTemplateId,
+                                  length_mode: series.length_mode,
+                                },
+                              })
+                              .catch((error: unknown) => {
+                                setPrefsError(
+                                  formatMeetingWorkspaceError(error, t),
+                                );
+                              });
+                          }}
                           value={series.template_id}
                           variant="pill"
                         >
@@ -1000,11 +1052,16 @@ export function MeetingTemplateManagerDialog({
                         <Button
                           data-voice-risk="never"
                           disabled={deleteSeriesDefault.isPending}
-                          onClick={() =>
-                            deleteSeriesDefault.mutate(
-                              series.calendar_series_id,
-                            )
-                          }
+                          onClick={() => {
+                            setPrefsError(null);
+                            void deleteSeriesDefault
+                              .mutateAsync(series.calendar_series_id)
+                              .catch((error: unknown) => {
+                                setPrefsError(
+                                  formatMeetingWorkspaceError(error, t),
+                                );
+                              });
+                          }}
                           size="compact"
                           tone="ghost"
                           type="button"
@@ -1061,12 +1118,22 @@ export function MeetingTemplateManagerDialog({
           description={t(m.templateDeleteConfirmBody, {
             name: templateDisplayName(deletingTemplate),
           })}
-          onCancel={() => setDeletingTemplate(null)}
+          error={deleteError}
+          onCancel={() => {
+            setDeleteError(null);
+            setDeletingTemplate(null);
+          }}
           onConfirm={() => {
             const targetId = deletingTemplate.id;
-            void deleteTemplate.mutateAsync(targetId).then(() => {
-              setDeletingTemplate(null);
-            });
+            setDeleteError(null);
+            void deleteTemplate
+              .mutateAsync(targetId)
+              .then(() => {
+                setDeletingTemplate(null);
+              })
+              .catch((error: unknown) => {
+                setDeleteError(formatMeetingWorkspaceError(error, t));
+              });
           }}
           pending={deleteTemplate.isPending}
           title={t(m.templateDeleteConfirmTitle)}

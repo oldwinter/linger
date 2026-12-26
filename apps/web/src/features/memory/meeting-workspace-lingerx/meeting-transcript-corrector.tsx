@@ -8,7 +8,13 @@ import {
   SplitIcon,
   UserEdit01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -26,6 +32,7 @@ import {
   buildSpeakerMap,
   canMergeAdjacentSegments,
   formatOffsetTimestamp,
+  MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH,
   type MeetingTranscriptSegment,
 } from "./meeting-workspace-contract";
 import {
@@ -60,10 +67,12 @@ export function MeetingTranscriptCorrector({
     tenantId,
     captureId,
   );
-  const editMutation = useApplyMeetingTranscriptEdit(tenantId, captureId);
-  const upsertSpeakerMutation = useUpsertMeetingSpeaker(tenantId, captureId);
-  const deleteSpeakerMutation = useDeleteMeetingSpeaker(tenantId, captureId);
+  const editMutation = useApplyMeetingTranscriptEdit();
+  const upsertSpeakerMutation = useUpsertMeetingSpeaker();
+  const deleteSpeakerMutation = useDeleteMeetingSpeaker();
 
+  const scopeKey = `${tenantId}:${captureId}`;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(scopeKey);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
@@ -79,9 +88,34 @@ export function MeetingTranscriptCorrector({
   const [conflictActive, setConflictActive] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const scopeKeyRef = useRef(scopeKey);
   const speakerTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(
     new Map(),
   );
+
+  // Reset all local editor state synchronously when switching meetings or tenants.
+  if (trackedScopeKey !== scopeKey) {
+    setTrackedScopeKey(scopeKey);
+    setCompareOriginal(false);
+    setConfirmResetOpen(false);
+    setEditingSegmentId(null);
+    setEditDraft("");
+    setSplittingSegmentId(null);
+    setSplitFirstText("");
+    setSplitSecondText("");
+    setSpeakerPopoverSegmentId(null);
+    setConflictActive(false);
+    setErrorMessage(null);
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    scopeKeyRef.current = scopeKey;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [scopeKey]);
 
   const workspace = transcriptQuery.data;
   const speakerMap = useMemo(
@@ -102,18 +136,28 @@ export function MeetingTranscriptCorrector({
   async function runEdit(
     action: () => Promise<unknown>,
     onSuccess?: () => void,
-  ) {
+  ): Promise<string | null> {
+    const boundScope = scopeKey;
     setErrorMessage(null);
     try {
       await action();
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) {
+        return null;
+      }
       setConflictActive(false);
       onSuccess?.();
+      return null;
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) {
+        return null;
+      }
       if (isWorkspaceErrorCode(error, "MEETING_TRANSCRIPT_CONFLICT")) {
         setConflictActive(true);
-        return;
+        return t(m.transcriptConflictBanner);
       }
-      setErrorMessage(formatMeetingWorkspaceError(error, t));
+      const formatted = formatMeetingWorkspaceError(error, t);
+      setErrorMessage(formatted);
+      return formatted;
     }
   }
 
@@ -151,13 +195,19 @@ export function MeetingTranscriptCorrector({
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       if (!workspace || busy) return;
+      const boundTenantId = tenantId;
+      const boundCaptureId = captureId;
       void runEdit(
         () =>
           editMutation.mutateAsync({
-            operation: "edit_text",
-            expected_version: workspace.revision_version,
-            segment_id: segment.id,
-            text: editDraft,
+            tenantId: boundTenantId,
+            captureId: boundCaptureId,
+            body: {
+              operation: "edit_text",
+              expected_version: workspace.revision_version,
+              segment_id: segment.id,
+              text: editDraft,
+            },
           }),
         () => setEditingSegmentId(null),
       );
@@ -284,7 +334,7 @@ export function MeetingTranscriptCorrector({
                     binding?.display_name ||
                     binding?.fallback_label ||
                     segment.speaker_id ||
-                    "Speaker";
+                    t(m.transcriptDefaultSpeaker);
                   const startSec = segment.start_offset_ms / 1000;
                   const endSec = segment.end_offset_ms / 1000;
                   const isActiveSpoken =
@@ -372,16 +422,22 @@ export function MeetingTranscriptCorrector({
                             <Button
                               data-voice-risk="confirm"
                               disabled={!mergeAllowed || busy}
-                              onClick={() =>
+                              onClick={() => {
+                                const boundTenantId = tenantId;
+                                const boundCaptureId = captureId;
                                 void runEdit(() =>
                                   editMutation.mutateAsync({
-                                    operation: "merge_segments",
-                                    expected_version:
-                                      workspace.revision_version,
-                                    segment_ids: [segment.id, nextSegment.id],
+                                    tenantId: boundTenantId,
+                                    captureId: boundCaptureId,
+                                    body: {
+                                      operation: "merge_segments",
+                                      expected_version:
+                                        workspace.revision_version,
+                                      segment_ids: [segment.id, nextSegment.id],
+                                    },
                                   }),
-                                )
-                              }
+                                );
+                              }}
                               size="compact"
                               tone="ghost"
                               type="button"
@@ -398,6 +454,7 @@ export function MeetingTranscriptCorrector({
                           <textarea
                             aria-label={t(m.transcriptSegmentEdit)}
                             className="w-full resize-y rounded-lg border border-app-border bg-app-surface px-2.5 py-2 text-sm leading-6 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                            maxLength={MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH}
                             onChange={(event) =>
                               setEditDraft(event.target.value)
                             }
@@ -422,19 +479,25 @@ export function MeetingTranscriptCorrector({
                               data-voice-risk="confirm"
                               disabled={busy || editDraft.trim().length === 0}
                               loading={editMutation.isPending}
-                              onClick={() =>
+                              onClick={() => {
+                                const boundTenantId = tenantId;
+                                const boundCaptureId = captureId;
                                 void runEdit(
                                   () =>
                                     editMutation.mutateAsync({
-                                      operation: "edit_text",
-                                      expected_version:
-                                        workspace.revision_version,
-                                      segment_id: segment.id,
-                                      text: editDraft,
+                                      tenantId: boundTenantId,
+                                      captureId: boundCaptureId,
+                                      body: {
+                                        operation: "edit_text",
+                                        expected_version:
+                                          workspace.revision_version,
+                                        segment_id: segment.id,
+                                        text: editDraft,
+                                      },
                                     }),
                                   () => setEditingSegmentId(null),
-                                )
-                              }
+                                );
+                              }}
                               size="compact"
                               tone="primary"
                               type="button"
@@ -462,6 +525,7 @@ export function MeetingTranscriptCorrector({
                               <textarea
                                 aria-label={t(m.transcriptSplitFirstLabel)}
                                 className="w-full rounded-md border border-app-border bg-app-canvas px-2 py-1.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                                maxLength={MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH}
                                 onChange={(event) =>
                                   setSplitFirstText(event.target.value)
                                 }
@@ -476,6 +540,7 @@ export function MeetingTranscriptCorrector({
                               <textarea
                                 aria-label={t(m.transcriptSplitSecondLabel)}
                                 className="w-full rounded-md border border-app-border bg-app-canvas px-2 py-1.5 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                                maxLength={MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH}
                                 onChange={(event) =>
                                   setSplitSecondText(event.target.value)
                                 }
@@ -502,20 +567,26 @@ export function MeetingTranscriptCorrector({
                                 !splitFirstText.trim() ||
                                 !splitSecondText.trim()
                               }
-                              onClick={() =>
+                              onClick={() => {
+                                const boundTenantId = tenantId;
+                                const boundCaptureId = captureId;
                                 void runEdit(
                                   () =>
                                     editMutation.mutateAsync({
-                                      operation: "split_segment",
-                                      expected_version:
-                                        workspace.revision_version,
-                                      segment_id: segment.id,
-                                      first_text: splitFirstText.trim(),
-                                      second_text: splitSecondText.trim(),
+                                      tenantId: boundTenantId,
+                                      captureId: boundCaptureId,
+                                      body: {
+                                        operation: "split_segment",
+                                        expected_version:
+                                          workspace.revision_version,
+                                        segment_id: segment.id,
+                                        first_text: splitFirstText.trim(),
+                                        second_text: splitSecondText.trim(),
+                                      },
                                     }),
                                   () => setSplittingSegmentId(null),
-                                )
-                              }
+                                );
+                              }}
                               size="compact"
                               tone="primary"
                               type="button"
@@ -529,34 +600,47 @@ export function MeetingTranscriptCorrector({
                       {isSpeakerOpen ? (
                         <MeetingSpeakerPopover
                           busy={busy}
-                          onAssignSegmentSpeaker={async (
-                            segmentId,
-                            speakerId,
-                          ) => {
-                            await runEdit(() =>
+                          onAssignSegmentSpeaker={(segmentId, speakerId) => {
+                            const boundTenantId = tenantId;
+                            const boundCaptureId = captureId;
+                            return runEdit(() =>
                               editMutation.mutateAsync({
-                                operation: "assign_segment_speaker",
-                                expected_version: workspace.revision_version,
-                                segment_id: segmentId,
-                                speaker_id: speakerId,
+                                tenantId: boundTenantId,
+                                captureId: boundCaptureId,
+                                body: {
+                                  operation: "assign_segment_speaker",
+                                  expected_version: workspace.revision_version,
+                                  segment_id: segmentId,
+                                  speaker_id: speakerId,
+                                },
                               }),
                             );
                           }}
                           onClose={() => setSpeakerPopoverSegmentId(null)}
-                          onResetSpeaker={async (speakerId) => {
-                            await runEdit(() =>
-                              deleteSpeakerMutation.mutateAsync(speakerId),
+                          onResetSpeaker={(speakerId) => {
+                            const boundTenantId = tenantId;
+                            const boundCaptureId = captureId;
+                            return runEdit(() =>
+                              deleteSpeakerMutation.mutateAsync({
+                                tenantId: boundTenantId,
+                                captureId: boundCaptureId,
+                                speakerId,
+                              }),
                             );
                           }}
-                          onUpsertSpeaker={async ({
+                          onUpsertSpeaker={({
                             speakerId,
                             displayName,
                             isSelf,
                             wikiContactId,
                             contactDocumentId,
                           }) => {
-                            await runEdit(() =>
+                            const boundTenantId = tenantId;
+                            const boundCaptureId = captureId;
+                            return runEdit(() =>
                               upsertSpeakerMutation.mutateAsync({
+                                tenantId: boundTenantId,
+                                captureId: boundCaptureId,
                                 speakerId,
                                 body: {
                                   display_name: displayName,
@@ -598,24 +682,30 @@ export function MeetingTranscriptCorrector({
                     {t(m.transcriptOriginalColumnTitle)}
                   </h3>
                   <div className="space-y-2">
-                    {workspace.original_segments.map((orig) => (
-                      <div
-                        className="rounded-md bg-app-surface px-2.5 py-2 text-xs leading-5 text-app-muted"
-                        key={orig.id}
-                      >
-                        <div className="mb-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                          <span>
-                            [{formatOffsetTimestamp(orig.start_offset_ms)}]
-                          </span>
-                          {orig.speaker_id ? (
-                            <span className="font-sans font-medium">
-                              {orig.speaker_id}
+                    {workspace.original_segments.map((orig) => {
+                      const origSpeakerLabel = orig.speaker_id
+                        ? (speakerMap.get(orig.speaker_id)?.fallback_label ??
+                          orig.speaker_id)
+                        : undefined;
+                      return (
+                        <div
+                          className="rounded-md bg-app-surface px-2.5 py-2 text-xs leading-5 text-app-muted"
+                          key={orig.id}
+                        >
+                          <div className="mb-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                            <span>
+                              [{formatOffsetTimestamp(orig.start_offset_ms)}]
                             </span>
-                          ) : null}
+                            {origSpeakerLabel ? (
+                              <span className="font-sans font-medium">
+                                {origSpeakerLabel}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="text-app-ink">{orig.text}</p>
                         </div>
-                        <p className="text-app-ink">{orig.text}</p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </aside>
               ) : null}
@@ -631,11 +721,17 @@ export function MeetingTranscriptCorrector({
           description={t(m.transcriptResetConfirmBody)}
           onCancel={() => setConfirmResetOpen(false)}
           onConfirm={() => {
+            const boundTenantId = tenantId;
+            const boundCaptureId = captureId;
             void runEdit(
               () =>
                 editMutation.mutateAsync({
-                  operation: "reset_to_original",
-                  expected_version: workspace.revision_version,
+                  tenantId: boundTenantId,
+                  captureId: boundCaptureId,
+                  body: {
+                    operation: "reset_to_original",
+                    expected_version: workspace.revision_version,
+                  },
                 }),
               () => setConfirmResetOpen(false),
             );

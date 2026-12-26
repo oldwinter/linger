@@ -31,7 +31,8 @@ export interface RecordingMemoPanelProps {
 /**
  * Lightweight private Memo tab shown inside the live RecordingWindow.
  * Persists drafts directly to `PUT .../meetings/{captureId}/memo` with
- * StrictMode-safe debouncing and graceful degradation on older servers.
+ * StrictMode-safe debouncing, cross-scope cancellation, and graceful
+ * degradation on older servers.
  */
 export function RecordingMemoPanel({
   captureId,
@@ -47,26 +48,76 @@ export function RecordingMemoPanel({
   const [unsupported, setUnsupported] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const scopeKey = `${tenantId ?? ""}:${captureId}`;
   const debounceRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
+  const scopeKeyRef = useRef(scopeKey);
+  const saveSeqRef = useRef(0);
   const versionRef = useRef(0);
   const updatedAtRef = useRef<string | undefined>(undefined);
 
+  // Track last scope so we reset on capture change or non-empty tenant switch,
+  // while preserving in-progress draft when tenantId hydrates from undefined -> value.
+  const [trackedScope, setTrackedScope] = useState<{
+    captureId: string;
+    tenantId?: string;
+  }>({ captureId, tenantId });
+
+  const captureChanged = trackedScope.captureId !== captureId;
+  const tenantSwitched =
+    Boolean(trackedScope.tenantId) &&
+    Boolean(tenantId) &&
+    trackedScope.tenantId !== tenantId;
+
+  if (captureChanged || tenantSwitched) {
+    setTrackedScope({ captureId, tenantId });
+    setDraft("");
+    setVersion(0);
+    setUpdatedAt(undefined);
+    setSaving(false);
+    setDirty(false);
+    setUnsupported(false);
+    setErrorText(null);
+  } else if (!trackedScope.tenantId && tenantId) {
+    setTrackedScope({ captureId, tenantId });
+  }
+
   useEffect(() => {
     mountedRef.current = true;
+    const prevScope = scopeKeyRef.current;
+    scopeKeyRef.current = scopeKey;
+    if (prevScope !== scopeKey) {
+      window.clearTimeout(debounceRef.current);
+      const [prevTenant, prevCapture] = prevScope.split(":");
+      const switchedCapture = prevCapture !== captureId;
+      const switchedNonEmptyTenant =
+        Boolean(prevTenant) && Boolean(tenantId) && prevTenant !== tenantId;
+      if (switchedCapture || switchedNonEmptyTenant) {
+        saveSeqRef.current += 1;
+        versionRef.current = 0;
+        updatedAtRef.current = undefined;
+      }
+    }
     return () => {
       mountedRef.current = false;
       window.clearTimeout(debounceRef.current);
     };
-  }, []);
+  }, [captureId, scopeKey, tenantId]);
 
   // Load any existing memo once per capture without clobbering typed notes.
   useEffect(() => {
     if (!runtime || !tenantId || !captureId) return;
+    const boundScope = `${tenantId}:${captureId}`;
     const controller = new AbortController();
     void getMeetingMemo(runtime.client, tenantId, captureId, controller.signal)
       .then((memo) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          scopeKeyRef.current !== boundScope
+        ) {
+          return;
+        }
         versionRef.current = memo.version;
         updatedAtRef.current = memo.updated_at;
         setVersion(memo.version);
@@ -75,7 +126,13 @@ export function RecordingMemoPanel({
         setUnsupported(false);
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          scopeKeyRef.current !== boundScope
+        ) {
+          return;
+        }
         if (isWorkspaceUnsupportedError(error)) {
           setUnsupported(true);
         }
@@ -84,16 +141,23 @@ export function RecordingMemoPanel({
   }, [captureId, runtime, tenantId]);
 
   const flushSave = useCallback(
-    async (text: string) => {
-      if (!runtime || !tenantId || !captureId || unsupported) return;
+    async (
+      text: string,
+      requestSeq: number,
+      boundTenantId: string | undefined,
+      boundCaptureId: string,
+    ) => {
+      if (!runtime || !boundTenantId || !boundCaptureId || unsupported) return;
+      const boundScope = `${boundTenantId}:${boundCaptureId}`;
       window.clearTimeout(debounceRef.current);
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setSaving(true);
       setErrorText(null);
       try {
         const saved = await putMeetingMemo(
           runtime.client,
-          tenantId,
-          captureId,
+          boundTenantId,
+          boundCaptureId,
           {
             memo_markdown: text,
             expected_version: versionRef.current,
@@ -102,14 +166,16 @@ export function RecordingMemoPanel({
               : {}),
           },
         );
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
         versionRef.current = saved.version;
         updatedAtRef.current = saved.updated_at;
         setVersion(saved.version);
         setUpdatedAt(saved.updated_at);
-        setDirty(false);
+        if (saveSeqRef.current === requestSeq) {
+          setDirty(false);
+        }
       } catch (error) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
         if (isWorkspaceUnsupportedError(error)) {
           setUnsupported(true);
           return;
@@ -119,10 +185,12 @@ export function RecordingMemoPanel({
           try {
             const latest = await getMeetingMemo(
               runtime.client,
-              tenantId,
-              captureId,
+              boundTenantId,
+              boundCaptureId,
             );
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || scopeKeyRef.current !== boundScope) {
+              return;
+            }
             versionRef.current = latest.version;
             updatedAtRef.current = latest.updated_at;
             setVersion(latest.version);
@@ -133,21 +201,26 @@ export function RecordingMemoPanel({
         }
         setErrorText(formatMeetingWorkspaceError(error, t));
       } finally {
-        if (mountedRef.current) setSaving(false);
+        if (mountedRef.current && scopeKeyRef.current === boundScope) {
+          setSaving(false);
+        }
       }
     },
-    [captureId, runtime, t, tenantId, unsupported],
+    [runtime, t, unsupported],
   );
 
   function handleChange(nextValue: string) {
     const clamped = nextValue.slice(0, MAX_MEMO_MARKDOWN_LENGTH);
+    const requestSeq = ++saveSeqRef.current;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
     setDraft(clamped);
     setDirty(true);
     setErrorText(null);
     window.clearTimeout(debounceRef.current);
-    if (!runtime || !tenantId || unsupported) return;
+    if (!runtime || !boundTenantId || unsupported) return;
     debounceRef.current = window.setTimeout(() => {
-      void flushSave(clamped);
+      void flushSave(clamped, requestSeq, boundTenantId, boundCaptureId);
     }, LIVE_MEMO_DEBOUNCE_MS);
   }
 
@@ -155,7 +228,10 @@ export function RecordingMemoPanel({
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      if (!saving) void flushSave(draft);
+      if (!saving) {
+        const requestSeq = ++saveSeqRef.current;
+        void flushSave(draft, requestSeq, tenantId, captureId);
+      }
     }
   }
 

@@ -584,6 +584,11 @@ export function MeetingReader({
       resolveLink={resolveLink}
     />
   );
+  const validCaptureId =
+    typeof meeting.capture_id === "string" &&
+    meeting.capture_id.trim().length > 0
+      ? meeting.capture_id.trim()
+      : undefined;
   const [splitMemoOpen, setSplitMemoOpen] = useState(false);
   const [privacyShareOpen, setPrivacyShareOpen] = useState(false);
   const [transcriptMode, setTranscriptMode] = useState<
@@ -774,13 +779,15 @@ export function MeetingReader({
           </Button>
           {meeting.summary_ready ? (
             <>
-              <Button
-                onClick={() => setPrivacyShareOpen(true)}
-                size="compact"
-                tone="ghost"
-              >
-                {t(mwEntry.shareAction)}
-              </Button>
+              {validCaptureId ? (
+                <Button
+                  onClick={() => setPrivacyShareOpen(true)}
+                  size="compact"
+                  tone="ghost"
+                >
+                  {t(mwEntry.shareAction)}
+                </Button>
+              ) : null}
               <MeetingShareAction
                 entry={entry}
                 key={entry.id}
@@ -809,10 +816,10 @@ export function MeetingReader({
           tenantId={tenantId}
         />
       ) : null}
-      {privacyShareOpen ? (
+      {privacyShareOpen && validCaptureId ? (
         <Suspense fallback={null}>
           <LazyMeetingPrivacyShareDialog
-            captureId={meeting.capture_id}
+            captureId={validCaptureId}
             onClose={() => setPrivacyShareOpen(false)}
             summaryMarkdown={summaryMarkdown}
             tenantId={tenantId}
@@ -851,10 +858,11 @@ export function MeetingReader({
           ))}
         </div>
         <div className="flex items-center gap-2 pb-1.5">
-          {tab !== "memo" ? (
+          {tab !== "memo" && validCaptureId ? (
             <span className="hidden lg:inline-flex">
               <Button
                 aria-pressed={splitMemoOpen}
+                data-voice-readonly=""
                 onClick={() => setSplitMemoOpen((current) => !current)}
                 size="compact"
                 tone={splitMemoOpen ? "secondary" : "ghost"}
@@ -902,27 +910,29 @@ export function MeetingReader({
       <div
         aria-labelledby={`meeting-tab-${tab}`}
         className={
-          splitMemoOpen && tab !== "memo"
+          splitMemoOpen && tab !== "memo" && validCaptureId
             ? "relative min-h-96 pt-5 lg:pr-96"
             : "pt-5"
         }
         id={`meeting-${tab}`}
         role="tabpanel"
       >
-        {tab === "summary" ? (
+        {tab === "summary" && validCaptureId ? (
           <Suspense fallback={null}>
             <LazyMeetingSummaryControls
-              captureId={meeting.capture_id}
+              captureId={validCaptureId}
               entryId={entry.id}
+              key={`${tenantId}:${validCaptureId}`}
               summaryReady={meeting.summary_ready}
               tenantId={tenantId}
             />
           </Suspense>
         ) : null}
-        {tab === "memo" ? (
+        {tab === "memo" && validCaptureId ? (
           <Suspense fallback={null}>
             <LazyMeetingMemoPanel
-              captureId={meeting.capture_id}
+              captureId={validCaptureId}
+              key={`${tenantId}:${validCaptureId}`}
               tenantId={tenantId}
             />
           </Suspense>
@@ -1117,28 +1127,31 @@ export function MeetingReader({
         )}
         {tab === "transcript" ? (
           <>
-            <Suspense fallback={null}>
-              <LazyMeetingTranscriptCorrector
-                captureId={meeting.capture_id}
-                mode={transcriptMode}
-                onModeChange={setTranscriptMode}
-                onSeek={
-                  hasRecording
-                    ? (seconds) =>
-                        setPlayFromState((current) => ({
-                          at: seconds,
-                          entryId: entry.id,
-                          request: (current?.request ?? 0) + 1,
-                        }))
-                    : undefined
-                }
-                spokenSeconds={spokenSeconds}
-                tenantId={tenantId}
-              />
-            </Suspense>
+            {validCaptureId ? (
+              <Suspense fallback={null}>
+                <LazyMeetingTranscriptCorrector
+                  captureId={validCaptureId}
+                  key={`${tenantId}:${validCaptureId}`}
+                  mode={transcriptMode}
+                  onModeChange={setTranscriptMode}
+                  onSeek={
+                    hasRecording
+                      ? (seconds) =>
+                          setPlayFromState((current) => ({
+                            at: seconds,
+                            entryId: entry.id,
+                            request: (current?.request ?? 0) + 1,
+                          }))
+                      : undefined
+                  }
+                  spokenSeconds={spokenSeconds}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             {transcriptDocumentId && transcriptVersionId ? (
               <>
-                {transcriptMode === "reading" ? (
+                {transcriptMode === "reading" || !validCaptureId ? (
                   <MeetingVersionReader
                     key={`${transcriptDocumentId}:${transcriptVersionId}`}
                     captureId={meeting.capture_id}
@@ -1182,12 +1195,13 @@ export function MeetingReader({
             )}
           </>
         ) : null}
-        {splitMemoOpen && tab !== "memo" ? (
+        {splitMemoOpen && tab !== "memo" && validCaptureId ? (
           <div className="hidden lg:absolute lg:top-5 lg:right-0 lg:block lg:w-80">
             <Suspense fallback={null}>
               <LazyMeetingMemoPanel
-                captureId={meeting.capture_id}
+                captureId={validCaptureId}
                 compact
+                key={`${tenantId}:${validCaptureId}`}
                 tenantId={tenantId}
               />
             </Suspense>

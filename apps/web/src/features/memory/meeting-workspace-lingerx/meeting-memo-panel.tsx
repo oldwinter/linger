@@ -43,7 +43,7 @@ export function MeetingMemoPanel({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const memoQuery = useMeetingMemoQuery(tenantId, captureId);
-  const saveMutation = useSaveMeetingMemo(tenantId, captureId);
+  const saveMutation = useSaveMeetingMemo();
 
   const [draft, setDraft] = useState("");
   const [hydratedKey, setHydratedKey] = useState<string | null>(null);
@@ -55,12 +55,33 @@ export function MeetingMemoPanel({
   const [viewingServer, setViewingServer] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const scopeKey = `${tenantId}:${captureId}`;
   const debounceRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const scopeKeyRef = useRef(scopeKey);
+  const saveSeqRef = useRef(0);
   const saveRef = useRef<
-    (nextDraft: string, version: number, updatedAt?: string) => Promise<void>
+    (
+      nextDraft: string,
+      version: number,
+      updatedAt: string | undefined,
+      requestSeq: number,
+      boundTenantId: string,
+      boundCaptureId: string,
+    ) => Promise<void>
   >(async () => undefined);
 
-  const scopeKey = `${tenantId}:${captureId}`;
+  // Cancel any pending debounce timer immediately when switching meetings or tenants.
+  useEffect(() => {
+    mountedRef.current = true;
+    scopeKeyRef.current = scopeKey;
+    saveSeqRef.current += 1;
+    window.clearTimeout(debounceRef.current);
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(debounceRef.current);
+    };
+  }, [scopeKey]);
 
   // Hydrate initial server memo once per meeting scope without overwriting active edits.
   if (memoQuery.data && hydratedKey !== scopeKey) {
@@ -93,29 +114,49 @@ export function MeetingMemoPanel({
     async (
       nextDraft: string,
       expectedVersion: number,
-      expectedUpdatedAt?: string,
+      expectedUpdatedAt: string | undefined,
+      requestSeq: number,
+      boundTenantId: string,
+      boundCaptureId: string,
     ) => {
+      const boundScope = `${boundTenantId}:${boundCaptureId}`;
       window.clearTimeout(debounceRef.current);
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorText(null);
       try {
         const saved = await saveMutation.mutateAsync({
-          memo_markdown: nextDraft,
-          expected_version: expectedVersion,
-          ...(expectedUpdatedAt
-            ? { expected_updated_at: expectedUpdatedAt }
-            : {}),
+          tenantId: boundTenantId,
+          captureId: boundCaptureId,
+          body: {
+            memo_markdown: nextDraft,
+            expected_version: expectedVersion,
+            ...(expectedUpdatedAt
+              ? { expected_updated_at: expectedUpdatedAt }
+              : {}),
+          },
         });
+        if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
         setKnownVersion(saved.version);
         setKnownUpdatedAt(saved.updated_at);
-        setDirty(false);
+        if (saveSeqRef.current === requestSeq) {
+          setDirty(false);
+        }
         setConflictActive(false);
         setServerLatest(null);
         setViewingServer(false);
       } catch (error) {
+        if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
         if (isWorkspaceErrorCode(error, "MEETING_MEMO_CONFLICT")) {
           setConflictActive(true);
           try {
-            const latest = await getMeetingMemo(client, tenantId, captureId);
+            const latest = await getMeetingMemo(
+              client,
+              boundTenantId,
+              boundCaptureId,
+            );
+            if (!mountedRef.current || scopeKeyRef.current !== boundScope) {
+              return;
+            }
             setServerLatest(latest);
           } catch {
             // Keep conflict recovery bar available even if preview fetch fails.
@@ -125,28 +166,32 @@ export function MeetingMemoPanel({
         setErrorText(formatMeetingWorkspaceError(error, t));
       }
     },
-    [captureId, client, saveMutation, t, tenantId],
+    [client, saveMutation, t],
   );
 
   useEffect(() => {
     saveRef.current = commitSave;
   }, [commitSave]);
 
-  useEffect(() => {
-    return () => {
-      window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
   function handleDraftChange(nextValue: string) {
     const clamped = nextValue.slice(0, MAX_MEMO_MARKDOWN_LENGTH);
+    const requestSeq = ++saveSeqRef.current;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
     setDraft(clamped);
     setDirty(true);
     setErrorText(null);
     window.clearTimeout(debounceRef.current);
     if (conflictActive) return;
     debounceRef.current = window.setTimeout(() => {
-      void saveRef.current(clamped, knownVersion, knownUpdatedAt);
+      void saveRef.current(
+        clamped,
+        knownVersion,
+        knownUpdatedAt,
+        requestSeq,
+        boundTenantId,
+        boundCaptureId,
+      );
     }, MEMO_AUTOSAVE_DEBOUNCE_MS);
   }
 
@@ -155,7 +200,15 @@ export function MeetingMemoPanel({
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       if (!saveMutation.isPending && !conflictActive) {
-        void commitSave(draft, knownVersion, knownUpdatedAt);
+        const requestSeq = ++saveSeqRef.current;
+        void commitSave(
+          draft,
+          knownVersion,
+          knownUpdatedAt,
+          requestSeq,
+          tenantId,
+          captureId,
+        );
       }
     }
   }
@@ -165,19 +218,40 @@ export function MeetingMemoPanel({
       setViewingServer(false);
       return;
     }
+    const boundScope = scopeKey;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
     try {
       const latest =
-        serverLatest ?? (await getMeetingMemo(client, tenantId, captureId));
+        serverLatest ??
+        (await getMeetingMemo(client, boundTenantId, boundCaptureId));
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setServerLatest(latest);
       setViewingServer(true);
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorText(formatMeetingWorkspaceError(error, t));
     }
   }
 
   async function handlePullLatest() {
+    const boundScope = scopeKey;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
+    const requestSeq = ++saveSeqRef.current;
     try {
-      const latest = await getMeetingMemo(client, tenantId, captureId);
+      const latest = await getMeetingMemo(
+        client,
+        boundTenantId,
+        boundCaptureId,
+      );
+      if (
+        !mountedRef.current ||
+        scopeKeyRef.current !== boundScope ||
+        saveSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
       setDraft(latest.memo_markdown);
       setKnownVersion(latest.version);
       setKnownUpdatedAt(latest.updated_at);
@@ -187,16 +261,31 @@ export function MeetingMemoPanel({
       setViewingServer(false);
       setErrorText(null);
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorText(formatMeetingWorkspaceError(error, t));
     }
   }
 
   async function handleOverwriteSave() {
+    const boundScope = scopeKey;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
+    const requestSeq = ++saveSeqRef.current;
     try {
       const latest =
-        serverLatest ?? (await getMeetingMemo(client, tenantId, captureId));
-      await commitSave(draft, latest.version, latest.updated_at);
+        serverLatest ??
+        (await getMeetingMemo(client, boundTenantId, boundCaptureId));
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
+      await commitSave(
+        draft,
+        latest.version,
+        latest.updated_at,
+        requestSeq,
+        boundTenantId,
+        boundCaptureId,
+      );
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorText(formatMeetingWorkspaceError(error, t));
     }
   }
@@ -243,7 +332,17 @@ export function MeetingMemoPanel({
           <Button
             data-voice-risk="confirm"
             disabled={saveMutation.isPending || conflictActive || !dirty}
-            onClick={() => void commitSave(draft, knownVersion, knownUpdatedAt)}
+            onClick={() => {
+              const requestSeq = ++saveSeqRef.current;
+              void commitSave(
+                draft,
+                knownVersion,
+                knownUpdatedAt,
+                requestSeq,
+                tenantId,
+                captureId,
+              );
+            }}
             size="compact"
             tone="secondary"
             type="button"
@@ -283,7 +382,7 @@ export function MeetingMemoPanel({
               )}
             </Button>
             <Button
-              data-voice-risk="confirm"
+              data-voice-risk="never"
               onClick={() => void handlePullLatest()}
               size="compact"
               tone="secondary"

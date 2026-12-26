@@ -83,15 +83,27 @@ export function useMeetingMemoQuery(
   };
 }
 
-export function useSaveMeetingMemo(tenantId: string, captureId: string) {
+export interface SaveMeetingMemoVariables {
+  tenantId: string;
+  captureId: string;
+  body: UpdateMeetingMemoRequest;
+}
+
+export function useSaveMeetingMemo() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (body: UpdateMeetingMemoRequest) =>
+    mutationFn: ({ tenantId, captureId, body }: SaveMeetingMemoVariables) =>
       putMeetingMemo(client, tenantId, captureId, body),
-    onSuccess: (saved) => {
+    onSuccess: (saved, variables) => {
+      if (
+        saved.capture_session_id &&
+        saved.capture_session_id !== variables.captureId
+      ) {
+        return;
+      }
       queryClient.setQueryData<MeetingMemo>(
-        meetingMemoQueryKey(tenantId, captureId),
+        meetingMemoQueryKey(variables.tenantId, variables.captureId),
         saved,
       );
     },
@@ -126,55 +138,87 @@ export function useMeetingTranscriptWorkspaceQuery(
   };
 }
 
-export function useApplyMeetingTranscriptEdit(
-  tenantId: string,
-  captureId: string,
-) {
+export interface ApplyTranscriptEditVariables {
+  tenantId: string;
+  captureId: string;
+  body: MeetingTranscriptEditRequest;
+}
+
+export function useApplyMeetingTranscriptEdit() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (body: MeetingTranscriptEditRequest) =>
+    mutationFn: ({ tenantId, captureId, body }: ApplyTranscriptEditVariables) =>
       applyMeetingTranscriptEdit(client, tenantId, captureId, body),
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
+      if (
+        updated.capture_session_id &&
+        updated.capture_session_id !== variables.captureId
+      ) {
+        return;
+      }
       queryClient.setQueryData<MeetingTranscriptWorkspace>(
-        meetingTranscriptQueryKey(tenantId, captureId),
+        meetingTranscriptQueryKey(variables.tenantId, variables.captureId),
         updated,
       );
     },
   });
 }
 
-export function useUpsertMeetingSpeaker(tenantId: string, captureId: string) {
+export interface UpsertMeetingSpeakerVariables {
+  tenantId: string;
+  captureId: string;
+  speakerId: string;
+  body: UpsertMeetingSpeakerRequest;
+}
+
+export function useUpsertMeetingSpeaker() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({
+      tenantId,
+      captureId,
       speakerId,
       body,
-    }: {
-      speakerId: string;
-      body: UpsertMeetingSpeakerRequest;
-    }) => upsertMeetingSpeaker(client, tenantId, captureId, speakerId, body),
-    onSuccess: () => {
+    }: UpsertMeetingSpeakerVariables) =>
+      upsertMeetingSpeaker(client, tenantId, captureId, speakerId, body),
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({
-        queryKey: meetingTranscriptQueryKey(tenantId, captureId),
+        queryKey: meetingTranscriptQueryKey(
+          variables.tenantId,
+          variables.captureId,
+        ),
       });
       void queryClient.invalidateQueries({
-        queryKey: meetingPreferencesQueryKey(tenantId),
+        queryKey: meetingPreferencesQueryKey(variables.tenantId),
       });
     },
   });
 }
 
-export function useDeleteMeetingSpeaker(tenantId: string, captureId: string) {
+export interface DeleteMeetingSpeakerVariables {
+  tenantId: string;
+  captureId: string;
+  speakerId: string;
+}
+
+export function useDeleteMeetingSpeaker() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (speakerId: string) =>
+    mutationFn: ({
+      tenantId,
+      captureId,
+      speakerId,
+    }: DeleteMeetingSpeakerVariables) =>
       deleteMeetingSpeaker(client, tenantId, captureId, speakerId),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({
-        queryKey: meetingTranscriptQueryKey(tenantId, captureId),
+        queryKey: meetingTranscriptQueryKey(
+          variables.tenantId,
+          variables.captureId,
+        ),
       });
     },
   });
@@ -213,6 +257,9 @@ export function useCreateMeetingTemplate(tenantId: string) {
       void queryClient.invalidateQueries({
         queryKey: meetingTemplatesQueryKey(tenantId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: meetingPreferencesQueryKey(tenantId),
+      });
     },
   });
 }
@@ -244,6 +291,9 @@ export function useUpdateMeetingTemplate(tenantId: string) {
       void queryClient.invalidateQueries({
         queryKey: meetingTemplatesQueryKey(tenantId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: meetingPreferencesQueryKey(tenantId),
+      });
     },
   });
 }
@@ -267,6 +317,9 @@ export function useDeleteMeetingTemplate(tenantId: string) {
       );
       void queryClient.invalidateQueries({
         queryKey: meetingTemplatesQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: meetingPreferencesQueryKey(tenantId),
       });
     },
   });
@@ -316,6 +369,9 @@ export function usePutMeetingSeriesDefault(tenantId: string) {
       void queryClient.invalidateQueries({
         queryKey: meetingTemplatesQueryKey(tenantId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: meetingPreferencesQueryKey(tenantId),
+      });
     },
   });
 }
@@ -329,6 +385,9 @@ export function useDeleteMeetingSeriesDefault(tenantId: string) {
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: meetingTemplatesQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: meetingPreferencesQueryKey(tenantId),
       });
     },
   });
@@ -365,20 +424,30 @@ export function useUpdateMeetingPreferences(tenantId: string) {
   });
 }
 
-export function useRegenerateMeetingSummaryWithOptions(
-  tenantId: string,
-  captureId: string,
-  entryId?: string,
-) {
+export interface RegenerateMeetingSummaryVariables {
+  tenantId: string;
+  captureId: string;
+  entryId?: string;
+  body: MeetingSummaryRegenerateOptionsRequest;
+}
+
+export function useRegenerateMeetingSummaryWithOptions() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const meetingsKey = meetingsQueryKey(tenantId);
   return useMutation({
-    mutationFn: (body: MeetingSummaryRegenerateOptionsRequest) =>
+    mutationFn: ({
+      tenantId,
+      captureId,
+      body,
+    }: RegenerateMeetingSummaryVariables) =>
       regenerateMeetingSummaryWithOptions(client, tenantId, captureId, body),
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
+      if (result.capture_id && result.capture_id !== variables.captureId) {
+        return;
+      }
+      const meetingsKey = meetingsQueryKey(variables.tenantId);
       const applyPending = (entry: TeamHubMemoryEntry): TeamHubMemoryEntry =>
-        entry.meeting?.capture_id === captureId &&
+        entry.meeting?.capture_id === variables.captureId &&
         result.summary_status === "pending"
           ? {
               ...entry,
@@ -391,9 +460,9 @@ export function useRegenerateMeetingSummaryWithOptions(
       queryClient.setQueryData<TeamHubMemoryEntry[]>(meetingsKey, (entries) =>
         entries?.map(applyPending),
       );
-      if (entryId) {
+      if (variables.entryId) {
         queryClient.setQueryData<TeamHubMemoryEntry>(
-          [...meetingsKey, entryId],
+          [...meetingsKey, variables.entryId],
           (entry) => (entry ? applyPending(entry) : entry),
         );
       }

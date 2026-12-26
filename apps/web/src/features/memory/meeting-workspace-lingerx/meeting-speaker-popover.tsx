@@ -19,19 +19,22 @@ export type SpeakerPopoverScope = "single" | "meeting";
 
 export interface MeetingSpeakerPopoverProps {
   busy?: boolean;
+  /** Returns null on success or a localized error message on failure. */
   onAssignSegmentSpeaker: (
     segmentId: string,
     speakerId: string,
-  ) => Promise<void>;
+  ) => Promise<string | null>;
   onClose: () => void;
-  onResetSpeaker: (speakerId: string) => Promise<void>;
+  /** Returns null on success or a localized error message on failure. */
+  onResetSpeaker: (speakerId: string) => Promise<string | null>;
+  /** Returns null on success or a localized error message on failure. */
   onUpsertSpeaker: (input: {
     speakerId: string;
     displayName: string;
     isSelf: boolean;
     wikiContactId?: string;
     contactDocumentId?: string;
-  }) => Promise<void>;
+  }) => Promise<string | null>;
   returnFocusTo?: HTMLElement | null;
   segment: MeetingTranscriptSegment;
   speakers: readonly MeetingSpeakerBinding[];
@@ -73,10 +76,18 @@ export function MeetingSpeakerPopover({
     currentBinding?.wiki_contact_id ?? segment.wiki_contact_id ?? "",
   );
   const [assignSpeakerId, setAssignSpeakerId] = useState(currentSpeakerId);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
   const isSelfId = useId();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -96,16 +107,24 @@ export function MeetingSpeakerPopover({
   }
 
   async function handleSubmit() {
-    setValidationError(null);
+    setErrorMessage(null);
     if (scope === "single") {
       if (!assignSpeakerId.trim()) return;
-      await onAssignSegmentSpeaker(segment.id, assignSpeakerId.trim());
+      const err = await onAssignSegmentSpeaker(
+        segment.id,
+        assignSpeakerId.trim(),
+      );
+      if (!mountedRef.current) return;
+      if (err) {
+        setErrorMessage(err);
+        return;
+      }
       closeWithFocus();
       return;
     }
     const trimmed = displayName.trim();
     if (trimmed.length === 0 || trimmed.length > MAX_SPEAKER_NAME_LENGTH) {
-      setValidationError(t(m.speakerNameRequired));
+      setErrorMessage(t(m.speakerNameRequired));
       return;
     }
     const linkedContact = contactPages.find((page) => {
@@ -114,13 +133,29 @@ export function MeetingSpeakerPopover({
           ?.page_key ?? page.id;
       return pageKey === selectedContactId;
     });
-    await onUpsertSpeaker({
+    const err = await onUpsertSpeaker({
       speakerId: currentSpeakerId,
       displayName: trimmed,
       isSelf,
       ...(selectedContactId ? { wikiContactId: selectedContactId } : {}),
       ...(linkedContact?.id ? { contactDocumentId: linkedContact.id } : {}),
     });
+    if (!mountedRef.current) return;
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
+    closeWithFocus();
+  }
+
+  async function handleReset() {
+    setErrorMessage(null);
+    const err = await onResetSpeaker(currentSpeakerId);
+    if (!mountedRef.current) return;
+    if (err) {
+      setErrorMessage(err);
+      return;
+    }
     closeWithFocus();
   }
 
@@ -159,7 +194,10 @@ export function MeetingSpeakerPopover({
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
           }`}
-          onClick={() => setScope("single")}
+          onClick={() => {
+            setScope("single");
+            setErrorMessage(null);
+          }}
           role="radio"
           type="button"
         >
@@ -172,7 +210,10 @@ export function MeetingSpeakerPopover({
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
           }`}
-          onClick={() => setScope("meeting")}
+          onClick={() => {
+            setScope("meeting");
+            setErrorMessage(null);
+          }}
           role="radio"
           type="button"
         >
@@ -209,7 +250,7 @@ export function MeetingSpeakerPopover({
               maxLength={MAX_SPEAKER_NAME_LENGTH}
               onChange={(event) => {
                 setDisplayName(event.target.value);
-                setValidationError(null);
+                setErrorMessage(null);
               }}
               placeholder={t(m.speakerNamePlaceholder)}
               type="text"
@@ -266,9 +307,9 @@ export function MeetingSpeakerPopover({
         </div>
       )}
 
-      {validationError ? (
+      {errorMessage ? (
         <p className="mt-2 text-xs text-app-danger" role="alert">
-          {validationError}
+          {errorMessage}
         </p>
       ) : null}
 
@@ -277,9 +318,7 @@ export function MeetingSpeakerPopover({
           <Button
             data-voice-risk="confirm"
             disabled={busy}
-            onClick={() => {
-              void onResetSpeaker(currentSpeakerId).then(closeWithFocus);
-            }}
+            onClick={() => void handleReset()}
             size="compact"
             tone="ghost"
             type="button"

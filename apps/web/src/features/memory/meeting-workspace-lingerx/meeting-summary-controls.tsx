@@ -81,12 +81,10 @@ export function MeetingSummaryControls({
   const preferencesQuery = useMeetingPreferencesQuery(tenantId);
   const favoriteMutation = useToggleMeetingTemplateFavorite(tenantId);
   const updatePreferencesMutation = useUpdateMeetingPreferences(tenantId);
-  const regenerateMutation = useRegenerateMeetingSummaryWithOptions(
-    tenantId,
-    captureId,
-    entryId,
-  );
+  const regenerateMutation = useRegenerateMeetingSummaryWithOptions();
 
+  const scopeKey = `${tenantId}:${captureId}`;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(scopeKey);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(
     null,
   );
@@ -96,6 +94,16 @@ export function MeetingSummaryControls({
   const [managerOpen, setManagerOpen] = useState(false);
   const [memoFusedNotice, setMemoFusedNotice] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  if (trackedScopeKey !== scopeKey) {
+    setTrackedScopeKey(scopeKey);
+    setSelectedTemplateId(null);
+    setSelectedLength(null);
+    setMenuOpen(false);
+    setManagerOpen(false);
+    setMemoFusedNotice(false);
+    setErrorMessage(null);
+  }
 
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -132,11 +140,18 @@ export function MeetingSummaryControls({
   );
   const templateMap = useMemo(() => buildTemplateMap(templates), [templates]);
 
-  const activeTemplateId =
-    selectedTemplateId ??
-    preferencesQuery.data?.default_template_id ??
+  const fallbackTemplateId =
+    (preferencesQuery.data?.default_template_id &&
+    templateMap.has(preferencesQuery.data.default_template_id)
+      ? preferencesQuery.data.default_template_id
+      : undefined) ??
     templates[0]?.id ??
     "auto";
+
+  const activeTemplateId =
+    selectedTemplateId && templateMap.has(selectedTemplateId)
+      ? selectedTemplateId
+      : fallbackTemplateId;
   const activeLength: MeetingSummaryLengthMode =
     selectedLength ?? preferencesQuery.data?.default_length_mode ?? "standard";
 
@@ -210,9 +225,14 @@ export function MeetingSummaryControls({
     setMemoFusedNotice(false);
     try {
       const result = await regenerateMutation.mutateAsync({
-        template_id: activeTemplateId,
-        length_mode: activeLength,
-        force: true,
+        tenantId,
+        captureId,
+        entryId,
+        body: {
+          template_id: activeTemplateId,
+          length_mode: activeLength,
+          force: true,
+        },
       });
       if (result.memo_fused) {
         setMemoFusedNotice(true);
@@ -286,10 +306,15 @@ export function MeetingSummaryControls({
                 }`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  favoriteMutation.mutate({
-                    templateId: item.id,
-                    body: { is_favorite: !item.is_favorite },
-                  });
+                  setErrorMessage(null);
+                  void favoriteMutation
+                    .mutateAsync({
+                      templateId: item.id,
+                      body: { is_favorite: !item.is_favorite },
+                    })
+                    .catch((error: unknown) => {
+                      setErrorMessage(formatMeetingWorkspaceError(error, t));
+                    });
                 }}
                 type="button"
               >

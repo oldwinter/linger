@@ -65,6 +65,7 @@ export const MAX_TEMPLATE_PROMPT_LENGTH = 4_000;
 export const MAX_TEMPLATE_SECTIONS = 12;
 export const MAX_TEMPLATE_SLUG_LENGTH = 64;
 export const MAX_SPEAKER_NAME_LENGTH = 120;
+export const MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH = 20_000;
 
 export interface MeetingMemo {
   capture_session_id: string;
@@ -92,7 +93,9 @@ export interface MeetingShareResult {
   title: string;
   summary_markdown: string;
   memo_included: boolean;
+  memo_excluded_from_summary?: boolean;
   exported_markdown: string;
+  exported_json?: Record<string, unknown>;
   format: MeetingShareFormat;
   shared_message_id?: string;
 }

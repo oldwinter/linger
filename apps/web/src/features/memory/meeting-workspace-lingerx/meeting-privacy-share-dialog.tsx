@@ -38,6 +38,15 @@ export interface MeetingPrivacyShareDialogProps {
   title: string;
 }
 
+function serializeShareResult(result: MeetingShareResult): string {
+  if (result.format === "json") {
+    return result.exported_json
+      ? JSON.stringify(result.exported_json, null, 2)
+      : result.exported_markdown;
+  }
+  return result.exported_markdown;
+}
+
 export function MeetingPrivacyShareDialog({
   captureId,
   onClose,
@@ -54,6 +63,7 @@ export function MeetingPrivacyShareDialog({
   const [format, setFormat] = useState<MeetingShareFormat>("markdown");
   const [targetRoomId, setTargetRoomId] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [memoStrippedNotice, setMemoStrippedNotice] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const includeMemoId = useId();
 
@@ -79,27 +89,27 @@ export function MeetingPrivacyShareDialog({
     return cleanSummary;
   }
 
-  function serializeResult(result: MeetingShareResult): string {
-    if (result.format === "json") {
-      return JSON.stringify(result, null, 2);
-    }
-    return result.exported_markdown;
-  }
-
   async function requestSharePayload(roomId?: string): Promise<string | null> {
     setErrorMessage(null);
     setStatusMessage(null);
+    setMemoStrippedNotice(false);
     try {
       const result = await shareMutation.mutateAsync({
         format,
         include_memo: includeMemo,
         ...(roomId ? { target_room_id: roomId } : {}),
-        summary_markdown: summaryMarkdown,
         title,
       });
-      return serializeResult(result);
+      if (result.memo_excluded_from_summary === true) {
+        setMemoStrippedNotice(true);
+      }
+      return serializeShareResult(result);
     } catch (error) {
       if (!roomId && isWorkspaceUnsupportedError(error)) {
+        if (includeMemo) {
+          setErrorMessage(t(m.shareWithMemoUnsupportedError));
+          return null;
+        }
         return formatLocalFallback(format);
       }
       setErrorMessage(formatMeetingWorkspaceError(error, t));
@@ -302,6 +312,20 @@ export function MeetingPrivacyShareDialog({
           >
             <Icon className="text-app-success" icon={Tick02Icon} size={13} />
             {statusMessage}
+          </p>
+        ) : null}
+
+        {memoStrippedNotice ? (
+          <p
+            className="inline-flex items-center gap-1.5 text-xs text-app-muted"
+            role="status"
+          >
+            <Icon
+              className="shrink-0 text-app-success"
+              icon={ShieldCheckIcon}
+              size={13}
+            />
+            {t(m.shareMemoStrippedNotice)}
           </p>
         ) : null}
 
