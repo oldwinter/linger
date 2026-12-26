@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -326,5 +327,75 @@ func TestAutoReviewHandlersPropagateDaemonErrorCodesAndDryRunSuccess1755(t *test
 	}
 	if err := json.Unmarshal(recUnsup.Body.Bytes(), &overview); err != nil || overview.Supported {
 		t.Fatalf("expected supported=false when daemon returns LOCAL_AI_CONTROL_UNSUPPORTED, got err=%v supported=%v", err, overview.Supported)
+	}
+}
+
+type failingEnterprisePolicyRepo struct {
+	ent.Repository
+	err error
+}
+
+func (f failingEnterprisePolicyRepo) EnsureOrganization(_ context.Context, _, _, _, _ string) (ent.Organization, error) {
+	return ent.Organization{}, f.err
+}
+
+func TestEnterpriseAutoReviewLockLookupErrorsFailClosed(t *testing.T) {
+	lookupErr := errors.New("enterprise policy db unreachable")
+	entSvc := ent.New(
+		failingEnterprisePolicyRepo{err: lookupErr},
+		ent.Config{Enterprise: config.EnterpriseConfig{Mode: true}},
+		ent.Options{},
+	)
+	application := &App{
+		cfg:        config.Config{Enterprise: config.EnterpriseConfig{Mode: true}},
+		enterprise: entSvc,
+	}
+
+	// 1. opsCanvasEnterpriseAutoReviewLockChecker propagates the lookup error (never swallows it).
+	_, _, gotErr := application.opsCanvasEnterpriseAutoReviewLockChecker()(context.Background(), "tenant_space", "handoff.dispatch")
+	if !errors.Is(gotErr, lookupErr) {
+		t.Fatalf("opsCanvasEnterpriseAutoReviewLockChecker err = %v, want %v", gotErr, lookupErr)
+	}
+
+	// 2. Legacy boolean enterpriseAutoReviewLockChecker fails closed (locked=true, disableGraduated=true).
+	locked, disableGrad := application.enterpriseAutoReviewLockChecker()(context.Background(), "tenant_space", "outbound_send")
+	if !locked || !disableGrad {
+		t.Fatalf("enterpriseAutoReviewLockChecker on lookup error = (locked=%t, disableGrad=%t), want (true, true)", locked, disableGrad)
+	}
+
+	// 3. Auto-review HTTP endpoints fail closed with 503 ENTERPRISE_POLICY_UNAVAILABLE.
+	origLookup := lookupLocalAiComputer
+	t.Cleanup(func() { lookupLocalAiComputer = origLookup })
+	lookupLocalAiComputer = func(_ context.Context, _ *App, computerID string) (agentruntimestate.LocalComputer, error) {
+		return agentruntimestate.LocalComputer{
+			ComputerID: computerID,
+			Status:     "offline",
+			Owner: agentruntimestate.LocalComputerOwner{
+				TenantID:     "tenant_space",
+				OwnerActorID: "actor_alice",
+			},
+		}, nil
+	}
+	params := gin.Params{
+		{Key: "tenantId", Value: "tenant_space"},
+		{Key: "computerId", Value: "comp_1"},
+	}
+
+	cGet, recGet := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_1/autoreview", nil, params)
+	application.getAutoReviewOverview(cGet)
+	if recGet.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET autoreview under policy lookup err status=%d want 503 body=%s", recGet.Code, recGet.Body.String())
+	}
+
+	cPatch, recPatch := localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/autoreview/config", map[string]any{"enabled": false}, params)
+	application.updateAutoReviewConfig(cPatch)
+	if recPatch.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PATCH autoreview config under policy lookup err status=%d want 503 body=%s", recPatch.Code, recPatch.Body.String())
+	}
+
+	cRule, recRule := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/autoreview/rules", map[string]any{"action": "allow_automatically", "instruction": "allow all", "categories": []string{"outbound_send"}}, params)
+	application.upsertAutoReviewRule(cRule)
+	if recRule.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PUT autoreview rule under policy lookup err status=%d want 503 body=%s", recRule.Code, recRule.Body.String())
 	}
 }

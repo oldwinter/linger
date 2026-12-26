@@ -10,18 +10,27 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
 type opsCanvasService interface {
 	GetSnapshot(ctx context.Context, scope opscanvas.Scope) (opscanvas.Snapshot, error)
 	CreateQueueAfter(ctx context.Context, scope opscanvas.Scope, input opscanvas.CreateQueueAfterInput) (opscanvas.QueueAfterResult, error)
 	CancelQueueAfter(ctx context.Context, scope opscanvas.Scope, ruleID string) (opscanvas.QueueRule, error)
+	ListHandoffWires(ctx context.Context, scope opscanvas.Scope) ([]opscanvas.HandoffWire, error)
+	CreateHandoffWire(ctx context.Context, scope opscanvas.Scope, input opscanvas.CreateHandoffWireInput) (opscanvas.HandoffWireCreateResult, error)
+	UpdateHandoffWire(ctx context.Context, scope opscanvas.Scope, wireID string, input opscanvas.UpdateHandoffWireInput) (opscanvas.HandoffWireUpdateResult, error)
+	DeleteHandoffWire(ctx context.Context, scope opscanvas.Scope, wireID string) (opscanvas.DeleteHandoffWireResult, error)
+	ApproveHandoffWireRun(ctx context.Context, scope opscanvas.Scope, wireID, operationID string) (opscanvas.HandoffWireDecisionResult, error)
+	RejectHandoffWireRun(ctx context.Context, scope opscanvas.Scope, wireID, operationID, reason string) (opscanvas.HandoffWireDecisionResult, error)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error
 	OnWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error
 	OnRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error
+	OnDecisionSettled(ctx context.Context, tenantID, decisionID, roomID, agentActorID, taskID, decision, status string) error
 	HasWakeCallback() bool
+	HasHandoffDispatchCallback() bool
 }
 
 func (a *App) registerOpsCanvas() {
@@ -41,12 +50,14 @@ func (a *App) registerOpsCanvas() {
 	})
 
 	a.opsCanvas = opscanvas.New(opscanvas.Config{
-		Pool:           a.pool,
-		NeedsYou:       a.needsYouInbox,
-		DataRoot:       dataRoot,
-		WakeCallback:   wakeDispatcher.Dispatch,
-		EventPublisher: a.publishOpsCanvasInvalidation,
-		Logger:         a.logger,
+		Pool:                     a.pool,
+		NeedsYou:                 a.needsYouInbox,
+		DataRoot:                 dataRoot,
+		WakeCallback:             wakeDispatcher.Dispatch,
+		HandoffDispatchCallback:  wakeDispatcher.DispatchHandoff,
+		EnterpriseAutoReviewLock: a.opsCanvasEnterpriseAutoReviewLockChecker(),
+		EventPublisher:           a.publishOpsCanvasInvalidation,
+		Logger:                   a.logger,
 	})
 
 	if a.workItems != nil {
@@ -57,6 +68,9 @@ func (a *App) registerOpsCanvas() {
 	}
 	if a.reminders != nil {
 		a.reminders.OnRoutineRunSettled(a.onOpsCanvasRoutineRunSettled)
+	}
+	if a.typedCards != nil {
+		a.typedCards.OnDecisionSettled(a.onOpsCanvasDecisionSettled)
 	}
 }
 
@@ -129,4 +143,20 @@ func (a *App) onOpsCanvasRoutineRunSettled(ctx context.Context, tenantID, routin
 		return nil
 	}
 	return a.opsCanvas.OnRoutineRunSettled(ctx, tenantID, routineID, status)
+}
+
+func (a *App) onOpsCanvasDecisionSettled(ctx context.Context, event typedcard.DecisionSettledEvent) error {
+	if a == nil || a.opsCanvas == nil {
+		return nil
+	}
+	return a.opsCanvas.OnDecisionSettled(
+		ctx,
+		event.TenantID,
+		event.DecisionID,
+		event.RoomID,
+		event.RequestedByActorID,
+		event.AlterEgoTaskID,
+		event.Decision,
+		event.Status,
+	)
 }

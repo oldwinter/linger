@@ -11,8 +11,9 @@ import (
 )
 
 // decisionOutcome is what a decision announces: result and handoff Messages
-// to publish once the card has changed.
+// to publish once the card has changed, plus the committed decision status.
 type decisionOutcome struct {
+	status   string
 	messages []messagecreation.Persisted
 }
 
@@ -73,5 +74,16 @@ func (s *Service) decideCard(ctx context.Context, step *decisionAnswerStep) (Cre
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err
 	}
+	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
+		TenantID:           location.TenantID,
+		DecisionID:         step.id,
+		Kind:               step.authority.Kind,
+		RoomID:             location.RoomID,
+		RequestedByActorID: step.authority.RequestedByActorID,
+		DeciderActorID:     step.authority.DeciderActorID,
+		AlterEgoTaskID:     step.authority.AlterEgoTaskID,
+		Decision:           step.command.Decision,
+		Status:             outcome.status,
+	})
 	return CreateResult{Status: http.StatusOK, Body: response}, nil
 }

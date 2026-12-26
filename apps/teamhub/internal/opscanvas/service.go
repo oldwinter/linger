@@ -13,25 +13,29 @@ import (
 
 // Config configures the OpsCanvas Service dependencies.
 type Config struct {
-	Pool           *pgxpool.Pool
-	NeedsYou       *needsyouinbox.Service
-	Reader         Reader
-	DataRoot       string
-	WakeCallback   WakeCallback
-	WakeClaimTTL   time.Duration
-	EventPublisher EventPublisher
-	Logger         *slog.Logger
-	Now            func() time.Time
+	Pool                     *pgxpool.Pool
+	NeedsYou                 *needsyouinbox.Service
+	Reader                   Reader
+	DataRoot                 string
+	WakeCallback             WakeCallback
+	HandoffDispatchCallback  HandoffDispatchCallback
+	HandoffRiskAssessor      HandoffRiskAssessor
+	EnterpriseAutoReviewLock EnterpriseAutoReviewLockChecker
+	WakeClaimTTL             time.Duration
+	EventPublisher           EventPublisher
+	Logger                   *slog.Logger
+	Now                      func() time.Time
 }
 
 // Service coordinates Agent Operations Canvas topology snapshots, honest
 // concurrent occupancy conflict detection, idempotent DAG queue-after rules,
-// tenant-isolated 0600 local layout persistence, and redacted JSON Canvas 1.0
-// exports.
+// directed live handoff wires with safety circuit breakers, tenant-isolated
+// 0600 local layout persistence, and redacted JSON Canvas 1.0 exports.
 type Service struct {
 	reader    Reader
 	store     *sidecarStore
 	queue     *queueAfterEngine
+	handoff   *handoffWireEngine
 	publisher EventPublisher
 	logger    *slog.Logger
 	now       func() time.Time
@@ -51,12 +55,26 @@ func New(cfg Config) *Service {
 	if reader == nil {
 		reader = newPostgresReader(cfg.Pool, cfg.NeedsYou, logger)
 	}
+	riskAssessor := cfg.HandoffRiskAssessor
+	if riskAssessor == nil && cfg.Pool != nil {
+		riskAssessor = newPostgresHandoffRiskAssessor(cfg.Pool)
+	}
 	store := newSidecarStore(cfg.DataRoot)
 	queue := newQueueAfterEngine(store, cfg.WakeCallback, cfg.EventPublisher, logger, cfg.WakeClaimTTL, nowFn)
+	handoff := newHandoffWireEngine(
+		store,
+		cfg.HandoffDispatchCallback,
+		riskAssessor,
+		cfg.EnterpriseAutoReviewLock,
+		cfg.EventPublisher,
+		logger,
+		nowFn,
+	)
 	return &Service{
 		reader:    reader,
 		store:     store,
 		queue:     queue,
+		handoff:   handoff,
 		publisher: cfg.EventPublisher,
 		logger:    logger,
 		now:       nowFn,
@@ -80,11 +98,28 @@ func (s *Service) HasWakeCallback() bool {
 	return s.queue.HasWakeCallback()
 }
 
+// SetHandoffDispatchCallback registers or replaces the callback used to deliver
+// authorized live handoff wire dispatches.
+func (s *Service) SetHandoffDispatchCallback(cb HandoffDispatchCallback) {
+	if s == nil || s.handoff == nil {
+		return
+	}
+	s.handoff.SetDispatchCallback(cb)
+}
+
+// HasHandoffDispatchCallback reports whether a HandoffDispatchCallback is configured.
+func (s *Service) HasHandoffDispatchCallback() bool {
+	if s == nil || s.handoff == nil {
+		return false
+	}
+	return s.handoff.HasDispatchCallback()
+}
+
 // GetSnapshot loads authorized live tenant state, overlays the caller's
-// account-scoped queue-after rules and persisted layout, detects honest active
-// conflicts, and returns the unified redacted Snapshot.
+// account-scoped queue-after rules, live handoff wires, and persisted layout,
+// detects honest active conflicts, and returns the unified redacted Snapshot.
 func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error) {
-	if s == nil || s.reader == nil || s.store == nil || s.queue == nil {
+	if s == nil || s.reader == nil || s.store == nil || s.queue == nil || s.handoff == nil {
 		return Snapshot{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
@@ -99,11 +134,15 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
+	wires, err := s.handoff.ListWiresForAccount(scope)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	layout, err := s.store.LoadLayout(scope.TenantID, scope.AccountID, now)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return BuildSnapshot(now, raw, rules, layout), nil
+	return BuildSnapshotWithWires(now, raw, rules, wires, layout), nil
 }
 
 // CreateQueueAfter validates caller visibility, completable wait node kind,
@@ -117,15 +156,9 @@ func (s *Service) CreateQueueAfter(ctx context.Context, scope Scope, input Creat
 	if err := validateScope(scope); err != nil {
 		return QueueAfterResult{}, err
 	}
-	now := s.now().UTC()
-	raw, err := s.reader.LoadRawState(ctx, scope, now)
+	visible, err := s.loadVisibleNodes(ctx, scope)
 	if err != nil {
 		return QueueAfterResult{}, err
-	}
-	snap := BuildSnapshot(now, raw, nil, DefaultLayout(now))
-	visible := make(map[string]Node, len(snap.Nodes))
-	for _, n := range snap.Nodes {
-		visible[n.ID] = n
 	}
 	return s.queue.Create(ctx, scope, input, visible)
 }
@@ -140,6 +173,99 @@ func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID stri
 		return QueueRule{}, err
 	}
 	return s.queue.Cancel(ctx, scope, ruleID)
+}
+
+// ListHandoffWires returns all live handoff wires owned by scope.AccountID in scope.TenantID.
+func (s *Service) ListHandoffWires(_ context.Context, scope Scope) ([]HandoffWire, error) {
+	if s == nil || s.handoff == nil {
+		return nil, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return nil, err
+	}
+	return s.handoff.ListWiresForAccount(scope)
+}
+
+// CreateHandoffWire validates endpoint visibility, DAG acyclicity across enabled
+// wires (including direct room/agent execution aliases), bounded prompt/maxHops
+// limits, and per-account idempotency before persisting a new live handoff wire.
+func (s *Service) CreateHandoffWire(ctx context.Context, scope Scope, input CreateHandoffWireInput) (HandoffWireCreateResult, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
+		return HandoffWireCreateResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffWireCreateResult{}, err
+	}
+	raw, visible, err := s.loadVisibleState(ctx, scope)
+	if err != nil {
+		return HandoffWireCreateResult{}, err
+	}
+	return s.handoff.Create(ctx, scope, input, raw, visible)
+}
+
+// UpdateHandoffWire updates an owned handoff wire with atomic alias-aware DAG
+// cycle checks on enable/endpoint mutation and Cut-to-Cancel when disabling.
+func (s *Service) UpdateHandoffWire(ctx context.Context, scope Scope, wireID string, input UpdateHandoffWireInput) (HandoffWireUpdateResult, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
+		return HandoffWireUpdateResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffWireUpdateResult{}, err
+	}
+	raw, visible, err := s.loadVisibleState(ctx, scope)
+	if err != nil {
+		return HandoffWireUpdateResult{}, err
+	}
+	return s.handoff.Update(ctx, scope, wireID, input, raw, visible, func(innerCtx context.Context, target HandoffEndpoint) (int, error) {
+		return s.countLiveRunningForTarget(innerCtx, scope, target)
+	})
+}
+
+// DeleteHandoffWire applies Cut-to-Cancel to pending runs, leaves already-dispatched
+// downstream executions untouched, and removes an owned handoff wire.
+func (s *Service) DeleteHandoffWire(ctx context.Context, scope Scope, wireID string) (DeleteHandoffWireResult, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
+		return DeleteHandoffWireResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return DeleteHandoffWireResult{}, err
+	}
+	return s.handoff.Delete(ctx, scope, wireID, func(innerCtx context.Context, target HandoffEndpoint) (int, error) {
+		return s.countLiveRunningForTarget(innerCtx, scope, target)
+	})
+}
+
+// ApproveHandoffWireRun authorizes and dispatches a pending awaiting_approval
+// handoff run owned by scope.AccountID after re-verifying enabled state, hop
+// limits, cycle lineage, and live target membership.
+func (s *Service) ApproveHandoffWireRun(ctx context.Context, scope Scope, wireID, operationID string) (HandoffWireDecisionResult, error) {
+	if s == nil || s.handoff == nil {
+		return HandoffWireDecisionResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffWireDecisionResult{}, err
+	}
+	return s.handoff.ApproveRun(ctx, scope, wireID, operationID)
+}
+
+// RejectHandoffWireRun rejects and cancels a pending awaiting_approval handoff
+// run owned by scope.AccountID without dispatching.
+func (s *Service) RejectHandoffWireRun(ctx context.Context, scope Scope, wireID, operationID, reason string) (HandoffWireDecisionResult, error) {
+	if s == nil || s.handoff == nil {
+		return HandoffWireDecisionResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffWireDecisionResult{}, err
+	}
+	return s.handoff.RejectRun(ctx, scope, wireID, operationID, reason)
+}
+
+// TriggerHandoff evaluates all enabled handoff wires matching event inside event.TenantID.
+func (s *Service) TriggerHandoff(ctx context.Context, event HandoffTriggerEvent) ([]HandoffRunReceipt, error) {
+	if s == nil || s.handoff == nil {
+		return nil, ErrUnavailable
+	}
+	return s.handoff.TriggerHandoff(ctx, event)
 }
 
 // SaveLayout validates and atomically persists the caller's canvas layout in
@@ -191,14 +317,15 @@ func (s *Service) RetryReadyRules(ctx context.Context, tenantID string) ([]WakeE
 }
 
 // OnAgentWorkSettled connects directly to agentruntimestate.OnAgentLocalWorkSettled
-// to evaluate armed queue-after rules and retry ready rules without polling.
+// to evaluate armed queue-after rules, retry ready rules, and fire matching
+// on_complete live handoff wires for settled agents and rooms without polling.
 func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error {
 	if s == nil || s.queue == nil || s.reader == nil || strings.TrimSpace(tenantID) == "" {
 		return nil
 	}
 	triggeredAny := false
 
-	// Retry any previously-ready rules whose earlier wake delivery failed transiently.
+	// Retry any previously-ready queue-after rules whose earlier wake delivery failed transiently.
 	if retried, retryErr := s.queue.RetryReadyRules(ctx, tenantID); retryErr != nil {
 		s.logger.WarnContext(ctx, "ops_canvas.ready_wake_retry_failed", "tenant_id", tenantID, "error", retryErr)
 	} else if len(retried) > 0 {
@@ -208,26 +335,111 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 	waitedIDs, err := s.queue.ActiveWaitNodeIDs(tenantID)
 	if err != nil {
 		s.logger.WarnContext(ctx, "ops_canvas.work_settled_read_failed", "tenant_id", tenantID, "error", err)
-		return nil
+	} else {
+		for _, nodeID := range waitedIDs {
+			done, checkErr := s.reader.NodeSucceeded(ctx, tenantID, nodeID)
+			if checkErr != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.work_settled_check_failed", "tenant_id", tenantID, "node_id", nodeID, "error", checkErr)
+				continue
+			}
+			if !done {
+				continue
+			}
+			wakes, obsErr := s.queue.ObserveNodeState(ctx, tenantID, nodeID, NodeStatusDone)
+			if obsErr != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.work_settled_wake_failed", "tenant_id", tenantID, "node_id", nodeID, "error", obsErr)
+				continue
+			}
+			if len(wakes) > 0 {
+				triggeredAny = true
+			}
+		}
 	}
-	for _, nodeID := range waitedIDs {
-		done, checkErr := s.reader.NodeSucceeded(ctx, tenantID, nodeID)
-		if checkErr != nil {
-			s.logger.WarnContext(ctx, "ops_canvas.work_settled_check_failed", "tenant_id", tenantID, "node_id", nodeID, "error", checkErr)
-			continue
-		}
-		if !done {
-			continue
-		}
-		wakes, obsErr := s.queue.ObserveNodeState(ctx, tenantID, nodeID, NodeStatusDone)
-		if obsErr != nil {
-			s.logger.WarnContext(ctx, "ops_canvas.work_settled_wake_failed", "tenant_id", tenantID, "node_id", nodeID, "error", obsErr)
-			continue
-		}
-		if len(wakes) > 0 {
-			triggeredAny = true
+
+	// Evaluate on_complete live handoff wires for the settled agent (and its room when idle),
+	// resolving lineage strictly through trusted sidecar messageId bindings when inputs are
+	// observed and clearing stale lineage whenever a run terminates without succeeding.
+	if s.handoff != nil && strings.TrimSpace(agentActorID) != "" {
+		if inspector, ok := s.reader.(RunCompletionInspector); ok {
+			settled, runErr := inspector.LatestSettledAgentRun(ctx, tenantID, agentActorID)
+			if runErr != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.handoff_settled_run_lookup_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "error", runErr)
+			} else if settled.RunID != "" {
+				switch settled.Status {
+				case "succeeded":
+					batch := make([]HandoffTriggerEvent, 0, 2)
+					if !settled.AgentHasActiveRuns {
+						var aliases []string
+						if settled.RoomID != "" {
+							aliases = []string{RoomNodeID(settled.RoomID)}
+						}
+						batch = append(batch, HandoffTriggerEvent{
+							TenantID:             tenantID,
+							Source:               HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: agentActorID},
+							SourceAliases:        aliases,
+							Trigger:              HandoffTriggerOnComplete,
+							SourceEventID:        "agent-run:" + settled.RunID,
+							SourceMessageIDs:     settled.SourceMessageIDs,
+							StrictMessageLineage: settled.InputsObserved,
+						})
+					}
+					if settled.RoomID != "" && !settled.RoomHasActiveRuns {
+						batch = append(batch, HandoffTriggerEvent{
+							TenantID:             tenantID,
+							Source:               HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: settled.RoomID},
+							SourceAliases:        []string{AgentNodeID(agentActorID)},
+							Trigger:              HandoffTriggerOnComplete,
+							SourceEventID:        "room-run:" + settled.RunID,
+							SourceMessageIDs:     settled.SourceMessageIDs,
+							StrictMessageLineage: settled.InputsObserved,
+						})
+					}
+					if len(batch) > 0 {
+						receipts, hErr := s.handoff.TriggerHandoffEvents(ctx, batch)
+						if hErr != nil {
+							s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "room_id", settled.RoomID, "error", hErr)
+						}
+						if len(receipts) > 0 {
+							triggeredAny = true
+						}
+					}
+				case "", "queued", "running":
+					// Not yet terminal.
+				default:
+					// Terminal non-succeeded run (failed/canceled/superseded):
+					// consume matching DispatchedMessages and clear stale ActiveLineage
+					// so a later unrelated human conversation run starts fresh.
+					targetKeys := []string{AgentNodeID(agentActorID)}
+					if settled.RoomID != "" {
+						targetKeys = append(targetKeys, RoomNodeID(settled.RoomID))
+					}
+					if clearErr := s.handoff.ClearSettledNonSucceededLineage(tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
+						s.logger.WarnContext(ctx, "ops_canvas.handoff_clear_stale_lineage_failed",
+							"tenant_id", tenantID,
+							"agent_actor_id", agentActorID,
+							"run_id", settled.RunID,
+							"status", settled.Status,
+							"error", clearErr,
+						)
+					}
+				}
+			}
+		} else if done, checkErr := s.reader.NodeSucceeded(ctx, tenantID, AgentNodeID(agentActorID)); checkErr == nil && done {
+			receipts, hErr := s.handoff.TriggerHandoff(ctx, HandoffTriggerEvent{
+				TenantID:      tenantID,
+				Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: agentActorID},
+				Trigger:       HandoffTriggerOnComplete,
+				SourceEventID: "agent-settled:" + agentActorID,
+			})
+			if hErr != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "error", hErr)
+			}
+			if len(receipts) > 0 {
+				triggeredAny = true
+			}
 		}
 	}
+
 	if !triggeredAny && s.publisher != nil && strings.TrimSpace(agentActorID) != "" {
 		s.publisher(ctx, tenantID)
 	}
@@ -241,13 +453,28 @@ func (s *Service) OnWorkItemSettled(ctx context.Context, tenantID, workItemID, s
 		return nil
 	}
 	triggered := false
-	if strings.EqualFold(strings.TrimSpace(state), "resolved") && !strings.EqualFold(strings.TrimSpace(resolution), "failed") {
+	resolvedOK := strings.EqualFold(strings.TrimSpace(state), "resolved") && !strings.EqualFold(strings.TrimSpace(resolution), "failed")
+	if resolvedOK {
 		wakes, err := s.queue.ObserveNodeState(ctx, tenantID, TaskNodeID(workItemID), NodeStatusDone)
 		if err != nil {
 			s.logger.WarnContext(ctx, "ops_canvas.work_item_wake_failed", "tenant_id", tenantID, "work_item_id", workItemID, "error", err)
 		}
 		if len(wakes) > 0 {
 			triggered = true
+		}
+		if s.handoff != nil {
+			receipts, hErr := s.handoff.TriggerHandoff(ctx, HandoffTriggerEvent{
+				TenantID:      tenantID,
+				Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: workItemID},
+				Trigger:       HandoffTriggerOnComplete,
+				SourceEventID: "task-resolved:" + workItemID + ":" + strings.ToLower(strings.TrimSpace(resolution)),
+			})
+			if hErr != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.work_item_handoff_failed", "tenant_id", tenantID, "work_item_id", workItemID, "error", hErr)
+			}
+			if len(receipts) > 0 {
+				triggered = true
+			}
 		}
 	}
 	if retried, retryErr := s.queue.RetryReadyRules(ctx, tenantID); retryErr != nil {
@@ -285,6 +512,92 @@ func (s *Service) OnRoutineRunSettled(ctx context.Context, tenantID, routineID, 
 		s.publisher(ctx, tenantID)
 	}
 	return nil
+}
+
+// OnDecisionSettled connects to typedcard.Service.OnDecisionSettled so Human
+// approvals fire matching on_approval live handoff wires for the approved Room,
+// requesting Agent, and bound Task without polling.
+func (s *Service) OnDecisionSettled(ctx context.Context, tenantID, decisionID, roomID, agentActorID, taskID, decision, status string) error {
+	if s == nil || strings.TrimSpace(tenantID) == "" {
+		return nil
+	}
+	triggered := false
+	approved := strings.EqualFold(strings.TrimSpace(decision), "approve") &&
+		(strings.EqualFold(strings.TrimSpace(status), "approved") ||
+			strings.EqualFold(strings.TrimSpace(status), "succeeded") ||
+			strings.EqualFold(strings.TrimSpace(status), "answered"))
+
+	if approved && s.handoff != nil && strings.TrimSpace(decisionID) != "" {
+		sources := []struct {
+			kind   HandoffEndpointKind
+			id     string
+			suffix string
+		}{
+			{kind: HandoffEndpointKindRoom, id: strings.TrimSpace(roomID), suffix: "room"},
+			{kind: HandoffEndpointKindAgent, id: strings.TrimSpace(agentActorID), suffix: "agent"},
+			{kind: HandoffEndpointKindTask, id: strings.TrimSpace(taskID), suffix: "task"},
+		}
+		for _, src := range sources {
+			if src.id == "" {
+				continue
+			}
+			receipts, err := s.handoff.TriggerHandoff(ctx, HandoffTriggerEvent{
+				TenantID:      tenantID,
+				Source:        HandoffEndpoint{Kind: src.kind, ID: src.id},
+				Trigger:       HandoffTriggerOnApproval,
+				SourceEventID: "decision:" + strings.TrimSpace(decisionID) + ":" + src.suffix,
+			})
+			if err != nil {
+				s.logger.WarnContext(ctx, "ops_canvas.decision_handoff_failed",
+					"tenant_id", tenantID,
+					"decision_id", decisionID,
+					"source", string(src.kind)+":"+src.id,
+					"error", err,
+				)
+			}
+			if len(receipts) > 0 {
+				triggered = true
+			}
+		}
+	}
+
+	if !triggered && s.publisher != nil {
+		s.publisher(ctx, tenantID)
+	}
+	return nil
+}
+
+func (s *Service) countLiveRunningForTarget(ctx context.Context, scope Scope, target HandoffEndpoint) (int, error) {
+	if s == nil || s.reader == nil {
+		return 0, ErrUnavailable
+	}
+	if counter, ok := s.reader.(LiveTargetRunCounter); ok {
+		return counter.CountLiveRunningOnTarget(ctx, scope.TenantID, target)
+	}
+	raw, visible, err := s.loadVisibleState(ctx, scope)
+	if err != nil {
+		return 0, err
+	}
+	return countLiveRunningOnEndpoint(raw, visible, target), nil
+}
+
+func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, map[string]Node, error) {
+	now := s.now().UTC()
+	raw, err := s.reader.LoadRawState(ctx, scope, now)
+	if err != nil {
+		return RawState{}, nil, err
+	}
+	snap := BuildSnapshot(now, raw, nil, DefaultLayout(now))
+	visible := make(map[string]Node, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		visible[n.ID] = n
+	}
+	return raw, visible, nil
+}
+
+func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
+	_, visible, err := s.loadVisibleState(ctx, scope)
+	return visible, err
 }
 
 func validateScope(scope Scope) error {

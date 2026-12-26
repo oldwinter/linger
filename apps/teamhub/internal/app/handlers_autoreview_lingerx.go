@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -29,28 +30,63 @@ func (a *App) outboundGuardService() *outboundguard.Service {
 	return a.outboundGuard
 }
 
-func (a *App) resolveEnterpriseAutoReviewLock(ctx context.Context, tenantID string) policy.AutoReviewLock {
+func (a *App) resolveEnterpriseAutoReviewLock(ctx context.Context, tenantID string) (policy.AutoReviewLock, error) {
 	if a == nil || !a.cfg.Enterprise.Mode || a.enterprise == nil || strings.TrimSpace(tenantID) == "" {
-		return policy.AutoReviewLock{}
+		return policy.AutoReviewLock{}, nil
 	}
 	eff, locked, err := a.enterprise.EffectivePolicy(ctx, tenantID, policy.PersonalSecurityPolicy{})
-	if err != nil || !locked {
-		return policy.AutoReviewLock{}
+	if err != nil {
+		return policy.AutoReviewLock{}, err
+	}
+	if !locked {
+		return policy.AutoReviewLock{}, nil
 	}
 	lock := eff.AutoReviewLock
 	if lock.PolicyVersion == "" {
 		lock.PolicyVersion = eff.OrgPolicyVersion
 	}
-	return lock
+	return lock, nil
 }
 
 func (a *App) enterpriseAutoReviewLockChecker() func(ctx context.Context, tenantID, actionCategory string) (bool, bool) {
 	return func(ctx context.Context, tenantID, actionCategory string) (bool, bool) {
-		lock := a.resolveEnterpriseAutoReviewLock(ctx, tenantID)
+		lock, err := a.resolveEnterpriseAutoReviewLock(ctx, tenantID)
+		if err != nil {
+			// Fail closed on transient enterprise policy lookup errors so
+			// Ask-First and graduated-autonomy restrictions cannot be bypassed.
+			if a != nil && a.logger != nil {
+				a.logger.WarnContext(ctx, "enterprise.autoreview_lock_lookup_failed",
+					"tenant_id", tenantID,
+					"action_category", actionCategory,
+					"error", err,
+				)
+			}
+			return true, true
+		}
 		if !lock.Locked {
 			return false, false
 		}
 		return lock.IsCategoryLocked(actionCategory), lock.DisableGraduatedAutonomy
+	}
+}
+
+func (a *App) opsCanvasEnterpriseAutoReviewLockChecker() opscanvas.EnterpriseAutoReviewLockChecker {
+	return func(ctx context.Context, tenantID, actionCategory string) (bool, bool, error) {
+		lock, err := a.resolveEnterpriseAutoReviewLock(ctx, tenantID)
+		if err != nil {
+			if a != nil && a.logger != nil {
+				a.logger.WarnContext(ctx, "enterprise.ops_canvas_policy_lock_lookup_failed",
+					"tenant_id", tenantID,
+					"action_category", actionCategory,
+					"error", err,
+				)
+			}
+			return false, false, err
+		}
+		if !lock.Locked {
+			return false, false, nil
+		}
+		return lock.IsCategoryLocked(actionCategory), lock.DisableGraduatedAutonomy, nil
 	}
 }
 
@@ -185,7 +221,11 @@ func (a *App) getAutoReviewOverview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	entLock, err := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "ENTERPRISE_POLICY_UNAVAILABLE", "Unable to verify organization security policy right now.")
+		return
+	}
 	overview := defaultAutoReviewOverview(computer.ComputerID, online, true, entLock)
 
 	if online {
@@ -267,7 +307,11 @@ func (a *App) updateAutoReviewConfig(c *gin.Context) {
 		}
 	}
 
-	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	entLock, err := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "ENTERPRISE_POLICY_UNAVAILABLE", "Unable to verify organization security policy; refusing configuration update.")
+		return
+	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -363,7 +407,11 @@ func (a *App) upsertAutoReviewRule(c *gin.Context) {
 		return
 	}
 
-	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	entLock, err := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	if err != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "ENTERPRISE_POLICY_UNAVAILABLE", "Unable to verify organization security policy; refusing rule update.")
+		return
+	}
 	if req.Action == httpapi.AutoReviewRuleActionAllowAutomatically && req.Categories != nil {
 		for _, cat := range *req.Categories {
 			if entLock.IsCategoryLocked(cat) {

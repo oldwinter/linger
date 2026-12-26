@@ -29,6 +29,7 @@ type memWakeBackend struct {
 	tasks        map[string]*memWakeTask
 	activeAgents map[string]bool
 	messages     map[string][]string
+	messageIDs   []string
 	invalidated  []string
 }
 
@@ -146,19 +147,21 @@ func (t *memWakeTx) FindParticipatingRoomAgent(_ context.Context, _, roomID, dir
 	return "", nil
 }
 
-func (t *memWakeTx) PublishAuthorizedAgentWake(_ context.Context, _, roomID, humanActorID, agentActorID, text string) error {
+func (t *memWakeTx) PublishAuthorizedAgentWake(_ context.Context, _, roomID, humanActorID, agentActorID, text string) (string, error) {
 	rm, ok := t.b.rooms[roomID]
 	if !ok || !rm.meta.Found || rm.meta.Archived {
-		return fmt.Errorf("%w: room unavailable", ErrWakeUnauthorized)
+		return "", fmt.Errorf("%w: room unavailable", ErrWakeUnauthorized)
 	}
 	if rm.meta.SideChatKind == "btw" && rm.meta.OwnerHumanID != humanActorID {
-		return fmt.Errorf("%w: /btw owner mismatch", ErrWakeUnauthorized)
+		return "", fmt.Errorf("%w: /btw owner mismatch", ErrWakeUnauthorized)
 	}
 	if !rm.members[humanActorID] || !rm.members[agentActorID] {
-		return fmt.Errorf("%w: human or agent is not actively participating", ErrWakeUnauthorized)
+		return "", fmt.Errorf("%w: human or agent is not actively participating", ErrWakeUnauthorized)
 	}
+	msgID := fmt.Sprintf("memmsg_%d", len(t.b.messageIDs)+1)
+	t.b.messageIDs = append(t.b.messageIDs, msgID)
 	t.b.messages[roomID] = append(t.b.messages[roomID], humanActorID+"->"+agentActorID+":"+text)
-	return nil
+	return msgID, nil
 }
 
 func (t *memWakeTx) Invalidate(_ context.Context, _, resource string) error {
