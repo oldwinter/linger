@@ -56,6 +56,72 @@ export function normalizeSelectionWatchSelector(selector: string): string {
   return selector.trim();
 }
 
+export type SelectionWatchPageUrlState =
+  | { readonly kind: "empty" }
+  | { readonly kind: "valid"; readonly url: string }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "reserved_test_host" };
+
+const RESERVED_RFC2606_EXACT_HOSTS = new Set<string>([
+  "test",
+  "invalid",
+  "example",
+  "example.com",
+  "example.net",
+  "example.org",
+]);
+
+const RESERVED_RFC2606_SUFFIXES = [
+  ".test",
+  ".invalid",
+  ".example",
+  ".example.com",
+  ".example.net",
+  ".example.org",
+] as const;
+
+function isReservedTestHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/u, "");
+  if (RESERVED_RFC2606_EXACT_HOSTS.has(normalized)) return true;
+  return RESERVED_RFC2606_SUFFIXES.some((suffix) =>
+    normalized.endsWith(suffix),
+  );
+}
+
+/**
+ * Validates and normalizes the user-provided target page URL for a scheduled
+ * selection watch. Accepts only explicit `http:` / `https:` URLs without
+ * embedded credentials and rejects RFC 2606 placeholder hosts.
+ */
+export function resolveSelectionWatchPageUrl(
+  rawUrl: string,
+): SelectionWatchPageUrlState {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { kind: "empty" };
+  if (/\s/u.test(trimmed)) return { kind: "invalid" };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { kind: "invalid" };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { kind: "invalid" };
+  }
+  if (parsed.username || parsed.password) {
+    return { kind: "invalid" };
+  }
+  if (!parsed.hostname) {
+    return { kind: "invalid" };
+  }
+  if (isReservedTestHostname(parsed.hostname)) {
+    return { kind: "reserved_test_host" };
+  }
+  return { kind: "valid", url: parsed.toString() };
+}
+
 /**
  * Produces the canonical preview regions list shared by both the panel renderer
  * and the relocate guidance resolver: preserves non-selectable ignored regions
