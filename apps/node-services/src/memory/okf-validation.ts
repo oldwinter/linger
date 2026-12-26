@@ -6,7 +6,7 @@ import {
 
 const NON_KNOWLEDGE_MARKDOWN = new Set(["INSTRUCTIONS.md", "README.md"]);
 const SESSION_MEMORY_DOCUMENT_PATH =
-  /^evidence\/\d{4}-\d{2}-\d{2}\/sessions\/(?:recordings\/)?[^/]+\.md$/u;
+  /^evidence\/\d{4}-\d{2}-\d{2}\/sessions\/(?:recordings\/)?[^/]+\.md$/iu;
 
 export class MemoryOkfValidationError extends Error {
   constructor(
@@ -70,7 +70,7 @@ function collectMemoryMarkdownValidation(
   issues: OkfIssue[];
 } {
   const normalizedPath = relativePath.replaceAll("\\", "/");
-  if (!normalizedPath.endsWith(".md")) {
+  if (!normalizedPath.toLowerCase().endsWith(".md")) {
     return { content, issues: [] };
   }
   const filename = normalizedPath.split("/").at(-1) ?? normalizedPath;
@@ -81,7 +81,7 @@ function collectMemoryMarkdownValidation(
   const normalizedContent = normalizeOkfMarkdown(content);
   const validation = validateOkfDocument(normalizedContent, {
     relativePath: normalizedPath,
-    requireRootVersion: normalizedPath === "index.md",
+    requireRootVersion: normalizedPath.toLowerCase() === "index.md",
   });
   const fields = validation.fields ? { ...validation.fields } : undefined;
   const issues = [...validation.issues];
@@ -106,9 +106,9 @@ function requiredFields(relativePath: string): string[] {
   // These are Memory document authoring requirements, independent of any graph.
   const required = new Set<string>();
   const requirements: Array<[RegExp, string[]]> = [
-    [/^timeline\/daily\/[^/]+\.md$/u, ["type", "date", "memory_subject_key"]],
+    [/^timeline\/daily\/[^/]+\.md$/iu, ["type", "date", "memory_subject_key"]],
   ];
-  if (!relativePath.endsWith("/index.md")) {
+  if (!relativePath.toLowerCase().endsWith("/index.md")) {
     for (const [pattern, fields] of requirements)
       if (pattern.test(relativePath))
         fields.forEach((field) => required.add(field));

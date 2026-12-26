@@ -1,9 +1,12 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
 import { markMemoryChanged, writeTextFile } from "./fs-utils.js";
 import { normalizeValidMemoryMarkdown } from "./okf-validation.js";
-import { resolveMemoryOutputPath } from "./paths.js";
+import {
+  parseMemoryOutputPath,
+  resolveMemoryOutputPath,
+  type ParsedMemoryOutputPath,
+} from "./paths.js";
 import type { MemoryUpdateOutput } from "./types.js";
 import { validateAll } from "./validation.js";
 
@@ -27,36 +30,44 @@ export async function validateMemoryUpdate(
   const normalizedFiles: MemoryUpdateOutput["files"] = [];
   const fileTargets = new Set<string>();
   const checks = output.files.map((file) => () => {
-    assertMemoryOutputPath(file.path, allowedSubjectKeys);
-    assertAllowedPathPrefix(file.path, options.allowedPathPrefixes);
-    const targetPath = safeMemoryPath(memoryRoot, file.path);
+    const parsed = assertMemoryOutputPath(file.path, allowedSubjectKeys);
+    assertAllowedPathPrefix(parsed, file.path, options.allowedPathPrefixes);
+    const targetPath = safeMemoryPath(memoryRoot, parsed.normalizedPath);
     if (fileTargets.has(targetPath)) {
       throw new Error(
         `Memory output writes the same path more than once: ${file.path}`,
       );
     }
     fileTargets.add(targetPath);
-    if (shouldSkipMemoryPath(file.path)) {
-      normalizedFiles.push(file);
+    if (shouldSkipMemoryPath(parsed)) {
+      normalizedFiles.push({ ...file, path: parsed.normalizedPath });
       return;
     }
-    const normalizedPath = normalizeMemoryPath(file.path);
-    const subjectRelativePath = normalizedPath.split("/").slice(1).join("/");
     normalizedFiles.push({
       ...file,
-      content: normalizeValidMemoryMarkdown(subjectRelativePath, file.content),
+      path: parsed.normalizedPath,
+      content: normalizeValidMemoryMarkdown(
+        parsed.subjectRelativePath,
+        file.content,
+      ),
     });
   });
   const deletedPaths = output.deleted_paths ?? [];
   const deletedTargets = new Set<string>();
   for (const relativePath of deletedPaths)
     checks.push(() => {
-      assertMemoryOutputPath(relativePath, allowedSubjectKeys);
+      const parsed = assertMemoryOutputPath(relativePath, allowedSubjectKeys);
+      if (shouldSkipMemoryPath(parsed)) {
+        throw new Error(
+          `Memory output cannot delete immutable path: ${relativePath}`,
+        );
+      }
       assertAllowedDeletePathPrefix(
+        parsed,
         relativePath,
         options.allowedDeletePathPrefixes,
       );
-      const targetPath = safeMemoryPath(memoryRoot, relativePath);
+      const targetPath = safeMemoryPath(memoryRoot, parsed.normalizedPath);
       if (deletedTargets.has(targetPath)) {
         throw new Error(
           `Memory output deletes the same path more than once: ${relativePath}`,
@@ -72,7 +83,15 @@ export async function validateMemoryUpdate(
   checks.push(() => {
     for (const entry of output.memory_log_entries) {
       if (typeof entry.memory_path === "string") {
-        assertAllowedPathPrefix(entry.memory_path, options.allowedPathPrefixes);
+        const parsed = assertMemoryOutputPath(
+          entry.memory_path,
+          allowedSubjectKeys,
+        );
+        assertAllowedPathPrefix(
+          parsed,
+          entry.memory_path,
+          options.allowedPathPrefixes,
+        );
       }
     }
     groupLogEntriesBySubject(output, allowedSubjectKeys);
@@ -92,24 +111,28 @@ export async function applyMemoryUpdate(
   const changedSubjects = new Set<string>();
   try {
     for (const file of output.files) {
-      const subjectKey = assertMemoryOutputPath(file.path, allowedSubjectKeys);
-      changedSubjects.add(subjectKey);
-      assertAllowedPathPrefix(file.path, options.allowedPathPrefixes);
-      if (shouldSkipMemoryPath(file.path)) continue;
-      await writeTextFile(safeMemoryPath(memoryRoot, file.path), file.content);
+      const parsed = assertMemoryOutputPath(file.path, allowedSubjectKeys);
+      assertAllowedPathPrefix(parsed, file.path, options.allowedPathPrefixes);
+      if (shouldSkipMemoryPath(parsed)) continue;
+      changedSubjects.add(parsed.agentId);
+      await writeTextFile(
+        safeMemoryPath(memoryRoot, parsed.normalizedPath),
+        file.content,
+      );
     }
 
     for (const relativePath of output.deleted_paths ?? []) {
-      const subjectKey = assertMemoryOutputPath(
-        relativePath,
-        allowedSubjectKeys,
-      );
-      changedSubjects.add(subjectKey);
+      const parsed = assertMemoryOutputPath(relativePath, allowedSubjectKeys);
+      if (shouldSkipMemoryPath(parsed)) continue;
+      changedSubjects.add(parsed.agentId);
       assertAllowedDeletePathPrefix(
+        parsed,
         relativePath,
         options.allowedDeletePathPrefixes,
       );
-      await fs.rm(safeMemoryPath(memoryRoot, relativePath), { force: true });
+      await fs.rm(safeMemoryPath(memoryRoot, parsed.normalizedPath), {
+        force: true,
+      });
     }
   } catch (error) {
     try {
@@ -137,45 +160,50 @@ export function safeMemoryPath(
 function assertSubjectPath(
   relativePath: string,
   allowedSubjectKeys: Set<string>,
-): string {
-  const subjectKey = relativePath.split(/[\\/]/)[0];
-  if (!subjectKey) {
-    throw new Error(`Memory output path is empty: ${relativePath}`);
-  }
-  if (!allowedSubjectKeys.has(subjectKey)) {
+): ParsedMemoryOutputPath {
+  const parsed = parseMemoryOutputPath(relativePath);
+  if (!allowedSubjectKeys.has(parsed.agentId)) {
     throw new Error(
       `Memory output path must start with a memory subject key: ${relativePath}. Expected subject: ${[...allowedSubjectKeys].join(", ")}`,
     );
   }
-  return subjectKey;
+  return parsed;
 }
 
 function assertMemoryOutputPath(
   relativePath: string,
   allowedSubjectKeys: Set<string>,
-): string {
+): ParsedMemoryOutputPath {
   if (allowedSubjectKeys.size > 0) {
     return assertSubjectPath(relativePath, allowedSubjectKeys);
   }
-  const subjectKey = relativePath.split(/[\\/]/)[0];
-  if (!subjectKey) {
-    throw new Error(`Memory output path is empty: ${relativePath}`);
+  return parseMemoryOutputPath(relativePath);
+}
+
+function matchesAllowedPathPrefix(
+  subjectRelativePath: string,
+  prefix: string,
+): boolean {
+  if (prefix.endsWith("/")) {
+    return subjectRelativePath.startsWith(prefix);
   }
-  return subjectKey;
+  return (
+    subjectRelativePath === prefix ||
+    subjectRelativePath.startsWith(`${prefix}/`)
+  );
 }
 
 function assertAllowedPathPrefix(
+  parsed: ParsedMemoryOutputPath,
   relativePath: string,
   allowedPathPrefixes: readonly string[] | undefined,
 ): void {
   if (!allowedPathPrefixes || allowedPathPrefixes.length === 0) {
     return;
   }
-  const [, ...segments] = normalizeMemoryPath(relativePath).split("/");
-  const subjectRelativePath = segments.join("/");
   if (
     !allowedPathPrefixes.some((prefix) =>
-      subjectRelativePath.startsWith(prefix),
+      matchesAllowedPathPrefix(parsed.subjectRelativePath, prefix),
     )
   ) {
     throw new Error(
@@ -185,15 +213,14 @@ function assertAllowedPathPrefix(
 }
 
 function assertAllowedDeletePathPrefix(
+  parsed: ParsedMemoryOutputPath,
   relativePath: string,
   allowedDeletePathPrefixes: readonly string[] | undefined,
 ): void {
   if (allowedDeletePathPrefixes === undefined) return;
-  const [, ...segments] = normalizeMemoryPath(relativePath).split("/");
-  const subjectRelativePath = segments.join("/");
   if (
     !allowedDeletePathPrefixes.some((prefix) =>
-      subjectRelativePath.startsWith(prefix),
+      matchesAllowedPathPrefix(parsed.subjectRelativePath, prefix),
     )
   ) {
     throw new Error(
@@ -208,20 +235,24 @@ function groupLogEntriesBySubject(
 ): Map<string, Array<Record<string, unknown>>> {
   const result = new Map<string, Array<Record<string, unknown>>>();
   for (const entry of output.memory_log_entries) {
-    if (
-      typeof entry.memory_path === "string" &&
-      shouldSkipMemoryPath(entry.memory_path)
-    ) {
+    const parsedPath =
+      typeof entry.memory_path === "string"
+        ? parseMemoryOutputPath(entry.memory_path)
+        : undefined;
+    if (parsedPath && shouldSkipMemoryPath(parsedPath)) {
       continue;
     }
     const subjectKey =
       typeof entry.memory_subject_key === "string"
         ? entry.memory_subject_key
-        : typeof entry.memory_path === "string"
-          ? (entry.memory_path.split(/[\\/]/)[0] ?? undefined)
-          : undefined;
+        : parsedPath?.agentId;
     if (!subjectKey) {
       throw new Error("Memory log entry is missing memory_subject_key");
+    }
+    if (parsedPath && parsedPath.agentId !== subjectKey) {
+      throw new Error(
+        `Memory log entry subject key does not match memory_path: ${parsedPath.normalizedPath}`,
+      );
     }
     if (allowedSubjectKeys.size > 0 && !allowedSubjectKeys.has(subjectKey)) {
       throw new Error(
@@ -269,17 +300,17 @@ export function parseMemoryUpdateOutput(
     throw new Error("LLM output contains invalid deleted paths");
   }
   const output = parsed as MemoryUpdateOutput;
-  if (allowedSubjectKeys.length > 0) {
-    const subjects = new Set(allowedSubjectKeys);
-    for (const file of output.files) assertSubjectPath(file.path, subjects);
-    for (const filePath of output.deleted_paths ?? []) {
-      assertSubjectPath(filePath, subjects);
+  const subjects = new Set(allowedSubjectKeys);
+  for (const file of output.files) assertMemoryOutputPath(file.path, subjects);
+  for (const filePath of output.deleted_paths ?? []) {
+    assertMemoryOutputPath(filePath, subjects);
+  }
+  for (const entry of output.memory_log_entries) {
+    if (typeof entry.memory_path === "string") {
+      assertMemoryOutputPath(entry.memory_path, subjects);
     }
-    for (const entry of output.memory_log_entries) {
-      if (typeof entry.memory_path === "string") {
-        assertSubjectPath(entry.memory_path, subjects);
-      }
-    }
+  }
+  if (subjects.size > 0) {
     groupLogEntriesBySubject(output, subjects);
   }
   return output;
@@ -291,10 +322,14 @@ async function captureApplySnapshots(
 ): Promise<Map<string, string | null>> {
   const paths = new Set<string>();
   for (const file of output.files) {
-    paths.add(safeMemoryPath(memoryRoot, file.path));
+    const parsed = parseMemoryOutputPath(file.path);
+    if (shouldSkipMemoryPath(parsed)) continue;
+    paths.add(safeMemoryPath(memoryRoot, parsed.normalizedPath));
   }
   for (const relativePath of output.deleted_paths ?? []) {
-    paths.add(safeMemoryPath(memoryRoot, relativePath));
+    const parsed = parseMemoryOutputPath(relativePath);
+    if (shouldSkipMemoryPath(parsed)) continue;
+    paths.add(safeMemoryPath(memoryRoot, parsed.normalizedPath));
   }
   const snapshots = new Map<string, string | null>();
   for (const targetPath of paths) {
@@ -326,14 +361,9 @@ async function readOptionalTextFile(filePath: string): Promise<string | null> {
   }
 }
 
-function normalizeMemoryPath(relativePath: string): string {
-  return path.normalize(relativePath).split(path.sep).join("/");
-}
-
-function shouldSkipMemoryPath(relativePath: string): boolean {
-  const parts = path.normalize(relativePath).split(path.sep);
-  if (parts.length < 4 || parts[1] !== "evidence") {
+function shouldSkipMemoryPath(parsed: ParsedMemoryOutputPath): boolean {
+  if (parsed.segments.length < 3 || parsed.segments[0] !== "evidence") {
     return false;
   }
-  return parts[3] === "events";
+  return parsed.segments[2]!.toLowerCase() === "events";
 }
