@@ -29,9 +29,10 @@ import (
 // status transition.
 type RoutineRunSettledHook func(ctx context.Context, tenantID, routineID, status string) error
 
-// RoutinePauseChecker reports whether a Room Routine in (tenantID, roomID,
-// agentActorID) is halted by a paused enclosing Project Context Zone.
-type RoutinePauseChecker func(tenantID, roomID, agentActorID string) (paused bool, reason string)
+// RoutinePauseChecker reports whether a Room Routine owned by ownerAccountID
+// in (tenantID, roomID, agentActorID) is halted by a paused enclosing Project
+// Context Zone owned by the same account.
+type RoutinePauseChecker func(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (paused bool, reason string)
 
 type Service struct {
 	pool                *pgxpool.Pool
@@ -129,7 +130,7 @@ func (s *Service) SetRoutinePauseChecker(fn RoutinePauseChecker) {
 	s.mu.Unlock()
 }
 
-func (s *Service) isRoutinePausedByZone(tenantID, roomID, agentActorID string) (bool, string) {
+func (s *Service) isRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string) {
 	if s == nil {
 		return false, ""
 	}
@@ -139,7 +140,39 @@ func (s *Service) isRoutinePausedByZone(tenantID, roomID, agentActorID string) (
 	if fn == nil {
 		return false, ""
 	}
-	return fn(tenantID, roomID, agentActorID)
+	return fn(ctx, tenantID, ownerAccountID, roomID, agentActorID)
+}
+
+// HasRoutinePauseChecker reports whether a RoutinePauseChecker is configured.
+func (s *Service) HasRoutinePauseChecker() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.routinePauseChecker != nil
+}
+
+// resolveRoutineOwnerAccountID resolves the authoritative Human owner account ID
+// for a Room Routine (via EventOwnerActorID, CreatedByActorID human/sponsor, or
+// template agent sponsor). Returns "" when no human owner account exists so
+// human-owned Project Context Zones never match unowned routines.
+func resolveRoutineOwnerAccountID(ctx context.Context, queries *store.Queries, record store.RoomReminder) string {
+	if queries == nil || strings.TrimSpace(record.TenantID) == "" {
+		return ""
+	}
+	ownerActorID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, record.TenantID, record)
+	if err != nil || strings.TrimSpace(ownerActorID) == "" {
+		return ""
+	}
+	owner, err := queries.GetActor(ctx, store.GetActorParams{
+		ID:       ownerActorID,
+		TenantID: record.TenantID,
+	})
+	if err != nil || owner.Kind != "human" || !owner.AccountID.Valid {
+		return ""
+	}
+	return strings.TrimSpace(owner.AccountID.String)
 }
 
 // SetPrecheckRunner configures the controlled precheck hook invoked before a

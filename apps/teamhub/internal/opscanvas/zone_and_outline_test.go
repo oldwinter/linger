@@ -351,8 +351,9 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 					{ActorID: "agent_out", DisplayName: "Outside Agent", UpdatedAt: now},
 				},
 				Automations: []AutomationRecord{
-					{ID: "rtn_in", Name: "Zone Routine", RoomID: "room_in", Enabled: true, CadenceKind: "daily", UpdatedAt: now},
-					{ID: "rtn_out", Name: "Outside Routine", RoomID: "room_out", Enabled: true, CadenceKind: "daily", UpdatedAt: now},
+					{ID: "rtn_in", Name: "Zone Routine", RoomID: "room_in", OwnerAccountID: "acc_1", Enabled: true, CadenceKind: "daily", UpdatedAt: now},
+					{ID: "rtn_in_other_acc", Name: "Other Account Routine In Shared Room", RoomID: "room_in", OwnerAccountID: "acc_2", Enabled: true, CadenceKind: "daily", UpdatedAt: now},
+					{ID: "rtn_out", Name: "Outside Routine", RoomID: "room_out", OwnerAccountID: "acc_1", Enabled: true, CadenceKind: "daily", UpdatedAt: now},
 				},
 			},
 		},
@@ -409,6 +410,19 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 		t.Fatalf("CreateHandoffWire approval: %v", err)
 	}
 
+	// Create another account's wire on the same shared room_in -> agent_out
+	// to prove Account A pausing Zone Z NEVER pauses Account B's handoff wires!
+	otherScope := Scope{AccountID: "acc_2", TenantID: "ten_p", HumanActorID: "human_2"}
+	if _, err := svc.CreateHandoffWire(ctx, otherScope, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_in"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "agent_out"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Account 2 independent handoff from shared room",
+		RequireOwnerApproval:  &reqFalse,
+	}); err != nil {
+		t.Fatalf("CreateHandoffWire acc_2: %v", err)
+	}
+
 	// Trigger approvalWire BEFORE pause so it enters awaiting_approval.
 	pendingReceipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
 		TenantID:      "ten_p",
@@ -432,15 +446,23 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 		t.Fatalf("unexpected pause counts: %+v", pauseRes)
 	}
 
-	// Verify routine pause checker reports paused for zone members and NOT paused for outside room.
-	if paused, _ := svc.IsRoutinePausedByZone("ten_p", "room_in", ""); !paused {
-		t.Fatal("expected room_in routine to report paused by zone")
+	// Verify routine pause checker is strictly owner-scoped: paused ONLY for
+	// acc_1's own routines in zone members, NEVER for acc_2 or empty owner!
+	if paused, _ := svc.IsRoutinePausedByZone(ctx, "ten_p", "acc_1", "room_in", ""); !paused {
+		t.Fatal("expected acc_1 room_in routine to report paused by zone")
 	}
-	if paused, _ := svc.IsRoutinePausedByZone("ten_p", "room_out", "agent_out"); paused {
-		t.Fatal("expected room_out/agent_out routine NOT to be paused")
+	if paused, reason := svc.IsRoutinePausedByZone(ctx, "ten_p", "acc_2", "room_in", "agent_in"); paused || reason != "" {
+		t.Fatalf("CROSS-ACCOUNT PAUSE LEAKAGE: acc_2 routine reported paused=%v reason=%q", paused, reason)
+	}
+	if paused, reason := svc.IsRoutinePausedByZone(ctx, "ten_p", "", "room_in", "agent_in"); paused || reason != "" {
+		t.Fatalf("UNOWNED ROUTINE PAUSE LEAKAGE: empty owner reported paused=%v reason=%q", paused, reason)
+	}
+	if paused, _ := svc.IsRoutinePausedByZone(ctx, "ten_p", "acc_1", "room_out", "agent_out"); paused {
+		t.Fatal("expected acc_1 room_out/agent_out routine NOT to be paused")
 	}
 
-	// Trigger autoWire while zone is paused -> MUST NOT dispatch; MUST record zone_paused receipt.
+	// Trigger while zone is paused -> acc_1's wire MUST NOT dispatch (zone_paused),
+	// while acc_2's wire on the same shared room_in dispatches unaffected!
 	pausedReceipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
 		TenantID:      "ten_p",
 		Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_in"},
@@ -450,14 +472,23 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 	if err != nil {
 		t.Fatalf("TriggerHandoff while paused: %v", err)
 	}
-	if len(dispatchedOps) != 0 {
-		t.Fatalf("PAUSED ZONE VIOLATION: handoff wire dispatched while zone paused: %v", dispatchedOps)
+	if len(dispatchedOps) != 1 {
+		t.Fatalf("expected ONLY acc_2's wire to dispatch while acc_1's zone is paused, got dispatched=%v", dispatchedOps)
 	}
-	if len(pausedReceipts) != 1 || pausedReceipts[0].Status != HandoffRunStatusCancelled || pausedReceipts[0].ReasonCode != "zone_paused" {
-		t.Fatalf("expected cancelled/zone_paused receipt while paused, got %+v", pausedReceipts)
+	var gotZonePaused, gotOtherDispatched bool
+	for _, rec := range pausedReceipts {
+		if rec.Status == HandoffRunStatusCancelled && rec.ReasonCode == "zone_paused" {
+			gotZonePaused = true
+		}
+		if rec.Status == HandoffRunStatusDispatched {
+			gotOtherDispatched = true
+		}
+	}
+	if !gotZonePaused || !gotOtherDispatched {
+		t.Fatalf("expected both acc_1 zone_paused and acc_2 dispatched receipts, got %+v", pausedReceipts)
 	}
 
-	// Stale approval on cancelled wire fails closed (wire was cut/zone paused).
+	// Stale approval on zone-paused wire fails closed with ErrZonePaused.
 	if _, err := svc.ApproveHandoffWireRun(ctx, scope, approvalWire.Wire.WireID, pendingReceipts[0].OperationID); !errors.Is(err, ErrZonePaused) {
 		t.Fatalf("expected ErrZonePaused approving handoff in paused zone, got %v", err)
 	}
@@ -470,8 +501,8 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 	if resumeRes.Zone.Paused || resumeRes.ResumedHandoffWireCount != 2 || resumeRes.ResumedRoutineCount != 1 {
 		t.Fatalf("unexpected resume result: %+v", resumeRes)
 	}
-	if paused, _ := svc.IsRoutinePausedByZone("ten_p", "room_in", ""); paused {
-		t.Fatal("expected room_in routine not paused after ResumeZone")
+	if paused, _ := svc.IsRoutinePausedByZone(ctx, "ten_p", "acc_1", "room_in", ""); paused {
+		t.Fatal("expected acc_1 room_in routine not paused after ResumeZone")
 	}
 	resumedReceipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
 		TenantID:      "ten_p",
@@ -479,20 +510,48 @@ func TestProjectContextZonePauseResumeArchiveAndHandoffRoutineBlocking(t *testin
 		Trigger:       HandoffTriggerOnComplete,
 		SourceEventID: "ev-after-resume",
 	})
-	if err != nil || len(resumedReceipts) != 1 || resumedReceipts[0].Status != HandoffRunStatusDispatched || len(dispatchedOps) != 1 {
-		t.Fatalf("expected dispatch after resume, got receipts=%+v dispatched=%v err=%v", resumedReceipts, dispatchedOps, err)
+	if err != nil || len(resumedReceipts) != 2 || len(dispatchedOps) != 3 {
+		t.Fatalf("expected both acc_1 and acc_2 dispatch after resume, got receipts=%+v dispatched=%v err=%v", resumedReceipts, dispatchedOps, err)
+	}
+
+	// P3-3: Already-dispatched /approve replay MUST return 200 idempotentReplay=true
+	// even if the enclosing zone is later paused!
+	apRun2, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      "ten_p",
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "agent_in"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "ev-for-approve-replay",
+	})
+	if err != nil || len(apRun2) != 1 || apRun2[0].Status != HandoffRunStatusAwaitingApproval {
+		t.Fatalf("expected awaiting_approval run for replay check, got %+v err=%v", apRun2, err)
+	}
+	approvedFirst, err := svc.ApproveHandoffWireRun(ctx, scope, approvalWire.Wire.WireID, apRun2[0].OperationID)
+	if err != nil || approvedFirst.IdempotentReplay || approvedFirst.Receipt.Status != HandoffRunStatusDispatched {
+		t.Fatalf("initial ApproveHandoffWireRun failed: res=%+v err=%v", approvedFirst, err)
+	}
+	if _, err := svc.PauseZone(ctx, scope, zoneID); err != nil {
+		t.Fatalf("re-PauseZone before replay check: %v", err)
+	}
+	approvedReplay, err := svc.ApproveHandoffWireRun(ctx, scope, approvalWire.Wire.WireID, apRun2[0].OperationID)
+	if err != nil || !approvedReplay.IdempotentReplay || approvedReplay.Receipt.Status != HandoffRunStatusDispatched {
+		t.Fatalf("P3-3 VIOLATION: expected idempotent replay on already-dispatched run even when zone paused, got res=%+v err=%v", approvedReplay, err)
 	}
 	_ = autoWire
 
-	// Archive the zone -> immediately revokes context slots with 0 residue, rejects edits, preserves counts!
+	// Archive the zone -> releases active pause state (Paused=false), immediately
+	// revokes context slots with 0 residue, rejects edits, preserves counts!
 	archRes, err := svc.ArchiveZone(ctx, scope, zoneID)
 	if err != nil {
 		t.Fatalf("ArchiveZone: %v", err)
 	}
-	if !archRes.Archived || archRes.Zone.ArchivedAt == nil || archRes.Zone.MountedSlotCount != 0 ||
+	if !archRes.Archived || archRes.Zone.ArchivedAt == nil || archRes.Zone.Paused || archRes.Zone.PausedAt != nil ||
+		archRes.Zone.MountedSlotCount != 0 ||
 		archRes.RevokedMemberCount != 2 || archRes.RevokedSlotCount != 2 ||
 		archRes.PreservedRoomCount != 1 || archRes.PreservedAgentCount != 1 {
 		t.Fatalf("unexpected archive result: %+v", archRes)
+	}
+	if paused, _ := svc.IsRoutinePausedByZone(ctx, "ten_p", "acc_1", "room_in", "agent_in"); paused {
+		t.Fatal("archived zone must release active pause enforcement on routines")
 	}
 	agentCtxAfterArch, err := svc.GetMountedContext(ctx, scope, ZoneMemberKindAgent, "agent_in")
 	if err != nil || len(agentCtxAfterArch.MountedSlots) != 0 || agentCtxAfterArch.RenderedByteCount != 0 {
@@ -718,5 +777,45 @@ func TestProjectContextZoneConcurrentDragInDragOutAndPauseRace(t *testing.T) {
 	finalCtx, err := svc.GetMountedContext(ctx, scope, ZoneMemberKindAgent, "agent_r1")
 	if err != nil || len(finalCtx.MountedSlots) != 0 || finalCtx.RenderedByteCount != 0 {
 		t.Fatalf("expected 0 slots / 0 bytes after concurrent storm + drag-out, got %+v err=%v", finalCtx, err)
+	}
+}
+
+func TestValidateZoneWikiPageKeySegments(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "notes/a..b.md", want: "notes/a..b.md"},
+		{raw: "notes/a..b", want: "notes/a..b.md"},
+		{raw: "projects/q4-release", want: "projects/q4-release.md"},
+		{raw: "PROJECTS/Alpha.MD", want: "projects/alpha.md"},
+	}
+	for _, tc := range validCases {
+		got, err := validateZoneWikiPageKey(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("validateZoneWikiPageKey(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		".",
+		"..",
+		".md",
+		"/.md",
+		"notes/../secret.md",
+		"../secret.md",
+		"./a.md",
+		"notes/./a.md",
+		"notes//a.md",
+		"notes/..",
+		"notes/.",
+		"notes/*.md",
+		`notes\secret.md`,
+	}
+	for _, raw := range invalidCases {
+		if got, err := validateZoneWikiPageKey(raw); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("validateZoneWikiPageKey(%q) = (%q, %v), want ErrInvalidInput", raw, got, err)
+		}
 	}
 }

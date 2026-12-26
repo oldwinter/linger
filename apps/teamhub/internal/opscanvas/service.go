@@ -396,7 +396,7 @@ func (s *Service) PauseZone(ctx context.Context, scope Scope, zoneID string) (Pr
 	}
 	pausedRoutines := 0
 	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
-		pausedRoutines = countEnabledRoutinesInZone(raw.Automations, zone.MemberRoomIDs, zone.MemberAgentIDs)
+		pausedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
 	}
 	return ProjectZonePauseResult{
 		Zone:                         zone,
@@ -426,7 +426,7 @@ func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (P
 	}
 	resumedRoutines := 0
 	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
-		resumedRoutines = countEnabledRoutinesInZone(raw.Automations, zone.MemberRoomIDs, zone.MemberAgentIDs)
+		resumedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
 	}
 	return ProjectZoneResumeResult{
 		Zone:                    zone,
@@ -504,27 +504,14 @@ func (s *Service) ResolveMountedZoneContextForAgent(ctx context.Context, tenantI
 	return res.MountedSlots, nil
 }
 
-// ResolveMountedZoneContextForRoom resolves live read-only Project Context Zone
-// slots currently mounted on roomID inside tenantID for room/briefing assembly.
-func (s *Service) ResolveMountedZoneContextForRoom(ctx context.Context, tenantID, roomID string) (MountedContextResult, error) {
-	if s == nil || s.zones == nil {
-		return MountedContextResult{
-			TargetKind:    ZoneMemberKindRoom,
-			TargetID:      strings.TrimSpace(roomID),
-			ActiveZoneIDs: []string{},
-			MountedSlots:  []MountedContextSlot{},
-		}, nil
-	}
-	return s.zones.ResolveMountedContext(ctx, tenantID, "", ZoneMemberKindRoom, roomID)
-}
-
 // IsRoutinePausedByZone reports whether a scheduled or event-driven Room Routine
-// in (tenantID, roomID, agentActorID) is halted by a paused Project Context Zone.
-func (s *Service) IsRoutinePausedByZone(tenantID, roomID, agentActorID string) (bool, string) {
+// owned by ownerAccountID in (tenantID, roomID, agentActorID) is halted by an
+// active paused Project Context Zone owned by the same account.
+func (s *Service) IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string) {
 	if s == nil || s.zones == nil {
 		return false, ""
 	}
-	return s.zones.IsRoutinePausedByZone(tenantID, roomID, agentActorID)
+	return s.zones.IsRoutinePausedByZone(ctx, tenantID, ownerAccountID, roomID, agentActorID)
 }
 
 // GetMobileOutline builds a lightweight, read-only, strictly redacted grouped
@@ -537,10 +524,14 @@ func (s *Service) GetMobileOutline(ctx context.Context, scope Scope) (MobileOutl
 	return BuildMobileOutline(snap, snap.Zones), nil
 }
 
-func countEnabledRoutinesInZone(automations []AutomationRecord, roomIDs, agentIDs []string) int {
+func countEnabledRoutinesInZone(automations []AutomationRecord, ownerAccountID string, roomIDs, agentIDs []string) int {
+	ownerAccountID = strings.TrimSpace(ownerAccountID)
+	if ownerAccountID == "" {
+		return 0
+	}
 	count := 0
 	for _, auto := range automations {
-		if !auto.Enabled {
+		if !auto.Enabled || strings.TrimSpace(auto.OwnerAccountID) != ownerAccountID {
 			continue
 		}
 		if (auto.RoomID != "" && containsString(roomIDs, auto.RoomID)) ||

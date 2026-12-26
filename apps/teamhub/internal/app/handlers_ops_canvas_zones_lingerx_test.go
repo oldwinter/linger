@@ -7,13 +7,19 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -124,9 +130,29 @@ func TestOpsCanvasZonesAndMobileOutlineHTTPLifecycle(t *testing.T) {
 
 	// 2. Cross-tenant -> 404.
 	c404, rec404 := opsCanvasTestContext(http.MethodGet, "/v0/tenants/ten_other/ops-canvas/zones", nil, gin.Params{{Key: "tenantId", Value: "ten_other"}}, sessionA)
+	c404.Set(contractParamsKey, httpapi.ListOpsCanvasZonesParams{})
 	a.listOpsCanvasZones(c404)
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 cross-tenant, got %d", rec404.Code)
+	}
+
+	// 2b. Invalid includeArchived query param via contract parameter binder -> 400 BadRequest.
+	router := gin.New()
+	router.GET(
+		"/v0/tenants/:tenantId/ops-canvas/zones",
+		func(c *gin.Context) {
+			c.Set("request_id", "req_ops_canvas_test")
+			c.Set(principalKey, principal{Session: sessionA})
+			c.Next()
+		},
+		bindContractParams(reflect.TypeOf(httpapi.ListOpsCanvasZonesParams{}), a.writeContractParamError),
+		a.listOpsCanvasZones,
+	)
+	recBadQuery := httptest.NewRecorder()
+	reqBadQuery := httptest.NewRequest(http.MethodGet, "/v0/tenants/ten_1/ops-canvas/zones?includeArchived=notabool", nil)
+	router.ServeHTTP(recBadQuery, reqBadQuery)
+	if recBadQuery.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid includeArchived query param, got %d %s", recBadQuery.Code, recBadQuery.Body.String())
 	}
 
 	// 3. Unauthorized sharedWikiRef -> 404 OPS_CANVAS_WIKI_REF_NOT_FOUND.
@@ -230,5 +256,25 @@ func TestOpsCanvasZonesAndMobileOutlineHTTPLifecycle(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for ops-canvas SSE invalidation after zone mutations")
+	}
+}
+
+func TestRegisterOpsCanvasWiresZoneContextProviderAndRoutinePauseChecker(t *testing.T) {
+	a := &App{
+		cfg:       config.Config{ArtifactStorageRoot: filepath.Join(t.TempDir(), "artifacts")},
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker:    realtime.NewBroker(8),
+		reminders: reminder.New(nil),
+		agents:    agentregistry.New(nil, nil, nil, nil, nil),
+	}
+	a.registerOpsCanvas()
+	if a.opsCanvas == nil {
+		t.Fatal("registerOpsCanvas did not initialize a.opsCanvas")
+	}
+	if !a.reminders.HasRoutinePauseChecker() {
+		t.Fatal("registerOpsCanvas MUST wire reminder.Service.SetRoutinePauseChecker")
+	}
+	if !a.agents.HasZoneContextProvider() {
+		t.Fatal("registerOpsCanvas MUST wire agentregistry.Service.SetZoneContextProvider")
 	}
 }

@@ -243,9 +243,19 @@ func canonicalZoneWikiPageKey(raw string) string {
 	return trimmed
 }
 
+func effectiveZoneRefsPerMember(refCount int) int {
+	if refCount <= 0 {
+		return 0
+	}
+	if refCount > MaxZoneMountedSlots {
+		return MaxZoneMountedSlots
+	}
+	return refCount
+}
+
 func computeZoneMountedSlotCount(z ProjectZone) int {
 	if z.ArchivedAt != nil {
 		return 0
 	}
-	return (len(z.MemberRoomIDs) + len(z.MemberAgentIDs)) * len(z.SharedWikiRefs)
+	return (len(z.MemberRoomIDs) + len(z.MemberAgentIDs)) * effectiveZoneRefsPerMember(len(z.SharedWikiRefs))
 }

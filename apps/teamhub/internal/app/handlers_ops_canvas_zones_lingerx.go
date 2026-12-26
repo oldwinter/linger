@@ -2,7 +2,6 @@ package app
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -15,15 +14,8 @@ func (a *App) listOpsCanvasZones(c *gin.Context) {
 	if !ok {
 		return
 	}
-	includeArchived := false
-	if raw := strings.TrimSpace(c.Query("includeArchived")); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "includeArchived query parameter must be a boolean")
-			return
-		}
-		includeArchived = parsed
-	}
+	params := contractParams[httpapi.ListOpsCanvasZonesParams](c)
+	includeArchived := params.IncludeArchived != nil && *params.IncludeArchived
 	zones, err := a.opsCanvas.ListZones(c.Request.Context(), scope, includeArchived)
 	if err != nil {
 		a.writeOpsCanvasError(c, "list ops canvas zones", err)

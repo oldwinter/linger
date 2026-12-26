@@ -469,6 +469,8 @@ tenantOpsCanvasZones:
           application/json:
             schema:
               $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
       "401":
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
@@ -777,10 +779,12 @@ tenantOpsCanvasZoneArchive:
     operationId: archiveOpsCanvasZone
     summary: Archive a Project Context Zone, revoking shared context while preserving all underlying history.
     description: >-
-      Sets archivedAt and paused=true on the zone, immediately revokes 100% of
-      mounted shared context slots and cancels pending zone handoff runs, while
-      preserving 100% of underlying rooms, messages, agents, work items, and
-      memory records without destructive deletion.
+      Sets archivedAt and clears active pause state (paused=false) so archived
+      zones never trap routines or handoff wires in an unresumable paused state,
+      immediately revokes 100% of mounted shared context slots and cancels
+      pending zone handoff runs, while preserving 100% of underlying rooms,
+      messages, agents, work items, and memory records without destructive
+      deletion.
     responses:
       "200":
         description: Archived Project Context Zone confirmation and preservation counts.

@@ -3,7 +3,6 @@ package opscanvas
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -454,9 +453,4 @@ func safeMobileItemSummary(node Node) string {
 	default:
 		return "Waiting"
 	}
-}
-
-func init() {
-	// Ensure fixed section order keys stay non-empty and trimmed.
-	_ = strings.TrimSpace(string(MobileOutlineSectionNeedsYouApprovals))
 }

@@ -245,7 +245,7 @@ func validateZoneWikiPageKey(raw string) (string, error) {
 	if trimmed == "" || !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > MaxZoneWikiPageKeyRunes {
 		return "", fmt.Errorf("%w: wikiPageKey is invalid", ErrInvalidInput)
 	}
-	if strings.Contains(trimmed, "..") || strings.ContainsRune(trimmed, '*') || strings.ContainsRune(trimmed, '\\') {
+	if strings.ContainsRune(trimmed, '*') || strings.ContainsRune(trimmed, '\\') || strings.Contains(trimmed, "//") {
 		return "", fmt.Errorf("%w: wikiPageKey contains illegal path tokens", ErrInvalidInput)
 	}
 	for _, r := range trimmed {
@@ -254,11 +254,11 @@ func validateZoneWikiPageKey(raw string) (string, error) {
 		}
 	}
 	canonical := canonicalZoneWikiPageKey(trimmed)
-	if canonical == "" {
-		return "", fmt.Errorf("%w: wikiPageKey is empty after normalization", ErrInvalidInput)
+	if canonical == "" || utf8.RuneCountInString(canonical) > MaxZoneWikiPageKeyRunes {
+		return "", fmt.Errorf("%w: wikiPageKey is empty or exceeds max length after normalization", ErrInvalidInput)
 	}
 	for _, seg := range strings.Split(canonical, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || seg == "...md" || seg == "..md" {
 			return "", fmt.Errorf("%w: wikiPageKey contains invalid path segment", ErrInvalidInput)
 		}
 	}

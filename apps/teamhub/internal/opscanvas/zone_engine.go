@@ -299,7 +299,7 @@ func (e *projectZoneEngine) Delete(ctx context.Context, scope Scope, zoneID stri
 		revokedSlots := 0
 		if removed.ArchivedAt == nil {
 			revokedMembers = len(removed.MemberRoomIDs) + len(removed.MemberAgentIDs)
-			revokedSlots = revokedMembers * len(removed.SharedWikiRefs)
+			revokedSlots = revokedMembers * effectiveZoneRefsPerMember(len(removed.SharedWikiRefs))
 		}
 		state.Zones = append(state.Zones[:idx], state.Zones[idx+1:]...)
 		if err := e.store.writeZonesStateUnlocked(scope.TenantID, state); err != nil {
@@ -380,7 +380,7 @@ func (e *projectZoneEngine) AddMember(
 		res = ZoneMemberMutationResult{
 			Zone:            z.toDomain(scope.TenantID),
 			Changed:         changed,
-			MountedRefCount: len(z.SharedWikiRefs),
+			MountedRefCount: effectiveZoneRefsPerMember(len(z.SharedWikiRefs)),
 			RevokedRefCount: 0,
 		}
 		return nil
@@ -439,7 +439,7 @@ func (e *projectZoneEngine) RemoveMember(
 		}
 		revoked := 0
 		if changed {
-			revoked = len(z.SharedWikiRefs)
+			revoked = effectiveZoneRefsPerMember(len(z.SharedWikiRefs))
 			z.UpdatedAt = e.now().UTC()
 			if err := e.store.writeZonesStateUnlocked(scope.TenantID, state); err != nil {
 				return err
@@ -509,9 +509,10 @@ func (e *projectZoneEngine) SetPaused(ctx context.Context, scope Scope, zoneID s
 	return updated, nil
 }
 
-// Archive non-destructively archives a zone: sets archivedAt & paused=true,
-// immediately revokes 100% of mounted context slots, and preserves 100% of
-// underlying rooms, messages, agents, work items, and memory records.
+// Archive non-destructively archives a zone: sets archivedAt, clears active
+// pause state so archived zones never trap routines or wires in an unresumable
+// paused state, immediately revokes 100% of mounted context slots, and
+// preserves 100% of underlying rooms, messages, agents, work items, and memory.
 func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID string) (ProjectZoneArchiveResult, error) {
 	zoneID = strings.TrimSpace(zoneID)
 	if !validEndpointRawID(zoneID) {
@@ -534,12 +535,10 @@ func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID str
 		if z.ArchivedAt == nil {
 			now := e.now().UTC()
 			revokedMembers = len(z.MemberRoomIDs) + len(z.MemberAgentIDs)
-			revokedSlots = revokedMembers * len(z.SharedWikiRefs)
+			revokedSlots = revokedMembers * effectiveZoneRefsPerMember(len(z.SharedWikiRefs))
 			z.ArchivedAt = &now
-			z.Paused = true
-			if z.PausedAt == nil {
-				z.PausedAt = &now
-			}
+			z.Paused = false
+			z.PausedAt = nil
 			z.UpdatedAt = now
 			mutated = true
 			if err := e.store.writeZonesStateUnlocked(scope.TenantID, state); err != nil {
@@ -566,25 +565,25 @@ func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID str
 }
 
 // IsHandoffPausedByZone reports whether a handoff wire owned by accountID with
-// (source, target) touches any active paused Project Context Zone.
+// (source, target) touches any active paused Project Context Zone owned by the
+// same accountID. Empty accountID never matches any zone.
 func (e *projectZoneEngine) IsHandoffPausedByZone(tenantID, accountID string, source, target HandoffEndpoint) (bool, string) {
-	if e == nil || e.store == nil || strings.TrimSpace(tenantID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
 		return false, ""
 	}
 	var (
 		paused bool
 		zoneID string
 	)
-	_ = e.store.withZoneLock(tenantID, func() error {
+	if err := e.store.withZoneLock(tenantID, func() error {
 		state, err := e.store.readZonesStateUnlocked(tenantID)
 		if err != nil {
 			return err
 		}
 		for _, z := range state.Zones {
-			if z.ArchivedAt != nil || !z.Paused {
-				continue
-			}
-			if accountID != "" && z.AccountID != accountID {
+			if z.ArchivedAt != nil || !z.Paused || z.AccountID != accountID {
 				continue
 			}
 			if zoneContainsEndpoint(z, source) || zoneContainsEndpoint(z, target) {
@@ -594,32 +593,40 @@ func (e *projectZoneEngine) IsHandoffPausedByZone(tenantID, accountID string, so
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		e.logger.Warn("ops_canvas.zone_pause_check_failed",
+			"tenant_id", tenantID,
+			"account_id", accountID,
+			"check", "handoff",
+			"error", err,
+		)
+	}
 	return paused, zoneID
 }
 
 // IsRoutinePausedByZone reports whether a scheduled or event-driven Room Routine
-// bound to (roomID, agentActorID) inside tenantID belongs to any active paused zone.
-func (e *projectZoneEngine) IsRoutinePausedByZone(tenantID, roomID, agentActorID string) (bool, string) {
-	if e == nil || e.store == nil || strings.TrimSpace(tenantID) == "" {
-		return false, ""
-	}
+// owned by ownerAccountID and bound to (roomID, agentActorID) inside tenantID
+// belongs to any active paused Project Context Zone owned by ownerAccountID.
+// When ownerAccountID is empty (no human owner), it never matches any zone.
+func (e *projectZoneEngine) IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string) {
+	tenantID = strings.TrimSpace(tenantID)
+	ownerAccountID = strings.TrimSpace(ownerAccountID)
 	roomID = strings.TrimSpace(roomID)
 	agentActorID = strings.TrimSpace(agentActorID)
-	if roomID == "" && agentActorID == "" {
+	if e == nil || e.store == nil || tenantID == "" || ownerAccountID == "" || (roomID == "" && agentActorID == "") {
 		return false, ""
 	}
 	var (
 		paused bool
 		reason string
 	)
-	_ = e.store.withZoneLock(tenantID, func() error {
+	if err := e.store.withZoneLock(tenantID, func() error {
 		state, err := e.store.readZonesStateUnlocked(tenantID)
 		if err != nil {
 			return err
 		}
 		for _, z := range state.Zones {
-			if z.ArchivedAt != nil || !z.Paused {
+			if z.ArchivedAt != nil || !z.Paused || z.AccountID != ownerAccountID {
 				continue
 			}
 			if (roomID != "" && containsString(z.MemberRoomIDs, roomID)) ||
@@ -630,7 +637,14 @@ func (e *projectZoneEngine) IsRoutinePausedByZone(tenantID, roomID, agentActorID
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		e.logger.WarnContext(ctx, "ops_canvas.zone_pause_check_failed",
+			"tenant_id", tenantID,
+			"account_id", ownerAccountID,
+			"check", "routine",
+			"error", err,
+		)
+	}
 	return paused, reason
 }
 

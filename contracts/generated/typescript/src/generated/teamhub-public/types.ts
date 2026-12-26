@@ -10935,7 +10935,7 @@ export interface paths {
     put?: never;
     /**
      * Archive a Project Context Zone, revoking shared context while preserving all underlying history.
-     * @description Sets archivedAt and paused=true on the zone, immediately revokes 100% of mounted shared context slots and cancels pending zone handoff runs, while preserving 100% of underlying rooms, messages, agents, work items, and memory records without destructive deletion.
+     * @description Sets archivedAt and clears active pause state (paused=false) so archived zones never trap routines or handoff wires in an unresumable paused state, immediately revokes 100% of mounted shared context slots and cancels pending zone handoff runs, while preserving 100% of underlying rooms, messages, agents, work items, and memory records without destructive deletion.
      */
     post: operations["archiveOpsCanvasZone"];
     delete?: never;
@@ -51803,6 +51803,7 @@ export interface operations {
           "application/json": components["schemas"]["OpsCanvasProjectZoneListResponse"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];

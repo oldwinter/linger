@@ -121,20 +121,22 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		room1, room2, roomFree, tenantA, ownerA)
 
 	exec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
-		($1,$4,$5,'owner',$5),($1,$4,$6,'member',$5),
+		($1,$4,$5,'owner',$5),($1,$4,$6,'member',$5),($1,$4,$8,'member',$5),
 		($2,$4,$5,'owner',$5),($2,$4,$7,'member',$5),
 		($3,$4,$5,'owner',$5)`,
-		room1, room2, roomFree, tenantA, ownerA, agentA1, agentA2)
+		room1, room2, roomFree, tenantA, ownerA, agentA1, agentA2, otherInA)
 
 	// Persist real conversation history in room1 so we prove archiveZone preserves 100% of it.
 	exec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind) VALUES
 		($1,$2,$3,$4,'Preserved historical conversation message in room1','[{"type":"text","content":"Preserved historical conversation message in room1"}]'::jsonb,'conversation')`,
 		msgHistoryID, tenantA, room1, ownerA)
 
-	// Seed enabled scheduled routine in room1 so PauseZone reports pausedRoutineCount >= 1.
+	// Seed enabled scheduled routines for BOTH ownerA and otherInA in shared room1
+	// so PauseZone proves strictly owner-scoped pausedRoutineCount == 1!
 	exec(`INSERT INTO room_reminders(id,tenant_id,room_id,created_by_actor_id,name,instruction,cadence_kind,timezone,hour,minute,enabled,next_run_at,mention_actor_id) VALUES
-		($1,$2,$3,$4,'Daily Alpha Check','Run daily check','daily','UTC',10,0,true,now() + interval '1 hour',$5)`,
-		routineID, tenantA, room1, ownerA, agentA1)
+		($1,$2,$3,$4,'Daily Alpha Check','Run daily check','daily','UTC',10,0,true,now() + interval '1 hour',$5),
+		($6,$2,$3,$7,'Other Human Routine','Other human check','daily','UTC',10,0,true,now() + interval '1 hour',$5)`,
+		routineID, tenantA, room1, ownerA, agentA1, "rtn_oth_"+suffix, otherInA)
 
 	// Seed Documents, Document Texts, and Personal Wikis across Tenant A & Tenant B.
 	exec(`INSERT INTO personal_wikis(id,tenant_id,owner_actor_id) VALUES
@@ -411,9 +413,10 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 			len(outline.Zones), len(outline.ActiveItems))
 	}
 
-	// 6. ArchiveZone revokes 100% of mounted context while preserving 100% of rooms, messages, and agents in PostgreSQL!
+	// 6. ArchiveZone revokes 100% of mounted context and releases active pause state
+	// while preserving 100% of rooms, messages, and agents in PostgreSQL!
 	archRes, err := ocSvc.ArchiveZone(ctx, scopeA, zoneA.ZoneID)
-	if err != nil || !archRes.Archived || archRes.Zone.MountedSlotCount != 0 {
+	if err != nil || !archRes.Archived || archRes.Zone.Paused || archRes.Zone.MountedSlotCount != 0 {
 		t.Fatalf("ArchiveZone failed: res=%+v err=%v", archRes, err)
 	}
 	roomCtxAfterArch, err := ocSvc.GetMountedContext(ctx, scopeA, ZoneMemberKindRoom, room1)

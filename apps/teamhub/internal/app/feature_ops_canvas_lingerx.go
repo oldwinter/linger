@@ -36,7 +36,7 @@ type opsCanvasService interface {
 	GetMountedContext(ctx context.Context, scope opscanvas.Scope, kind opscanvas.ZoneMemberKind, targetID string) (opscanvas.MountedContextResult, error)
 	GetMobileOutline(ctx context.Context, scope opscanvas.Scope) (opscanvas.MobileOutline, error)
 	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
-	IsRoutinePausedByZone(tenantID, roomID, agentActorID string) (bool, string)
+	IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error

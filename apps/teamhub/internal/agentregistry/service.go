@@ -84,6 +84,11 @@ func (s *Service) getZoneContextProvider() ZoneContextProvider {
 	return s.zoneContextProvider
 }
 
+// HasZoneContextProvider reports whether a live ZoneContextProvider is configured.
+func (s *Service) HasZoneContextProvider() bool {
+	return s.getZoneContextProvider() != nil
+}
+
 // New builds the Service. agentManagement may be nil when no Agent Service
 // is configured; registration changes then wake nothing.
 func New(pool *pgxpool.Pool, artifacts artifactstore.ObjectStore, rooms *collaboration.Service, agentManagement roomagent.AgentManagement, logger *slog.Logger) *Service {

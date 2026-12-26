@@ -1312,25 +1312,29 @@ func (e *handoffWireEngine) ApproveRun(
 		if !w.Enabled {
 			return ErrWireDisabled
 		}
-		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-			if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
-				return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
-			}
-		}
 		runIdx := findRunIndexByOpID(w.Runs, operationID)
 		if runIdx < 0 {
 			return ErrHandoffRunNotFound
 		}
 		r := &w.Runs[runIdx]
 
-		switch r.Status {
-		case HandoffRunStatusDispatched:
+		// Return idempotent replay for already-dispatched runs BEFORE checking
+		// zone pause state so replaying /approve on a completed run stays 200 OK.
+		if r.Status == HandoffRunStatusDispatched {
 			finalResult = HandoffWireDecisionResult{
 				Wire:             w.toDomain(scope.TenantID),
 				Receipt:          r.toReceipt(),
 				IdempotentReplay: true,
 			}
 			return nil
+		}
+		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+			if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
+				return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
+			}
+		}
+
+		switch r.Status {
 		case HandoffRunStatusCancelled:
 			return ErrWireCut
 		case HandoffRunStatusAwaitingApproval:

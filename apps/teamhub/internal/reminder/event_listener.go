@@ -348,12 +348,14 @@ func (s *Service) fireOrFoldEventListener(
 	now := s.currentTime()
 	payloadSummary := projectEventListenerTriggerPayloadSummary(event, matchedRule)
 
-	// Skip firing when an enclosing Ops Canvas Project Context Zone is paused.
+	// Skip firing when an enclosing Ops Canvas Project Context Zone owned by
+	// this routine's human owner is paused.
 	zoneAgentID := strings.TrimSpace(record.TemplateAgentActorID.String)
 	if zoneAgentID == "" {
 		zoneAgentID = strings.TrimSpace(record.MentionActorID.String)
 	}
-	if zonePaused, pauseReason := s.isRoutinePausedByZone(record.TenantID, record.RoomID, zoneAgentID); zonePaused {
+	ownerAccountID := resolveRoutineOwnerAccountID(ctx, queries, record)
+	if zonePaused, pauseReason := s.isRoutinePausedByZone(ctx, record.TenantID, ownerAccountID, record.RoomID, zoneAgentID); zonePaused {
 		detail := formatFireDetail(pauseReason)
 		if detail == "" {
 			detail = "paused by project context zone"

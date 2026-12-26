@@ -53,7 +53,8 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if peekZoneAgentID == "" {
 		peekZoneAgentID = strings.TrimSpace(peek.MentionActorID.String)
 	}
-	peekZonePaused, _ := s.isRoutinePausedByZone(peek.TenantID, peek.RoomID, peekZoneAgentID)
+	peekOwnerAccountID := resolveRoutineOwnerAccountID(ctx, store.New(s.pool), peek)
+	peekZonePaused, _ := s.isRoutinePausedByZone(ctx, peek.TenantID, peekOwnerAccountID, peek.RoomID, peekZoneAgentID)
 	if !peekZonePaused && peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" &&
 		!isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
 		precheckRan = true
@@ -119,12 +120,14 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		return fireStatus, detail
 	}
 	triggerKind := scheduledTriggerKind(record)
-	// Skip firing when an enclosing Ops Canvas Project Context Zone is paused.
+	// Skip firing when an enclosing Ops Canvas Project Context Zone owned by
+	// this routine's human owner is paused.
 	zoneAgentID := strings.TrimSpace(record.TemplateAgentActorID.String)
 	if zoneAgentID == "" {
 		zoneAgentID = strings.TrimSpace(record.MentionActorID.String)
 	}
-	if zonePaused, pauseReason := s.isRoutinePausedByZone(record.TenantID, record.RoomID, zoneAgentID); zonePaused {
+	ownerAccountID := resolveRoutineOwnerAccountID(ctx, queries, record)
+	if zonePaused, pauseReason := s.isRoutinePausedByZone(ctx, record.TenantID, ownerAccountID, record.RoomID, zoneAgentID); zonePaused {
 		detail := formatFireDetail(pauseReason)
 		if detail == "" {
 			detail = "paused by project context zone"

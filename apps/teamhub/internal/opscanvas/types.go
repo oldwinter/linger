@@ -444,6 +444,7 @@ type AutomationRecord struct {
 	ID               string
 	Name             string
 	RoomID           string
+	OwnerAccountID   string
 	Enabled          bool
 	CadenceKind      string
 	WaitEventSource  string
