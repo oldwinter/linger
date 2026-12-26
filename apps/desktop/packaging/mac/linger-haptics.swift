@@ -6,6 +6,7 @@
 // stdin and exits cleanly on EOF.
 
 import AppKit
+import Darwin
 import Foundation
 
 private enum HapticStep {
@@ -136,14 +137,21 @@ private func runLoop() {
     performSequence(steps)
   }
 
+  // A persistent pipe may stay open for a minute between short commands.
+  // Process available bytes without waiting for a full buffer or EOF.
+  var chunk = [UInt8](repeating: 0, count: inputChunkBytes)
   while true {
-    let chunk = FileHandle.standardInput.readData(ofLength: inputChunkBytes)
-    if chunk.isEmpty {
+    let count = Darwin.read(STDIN_FILENO, &chunk, inputChunkBytes)
+    if count < 0 {
+      if errno == EINTR { continue }
+      exit(1)
+    }
+    if count == 0 {
       processCurrentLine()
       break
     }
 
-    for byte in chunk {
+    for byte in chunk.prefix(count) {
       if byte == 0x0A {
         processCurrentLine()
         lineBytes.removeAll(keepingCapacity: true)

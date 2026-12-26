@@ -127,8 +127,6 @@ export interface HapticsLingerxOptions {
 interface ActiveHelperHandle {
   readonly child: HapticsChildProcessLike;
   readonly spawnedAtMs: number;
-  expectedExit: boolean;
-  preserveBackoff: boolean;
   exited: boolean;
   killTimer: NodeJS.Timeout | undefined;
 }
@@ -350,8 +348,6 @@ export class HapticsLingerxModule implements Module {
     const handle: ActiveHelperHandle = {
       child,
       spawnedAtMs: now,
-      expectedExit: false,
-      preserveBackoff: false,
       exited: false,
       killTimer: undefined,
     };
@@ -384,19 +380,10 @@ export class HapticsLingerxModule implements Module {
       clearTimeout(handle.killTimer);
       handle.killTimer = undefined;
     }
-    if (this.#active === handle) {
-      this.#active = undefined;
-      this.#clearIdleTimer();
-    }
-
-    if (handle.preserveBackoff) {
-      return;
-    }
-    if (handle.expectedExit || this.#stopped || this.#quitting) {
-      this.#consecutiveCrashes = 0;
-      this.#nextSpawnAllowedAtMs = 0;
-      return;
-    }
+    // A retired child may exit after its replacement has already crashed.
+    if (this.#active !== handle) return;
+    this.#active = undefined;
+    this.#clearIdleTimer();
 
     const uptimeMs = Math.max(0, this.#now() - handle.spawnedAtMs);
     if (uptimeMs >= this.#healthyUptimeMs) {
@@ -412,8 +399,6 @@ export class HapticsLingerxModule implements Module {
       this.#active = undefined;
       this.#clearIdleTimer();
     }
-    handle.preserveBackoff = true;
-    handle.expectedExit = true;
     try {
       handle.child.stdin?.end();
     } catch {
@@ -464,7 +449,8 @@ export class HapticsLingerxModule implements Module {
     const handle = this.#active;
     if (!handle) return;
     this.#active = undefined;
-    handle.expectedExit = true;
+    this.#consecutiveCrashes = 0;
+    this.#nextSpawnAllowedAtMs = 0;
     if (handle.killTimer) {
       clearTimeout(handle.killTimer);
       handle.killTimer = undefined;

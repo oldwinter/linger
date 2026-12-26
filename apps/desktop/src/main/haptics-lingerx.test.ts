@@ -412,6 +412,19 @@ describe("HapticsLingerxModule lifecycle", () => {
     await h.host.stop("quit");
   });
 
+  it("keeps the replacement helper's backoff when a suspended helper exits late", async () => {
+    const h = createHarness({ now: () => 10_000 });
+    await h.host.start();
+    expect(h.haptics.tick("alignment")).toBe(true);
+    h.emitPowerMonitorSuspend();
+    expect(h.haptics.tick("alignment")).toBe(true);
+    h.spawned[1]!.emitExit(1);
+    h.spawned[0]!.emitExit(0);
+    expect(h.haptics.tick("level")).toBe(false);
+    expect(h.spawnSpy).toHaveBeenCalledTimes(2);
+    await h.host.stop("quit");
+  });
+
   it("preserves crash backoff after unexpected stdin failures and exit events", async () => {
     let now = 10_000;
     const h = createHarness({

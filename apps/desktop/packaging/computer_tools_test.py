@@ -303,6 +303,37 @@ class MacSigningTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0)
 
+    def test_haptics_dispatches_short_lines_before_stdin_closes(self):
+        toolchain = self._macos_swift_toolchain()
+        if toolchain is None:
+            self.skipTest("macOS Swift toolchain required")
+        swiftc_bin, sdk_dir = toolchain
+        with open(os.path.join(HERE, "mac", "linger-haptics.swift"), encoding="utf-8") as source:
+            # Observe dispatch without actuating a real trackpad.
+            swift_src = source.read()
+            self.assertEqual(swift_src.count("performSequence(steps)"), 1)
+            probe = swift_src.replace(
+                "performSequence(steps)",
+                'FileHandle.standardOutput.write(Data([UInt8(steps.count)]))',
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = os.path.join(directory, "main.swift")
+            executable = os.path.join(directory, "input-probe")
+            with open(source_path, "w", encoding="utf-8") as out:
+                out.write(probe)
+            subprocess.run([swiftc_bin, "-sdk", sdk_dir, source_path, "-o", executable], check=True)
+            with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    for line, count in ((b"alignment\n", 1), (b"raw:6\nlevel,28,alignment\n", 3)):
+                        proc.stdin.write(line)
+                        proc.stdin.flush()
+                        self.assertTrue(select.select([proc.stdout], [], [], 3)[0], "dispatch waited for EOF")
+                        self.assertEqual(proc.stdout.read(1), bytes([count]))
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, 0)
+
     @staticmethod
     def _macos_swift_toolchain():
         if sys.platform != "darwin" or not os.path.isfile("/usr/bin/xcode-select"):
