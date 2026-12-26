@@ -8,8 +8,12 @@ const FORBIDDEN_SVG_TAGS = new Set(["script", "style", "metadata"]);
 
 type TextBlockTag = "title" | "desc" | "text";
 
-function isTextBlockTag(value: string): value is TextBlockTag {
-  return value === "title" || value === "desc" || value === "text";
+function resolveTextBlockKind(lowerTagName: string): TextBlockTag | null {
+  const localName = extractXmlLocalName(lowerTagName);
+  if (localName === "title" || localName === "desc" || localName === "text") {
+    return localName;
+  }
+  return null;
 }
 
 function isAsciiWhitespace(code: number): boolean {
@@ -192,57 +196,170 @@ interface OpeningTagMatch {
   readonly selfClosing: boolean;
 }
 
+type OpeningTagState =
+  | "beforeAttrName"
+  | "attrName"
+  | "afterAttrName"
+  | "beforeAttrValue"
+  | "unquotedValue"
+  | "quotedValue";
+
 /**
  * Scans an opening tag from `nameEnd` to its unquoted `>` within `limit` in
- * O(n), rejecting unquoted `<` and determining `selfClosing` accurately so
- * unquoted attribute values ending with `/` (e.g. `<script a=/>`) are never
- * mistaken for self-closing tags.
+ * O(n) via an explicit attribute-value state machine, rejecting unquoted `<`
+ * and preventing `/` in attribute-value positions (e.g. `<script a= />`,
+ * `<script a=/>`, `<script a=x"y"/>`) from being treated as self-closing.
  */
 function scanOpeningTag(
   xml: string,
   nameEnd: number,
   limit: number,
 ): OpeningTagMatch | null {
+  let state: OpeningTagState = "beforeAttrName";
   let quote = 0;
-  let canSelfClose = true;
 
   for (let i = nameEnd; i < limit; i += 1) {
     const code = xml.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) {
-        quote = 0;
-        canSelfClose = true;
-      }
-      continue;
+
+    switch (state) {
+      case "quotedValue":
+        if (code === quote) {
+          quote = 0;
+          state = "beforeAttrName";
+        }
+        break;
+
+      case "beforeAttrName":
+        if (isAsciiWhitespace(code)) break;
+        if (code === 0x3c) return null;
+        if (code === 0x3e) return { tagEnd: i, selfClosing: false };
+        if (code === 0x2f) {
+          if (i + 1 < limit && xml.charCodeAt(i + 1) === 0x3e) {
+            return { tagEnd: i + 1, selfClosing: true };
+          }
+          state = "unquotedValue";
+          break;
+        }
+        if (code === 0x22 || code === 0x27) {
+          quote = code;
+          state = "quotedValue";
+          break;
+        }
+        state = "attrName";
+        break;
+
+      case "attrName":
+        if (isAsciiWhitespace(code)) {
+          state = "afterAttrName";
+          break;
+        }
+        if (code === 0x3d) {
+          state = "beforeAttrValue";
+          break;
+        }
+        if (code === 0x3c) return null;
+        if (code === 0x3e) return { tagEnd: i, selfClosing: false };
+        if (code === 0x2f) {
+          if (i + 1 < limit && xml.charCodeAt(i + 1) === 0x3e) {
+            return { tagEnd: i + 1, selfClosing: false };
+          }
+          state = "unquotedValue";
+          break;
+        }
+        if (code === 0x22 || code === 0x27) {
+          quote = code;
+          state = "quotedValue";
+        }
+        break;
+
+      case "afterAttrName":
+        if (isAsciiWhitespace(code)) break;
+        if (code === 0x3d) {
+          state = "beforeAttrValue";
+          break;
+        }
+        if (code === 0x3c) return null;
+        if (code === 0x3e) return { tagEnd: i, selfClosing: false };
+        if (code === 0x2f) {
+          if (i + 1 < limit && xml.charCodeAt(i + 1) === 0x3e) {
+            return { tagEnd: i + 1, selfClosing: true };
+          }
+          state = "unquotedValue";
+          break;
+        }
+        if (code === 0x22 || code === 0x27) {
+          quote = code;
+          state = "quotedValue";
+          break;
+        }
+        state = "attrName";
+        break;
+
+      case "beforeAttrValue":
+        if (isAsciiWhitespace(code)) break;
+        if (code === 0x22 || code === 0x27) {
+          quote = code;
+          state = "quotedValue";
+          break;
+        }
+        if (code === 0x3c) return null;
+        if (code === 0x3e) return { tagEnd: i, selfClosing: false };
+        state = "unquotedValue";
+        break;
+
+      case "unquotedValue":
+        if (isAsciiWhitespace(code)) {
+          state = "beforeAttrName";
+          break;
+        }
+        if (code === 0x3c) return null;
+        if (code === 0x3e) return { tagEnd: i, selfClosing: false };
+        break;
     }
+  }
+
+  return null;
+}
+
+/**
+ * Quote-aware O(n) skip for the remainder of a non-matching nested tag or
+ * malformed closing tag inside a forbidden element (`script`/`style`/`metadata`).
+ * Stops at unquoted `>` (consuming it) or unquoted `<` (leaving it for the
+ * caller so benign JS comparisons like `a<b && c<d` keep scanning cleanly),
+ * and fails closed to `limit` on unterminated quotes.
+ */
+function skipForbiddenInnerTagRest(
+  xml: string,
+  start: number,
+  limit: number,
+): number {
+  let pos = start;
+  while (pos < limit) {
+    const code = xml.charCodeAt(pos);
     if (code === 0x22 || code === 0x27) {
-      quote = code;
-      canSelfClose = false;
+      const quoteChar = code === 0x22 ? '"' : "'";
+      const closeQuote = xml.indexOf(quoteChar, pos + 1);
+      if (closeQuote === -1 || closeQuote >= limit) return limit;
+      pos = closeQuote + 1;
       continue;
-    }
-    if (code === 0x3c) {
-      return null;
     }
     if (code === 0x3e) {
-      return { tagEnd: i, selfClosing: false };
+      return pos + 1;
     }
-    if (code === 0x2f) {
-      if (canSelfClose && i + 1 < limit && xml.charCodeAt(i + 1) === 0x3e) {
-        return { tagEnd: i + 1, selfClosing: true };
-      }
-      canSelfClose = false;
-      continue;
+    if (code === 0x3c) {
+      return pos;
     }
-    canSelfClose = isAsciiWhitespace(code);
+    pos += 1;
   }
-  return null;
+  return limit;
 }
 
 /**
  * Skips the body of an already-opened forbidden element (`script`, `style`, or
  * `metadata`, including prefixed variants) in a single XML-aware O(n) pass.
- * Ignores closing tags inside comments, PIs, CDATA sections, and nested
- * same-name elements; unterminated constructs fail closed to `limit`.
+ * Ignores closing tags inside comments, PIs, CDATA sections, nested tag
+ * attributes, malformed closing tags, and nested same-name elements;
+ * unterminated constructs fail closed to `limit`.
  */
 function skipForbiddenElement(
   xml: string,
@@ -286,17 +403,19 @@ function skipForbiddenElement(
         while (p < limit && isAsciiWhitespace(xml.charCodeAt(p))) {
           p += 1;
         }
-        if (
-          p < limit &&
-          xml.charCodeAt(p) === 0x3e &&
-          xml.slice(nameStart, nameEnd).toLowerCase() === openLowerTagName
-        ) {
-          depth -= 1;
+        if (p < limit && xml.charCodeAt(p) === 0x3e) {
+          if (
+            xml.slice(nameStart, nameEnd).toLowerCase() === openLowerTagName
+          ) {
+            depth -= 1;
+            i = p + 1;
+            if (depth === 0) return i;
+            continue;
+          }
           i = p + 1;
-          if (depth === 0) return i;
           continue;
         }
-        i = p;
+        i = skipForbiddenInnerTagRest(xml, p, limit);
         continue;
       }
       i = lt + 2;
@@ -319,7 +438,7 @@ function skipForbiddenElement(
         i = tag.tagEnd + 1;
         continue;
       }
-      i = nameEnd;
+      i = skipForbiddenInnerTagRest(xml, nameEnd, limit);
       continue;
     }
 
@@ -337,7 +456,9 @@ interface TextBlockClose {
 function findTextBlockClose(
   xml: string,
   bodyStart: number,
-  lowerTagName: TextBlockTag,
+  lowerTagName: string,
+  textKind: TextBlockTag,
+  seenCloseNames?: Set<string>,
 ): TextBlockClose | null {
   const len = xml.length;
   let i = bodyStart;
@@ -385,8 +506,12 @@ function findTextBlockClose(
       if (p >= len || xml.charCodeAt(p) !== 0x3e) {
         return { closeStart: lt, closeEnd: len };
       }
-      if (xml.slice(nameStart, nameEnd).toLowerCase() === lowerTagName) {
+      const closeLower = xml.slice(nameStart, nameEnd).toLowerCase();
+      if (closeLower === lowerTagName) {
         return { closeStart: lt, closeEnd: p + 1 };
+      }
+      if (seenCloseNames && extractXmlLocalName(closeLower) === textKind) {
+        seenCloseNames.add(closeLower);
       }
       i = p + 1;
       continue;
@@ -583,7 +708,7 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
       continue;
     }
 
-    if (lowerTagName === "tspan") {
+    if (extractXmlLocalName(lowerTagName) === "tspan") {
       flushText(lt);
       const tag = scanOpeningTag(xml, nameEnd, end);
       if (!tag) {
@@ -631,10 +756,10 @@ export function extractSvgTextBlocks(xml: string): string[] {
     desc: [],
     text: [],
   };
-  const noMoreClose: Record<TextBlockTag, boolean> = {
-    title: false,
-    desc: false,
-    text: false,
+  const remainingCloseNames: Record<TextBlockTag, Set<string> | null> = {
+    title: null,
+    desc: null,
+    text: null,
   };
 
   let i = 0;
@@ -714,16 +839,28 @@ export function extractSvgTextBlocks(xml: string): string[] {
       continue;
     }
 
-    if (isTextBlockTag(lowerTagName)) {
+    const textKind = resolveTextBlockKind(lowerTagName);
+    if (textKind !== null) {
       const tag = scanOpeningTag(xml, nameEnd, len);
       if (!tag) break;
-      if (tag.selfClosing || noMoreClose[lowerTagName]) {
+      const knownCloses = remainingCloseNames[textKind];
+      if (
+        tag.selfClosing ||
+        (knownCloses !== null && !knownCloses.has(lowerTagName))
+      ) {
         i = tag.tagEnd + 1;
         continue;
       }
-      const close = findTextBlockClose(xml, tag.tagEnd + 1, lowerTagName);
+      const seenCloseNames = new Set<string>();
+      const close = findTextBlockClose(
+        xml,
+        tag.tagEnd + 1,
+        lowerTagName,
+        textKind,
+        seenCloseNames,
+      );
       if (!close) {
-        noMoreClose[lowerTagName] = true;
+        remainingCloseNames[textKind] = seenCloseNames;
         i = tag.tagEnd + 1;
         continue;
       }
@@ -733,7 +870,7 @@ export function extractSvgTextBlocks(xml: string): string[] {
         close.closeStart,
       );
       if (extracted) {
-        buckets[lowerTagName].push(extracted);
+        buckets[textKind].push(extracted);
       }
       i = close.closeEnd;
       continue;
