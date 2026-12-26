@@ -7,6 +7,12 @@ import {
   MAX_DOCUMENT_PAGES,
 } from "./document-normalizer.js";
 import {
+  isSubstantiveRasterImage,
+  mergePdfNativeAndOcrText,
+  resolvePdfImageObjectAsync,
+  shouldRunSparseTextPdfOcr,
+} from "./document-normalizer-lingerx.js";
+import {
   encodeRawPixelsAsPng,
   isLocalOcrFallbackConfigured,
   recognizeImageViaLocalOcr,
@@ -29,8 +35,12 @@ function resolvePdfjsAssetDirectory(relativeDirectory: string): string {
 
 export async function extractPdfMarkdown(
   source: Uint8Array,
-  options?: { readonly ocrBudgetMs?: number },
+  options?: { readonly ocrBudgetMs?: number; readonly signal?: AbortSignal },
 ): Promise<string> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DocumentNormalizationError("DOCUMENT_NORMALIZATION_UNAVAILABLE");
+  }
   if (!Buffer.from(source.subarray(0, 1024)).includes(Buffer.from("%PDF-"))) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
@@ -46,6 +56,11 @@ export async function extractPdfMarkdown(
   });
   try {
     const document = await loading.promise;
+    if (signal?.aborted) {
+      throw new DocumentNormalizationError(
+        "DOCUMENT_NORMALIZATION_UNAVAILABLE",
+      );
+    }
     if (document.numPages > MAX_DOCUMENT_PAGES) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
@@ -57,6 +72,11 @@ export async function extractPdfMarkdown(
     const ocrDeadlineMs = ocrConfigured ? Date.now() + ocrBudgetMs : 0;
     const pages: string[] = [];
     for (let number = 1; number <= document.numPages; number++) {
+      if (signal?.aborted) {
+        throw new DocumentNormalizationError(
+          "DOCUMENT_NORMALIZATION_UNAVAILABLE",
+        );
+      }
       const page = await document.getPage(number);
       try {
         const content = await page.getTextContent();
@@ -67,13 +87,20 @@ export async function extractPdfMarkdown(
           .join("")
           .replace(/ +\n/g, "\n")
           .trim();
-        if (native) {
-          pages.push(native);
-        } else if (ocrConfigured && Date.now() < ocrDeadlineMs) {
-          const ocrText = await extractPdfPageOcrFallback(page, ocrDeadlineMs);
-          pages.push(ocrText);
+        if (
+          ocrConfigured &&
+          shouldRunSparseTextPdfOcr(native) &&
+          Date.now() < ocrDeadlineMs
+        ) {
+          const ocrText = await extractPdfPageOcrFallback(
+            page,
+            ocrDeadlineMs,
+            native.length > 0,
+            signal,
+          );
+          pages.push(mergePdfNativeAndOcrText(native, ocrText));
         } else {
-          pages.push("");
+          pages.push(native);
         }
       } finally {
         page.cleanup();
@@ -106,34 +133,19 @@ interface PdfPageLike {
   }>;
   readonly objs: {
     has(name: string): boolean;
-    get(name: string): unknown;
+    get(name: string, callback?: (data: unknown) => void): unknown;
   };
   readonly commonObjs: {
     has(name: string): boolean;
-    get(name: string): unknown;
+    get(name: string, callback?: (data: unknown) => void): unknown;
   };
-}
-
-function resolvePdfImageObject(
-  page: PdfPageLike,
-  name: string,
-): PdfImageObjectLike | null {
-  try {
-    if (page.objs.has(name)) {
-      return page.objs.get(name) as PdfImageObjectLike;
-    }
-    if (page.commonObjs.has(name)) {
-      return page.commonObjs.get(name) as PdfImageObjectLike;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 async function extractPdfPageOcrFallback(
   page: PdfPageLike,
   ocrDeadlineMs: number,
+  hasNativeText: boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   try {
     const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -143,7 +155,7 @@ async function extractPdfPageOcrFallback(
     let attempts = 0;
 
     for (let i = 0; i < opList.fnArray.length; i++) {
-      if (attempts >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
+      if (signal?.aborted || attempts >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
       const remainingMs = ocrDeadlineMs - Date.now();
       if (remainingMs <= 0) break;
       const fn = opList.fnArray[i];
@@ -158,7 +170,12 @@ async function extractPdfPageOcrFallback(
         const objName = args[0];
         if (seen.has(objName)) continue;
         seen.add(objName);
-        imageObj = resolvePdfImageObject(page, objName);
+        imageObj = await resolvePdfImageObjectAsync<PdfImageObjectLike>(
+          page,
+          objName,
+          remainingMs,
+          signal,
+        );
       } else if (
         fn === OPS.paintInlineImageXObject &&
         Array.isArray(args) &&
@@ -172,6 +189,11 @@ async function extractPdfPageOcrFallback(
         !imageObj ||
         typeof imageObj.width !== "number" ||
         typeof imageObj.height !== "number" ||
+        !isSubstantiveRasterImage(
+          imageObj.width,
+          imageObj.height,
+          hasNativeText,
+        ) ||
         !(
           imageObj.data instanceof Uint8Array ||
           imageObj.data instanceof Uint8ClampedArray
@@ -188,10 +210,16 @@ async function extractPdfPageOcrFallback(
       );
       if (!pngBytes) continue;
 
+      const ocrRemainingMs = ocrDeadlineMs - Date.now();
+      if (signal?.aborted || ocrRemainingMs <= 0) break;
       attempts += 1;
       const text = await recognizeImageViaLocalOcr(pngBytes, {
         mimeType: "image/png",
-        timeoutMs: Math.min(MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS, remainingMs),
+        timeoutMs: Math.min(
+          MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS,
+          ocrRemainingMs,
+        ),
+        ...(signal ? { signal } : {}),
       });
       if (text) {
         snippets.push(text);
