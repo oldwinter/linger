@@ -8,6 +8,7 @@ const SAFE_AUDIO_MIME_PATTERN = /^audio\/[a-z0-9.+-]{1,64}$/u;
 const STRICT_BASE64_PATTERN =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
 const ENCODED_CONTROL_OR_SLASH_PATTERN = /%(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c)/iu;
+const MAX_PERCENT_DECODE_ROUNDS = 4;
 
 const BEARER_PATTERN = /\bBearer\s+[^\s"',;)]+/giu;
 const BASIC_AUTH_PATTERN = /\bBasic\s+[^\s"',;)]+/giu;
@@ -95,18 +96,58 @@ export function isNullBodyStatus(status: number): boolean {
   return status === 101 || status === 204 || status === 205 || status === 304;
 }
 
-/** Reports whether an upstream Fetch `Response` is an HTTP redirect. */
+/** Reports whether an upstream Fetch `Response` is an HTTP redirect (excluding `304 Not Modified`). */
 export function isRedirectResponse(response: Response): boolean {
   return (
     response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
+    (response.status >= 300 && response.status < 400 && response.status !== 304)
   );
 }
 
 /**
+ * Iteratively percent-decodes `input` up to `maxRounds` until a fixed point,
+ * returning every intermediate and final form, or `undefined` on malformed
+ * percent escapes or nested encoding that still changes after `maxRounds`.
+ */
+function iterativePercentDecode(
+  input: string,
+  maxRounds = MAX_PERCENT_DECODE_ROUNDS,
+): readonly string[] | undefined {
+  const forms: string[] = [input];
+  let current = input;
+  for (let round = 0; round < maxRounds; round += 1) {
+    if (!current.includes("%")) {
+      return forms;
+    }
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return undefined;
+    }
+    if (next === current) {
+      return forms;
+    }
+    forms.push(next);
+    current = next;
+  }
+  if (current.includes("%")) {
+    try {
+      if (decodeURIComponent(current) !== current) {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return forms;
+}
+
+/**
  * Validates that a Companion proxy request path stays strictly within `prefix`
- * without dot-segments, encoded slashes/backslashes, NUL/control bytes, or
- * duplicate slashes, and resolves within `expectedOrigin`.
+ * without dot-segments, single/multi-encoded slashes/backslashes/traversal,
+ * malformed percent escapes, NUL/control bytes, or duplicate slashes, and
+ * resolves within `expectedOrigin`.
  */
 export function validateCompanionProxyPath(
   incoming: URL,
@@ -124,21 +165,19 @@ export function validateCompanionProxyPath(
   }
   for (const segment of rawPathname.split("/")) {
     if (!segment) continue;
-    if (segment === "." || segment === "..") return undefined;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      return undefined;
-    }
-    if (
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      hasAsciiControlChars(decoded)
-    ) {
-      return undefined;
+    const forms = iterativePercentDecode(segment);
+    if (!forms) return undefined;
+    for (const form of forms) {
+      if (
+        form === "." ||
+        form === ".." ||
+        form.includes("/") ||
+        form.includes("\\") ||
+        hasAsciiControlChars(form) ||
+        ENCODED_CONTROL_OR_SLASH_PATTERN.test(form)
+      ) {
+        return undefined;
+      }
     }
   }
   let upstreamUrl: URL;
@@ -157,6 +196,58 @@ export function validateCompanionProxyPath(
     return undefined;
   }
   return upstreamUrl;
+}
+
+export type AbortedRaceResult<T> =
+  | { readonly kind: "ok"; readonly value: T }
+  | { readonly kind: "aborted" };
+
+/**
+ * Races an async callback against an `AbortSignal` with `{ once: true }`
+ * listener cleanup and late-rejection suppression so callbacks that ignore
+ * `signal` still respect cancellation/timeout without leaking listeners or
+ * emitting unhandled rejections.
+ */
+export async function awaitWithAbortSignal<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<AbortedRaceResult<T>> {
+  if (signal?.aborted) {
+    return { kind: "aborted" };
+  }
+  const opPromise = Promise.resolve().then(operation);
+  // Suppress unhandled rejection if the underlying callback rejects after abort/timeout wins.
+  opPromise.catch(() => undefined);
+
+  if (!signal) {
+    const value = await opPromise;
+    return { kind: "ok", value };
+  }
+
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<{ readonly kind: "aborted" }>((resolve) => {
+    onAbort = () => resolve({ kind: "aborted" });
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+
+  try {
+    const winner = await Promise.race([
+      opPromise.then((value) => ({ kind: "ok" as const, value })),
+      abortPromise,
+    ]);
+    if (signal.aborted || winner.kind === "aborted") {
+      return { kind: "aborted" };
+    }
+    return winner;
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 export type BoundedStreamResult =
@@ -399,12 +490,10 @@ export function normalizeLoopbackAsrEndpointUrl(
   }
   const matchesSelfPrefix = (pathname: string): boolean =>
     pathname === selfRelayPrefix || pathname.startsWith(`${selfRelayPrefix}/`);
-  if (matchesSelfPrefix(validated.pathname)) return null;
-  try {
-    const decodedPath = decodeURIComponent(validated.pathname);
-    if (matchesSelfPrefix(decodedPath)) return null;
-  } catch {
-    return null;
+  const decodedPathForms = iterativePercentDecode(validated.pathname);
+  if (!decodedPathForms) return null;
+  for (const form of decodedPathForms) {
+    if (matchesSelfPrefix(form)) return null;
   }
   const trimmedPath = validated.pathname.replace(/\/+$/u, "");
   if (trimmedPath.endsWith(suffix)) {
@@ -533,26 +622,62 @@ export function sanitizeHttpErrorMessage(
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-/** Coalesces concurrent async health probes for the same key onto one in-flight call. */
+/**
+ * Coalesces concurrent async health probes for the same key onto one in-flight
+ * call while allowing each caller to abort its own wait via `waitSignal`
+ * without cancelling the shared probe for non-aborted waiters.
+ */
 export function createSingleFlightProbe<K>(
   probe: (key: K) => Promise<boolean>,
-): (key: K) => Promise<boolean> {
+): (key: K, waitSignal?: AbortSignal) => Promise<boolean> {
   const inFlight = new Map<K, Promise<boolean>>();
-  return (key: K): Promise<boolean> => {
-    const existing = inFlight.get(key);
-    if (existing) return existing;
-    let pending: Promise<boolean>;
-    try {
-      pending = Promise.resolve(probe(key));
-    } catch (error) {
-      return Promise.reject(error);
+  return (key: K, waitSignal?: AbortSignal): Promise<boolean> => {
+    if (waitSignal?.aborted) {
+      return Promise.resolve(false);
     }
-    const tracked = pending.finally(() => {
-      if (inFlight.get(key) === tracked) {
-        inFlight.delete(key);
+    let shared = inFlight.get(key);
+    if (!shared) {
+      let pending: Promise<boolean>;
+      try {
+        pending = Promise.resolve(probe(key));
+      } catch (error) {
+        return Promise.reject(error);
       }
+      const tracked = pending.finally(() => {
+        if (inFlight.get(key) === tracked) {
+          inFlight.delete(key);
+        }
+      });
+      tracked.catch(() => undefined);
+      inFlight.set(key, tracked);
+      shared = tracked;
+    }
+    if (!waitSignal) {
+      return shared;
+    }
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => {
+        resolve(false);
+      };
+      if (waitSignal.aborted) {
+        resolve(false);
+        return;
+      }
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+      shared.then(
+        (result) => {
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(waitSignal.aborted ? false : result);
+        },
+        (error) => {
+          waitSignal.removeEventListener("abort", onAbort);
+          if (waitSignal.aborted) {
+            resolve(false);
+          } else {
+            reject(error);
+          }
+        },
+      );
     });
-    inFlight.set(key, tracked);
-    return tracked;
   };
 }

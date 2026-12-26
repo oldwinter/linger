@@ -1439,3 +1439,414 @@ describe("Voice service & config hardening", () => {
     await host.close();
   });
 });
+
+describe("PR #2474 R2 review fixes (P1-1, P2-1, P2-2, P2-3)", () => {
+  it("P1-1: direct ASR callback ignoring signal still honors timeoutMs and client abort, suppresses late rejection, and never returns 200 after abort", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const { logger } = makeLogger();
+
+    try {
+      // 1. Callback ignores signal and later rejects after timeoutMs -> 504 promptly, zero unhandledRejection.
+      let rejectLateTimeout!: (err: Error) => void;
+      const timeoutStarted = Date.now();
+      const timeoutRes = await handleCompanionLocalAsrRequest({
+        request: makeMultipartAsrRequest({}),
+        token: "asr-cap-token-0123456789",
+        timeoutMs: 110,
+        transcribe: () => () =>
+          new Promise((_resolve, reject) => {
+            rejectLateTimeout = reject;
+          }),
+        logger,
+      });
+      expect(Date.now() - timeoutStarted).toBeLessThan(800);
+      expect(timeoutRes.status).toBe(504);
+      expect(timeoutRes.headers.get("x-asr-error-code")).toBe(
+        "local_asr_timeout",
+      );
+      rejectLateTimeout(new Error("late asr failure after timeout"));
+
+      // 2. Callback ignores signal on client abort -> 499 promptly, zero unhandledRejection on late reject.
+      let rejectLateAbort!: (err: Error) => void;
+      const clientAbort = new AbortController();
+      const abortPromise = handleCompanionLocalAsrRequest({
+        request: makeMultipartAsrRequest({ signal: clientAbort.signal }),
+        token: "asr-cap-token-0123456789",
+        timeoutMs: 5_000,
+        transcribe: () => () =>
+          new Promise((_resolve, reject) => {
+            rejectLateAbort = reject;
+          }),
+        logger,
+      });
+      setTimeout(() => clientAbort.abort(), 30);
+      const abortRes = await abortPromise;
+      expect(abortRes.status).toBe(499);
+      expect(abortRes.headers.get("x-asr-error-code")).toBe(
+        "request_cancelled",
+      );
+      rejectLateAbort(new Error("late asr failure after abort"));
+
+      // 3. Callback resolves synchronously after aborting request.signal -> must return 499, NEVER 200.
+      const raceAbort = new AbortController();
+      const raceRes = await handleCompanionLocalAsrRequest({
+        request: makeMultipartAsrRequest({ signal: raceAbort.signal }),
+        token: "asr-cap-token-0123456789",
+        timeoutMs: 5_000,
+        transcribe: () => async () => {
+          raceAbort.abort();
+          return { text: "stale transcript", language: "en" };
+        },
+        logger,
+      });
+      expect(raceRes.status).toBe(499);
+
+      // 4. Callback resolves right after timeoutMs expires -> must return 504, NEVER 200.
+      const lateTimeoutRes = await handleCompanionLocalAsrRequest({
+        request: makeMultipartAsrRequest({}),
+        token: "asr-cap-token-0123456789",
+        timeoutMs: 100,
+        transcribe: () => async () => {
+          await new Promise((resolve) => setTimeout(resolve, 130));
+          return { text: "too-late transcript", language: "en" };
+        },
+        logger,
+      });
+      expect(lateTimeoutRes.status).toBe(504);
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("P1-1: direct TTS callback ignoring signal still honors timeoutMs and client abort, suppresses late rejection, and never returns 200 after abort", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const { logger } = makeLogger();
+    const wavBase64 = Buffer.from("RIFF0000WAVEfmt ", "ascii").toString(
+      "base64",
+    );
+
+    try {
+      // 1. Callback ignores signal and later rejects after timeoutMs -> 504 promptly, zero unhandledRejection.
+      let rejectLateTimeout!: (err: Error) => void;
+      const timeoutStarted = Date.now();
+      const timeoutRes = await handleCompanionLocalTtsRequest({
+        request: makeTtsRequest({ input: "Slow local TTS" }),
+        token: "tts-secret-token-0123456789",
+        timeoutMs: 110,
+        synthesize: () => () =>
+          new Promise((_resolve, reject) => {
+            rejectLateTimeout = reject;
+          }),
+        logger,
+      });
+      expect(Date.now() - timeoutStarted).toBeLessThan(800);
+      expect(timeoutRes.status).toBe(504);
+      expect(timeoutRes.headers.get("x-tts-error-code")).toBe(
+        "local_tts_timeout",
+      );
+      rejectLateTimeout(new Error("late tts failure after timeout"));
+
+      // 2. Callback ignores signal on client abort -> 499 promptly, zero unhandledRejection on late reject.
+      let rejectLateAbort!: (err: Error) => void;
+      const clientAbort = new AbortController();
+      const abortPromise = handleCompanionLocalTtsRequest({
+        request: makeTtsRequest(
+          { input: "Interrupted TTS" },
+          { signal: clientAbort.signal },
+        ),
+        token: "tts-secret-token-0123456789",
+        timeoutMs: 5_000,
+        synthesize: () => () =>
+          new Promise((_resolve, reject) => {
+            rejectLateAbort = reject;
+          }),
+        logger,
+      });
+      setTimeout(() => clientAbort.abort(), 30);
+      const abortRes = await abortPromise;
+      expect(abortRes.status).toBe(499);
+      expect(abortRes.headers.get("x-tts-error-code")).toBe(
+        "request_cancelled",
+      );
+      rejectLateAbort(new Error("late tts failure after abort"));
+
+      // 3. Callback resolves right after aborting request.signal -> must return 499, NEVER 200.
+      const raceAbort = new AbortController();
+      const raceRes = await handleCompanionLocalTtsRequest({
+        request: makeTtsRequest(
+          { input: "Same-tick cancel" },
+          { signal: raceAbort.signal },
+        ),
+        token: "tts-secret-token-0123456789",
+        timeoutMs: 5_000,
+        synthesize: () => async () => {
+          raceAbort.abort();
+          return {
+            audioWavBase64: wavBase64,
+            contentType: "audio/wav",
+            sampleRate: 24_000,
+            durationSeconds: 1,
+            model: "kokoro",
+            voice: "af_heart",
+          };
+        },
+        logger,
+      });
+      expect(raceRes.status).toBe(499);
+
+      // 4. Callback resolves right after timeoutMs expires -> must return 504, NEVER 200.
+      const lateTimeoutRes = await handleCompanionLocalTtsRequest({
+        request: makeTtsRequest({ input: "Too-late synthesis" }),
+        token: "tts-secret-token-0123456789",
+        timeoutMs: 100,
+        synthesize: () => async () => {
+          await new Promise((resolve) => setTimeout(resolve, 130));
+          return {
+            audioWavBase64: wavBase64,
+            contentType: "audio/wav",
+            sampleRate: 24_000,
+            durationSeconds: 1,
+            model: "kokoro",
+            voice: "af_heart",
+          };
+        },
+        logger,
+      });
+      expect(lateTimeoutRes.status).toBe(504);
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("P2-1: companion proxy passes through 304 Not Modified with null body while still blocking 3xx redirects, and ASR relay still rejects 304", async () => {
+    const { logger } = makeLogger();
+    let strayCancelled = false;
+    const fake304 = {
+      status: 304,
+      type: "basic",
+      headers: new Headers({ "cache-control": "max-age=60" }),
+      body: new ReadableStream({
+        cancel() {
+          strayCancelled = true;
+        },
+      }),
+    } as unknown as Response;
+
+    const notModifiedRes = await proxyVoiceCompanionRequest({
+      request: new Request("http://127.0.0.1:4319/v1/voice-companion/voices", {
+        headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+      }),
+      credential: INTERNAL_CREDENTIAL,
+      target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+      logger,
+      fetchImpl: async () => fake304,
+    });
+    expect(notModifiedRes.status).toBe(304);
+    expect(notModifiedRes.body).toBeNull();
+    expect(notModifiedRes.headers.get("cache-control")).toBe("max-age=60");
+    expect(strayCancelled).toBe(true);
+
+    for (const redirectStatus of [300, 301, 302, 303, 307, 308]) {
+      let bodyCancelled = false;
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(
+          "http://127.0.0.1:4319/v1/voice-companion/voices",
+          {
+            headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+          },
+        ),
+        credential: INTERNAL_CREDENTIAL,
+        target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+        logger,
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream({
+              cancel() {
+                bodyCancelled = true;
+              },
+            }),
+            {
+              status: redirectStatus,
+              headers: { location: "https://evil.example/redirect" },
+            },
+          ),
+      });
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("VOICE_COMPANION_UPSTREAM_REDIRECT");
+      expect(bodyCancelled).toBe(true);
+    }
+
+    // ASR relay still rejects upstream 304 via !upstreamRes.ok.
+    const asr304Res = await handleCompanionLocalAsrRequest({
+      request: makeMultipartAsrRequest({}),
+      token: "asr-cap-token-0123456789",
+      getReconciledLocalAsrUrl: () => "http://127.0.0.1:18771",
+      fetchImpl: async () => new Response(null, { status: 304 }),
+      logger,
+    });
+    expect(asr304Res.status).toBe(502);
+    expect(asr304Res.headers.get("x-asr-error-code")).toBe("local_asr_failed");
+  });
+
+  it("P2-2: blocks double/triple-encoded traversal and malformed percent escapes while allowing valid encoded segments and blocking double-encoded ASR self-recursion", async () => {
+    const fetchSpy = vi.fn<typeof fetch>(
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    const { logger } = makeLogger();
+
+    for (const badUrl of [
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%252e%252e%252fsecret",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%252e%252e",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%255c..%255csecret",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/clip%2500.wav",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%25252e%25252e%25252fsecret",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%25252525252e%25252525252e",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%E0%A4%A",
+      "http://127.0.0.1:4319/v1/voice-companion/voices/%ZZ",
+    ]) {
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(badUrl, {
+          headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+        }),
+        credential: INTERNAL_CREDENTIAL,
+        target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+        logger,
+        fetchImpl: fetchSpy,
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("INVALID_REQUEST_URL");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Legitimate non-traversal encoded segment and query string remain allowed.
+    const validRes = await proxyVoiceCompanionRequest({
+      request: new Request(
+        "http://127.0.0.1:4319/v1/voice-companion/voices/my%20voice-1?mode=duo&tag=a%20b",
+        {
+          headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+        },
+      ),
+      credential: INTERNAL_CREDENTIAL,
+      target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+      logger,
+      fetchImpl: fetchSpy,
+    });
+    expect(validRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Double-encoded ASR self-recursion URL must be rejected without calling fetch.
+    const asrFetchSpy = vi.fn<typeof fetch>();
+    const asrSelfRes = await handleCompanionLocalAsrRequest({
+      request: makeMultipartAsrRequest({}),
+      token: "asr-cap-token-0123456789",
+      getReconciledLocalAsrUrl: () =>
+        "http://127.0.0.1:4319/internal/v1/%2576oice-companion/local-asr/tok/v1/audio/transcriptions",
+      environment: {},
+      fetchImpl: asrFetchSpy,
+      logger,
+    });
+    expect(asrSelfRes.status).toBe(503);
+    expect(asrFetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("P2-3: single-flight health probe unblocks aborted caller immediately while non-aborted caller receives the shared probe result", async () => {
+    const env = {
+      LINGER_SECRET_SEED: "voice-service-r2-singleflight-seed-0123456789",
+      TEAMHUB_BASE_URL: "http://teamhub.test",
+    };
+    class FakeWorker extends EventEmitter {
+      kill = vi.fn(() => true);
+    }
+    const children: FakeWorker[] = [];
+    let probeCalls = 0;
+    let mountedRoute!: HttpRoute;
+    const { logger } = makeLogger();
+    let nextPort = 48_000;
+    const service = await startVoiceService({
+      logger,
+      http: {
+        url: "http://127.0.0.1:4319",
+        mount: (route: HttpRoute) => {
+          mountedRoute = route;
+          return () => {};
+        },
+        mountUpgrade: () => () => {},
+      } as unknown as HttpHost,
+      environment: env,
+      fetch: async () => Response.json({ xai_api_key: "xai-test-key" }),
+      installModels: async () => undefined,
+      modelsInstalled: () => true,
+      allocatePort: async () => nextPort++,
+      probeWorker: async () => {
+        probeCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        return true;
+      },
+      spawnWorker: () => {
+        const child = new FakeWorker();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      },
+    });
+
+    try {
+      await service.reconcile();
+      await vi.waitFor(() => expect(children.length).toBeGreaterThanOrEqual(2));
+
+      const authHeader = `Bearer ${serviceCredential("node-services-internal", env)}`;
+      const callerAAbort = new AbortController();
+      const callerAStarted = Date.now();
+      const callerAPromise = Promise.resolve(
+        mountedRoute.fetch(
+          new Request("http://127.0.0.1:4319/v1/voice/workers:reconcile", {
+            method: "POST",
+            headers: { authorization: authHeader },
+            signal: callerAAbort.signal,
+          }),
+        ),
+      );
+      const callerBPromise = Promise.resolve(
+        mountedRoute.fetch(
+          new Request("http://127.0.0.1:4319/v1/voice/workers:reconcile", {
+            method: "POST",
+            headers: { authorization: authHeader },
+          }),
+        ),
+      );
+
+      await vi.waitFor(() => expect(probeCalls).toBe(1));
+      callerAAbort.abort();
+
+      const callerARes = await callerAPromise;
+      const callerAElapsedMs = Date.now() - callerAStarted;
+      expect(callerARes.status).toBe(200);
+      expect(await callerARes.json()).toEqual({ ready: false });
+      expect(callerAElapsedMs).toBeLessThan(80);
+
+      const callerBRes = await callerBPromise;
+      expect(callerBRes.status).toBe(200);
+      expect(await callerBRes.json()).toEqual({ ready: true });
+      expect(probeCalls).toBe(1);
+    } finally {
+      const stopP = service.stop();
+      for (const child of children) child.emit("exit", 0, null);
+      await stopP;
+    }
+  });
+});

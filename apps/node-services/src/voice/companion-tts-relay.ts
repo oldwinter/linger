@@ -16,6 +16,7 @@ import {
 } from "../companion-tts-reference.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 import {
+  awaitWithAbortSignal,
   clampTimeoutMs,
   decodeStrictBase64Bounded,
   decodeStrictUtf8,
@@ -330,16 +331,41 @@ export async function handleCompanionLocalTtsRequest(
     : timeoutSignal;
 
   try {
-    const result = await synthesize({
-      input,
-      ...(modelId ? { modelId } : {}),
-      ...(voice ? { voice } : {}),
-      ...(referenceAudioPath ? { referenceAudioPath } : {}),
-      ...(speakerRole ? { speakerRole } : {}),
-      ...(speed !== undefined ? { speed } : {}),
-      ...(language ? { language } : {}),
+    const raced = await awaitWithAbortSignal(
+      () =>
+        synthesize({
+          input,
+          ...(modelId ? { modelId } : {}),
+          ...(voice ? { voice } : {}),
+          ...(referenceAudioPath ? { referenceAudioPath } : {}),
+          ...(speakerRole ? { speakerRole } : {}),
+          ...(speed !== undefined ? { speed } : {}),
+          ...(language ? { language } : {}),
+          signal,
+        }),
       signal,
-    });
+    );
+    if (
+      raced.kind === "aborted" ||
+      options.request.signal?.aborted ||
+      timeoutSignal.aborted
+    ) {
+      if (options.request.signal?.aborted) {
+        return errorJson(499, "request_cancelled", "Request was cancelled", {
+          "x-tts-error-code": "request_cancelled",
+        });
+      }
+      options.logger.log("warn", "voice_companion.local_tts_timeout", {
+        reason: "synthesize_callback_timeout",
+      });
+      return errorJson(
+        504,
+        "local_tts_timeout",
+        "Local TTS synthesis timed out",
+        { "x-tts-error-code": "local_tts_timeout" },
+      );
+    }
+    const result = raced.value;
     const wavBytes = decodeStrictBase64Bounded(
       result.audioWavBase64,
       MAX_COMPANION_TTS_RESPONSE_BYTES,

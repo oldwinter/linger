@@ -861,6 +861,7 @@ export async function startVoiceService(options: {
   const isWorkerReady = async (
     worker: VoiceWorker,
     allowHalted = false,
+    waitSignal: AbortSignal = stopped.signal,
   ): Promise<boolean> => {
     const entry = entries.get(worker)!;
     if (allowHalted && entry.haltedCode) return true;
@@ -869,48 +870,57 @@ export async function startVoiceService(options: {
     return (
       Boolean(entry.child) &&
       entry.childGeneration === entry.generation &&
-      (await probeWorker(entry.port!))
+      (await probeWorker(entry.port!, waitSignal))
     );
   };
-  const workersReady = async () =>
+  const workersReady = async (waitSignal: AbortSignal = stopped.signal) =>
     (
       await Promise.all(
-        wantedWorkers().map((worker) => isWorkerReady(worker, false)),
+        wantedWorkers().map((worker) =>
+          isWorkerReady(worker, false, waitSignal),
+        ),
       )
     ).every(Boolean);
-  const workersReadyOrHalted = async () =>
+  const workersReadyOrHalted = async (
+    waitSignal: AbortSignal = stopped.signal,
+  ) =>
     (
       await Promise.all(
-        wantedWorkers().map((worker) => isWorkerReady(worker, true)),
+        wantedWorkers().map((worker) =>
+          isWorkerReady(worker, true, waitSignal),
+        ),
       )
     ).every(Boolean);
   /** Reconciles, then waits until every wanted worker can take a job, so the
    * caller's next voice dispatch finds a registered worker. */
   const reconcileAndWait = async (requestSignal?: AbortSignal) => {
     if (!(await reconcile())) return false;
+    const waitSignal = requestSignal
+      ? AbortSignal.any([stopped.signal, requestSignal])
+      : stopped.signal;
     const deadline = Date.now() + VOICE_READY_WAIT_MS;
-    while (!stopping && !requestSignal?.aborted) {
-      if (await workersReady()) return !stopping;
-      if (dormant || anyWantedHalted() || requestSignal?.aborted) return false;
+    while (!stopping && !waitSignal.aborted) {
+      if (await workersReady(waitSignal)) {
+        return !stopping && !waitSignal.aborted;
+      }
+      if (dormant || anyWantedHalted() || waitSignal.aborted) return false;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
       await new Promise<void>((resolve) => {
-        if (stopping || stopped.signal.aborted || requestSignal?.aborted) {
+        if (stopping || waitSignal.aborted) {
           resolve();
           return;
         }
         const finish = () => {
           clearTimeout(timer);
-          stopped.signal.removeEventListener("abort", finish);
-          requestSignal?.removeEventListener("abort", finish);
+          waitSignal.removeEventListener("abort", finish);
           resolve();
         };
         const timer = setTimeout(
           finish,
           Math.min(VOICE_READY_POLL_MS, remaining),
         );
-        stopped.signal.addEventListener("abort", finish);
-        requestSignal?.addEventListener("abort", finish);
+        waitSignal.addEventListener("abort", finish);
       });
     }
     return false;

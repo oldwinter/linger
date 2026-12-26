@@ -11,6 +11,7 @@ import {
 } from "../local-arena/types.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 import {
+  awaitWithAbortSignal,
   clampTimeoutMs,
   hasAsciiControlChars,
   isMultipartFormDataContentType,
@@ -522,12 +523,37 @@ export async function handleCompanionLocalAsrRequest(
       });
     }
     try {
-      const result = await transcribe({
-        audioWavBase64: wavBytes.toString("base64"),
-        ...(language ? { language } : {}),
-        ...(modelId ? { modelId } : {}),
+      const raced = await awaitWithAbortSignal(
+        () =>
+          transcribe({
+            audioWavBase64: wavBytes.toString("base64"),
+            ...(language ? { language } : {}),
+            ...(modelId ? { modelId } : {}),
+            signal,
+          }),
         signal,
-      });
+      );
+      if (
+        raced.kind === "aborted" ||
+        options.request.signal?.aborted ||
+        timeoutSignal.aborted
+      ) {
+        if (options.request.signal?.aborted) {
+          return errorJson(499, "request_cancelled", "Request was cancelled", {
+            "x-asr-error-code": "request_cancelled",
+          });
+        }
+        options.logger.log("warn", "voice_companion.local_asr_timeout", {
+          reason: "transcribe_callback_timeout",
+        });
+        return errorJson(
+          504,
+          "local_asr_timeout",
+          "Local ASR transcription timed out",
+          { "x-asr-error-code": "local_asr_timeout" },
+        );
+      }
+      const result = raced.value;
       return Response.json(
         {
           text: result.text,
