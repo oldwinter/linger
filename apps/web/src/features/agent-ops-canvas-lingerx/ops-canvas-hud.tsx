@@ -1,0 +1,268 @@
+import {
+  CrosshairIcon,
+  Download04Icon,
+  FolderAddIcon,
+  LayoutGridIcon,
+  MinusSignIcon,
+  PlusSignIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
+import { Link, useLocation } from "react-router";
+
+import { Icon } from "@/components/ui/icon";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { opsCanvasEntryMessages as cm } from "./ops-canvas-entry.messages";
+import { opsCanvasMessages as m } from "./ops-canvas.messages";
+import type { OpsCanvasLens } from "./ops-canvas-types";
+
+const GLASS_BAR =
+  "pointer-events-auto flex items-center gap-1 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-md backdrop-blur-md";
+const PILL_BASE =
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const PILL_IDLE = `${PILL_BASE} text-app-ink hover:bg-app-hover`;
+const PILL_ACTIVE = `${PILL_BASE} bg-primary text-primary-foreground`;
+
+export interface OpsCanvasHudProps {
+  readonly lens: OpsCanvasLens;
+  readonly zoom: number;
+  readonly needsYouCount: number;
+  readonly simple: boolean;
+  readonly readOnly: boolean;
+  readonly isExporting: boolean;
+  readonly isRefreshing: boolean;
+  readonly onLensChange: (lens: OpsCanvasLens) => void;
+  readonly onAutoArrange: () => void;
+  readonly onCreateGroup: () => void;
+  readonly onExportCanvas: () => void;
+  readonly onRefresh: () => void;
+  readonly onRedLightFlight: () => void;
+  readonly onZoomIn: () => void;
+  readonly onZoomOut: () => void;
+  readonly onCenterZoom: () => void;
+  readonly onFitAll: () => void;
+}
+
+/**
+ * Floating top/bottom HUD for the 2D Ops Canvas: 2D/Canvas/3D switcher,
+ * 3-lens toggle, Red-Light Flight pill (`N`), Auto-arrange, New Group,
+ * Export `.canvas`, and tabular zoom controls.
+ */
+export function OpsCanvasHud({
+  isExporting,
+  isRefreshing,
+  lens,
+  needsYouCount,
+  onAutoArrange,
+  onCenterZoom,
+  onCreateGroup,
+  onExportCanvas,
+  onFitAll,
+  onLensChange,
+  onRedLightFlight,
+  onRefresh,
+  onZoomIn,
+  onZoomOut,
+  readOnly,
+  simple,
+  zoom,
+}: OpsCanvasHudProps) {
+  const t = useT();
+  const location = useLocation();
+  const zoomPct = Math.round(zoom * 100);
+
+  return (
+    <>
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-start justify-between gap-2 p-3 sm:p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <nav
+            aria-label={t(m.switchViewAria)}
+            className={GLASS_BAR}
+            data-testid="ops-canvas-view-switcher"
+          >
+            <Link className={PILL_IDLE} to={location.pathname}>
+              {t(m.view2d)}
+            </Link>
+            <span aria-current="page" className={PILL_ACTIVE}>
+              {t(cm.canvasViewTab)}
+            </span>
+            <Link className={PILL_IDLE} to="#tower">
+              {t(m.view3d)}
+            </Link>
+          </nav>
+
+          <div
+            aria-label={t(m.lensGroupAria)}
+            className={GLASS_BAR}
+            data-testid="ops-canvas-lens-switcher"
+            role="group"
+          >
+            {(
+              [
+                ["topology", m.lensTopology],
+                ["lanes", m.lensLanes],
+                ["focus", m.lensFocus],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                aria-pressed={lens === key}
+                className={lens === key ? PILL_ACTIVE : PILL_IDLE}
+                data-testid={`ops-canvas-lens-${key}`}
+                data-voice-readonly=""
+                key={key}
+                onClick={() => onLensChange(key)}
+                type="button"
+              >
+                {t(label)}
+              </button>
+            ))}
+          </div>
+
+          <div className="pointer-events-auto hidden items-center rounded-2xl border border-border bg-app-surface/75 px-3 py-1.5 backdrop-blur-md lg:flex">
+            <h1 className="text-xs font-semibold text-app-ink">
+              {t(simple ? m.everydayTitle : m.engineeringTitle)}
+            </h1>
+          </div>
+        </div>
+
+        <div className={GLASS_BAR}>
+          <button
+            aria-label={t(m.redLightJumpAria)}
+            className={cn(
+              PILL_BASE,
+              needsYouCount > 0
+                ? "border border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text) hover:bg-app-hover"
+                : "text-app-muted hover:bg-app-hover",
+            )}
+            data-testid="ops-canvas-red-light-flight"
+            data-voice-readonly=""
+            disabled={needsYouCount === 0}
+            onClick={onRedLightFlight}
+            type="button"
+          >
+            <CalmStatusDot
+              size="xs"
+              tone={needsYouCount > 0 ? "attention" : "success"}
+            />
+            <span className="tabular-nums">
+              {needsYouCount > 0
+                ? t(m.redLightCount, { count: needsYouCount })
+                : t(m.redLightClear)}
+            </span>
+            {needsYouCount > 0 ? (
+              <kbd className="rounded border border-(--app-status-warning-border) px-1 text-2xs font-semibold">
+                N
+              </kbd>
+            ) : null}
+          </button>
+
+          <button
+            className={PILL_IDLE}
+            data-testid="ops-canvas-auto-arrange"
+            data-voice-readonly=""
+            onClick={onAutoArrange}
+            type="button"
+          >
+            <Icon icon={LayoutGridIcon} size={14} />
+            <span className="hidden lg:inline">{t(m.autoArrange)}</span>
+          </button>
+
+          {!readOnly ? (
+            <button
+              className={PILL_IDLE}
+              data-testid="ops-canvas-new-group"
+              data-voice-risk="confirm"
+              onClick={onCreateGroup}
+              type="button"
+            >
+              <Icon icon={FolderAddIcon} size={14} />
+              <span className="hidden lg:inline">{t(m.newGroup)}</span>
+            </button>
+          ) : null}
+
+          {!readOnly ? (
+            <button
+              className={PILL_IDLE}
+              data-testid="ops-canvas-export"
+              data-voice-readonly=""
+              disabled={isExporting}
+              onClick={onExportCanvas}
+              type="button"
+            >
+              <Icon icon={Download04Icon} size={14} />
+              <span className="hidden xl:inline">
+                {isExporting ? t(m.exportingCanvas) : t(m.exportCanvas)}
+              </span>
+            </button>
+          ) : null}
+
+          <button
+            aria-label={t(m.refreshCanvas)}
+            className={PILL_IDLE}
+            data-testid="ops-canvas-refresh"
+            data-voice-readonly=""
+            disabled={isRefreshing}
+            onClick={onRefresh}
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex items-center justify-between gap-2 px-3 sm:px-4">
+        <div className="pointer-events-auto hidden rounded-full border border-border bg-app-surface/75 px-3 py-1.5 text-2xs text-app-muted shadow-sm backdrop-blur-md lg:block">
+          {t(m.keyboardHint)}
+        </div>
+
+        <div
+          className={cn(GLASS_BAR, "ml-auto")}
+          data-testid="ops-canvas-zoom-controls"
+        >
+          <button
+            aria-label={t(m.zoomOut)}
+            className={PILL_IDLE}
+            data-testid="ops-canvas-zoom-out"
+            data-voice-readonly=""
+            onClick={onZoomOut}
+            type="button"
+          >
+            <Icon icon={MinusSignIcon} size={14} />
+          </button>
+          <button
+            aria-label={t(m.centerView)}
+            className={cn(PILL_IDLE, "w-14 font-mono tabular-nums")}
+            data-testid="ops-canvas-zoom-readout"
+            data-voice-readonly=""
+            onClick={onCenterZoom}
+            type="button"
+          >
+            {zoomPct}%
+          </button>
+          <button
+            aria-label={t(m.zoomIn)}
+            className={PILL_IDLE}
+            data-testid="ops-canvas-zoom-in"
+            data-voice-readonly=""
+            onClick={onZoomIn}
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={14} />
+          </button>
+          <button
+            aria-label={t(m.fitAll)}
+            className={PILL_IDLE}
+            data-testid="ops-canvas-fit-all"
+            data-voice-readonly=""
+            onClick={onFitAll}
+            type="button"
+          >
+            <Icon icon={CrosshairIcon} size={14} />
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}

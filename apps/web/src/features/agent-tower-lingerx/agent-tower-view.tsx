@@ -8,6 +8,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
+import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
@@ -313,6 +314,9 @@ function Headquarters({
           <span className={choice(true)}>3D</span>
           <Link className={pill} to={location.pathname}>
             2D
+          </Link>
+          <Link className={pill} to="#canvas">
+            {t(cm.canvasViewTab)}
           </Link>
           <div className="hidden items-center border-l border-border pl-1 md:flex">
             {(["auto", "loft", "tower"] as const).map((k) => (

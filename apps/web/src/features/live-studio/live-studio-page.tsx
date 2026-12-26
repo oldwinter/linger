@@ -11,6 +11,7 @@ import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
 
 import "@/app/live-studio.css";
@@ -37,11 +38,23 @@ import { useStudioWhip } from "./studio-whip-nudge";
 const Tower = lazy(
   () => import("@/features/agent-tower-lingerx/agent-tower-view"),
 );
+const OpsCanvas = lazy(
+  () => import("@/features/agent-ops-canvas-lingerx/ops-canvas-view"),
+);
 
 export function LiveStudioPage() {
   const location = useLocation();
   const { resolved } = useTheme();
   const t = useT();
+  if (location.hash === "#canvas") {
+    return (
+      <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-app-canvas text-app-ink">
+        <Suspense fallback={<Link to={location.pathname}>2D</Link>}>
+          <OpsCanvas StudioApprovalDrawer={StudioApprovalDrawer} />
+        </Suspense>
+      </main>
+    );
+  }
   if (location.hash === "#tower") {
     return (
       <main
@@ -155,7 +168,14 @@ function StudioCards() {
           </div>
 
           <Link
+            aria-label={t(cm.canvasEntryAria)}
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
+            to="#canvas"
+          >
+            {t(cm.canvasViewTab)}
+          </Link>
+          <Link
+            className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             aria-label={"3D · " + t(m.pageTitle)}
             to="#tower"
           >
