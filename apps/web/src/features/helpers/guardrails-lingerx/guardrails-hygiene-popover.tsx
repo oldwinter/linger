@@ -4,6 +4,7 @@ import {
   Clock01Icon,
   Delete02Icon,
   PlusSignIcon,
+  Shield01Icon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,6 +23,7 @@ import { Link, useInRouterContext } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { listHelperKnowledgeSources } from "@/features/local-vaults/api";
 import {
   myRulesQueryKey,
@@ -53,6 +55,15 @@ import {
   truncateDisplayCodePoints,
   type ActivePermanentRuleItem,
 } from "./guardrails-model";
+import {
+  currentSandboxPlacement,
+  extractSandboxPassportFromComputers,
+  formatSandboxBackendName,
+  formatSandboxDegradedReason,
+  formatSandboxDeniedCategory,
+  formatSandboxNetworkMode,
+  formatSandboxScopeLabel,
+} from "./sandbox-passport-model";
 
 const POPOVER_FALLBACK_WIDTH = 352;
 const VIEWPORT_MARGIN = 12;
@@ -174,6 +185,27 @@ export default function GuardrailsHygienePopover({
     retry: false,
     staleTime: 15_000,
   });
+
+  const placement = currentSandboxPlacement(tenantId, agent);
+  const localComputersQuery = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled:
+      Boolean(tenantId) &&
+      Boolean(placement) &&
+      typeof client.listTenantLocalComputers === "function",
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  const sandboxPassport = useMemo(
+    () =>
+      extractSandboxPassportFromComputers(
+        localComputersQuery.data?.items,
+        placement,
+      ),
+    [placement, localComputersQuery.data?.items],
+  );
+  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
 
   const resolvedKnowledgeSources =
     knowledgeSources !== undefined
@@ -484,10 +516,15 @@ export default function GuardrailsHygienePopover({
               "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md",
               summary.neverRedlines.length > 0
                 ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
-                : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+                : sandboxDegraded
+                  ? "bg-muted text-app-muted"
+                  : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
             )}
           >
-            <Icon icon={ShieldCheckIcon} size={13} />
+            <Icon
+              icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
+              size={13}
+            />
           </span>
           <div className="min-w-0">
             <p className="truncate text-xs font-semibold text-foreground">
@@ -797,6 +834,132 @@ export default function GuardrailsHygienePopover({
             </span>
           </div>
         </section>
+
+        {/* Section 4: Read-only OS Kernel Sandbox Passport */}
+        {sandboxPassport ? (
+          <section
+            aria-label={t(m.sectionSandboxTitle)}
+            className="space-y-2 rounded-lg border border-border/75 bg-muted/25 px-2.5 py-2"
+            data-passport-backend={sandboxPassport.backend}
+            data-passport-enforced={String(sandboxPassport.enforced)}
+            data-testid="guardrails-sandbox-passport"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-[11px] font-semibold text-foreground">
+                {t(m.sectionSandboxTitle)}
+              </span>
+              <span
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                  sandboxPassport.enforced
+                    ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
+                    : "bg-muted text-app-muted",
+                )}
+                data-passport-enforced={String(sandboxPassport.enforced)}
+                data-testid="guardrails-sandbox-passport-status"
+              >
+                <Icon
+                  className="shrink-0"
+                  icon={
+                    sandboxPassport.enforced ? ShieldCheckIcon : Shield01Icon
+                  }
+                  size={11}
+                />
+                <span>
+                  {sandboxPassport.enforced
+                    ? t(m.sandboxEnforcedStatus, {
+                        backend: formatSandboxBackendName(
+                          sandboxPassport.backend,
+                          t,
+                        ),
+                      })
+                    : sandboxPassport.degradedReason ===
+                        "enforcement_unverified"
+                      ? t(m.sandboxUnverifiedStatus)
+                      : t(m.sandboxDegradedStatus)}
+                </span>
+              </span>
+            </div>
+
+            {!sandboxPassport.enforced && sandboxPassport.degradedReason ? (
+              <p
+                className="text-[11px] leading-4 text-app-muted [overflow-wrap:anywhere]"
+                data-testid="guardrails-sandbox-degraded-reason"
+              >
+                {formatSandboxDegradedReason(sandboxPassport.degradedReason, t)}
+              </p>
+            ) : null}
+
+            {sandboxPassport.enforced ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                    {formatSandboxNetworkMode(sandboxPassport.networkMode, t)}
+                  </span>
+                  {sandboxPassport.readOnlySweep ? (
+                    <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxReadOnlySweepBadge)}
+                    </span>
+                  ) : null}
+                </div>
+
+                {sandboxPassport.writableScopeLabels.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxWritableLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.writableScopeLabels.map((scope) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-foreground [overflow-wrap:anywhere]"
+                          key={scope}
+                        >
+                          {formatSandboxScopeLabel(scope, t)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {sandboxPassport.deniedCategories.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxDeniedLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.deniedCategories.map((category) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-app-muted [overflow-wrap:anywhere]"
+                          key={category}
+                        >
+                          {formatSandboxDeniedCategory(category, t)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {sandboxPassport.gitGatewayRepos.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxGitReposLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.gitGatewayRepos.map((repo) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground [overflow-wrap:anywhere]"
+                          key={repo}
+                        >
+                          {repo}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+          </section>
+        ) : null}
       </div>
 
       {/* Footer Navigation Links */}

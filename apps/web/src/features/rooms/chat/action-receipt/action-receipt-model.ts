@@ -566,6 +566,15 @@ export function deriveRoomActionReceipts(
       readItems,
       roomId,
       runId: runStatus.run_id,
+      ...(targetMessage.author.id === runStatus.agent.id &&
+      targetMessage.author.tenant_id === targetMessage.tenant_id
+        ? {
+            runtimeActor: {
+              id: runStatus.agent.id,
+              tenantId: targetMessage.tenant_id,
+            },
+          }
+        : {}),
       totalSteps,
       untouched,
       writeItems,

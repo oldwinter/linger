@@ -15004,6 +15004,39 @@ export interface components {
         | "verify_permission_isolation"
         | "refresh_runtime_diagnostics";
     };
+    /** @enum {string} */
+    LocalSandboxPassportBackend:
+      | "none"
+      | "seatbelt"
+      | "landlock"
+      | "bubblewrap"
+      | "windows-dacl-job";
+    /** @enum {string} */
+    LocalSandboxPassportNetworkMode:
+      | "outbound_allowed"
+      | "loopback_only"
+      | "airgap_blocked";
+    LocalSandboxPassportSymbol: string;
+    /** @enum {string} */
+    LocalSandboxPassportDegradedReason:
+      | "enforcement_unverified"
+      | "sandbox_unavailable"
+      | "nested_sandbox"
+      | "helper_missing"
+      | "unsupported_kernel"
+      | "unsupported_os";
+    LocalSandboxPassport: {
+      backend: components["schemas"]["LocalSandboxPassportBackend"];
+      /** @description Backend availability alone does not establish enforcement. */
+      enforced: boolean;
+      read_only_sweep: boolean;
+      network_mode: components["schemas"]["LocalSandboxPassportNetworkMode"];
+      writable_scope_labels: components["schemas"]["LocalSandboxPassportSymbol"][];
+      denied_categories: components["schemas"]["LocalSandboxPassportSymbol"][];
+      /** @description Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease. */
+      git_gateway_repos: string[];
+      degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
+    };
     LocalRuntimeHealth: {
       overall_state: components["schemas"]["LocalRuntimeHealthState"];
       /** @enum {string} */
@@ -15019,6 +15052,7 @@ export interface components {
       execution: components["schemas"]["LocalRuntimeHealthObservation"];
       files: components["schemas"]["LocalRuntimeHealthObservation"];
       permissions: components["schemas"]["LocalRuntimeHealthObservation"];
+      sandbox_passport?: components["schemas"]["LocalSandboxPassport"];
     };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
