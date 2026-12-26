@@ -105,6 +105,10 @@ func (op *operation) ensureBrowserEnvForCallLocked(ctx context.Context, requeste
 			return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
 		}
 		env, resolveErr := op.manager.ResolveBrowserEnvironment(prevEnvID)
+		// A remembered ID must never resolve through another environment's display name.
+		if resolveErr == nil && env.ID != prevEnvID {
+			resolveErr = codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
+		}
 		if resolveErr != nil {
 			// Clear stale sticky environment state and drop any orphaned
 			// handle, then hard-fail without falling back to default.

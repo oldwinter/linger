@@ -502,6 +502,36 @@ func TestBrowserEnvironmentsPreferStableIDToDisplayName(t *testing.T) {
 	}
 }
 
+func TestBrowserEnvironmentsMissingStickyIDIgnoresDisplayNames(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	env, _, err := m.CreateBrowserEnvironment("First", "blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The remembered ID is gone, but a surviving environment has that label.
+	const label = "TEAM-SPACE"
+	if _, _, err := m.UpdateBrowserEnvironment(env.ID, label, "blue"); err != nil {
+		t.Fatal(err)
+	}
+	op := &operation{manager: m}
+	op.setBrowserEnvID("team-space")
+	op.setUserChrome(&browserConnection{Profile: "Default"})
+	err = op.ensureBrowserEnvForCallLocked(t.Context(), "")
+	if err == nil || !strings.Contains(err.Error(), "BROWSER_ENV_NOT_FOUND") || op.hasExplicitBrowserEnvID() {
+		t.Fatalf("missing ID selected %q, err=%v", op.getBrowserEnvID(), err)
+	}
+	if op.getUserChrome() != nil {
+		t.Fatal("stale connection survived a missing environment")
+	}
+	if err := op.ensureBrowserEnvForCallLocked(t.Context(), label); err != nil || op.getBrowserEnvID() != env.ID {
+		t.Fatalf("explicit label selected %q, err=%v", op.getBrowserEnvID(), err)
+	}
+	op.setUserChrome(&browserConnection{Profile: "Default"})
+	if err := op.ensureBrowserEnvForCallLocked(t.Context(), ""); err != nil || op.getBrowserEnvID() != env.ID || op.getUserChrome() != nil {
+		t.Fatalf("sticky selection should keep %q and clear the stale connection, err=%v", env.ID, err)
+	}
+}
+
 func TestBrowserEnvironmentsCancelledSwitchKeepsRunningCall(t *testing.T) {
 	m := newTestBrowserEnvManager(t)
 	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
