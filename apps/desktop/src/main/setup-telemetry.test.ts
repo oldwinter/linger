@@ -628,10 +628,34 @@ describe("SetupTelemetryController", () => {
     expect(await stableUpgrade.getState()).toEqual({ eligible: true });
   });
 
-  it("refuses to prompt or send when baselineVersion is malformed non-SemVer", async () => {
+  it.each(["v0.2.6", "0.2", "0.2.6.1"])(
+    "replaces malformed baseline %s without prompting or sending",
+    async (baseline) => {
+      const file = path.join(tempDirectory(), "config.json");
+      const config = new ConfigStore(file);
+      config.update({ setupTelemetryBaselineVersion: baseline });
+      const mockFetch = vi.fn<typeof fetch>();
+      const controller = new SetupTelemetryController({
+        config,
+        currentVersion: async () => "0.2.7",
+        hostedUrl: HOSTED,
+        fetch: mockFetch,
+      });
+
+      expect(await controller.getState()).toEqual({ eligible: false });
+      expect(new ConfigStore(file).get().setupTelemetryBaselineVersion).toBe(
+        "0.2.7",
+      );
+      await controller.respond("share");
+      await controller.waitForPendingSend();
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not share against a malformed baseline before a state query", async () => {
     const file = path.join(tempDirectory(), "config.json");
     const config = new ConfigStore(file);
-    config.update({ setupTelemetryBaselineVersion: "v0.2.6" });
+    config.update({ setupTelemetryBaselineVersion: "0.2" });
     const mockFetch = vi.fn<typeof fetch>();
     const controller = new SetupTelemetryController({
       config,
@@ -640,10 +664,22 @@ describe("SetupTelemetryController", () => {
       fetch: mockFetch,
     });
 
-    expect(await controller.getState()).toEqual({ eligible: false });
     await controller.respond("share");
     await controller.waitForPendingSend();
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("waits for a valid app version before recording a baseline", async () => {
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+    const controller = new SetupTelemetryController({
+      config,
+      currentVersion: async () => "0.2.7.1",
+      hostedUrl: HOSTED,
+    });
+
+    await controller.recordBaselineIfMissing();
+    expect(await controller.getState()).toEqual({ eligible: false });
+    expect(config.get().setupTelemetryBaselineVersion).toBeUndefined();
   });
 
   it("refuses to send when called before any version update", async () => {

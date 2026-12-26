@@ -584,7 +584,17 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				"id":      req.ID,
 				"result":  result,
 			})
-			if mode == "available_commands" {
+			if mode == "commands_after_usage" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update":    map[string]any{"sessionUpdate": "usage_update", "size": 1048576},
+					},
+				})
+				time.Sleep(10 * time.Millisecond)
+			}
+			if mode == "available_commands" || mode == "commands_after_usage" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",

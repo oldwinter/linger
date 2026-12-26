@@ -329,6 +329,48 @@ describe("Room shell Account menu", () => {
     );
   });
 
+  it("leaves the tower shortcut to Labs, Action Center, dialogs and editors when appropriate", async () => {
+    const { router, identity } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+    const shortcut = () =>
+      fireEvent.keyDown(window, { key: "O", metaKey: true, shiftKey: true });
+    const key = "linger.labs.v1:" + identity.account.id;
+    const previous = localStorage.getItem(key);
+    const layer = document.createElement("div");
+    document.body.append(layer);
+    try {
+      localStorage.removeItem(key);
+      expect(shortcut()).toBe(true);
+      localStorage.setItem(
+        key,
+        JSON.stringify({ enabled: { "live-studio": true } }),
+      );
+      layer.dataset.activityPopoverOpen = "true";
+      expect(shortcut()).toBe(true);
+      delete layer.dataset.activityPopoverOpen;
+      layer.setAttribute("role", "dialog");
+      layer.setAttribute("aria-modal", "true");
+      expect(shortcut()).toBe(true);
+      layer.removeAttribute("role");
+      layer.setAttribute("contenteditable", "");
+      layer.tabIndex = 0;
+      layer.focus();
+      expect(shortcut()).toBe(true);
+      layer.blur();
+      expect(router.state.location.pathname).toContain("room-all/chat");
+      expect(shortcut()).toBe(false);
+      await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
+      expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
+      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+    } finally {
+      layer.remove();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it("lets Settings › Shortcuts rehearse Cmd+K and Cmd+J without opening search or jumping", async () => {
     const { router } = await renderAccountShell({
       initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
