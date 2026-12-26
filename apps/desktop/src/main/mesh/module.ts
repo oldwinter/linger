@@ -16,6 +16,7 @@ import {
   discoverAddresses,
   isLoopbackHost,
   isMeshReachableHost,
+  mergeManualVirtualNetHosts,
   normalizeCustomHost,
   type DiscoveredAddresses,
 } from "../companion/network.js";
@@ -110,6 +111,7 @@ export interface TailscaleMeshModuleOptions {
   >;
   readonly bindHost?: string;
   readonly allowLoopbackPeers?: boolean;
+  readonly allowVpnPeers?: boolean;
   /** Test-only escape hatch allowing loopback hub.join targets in integration tests. */
   readonly allowLoopbackJoin?: boolean;
   readonly inviteTtlMs?: number;
@@ -149,12 +151,14 @@ export class TailscaleMeshModule implements Module {
     | {
         readonly port: number;
         readonly allowLan: boolean;
+        readonly allowVpn: boolean;
         readonly customHost?: string;
       }
     | undefined;
   #localEndpoints: ResolvedLocalEndpoints | undefined;
   #hasLocalInstance = false;
   #lanAddresses: readonly string[];
+  #vpnAddresses: readonly string[];
   #tailscale: TailscaleStatusView;
   #hubError: string | undefined;
   #inviteTimer: NodeJS.Timeout | undefined;
@@ -171,6 +175,7 @@ export class TailscaleMeshModule implements Module {
     this.#fetcher = options.fetcher ?? fetch;
     const discovered = (options.discoverAddresses ?? discoverAddresses)();
     this.#lanAddresses = discovered.lan;
+    this.#vpnAddresses = discovered.vpn ?? [];
     const initialAddresses = discovered.tailscale;
     this.#tailscale = {
       cliAvailable: false,
@@ -259,6 +264,7 @@ export class TailscaleMeshModule implements Module {
     const hubEndpoints = buildHubReachableEndpoints({
       port: portForUrls,
       tailscale: this.#tailscale,
+      vpnAddresses: this.#vpnAddresses,
       lanAddresses: this.#lanAddresses,
       allowLan: config.allowLan,
       ...(config.customHost ? { customHost: config.customHost } : {}),
@@ -275,6 +281,9 @@ export class TailscaleMeshModule implements Module {
       hubUrls,
       hubEndpoints,
       lanAddresses: this.#lanAddresses,
+      ...(this.#vpnAddresses.length > 0
+        ? { vpnAddresses: this.#vpnAddresses }
+        : {}),
       ...(serverUrl ? { currentServerUrl: serverUrl } : {}),
       hostName: this.#hostName(),
       hasLocalInstance: this.#hasLocalInstance,
@@ -531,6 +540,9 @@ export class TailscaleMeshModule implements Module {
     for (const addr of this.#lanAddresses) {
       addOwnHost(addr);
     }
+    for (const addr of this.#vpnAddresses) {
+      addOwnHost(addr);
+    }
     addOwnHost(this.#config().customHost);
     for (const ownUrl of currentState.hubUrls) {
       try {
@@ -544,15 +556,32 @@ export class TailscaleMeshModule implements Module {
 
   async #refreshTailscale(): Promise<void> {
     const discover = this.#options.discoverAddresses ?? discoverAddresses;
-    const discovered = discover();
-    this.#lanAddresses = discovered.lan;
+    const rawDiscovered = discover();
+    const manualHosts =
+      this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+    const merged = mergeManualVirtualNetHosts(
+      {
+        lan: rawDiscovered.lan,
+        tailscale: rawDiscovered.tailscale,
+        vpn: rawDiscovered.vpn ?? [],
+      },
+      manualHosts,
+    );
+    const discovered: DiscoveredAddresses = {
+      ...rawDiscovered,
+      lan: merged.lan,
+      tailscale: merged.tailscale,
+      vpn: merged.vpn,
+    };
+    this.#lanAddresses = merged.lan;
+    this.#vpnAddresses = merged.vpn;
     const probe = this.#options.probeTailscale ?? probeTailscaleStatus;
     try {
       this.#tailscale = await probe({
         discover: () => discovered,
       });
     } catch {
-      const addresses = discovered.tailscale;
+      const addresses = merged.tailscale;
       this.#tailscale = {
         cliAvailable: false,
         running: addresses.length > 0,
@@ -623,6 +652,24 @@ export class TailscaleMeshModule implements Module {
     return this.#gateway !== undefined;
   }
 
+  async refreshManualVirtualNetHosts(): Promise<TailscaleMeshState> {
+    if (this.#stopping) return this.state();
+    await this.#enqueueReconcile(async () => {
+      await this.#refreshTailscale();
+      this.#gateway?.invalidateAddressCache();
+      await this.#reconcileGateway();
+      this.#notifyState();
+    });
+    return this.state();
+  }
+
+  #effectiveAllowVpnPeers(): boolean {
+    if (this.#options.allowVpnPeers !== undefined) {
+      return this.#options.allowVpnPeers;
+    }
+    return this.#vpnAddresses.length > 0;
+  }
+
   async #reconcileGateway(): Promise<void> {
     if (this.#stopping) return;
     const config = this.#config();
@@ -643,10 +690,12 @@ export class TailscaleMeshModule implements Module {
       return;
     }
 
+    const allowVpn = this.#effectiveAllowVpnPeers();
     if (
       this.#gateway &&
       this.#gateway.port() === config.port &&
       this.#gatewayConfig?.allowLan === config.allowLan &&
+      this.#gatewayConfig?.allowVpn === allowVpn &&
       this.#gatewayConfig?.customHost === config.customHost
     ) {
       return;
@@ -670,6 +719,8 @@ export class TailscaleMeshModule implements Module {
         ? { getAddresses: this.#options.discoverAddresses }
         : {}),
       getTailscaleDnsName: () => this.#tailscale.dnsName,
+      getManualVirtualNetHosts: () =>
+        this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [],
       invites: this.#invites,
       mintSession: () => this.#mintHubSession(),
       onConnectionsChanged: () => {
@@ -679,6 +730,7 @@ export class TailscaleMeshModule implements Module {
         ? { allowLoopbackPeers: this.#options.allowLoopbackPeers }
         : {}),
       allowLanPeers: config.allowLan,
+      allowVpnPeers: allowVpn,
       ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
     };
 
@@ -696,6 +748,7 @@ export class TailscaleMeshModule implements Module {
       this.#gatewayConfig = {
         port: config.port,
         allowLan: config.allowLan,
+        allowVpn,
         ...(config.customHost ? { customHost: config.customHost } : {}),
       };
       this.#hubError = undefined;

@@ -59,7 +59,34 @@ done
 if grep -E '^[[:space:]]*exit([[:space:]]|$)' "$INSTALL_PS1" >/dev/null 2>&1; then
   fail "install.ps1 must use throw instead of top-level exit"
 fi
-pass "install.ps1 structural & safety checks"
+python3 - "$INSTALL_PS1" "$INSTALL_SH" <<'PY' || fail "zero-disk dry-run static ordering check failed"
+import re, sys
+
+ps1_lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+dry_start = next((i for i, l in enumerate(ps1_lines) if "if ($isDryRun)" in l), -1)
+assert dry_start != -1, "install.ps1 missing if ($isDryRun)"
+dry_ret = next((i for i in range(dry_start + 1, len(ps1_lines)) if re.match(r"^\s*return\s*$", ps1_lines[i])), -1)
+assert dry_ret != -1, "install.ps1 missing return inside if ($isDryRun)"
+
+for idx, line in enumerate(ps1_lines[:dry_ret], start=1):
+    assert "New-Item -ItemType Directory" not in line, f"install.ps1 line {idx}: New-Item -ItemType Directory appears before dry-run return"
+    assert not re.search(r"(^|\s)-o(\s|$)", line), f"install.ps1 line {idx}: curl -o appears before dry-run return"
+
+ps1_text = "\n".join(ps1_lines)
+assert not re.search(r"-o\s+\$metadataFile|-o\s+.*latest\.json", ps1_text, re.IGNORECASE), "install.ps1 must not write latest.json to disk via curl -o"
+assert any("New-Item -ItemType Directory" in l for l in ps1_lines[dry_ret + 1:]), "install.ps1 missing New-Item -ItemType Directory after dry-run return"
+assert "if ($workDir -and (Test-Path -LiteralPath $workDir))" in ps1_text, "install.ps1 finally block must guard $workDir"
+
+sh_lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
+sh_dry_start = next((i for i, l in enumerate(sh_lines) if 'if [ "$IS_DRY_RUN" -eq 1 ]; then' in l), -1)
+assert sh_dry_start != -1, "install.sh missing dry-run branch"
+sh_dry_exit = next((i for i in range(sh_dry_start + 1, len(sh_lines)) if re.match(r"^\s*exit 0\s*$", sh_lines[i])), -1)
+assert sh_dry_exit != -1, "install.sh missing exit 0 inside dry-run branch"
+for idx, line in enumerate(sh_lines[:sh_dry_exit], start=1):
+    assert "mktemp -d" not in line, f"install.sh line {idx}: mktemp -d appears before dry-run exit 0"
+assert any("mktemp -d" in l for l in sh_lines[sh_dry_exit + 1:]), "install.sh missing mktemp -d after dry-run exit 0"
+PY
+pass "install.ps1 & install.sh structural, safety & zero-disk dry-run ordering checks"
 
 # 3. Build isolated mock release archives and launch ephemeral local HTTP server
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingerx-install-test.XXXXXX")"
@@ -236,19 +263,46 @@ TEST_HOME="${WORK_DIR}/home"
 mkdir -p "${TEST_HOME}/.lingerx"
 printf 'keep-this-user-data-untouched\n' >"${TEST_HOME}/.lingerx/user-memory.md"
 
-# 4. Dry-run test: prints full plan, writes nothing to target dir (multi-line & minified flat JSON)
+# 4. Dry-run test: prints full plan, writes ZERO files/temp dirs (multi-line & minified flat JSON)
 DRY_TARGET="${WORK_DIR}/dry-target"
-DRY_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
+DRY_TMPDIR="${WORK_DIR}/dry-tmpdir"
+SHIM_NO_MKTEMP="${WORK_DIR}/shim-no-mktemp"
+mkdir -p "$DRY_TMPDIR" "$SHIM_NO_MKTEMP"
+cat >"${SHIM_NO_MKTEMP}/mktemp" <<'EOF'
+#!/bin/sh
+printf 'mktemp must not be invoked during dry-run\n' >&2
+exit 99
+EOF
+chmod +x "${SHIM_NO_MKTEMP}/mktemp"
+chmod 555 "$DRY_TMPDIR"
+
+DRY_OUT="$(PATH="${SHIM_NO_MKTEMP}:${PATH}" TMPDIR="$DRY_TMPDIR" HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
 printf '%s\n' "$DRY_OUT" | grep -q 'dry run' || fail "Dry run did not announce dry run mode"
 printf '%s\n' "$DRY_OUT" | grep -q 'v0.13.0' || fail "Dry run missing version"
 printf '%s\n' "$DRY_OUT" | grep -q 'SHA-256:' || fail "Dry run missing SHA-256"
 [ ! -e "$DRY_TARGET" ] || fail "Dry run must not create install target"
+[ -z "$(ls -A "$DRY_TMPDIR")" ] || fail "Dry run must not create any files or directories in TMPDIR"
 
-MIN_OUT="$(HOME="$TEST_HOME" LINGERX_RELEASES_URL="${BASE_URL}/minified" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
+# Also verify default install-dir detection (without LINGERX_INSTALL_DIR) writes nothing during dry-run.
+DRY_DEFAULT_OUT="$(PATH="${SHIM_NO_MKTEMP}:${PATH}" TMPDIR="$DRY_TMPDIR" HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
+printf '%s\n' "$DRY_DEFAULT_OUT" | grep -q 'v0.13.0' || fail "Default-dir dry run missing version"
+[ -z "$(ls -A "$DRY_TMPDIR")" ] || fail "Default-dir dry run must not create any files or directories in TMPDIR"
+
+MIN_OUT="$(PATH="${SHIM_NO_MKTEMP}:${PATH}" TMPDIR="$DRY_TMPDIR" HOME="$TEST_HOME" LINGERX_RELEASES_URL="${BASE_URL}/minified" LINGERX_INSTALL_DIR="$DRY_TARGET" LINGERX_DRY_RUN=1 LINGERX_SKIP_INTEGRATION=1 sh "$INSTALL_SH")"
 printf '%s\n' "$MIN_OUT" | grep -q 'v0.13.0' || fail "Minified flat latest.json dry run missing version"
 printf '%s\n' "$MIN_OUT" | grep -q 'SHA-256:' || fail "Minified flat latest.json dry run missing SHA-256"
 [ ! -e "$DRY_TARGET" ] || fail "Minified dry run must not create install target"
-pass "dry-run parses both multi-line and single-line flat latest.json and writes nothing"
+[ -z "$(ls -A "$DRY_TMPDIR")" ] || fail "Minified dry run must not create any files or directories in TMPDIR"
+chmod 755 "$DRY_TMPDIR"
+pass "dry-run parses both multi-line and single-line flat latest.json with zero TMPDIR or disk writes"
+
+# Static mirrors may ignore the version query and return their latest release.
+HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_VERSION=0.13.0 LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >/dev/null || fail "Matching release pin rejected"
+if HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_VERSION=v0.12.0 LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >"$WORK_DIR/pin.log" 2>&1; then
+  fail "Unexpectedly accepted a different version from the mirror"
+fi
+grep -Fq 'Requested v0.12.0 but release metadata returned v0.13.0' "$WORK_DIR/pin.log" || fail "Missing pin mismatch reason"
+pass "release metadata must match the requested version"
 
 # 5. Tampered SHA-256 fail-closed rejection
 BAD_TARGET="${WORK_DIR}/bad-hash-target"

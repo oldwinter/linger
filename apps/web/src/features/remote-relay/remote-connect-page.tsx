@@ -70,6 +70,7 @@ import {
   type WorkspaceState,
 } from "./remote-connect-helpers";
 import { remoteRelayMessages as m } from "./remote-relay.messages";
+import { virtualLanDirectLingerxMessages as vl } from "./virtual-lan-direct-lingerx.messages";
 
 interface RemoteConnectPageProps {
   webSocketFactory?: WebSocketFactory;
@@ -859,6 +860,16 @@ export function RemoteConnectPage({
                           })}
                         </span>
                       ) : null}
+                      {previewParsed.vpn.length > 0 ? (
+                        <span
+                          className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-app-muted"
+                          data-testid="preview-vpn-endpoints"
+                        >
+                          {t(vl.previewVpn, {
+                            count: previewParsed.vpn.length,
+                          })}
+                        </span>
+                      ) : null}
                     </div>
                     {previewExpired ? (
                       <p className="mt-2 text-app-warning">
@@ -868,7 +879,7 @@ export function RemoteConnectPage({
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-4">
                   <div>
                     <label
                       className="mb-1.5 block text-xs font-medium text-app-ink"
@@ -889,19 +900,26 @@ export function RemoteConnectPage({
                   </div>
 
                   <div>
-                    <span className="mb-1.5 block text-xs font-medium text-app-ink">
+                    <span
+                      className="mb-1.5 block text-xs font-medium text-app-ink"
+                      id="remote-route-preference-label"
+                    >
                       {t(m.routePreferenceLabel)}
                     </span>
                     <div
-                      aria-label={t(m.routePreferenceLabel)}
-                      className="grid grid-cols-3 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
+                      aria-describedby="remote-route-preference-hint"
+                      aria-labelledby="remote-route-preference-label"
+                      className="flex flex-wrap gap-1.5 rounded-lg border border-app-border bg-app-surface-soft p-1.5"
+                      data-testid="route-preference-group"
                       role="radiogroup"
                     >
                       {(() => {
                         const routeOptions = [
-                          ["auto", t(m.routeAuto)],
-                          ["relay", t(m.routeRelayOnly)],
-                          ["lan", t(m.routeLanOnly)],
+                          ["auto", t(vl.routePrefAuto)],
+                          ["virtual_lan_only", t(vl.routePrefVirtualLanOnly)],
+                          ["skip_virtual_lan", t(vl.routePrefSkipVirtualLan)],
+                          ["lan", t(vl.routePrefLanOnly)],
+                          ["relay", t(vl.routePrefRelayOnly)],
                         ] as const;
                         const routeDisabled = phase === "connecting";
                         const selectedRouteIndex = routeOptions.findIndex(
@@ -919,9 +937,10 @@ export function RemoteConnectPage({
                               aria-checked={checked}
                               className={
                                 checked
-                                  ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                  : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  ? "rounded-md border border-app-border bg-app-surface px-2.5 py-1.5 text-xs font-medium text-app-ink shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  : "rounded-md border border-transparent px-2.5 py-1.5 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               }
+                              data-testid={`route-pref-${value}`}
                               disabled={routeDisabled}
                               key={value}
                               onClick={() => setRoutePreference(value)}
@@ -947,6 +966,20 @@ export function RemoteConnectPage({
                         });
                       })()}
                     </div>
+                    <p
+                      className="mt-1.5 text-xs leading-relaxed text-app-muted"
+                      id="remote-route-preference-hint"
+                    >
+                      {routePreference === "auto"
+                        ? t(vl.routePrefAutoHint)
+                        : routePreference === "virtual_lan_only"
+                          ? t(vl.routePrefVirtualLanOnlyHint)
+                          : routePreference === "skip_virtual_lan"
+                            ? t(vl.routePrefSkipVirtualLanHint)
+                            : routePreference === "lan"
+                              ? t(vl.routePrefLanOnlyHint)
+                              : t(vl.routePrefRelayOnlyHint)}
+                    </p>
                   </div>
                 </div>
 

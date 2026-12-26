@@ -21168,14 +21168,16 @@ type CompanionRecoveryPhraseResponse struct {
 
 // CompanionRelayStatusResponse defines model for CompanionRelayStatusResponse.
 type CompanionRelayStatusResponse struct {
-	AirGapped          bool     `json:"air_gapped"`
-	Connected          bool     `json:"connected"`
-	Enabled            bool     `json:"enabled"`
-	LanAddresses       []string `json:"lan_addresses"`
-	RelayUrl           string   `json:"relay_url"`
-	SpkiPins           []string `json:"spki_pins"`
-	StaticPublicKey    string   `json:"static_public_key"`
-	TailscaleAddresses []string `json:"tailscale_addresses"`
+	AirGapped             bool      `json:"air_gapped"`
+	Connected             bool      `json:"connected"`
+	Enabled               bool      `json:"enabled"`
+	LanAddresses          []string  `json:"lan_addresses"`
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+	RelayUrl              string    `json:"relay_url"`
+	SpkiPins              []string  `json:"spki_pins"`
+	StaticPublicKey       string    `json:"static_public_key"`
+	TailscaleAddresses    []string  `json:"tailscale_addresses"`
+	VpnAddresses          *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // CompanionRollbackResponse defines model for CompanionRollbackResponse.
@@ -26772,10 +26774,23 @@ type LibraryGalleryOriginFilter string
 
 // LibraryGalleryPage defines model for LibraryGalleryPage.
 type LibraryGalleryPage struct {
-	Items      []LibraryGalleryItem        `json:"items"`
-	Page       PageMeta                    `json:"page"`
-	Rooms      []LibraryGalleryRoomSummary `json:"rooms"`
-	TotalCount int                         `json:"total_count"`
+	HiddenCount *int                        `json:"hidden_count,omitempty"`
+	Items       []LibraryGalleryItem        `json:"items"`
+	Page        PageMeta                    `json:"page"`
+	Rooms       []LibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                         `json:"total_count"`
+}
+
+// LibraryGalleryRestoreAllResult defines model for LibraryGalleryRestoreAllResult.
+type LibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// LibraryGalleryRestoreResult defines model for LibraryGalleryRestoreResult.
+type LibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
 }
 
 // LibraryGalleryRoomSummary defines model for LibraryGalleryRoomSummary.
@@ -31198,8 +31213,14 @@ type MobileRelayNodeList struct {
 	// LinksOff TEAMHUB_MOBILE_RELAY_URL is set to off/empty on this computer, or it runs on the public development seed, so it keeps no Relay link whatever the list says.
 	LinksOff bool `json:"links_off"`
 
+	// ManualVirtualNetHosts Host-configured manual virtual LAN IPv4 addresses or hostnames merged ahead of auto-discovered virtual LAN candidates.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+
 	// TailscaleAddresses Shared overlay IPv4 addresses (RFC 6598, 100.64.0.0/10, such as Tailscale) where this computer accepts direct phone connections now.
 	TailscaleAddresses *[]string `json:"tailscale_addresses,omitempty"`
+
+	// VpnAddresses Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird, Nebula, plus host-configured manual virtual LAN addresses) where this computer accepts direct Noise_XK phone connections now.
+	VpnAddresses *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // ModelSourceAffectedAgent One Agent deferred or skipped by a model-source switch.
@@ -32513,6 +32534,9 @@ type PhonePairingCode struct {
 
 	// Relays Every Relay node this computer keeps a link to now, in list order.
 	Relays *[]MobileRelayEndpoint `json:"relays,omitempty"`
+
+	// VpnUrls ws origins the computer answers on over discovered or configured virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula).
+	VpnUrls *[]string `json:"vpn_urls,omitempty"`
 }
 
 // PhonePlatform defines model for PhonePlatform.
@@ -37448,6 +37472,14 @@ type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
+// UpdateMobileRelaysRequest defines model for UpdateMobileRelaysRequest.
+type UpdateMobileRelaysRequest struct {
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ManualVirtualNetHosts Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+}
+
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
 type UpdatePersonalGoalRequest struct {
 	Boundaries               *PersonalGoalBoundaries                  `json:"boundaries,omitempty"`
@@ -40561,11 +40593,12 @@ type GetNeedsYouInboxParams struct {
 
 // ListLibraryGalleryImagesParams defines parameters for ListLibraryGalleryImages.
 type ListLibraryGalleryImagesParams struct {
-	Cursor *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
-	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
-	Origin *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
-	RoomId *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
-	Q      *string                     `form:"q,omitempty" json:"q,omitempty"`
+	Cursor     *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Origin     *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                     `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                       `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
 }
 
 // ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
@@ -41331,7 +41364,7 @@ type PutPhonePushGrantJSONRequestBody = PhonePushGrantRequest
 type PutPhonePushPreferencesJSONRequestBody = PhonePushPreferences
 
 // UpdateMobileRelaysJSONRequestBody defines body for UpdateMobileRelays for application/json ContentType.
-type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelayNodeRequest
+type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelaysRequest
 
 // CreateMobileRelayNodeJSONRequestBody defines body for CreateMobileRelayNode for application/json ContentType.
 type CreateMobileRelayNodeJSONRequestBody = CreateMobileRelayNodeRequest

@@ -488,10 +488,12 @@ describe("UX Wave 8A — Accessibility & Keyboard Wave 2", () => {
 
       const radiogroup = screen.getByRole("radiogroup");
       const radios = within(radiogroup).getAllByRole("radio");
-      expect(radios).toHaveLength(3);
+      expect(radios).toHaveLength(5);
       expect(radios[0]).toHaveAttribute("tabindex", "0");
       expect(radios[1]).toHaveAttribute("tabindex", "-1");
       expect(radios[2]).toHaveAttribute("tabindex", "-1");
+      expect(radios[3]).toHaveAttribute("tabindex", "-1");
+      expect(radios[4]).toHaveAttribute("tabindex", "-1");
 
       radios[0]!.focus();
       fireEvent.keyDown(radios[0]!, { key: "ArrowDown" });
@@ -507,7 +509,11 @@ describe("UX Wave 8A — Accessibility & Keyboard Wave 2", () => {
       expect(document.activeElement).toBe(radios[1]);
       expect(radios[1]).toHaveAttribute("aria-checked", "true");
 
-      fireEvent.keyDown(radios[1]!, { key: "Home" });
+      fireEvent.keyDown(radios[1]!, { key: "End" });
+      expect(document.activeElement).toBe(radios[4]);
+      expect(radios[4]).toHaveAttribute("aria-checked", "true");
+
+      fireEvent.keyDown(radios[4]!, { key: "Home" });
       expect(document.activeElement).toBe(radios[0]);
       expect(radios[0]).toHaveAttribute("aria-checked", "true");
     });
