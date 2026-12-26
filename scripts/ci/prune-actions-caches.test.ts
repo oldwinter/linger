@@ -842,6 +842,28 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
   });
 
   it("unifies Mobile CI and Release Linux runners on ubuntu-24.04 with single-writer Go cache (CI-01.4)", () => {
+    const androidJobs = new Set([
+      "mobile-android-debug",
+      "mobile-android-release",
+    ]);
+    const isUbuntu24Fallback = (
+      jobName: string,
+      runsOn: string | undefined,
+    ) => {
+      if (runsOn === "ubuntu-24.04") return true;
+      const expectedVar = androidJobs.has(jobName)
+        ? "vars.CI_ANDROID_LINUX_RUNNER"
+        : "vars.CI_LINUX_RUNNER";
+      const text = String(runsOn ?? "");
+      return (
+        text.includes(expectedVar) &&
+        text.includes("'ubuntu-24.04'") &&
+        text.includes(
+          "github.event.pull_request.head.repo.full_name == github.repository",
+        )
+      );
+    };
+
     for (const [jobName, job] of Object.entries(mobileCi.jobs)) {
       if (jobName === "prune-caches") {
         continue;
@@ -850,7 +872,10 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
         expect(job["runs-on"], `mobile-ci.yml ${jobName}`).toBe("ubuntu-slim");
         continue;
       }
-      expect(job["runs-on"], `mobile-ci.yml ${jobName}`).toBe("ubuntu-24.04");
+      expect(
+        isUbuntu24Fallback(jobName, job["runs-on"]),
+        `mobile-ci.yml ${jobName} (${job["runs-on"]})`,
+      ).toBe(true);
     }
     expect(release.jobs["build-android"]?.["runs-on"]).toBe("ubuntu-24.04");
 
@@ -877,7 +902,7 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     }
 
     const linuxGoSaveJobs = Object.entries(mobileCi.jobs)
-      .filter(([, job]) => job["runs-on"] === "ubuntu-24.04")
+      .filter(([jobName, job]) => isUbuntu24Fallback(jobName, job["runs-on"]))
       .filter(([, job]) =>
         (job.steps ?? []).some(
           (step) =>

@@ -1,5 +1,11 @@
 name: CI
 
+# Self-hosted runner security note: same-repo `runs-on` guards below are
+# defense-in-depth for unmodified baseline workflows only; public repos MUST
+# also enforce `approval_policy = all_external_contributors` and manually
+# review `.github/workflows/**` before approving external fork PR runs (see
+# docs/agent-verification.md).
+#
 # The repository gate runs on every pull request and merge-queue build; each
 # app's fast check runs only when its paths change; the web check is split
 # into parallel lint, typecheck+doctor, build+budgets, and two test shards
@@ -57,7 +63,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     # Use ubuntu-latest rather than ubuntu-slim so transient slim-runner
     # abandonment cannot fail-close every downstream check.
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       web: ${{ steps.filter.outputs.web }}
@@ -99,7 +105,7 @@ jobs:
 
   repository-gate:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -203,12 +209,8 @@ jobs:
     name: web lint
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
-    env:
-      # Give @linger/web ESLint enough V8 heap headroom to avoid 4 GB default
-      # heap OOM flakes.
-      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -220,7 +222,18 @@ jobs:
           key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
           restore-keys: |
             web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
-      - run: mkdir -p .cache && make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+      - name: Lint @linger/web
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Default to 6 GiB V8 heap on hosted runners, while preserving any
+          # lower heap cap injected by a self-hosted runner's .env.
+          case " ${NODE_OPTIONS:-} " in
+            *--max[-_]old[-_]space[-_]size*) ;;
+            *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
+          esac
+          mkdir -p .cache
+          make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -231,10 +244,8 @@ jobs:
     name: web typecheck & doctor
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
-    env:
-      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
         with:
@@ -248,7 +259,15 @@ jobs:
           key: web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
           restore-keys: |
             web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-
-      - run: make check-web-typecheck-doctor BASE="$BASE"
+      - name: Typecheck and React Doctor @linger/web
+        shell: bash
+        run: |
+          set -euo pipefail
+          case " ${NODE_OPTIONS:-} " in
+            *--max[-_]old[-_]space[-_]size*) ;;
+            *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
+          esac
+          make check-web-typecheck-doctor BASE="$BASE"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -259,7 +278,7 @@ jobs:
     name: web build & budgets
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -273,7 +292,7 @@ jobs:
     name: web tests (${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -332,7 +351,7 @@ jobs:
     name: node-services static
     needs: changes
     if: needs.changes.outputs['node-services'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -345,7 +364,7 @@ jobs:
     name: node-services tests (${{ matrix.group }})
     needs: changes
     if: needs.changes.outputs['node-services'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -368,7 +387,7 @@ jobs:
     name: node-services postgres
     needs: changes
     if: needs.changes.outputs['node-services'] == 'true' || needs.changes.outputs['teamhub-migrations'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_DOCKER_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     services:
       # The image apps/teamhub/deployments/compose/docker-compose.test.yml pins; keep them equal.
@@ -379,7 +398,7 @@ jobs:
           POSTGRES_USER: teamhub
           POSTGRES_PASSWORD: teamhub
         ports:
-          - 5432:5432
+          - 5432
         # TCP readiness: the image's first-time init server listens only on
         # its Unix socket, so this passes once the real server is up.
         options: >-
@@ -389,18 +408,31 @@ jobs:
           --health-timeout 3s
           --health-retries 30
     env:
+      # Static defaults for contract tests; overridden at runtime via GITHUB_ENV
+      # with the dynamically mapped host port in the step below.
       MEMORY_CHUNK_TEST_DATABASE_URL: postgres://teamhub:teamhub@127.0.0.1:5432/memory_chunk_test?sslmode=disable
       MEMORY_SOURCE_TEST_DATABASE_URL: postgres://teamhub:teamhub@127.0.0.1:5432/memory_source_test?sslmode=disable
     steps:
+      - name: Export PostgreSQL test database URLs
+        shell: bash
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          {
+            echo "MEMORY_CHUNK_TEST_DATABASE_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/memory_chunk_test?sslmode=disable"
+            echo "MEMORY_SOURCE_TEST_DATABASE_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/memory_source_test?sslmode=disable"
+          } >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       # Restore only, from the entries the teamhub check saves on main.
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -483,7 +515,7 @@ jobs:
     name: check (packages)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.packages == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -496,7 +528,7 @@ jobs:
     name: check (voice-runtime)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['voice-runtime'] == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -509,7 +541,7 @@ jobs:
     name: check (tear)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.tear == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -526,7 +558,7 @@ jobs:
     name: check (teamhub-cli)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['teamhub-cli'] == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -539,7 +571,7 @@ jobs:
     name: check (chrome-extension)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['chrome-extension'] == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -552,7 +584,7 @@ jobs:
     name: check (installer)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.installer == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -565,7 +597,7 @@ jobs:
     name: check (desktop)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.desktop == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -578,7 +610,7 @@ jobs:
     name: check (contracts)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.contracts == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -591,7 +623,7 @@ jobs:
     name: teamhub static
     needs: changes
     if: needs.changes.outputs.teamhub == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -604,18 +636,20 @@ jobs:
           go: true
       - id: gomod
         uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-teamhub-${{ runner.os }}-
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
@@ -627,13 +661,14 @@ jobs:
           key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
           restore-keys: teamhub-tools-${{ runner.os }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/golangci-lint
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
           restore-keys: |
             golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-
       - run: make check-teamhub-static BASE="$BASE"
-      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
@@ -642,7 +677,7 @@ jobs:
       # teamhub_static push job on main so desktop, computer-go, contracts,
       # and desktop-release share one module cache.
       - name: Populate shared Go module cache
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           (cd apps/computer/local-daemon && go mod download)
@@ -653,17 +688,17 @@ jobs:
           path: apps/teamhub/.tools/bin
           key: ${{ steps.teamhub-tools.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.gomod.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/golangci-lint
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/go-build
           key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -672,7 +707,7 @@ jobs:
     name: teamhub test
     needs: changes
     if: needs.changes.outputs.teamhub == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -682,11 +717,13 @@ jobs:
           install: false
           go: true
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -694,19 +731,19 @@ jobs:
             go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-teamhub-race-${{ runner.os }}-
             go-teamhub-${{ runner.os }}-
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
           fi
       - run: make check-teamhub-test
-      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/go-build
           key: go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -753,7 +790,7 @@ jobs:
     name: check (relay)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.relay == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Fail when the path filter failed
@@ -773,36 +810,38 @@ jobs:
       # so a cold Relay run does not duplicate the monorepo's Go modules.
       - id: gomod
         uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-relay-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/relay/go.sum') }}
           restore-keys: gomod-relay-v2-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-
             go-relay-${{ runner.os }}-
-      - if: github.event_name == 'push'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
           fi
       - name: Check and build Relay
         run: make -C apps/relay check build
-      - if: success() && github.event_name == 'push'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.gomod.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' }}
         with:
           path: ~/.cache/go-build
           key: go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-${{ github.sha }}
@@ -811,7 +850,7 @@ jobs:
     name: check (companion-cloud)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['companion-cloud'] == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Fail when the path filter failed
@@ -831,18 +870,20 @@ jobs:
       # gomod cache so zero upstream Linger dependencies mix into its Go cache.
       - id: gomod
         uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-companion-cloud-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('services/companion-cloud/go.sum') }}
           restore-keys: gomod-companion-cloud-v1-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-
             go-companion-cloud-${{ runner.os }}-
-      - if: github.event_name == 'push'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
@@ -851,18 +892,18 @@ jobs:
         run: |
           make check-companion-cloud
           make -C services/companion-cloud build
-      - if: success() && github.event_name == 'push'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.gomod.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' }}
         with:
           path: ~/.cache/go-build
           key: go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-${{ github.sha }}
@@ -871,7 +912,7 @@ jobs:
     name: computer-go lint & race
     needs: changes
     if: needs.changes.outputs['computer-go'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -883,11 +924,13 @@ jobs:
           install: false
           go: true
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -895,7 +938,7 @@ jobs:
             go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-computer-go-race-${{ runner.os }}-
             go-computer-go-${{ runner.os }}-
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
@@ -906,24 +949,25 @@ jobs:
           key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
           restore-keys: teamhub-tools-${{ runner.os }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/golangci-lint
           key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
           restore-keys: |
             golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-
       - run: make check-computer-go-lint-race BASE="$BASE"
-      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/golangci-lint
           key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/go-build
           key: go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -932,7 +976,7 @@ jobs:
     name: computer-go unit
     needs: changes
     if: needs.changes.outputs['computer-go'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -942,30 +986,32 @@ jobs:
           install: true
           go: true
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-computer-go-${{ runner.os }}-
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
           fi
       - run: make check-computer-go-unit
-      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/.cache/go-build
           key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -974,7 +1020,7 @@ jobs:
     name: computer-ts & native compat
     needs: changes
     if: needs.changes.outputs['computer-go'] == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -984,11 +1030,13 @@ jobs:
           install: true
           go: true
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -1063,7 +1111,7 @@ jobs:
     name: check (teamhub-migrations)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['teamhub-migrations'] == 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_DOCKER_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     services:
       # The image apps/teamhub/deployments/compose/docker-compose.test.yml pins; keep them equal.
@@ -1074,7 +1122,7 @@ jobs:
           POSTGRES_USER: teamhub
           POSTGRES_PASSWORD: teamhub
         ports:
-          - 5432:5432
+          - 5432
         # TCP readiness: the image's first-time init server listens only on
         # its Unix socket, so this passes once the real server is up.
         options: >-
@@ -1084,7 +1132,6 @@ jobs:
           --health-timeout 3s
           --health-retries 30
     env:
-      TEST_DATABASE_URL: postgres://teamhub:teamhub@127.0.0.1:5432/teamhub_test_control?sslmode=disable
       TEAMHUB_ALLOW_EXTERNAL_TEST_DATABASE: "1"
       TEAMHUB_TEST_RUN_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -1095,6 +1142,12 @@ jobs:
         run: |
           echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
           exit 1
+      - name: Export PostgreSQL control database URL
+        shell: bash
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          echo "TEST_DATABASE_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/teamhub_test_control?sslmode=disable" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
@@ -1102,11 +1155,13 @@ jobs:
           install: false
       # Restore only, from the entries the teamhub check saves on main.
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}

@@ -1280,8 +1280,14 @@ describe("Release workflow & packaging static gates", () => {
     expect(linuxJob?.services?.postgres?.image).toContain(
       "pgvector/pgvector:0.8.6-pg17-bookworm",
     );
-    expect(String(linuxJob?.env?.LINGER_P0_POSTGRES_ADMIN_URL ?? "")).toContain(
-      "postgres://teamhub:teamhub@127.0.0.1:5432/postgres",
+    expect(linuxRuns).toContain(
+      "LINGER_P0_POSTGRES_ADMIN_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/postgres",
+    );
+    const pgUrlStep = (linuxJob?.steps ?? []).find((s) =>
+      String(s.run ?? "").includes("LINGER_P0_POSTGRES_ADMIN_URL="),
+    );
+    expect(pgUrlStep?.env?.POSTGRES_PORT).toBe(
+      "${{ job.services.postgres.ports['5432'] }}",
     );
     expect(linuxRuns).toContain("go mod download");
     expect(linuxRuns).toContain("LINGER_P0_DAEMON_BINARY=");

@@ -20,11 +20,20 @@ for (const assignment of args.slice(0, separator)) {
     process.exit(2);
   }
   const key = assignment.slice(0, equals);
-  const value = assignment.slice(equals + 1);
-  env[key] =
-    key === "NODE_OPTIONS" && env.NODE_OPTIONS
-      ? `${env.NODE_OPTIONS} ${value}`
-      : value;
+  let value = assignment.slice(equals + 1);
+  if (key === "NODE_OPTIONS" && env.NODE_OPTIONS) {
+    // Preserve an explicit caller/runner heap cap (e.g. a memory-constrained
+    // self-hosted runner setting --max-old-space-size=2560 in .env).
+    if (/--max[-_]old[-_]space[-_]size(?:=|\s)/.test(env.NODE_OPTIONS)) {
+      value = value
+        .replace(/--max[-_]old[-_]space[-_]size(?:=\S+|\s+\S+)/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+    env[key] = value ? `${env.NODE_OPTIONS} ${value}` : env.NODE_OPTIONS;
+  } else {
+    env[key] = value;
+  }
 }
 
 const [command, ...commandArgs] = args.slice(separator + 1);
