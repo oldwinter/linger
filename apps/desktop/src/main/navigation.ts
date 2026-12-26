@@ -61,6 +61,25 @@ export const sanitizeExternalHttpUrl = (rawUrl: string): string | undefined => {
   }
 };
 
+const isAboutPathUrl = (
+  rawUrl: string | undefined,
+  target: "blank" | "srcdoc",
+): boolean => {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "about:" &&
+      parsed.hostname === "" &&
+      parsed.pathname.toLowerCase() === target
+    );
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Reports whether a subframe navigation or redirect URL is safe inside the
  * main window: allows normal web pages and sandboxed blank/srcdoc/blob/data
@@ -71,8 +90,9 @@ export const isSafeSubframeUrl = (rawUrl: string): boolean => {
   if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) return false;
   const trimmed = rawUrl.trim();
   if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (lower === "about:blank" || lower === "about:srcdoc") return true;
+  if (isAboutPathUrl(trimmed, "blank") || isAboutPathUrl(trimmed, "srcdoc")) {
+    return true;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
@@ -90,7 +110,7 @@ export const isSafeSubframeUrl = (rawUrl: string): boolean => {
 };
 
 export const isAboutSrcdocUrl = (url: string | undefined): boolean =>
-  typeof url === "string" && url.trim().toLowerCase() === "about:srcdoc";
+  isAboutPathUrl(url, "srcdoc");
 
 export const isSandboxedFragmentFrame = (
   frame?: { readonly url?: string; readonly name?: string } | null,
@@ -105,8 +125,7 @@ export const isSandboxedFragmentFrame = (
 
 export const isAllowedSrcdocNavigationTarget = (rawUrl: string): boolean => {
   if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) return false;
-  const lower = rawUrl.trim().toLowerCase();
-  return lower === "about:srcdoc" || lower === "about:blank";
+  return isAboutPathUrl(rawUrl, "srcdoc") || isAboutPathUrl(rawUrl, "blank");
 };
 
 export interface SubframeNavigationDetails {

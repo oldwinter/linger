@@ -180,6 +180,15 @@ function isSafePosixDirectoryTarget(target: string): boolean {
   return true;
 }
 
+function normalizePosixDirectoryTarget(target: string): string {
+  const normalized = path.posix.normalize(target);
+  if (normalized === "/") return "/";
+  // Strip trailing slashes so POSIX lstat inspects the path itself instead of
+  // dereferencing a symlink when given `symlink/`.
+  const stripped = normalized.replace(/\/+$/u, "");
+  return stripped || "/";
+}
+
 /**
  * Validates a target passed to Linux `xdg-open`: allows only normalized
  * `http:` / `https:` URLs (without userinfo or control characters) or safe
@@ -207,7 +216,7 @@ export const sanitizeXdgTarget = (target: string): string => {
     if (!isSafePosixDirectoryTarget(target)) {
       throw new Error("Refusing unsafe local xdg-open path");
     }
-    return path.posix.normalize(target);
+    return normalizePosixDirectoryTarget(target);
   }
   const safeUrl = sanitizeExternalUrl(target);
   if (!safeUrl) {

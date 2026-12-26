@@ -12,6 +12,7 @@ import {
   permissionAllowed,
   sameOrigin,
   sanitizeExternalHttpUrl,
+  isAboutSrcdocUrl,
   isSafeSubframeUrl,
   isSandboxedFragmentFrame,
   isLocalNetworkHost,
@@ -472,6 +473,64 @@ describe("window policy", () => {
         serverUrl: server,
       }),
     ).toBe(true);
+  });
+
+  it("keeps about:srcdoc sandbox enforced when #fragment or ?query is appended (#2605)", () => {
+    for (const variant of [
+      "about:srcdoc#x",
+      "about:srcdoc?a=1",
+      "about:srcdoc?a=1#section",
+      "ABOUT:SRCDOC#frag",
+      "  about:srcdoc#trimmed  ",
+    ]) {
+      expect(isAboutSrcdocUrl(variant), variant).toBe(true);
+      expect(isSandboxedFragmentFrame({ url: variant }), variant).toBe(true);
+      expect(
+        allowSubframeNavigation({
+          url: "https://evil.example/steal",
+          frameUrl: variant,
+          initiatorUrl: variant,
+        }),
+        variant,
+      ).toBe(false);
+      expect(
+        allowDefaultSessionRequest({
+          url: "https://evil.example/exfil",
+          resourceType: "xhr",
+          frameUrl: variant,
+          serverUrl: server,
+        }),
+        variant,
+      ).toBe(false);
+      expect(
+        allowDefaultSessionRequest({
+          url: "https://evil.example/steal",
+          resourceType: "subFrame",
+          frameUrl: variant,
+          serverUrl: server,
+        }),
+        variant,
+      ).toBe(false);
+    }
+
+    // In-page hash navigation inside about:srcdoc stays allowed while remaining caged.
+    expect(
+      allowSubframeNavigation({
+        url: "about:srcdoc#section-2",
+        frameUrl: "about:srcdoc",
+      }),
+    ).toBe(true);
+    expect(
+      allowSubframeNavigation({
+        url: "about:blank#reset",
+        frameUrl: "about:srcdoc#x",
+      }),
+    ).toBe(true);
+
+    // Non-srcdoc about URLs are not misclassified.
+    expect(isAboutSrcdocUrl("about:blank")).toBe(false);
+    expect(isAboutSrcdocUrl("about://srcdoc")).toBe(false);
+    expect(isAboutSrcdocUrl("about:srcdoc/extra")).toBe(false);
   });
 });
 

@@ -3260,6 +3260,39 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     );
     expect(srcdocRedirectEvent.preventDefault).toHaveBeenCalledOnce();
 
+    // Appending #fragment or ?query to about:srcdoc must not bypass #610 navigation or popup blocks (#2605).
+    const srcdocFragmentEscapeEvent = {
+      url: "https://evil.example.com/steal",
+      isMainFrame: false,
+      frame: { url: "about:srcdoc#x", name: "" },
+      initiator: { url: "about:srcdoc#x", name: "" },
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", srcdocFragmentEscapeEvent);
+    expect(srcdocFragmentEscapeEvent.preventDefault).toHaveBeenCalledOnce();
+
+    const openCallsBeforeSrcdocPopup = vi.mocked(shell.openExternal).mock.calls
+      .length;
+    const srcdocOpenHandler = content.setWindowOpenHandler.mock.calls.at(
+      -1,
+    )?.[0] as (details: {
+      url: string;
+      frameName: string;
+      referrer?: { url: string };
+    }) => {
+      action: string;
+    };
+    expect(
+      srcdocOpenHandler({
+        url: "https://evil.example.com/popup",
+        frameName: "",
+        referrer: { url: "about:srcdoc#x" },
+      }),
+    ).toEqual({ action: "deny" });
+    expect(vi.mocked(shell.openExternal).mock.calls.length).toBe(
+      openCallsBeforeSrcdocPopup,
+    );
+
     // Initial about:srcdoc load and normal link preview subframe navigation remain permitted.
     const srcdocInitialEvent = {
       url: "about:srcdoc",

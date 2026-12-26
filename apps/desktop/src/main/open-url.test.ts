@@ -132,12 +132,28 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
 
     const command = await opener("process.exit(0)");
     await expect(openWithXdg(subDir, { command })).resolves.toBeUndefined();
+    await expect(
+      openWithXdg(`${subDir}/`, { command }),
+    ).resolves.toBeUndefined();
+    expect(sanitizeXdgTarget("/tmp/models/demo/")).toBe("/tmp/models/demo");
+    expect(sanitizeXdgTarget("/")).toBe("/");
     await expect(openWithXdg(regularFile, { command })).rejects.toThrow(
       /non-directory/i,
     );
     await expect(openWithXdg(linkedDir, { command })).rejects.toThrow(
       /non-directory/i,
     );
+    for (const trailingVariant of [
+      `${linkedDir}/`,
+      `${linkedDir}///`,
+      `${linkedDir}/.`,
+      `${linkedDir}/./`,
+    ]) {
+      await expect(
+        openWithXdg(trailingVariant, { command }),
+        trailingVariant,
+      ).rejects.toThrow(/non-directory/i);
+    }
 
     const cleanEnv = sanitizeXdgEnv({
       PATH: "/usr/bin:/bin",

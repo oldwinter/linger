@@ -133,20 +133,72 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
+const LOCAL_ONLY_PATH_RE = /^\/v0\/local(?:\/|$)/iu;
+const FORBIDDEN_MESH_PATH_ENCODINGS =
+  /(?:%23|%3f|%2f|%5c|%2e|%0[0-9a-f]|%1[0-9a-f]|%7f)/iu;
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_MESH_PATH_CHARS = /[\x00-\x1f\x7f\\?#]/u;
+const PERCENT_SEQUENCE_RE = /(?:%[0-9a-f]{2})+/giu;
+const HAS_PERCENT_PAIR_RE = /%[0-9a-f]{2}/iu;
+const MAX_MESH_PATH_DECODE_PASSES = 4;
+
+function isForbiddenMeshPathCandidate(candidate: string): boolean {
+  if (
+    !candidate.startsWith("/") ||
+    candidate.startsWith("//") ||
+    FORBIDDEN_MESH_PATH_CHARS.test(candidate)
+  ) {
+    return true;
+  }
+  const segments = candidate.split("/");
+  if (segments.includes("..")) {
+    return true;
+  }
+  return LOCAL_ONLY_PATH_RE.test(posix.normalize(candidate));
+}
+
 function isLocalOnlyPath(rawUrl = "/"): boolean {
   if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
     return true;
   }
-  try {
-    const decoded = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
-    if (!decoded.startsWith("/") || decoded.startsWith("//")) {
-      return true;
-    }
-    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
-    return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
-  } catch {
+  // Strip raw query and fragment before decoding so percent-encoded `#` (%23)
+  // or `?` (%3f) inside the path can never truncate local-only route checks.
+  const rawPath = rawUrl.split(/[?#]/u, 1)[0] ?? "/";
+  if (
+    FORBIDDEN_MESH_PATH_ENCODINGS.test(rawPath) ||
+    isForbiddenMeshPathCandidate(rawPath)
+  ) {
     return true;
   }
+  let current = rawPath;
+  for (let pass = 0; pass < MAX_MESH_PATH_DECODE_PASSES; pass += 1) {
+    let next: string;
+    try {
+      if (pass === 0) {
+        next = decodeURIComponent(current);
+      } else {
+        if (!HAS_PERCENT_PAIR_RE.test(current)) {
+          return false;
+        }
+        next = current.replace(PERCENT_SEQUENCE_RE, (seq) =>
+          decodeURIComponent(seq),
+        );
+      }
+    } catch {
+      return true;
+    }
+    if (
+      FORBIDDEN_MESH_PATH_ENCODINGS.test(next) ||
+      isForbiddenMeshPathCandidate(next)
+    ) {
+      return true;
+    }
+    if (next === current) {
+      return false;
+    }
+    current = next;
+  }
+  return HAS_PERCENT_PAIR_RE.test(current);
 }
 
 function firstHeaderValue(
