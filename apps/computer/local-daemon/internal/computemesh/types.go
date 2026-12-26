@@ -1,6 +1,5 @@
-// Package computemesh implements Multi-Host Local Compute Mesh peer routing,
-// Game-Mode Auto-Yield hysteresis control, and multi-host distributed RPC/MLX
-// cluster topology validation for the Local Computer Daemon.
+// Package computemesh implements Multi-Host Local Compute Mesh peer routing
+// and Game-Mode Auto-Yield hysteresis control for the Local Computer Daemon.
 package computemesh
 
 import (
@@ -63,26 +62,6 @@ const (
 	YieldActionMigrateToPeer YieldActionKind = "migrate_to_peer"
 	// YieldActionResumeAfterCooldown instructs the Daemon to resume local inference after cooldown.
 	YieldActionResumeAfterCooldown YieldActionKind = "resume_after_cooldown"
-)
-
-// ClusterBackend identifies the distributed multi-host inference runtime protocol.
-type ClusterBackend string
-
-const (
-	// ClusterBackendLlamaRPC represents llama.cpp distributed RPC tensor/layer offloading.
-	ClusterBackendLlamaRPC ClusterBackend = "llama_rpc"
-	// ClusterBackendMLXDistributed represents Apple Silicon MLX distributed ring/jaccl pooling.
-	ClusterBackendMLXDistributed ClusterBackend = "mlx_distributed"
-)
-
-// ParallelismMode describes how a model is partitioned across cluster nodes.
-type ParallelismMode string
-
-const (
-	// ParallelismPipeline splits sequential transformer layers across nodes.
-	ParallelismPipeline ParallelismMode = "pipeline"
-	// ParallelismTensor shards individual layer matrices across low-latency interconnects.
-	ParallelismTensor ParallelismMode = "tensor"
 )
 
 var (
