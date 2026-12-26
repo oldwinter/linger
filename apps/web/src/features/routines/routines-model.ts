@@ -259,22 +259,20 @@ function compareStableId(left: string, right: string): number {
 }
 
 /**
- * Resolves localized display labels for every distinct Room referenced by the
- * full (unfiltered) routine list, disambiguating collisions deterministically
- * so search/filter changes never cause a target label or aria-label to jump.
+ * Resolve names before filtering, across both the list and all selectable
+ * creation targets. A Room can be picked before it has its first routine.
  */
 export function buildRoutineRoomLabels(
   routines: readonly TeamHubRoutine[],
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
   t: Translate = sourceTranslation.t,
+  creationRooms: readonly TeamHubRoomListItem[] = [],
 ): ReadonlyMap<string, string> {
-  const uniqueRoomIds: string[] = [];
-  const seenIds = new Set<string>();
+  const uniqueRoomIds = new Set(creationRooms.map((room) => room.id));
   for (const routine of routines) {
-    const roomId = typeof routine.room_id === "string" ? routine.room_id : "";
-    if (seenIds.has(roomId)) continue;
-    seenIds.add(roomId);
-    uniqueRoomIds.push(roomId);
+    uniqueRoomIds.add(
+      typeof routine.room_id === "string" ? routine.room_id : "",
+    );
   }
 
   const byBaseKey = new Map<
