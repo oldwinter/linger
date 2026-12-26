@@ -29,16 +29,21 @@ interface FakePageHarness {
   onCalls: Array<{ event: string; handler: Handler }>;
   page: Page;
   routeSpy: ReturnType<typeof vi.fn>;
+  unrouteAllCalls: unknown[];
   unrouteAllSpy: ReturnType<typeof vi.fn>;
 }
 
 function createFakePage(options?: {
   failOnEvent?: string;
-  onUnrouteAll?: (harness: FakePageHarness) => Promise<void> | void;
+  onUnrouteAll?: (
+    harness: FakePageHarness,
+    arg: unknown,
+  ) => Promise<void> | void;
 }): FakePageHarness {
   const listeners = new Map<string, Set<Handler>>();
   const onCalls: Array<{ event: string; handler: Handler }> = [];
   const offCalls: Array<{ event: string; handler: Handler }> = [];
+  const unrouteAllCalls: unknown[] = [];
   const routeSpy = vi.fn(async () => undefined);
 
   const emit = (event: string, ...args: unknown[]) => {
@@ -48,8 +53,9 @@ function createFakePage(options?: {
   };
 
   const holder: { harness?: FakePageHarness } = {};
-  const unrouteAllSpy = vi.fn(async () => {
-    if (holder.harness) await options?.onUnrouteAll?.(holder.harness);
+  const unrouteAllSpy = vi.fn(async (arg?: unknown) => {
+    unrouteAllCalls.push(arg);
+    if (holder.harness) await options?.onUnrouteAll?.(holder.harness, arg);
   });
 
   const page = {
@@ -101,6 +107,7 @@ function createFakePage(options?: {
     onCalls,
     page,
     routeSpy,
+    unrouteAllCalls,
     unrouteAllSpy,
   };
   holder.harness = harness;
@@ -387,9 +394,15 @@ describe("observeModelErrors (strictly passive observer)", () => {
 });
 
 describe("runWithModelErrorObservation (production finalizer)", () => {
-  it("catches console.error, HTTP 500, and pageerror emitted during page.unrouteAll before detaching listeners", async () => {
+  const nextMacrotask = async () => {
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
+  it("awaits page.unrouteAll({ behavior: 'wait' }) and catches async console.error, HTTP 500, and pageerror before detaching listeners", async () => {
     const hConsole = createFakePage({
-      onUnrouteAll: (h) => {
+      onUnrouteAll: async (h) => {
+        await nextMacrotask();
         h.emitConsole(
           "http://127.0.0.1:3008/app.js",
           "unroute console bug",
@@ -400,10 +413,12 @@ describe("runWithModelErrorObservation (production finalizer)", () => {
     await expect(
       runWithModelErrorObservation(hConsole.page, {}, async () => undefined),
     ).rejects.toThrow(/unroute console bug/);
+    expect(hConsole.unrouteAllCalls).toEqual([{ behavior: "wait" }]);
     expect(hConsole.activeListenerCount()).toBe(0);
 
     const h500 = createFakePage({
-      onUnrouteAll: (h) => {
+      onUnrouteAll: async (h) => {
+        await nextMacrotask();
         const req = makeRequest("http://127.0.0.1:3008/v0/rooms/room_9");
         h.emitResponse(makeResponse(req, 500, jsonError("UNROUTE_500")));
       },
@@ -411,17 +426,135 @@ describe("runWithModelErrorObservation (production finalizer)", () => {
     await expect(
       runWithModelErrorObservation(h500.page, {}, async () => undefined),
     ).rejects.toThrow(/HTTP_500:UNROUTE_500/);
+    expect(h500.unrouteAllCalls).toEqual([{ behavior: "wait" }]);
     expect(h500.activeListenerCount()).toBe(0);
 
     const hPageError = createFakePage({
-      onUnrouteAll: (h) => {
+      onUnrouteAll: async (h) => {
+        await nextMacrotask();
         h.emitPageError("unhandled exception during unrouteAll");
       },
     });
     await expect(
       runWithModelErrorObservation(hPageError.page, {}, async () => undefined),
     ).rejects.toThrow(/unhandled exception during unrouteAll/);
+    expect(hPageError.unrouteAllCalls).toEqual([{ behavior: "wait" }]);
     expect(hPageError.activeListenerCount()).toBe(0);
+  });
+
+  it("drains observer diagnostics on failing run or unrouteAll without demanding drift", async () => {
+    // 1. Failing run with drift:true + HTTP 500 preserves primary, attaches 500, and does not add a spurious drift error.
+    const h500 = createFakePage();
+    let err500: unknown;
+    try {
+      await runWithModelErrorObservation(
+        h500.page,
+        { drift: true },
+        async () => {
+          const req = makeRequest("http://127.0.0.1:3008/v0/rooms/room_500");
+          h500.emitResponse(
+            makeResponse(req, 500, jsonError("EARLY_SERVER_500")),
+          );
+          throw new Error("primary run failed");
+        },
+      );
+    } catch (error) {
+      err500 = error;
+    }
+    expect(err500).toBeInstanceOf(Error);
+    const msg500 = (err500 as Error).message;
+    expect(msg500).toMatch(/^primary run failed\n\[cleanup errors: /);
+    expect(msg500).toContain("modelErrorObserver:");
+    expect(msg500).toContain("HTTP_500:EARLY_SERVER_500");
+    expect(msg500).not.toContain("manual drift");
+    expect(h500.unrouteAllCalls).toEqual([{ behavior: "wait" }]);
+    expect(h500.activeListenerCount()).toBe(0);
+
+    // 2. Failing run with drift:true + console.error attaches console error without spurious drift error.
+    const hConsole = createFakePage();
+    let errConsole: unknown;
+    try {
+      await runWithModelErrorObservation(
+        hConsole.page,
+        { drift: true },
+        async () => {
+          hConsole.emitConsole(
+            "http://127.0.0.1:3008/app.js",
+            "secondary console failure",
+            ["arg"],
+          );
+          throw new Error("primary run failed");
+        },
+      );
+    } catch (error) {
+      errConsole = error;
+    }
+    expect((errConsole as Error).message).toMatch(
+      /^primary run failed\n\[cleanup errors: modelErrorObserver:[\s\S]*secondary console failure/,
+    );
+    expect((errConsole as Error).message).not.toContain("manual drift");
+
+    // 3. Failing run with drift:true + pageerror attaches pageerror without spurious drift error.
+    const hPageErr = createFakePage();
+    let errPage: unknown;
+    try {
+      await runWithModelErrorObservation(
+        hPageErr.page,
+        { drift: true },
+        async () => {
+          hPageErr.emitPageError("secondary pageerror crash");
+          throw new Error("primary run failed");
+        },
+      );
+    } catch (error) {
+      errPage = error;
+    }
+    expect((errPage as Error).message).toMatch(
+      /^primary run failed\n\[cleanup errors: modelErrorObserver:[\s\S]*secondary pageerror crash/,
+    );
+    expect((errPage as Error).message).not.toContain("manual drift");
+
+    // 4. Failing run with drift:true and NO observer errors keeps primary error clean (no spurious drift failure).
+    const hClean = createFakePage();
+    let errClean: unknown;
+    try {
+      await runWithModelErrorObservation(
+        hClean.page,
+        { drift: true },
+        async () => {
+          throw new Error("only primary failure");
+        },
+      );
+    } catch (error) {
+      errClean = error;
+    }
+    expect((errClean as Error).message).toBe("only primary failure");
+    expect(hClean.activeListenerCount()).toBe(0);
+
+    // 5. Failing unrouteAll still drains and attaches secondary pageerror without calling unrouteAll twice.
+    const hUnrouteFail = createFakePage({
+      onUnrouteAll: async (h) => {
+        await nextMacrotask();
+        h.emitPageError("pageerror during failing unrouteAll");
+        throw new Error("unrouteAll threw");
+      },
+    });
+    let errUnroute: unknown;
+    try {
+      await runWithModelErrorObservation(
+        hUnrouteFail.page,
+        { drift: true },
+        async () => undefined,
+      );
+    } catch (error) {
+      errUnroute = error;
+    }
+    expect(hUnrouteFail.unrouteAllCalls).toEqual([{ behavior: "wait" }]);
+    expect((errUnroute as Error).message).toMatch(
+      /^unrouteAll threw\n\[cleanup errors: modelErrorObserver:[\s\S]*pageerror during failing unrouteAll/,
+    );
+    expect((errUnroute as Error).message).not.toContain("manual drift");
+    expect(hUnrouteFail.activeListenerCount()).toBe(0);
   });
 
   it("detaches listeners symmetrically on setup failure and early test failure", async () => {

@@ -229,7 +229,7 @@ export function observeModelErrors(page: Page, opts: ObserveOpts = {}) {
       );
     }
   };
-  const check = async () => {
+  const check = async ({ requireDrift = true } = {}) => {
     try {
       await settleObservedRequests();
       for (const r of await Promise.all(rejections)) {
@@ -240,7 +240,8 @@ export function observeModelErrors(page: Page, opts: ObserveOpts = {}) {
         );
         if (i !== -1) errors.splice(i, 1);
       }
-      expect(drift, "Expected a manual drift rollback rejection").toBe(false);
+      if (requireDrift)
+        expect(drift, "Expected a manual drift rollback rejection").toBe(false);
       expect(errors.map((m) => m.text())).toEqual([]);
       expect(pageErrors).toEqual([]);
     } finally {
@@ -262,6 +263,7 @@ export async function runWithModelErrorObservation(
   const errs: Array<[string, unknown]> = [];
   let check: ReturnType<typeof observeModelErrors> | undefined;
   let unrouted = false;
+  let checked = false;
   let primary: { error: unknown } | undefined;
   const unroute = () => page.unrouteAll?.({ behavior: "wait" });
   const runSafe = (name: string, task: CleanupTask) =>
@@ -277,11 +279,16 @@ export async function runWithModelErrorObservation(
     });
     unrouted = true;
     await unroute();
+    checked = true;
     await obs();
   } catch (error) {
     primary = { error };
   } finally {
     if (check && !unrouted) await runSafe("page.unrouteAll", unroute);
+    if (check && !checked) {
+      const obs = check;
+      await runSafe("modelErrorObserver", () => obs({ requireDrift: false }));
+    }
     check?.dispose();
     for (const [name, task] of cleanups) await runSafe(name, task);
   }
@@ -290,11 +297,10 @@ export async function runWithModelErrorObservation(
     if (!primary)
       throw new Error(`Cleanup failed: ${msg}`, { cause: errs[0]![1] });
     const err = primary.error;
-    if (err instanceof Error) {
-      err.message += `\n[cleanup errors: ${msg}]`;
-      throw err;
-    }
-    throw new Error(`${errMsg(err)}\n[cleanup errors: ${msg}]`, { cause: err });
+    if (err instanceof Error) err.message += `\n[cleanup errors: ${msg}]`;
+    throw err instanceof Error
+      ? err
+      : new Error(`${errMsg(err)}\n[cleanup errors: ${msg}]`, { cause: err });
   }
   if (primary) throw primary.error;
 }

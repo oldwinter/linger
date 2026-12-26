@@ -1,7 +1,14 @@
 import { createServer, type Server } from "node:http";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Frame,
+  type Page,
+  type Request,
+  type Route,
+} from "@playwright/test";
 
 import { createStaticHost } from "../static-host.mjs";
 import { blockExternalFonts as blockGoogleFonts } from "./room-document-collaboration-test-support";
@@ -1168,23 +1175,48 @@ async function navigateAndAwaitEnterprise(
   navigate: () => Promise<unknown>,
 ) {
   await settleObservedRequests();
-  const waitPath = (suffix: "status" | "security-policy") => {
-    const responsePromise = page.waitForResponse(
-      (response) =>
-        response.request().method() === "GET" &&
-        new URL(response.url()).pathname ===
-          `/v0/tenants/${tenantId}/enterprise/${suffix}`,
-    );
-    responsePromise.catch(() => undefined);
-    return responsePromise;
+  const resolvedTarget = new URL(targetUrl, page.url());
+  const mainFrame = page.mainFrame();
+  const postCommitRequests = new WeakSet<Request>();
+  let sawDocNavRequest = false;
+  let committed = false;
+
+  const onRequest = (req: Request) => {
+    if (req.isNavigationRequest() && req.frame() === mainFrame) {
+      sawDocNavRequest = true;
+    }
+    if (committed) postCommitRequests.add(req);
   };
-  const waits: Promise<unknown>[] = [];
-  if (includeStatus) waits.push(waitPath("status"));
-  if (requirePolicy || isLocalHost(targetUrl, page.url())) {
-    waits.push(waitPath("security-policy"));
+  const onFrameNavigated = (frame: Frame) => {
+    if (frame !== mainFrame || !sawDocNavRequest) return;
+    if (frame.url() === resolvedTarget.href) committed = true;
+  };
+
+  try {
+    page.on("request", onRequest);
+    page.on("framenavigated", onFrameNavigated);
+    const waitPath = (suffix: "status" | "security-policy") => {
+      const responsePromise = page.waitForResponse(
+        (response) =>
+          postCommitRequests.has(response.request()) &&
+          response.request().method() === "GET" &&
+          new URL(response.url()).pathname ===
+            `/v0/tenants/${tenantId}/enterprise/${suffix}`,
+      );
+      void responsePromise.catch(() => undefined);
+      return responsePromise;
+    };
+    const waits: Promise<unknown>[] = [];
+    if (includeStatus) waits.push(waitPath("status"));
+    if (requirePolicy || isLocalHost(targetUrl, page.url())) {
+      waits.push(waitPath("security-policy"));
+    }
+    await navigate();
+    await Promise.all(waits);
+  } finally {
+    page.off("request", onRequest);
+    page.off("framenavigated", onFrameNavigated);
   }
-  await navigate();
-  await Promise.all(waits);
 }
 
 test.afterEach(async ({ request }) => {

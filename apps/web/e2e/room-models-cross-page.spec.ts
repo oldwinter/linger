@@ -408,6 +408,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
             new URL(response.url()).pathname ===
               `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
         );
+        void localModelsLoaded.catch(() => undefined);
         await page
           .getByRole("navigation", { name: "Settings sections", exact: true })
           .getByRole("link", { name: "Models", exact: true })
