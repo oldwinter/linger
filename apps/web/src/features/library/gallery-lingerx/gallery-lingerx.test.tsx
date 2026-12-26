@@ -1065,24 +1065,16 @@ describe("LibraryGalleryView", () => {
     );
     const drawImageSpy = vi.fn();
     let shouldFailToBlob = false;
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation(
-      (tagName: string) => {
-        if (tagName === "canvas") {
-          return {
-            getContext: () => ({ drawImage: drawImageSpy }),
-            height: 0,
-            toBlob: (cb: BlobCallback, mime?: string) => {
-              cb(
-                shouldFailToBlob
-                  ? null
-                  : new Blob(["converted-png"], { type: mime ?? "image/png" }),
-              );
-            },
-            width: 0,
-          } as unknown as HTMLCanvasElement;
-        }
-        return origCreateElement(tagName);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: drawImageSpy,
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(
+      (cb: BlobCallback, mime?: string) => {
+        cb(
+          shouldFailToBlob
+            ? null
+            : new Blob(["converted-png"], { type: mime ?? "image/png" }),
+        );
       },
     );
 
