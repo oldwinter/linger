@@ -1,6 +1,6 @@
 import { ArrowUpRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -204,6 +204,7 @@ export function VoiceSettingsPage() {
   });
 
   const [saveError, setSaveError] = useState<string | null>(null);
+  const settingsInFlightRef = useRef(false);
 
   const settingsMutation = useMutation({
     mutationFn: async ({
@@ -255,6 +256,9 @@ export function VoiceSettingsPage() {
     },
     onError: () => setSaveError(t(m.errorSettingsSave)),
     onMutate: () => setSaveError(null),
+    onSettled: () => {
+      settingsInFlightRef.current = false;
+    },
     onSuccess: ({ forwarded, forwardedTts, updated }) => {
       queryClient.setQueryData(voiceSettingsQueryKey(tenantId), updated);
       if (forwarded && computerId) {
@@ -271,10 +275,20 @@ export function VoiceSettingsPage() {
     },
   });
 
+  function submitVoiceSettings(variables: {
+    forwardConfigure?: boolean;
+    forwardTtsConfigure?: boolean;
+    patch: TeamHubUpdateVoiceSettingsRequest;
+  }) {
+    if (settingsInFlightRef.current || settingsMutation.isPending) return;
+    settingsInFlightRef.current = true;
+    settingsMutation.mutate(variables);
+  }
+
   function switchToCloud() {
     setViewedSource("cloud");
     if (savedSource === "cloud") return;
-    settingsMutation.mutate({ patch: { speech_provider: "cloud" } });
+    submitVoiceSettings({ patch: { speech_provider: "cloud" } });
   }
 
   const languageAndInputCard = (
@@ -284,7 +298,7 @@ export function VoiceSettingsPage() {
           <LanguageSelect
             disabled={settingsMutation.isPending}
             onChange={(language) =>
-              settingsMutation.mutate({
+              submitVoiceSettings({
                 forwardConfigure: true,
                 patch: { language },
               })
@@ -431,7 +445,7 @@ export function VoiceSettingsPage() {
                     savedSource !== "local" &&
                     patch.tts_engine === "local" &&
                     Boolean(computerId);
-                  settingsMutation.mutate({
+                  submitVoiceSettings({
                     forwardConfigure: switchesToLocal,
                     forwardTtsConfigure: options?.forwardTtsConfigure,
                     patch: switchesToLocal
