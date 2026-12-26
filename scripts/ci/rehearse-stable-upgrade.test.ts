@@ -16,6 +16,7 @@ import {
   V090_MIGRATION_CUTOFF,
   assertSafeOutputPath,
   auditMigrationsSinceV090,
+  databaseRehearsalResult,
   parseArgs,
   renderRehearsalMarkdown,
   simulateStablePromotionPolicy,
@@ -47,6 +48,27 @@ describe("stable v0.9.0 -> HEAD upgrade & rollback rehearsal (C9-4)", () => {
     const barrierVersions = audit.forwardOnlyBarriers.map((b) => b.version);
     expect(barrierVersions).toContain(1034);
     expect(barrierVersions).toContain(1035);
+  });
+
+  it("requires the named Go test to pass and the database wrapper to exit cleanly", () => {
+    const test = "TestStableV090UpgradeAndRollbackRehearsal";
+    const event = (action: string, name = test) =>
+      JSON.stringify({
+        Time: "2026-12-26T00:00:00Z",
+        Action: action,
+        Test: name,
+      });
+    const result = (stdout: string, status = 0) =>
+      databaseRehearsalResult({ stdout, status });
+    expect(result("")).toMatchObject({ ok: false });
+    expect(result(event("skip"))).toMatchObject({ ok: false });
+    expect(result(event("pass", "TestFreshPostgresMigration"))).toMatchObject({
+      ok: false,
+    });
+    expect(result(event("pass"), 9)).toMatchObject({ ok: false, exitCode: 9 });
+    expect(result("starting cluster\n" + event("pass"))).toMatchObject({
+      ok: true,
+    });
   });
 
   it("rejects duplicate or missing baseline migration fixtures", () => {

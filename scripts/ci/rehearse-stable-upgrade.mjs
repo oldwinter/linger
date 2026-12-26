@@ -24,11 +24,9 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -36,6 +34,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { checkReport } from "../verification/evidence.mjs";
 import {
   DAY_MS,
   STABLE_SOAK_MS,
@@ -362,7 +361,8 @@ function findPostgresBinDir() {
       existsSync(path.join(dir, "initdb")) &&
       existsSync(path.join(dir, "pg_ctl")) &&
       existsSync(path.join(dir, "psql")) &&
-      existsSync(path.join(dir, "pg_dump"))
+      existsSync(path.join(dir, "createdb")) &&
+      existsSync(path.join(dir, "postgres"))
     ) {
       return dir;
     }
@@ -370,202 +370,78 @@ function findPostgresBinDir() {
   return "";
 }
 
+const rehearsalTest = "TestStableV090UpgradeAndRollbackRehearsal";
+
+export function databaseRehearsalResult(result) {
+  const { status, stdout = "", stderr = "" } = result;
+  let failure = result.error?.message;
+  if (status === 0) {
+    try {
+      // A successful go test process can still mean a skipped or missing test.
+      checkReport({ go: [rehearsalTest] }, undefined, stdout.split(/\r?\n/));
+    } catch (error) {
+      failure = error.message;
+    }
+  }
+  return {
+    ok: status === 0 && !failure,
+    exitCode: status,
+    outputTail: [stdout, stderr, failure]
+      .filter(Boolean)
+      .join("\n")
+      .slice(-4000),
+  };
+}
+
 async function runPostgresUpgradeRollbackRehearsal({
   rootDir = repoRoot,
 } = {}) {
   const startedAt = Date.now();
-  const teamhubDir = path.join(rootDir, "apps/teamhub");
-
-  if (
+  const external = Boolean(
     process.env.TEST_DATABASE_URL &&
     process.env.TEAMHUB_ALLOW_EXTERNAL_TEST_DATABASE === "1" &&
-    process.env.TEAMHUB_TEST_RUN_TOKEN
-  ) {
-    const goRes = spawnSync(
-      "go",
-      [
-        "test",
-        "-trimpath",
-        "-tags=integration_migration_history",
-        "./tests/integration",
-        "-count=1",
-        "-v",
-        "-run",
-        "^TestStableV090UpgradeAndRollbackRehearsal$",
-      ],
-      {
-        cwd: teamhubDir,
-        env: { ...process.env, CGO_ENABLED: "0" },
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-      },
-    );
-    return {
-      ok: goRes.status === 0,
-      mode: "external-authorized-db",
-      durationMs: Date.now() - startedAt,
-      exitCode: goRes.status,
-      outputTail: `${goRes.stdout ?? ""}${goRes.stderr ?? ""}`.slice(-4000),
-    };
-  }
-
-  const pgBinDir = findPostgresBinDir();
-  if (!pgBinDir) {
-    throw new Error(
-      "PostgreSQL binaries (initdb, pg_ctl, psql, pg_dump) not found; set LINGER_REHEARSAL_PG_BIN or pass --dry-run-only",
-    );
-  }
-
-  const tempRoot = mkdtempSync(
-    path.join(os.tmpdir(), "linger-stable-rehearsal-"),
+    process.env.TEAMHUB_TEST_RUN_TOKEN,
   );
-  const pgDataDir = path.join(tempRoot, "pgdata");
-  const pgLogFile = path.join(tempRoot, "postgres.log");
-
-  const port = await reserveEphemeralPort();
-  const runToken = `rehearsal-${process.pid}-${Date.now()}`;
-  const envWithPg = {
-    ...process.env,
-    PATH: `${pgBinDir}${path.delimiter}${process.env.PATH ?? ""}`,
-    CGO_ENABLED: "0",
-  };
-  let started = false;
-
-  try {
-    const initRes = spawnSync(
-      path.join(pgBinDir, "initdb"),
-      [
-        "-D",
-        pgDataDir,
-        "-U",
-        "teamhub",
-        "--auth=trust",
-        "--encoding=UTF8",
-        "--no-locale",
-      ],
-      { env: envWithPg, encoding: "utf8" },
-    );
-    if (initRes.status !== 0) {
+  const env = { ...process.env, CGO_ENABLED: "0" };
+  const command = [
+    "go",
+    "-C",
+    "apps/teamhub",
+    "test",
+    "-trimpath",
+    "-json",
+    "-tags=integration_migration_history",
+    "./tests/integration",
+    "-count=1",
+    "-timeout",
+    "15m",
+    "-run",
+    `^${rehearsalTest}$`,
+  ];
+  if (!external) {
+    const pgBinDir = findPostgresBinDir();
+    if (!pgBinDir) {
       throw new Error(
-        `initdb failed (${initRes.status}): ${initRes.stderr || initRes.stdout}`,
+        "PostgreSQL 17 binaries not found; set LINGER_REHEARSAL_PG_BIN or pass --dry-run-only",
       );
     }
-
-    const startRes = spawnSync(
-      path.join(pgBinDir, "pg_ctl"),
-      [
-        "-D",
-        pgDataDir,
-        "-l",
-        pgLogFile,
-        "-w",
-        "-o",
-        `-h 127.0.0.1 -p ${port} -c unix_socket_directories= -F`,
-        "start",
-      ],
-      { env: envWithPg, encoding: "utf8" },
-    );
-    if (startRes.status !== 0) {
-      const logTail = existsSync(pgLogFile)
-        ? readFileSync(pgLogFile, "utf8").slice(-2000)
-        : "";
-      throw new Error(
-        `pg_ctl start failed (${startRes.status}): ${startRes.stderr || startRes.stdout}\n${logTail}`,
-      );
-    }
-    started = true;
-
-    const createRes = spawnSync(
-      path.join(pgBinDir, "psql"),
-      [
-        "-h",
-        "127.0.0.1",
-        "-p",
-        String(port),
-        "-U",
-        "teamhub",
-        "-d",
-        "postgres",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-        "CREATE DATABASE teamhub_test_control;",
-      ],
-      { env: envWithPg, encoding: "utf8" },
-    );
-    if (createRes.status !== 0) {
-      throw new Error(
-        `create control DB failed: ${createRes.stderr || createRes.stdout}`,
-      );
-    }
-
-    const sentinelRes = spawnSync(
-      path.join(pgBinDir, "psql"),
-      [
-        "-h",
-        "127.0.0.1",
-        "-p",
-        String(port),
-        "-U",
-        "teamhub",
-        "-d",
-        "teamhub_test_control",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-        `CREATE TABLE teamhub_test_sentinel(run_token text primary key); INSERT INTO teamhub_test_sentinel(run_token) VALUES ('${runToken}');`,
-      ],
-      { env: envWithPg, encoding: "utf8" },
-    );
-    if (sentinelRes.status !== 0) {
-      throw new Error(
-        `bind sentinel failed: ${sentinelRes.stderr || sentinelRes.stdout}`,
-      );
-    }
-
-    const testDbUrl = `postgres://teamhub@127.0.0.1:${port}/teamhub_test_control?sslmode=disable`;
-    const goRes = spawnSync(
-      "go",
-      [
-        "test",
-        "-trimpath",
-        "-tags=integration_migration_history",
-        "./tests/integration",
-        "-count=1",
-        "-v",
-        "-run",
-        "^TestStableV090UpgradeAndRollbackRehearsal$",
-      ],
-      {
-        cwd: teamhubDir,
-        env: {
-          ...envWithPg,
-          TEST_DATABASE_URL: testDbUrl,
-          TEAMHUB_ALLOW_EXTERNAL_TEST_DATABASE: "1",
-          TEAMHUB_TEST_RUN_TOKEN: runToken,
-        },
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-      },
-    );
-
-    return {
-      ok: goRes.status === 0,
-      mode: "ephemeral-local-postgres",
-      durationMs: Date.now() - startedAt,
-      exitCode: goRes.status,
-      outputTail: `${goRes.stdout ?? ""}${goRes.stderr ?? ""}`.slice(-4000),
-    };
-  } finally {
-    if (started) {
-      spawnSync(
-        path.join(pgBinDir, "pg_ctl"),
-        ["-D", pgDataDir, "-m", "immediate", "stop"],
-        { env: envWithPg, encoding: "utf8" },
-      );
-    }
-    rmSync(tempRoot, { recursive: true, force: true });
+    // Share verification's isolated cluster, signal traps and checked teardown.
+    env.E2E_REAL_PG_BIN = path.resolve(pgBinDir);
+    env.TEAMHUB_TEST_POSTGRES_PORT = String(await reserveEphemeralPort());
+    command.unshift("bash", "scripts/verification/with-test-database.sh");
   }
+
+  const result = spawnSync(command[0], command.slice(1), {
+    cwd: rootDir,
+    env,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    ...databaseRehearsalResult(result),
+    mode: external ? "external-authorized-db" : "ephemeral-local-postgres",
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 export function renderRehearsalMarkdown(report) {

@@ -111,14 +111,14 @@ func captureStableRehearsalDigest(ctx context.Context, t *testing.T, db *sql.DB)
 	return digest
 }
 
-func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.DB, expectedRules string) {
+func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.DB, expectedRules string, targetVersion int64) {
 	t.Helper()
 	version, err := goose.GetDBVersionContext(ctx, db)
 	if err != nil {
 		t.Fatalf("read upgraded goose version: %v", err)
 	}
-	if version < stableMinimumUpgradedSchema {
-		t.Fatalf("upgraded goose version=%d, want >= %d", version, stableMinimumUpgradedSchema)
+	if version != targetVersion || version < stableMinimumUpgradedSchema {
+		t.Fatalf("upgraded goose version=%d, want HEAD %d (minimum %d)", version, targetVersion, stableMinimumUpgradedSchema)
 	}
 
 	var preserved bool
@@ -183,6 +183,10 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 		_ = seedDB.Close()
 		t.Fatalf("prepare v0.9.0 schema at %d: %v", stableV090MigrationVersion, err)
 	}
+	// Use the checkout's migration inventory, independent of the embedded SQL
+	// applied by migrations.Up. The floor alone cannot prove we reached HEAD.
+	sources := seedProvider.ListSources()
+	targetVersion := sources[len(sources)-1].Version
 	v090Version, err := goose.GetDBVersionContext(ctx, seedDB)
 	if err != nil || v090Version != stableV090MigrationVersion {
 		_ = seedDB.Close()
@@ -248,7 +252,7 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 		t.Fatalf("idempotent repeat migrations.Up failed: %v", err)
 	}
 	db := openMigrationTestDatabase(t, databaseURL)
-	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules)
+	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
 	upgradedDigest := captureStableRehearsalDigest(ctx, t, db)
 	if upgradedDigest != baselineDigest {
 		t.Fatalf("synthetic data mutated across v0.9.0 -> HEAD upgrade: got %+v want %+v", upgradedDigest, baselineDigest)
@@ -270,10 +274,13 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if _, err := provider.DownTo(ctx, stableForwardOnlyBarrier-1); err == nil || !strings.Contains(strings.ToLower(err.Error()), "forward-only") {
 		t.Fatalf("expected forward-only guard at %d, got err=%v", stableForwardOnlyBarrier, err)
 	}
+	if version, err := provider.GetDBVersion(ctx); err != nil || version != stableForwardOnlyBarrier {
+		t.Fatalf("blocked rollback left version=%d, want %d, err=%v", version, stableForwardOnlyBarrier, err)
+	}
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("re-upgrade after tail rollback failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules)
+	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
 	if recoveredDigest := captureStableRehearsalDigest(ctx, t, db); recoveredDigest != baselineDigest {
 		t.Fatalf("synthetic data drifted after tail rollback + re-upgrade: got %+v want %+v", recoveredDigest, baselineDigest)
 	}
@@ -308,11 +315,11 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if err := migrations.Up(ctx, restoreURL); err != nil {
 		t.Fatalf("repeat idempotent upgrade after snapshot restore failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, restoredDB, syntheticRules)
+	assertUpgradedSchemaInvariants(ctx, t, restoredDB, syntheticRules, targetVersion)
 	finalDigest := captureStableRehearsalDigest(ctx, t, restoredDB)
 	if finalDigest != baselineDigest {
 		t.Fatalf("final re-upgraded digest mismatch: got %+v want %+v", finalDigest, baselineDigest)
 	}
-	t.Logf("PASS: v0.9.0 (%d) -> HEAD (>=%d) upgrade, tail rollback/forward-only barrier, snapshot restore rollback, and re-upgrade verified (sha256=%s)",
-		stableV090MigrationVersion, stableMinimumUpgradedSchema, fmt.Sprintf("%.16s", finalDigest.DataSHA256))
+	t.Logf("PASS: v0.9.0 (%d) -> HEAD (%d) upgrade, tail rollback/forward-only barrier, snapshot restore rollback, and re-upgrade verified (sha256=%s)",
+		stableV090MigrationVersion, targetVersion, fmt.Sprintf("%.16s", finalDigest.DataSHA256))
 }
