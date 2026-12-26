@@ -93,6 +93,7 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.VoicePackActions
 import dev.oldwinter.lingerx.ui.components.VoicePackSettingsSection
+import dev.oldwinter.lingerx.ui.theme.LocalTownUxPrefsStore
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -654,6 +655,49 @@ fun MoreScreen(
                                             item.icon, label, !core.prefs.hapticsDisabled,
                                             { enabled -> onToggleHaptics(enabled); if (enabled) haptics?.tick() },
                                         )
+                                        PreferenceItem.RICH_HAPTICS -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.richHapticsEnabled,
+                                                { enabled ->
+                                                    uxStore?.setRichHapticsEnabled(enabled)
+                                                    if (enabled) haptics?.confirm()
+                                                },
+                                                stringResource(R.string.ux_pref_rich_haptics_subtitle),
+                                                enabled = !core.prefs.hapticsDisabled,
+                                            )
+                                        }
+                                        PreferenceItem.POWER_SAVE_MOTION_GUARD -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.powerSaveMotionGuard,
+                                                { enabled ->
+                                                    uxStore?.setPowerSaveMotionGuard(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_power_save_motion_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.SWIPE_TO_REPLY -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.swipeToReplyEnabled,
+                                                { enabled ->
+                                                    uxStore?.setSwipeToReplyEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_swipe_to_reply_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.RETURN_SENDS -> SettingsToggleRow(
                                             item.icon, label, core.composerReturnSends || core.prefs.composerReturnSends,
                                             { controller.setComposerReturnSends(it) }, stringResource(R.string.settings_return_sends_hint),

@@ -3,9 +3,9 @@ package dev.oldwinter.lingerx.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +13,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,10 +38,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,9 +51,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,6 +68,11 @@ import dev.oldwinter.lingerx.core.CompanionSurfacesController
 import dev.oldwinter.lingerx.core.QuickTalkAudioRecorder
 import dev.oldwinter.lingerx.core.QuickTalkBeat
 import dev.oldwinter.lingerx.core.QuickTalkPendingItemDto
+import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
+import dev.oldwinter.lingerx.core.TownHapticEvent
+import dev.oldwinter.lingerx.ui.components.QuickTalkPttState
+import dev.oldwinter.lingerx.ui.components.QuickTalkPttStateMachine
+import dev.oldwinter.lingerx.ui.components.QuickTalkPttTransition
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
@@ -99,12 +113,20 @@ fun QuickTalkSheet(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val emptyAudioErr = stringResource(R.string.companion_quicktalk_err_empty_audio)
 
     val recorder = remember(context.applicationContext) {
         QuickTalkAudioRecorder(context.applicationContext.cacheDir)
     }
+    val focusGuard = remember(context) { SpeechAudioFocusGuard(context) }
+    val lockDragThresholdPx = with(density) { 64.dp.toPx() }
+    val pttMachine = remember(lockDragThresholdPx) {
+        QuickTalkPttStateMachine(lockDragThresholdPx = lockDragThresholdPx)
+    }
+    var pttState by remember { mutableStateOf(QuickTalkPttState.IDLE) }
+    var pttLockProgress by remember { mutableFloatStateOf(0f) }
 
     var replyPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var replyPlaying by remember(state.result?.audioPath) { mutableStateOf(false) }
@@ -112,6 +134,7 @@ fun QuickTalkSheet(
     val waveformSamples = remember { mutableStateListOf<Float>() }
 
     fun stopReplyAudio() {
+        focusGuard.abandon()
         val mp = replyPlayer
         replyPlayer = null
         replyPlaying = false
@@ -128,23 +151,23 @@ fun QuickTalkSheet(
         val mp = MediaPlayer()
         replyPlayer = mp
         val res = runCatching {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
+            mp.setAudioAttributes(focusGuard.audioAttributes)
             mp.setDataSource(path)
             mp.setOnPreparedListener { ready ->
-                runCatching {
-                    ready.start()
-                    replyPlaying = true
-                }.onFailure {
+                if (focusGuard.request { stopReplyAudio() }) {
+                    runCatching {
+                        ready.start()
+                        replyPlaying = true
+                    }.onFailure {
+                        stopReplyAudio()
+                    }
+                } else {
                     stopReplyAudio()
                 }
             }
             mp.setOnCompletionListener {
                 replyPlaying = false
+                focusGuard.abandon()
             }
             mp.setOnErrorListener { _, _, _ ->
                 stopReplyAudio()
@@ -159,12 +182,13 @@ fun QuickTalkSheet(
 
     DisposableEffect(Unit) {
         onDispose {
+            pttMachine.reset()
             recorder.release()
             stopReplyAudio()
         }
     }
 
-    fun beginCapture() {
+    fun beginCapture(): Boolean {
         stopReplyAudio()
         waveformSamples.clear()
         val langTag = Locale.getDefault().language.orEmpty()
@@ -180,6 +204,10 @@ fun QuickTalkSheet(
             },
             onAutoStopped = { clip ->
                 scope.launch(Dispatchers.Main) {
+                    pttMachine.reset()
+                    pttState = QuickTalkPttState.IDLE
+                    pttLockProgress = 0f
+                    haptics?.pttRelease()
                     if (clip != null) {
                         controller.transcribeAndSubmitQuickTalk(
                             wavFilePath = clip.file.absolutePath,
@@ -194,13 +222,21 @@ fun QuickTalkSheet(
             },
             onError = { errMsg ->
                 scope.launch(Dispatchers.Main) {
+                    pttMachine.reset()
+                    pttState = QuickTalkPttState.IDLE
+                    pttLockProgress = 0f
                     controller.reportQuickTalkError(errMsg)
                 }
             },
         )
         if (started) {
             controller.setQuickTalkRecording(recording = true, elapsedMs = 0L, level = 0f)
+        } else {
+            pttMachine.reset()
+            pttState = QuickTalkPttState.IDLE
+            pttLockProgress = 0f
         }
+        return started
     }
 
     fun stopCaptureAndSubmit() {
@@ -222,32 +258,61 @@ fun QuickTalkSheet(
         }
     }
 
+    fun firePttHaptic(event: TownHapticEvent?) {
+        when (event) {
+            TownHapticEvent.PTT_PRESS -> haptics?.pttPress()
+            TownHapticEvent.PTT_LOCK -> haptics?.pttLock()
+            TownHapticEvent.PTT_RELEASE -> haptics?.pttRelease()
+            else -> Unit
+        }
+    }
+
+    fun applyPttTransition(transition: QuickTalkPttTransition) {
+        pttState = transition.state
+        if (transition.state != QuickTalkPttState.HOLDING) {
+            pttLockProgress = 0f
+        }
+        firePttHaptic(transition.haptic)
+        when {
+            transition.startCapture -> beginCapture()
+            transition.stopAndSubmit -> stopCaptureAndSubmit()
+            transition.cancelCapture -> {
+                recorder.cancel()
+                waveformSamples.clear()
+                controller.setQuickTalkRecording(recording = false)
+            }
+        }
+    }
+
+    fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            beginCapture()
+            applyPttTransition(pttMachine.onStartHandsFree())
         } else {
             controller.reportQuickTalkMicDenied()
         }
     }
 
     fun onMicToggle() {
-        haptics?.confirm()
         if (state.recording) {
-            stopCaptureAndSubmit()
+            applyPttTransition(pttMachine.onFinishManual())
             return
         }
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            beginCapture()
+        if (hasRecordAudioPermission()) {
+            applyPttTransition(pttMachine.onStartHandsFree())
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
+
+    val latestStateRecording by rememberUpdatedState(state.recording)
 
     fun submitDraft() {
         val clean = state.draftText.trim()
@@ -255,7 +320,7 @@ fun QuickTalkSheet(
         haptics?.confirm()
         stopReplyAudio()
         if (state.recording) {
-            recorder.cancel()
+            applyPttTransition(pttMachine.onCancel())
         }
         controller.submitQuickTalkText(clean, source = "mobile")
     }
@@ -287,6 +352,9 @@ fun QuickTalkSheet(
 
     TownModalSheet(
         onDismissRequest = {
+            pttMachine.reset()
+            pttState = QuickTalkPttState.IDLE
+            pttLockProgress = 0f
             recorder.cancel()
             stopReplyAudio()
             controller.dismissQuickTalk()
@@ -493,7 +561,7 @@ fun QuickTalkSheet(
                 }
 
                 else -> {
-                    // Voice capture card
+                    // Voice capture card (supports both tap-to-talk and press-hold-slide-up-to-lock PTT)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -503,18 +571,37 @@ fun QuickTalkSheet(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        val isHoldingPtt = pttState == QuickTalkPttState.HOLDING
+                        val showHandsFreeControls = state.recording && !isHoldingPtt
+
                         if (state.recording) {
-                            Text(
-                                text = stringResource(
-                                    if (reviewBeforeSend) {
-                                        R.string.companion_quicktalk_recording_review_hint
-                                    } else {
-                                        R.string.companion_quicktalk_recording_hint
-                                    },
-                                ),
-                                style = TownTheme.typography.meta,
-                                color = colors.inkSecondary,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        when {
+                                            isHoldingPtt -> R.string.companion_quicktalk_slide_up_lock
+                                            pttState == QuickTalkPttState.LOCKED -> R.string.companion_quicktalk_locked_recording
+                                            reviewBeforeSend -> R.string.companion_quicktalk_recording_review_hint
+                                            else -> R.string.companion_quicktalk_recording_hint
+                                        },
+                                    ),
+                                    style = TownTheme.typography.meta,
+                                    color = if (isHoldingPtt && pttLockProgress >= 0.6f) colors.ink else colors.inkSecondary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (pttState == QuickTalkPttState.LOCKED) {
+                                    TownIcon(
+                                        resId = R.drawable.ic_town_lock,
+                                        contentDescription = null,
+                                        size = 14.dp,
+                                        tint = colors.dangerDot,
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -533,6 +620,9 @@ fun QuickTalkSheet(
                                     color = colors.ink,
                                 )
                             }
+                        }
+
+                        if (showHandsFreeControls) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -540,9 +630,7 @@ fun QuickTalkSheet(
                                 TownSecondaryButton(
                                     label = stringResource(R.string.common_cancel),
                                     onClick = {
-                                        recorder.cancel()
-                                        waveformSamples.clear()
-                                        controller.setQuickTalkRecording(recording = false)
+                                        applyPttTransition(pttMachine.onCancel())
                                     },
                                 )
                                 TownPrimaryButton(
@@ -559,23 +647,96 @@ fun QuickTalkSheet(
                                 )
                             }
                         } else {
-                            TownPrimaryButton(
-                                label = stringResource(R.string.companion_quicktalk_tap_to_talk),
-                                leadingIconRes = R.drawable.ic_town_mic,
-                                onClick = { onMicToggle() },
-                                modifier = Modifier.fillMaxWidth(),
+                            // Kept stably mounted across IDLE -> HOLDING so the active pointer gesture
+                            // is never torn down when state.recording flips true.
+                            val pttLabel = stringResource(
+                                if (isHoldingPtt) {
+                                    R.string.companion_quicktalk_slide_up_lock
+                                } else {
+                                    R.string.companion_quicktalk_tap_to_talk
+                                },
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Start,
+                            val pttButtonShape = TownTheme.shapes.control
+                            val pttContainer = if (isHoldingPtt) colors.dangerDot else colors.ink
+                            val pttContent = if (isHoldingPtt) colors.onFill else colors.onPrimary
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = TownTheme.spacing.touchTarget)
+                                    .clip(pttButtonShape)
+                                    .background(pttContainer)
+                                    .semantics { contentDescription = pttLabel }
+                                    .pointerInput(pttMachine, lockDragThresholdPx) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            if (latestStateRecording) return@awaitEachGesture
+                                            if (!hasRecordAudioPermission()) {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                return@awaitEachGesture
+                                            }
+                                            val startY = down.position.y
+                                            applyPttTransition(pttMachine.onPressDown(SystemClock.uptimeMillis()))
+                                            var pointerEnded = false
+                                            while (!pointerEnded) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id }
+                                                if (change == null) {
+                                                    applyPttTransition(pttMachine.onPointerCancel())
+                                                    pointerEnded = true
+                                                } else if (!change.pressed) {
+                                                    applyPttTransition(pttMachine.onRelease(SystemClock.uptimeMillis()))
+                                                    pointerEnded = true
+                                                } else {
+                                                    val deltaY = change.position.y - startY
+                                                    if (deltaY < 0f && pttMachine.state == QuickTalkPttState.HOLDING) {
+                                                        pttLockProgress = ((-deltaY) / lockDragThresholdPx).coerceIn(0f, 1f)
+                                                        change.consume()
+                                                        applyPttTransition(pttMachine.onDragY(deltaY))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                TownFilterChip(
-                                    label = stringResource(R.string.companion_quicktalk_review_before_send),
-                                    selected = reviewBeforeSend,
-                                    dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
-                                    onClick = { reviewBeforeSend = !reviewBeforeSend },
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TownIcon(
+                                        resId = if (isHoldingPtt) R.drawable.ic_town_lock else R.drawable.ic_town_mic,
+                                        contentDescription = null,
+                                        size = 16.dp,
+                                        tint = pttContent,
+                                    )
+                                    Text(
+                                        text = pttLabel,
+                                        style = TownTheme.typography.button,
+                                        color = pttContent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (!isHoldingPtt) {
+                                Text(
+                                    text = stringResource(R.string.companion_quicktalk_hold_to_talk_hint),
+                                    style = TownTheme.typography.badge,
+                                    color = colors.inkMuted,
                                 )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Start,
+                                ) {
+                                    TownFilterChip(
+                                        label = stringResource(R.string.companion_quicktalk_review_before_send),
+                                        selected = reviewBeforeSend,
+                                        dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
+                                        onClick = { reviewBeforeSend = !reviewBeforeSend },
+                                    )
+                                }
                             }
                         }
                     }

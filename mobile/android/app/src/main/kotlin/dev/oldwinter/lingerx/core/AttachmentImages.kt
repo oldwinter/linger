@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -35,11 +36,58 @@ fun formatAttachmentSize(bytes: Long): String {
 
 internal data class BitmapKey(val visit: WorkspaceVisit, val source: String, val id: String, val maxSide: Int)
 
+internal enum class MemoryTrimAction {
+    NONE,
+    TRIM_QUARTER,
+    EVICT_ALL,
+}
+
+internal interface TrimCapableCache {
+    val maxBytes: Int
+    fun trimToBytes(maxSize: Int)
+    fun evictAll()
+}
+
+internal object AttachmentImageTrimPolicy {
+    fun resolveAction(level: Int): MemoryTrimAction = when {
+        level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> MemoryTrimAction.EVICT_ALL
+        level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> MemoryTrimAction.TRIM_QUARTER
+        else -> MemoryTrimAction.NONE
+    }
+
+    fun targetMaxBytes(maxSize: Int, level: Int): Int? = when (resolveAction(level)) {
+        MemoryTrimAction.NONE -> null
+        MemoryTrimAction.TRIM_QUARTER -> (maxSize / 4).coerceAtLeast(0)
+        MemoryTrimAction.EVICT_ALL -> 0
+    }
+
+    fun applyTrim(cache: TrimCapableCache, level: Int) {
+        when (resolveAction(level)) {
+            MemoryTrimAction.NONE -> Unit
+            MemoryTrimAction.TRIM_QUARTER -> {
+                val target = targetMaxBytes(cache.maxBytes, level) ?: return
+                cache.trimToBytes(target)
+            }
+            MemoryTrimAction.EVICT_ALL -> cache.evictAll()
+        }
+    }
+}
+
 // Never look up a path or URL outside the visit that produced it. A late
 // decode cannot satisfy another visit even if the URL and room ID are reused.
 internal class WorkspaceImages(private val action: String, budget: Int) {
     private val memory = object : LruCache<BitmapKey, Bitmap>(budget) {
         override fun sizeOf(key: BitmapKey, value: Bitmap): Int = value.byteCount
+    }
+
+    private val trimAdapter = object : TrimCapableCache {
+        override val maxBytes: Int get() = memory.maxSize()
+        override fun trimToBytes(maxSize: Int) = memory.trimToSize(maxSize)
+        override fun evictAll() = memory.evictAll()
+    }
+
+    fun trimMemory(level: Int) {
+        AttachmentImageTrimPolicy.applyTrim(trimAdapter, level)
     }
 
     fun cached(source: String, id: String, maxSide: Int): ImageBitmap? {
@@ -75,6 +123,8 @@ object AttachmentImageLoader {
     fun cached(url: String, maxSide: Int) = images.cached("url", url, maxSide)
 
     fun cachedLocalFile(path: String, maxSide: Int) = images.cached("file", path.trim(), maxSide)
+
+    fun trimMemory(level: Int) = images.trimMemory(level)
 
     suspend fun loadLocalFile(path: String, maxSide: Int): Result<ImageBitmap> =
         images.load("file", path.trim(), maxSide, false) {

@@ -189,6 +189,7 @@
 "chat_options_unpin" = "取消置顶";
 "chat_options_voice" = "开始实时语音";
 "chat_send_a11y" = "发送消息";
+"chat_swipe_reply_a11y" = "回复";
 "chat_voice_a11y" = "开始实时语音";
 "chat_web_a11y" = "切换联网访问";
 "chat_web_off_toast" = "已关闭联网访问";
@@ -343,6 +344,8 @@
 "companion_quicktalk_err_transcribe" = "无法转写语音录音。";
 "companion_quicktalk_flush_now" = "立即发送";
 "companion_quicktalk_flushed_toast" = "已发送 %1$lld 条排队快问";
+"companion_quicktalk_hold_to_talk_hint" = "按住说话松开发送，或轻点开启免提录音。";
+"companion_quicktalk_locked_recording" = "已锁定免提录音";
 "companion_quicktalk_open_a11y" = "打开随口问";
 "companion_quicktalk_open_room" = "在房间中打开";
 "companion_quicktalk_open_settings" = "前往设置";
@@ -354,6 +357,7 @@
 "companion_quicktalk_recording_review_hint" = "正在聆听… 点击「停止并转写」可先编辑再发送（最长 60 秒）";
 "companion_quicktalk_review_before_send" = "发送前先确认文字";
 "companion_quicktalk_send_a11y" = "发送快问";
+"companion_quicktalk_slide_up_lock" = "上滑锁定 · 松开发送";
 "companion_quicktalk_stop_reply" = "停止播放";
 "companion_quicktalk_submitting_hint" = "正在向 Another Me 发送问题…";
 "companion_quicktalk_subtitle" = "点击麦克风或直接输入，快速问 Another Me";
@@ -3676,6 +3680,12 @@
 "update_banner_permission" = "请允许安装应用以完成 v%1$@ 更新";
 "update_banner_ready" = "LingerX v%1$@ 已准备就绪";
 "update_banner_verifying" = "正在校验 v%1$@…";
+"ux_pref_power_save_motion_label" = "省电模式动效保护";
+"ux_pref_power_save_motion_subtitle" = "开启系统省电模式时自动暂停循环动效与非关键触感。";
+"ux_pref_rich_haptics_label" = "精细触感反馈";
+"ux_pref_rich_haptics_subtitle" = "为审批、流式回复和手势提供分层触感提示；关闭后仅保留轻触反馈。";
+"ux_pref_swipe_to_reply_label" = "右滑回复消息";
+"ux_pref_swipe_to_reply_subtitle" = "在聊天消息上向右滑动以快速发起或进入回复。";
 "voice_captions" = "转文字";
 "voice_demo_agent_caption" = "检查全部通过，你确认后就可以合并。";
 "voice_demo_agent_caption_2" = "裁剪后的 liblingercore.so 保持在 8.3 MB，16 KB 页对齐已通过验证。";

@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.core
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -63,6 +64,24 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val workspaceJobs = viewModelScope.captureWorkspaceOnLaunch()
     val modes = InterfaceModeStore(application)
     val experimentalFeatures = ExperimentalFeaturesStore(application)
+    val powerObserver = DevicePowerObserver(application.applicationContext)
+    val uxPrefs = UxPreferencesStore(application.applicationContext)
+    private val discoveryGate = DiscoveryLifecycleGate()
+    private val networkObserver = NetworkConnectivityObserver(application.applicationContext) { online ->
+        syncNetworkOnline(online)
+    }
+    private val memoryCallbacks = object : ComponentCallbacks2 {
+        override fun onTrimMemory(level: Int) {
+            AttachmentImageLoader.trimMemory(level)
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() {
+            AttachmentImageLoader.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        }
+    }
     private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
@@ -154,6 +173,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     init {
+        runCatching { powerObserver.start() }
+        runCatching { networkObserver.start() }
+        runCatching { application.registerComponentCallbacks(memoryCallbacks) }
         // A deep link, native navigation event or lock can replace the call
         // without going through the voice screen's Back handler.
         viewModelScope.launch {
@@ -480,7 +502,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 locale = localeTag,
                 isDark = osIsDark,
                 autoConnect = false,
-                startDiscovery = true,
+                startDiscovery = false,
                 demoMode = startInDemo,
             )
             prior?.join()
@@ -533,6 +555,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                     if (_uiState.value.core.suspended) syncSuspended(true)
+                    syncNetworkOnline(networkObserver.isCurrentlyOnline)
+                    applyDiscoveryCommand(discoveryGate.setNativeReady(true))
                     resumeNavigation(boot = true)
                 }
             } else if (startInDemo) {
@@ -2791,14 +2815,40 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun setVoiceForeground(resumed: Boolean) {
         voiceForeground = resumed
+        voiceController.setMeterActive(resumed && _uiState.value.route is AppRoute.Voice)
         if (resumed && !_uiState.value.core.biometricLocked &&
             voicePack.state.value.phase == VoicePackPhase.PERMISSION_REQUIRED) {
             viewModelScope.launch(Dispatchers.IO) { voicePack.refreshStatus() }
         }
     }
 
+    fun setDiscoveryActive(active: Boolean) {
+        applyDiscoveryCommand(discoveryGate.setDesiredActive(active))
+    }
+
+    private fun applyDiscoveryCommand(command: DiscoveryCommand) {
+        when (command) {
+            DiscoveryCommand.NONE -> Unit
+            DiscoveryCommand.START -> dispatchAsync("discovery.start")
+            DiscoveryCommand.STOP -> {
+                if (!_uiState.value.nativeCoreActive) return
+                viewModelScope.launch(Dispatchers.IO) {
+                    CoreBridge.dispatch("discovery.stop")
+                }
+            }
+        }
+    }
+
+    private fun syncNetworkOnline(online: Boolean) {
+        if (!_uiState.value.nativeCoreActive) return
+        viewModelScope.launch(Dispatchers.IO) {
+            CoreBridge.dispatch("lifecycle.setOnline", buildJsonObject { put("online", online) })
+        }
+    }
+
     fun setSuspended(suspended: Boolean) {
         val state = _uiState.value
+        applyDiscoveryCommand(discoveryGate.setSuspended(suspended))
         if (suspended) revokeHostWork(keepApproval = !state.core.prefs.biometricLock && !state.core.biometricLocked)
         if (suspended && (state.core.prefs.biometricLock || state.route is AppRoute.Voice ||
                 state.activeVoiceSession != null || state.minimizedVoice != null)) {
@@ -2897,12 +2947,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        runCatching { powerObserver.stop() }
+        runCatching { networkObserver.stop() }
+        runCatching { getApplication<Application>().unregisterComponentCallbacks(memoryCallbacks) }
+        val stopDiscoveryOnClose = discoveryGate.reset() == DiscoveryCommand.STOP
         runCatching { onDevice.close() }
         runStopCoordinator.clear()
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release()
         val prior = pendingStop
         pendingStop = voiceClient.close {
             prior?.join()
+            if (stopDiscoveryOnClose) {
+                runCatching { CoreBridge.dispatch("discovery.stop") }
+            }
             CoreBridge.stop()
         }
         super.onCleared()

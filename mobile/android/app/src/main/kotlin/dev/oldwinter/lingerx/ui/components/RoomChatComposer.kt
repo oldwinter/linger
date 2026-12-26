@@ -3,6 +3,8 @@ package dev.oldwinter.lingerx.ui.components
 import androidx.compose.foundation.layout.heightIn
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +14,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,8 +34,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +46,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -48,6 +58,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ContextGaugePresentation
 import dev.oldwinter.lingerx.core.CoreBridge
@@ -383,11 +394,15 @@ private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
             modifier = Modifier.weight(1f),
         )
         if (isRetry) {
+            val haptics = TownTheme.haptics
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f))
-                    .clickable(enabled = stopControl.enabled, role = Role.Button, onClick = stopControl.onRetryStop)
+                    .clickable(enabled = stopControl.enabled, role = Role.Button) {
+                        haptics?.confirm()
+                        stopControl.onRetryStop()
+                    }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
                 Text(
@@ -396,6 +411,169 @@ private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
                     color = Color.White,
                 )
             }
+        }
+    }
+}
+
+/**
+ * Observes a boolean streaming/generation signal and fires [TownHaptics.streamStart]
+ * and [TownHaptics.streamComplete] strictly on state transitions.
+ */
+@Composable
+fun StreamTransitionHapticEffect(
+    scopeKey: Any?,
+    isStreaming: Boolean,
+) {
+    val haptics = TownTheme.haptics
+    val tracker = remember(scopeKey) { StreamTransitionTracker() }
+    LaunchedEffect(scopeKey, isStreaming) {
+        when (tracker.update(isStreaming)) {
+            StreamHapticSignal.START -> haptics?.streamStart()
+            StreamHapticSignal.COMPLETE -> haptics?.streamComplete()
+            StreamHapticSignal.NONE -> Unit
+        }
+    }
+}
+
+/**
+ * Wraps a chat message bubble with a right-swipe gesture to reply.
+ * Only engages on positive horizontal-dominant drags so vertical LazyColumn
+ * scrolling and horizontal code-block scrolling remain unobstructed.
+ */
+@Composable
+fun SwipeToReplyMessageContainer(
+    enabled: Boolean,
+    onReply: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    if (!enabled) {
+        Box(modifier = modifier.fillMaxWidth()) { content() }
+        return
+    }
+
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    val density = LocalDensity.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val latchThresholdPx = with(density) { 60.dp.toPx() }
+    val tracker = remember(latchThresholdPx) { SwipeToReplyGestureTracker(latchThresholdPx = latchThresholdPx) }
+    val latestOnReply by rememberUpdatedState(onReply)
+    val latestHaptics by rememberUpdatedState(haptics)
+
+    var dragging by remember { mutableStateOf(false) }
+    var targetOffsetPx by remember { mutableFloatStateOf(0f) }
+    var latched by remember { mutableStateOf(false) }
+
+    val animatedOffsetPx by animateFloatAsState(
+        targetValue = targetOffsetPx,
+        animationSpec = if (dragging || reduceMotion) tween(durationMillis = 0) else spring(stiffness = 500f),
+        label = "swipe_reply_offset",
+    )
+
+    val progress = (animatedOffsetPx / latchThresholdPx).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(tracker, touchSlop) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var horizontalLocked = false
+                    var cancelled = false
+                    var lastPos = down.position
+                    val startPos = down.position
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            cancelled = true
+                            break
+                        }
+                        if (!change.pressed) {
+                            break
+                        }
+                        val totalDx = change.position.x - startPos.x
+                        val totalDy = change.position.y - startPos.y
+                        if (!horizontalLocked) {
+                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                                cancelled = true
+                                break
+                            }
+                            if (totalDx < -touchSlop) {
+                                cancelled = true
+                                break
+                            }
+                            if (totalDx > touchSlop && abs(totalDx) > abs(totalDy) * 1.2f) {
+                                horizontalLocked = true
+                                dragging = true
+                                tracker.reset()
+                                val step = tracker.onDrag(totalDx)
+                                targetOffsetPx = step.visualOffsetPx
+                                latched = step.latched
+                                if (step.shouldFireLatchHaptic) {
+                                    latestHaptics?.swipeLatch()
+                                }
+                                change.consume()
+                            }
+                        } else {
+                            val deltaX = change.position.x - lastPos.x
+                            val step = tracker.onDrag(deltaX)
+                            targetOffsetPx = step.visualOffsetPx
+                            latched = step.latched
+                            if (step.shouldFireLatchHaptic) {
+                                latestHaptics?.swipeLatch()
+                            }
+                            change.consume()
+                        }
+                        lastPos = change.position
+                    }
+
+                    dragging = false
+                    targetOffsetPx = 0f
+                    latched = false
+                    if (horizontalLocked && !cancelled) {
+                        if (tracker.onDragEnd()) {
+                            latestOnReply()
+                        }
+                    } else {
+                        tracker.onDragCancel()
+                    }
+                }
+            },
+    ) {
+        if (progress > 0.05f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 6.dp)
+                    .size(30.dp)
+                    .graphicsLayer {
+                        alpha = progress
+                        val scale = 0.72f + 0.28f * progress
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(CircleShape)
+                    .background(if (latched) colors.ink else colors.muted),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_rooms,
+                    contentDescription = stringResource(R.string.chat_swipe_reply_a11y),
+                    size = 15.dp,
+                    tint = if (latched) colors.onPrimary else colors.inkSecondary,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = animatedOffsetPx },
+        ) {
+            content()
         }
     }
 }
