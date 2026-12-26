@@ -33,6 +33,7 @@ import { GlobalSearchDialog } from "../global-search-dialog";
 import type { SearchRoomScope } from "../room-search-scope";
 import {
   clearCommandPalettePins,
+  hasCommandPalettePins,
   MAX_PINNED_COMMAND_PALETTE_ITEMS,
   readCommandPalettePins,
   toggleCommandPalettePin,
@@ -239,6 +240,40 @@ describe("Command Palette F4 enhancements", () => {
     clearLocalAuthenticatedState(queryClient);
     expect(readCommandPalettePins(TENANT_A)).toEqual([]);
     expect(readCommandPalettePins(TENANT_B)).toEqual([]);
+  });
+
+  it("uses the latest pins across quota failures and resumes storage after a successful write", () => {
+    writeCommandPalettePins(TENANT_A, ["dashboard"]);
+    const write = vi
+      .spyOn(window.localStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+    toggleCommandPalettePin(TENANT_A, "settings");
+    const pins = readCommandPalettePins(TENANT_A);
+    expect(pins).toEqual(["dashboard", "settings"]);
+    expect(readCommandPalettePins(TENANT_A)).toBe(pins);
+    expect(readCommandPalettePins(TENANT_B)).toEqual([]);
+    write.mockRestore();
+    toggleCommandPalettePin(TENANT_A, "dashboard");
+    expect(readCommandPalettePins(TENANT_A)).toEqual(["settings"]);
+    window.localStorage.clear();
+    expect(readCommandPalettePins(TENANT_A)).toEqual([]);
+  });
+
+  it("clears unsaved pins and masks stale values when removal fails", () => {
+    writeCommandPalettePins(TENANT_A, ["dashboard"]);
+    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    vi.spyOn(window.localStorage, "removeItem").mockImplementation(() => {
+      throw new DOMException("Read only", "SecurityError");
+    });
+    toggleCommandPalettePin(TENANT_B, "settings");
+    clearCommandPalettePins();
+    expect(readCommandPalettePins(TENANT_A)).toEqual([]);
+    expect(readCommandPalettePins(TENANT_B)).toEqual([]);
+    expect(hasCommandPalettePins()).toBe(false);
   });
 
   it("pins/unpins via hover/focus button without invoking row, stealing input focus, or marking data-voice-risk=never", async () => {

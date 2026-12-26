@@ -62,6 +62,43 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
     expect(readComposerCustomHeight()).toBeNull();
   });
 
+  it("keeps scroll and height independent when storage is readable but full", () => {
+    writeComposerCustomHeight(120);
+    const write = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+    render(<StreamingScrollToggle />);
+    const toggle = screen.getByTestId("streaming-scroll-mode-toggle");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    writeComposerCustomHeight(220);
+    expect(readComposerCustomHeight()).toBe(220);
+    write.mockRestore();
+    writeComposerCustomHeight(250);
+    expect(readStreamingScrollMode()).toBe("stay_at_prompt");
+    expect(localStorage.getItem(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY)).toBe(
+      "250",
+    );
+    writeComposerCustomHeight(null);
+    expect(hasChatUxPreferences()).toBe(true);
+    fireEvent.click(toggle);
+    expect(hasChatUxPreferences()).toBe(false);
+  });
+
+  it("keeps both preferences cleared when the browser rejects removal", () => {
+    writeStreamingScrollMode("stay_at_prompt");
+    writeComposerCustomHeight(220);
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("Read only", "SecurityError");
+    });
+    clearChatUxPreferences();
+    expect(readStreamingScrollMode()).toBe("follow_bottom");
+    expect(readComposerCustomHeight()).toBeNull();
+    expect(hasChatUxPreferences()).toBe(false);
+  });
+
   it("switches streaming scroll mode via ChatUxSettingsRow and in-chat StreamingScrollToggle", async () => {
     defineGlobalProperty(window, "matchMedia", {
       configurable: true,

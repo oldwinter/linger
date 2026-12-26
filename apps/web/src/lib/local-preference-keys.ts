@@ -32,9 +32,12 @@ export function clearAccountPreferenceKeys(): void {
  * This browser's stored keys whose names start with any of the prefixes.
  * Blocked or unavailable storage holds nothing.
  */
-export function storedPreferenceKeys(prefixes: readonly string[]): string[] {
+export function storedPreferenceKeys(
+  prefixes: readonly string[],
+  getStorage: () => Storage = () => window.localStorage,
+): string[] {
   try {
-    const storage = window.localStorage;
+    const storage = getStorage();
     const keys: string[] = [];
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);

@@ -4,6 +4,7 @@ import {
   notifyPreferenceChange,
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
+import { createPreferenceStorage } from "@/lib/preference-storage";
 
 export type StreamingScrollMode = "follow_bottom" | "stay_at_prompt";
 
@@ -21,8 +22,7 @@ export const MAX_COMPOSER_VIEWPORT_RATIO = 0.55;
 
 const CHAT_UX_PREFERENCES_CHANGE_EVENT = "lingerx:chat-ux-preferences-changed";
 
-let fallbackScrollMode: StreamingScrollMode = DEFAULT_STREAMING_SCROLL_MODE;
-let fallbackComposerHeight: number | null = null;
+const storage = createPreferenceStorage(() => window.localStorage);
 
 export function isStreamingScrollMode(
   value: unknown,
@@ -54,45 +54,31 @@ export function clampComposerCustomHeight(
 }
 
 export function readStreamingScrollMode(): StreamingScrollMode {
-  try {
-    const raw = window.localStorage.getItem(STREAMING_SCROLL_STORAGE_KEY);
-    return isStreamingScrollMode(raw) ? raw : DEFAULT_STREAMING_SCROLL_MODE;
-  } catch {
-    return fallbackScrollMode;
-  }
+  const raw = storage.read(STREAMING_SCROLL_STORAGE_KEY);
+  return isStreamingScrollMode(raw) ? raw : DEFAULT_STREAMING_SCROLL_MODE;
 }
 
 export function writeStreamingScrollMode(next: StreamingScrollMode): void {
   if (!isStreamingScrollMode(next)) return;
-  fallbackScrollMode = next;
-  try {
-    if (next === DEFAULT_STREAMING_SCROLL_MODE) {
-      window.localStorage.removeItem(STREAMING_SCROLL_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(STREAMING_SCROLL_STORAGE_KEY, next);
-    }
-  } catch {
-    // Keep operating in restricted or private browser storage contexts.
-  }
+  storage.write(
+    STREAMING_SCROLL_STORAGE_KEY,
+    next === DEFAULT_STREAMING_SCROLL_MODE ? null : next,
+  );
   notifyPreferenceChange(CHAT_UX_PREFERENCES_CHANGE_EVENT);
 }
 
 export function readComposerCustomHeight(): number | null {
-  try {
-    const raw = window.localStorage.getItem(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY);
-    if (raw === null) return null;
-    const parsed = Number(raw);
-    if (
-      !Number.isFinite(parsed) ||
-      parsed < MIN_COMPOSER_RESIZE_HEIGHT ||
-      parsed > MAX_COMPOSER_RESIZE_HEIGHT
-    ) {
-      return null;
-    }
-    return Math.round(parsed);
-  } catch {
-    return fallbackComposerHeight;
+  const raw = storage.read(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY);
+  if (raw === null) return null;
+  const parsed = Number(raw);
+  if (
+    !Number.isFinite(parsed) ||
+    parsed < MIN_COMPOSER_RESIZE_HEIGHT ||
+    parsed > MAX_COMPOSER_RESIZE_HEIGHT
+  ) {
+    return null;
   }
+  return Math.round(parsed);
 }
 
 export function writeComposerCustomHeight(next: number | null): void {
@@ -104,45 +90,23 @@ export function writeComposerCustomHeight(next: number | null): void {
           Math.min(MAX_COMPOSER_RESIZE_HEIGHT, Math.round(next)),
         );
   if (normalized !== null && !Number.isFinite(normalized)) return;
-  fallbackComposerHeight = normalized;
-  try {
-    if (normalized === null) {
-      window.localStorage.removeItem(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(
-        COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY,
-        String(normalized),
-      );
-    }
-  } catch {
-    // Keep operating in restricted or private browser storage contexts.
-  }
+  storage.write(
+    COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY,
+    normalized === null ? null : String(normalized),
+  );
   notifyPreferenceChange(CHAT_UX_PREFERENCES_CHANGE_EVENT);
 }
 
 export function hasChatUxPreferences(): boolean {
-  try {
-    return (
-      window.localStorage.getItem(STREAMING_SCROLL_STORAGE_KEY) !== null ||
-      window.localStorage.getItem(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY) !== null
-    );
-  } catch {
-    return (
-      fallbackScrollMode !== DEFAULT_STREAMING_SCROLL_MODE ||
-      fallbackComposerHeight !== null
-    );
-  }
+  return (
+    storage.read(STREAMING_SCROLL_STORAGE_KEY) !== null ||
+    storage.read(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY) !== null
+  );
 }
 
 export function clearChatUxPreferences(): void {
-  fallbackScrollMode = DEFAULT_STREAMING_SCROLL_MODE;
-  fallbackComposerHeight = null;
-  try {
-    window.localStorage.removeItem(STREAMING_SCROLL_STORAGE_KEY);
-    window.localStorage.removeItem(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY);
-  } catch {
-    // Ignore storage removal errors in restricted contexts.
-  }
+  storage.write(STREAMING_SCROLL_STORAGE_KEY, null);
+  storage.write(COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY, null);
   notifyPreferenceChange(CHAT_UX_PREFERENCES_CHANGE_EVENT);
 }
 
