@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { createJsonLogger, serviceCredential } from "@linger/service-kit/node";
-import { afterEach, describe, expect, it } from "vitest";
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearNodeAirgapLedger,
@@ -18,6 +19,10 @@ import {
   setNodeAirgapEnabled,
   setNodeAirgapSyncState,
 } from "../src/airgap-runtime.js";
+import {
+  createAirgapGuardedLookup,
+  createSsrfGuardedLookup,
+} from "../src/agent/runner-gateway/local-mcp-relay-network.js";
 import { LocalMcpRelay } from "../src/agent/runner-gateway/local-mcp-relay.js";
 import { startHttpHost } from "../src/http-host.js";
 
@@ -348,6 +353,166 @@ describe("node-services Air-Gapped Mode runtime", () => {
     } finally {
       await localSrv.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts in-flight remote LocalMcpRelay streams immediately and rejects connect-time lookup when Airgap turns on", async () => {
+    let upstreamClosedResolve!: () => void;
+    const upstreamClosed = new Promise<void>((resolve) => {
+      upstreamClosedResolve = resolve;
+    });
+    let streamHits = 0;
+    const streamSrv = await startLocalServer((req, res) => {
+      streamHits += 1;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.write('data: {"jsonrpc":"2.0","id":1,"result":{"chunk":1}}\n\n');
+      req.on("close", () => {
+        upstreamClosedResolve();
+      });
+    });
+    const streamPort = new URL(streamSrv.url).port;
+
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    let deferLookup = false;
+    let lookupEnteredResolve!: () => void;
+    let lookupReleaseResolve!: () => void;
+    const lookupEntered = new Promise<void>((resolve) => {
+      lookupEnteredResolve = resolve;
+    });
+    const lookupRelease = new Promise<void>((resolve) => {
+      lookupReleaseResolve = resolve;
+    });
+
+    const relay = new LocalMcpRelay({
+      publicOrigin: httpHost.url,
+      authorizer: {
+        authorizeLocalMcpRelay() {
+          return;
+        },
+      },
+      dnsLookup: async () => {
+        if (deferLookup) {
+          lookupEnteredResolve();
+          await lookupRelease;
+        }
+        return [{ address: "127.0.0.1", family: 4 as const }];
+      },
+    });
+    const unmountRelay = httpHost.mount({
+      prefixes: ["/v1/local-mcp-relay"],
+      fetch: (request) => {
+        const relayId = new URL(request.url).pathname
+          .split("/")
+          .filter(Boolean)
+          .pop()!;
+        return relay.handle(relayId, request);
+      },
+    });
+    httpHost.finishStartup();
+
+    try {
+      const run = {
+        computerId: "comp_stream",
+        tenantId: "tenant_stream",
+        agentId: "agent_stream",
+        runnerRevision: 1,
+        workspaceGrantId: "grant_stream",
+        executionRunRef: "run_stream",
+        executionContextKey: "ctx_stream",
+        runtimeInstanceId: "rt_stream",
+        viewDigest: "digest_stream",
+      };
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      const [remoteDesc] = relay.register({
+        run,
+        expiresAt,
+        servers: [
+          {
+            name: "remote-stream-mcp",
+            url: `http://remote-mcp.example:${streamPort}/sse`,
+            toolNames: ["stream_tool"],
+            allowAllTools: true,
+          },
+        ],
+      });
+      if (!remoteDesc) throw new Error("Expected remote descriptor");
+
+      // 1. Open a live streaming response while Airgap is OFF, then flip Airgap ON.
+      const streamRes = await fetch(remoteDesc.relay_url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${remoteDesc.relay_token}`,
+          "x-linger-operation-id": "op_stream_1",
+          "x-linger-execution-lease-id": "lease_stream_1",
+        },
+      });
+      expect(streamRes.status).toBe(200);
+      const reader = streamRes.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(firstChunk.done).toBe(false);
+      expect(new TextDecoder().decode(firstChunk.value)).toContain("chunk");
+
+      const nextRead = reader.read();
+      setNodeAirgapEnabled(true, "desktop", false);
+      await expect(nextRead).rejects.toThrow();
+      await upstreamClosed;
+
+      // 2. Dial-time lookup rejection: Airgap turns ON while DNS lookup is pending.
+      setNodeAirgapEnabled(false, "desktop", false);
+      deferLookup = true;
+      const hitsBeforeDialRace = streamHits;
+      const racePromise = fetch(remoteDesc.relay_url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${remoteDesc.relay_token}`,
+          "x-linger-operation-id": "op_stream_2",
+          "x-linger-execution-lease-id": "lease_stream_2",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      await lookupEntered;
+      setNodeAirgapEnabled(true, "desktop", false);
+      lookupReleaseResolve();
+      const raceRes = await racePromise;
+      expect(raceRes.status).toBe(503);
+      const raceJson = (await raceRes.json()) as { error?: { code?: string } };
+      expect(raceJson.error?.code).toBe("AIRGAP_BLOCKED");
+      expect(streamHits).toBe(hitsBeforeDialRace);
+
+      // 3. Connect-time lookup functions directly reject queued non-loopback lookups under Airgap.
+      const underlyingLookup = vi.fn(async () => [
+        { address: "93.184.216.34", family: 4 as const },
+      ]);
+      const airgapLookup = createAirgapGuardedLookup(underlyingLookup);
+      const ssrfLookup = createSsrfGuardedLookup(underlyingLookup);
+
+      const airgapErr = await new Promise<Error | null>((resolve) => {
+        airgapLookup("mcp.example.com", { all: false }, (err) => resolve(err));
+      });
+      expect(airgapErr).toBeInstanceOf(AirgapBlockedError);
+
+      const ssrfErr = await new Promise<Error | null>((resolve) => {
+        ssrfLookup("mcp.example.com", { all: false }, (err) => resolve(err));
+      });
+      expect(ssrfErr).toBeInstanceOf(AirgapBlockedError);
+      expect(underlyingLookup).not.toHaveBeenCalled();
+
+      // Strict loopback still resolves under Airgap via createAirgapGuardedLookup.
+      const loopbackAddr = await new Promise<string>((resolve, reject) => {
+        airgapLookup("localhost", { all: false }, (err, addr) => {
+          if (err) reject(err);
+          else resolve(typeof addr === "string" ? addr : "");
+        });
+      });
+      expect(loopbackAddr).toBe("127.0.0.1");
+    } finally {
+      unmountRelay();
+      await relay.close();
+      await httpHost.close();
+      await streamSrv.close();
     }
   });
 });

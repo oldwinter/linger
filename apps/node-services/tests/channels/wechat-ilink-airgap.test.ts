@@ -33,6 +33,15 @@ function silentLogger() {
   return createJsonLogger({ service: "test", write: () => {} });
 }
 
+function capturingLogger(lines: string[]) {
+  return createJsonLogger({
+    service: "test",
+    write: (line) => {
+      lines.push(line);
+    },
+  });
+}
+
 interface RecordedRequest {
   readonly url: string;
   readonly method: string;
@@ -101,19 +110,21 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
         );
       });
 
+      const logLines: string[] = [];
+      const logger = capturingLogger(logLines);
       const makeAdapter = () =>
         new WeChatClawBotAdapter({
           bindingId: "imc_wechat_airgap",
           botToken: "super_secret_bot_token_12345",
           remoteUserId: "user_1@im.wechat",
           fetchImpl: fetchMock,
-          logger: silentLogger(),
+          logger,
         });
 
       const makePairing = () =>
         new WeChatPairingManager({
           fetchImpl: fetchMock,
-          logger: silentLogger(),
+          logger,
         });
 
       const runAllOutboundOperations = async () => {
@@ -175,7 +186,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
               },
             },
             imageOrdinal: 1,
-            logger: silentLogger(),
+            logger,
             fetchImpl: fetchMock,
           }),
         ).rejects.toBeInstanceOf(AirgapBlockedError);
@@ -193,10 +204,22 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
               bytes: new TextEncoder().encode("secret payload"),
               roomSeq: 3,
             },
-            logger: silentLogger(),
+            logger,
             fetchImpl: fetchMock,
           }),
         ).rejects.toBeInstanceOf(AirgapBlockedError);
+      };
+
+      const assertNoSecretLeakAndCdnHost = () => {
+        const snap = getNodeAirgapSnapshot();
+        const serializedSnap = JSON.stringify(snap);
+        expect(serializedSnap).not.toContain("super_secret_bot_token_12345");
+        expect(logLines.join("\n")).not.toContain(
+          "super_secret_bot_token_12345",
+        );
+        expect(
+          snap.events.some((ev) => ev.target === "novac2c.cdn.weixin.qq.com"),
+        ).toBe(true);
       };
 
       // Case 1: pending startup sync state (fail-closed)
@@ -205,6 +228,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       await runAllOutboundOperations();
       expect(requests).toEqual([]);
       expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(6);
+      assertNoSecretLeakAndCdnHost();
 
       // Case 2: failed sync state (fail-closed)
       clearNodeAirgapLedger();
@@ -212,6 +236,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       await runAllOutboundOperations();
       expect(requests).toEqual([]);
       expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(6);
+      assertNoSecretLeakAndCdnHost();
 
       // Case 3: explicit in-memory airgap enabled
       clearNodeAirgapLedger();
@@ -219,6 +244,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       await runAllOutboundOperations();
       expect(requests).toEqual([]);
       expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(6);
+      assertNoSecretLeakAndCdnHost();
 
       // Case 4: disk-persisted airgap activation written by desktop while synced/off in memory
       setNodeAirgapEnabled(false, "test", false);
@@ -235,6 +261,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       await runAllOutboundOperations();
       expect(requests).toEqual([]);
       expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(6);
+      assertNoSecretLeakAndCdnHost();
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
@@ -277,12 +304,13 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       );
     });
 
+    const logLines: string[] = [];
     const adapter = new WeChatClawBotAdapter({
       bindingId: "imc_live_airgap",
       botToken: "live_secret_token",
       remoteUserId: "u1@im.wechat",
       fetchImpl: fetchMock,
-      logger: silentLogger(),
+      logger: capturingLogger(logLines),
     });
 
     const ac = new AbortController();
@@ -306,9 +334,13 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
     expect(
       getNodeAirgapSnapshot().activity_events.length,
     ).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(getNodeAirgapSnapshot())).not.toContain(
+      "live_secret_token",
+    );
+    expect(logLines.join("\n")).not.toContain("live_secret_token");
   });
 
-  it("suppresses notifystop on abort when desktop activates airgap on disk during an active poll", async () => {
+  it("aborts in-flight getUpdates long-poll automatically and suppresses notifystop when desktop activates airgap on disk only", async () => {
     const tmpHome = fs.mkdtempSync(
       path.join(os.tmpdir(), "linger-wechat-disk-stop-"),
     );
@@ -318,6 +350,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       initNodeAirgapFromEnvOrFile({ LINGER_HOME: tmpHome });
 
       const requests: RecordedRequest[] = [];
+      const logLines: string[] = [];
       let pollStartedResolve!: () => void;
       const pollStarted = new Promise<void>((resolve) => {
         pollStartedResolve = resolve;
@@ -338,11 +371,16 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
         if (url.includes("getupdates")) {
           pollStartedResolve();
           return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener(
-              "abort",
-              () => reject(new DOMException("Aborted", "AbortError")),
-              { once: true },
-            );
+            const signal = init?.signal;
+            const onAbort = () =>
+              reject(
+                signal?.reason ?? new DOMException("Aborted", "AbortError"),
+              );
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
           });
         }
         return Promise.resolve(
@@ -355,7 +393,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
         botToken: "disk_secret_token",
         remoteUserId: "u1@im.wechat",
         fetchImpl: fetchMock,
-        logger: silentLogger(),
+        logger: capturingLogger(logLines),
       });
 
       const ac = new AbortController();
@@ -366,7 +404,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       });
 
       await pollStarted;
-      // Desktop writes airgap-state.json before the runner is aborted.
+      // Desktop writes airgap-state.json on disk without calling PUT or ac.abort().
       fs.writeFileSync(
         stateFile,
         JSON.stringify({
@@ -376,10 +414,15 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
           updatedAt: new Date().toISOString(),
         }),
       );
-      ac.abort();
       await startPromise;
 
+      expect(ac.signal.aborted).toBe(false);
       expect(requests.some((r) => r.url.includes("notifystop"))).toBe(false);
+      expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(getNodeAirgapSnapshot())).not.toContain(
+        "disk_secret_token",
+      );
+      expect(logLines.join("\n")).not.toContain("disk_secret_token");
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
@@ -391,6 +434,7 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
       statusStartedResolve = resolve;
     });
     let statusFetchCount = 0;
+    const statusUrls: string[] = [];
 
     const fetchMock: typeof fetch = vi.fn((input, init) => {
       const url = String(input);
@@ -406,17 +450,23 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
         );
       }
       statusFetchCount += 1;
-      statusStartedResolve();
-      return new Promise<Response>((_resolve, reject) => {
-        const signal = init?.signal;
-        const onAbort = () =>
-          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
+      statusUrls.push(url);
+      if (statusFetchCount === 1) {
+        statusStartedResolve();
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = () =>
+            reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ status: "wait" }), { status: 200 }),
+      );
     });
 
     const pairing = new WeChatPairingManager({
@@ -449,6 +499,91 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
     expect(blockedVerify?.status).toBe("failed");
     expect(blockedVerify?.errorCode).toBe("AIRGAP_BLOCKED");
     expect(statusFetchCount).toBe(countAfterAbort);
+
+    // After Airgap is disabled, the rejected verify_code must NOT be replayed on the next poll.
+    setNodeAirgapEnabled(false, "desktop", false);
+    const resumedPoll = await pairing.pollPairing(started.pairingId);
+    expect(resumedPoll?.status).toBe("waiting_scan");
+    expect(statusFetchCount).toBe(countAfterAbort + 1);
+    const resumedUrl = statusUrls.at(-1)!;
+    expect(resumedUrl).not.toContain("verify_code");
+    expect(resumedUrl).not.toContain("123456");
+  });
+
+  it("rejects a WeChat pairing poll response if Airgap turns ON right as ilinkGet resolves", async () => {
+    const fetchMock: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes("get_bot_qrcode")) {
+        return new Response(
+          JSON.stringify({
+            qrcode: "qr_post_await",
+            qrcode_img_content: "https://ilinkai.weixin.qq.com/qr/post-await",
+          }),
+          { status: 200 },
+        );
+      }
+      // Simulate Airgap turning ON just before the already-resolved response returns.
+      setNodeAirgapEnabled(true, "desktop", false);
+      return new Response(
+        JSON.stringify({
+          status: "confirmed",
+          bot_token: "must_not_return_token",
+          ilink_bot_id: "bot_1",
+        }),
+        { status: 200 },
+      );
+    });
+
+    const pairing = new WeChatPairingManager({
+      fetchImpl: fetchMock,
+      logger: silentLogger(),
+    });
+    const started = await pairing.startPairing();
+    const pollRes = await pairing.pollPairing(started.pairingId);
+    expect(pollRes).toEqual({
+      pairingId: started.pairingId,
+      provider: "wechat",
+      status: "failed",
+      errorCode: "AIRGAP_BLOCKED",
+    });
+    expect(JSON.stringify(pollRes)).not.toContain("must_not_return_token");
+  });
+
+  it("emits only a single failed activity event (not complete then failed) when WeChat media AES decryption fails", async () => {
+    const validKey = Buffer.alloc(16, 7);
+    const fetchMock: typeof fetch = vi.fn(
+      async () => new Response(new Uint8Array(15).fill(0xab), { status: 200 }),
+    );
+
+    clearNodeAirgapLedger();
+    const attachment = await downloadWeChatMediaItem({
+      bindingId: "imc_decrypt_fail",
+      allowedOrigin: "https://ilinkai.weixin.qq.com",
+      item: {
+        type: 2,
+        image_item: {
+          media: {
+            full_url: "https://novac2c.cdn.weixin.qq.com/c2c/corrupt-15b",
+            aes_key: validKey.toString("base64"),
+            encrypt_type: 1,
+          },
+        },
+      },
+      imageOrdinal: 1,
+      logger: silentLogger(),
+      fetchImpl: fetchMock,
+    });
+    expect(attachment).toBeUndefined();
+
+    const snap = getNodeAirgapSnapshot();
+    expect(snap.activity_events).toHaveLength(1);
+    expect(snap.activity_events[0]).toMatchObject({
+      source: "channel",
+      kind: "media",
+      target: "novac2c.cdn.weixin.qq.com",
+      received: 15,
+      state: "failed",
+    });
   });
 
   it("records network activity events for normal non-Airgap WeChat pairing, messaging, media, and graceful shutdown", async () => {
@@ -591,6 +726,12 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
     expect(kinds.has("sync")).toBe(true);
     expect(kinds.has("text")).toBe(true);
     expect(kinds.has("media")).toBe(true);
+    expect(
+      snap.activity_events.some(
+        (e) => e.kind === "media" && e.target === "novac2c.cdn.weixin.qq.com",
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(snap)).not.toContain("tok_ok");
   });
 
   it("blocks direct fetchSelfHosted calls under Airgap without DNS lookup or custom-Agent bypass", async () => {
@@ -611,6 +752,33 @@ describe("WeChat ClawBot iLink & Global Undici Air-Gapped Mode security", () => 
     ).rejects.toBeInstanceOf(AirgapBlockedError);
     expect(lookupMock).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+
+    // Lookup-time airgap guard in the custom Agent branch when Airgap flips ON after pre-validation.
+    setNodeAirgapEnabled(false, "desktop", false);
+    clearNodeAirgapLedger();
+    lookupMock.mockClear();
+    let customAgentErr: unknown;
+    try {
+      await fetchSelfHosted(
+        "https://chat.example.com/api/v4/users/me",
+        { method: "GET", signal: AbortSignal.timeout(2000) },
+        false,
+        undefined,
+        lookupMock,
+        () => {
+          setNodeAirgapEnabled(true, "desktop", false);
+        },
+      );
+    } catch (err) {
+      customAgentErr = err;
+    }
+    expect(customAgentErr).toBeDefined();
+    const cause = (customAgentErr as { cause?: { code?: string } })?.cause;
+    expect(cause).toBeInstanceOf(AirgapBlockedError);
+    expect(cause?.code).toBe("AIRGAP_BLOCKED");
+    // lookupMock ran once for pre-validation before Airgap flipped ON, and 0 times at connect time.
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+    expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThanOrEqual(1);
   });
 
   it("enforces fail-closed global Undici guard for disk-activated airgap and pending/failed sync states while permitting strict loopback", async () => {

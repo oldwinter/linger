@@ -208,6 +208,7 @@ export async function downloadWeChatMediaItem(
     );
   }
 
+  let receivedBytes = 0;
   try {
     const res = await options.fetchImpl(downloadUrl, {
       method: "GET",
@@ -241,18 +242,19 @@ export async function downloadWeChatMediaItem(
       });
       return undefined;
     }
+    receivedBytes = rawBytes.byteLength;
+    const plain = aesKey
+      ? new Uint8Array(decryptAesEcb(rawBytes, aesKey))
+      : rawBytes;
     recordNodeNetworkActivity({
       source: "channel",
       kind: "media",
       targetUrlOrHost: targetHost,
       boundary: "internet",
       sent: 0,
-      received: rawBytes.byteLength,
+      received: receivedBytes,
       state: "complete",
     });
-    const plain = aesKey
-      ? new Uint8Array(decryptAesEcb(rawBytes, aesKey))
-      : rawBytes;
     let filename = defaultName;
     if (item.type === ITEM_TYPE_IMAGE) {
       const sniffed = sniffImageFormat(plain);
@@ -271,7 +273,7 @@ export async function downloadWeChatMediaItem(
       targetUrlOrHost: targetHost,
       boundary: "internet",
       sent: 0,
-      received: 0,
+      received: receivedBytes,
       state:
         options.abortSignal?.aborted || guarded.isAirgapAborted()
           ? "cancelled"

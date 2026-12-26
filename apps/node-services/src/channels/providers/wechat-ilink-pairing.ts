@@ -113,6 +113,20 @@ export class WeChatPairingManager implements ChannelPairingProvider {
       await session.inFlight.catch(() => undefined);
       if (this.#sessions.get(pairingId) !== session) return undefined;
     }
+    if (isNodeAirgapBlockingOutbound()) {
+      session.pendingVerifyCode = undefined;
+      recordNodeAirgapBlocked(
+        "channel",
+        "auth",
+        resolveWeChatActivityTarget(session.currentBaseUrl),
+      );
+      return {
+        pairingId: session.pairingId,
+        provider: "wechat",
+        status: "failed",
+        errorCode: AIRGAP_ERROR_CODE,
+      };
+    }
     session.pendingVerifyCode = verifyCode.trim();
     return this.#pollSerialized(session);
   }
@@ -130,6 +144,7 @@ export class WeChatPairingManager implements ChannelPairingProvider {
 
   async #pollOnce(session: ActiveWeChatPairing): Promise<PairingPollResult> {
     if (isNodeAirgapBlockingOutbound()) {
+      session.pendingVerifyCode = undefined;
       recordNodeAirgapBlocked(
         "channel",
         "auth",
@@ -160,6 +175,20 @@ export class WeChatPairingManager implements ChannelPairingProvider {
         activityKind: "auth",
         fetchImpl: this.#fetchImpl,
       });
+      if (isNodeAirgapBlockingOutbound()) {
+        session.pendingVerifyCode = undefined;
+        recordNodeAirgapBlocked(
+          "channel",
+          "auth",
+          resolveWeChatActivityTarget(session.currentBaseUrl),
+        );
+        return {
+          pairingId: session.pairingId,
+          provider: "wechat",
+          status: "failed",
+          errorCode: AIRGAP_ERROR_CODE,
+        };
+      }
       resp = JSON.parse(raw) as QRStatusResp;
     } catch (err) {
       if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {

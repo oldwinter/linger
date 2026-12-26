@@ -206,12 +206,34 @@ function guardedLookup(
   ) => void,
 ) => void {
   return (hostname, options, callback) => {
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked("channel", "sync", hostname);
+      callback(
+        new AirgapBlockedError(
+          "Air-Gapped Mode blocked self-hosted channel traffic.",
+        ),
+        "",
+        0,
+      );
+      return;
+    }
     const validateRecords = (
       error: NodeJS.ErrnoException | null,
       records: { address: string; family: number }[],
     ) => {
       if (error) {
         callback(error, "", 0);
+        return;
+      }
+      if (isNodeAirgapBlockingOutbound()) {
+        recordNodeAirgapBlocked("channel", "sync", hostname);
+        callback(
+          new AirgapBlockedError(
+            "Air-Gapped Mode blocked self-hosted channel traffic.",
+          ),
+          "",
+          0,
+        );
         return;
       }
       try {
@@ -321,11 +343,16 @@ export async function fetchSelfHosted(
     connect: { lookup: guardedLookup(allowPrivateNetwork, lookupImpl) },
   });
   onBeforePhysicalFetch?.();
-  return fetch(normalized, {
-    ...init,
-    redirect: "manual",
-    dispatcher,
-  } as RequestInit & { dispatcher: Agent });
+  try {
+    return await fetch(normalized, {
+      ...init,
+      redirect: "manual",
+      dispatcher,
+    } as RequestInit & { dispatcher: Agent });
+  } catch (error) {
+    void dispatcher.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 export function redactSelfHostedSecret(value: string, secret: string): string {

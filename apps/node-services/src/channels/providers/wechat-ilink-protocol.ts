@@ -318,6 +318,34 @@ export function resolveWeChatActivityTarget(urlOrBase: string): string {
   return WECHAT_ILINK_DEFAULT_HOST;
 }
 
+export function createWeChatAirgapStopGuard(params: {
+  readonly callerSignal?: AbortSignal;
+  readonly activityKind: WeChatActivityKind;
+  readonly targetHost: string;
+  readonly message: string;
+}): WeChatGuardedSignal {
+  const airgapController = new AbortController();
+  const triggerAirgap = (): void => {
+    if (airgapController.signal.aborted) return;
+    recordNodeAirgapBlocked("channel", params.activityKind, params.targetHost);
+    airgapController.abort(new AirgapBlockedError(params.message));
+  };
+  const off = onNodeAirgapChange((blocking) => {
+    if (blocking) triggerAirgap();
+  });
+  if (isNodeAirgapBlockingOutbound()) {
+    triggerAirgap();
+  }
+  const signals: AbortSignal[] = [airgapController.signal];
+  if (params.callerSignal) signals.push(params.callerSignal);
+  return {
+    signal:
+      signals.length === 1 ? airgapController.signal : AbortSignal.any(signals),
+    isAirgapAborted: () => airgapController.signal.aborted,
+    cleanup: off,
+  };
+}
+
 /**
  * Combines a timeout signal, an optional caller AbortSignal, and a live
  * Air-Gapped Mode abort controller so toggling Air-Gapped Mode ON aborts
@@ -329,31 +357,19 @@ export function buildWeChatAirgapGuard(params: {
   readonly activityKind: WeChatActivityKind;
   readonly targetHost: string;
 }): WeChatGuardedSignal {
-  const airgapController = new AbortController();
-  const triggerAirgap = (): void => {
-    if (airgapController.signal.aborted) return;
-    recordNodeAirgapBlocked("channel", params.activityKind, params.targetHost);
-    airgapController.abort(
-      new AirgapBlockedError(
-        "Air-Gapped Mode is active: WeChat iLink request aborted.",
-      ),
-    );
-  };
-  const off = onNodeAirgapChange((blocking) => {
-    if (blocking) triggerAirgap();
+  const stopGuard = createWeChatAirgapStopGuard({
+    ...(params.callerSignal ? { callerSignal: params.callerSignal } : {}),
+    activityKind: params.activityKind,
+    targetHost: params.targetHost,
+    message: "Air-Gapped Mode is active: WeChat iLink request aborted.",
   });
-  if (isNodeAirgapBlockingOutbound()) {
-    triggerAirgap();
-  }
-  const signals: AbortSignal[] = [
-    AbortSignal.timeout(params.timeoutMs),
-    airgapController.signal,
-  ];
-  if (params.callerSignal) signals.push(params.callerSignal);
   return {
-    signal: AbortSignal.any(signals),
-    isAirgapAborted: () => airgapController.signal.aborted,
-    cleanup: off,
+    signal: AbortSignal.any([
+      AbortSignal.timeout(params.timeoutMs),
+      stopGuard.signal,
+    ]),
+    isAirgapAborted: stopGuard.isAirgapAborted,
+    cleanup: stopGuard.cleanup,
   };
 }
 
