@@ -232,18 +232,18 @@ export function formatOptionalPackDuration(
 ): string {
   const safeDurationMs =
     Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
-  if (safeDurationMs < 1000) {
-    return t(ux.durationMilliseconds, { ms: Math.round(safeDurationMs) });
+  const roundedMs = Math.round(safeDurationMs);
+  if (roundedMs < 1000) {
+    return t(ux.durationMilliseconds, { ms: roundedMs });
+  }
+
+  const tenthsOfSeconds = Math.round(safeDurationMs / 100);
+  if (tenthsOfSeconds < 600) {
+    return t(ux.durationSeconds, { seconds: String(tenthsOfSeconds / 10) });
   }
 
   const roundedSeconds = Math.round(safeDurationMs / 1000);
-  if (safeDurationMs < 60_000) {
-    const renderedSeconds = String(Number((safeDurationMs / 1000).toFixed(1)));
-    return t(ux.durationSeconds, { seconds: renderedSeconds });
-  }
-
-  const roundedMinutes = Math.round(roundedSeconds / 60);
-  if (safeDurationMs < 3_600_000) {
+  if (roundedSeconds < 3_600) {
     const minutes = Math.floor(roundedSeconds / 60);
     const seconds = roundedSeconds % 60;
     return seconds === 0
@@ -251,6 +251,7 @@ export function formatOptionalPackDuration(
       : t(ux.durationMinutesSeconds, { minutes, seconds });
   }
 
+  const roundedMinutes = Math.round(roundedSeconds / 60);
   const hours = Math.floor(roundedMinutes / 60);
   const minutes = roundedMinutes % 60;
   return minutes === 0

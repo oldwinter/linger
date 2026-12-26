@@ -18,6 +18,7 @@ import {
   setLanguage,
 } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import optionalPacksAuditUxZhCN from "@/i18n/locales/lingerx/optional-packs-audit-ux.zh-CN.json";
 import NetworkActivityPanel from "./network-activity-panel";
 import type {
   OptionalPackPlanView,
@@ -60,11 +61,17 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     expect(formatOptionalPackDuration(-1, english)).toBe("0 ms");
     expect(formatOptionalPackDuration(Number.NaN, english)).toBe("0 ms");
     expect(formatOptionalPackDuration(350, english)).toBe("350 ms");
+    expect(formatOptionalPackDuration(999.6, english)).toBe("1s");
     expect(formatOptionalPackDuration(1000, english)).toBe("1s");
     expect(formatOptionalPackDuration(12400, english)).toBe("12.4s");
+    expect(formatOptionalPackDuration(59960, english)).toBe("1m");
     expect(formatOptionalPackDuration(60000, english)).toBe("1m");
     expect(formatOptionalPackDuration(160782, english)).toBe("2m 41s");
+    expect(formatOptionalPackDuration(3599600, english)).toBe("1h");
     expect(formatOptionalPackDuration(3900000, english)).toBe("1h 5m");
+    expect(formatOptionalPackDuration(Number.POSITIVE_INFINITY, english)).toBe(
+      "0 ms",
+    );
 
     await setLanguage("zh-CN");
     const chinese = getTranslation().t;
@@ -72,14 +79,20 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     expect(formatOptionalPackDuration(-1, chinese)).toBe("0 ms");
     expect(formatOptionalPackDuration(Number.NaN, chinese)).toBe("0 ms");
     expect(formatOptionalPackDuration(350, chinese)).toBe("350 ms");
+    expect(formatOptionalPackDuration(999.6, chinese)).toBe("1 \u79d2");
     expect(formatOptionalPackDuration(1000, chinese)).toBe("1 \u79d2");
     expect(formatOptionalPackDuration(12400, chinese)).toBe("12.4 \u79d2");
+    expect(formatOptionalPackDuration(59960, chinese)).toBe("1 \u5206\u949f");
     expect(formatOptionalPackDuration(60000, chinese)).toBe("1 \u5206\u949f");
     expect(formatOptionalPackDuration(160782, chinese)).toBe(
       "2 \u5206 41 \u79d2",
     );
+    expect(formatOptionalPackDuration(3599600, chinese)).toBe("1 \u5c0f\u65f6");
     expect(formatOptionalPackDuration(3900000, chinese)).toBe(
       "1 \u5c0f\u65f6 5 \u5206\u949f",
+    );
+    expect(formatOptionalPackDuration(Number.POSITIVE_INFINITY, chinese)).toBe(
+      "0 ms",
     );
   });
 
@@ -137,7 +150,7 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
       "optional-pack-computer-use",
     );
     const reviewButton = within(voiceCard).getByRole("button", {
-      name: "Review and install Voice Calls & Meeting Recorder",
+      name: "Review & install Voice Calls & Meeting Recorder",
     });
     const cancelButton = within(computerCard).getByRole("button", {
       name: "Cancel installing Computer-Use & Browser Agent",
@@ -318,7 +331,7 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
 
     // Clicking Review & install reveals source domain, URL, size, and SHA-256 before downloading.
     const reviewButton = within(section).getByRole("button", {
-      name: "Review and install Voice Calls & Meeting Recorder",
+      name: "Review & install Voice Calls & Meeting Recorder",
     });
     expect(reviewButton.getAttribute("data-voice-risk")).toBe("never");
     fireEvent.click(reviewButton);
@@ -387,13 +400,32 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
             "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, and quickjs-wasi.",
           mode: "expert",
           required: false,
-          state: "not-installed",
+          state: "downloading",
           supported: true,
           extractTo: "extensions/computer-use",
           requiresCodesignVerification: true,
         },
       ],
-      downloadHistory: [],
+      downloadHistory: [
+        {
+          id: "dl-zh-160782",
+          at: Date.now(),
+          packId: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          version: "0.7.1",
+          url: "https://github.com/oldwinter/linger/releases/download/v0.7.1/computer-use-darwin-arm64.tar.zst",
+          domain: "github.com",
+          boundary: "internet",
+          sizeBytes: 24_500_000,
+          receivedBytes: 24_500_000,
+          resumedBytes: 0,
+          expectedSha256: "c".repeat(64),
+          actualSha256: "c".repeat(64),
+          sha256Verified: true,
+          durationMs: 160782,
+          status: "completed",
+        },
+      ],
       installAudit: {
         schema: "linger.web-installer-audit/v1",
         installerVersion: "0.7.1",
@@ -448,10 +480,36 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
       within(section).getByText(zhCN.networkActivity.packVoiceLabel),
     ).toBeVisible();
     expect(
-      within(section).getByText(zhCN.networkActivity.packComputerUseLabel),
+      within(
+        within(section).getByTestId("optional-pack-computer-use"),
+      ).getByText(zhCN.networkActivity.packComputerUseLabel),
     ).toBeVisible();
     expect(section.textContent).not.toContain("@livekit/rtc-ffi-bindings");
     expect(section.textContent).not.toContain("quickjs-wasi");
+
+    const reviewButton = within(section).getByRole("button", {
+      name: optionalPacksAuditUxZhCN.optionalPacksAuditUx.reviewInstallAria.replace(
+        "{packName}",
+        zhCN.networkActivity.packVoiceLabel,
+      ),
+    });
+    const cancelButton = within(section).getByRole("button", {
+      name: optionalPacksAuditUxZhCN.optionalPacksAuditUx.cancelInstallAria.replace(
+        "{packName}",
+        zhCN.networkActivity.packComputerUseLabel,
+      ),
+    });
+    expect(reviewButton).toHaveTextContent(
+      zhCN.networkActivity.packReviewInstall,
+    );
+    expect(cancelButton).toHaveTextContent(
+      zhCN.networkActivity.packCancelAction,
+    );
+    expect(section.textContent).toContain(
+      optionalPacksAuditUxZhCN.optionalPacksAuditUx.durationMinutesSeconds
+        .replace("{minutes}", "2")
+        .replace("{seconds}", "41"),
+    );
 
     const auditBox = within(section).getByTestId("web-installer-audit");
     expect(auditBox.textContent).toContain(

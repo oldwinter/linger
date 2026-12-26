@@ -9,7 +9,7 @@ export const optionalPacksAuditUxMessages = defineMessages(
     durationMinutesSeconds: "{minutes}m {seconds}s",
     durationHours: "{hours}h",
     durationHoursMinutes: "{hours}h {minutes}m",
-    reviewInstallAria: "Review and install {packName}",
+    reviewInstallAria: "Review & install {packName}",
     cancelInstallAria: "Cancel installing {packName}",
   },
 );
