@@ -81,10 +81,9 @@ function createClientIdempotencyKey(): string {
   return `btw-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function selectLatestDistillableText(
+function selectLatestDistillableMessage(
   messages: readonly TeamHubMessage[],
-  draft: string,
-): string {
+): TeamHubMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const candidate = messages[index];
     if (
@@ -93,7 +92,7 @@ function selectLatestDistillableText(
       typeof candidate.raw_message === "string" &&
       candidate.raw_message.trim()
     ) {
-      return candidate.raw_message.trim();
+      return candidate;
     }
   }
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -103,10 +102,10 @@ function selectLatestDistillableText(
       typeof candidate.raw_message === "string" &&
       candidate.raw_message.trim()
     ) {
-      return candidate.raw_message.trim();
+      return candidate;
     }
   }
-  return draft.trim();
+  return undefined;
 }
 
 /**
@@ -377,10 +376,15 @@ export function BtwSideCabin({
     },
   });
 
-  const distillableText = useMemo(
-    () => selectLatestDistillableText(messages, draft),
-    [draft, messages],
+  const sourceMessage = useMemo(
+    () => selectLatestDistillableMessage(messages),
+    [messages],
   );
+  const distillableText = sourceMessage?.raw_message.trim() ?? draft.trim();
+  const replyAuthor =
+    sourceMessage?.author?.kind === "agent"
+      ? compactAriaTarget(sourceMessage.author.display_name)
+      : "";
 
   function handleSendSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
@@ -817,56 +821,46 @@ export function BtwSideCabin({
         ) : null}
 
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          {(() => {
-            const activeAgentName = compactAriaTarget(
-              agentMembers.find((agent) => agent.id === selectedAgentId)
-                ?.displayName,
-            );
-            return (
-              <>
-                <Button
-                  aria-label={
-                    activeAgentName
-                      ? t(uxa.sendSideCabinToComposerTarget, {
-                          agent: activeAgentName,
-                        })
-                      : undefined
-                  }
-                  className="min-h-11 md:min-h-8"
-                  data-testid="btw-send-to-composer"
-                  data-voice-risk="never"
-                  disabled={!distillableText}
-                  onClick={() => handleSendToComposer()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon icon={ArrowTurnBackwardIcon} size={13} />
-                  <span>{t(m.sendToComposerAction)}</span>
-                </Button>
-                <Button
-                  aria-label={
-                    activeAgentName
-                      ? t(uxa.recapSideCabinTarget, {
-                          agent: activeAgentName,
-                        })
-                      : undefined
-                  }
-                  className="min-h-11 md:min-h-8"
-                  data-testid="btw-recap-and-steer"
-                  data-voice-risk="never"
-                  disabled={!distillableText && !cabinId}
-                  onClick={() => handleOpenRecapReview()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon icon={SentIcon} size={13} />
-                  <span>{t(m.recapAndSteerAction)}</span>
-                </Button>
-              </>
-            );
-          })()}
+          <Button
+            aria-label={
+              replyAuthor
+                ? t(uxa.sendSideCabinToComposerTarget, {
+                    agent: replyAuthor,
+                  })
+                : undefined
+            }
+            className="min-h-11 md:min-h-8"
+            data-testid="btw-send-to-composer"
+            data-voice-risk="never"
+            disabled={!distillableText}
+            onClick={() => handleSendToComposer()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={ArrowTurnBackwardIcon} size={13} />
+            <span>{t(m.sendToComposerAction)}</span>
+          </Button>
+          <Button
+            aria-label={
+              replyAuthor
+                ? t(uxa.recapSideCabinTarget, {
+                    agent: replyAuthor,
+                  })
+                : undefined
+            }
+            className="min-h-11 md:min-h-8"
+            data-testid="btw-recap-and-steer"
+            data-voice-risk="never"
+            disabled={!distillableText && !cabinId}
+            onClick={() => handleOpenRecapReview()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={SentIcon} size={13} />
+            <span>{t(m.recapAndSteerAction)}</span>
+          </Button>
         </div>
 
         <form
