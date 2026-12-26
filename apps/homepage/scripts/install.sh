@@ -252,6 +252,12 @@ is_dir_writable() {
 }
 
 if [ -n "$CUSTOM_INSTALL_DIR" ]; then
+  if [ "$TARGET" = "macos-aarch64" ]; then
+    # Keep the root slash for validation, and preserve spaces in bundle names.
+    while [ "$CUSTOM_INSTALL_DIR" != "/" ] && [ "${CUSTOM_INSTALL_DIR%/}" != "$CUSTOM_INSTALL_DIR" ]; do
+      CUSTOM_INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}"
+    done
+  fi
   case "$CUSTOM_INSTALL_DIR" in
     "/" | "." | "..")
       die "Refusing unsafe LINGERX_INSTALL_DIR: $CUSTOM_INSTALL_DIR"
@@ -260,7 +266,7 @@ if [ -n "$CUSTOM_INSTALL_DIR" ]; then
   if [ "$TARGET" = "macos-aarch64" ]; then
     case "$CUSTOM_INSTALL_DIR" in
       *.app) INSTALL_DIR="$CUSTOM_INSTALL_DIR" ;;
-      *) INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}/LingerX.app" ;;
+      *) INSTALL_DIR="$CUSTOM_INSTALL_DIR/LingerX.app" ;;
     esac
   else
     INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}"
@@ -316,6 +322,10 @@ VERSION="$(json_get_string "$FLAT_JSON" "version")"
 
 if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
   die "Release metadata returned invalid version: $VERSION"
+fi
+
+if [ -n "$PINNED_VERSION" ] && [ "$VERSION" != "$CLEAN_VERSION" ]; then
+  die "Requested v$CLEAN_VERSION but release metadata returned v$VERSION"
 fi
 
 ASSET_URL="$(json_get_string "$FLAT_JSON" "${TARGET_KEY}_url")"

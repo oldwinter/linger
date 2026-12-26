@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -491,6 +492,22 @@ func Wait(lastConversation pgtype.Timestamptz, now time.Time, quiet time.Duratio
 	return max(0, lastConversation.Time.Add(quiet).Sub(now))
 }
 
+// routineInstructionRef marks the first line of an oversized scheduled wake.
+// That line remains usable by older workers and when the complete instruction
+// plus guidance and mention would exceed the 50,000-character Message limit.
+const routineInstructionRef = "[routine-instruction:v1] "
+
+func deliveryBody(wake store.ProactivePendingWake, mention string) string {
+	if (wake.Source == SourceRoutine || wake.Source == SourceScheduled) && wake.FiredRoutineInstruction.Valid && strings.HasPrefix(wake.Body, routineInstructionRef) {
+		_, guidance, ok := strings.Cut(wake.Body, "\n")
+		full := guidance + wake.FiredRoutineInstruction.String
+		if ok && utf8.RuneCountInString(mention)+1+utf8.RuneCountInString(full) <= 50_000 {
+			return full
+		}
+	}
+	return wake.Body
+}
+
 func deliverOne(ctx context.Context, queries *store.Queries, wake store.ProactivePendingWake) error {
 	author, err := queries.GetActor(ctx, store.GetActorParams{ID: wake.AuthorActorID, TenantID: wake.TenantID})
 	if err != nil {
@@ -500,9 +517,10 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 	if err != nil {
 		return err
 	}
+	mention := "@" + agent.DisplayName
 	content, err := messagecreation.Normalize([]messagecreation.Segment{
-		{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
-		{Type: "text", Content: " " + wake.Body},
+		{Type: "reference", Content: mention, Target: agent.ID, TargetType: "agent"},
+		{Type: "text", Content: " " + deliveryBody(wake, mention)},
 	})
 	if err != nil {
 		return err

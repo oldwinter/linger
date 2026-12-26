@@ -21,6 +21,7 @@ import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -547,7 +548,9 @@ export function WorkItemListView({
                                 <span
                                   aria-label={t(m.assignedTo, {
                                     names: assignees
-                                      .map(({ actor }) => actor.display_name)
+                                      .map(({ actor }) =>
+                                        actorDisplayName(actor, t),
+                                      )
                                       .join(", "),
                                   })}
                                   className="flex items-center -space-x-1"
@@ -557,12 +560,12 @@ export function WorkItemListView({
                                     <span
                                       className="rounded-full ring-2 ring-card"
                                       key={actor.id}
-                                      title={actor.display_name}
+                                      title={actorDisplayName(actor, t)}
                                     >
                                       <ActorAvatar
                                         actorId={actor.id}
                                         kind={actor.kind}
-                                        name={actor.display_name}
+                                        name={actorDisplayName(actor, t)}
                                         size="micro"
                                       />
                                     </span>
@@ -847,7 +850,9 @@ export function WorkItemListView({
                                   <span
                                     aria-label={t(m.assignedTo, {
                                       names: assignees
-                                        .map(({ actor }) => actor.display_name)
+                                        .map(({ actor }) =>
+                                          actorDisplayName(actor, t),
+                                        )
                                         .join(", "),
                                     })}
                                     className="flex items-center -space-x-1"
@@ -857,12 +862,12 @@ export function WorkItemListView({
                                       <span
                                         className="rounded-full ring-2 ring-card"
                                         key={actor.id}
-                                        title={actor.display_name}
+                                        title={actorDisplayName(actor, t)}
                                       >
                                         <ActorAvatar
                                           actorId={actor.id}
                                           kind={actor.kind}
-                                          name={actor.display_name}
+                                          name={actorDisplayName(actor, t)}
                                           size="micro"
                                         />
                                       </span>
@@ -924,6 +929,9 @@ export function WorkItemListView({
                                 <div className="inline-flex items-center justify-end gap-2">
                                   {!compactForDrawer ? (
                                     <Link
+                                      aria-label={t(m.whatHappenedFor, {
+                                        title: item.title,
+                                      })}
                                       className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
                                       to={workItemStoryPath(tenantId, item.id)}
                                     >

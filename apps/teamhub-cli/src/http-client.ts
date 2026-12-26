@@ -226,7 +226,8 @@ export function createTeamHubClient(
             (normalizedCode === "tool_execution_failed" ||
               (operationId !== null &&
                 response.status >= 500 &&
-                normalizedCode !== "service_upgrading"));
+                normalizedCode !== "service_upgrading" &&
+                normalizedCode !== "outbound_circuit_open"));
           throw new CliError(
             // Some routes send UPPER_SNAKE. A code this build does not know
             // still passes through; it gets the generic template and an exit
@@ -381,6 +382,7 @@ const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
 
 const RETRYABLE_REMOTE_CODES = new Set([
   "service_upgrading",
+  "outbound_circuit_open",
   "provider_rate_limited",
   "rate_limited",
   "provider_unavailable",

@@ -122,7 +122,11 @@ export function TeachTaskBrowserSandbox({
           <Icon icon={Globe02Icon} size={14} />
           <span>{t(m.sandboxTitle)}</span>
         </div>
-        <div className="flex flex-wrap items-center gap-1">
+        <div
+          aria-label={t(m.sandboxTitle)}
+          className="flex flex-wrap items-center gap-1"
+          role="group"
+        >
           {SANDBOX_PRESETS.map((preset) => {
             const label =
               preset.id === "expense"
@@ -132,7 +136,8 @@ export function TeachTaskBrowserSandbox({
                   : t(m.sandboxPresetOrder);
             return (
               <button
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                aria-pressed={currentUrl === preset.url}
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   currentUrl === preset.url
                     ? "border-primary/40 bg-primary/10 text-foreground"
                     : "border-border bg-background text-muted-foreground hover:text-foreground"

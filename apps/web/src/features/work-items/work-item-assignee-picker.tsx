@@ -6,6 +6,7 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { tenantActorsQueryOptions } from "@/features/rooms/room-queries";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 
 import { updateFailureMessage } from "./work-item-failure";
@@ -274,7 +275,7 @@ export function WorkItemAssigneePicker({
                       aria-current={
                         choice?.actorId === actor.id ? "true" : undefined
                       }
-                      aria-label={actor.display_name}
+                      aria-label={actorDisplayName(actor, t)}
                       className="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:opacity-50"
                       data-assignee-option
                       disabled={assign.isPending}
@@ -285,11 +286,11 @@ export function WorkItemAssigneePicker({
                       <ActorAvatar
                         actorId={actor.id}
                         kind={actor.kind}
-                        name={actor.display_name}
+                        name={actorDisplayName(actor, t)}
                         size="micro"
                       />
                       <span className="min-w-0 flex-1 truncate">
-                        {actor.display_name}
+                        {actorDisplayName(actor, t)}
                       </span>
                     </button>
                   ))}

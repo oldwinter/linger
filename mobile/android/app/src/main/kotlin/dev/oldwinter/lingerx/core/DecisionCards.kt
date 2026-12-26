@@ -251,10 +251,42 @@ sealed interface DecisionCardPayload {
         val computerApp: RuntimePermissionComputerAppModel? = null,
     ) : DecisionCardPayload {
         val hasExpandableDetails: Boolean
-            get() = !patch.isNullOrBlank() ||
-                (script != null && (script.path.isNotBlank() || script.body.isNotBlank())) ||
-                rationale.isNotBlank() ||
-                (input.isNotBlank() && (input.contains('\n') || input.length > 48))
+            get() {
+                val trimmedInput = input.trim()
+                return !patch.isNullOrBlank() ||
+                    (script != null && (script.path.isNotBlank() || script.body.isNotBlank())) ||
+                    rationale.isNotBlank() ||
+                    (trimmedInput.isNotEmpty() && (trimmedInput.contains('\n') || trimmedInput.length > 48))
+            }
+
+        val everydayDetails: EverydayRuntimePermissionDetails
+            get() = EverydayRuntimePermissionDetails(
+                tool = tool.trim(),
+                input = input.trim(),
+                cwd = cwd?.trim().orEmpty(),
+                patch = patch?.trim().orEmpty(),
+                rationale = rationale.trim(),
+                hasScript = script != null && (script.path.isNotBlank() || script.body.isNotBlank()),
+            )
+    }
+
+    data class EverydayRuntimePermissionDetails(
+        val tool: String,
+        val input: String,
+        val cwd: String,
+        val patch: String,
+        val rationale: String,
+        val hasScript: Boolean,
+    ) {
+        val hasTechnicalDetails: Boolean
+            get() = tool.isNotEmpty() || input.isNotEmpty() || cwd.isNotEmpty() ||
+                patch.isNotEmpty() || hasScript || rationale.isNotEmpty()
+
+        val hasCommandOrCwdBox: Boolean
+            get() = input.isNotEmpty() || cwd.isNotEmpty()
+
+        val isFileChangeSummary: Boolean
+            get() = patch.isNotEmpty()
     }
 
     data class ConnectorWrite(

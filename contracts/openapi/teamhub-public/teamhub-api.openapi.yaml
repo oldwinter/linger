@@ -659,6 +659,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-ephemeral-chat.yaml#/stream'
+  /v0/tenants/{tenantId}/prompt-optimize:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-prompt-optimize.yaml#/optimize'
   /v0/tenants/{tenantId}/another-me:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -8847,6 +8851,26 @@ paths:
           description: The meeting no longer shows in this Human's Meetings.
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/CaptureSessionId'
+    post:
+      tags: [Personal Wiki]
+      operationId: regenerateMeetingSummary
+      summary: Queue regeneration of an unavailable meeting summary for the authenticated Human.
+      description: Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+      responses:
+        '200':
+          description: Updated summary lifecycle state for this meeting.
+          content:
+            application/json:
+              schema: { $ref: '../components/memory-browser.yaml#/components/schemas/MeetingSummaryRegenerateResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/tenants/{tenantId}/personal-profile:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -9371,6 +9395,16 @@ paths:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
   /v0/tenants/{tenantId}/wrapped:
     $ref: '../paths/teamhub-public-wrapped-lingerx.yaml#/tenantWrappedSummary'
+  /v0/tenants/{tenantId}/ops-canvas/snapshot:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasSnapshot'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfter'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfterRule'
+  /v0/tenants/{tenantId}/ops-canvas/layout:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasLayout'
+  /v0/tenants/{tenantId}/ops-canvas/export.canvas:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasExport'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

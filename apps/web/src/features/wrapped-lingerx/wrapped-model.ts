@@ -5,6 +5,9 @@ export type WrappedPeriod = components["schemas"]["WrappedPeriod"];
 export type WrappedArchetypeId = components["schemas"]["WrappedArchetypeId"];
 export type WrappedPaletteId = components["schemas"]["WrappedPaletteId"];
 export type WrappedFingerprint = components["schemas"]["WrappedFingerprint"];
+export type WrappedStoryData = components["schemas"]["WrappedStoryData"];
+export type WrappedModelFamily = components["schemas"]["WrappedModelFamily"];
+export type WrappedDeviceKind = components["schemas"]["WrappedDeviceKind"];
 
 export type WrappedStageId =
   | "intro"
@@ -407,6 +410,167 @@ export function normalizeWrappedSummary(
       seed: finiteNum(raw?.fingerprint?.seed, 1.37),
       recommendedPalette,
     },
+    story: normalizeStoryData(raw?.story),
+  };
+}
+
+function parseModelFamily(raw: unknown): WrappedModelFamily {
+  if (
+    raw === "local" ||
+    raw === "claude" ||
+    raw === "openai" ||
+    raw === "gemini" ||
+    raw === "other"
+  ) {
+    return raw;
+  }
+  return "other";
+}
+
+function parseDeviceKind(raw: unknown): WrappedDeviceKind {
+  if (
+    raw === "laptop" ||
+    raw === "desktop" ||
+    raw === "server" ||
+    raw === "mobile"
+  ) {
+    return raw;
+  }
+  return "laptop";
+}
+
+function normalizeStoryData(
+  raw: WrappedStoryData | null | undefined,
+): WrappedStoryData {
+  const dailyActivity = Array.isArray(raw?.dailyActivity)
+    ? raw.dailyActivity
+        .filter(isRecord)
+        .filter((d) => typeof d.day === "string" && d.day.length >= 10)
+        .map((d) => ({
+          day: String(d.day),
+          totalEvents: Math.max(0, Math.round(finiteNum(d.totalEvents, 0))),
+          userMessages: Math.max(0, Math.round(finiteNum(d.userMessages, 0))),
+          agentEvents: Math.max(0, Math.round(finiteNum(d.agentEvents, 0))),
+        }))
+    : [];
+
+  const familyTimeline = Array.isArray(raw?.familyTimeline)
+    ? raw.familyTimeline
+        .filter(isRecord)
+        .filter((b) => typeof b.start === "string" && b.start.length > 0)
+        .map((b) => ({
+          start: String(b.start),
+          totalRuns: Math.max(0, Math.round(finiteNum(b.totalRuns, 0))),
+          local: clamp01(finiteNum(b.local, 0)),
+          claude: clamp01(finiteNum(b.claude, 0)),
+          openai: clamp01(finiteNum(b.openai, 0)),
+          gemini: clamp01(finiteNum(b.gemini, 0)),
+          other: clamp01(finiteNum(b.other, 0)),
+        }))
+    : [];
+
+  const mainModelDays = Array.isArray(raw?.mainModelDays)
+    ? raw.mainModelDays
+        .filter(isRecord)
+        .filter(
+          (d) =>
+            typeof d.day === "string" &&
+            d.day.length >= 10 &&
+            typeof d.model === "string" &&
+            d.model.length > 0,
+        )
+        .map((d) => ({
+          day: String(d.day),
+          model: String(d.model),
+          family: parseModelFamily(d.family),
+        }))
+    : [];
+
+  const mainModelRanking = Array.isArray(raw?.mainModelRanking)
+    ? raw.mainModelRanking
+        .filter(isRecord)
+        .filter((r) => typeof r.model === "string" && r.model.length > 0)
+        .map((r) => ({
+          model: String(r.model),
+          family: parseModelFamily(r.family),
+          isLocal: Boolean(r.isLocal),
+          days: Math.max(0, Math.round(finiteNum(r.days, 0))),
+          runs: Math.max(0, Math.round(finiteNum(r.runs, 0))),
+          tokens: Math.max(0, Math.round(finiteNum(r.tokens, 0))),
+        }))
+    : [];
+
+  const devices = Array.isArray(raw?.devices)
+    ? raw.devices
+        .filter(isRecord)
+        .filter((d) => typeof d.label === "string" && d.label.length > 0)
+        .map((d) => ({
+          id: String(d.id || d.label),
+          label: String(d.label),
+          kind: parseDeviceKind(d.kind),
+          status: String(d.status || "offline"),
+        }))
+    : [];
+
+  const agentFlows = Array.isArray(raw?.agentFlows)
+    ? raw.agentFlows
+        .filter(isRecord)
+        .filter(
+          (f) =>
+            typeof f.fromName === "string" &&
+            typeof f.toName === "string" &&
+            f.fromName.length > 0 &&
+            f.toName.length > 0,
+        )
+        .map((f) => ({
+          fromName: String(f.fromName),
+          toName: String(f.toName),
+          count: Math.max(0, Math.round(finiteNum(f.count, 0))),
+        }))
+    : [];
+
+  const highlightRoomDaily = Array.isArray(raw?.highlightRoomDaily)
+    ? raw.highlightRoomDaily
+        .filter(isRecord)
+        .filter((d) => typeof d.day === "string" && d.day.length >= 10)
+        .map((d) => ({
+          day: String(d.day),
+          count: Math.max(0, Math.round(finiteNum(d.count, 0))),
+        }))
+    : [];
+
+  const peakWorkday =
+    raw?.peakWorkday &&
+    typeof raw.peakWorkday.day === "string" &&
+    raw.peakWorkday.day.length >= 10
+      ? {
+          day: String(raw.peakWorkday.day),
+          agentHours: Math.max(0, finiteNum(raw.peakWorkday.agentHours, 0)),
+          totalEvents: Math.max(
+            0,
+            Math.round(finiteNum(raw.peakWorkday.totalEvents, 0)),
+          ),
+          segments: Array.isArray(raw.peakWorkday.segments)
+            ? raw.peakWorkday.segments.filter(isRecord).map((seg) => ({
+                label: String(seg.label || "Agent"),
+                hours: Math.max(0, finiteNum(seg.hours, 0)),
+                count: Math.max(0, Math.round(finiteNum(seg.count, 0))),
+              }))
+            : [],
+        }
+      : undefined;
+
+  return {
+    dailyActivity,
+    familyTimeline,
+    mainModelDays,
+    mainModelRanking,
+    devices,
+    agentFlows,
+    highlightRoomDaily,
+    peakWorkday,
+    totalTokens: Math.max(0, Math.round(finiteNum(raw?.totalTokens, 0))),
+    estimatedCostUsd: Math.max(0, finiteNum(raw?.estimatedCostUsd, 0)),
   };
 }
 
@@ -644,6 +808,299 @@ export function buildSampleWrappedSummary(
       seed: 2.74,
       recommendedPalette: "crimson",
     },
+    story: buildSampleStoryData(year, period, scaled),
+  };
+}
+
+function buildSampleStoryData(
+  year: number,
+  period: WrappedPeriod,
+  scaled: (n: number) => number,
+): WrappedStoryData {
+  const is30d = period === "30d";
+  const spanDays = is30d ? 30 : 284;
+  const baseDate = is30d ? Date.UTC(year, 10, 17) : Date.UTC(year, 0, 14);
+  const dailyActivity: WrappedStoryData["dailyActivity"] = [];
+  const mainModelDays: WrappedStoryData["mainModelDays"] = [];
+  const sampleModels: ReadonlyArray<{
+    readonly model: string;
+    readonly family: WrappedModelFamily;
+  }> = [
+    { model: "omlx/qwen3-32b-4bit", family: "local" },
+    { model: "claude-sonnet-4", family: "claude" },
+    { model: "mlx/gemma-3-27b", family: "local" },
+    { model: "gpt-5.3-codex", family: "openai" },
+  ];
+
+  for (let i = 0; i < spanDays; i++) {
+    const offset = is30d ? i : Math.floor((i * 336) / spanDays);
+    const iso = new Date(baseDate + offset * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    const wave = ((i * 37 + 13) % 29) + 6;
+    const growth = 1 + (i / spanDays) * 0.85;
+    const isPeak = i === Math.floor(spanDays * 0.82);
+    const totalEvents = isPeak
+      ? scaled(188)
+      : Math.max(3, Math.round(wave * growth));
+    const userMessages = Math.max(1, Math.round(totalEvents * 0.42));
+    dailyActivity.push({
+      day: iso,
+      totalEvents,
+      userMessages,
+      agentEvents: Math.max(1, totalEvents - userMessages),
+    });
+    const mIdx = is30d
+      ? i % 5 === 0
+        ? 1
+        : i % 7 === 0
+          ? 2
+          : 0
+      : i > 60 && i < 105
+        ? i % 3 === 0
+          ? 0
+          : 1
+        : i > 170 && i < 205
+          ? i % 2 === 0
+            ? 3
+            : 0
+          : i % 4 === 0
+            ? 2
+            : 0;
+    const pick = sampleModels[mIdx]!;
+    mainModelDays.push({ day: iso, model: pick.model, family: pick.family });
+  }
+
+  const peakDay =
+    dailyActivity[Math.floor(spanDays * 0.82)]?.day ?? `${year}-11-18`;
+  const highlightRoomDaily: WrappedStoryData["highlightRoomDaily"] = [];
+  const hrCount = is30d ? 10 : 28;
+  for (let i = 0; i < hrCount; i++) {
+    const iso = new Date(
+      Date.UTC(year, is30d ? 10 : 6, 18) + i * (is30d ? 2 : 5) * 86_400_000,
+    )
+      .toISOString()
+      .slice(0, 10);
+    highlightRoomDaily.push({ day: iso, count: 6 + ((i * 5) % 16) });
+  }
+
+  const familyTimeline: WrappedStoryData["familyTimeline"] = is30d
+    ? [
+        {
+          start: `${year}-11-18`,
+          totalRuns: 24,
+          local: 0.72,
+          claude: 0.2,
+          openai: 0.08,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-11-25`,
+          totalRuns: 31,
+          local: 0.44,
+          claude: 0.46,
+          openai: 0.1,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-12-02`,
+          totalRuns: 38,
+          local: 0.78,
+          claude: 0.14,
+          openai: 0.08,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-12-09`,
+          totalRuns: 42,
+          local: 0.81,
+          claude: 0.12,
+          openai: 0.07,
+          gemini: 0,
+          other: 0,
+        },
+      ]
+    : [
+        {
+          start: `${year}-02`,
+          totalRuns: 78,
+          local: 0.64,
+          claude: 0.26,
+          openai: 0.1,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-04`,
+          totalRuns: 112,
+          local: 0.36,
+          claude: 0.52,
+          openai: 0.12,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-06`,
+          totalRuns: 142,
+          local: 0.76,
+          claude: 0.16,
+          openai: 0.08,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-08`,
+          totalRuns: 164,
+          local: 0.72,
+          claude: 0.18,
+          openai: 0.1,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-09`,
+          totalRuns: 186,
+          local: 0.38,
+          claude: 0.2,
+          openai: 0.42,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-10`,
+          totalRuns: 214,
+          local: 0.74,
+          claude: 0.16,
+          openai: 0.1,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-11`,
+          totalRuns: 256,
+          local: 0.8,
+          claude: 0.13,
+          openai: 0.07,
+          gemini: 0,
+          other: 0,
+        },
+        {
+          start: `${year}-12`,
+          totalRuns: 192,
+          local: 0.82,
+          claude: 0.12,
+          openai: 0.06,
+          gemini: 0,
+          other: 0,
+        },
+      ];
+
+  return {
+    dailyActivity,
+    familyTimeline,
+    mainModelDays,
+    mainModelRanking: [
+      {
+        model: "omlx/qwen3-32b-4bit",
+        family: "local",
+        isLocal: true,
+        days: scaled(148),
+        runs: scaled(542),
+        tokens: scaled(1840000),
+      },
+      {
+        model: "mlx/gemma-3-27b",
+        family: "local",
+        isLocal: true,
+        days: scaled(58),
+        runs: scaled(292),
+        tokens: scaled(920000),
+      },
+      {
+        model: "claude-sonnet-4",
+        family: "claude",
+        isLocal: false,
+        days: scaled(52),
+        runs: scaled(184),
+        tokens: scaled(640000),
+      },
+      {
+        model: "gpt-5.3-codex",
+        family: "openai",
+        isLocal: false,
+        days: scaled(26),
+        runs: scaled(108),
+        tokens: scaled(410000),
+      },
+    ],
+    devices: [
+      {
+        id: "sample_studio",
+        label: "Mac Studio",
+        kind: "desktop",
+        status: "online",
+      },
+      {
+        id: "sample_laptop",
+        label: "MacBook Pro",
+        kind: "laptop",
+        status: "online",
+      },
+      {
+        id: "sample_mobile",
+        label: "Mobile App",
+        kind: "mobile",
+        status: "online",
+      },
+    ],
+    agentFlows: [
+      {
+        fromName: "Another Me",
+        toName: "System Architect",
+        count: scaled(148),
+      },
+      { fromName: "Another Me", toName: "Deep Reviewer", count: scaled(112) },
+      { fromName: "Another Me", toName: "Research Scout", count: scaled(84) },
+      {
+        fromName: "System Architect",
+        toName: "Deep Reviewer",
+        count: scaled(56),
+      },
+      { fromName: "Another Me", toName: "Morning Editor", count: scaled(44) },
+    ],
+    highlightRoomDaily,
+    peakWorkday: {
+      day: peakDay,
+      agentHours: is30d ? 18.6 : 36.4,
+      totalEvents: scaled(188),
+      segments: [
+        {
+          label: "Architecture & Release Council",
+          hours: is30d ? 7.4 : 14.2,
+          count: scaled(68),
+        },
+        {
+          label: "Morning Signal Digest",
+          hours: is30d ? 4.8 : 9.6,
+          count: scaled(46),
+        },
+        {
+          label: "Overnight Quality Sweep",
+          hours: is30d ? 3.8 : 7.4,
+          count: scaled(38),
+        },
+        {
+          label: "Weekly Memory Consolidation",
+          hours: is30d ? 2.6 : 5.2,
+          count: scaled(24),
+        },
+      ],
+    },
+    totalTokens: scaled(3810000),
+    estimatedCostUsd: is30d ? 24.5 : 142.8,
   };
 }
 

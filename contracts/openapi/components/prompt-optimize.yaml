@@ -1,0 +1,78 @@
+components:
+  schemas:
+    PromptOptimizeMode:
+      type: string
+      enum: [chat, herdr]
+      x-enum-varnames: [PromptOptimizeModeChat, PromptOptimizeModeHerdr]
+    PromptOptimizeRequest:
+      type: object
+      additionalProperties: false
+      required: [prompt]
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 24000
+          description: Unsent draft prompt to refine without persisting to any Room or log.
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional Room ID used to verify membership and prefer the Room's active model.
+        mode:
+          $ref: "#/components/schemas/PromptOptimizeMode"
+        local_only:
+          type: boolean
+          description: >-
+            When true, only bound local models may process the draft; cloud models are never
+            called. Server-side Air-Gap or enterprise cloud-block policies also force local_only.
+    PromptOptimizeResponse:
+      type: object
+      additionalProperties: false
+      required: [prompt, model]
+      properties:
+        prompt:
+          type: string
+        model:
+          type: string
+    PromptOptimizeRouteCandidate:
+      type: object
+      additionalProperties: false
+      required: [computer_id, local_runtime_type]
+      properties:
+        computer_id:
+          type: string
+        local_runtime_type:
+          type: string
+        runtime_model:
+          type: string
+    PromptOptimizeInvocation:
+      type: object
+      additionalProperties: false
+      required:
+        [tenant_id, owner_actor_id, agent_id, computer_id, prompt, local_only]
+      properties:
+        tenant_id:
+          type: string
+        owner_actor_id:
+          type: string
+        agent_id:
+          type: string
+        computer_id:
+          type: string
+        local_runtime_type:
+          type: string
+        runtime_model:
+          type: string
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 24000
+        mode:
+          $ref: "#/components/schemas/PromptOptimizeMode"
+        local_only:
+          type: boolean
+        preferred_routes:
+          type: array
+          items:
+            $ref: "#/components/schemas/PromptOptimizeRouteCandidate"

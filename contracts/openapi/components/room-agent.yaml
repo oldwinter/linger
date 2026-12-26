@@ -212,6 +212,9 @@ components:
         usage:
           $ref: "./room-run-control.yaml#/components/schemas/RoomRunUsageSummary"
           description: Compact token and compaction usage recorded on this Run when available.
+        goal_state:
+          $ref: "./agent-runtime-state.yaml#/components/schemas/GoalState"
+          description: Structured Goal Mode lifecycle state for an Antigravity /goal Run, omitted for ordinary Runs.
         recovery_origin:
           $ref: "./restart-resume.yaml#/components/schemas/RoomRunRecoveryOrigin"
           description: Present on a Run spawned by L2 restart-resume recovery.

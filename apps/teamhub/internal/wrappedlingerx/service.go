@@ -122,38 +122,24 @@ func NormalizeWindow(nowUTC time.Time, input QueryInput) (WindowBounds, error) {
 		year = input.Year
 	}
 
-	if period == PeriodYear {
-		startLocal := time.Date(year, time.January, 1, 0, 0, 0, 0, loc)
-		endLocalExclusive := time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
-		return WindowBounds{
-			Period:          PeriodYear,
-			Year:            year,
-			HumanActorID:    strings.TrimSpace(input.HumanActorID),
-			TimeZone:        tzName,
-			TZOffsetMinutes: tzOffset,
-			Location:        loc,
-			StartUTC:        startLocal.UTC(),
-			EndUTC:          endLocalExclusive.UTC(),
-			StartLocalDate:  time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC),
-			EndLocalDate:    time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC),
-		}, nil
+	start := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC)
+	if period == Period30d {
+		year = currentLocalYear
+		end = calendarDate(localNow)
+		start = end.AddDate(0, 0, -29)
 	}
-
-	// Trailing 30 local calendar days ending today (inclusive), honoring DST transitions.
-	todayMidnight := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	startLocal := todayMidnight.AddDate(0, 0, -29)
-	endLocalExclusive := todayMidnight.AddDate(0, 0, 1)
 	return WindowBounds{
-		Period:          Period30d,
-		Year:            currentLocalYear,
+		Period:          period,
+		Year:            year,
 		HumanActorID:    strings.TrimSpace(input.HumanActorID),
 		TimeZone:        tzName,
 		TZOffsetMinutes: tzOffset,
 		Location:        loc,
-		StartUTC:        startLocal.UTC(),
-		EndUTC:          endLocalExclusive.UTC(),
-		StartLocalDate:  time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, time.UTC),
-		EndLocalDate:    time.Date(todayMidnight.Year(), todayMidnight.Month(), todayMidnight.Day(), 0, 0, 0, 0, time.UTC),
+		StartUTC:        startOfDateUTC(start, loc),
+		EndUTC:          startOfDateUTC(end.AddDate(0, 0, 1), loc),
+		StartLocalDate:  start,
+		EndLocalDate:    end,
 	}, nil
 }
 
@@ -204,6 +190,23 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	hourly := make([]int, 24)
 	weekdayCounts := make([]int, 7)
 	activeDaySet := make(map[string]struct{})
+	dailyMap := make(map[string]*DailyActivity)
+	recordDaily := func(dk string, totalEvents, userMsgs, agentEvents int) {
+		if dk == "" || (totalEvents <= 0 && userMsgs <= 0 && agentEvents <= 0) {
+			return
+		}
+		if _, err := time.Parse("2006-01-02", dk); err != nil {
+			return
+		}
+		entry, ok := dailyMap[dk]
+		if !ok {
+			entry = &DailyActivity{Day: dk}
+			dailyMap[dk] = entry
+		}
+		entry.TotalEvents += max(totalEvents, 0)
+		entry.UserMessages += max(userMsgs, 0)
+		entry.AgentEvents += max(agentEvents, 0)
+	}
 
 	// Prepare timeline buckets.
 	var timelineLabels []string
@@ -311,6 +314,8 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		messageCount int
 		agentCounts  map[string]int
 		agentNames   map[string]string
+		agentRoles   map[string]string
+		dailyCounts  map[string]int
 	}
 	roomMap := make(map[string]*roomAgg)
 	ensureRoom := func(id, title string) *roomAgg {
@@ -329,6 +334,8 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 				title:       trimmedTitle,
 				agentCounts: make(map[string]int),
 				agentNames:  make(map[string]string),
+				agentRoles:  make(map[string]string),
+				dailyCounts: make(map[string]int),
 			}
 			roomMap[id] = ra
 		}
@@ -351,6 +358,7 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 		bucketEvents := max(b.TotalMessages, 0) + max(b.AgentRuns, 0) + max(b.AutomationsExecuted, 0)
 		recordLocalBucket(b.LocalDate, b.LocalHour, bucketEvents)
+		recordDaily(b.LocalDate, bucketEvents, max(b.UserMessages, 0), autonomy)
 	}
 
 	// 1b. Fold SQL-aggregated agent, room, and room-agent counts.
@@ -392,6 +400,9 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			} else if ra.agentNames[rma.AgentActorID] == "" {
 				ra.agentNames[rma.AgentActorID] = rma.AgentActorID
 			}
+			if agg, ok := agentMap[strings.TrimSpace(rma.AgentActorID)]; ok {
+				ra.agentRoles[rma.AgentActorID] = agg.role
+			}
 		}
 	}
 
@@ -403,15 +414,23 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 		totalMessages++
 		recordActivityTime(msg.CreatedAt)
+		msgDay := ""
+		if !msg.CreatedAt.IsZero() {
+			msgDay = msg.CreatedAt.UTC().In(loc).Format("2006-01-02")
+		}
+		userInc := 0
+		agentInc := 0
 
 		if msg.AuthorKind == "human" {
 			// Count personal user-authored speech strictly for the requesting actor.
 			if callerActorID == "" || strings.TrimSpace(msg.AuthorActorID) == callerActorID {
 				totalUserMessages++
+				userInc = 1
 			}
 		} else if msg.AuthorKind == "agent" {
 			totalAgentMessages++
 			totalAutonomyEvents++
+			agentInc = 1
 			if isAfterHours(msg.CreatedAt.UTC().In(loc).Hour()) {
 				afterHoursAutonomy++
 			}
@@ -428,9 +447,13 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 				delegatedCount++
 			}
 		}
+		recordDaily(msgDay, 1, userInc, agentInc)
 
 		if ra := ensureRoom(msg.RoomID, msg.RoomTitle); ra != nil {
 			ra.messageCount++
+			if msgDay != "" {
+				ra.dailyCounts[msgDay]++
+			}
 			if msg.AuthorKind == "agent" && strings.TrimSpace(msg.AuthorActorID) != "" {
 				ra.agentCounts[msg.AuthorActorID]++
 				if strings.TrimSpace(msg.AuthorName) != "" {
@@ -438,6 +461,11 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 				} else {
 					ra.agentNames[msg.AuthorActorID] = msg.AuthorActorID
 				}
+				role := msg.AgentType
+				if role == "" {
+					role = "general"
+				}
+				ra.agentRoles[msg.AuthorActorID] = role
 			}
 		}
 	}
@@ -447,6 +475,9 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		totalAgentRuns++
 		totalAutonomyEvents++
 		recordActivityTime(run.CreatedAt)
+		if !run.CreatedAt.IsZero() {
+			recordDaily(run.CreatedAt.UTC().In(loc).Format("2006-01-02"), 1, 0, 1)
+		}
 		if isAfterHours(run.CreatedAt.UTC().In(loc).Hour()) {
 			afterHoursAutonomy++
 		}
@@ -507,6 +538,9 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		recordAutomation(auto.RoutineID, auto.RoutineName, auto.Status, 1)
 		totalAutonomyEvents++
 		recordActivityTime(auto.StartedAt)
+		if !auto.StartedAt.IsZero() {
+			recordDaily(auto.StartedAt.UTC().In(loc).Format("2006-01-02"), 1, 0, 1)
+		}
 		if isAfterHours(auto.StartedAt.UTC().In(loc).Hour()) {
 			afterHoursAutonomy++
 		}
@@ -646,17 +680,41 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	}
 
 	// Local vs Cloud model breakdown across ALL matching model rows before top-N slicing.
+	// Aggregate by (provider, model) first since postgresReader groups by (bucket_day, provider, model).
 	// Never fabricate runs=1 when RunCount==0 and TotalTokens>0.
 	localRuns := 0
 	cloudRuns := 0
-	var totalLocalTokens, totalCloudTokens int64
-	topModels := make([]TopModel, 0, len(snap.ModelUsage))
+	var totalLocalTokens, totalCloudTokens, totalTokens, totalCostMicroUSD int64
+	type modelAgg struct {
+		name        string
+		provider    string
+		localTokens int64
+		cloudTokens int64
+		runs        int
+		tokens      int64
+	}
+	modelAggMap := make(map[string]*modelAgg)
+	type dayModelScore struct {
+		model  string
+		family string
+		runs   int
+		tokens int64
+	}
+	dayModels := make(map[string]map[string]*dayModelScore)
+	type familyBucketAgg struct {
+		total  int
+		counts map[string]int
+	}
+	familyBuckets := make(map[string]*familyBucketAgg)
+
 	for _, mu := range snap.ModelUsage {
 		if mu.RunCount <= 0 && mu.TotalTokens <= 0 {
 			continue
 		}
 		isLocal := ClassifyLocalModel(mu.Provider, mu.Model, mu.LocalTokens, mu.CloudTokens)
+		family := ClassifyModelFamily(mu.Provider, mu.Model, isLocal)
 		runs := max(mu.RunCount, 0)
+		toks := max(mu.TotalTokens, 0)
 		if isLocal {
 			localRuns += runs
 		} else {
@@ -664,12 +722,62 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 		totalLocalTokens += max(mu.LocalTokens, 0)
 		totalCloudTokens += max(mu.CloudTokens, 0)
+		totalTokens += toks
+		totalCostMicroUSD += max(mu.EstimatedCostMicroUSD, 0)
+
+		mKey := mu.Provider + "\x00" + mu.Model
+		agg, ok := modelAggMap[mKey]
+		if !ok {
+			agg = &modelAgg{name: mu.Model, provider: mu.Provider}
+			modelAggMap[mKey] = agg
+		}
+		agg.runs += runs
+		agg.tokens += toks
+		agg.localTokens += max(mu.LocalTokens, 0)
+		agg.cloudTokens += max(mu.CloudTokens, 0)
+
+		day := strings.TrimSpace(mu.BucketDay)
+		if day != "" && len(day) >= 10 {
+			if _, ok := dayModels[day]; !ok {
+				dayModels[day] = make(map[string]*dayModelScore)
+			}
+			dm, exists := dayModels[day][mu.Model]
+			if !exists {
+				dm = &dayModelScore{model: mu.Model, family: family}
+				dayModels[day][mu.Model] = dm
+			}
+			dm.runs += runs
+			dm.tokens += toks
+
+			bucketKey := day[:7] // YYYY-MM for full year
+			if bounds.Period == Period30d {
+				bucketKey = day[:10]
+			}
+			weight := runs
+			if weight == 0 && toks > 0 {
+				weight = 1
+			}
+			if weight > 0 {
+				fb, fbOk := familyBuckets[bucketKey]
+				if !fbOk {
+					fb = &familyBucketAgg{counts: make(map[string]int)}
+					familyBuckets[bucketKey] = fb
+				}
+				fb.total += weight
+				fb.counts[family] += weight
+			}
+		}
+	}
+
+	topModels := make([]TopModel, 0, len(modelAggMap))
+	for _, agg := range modelAggMap {
+		isLocal := ClassifyLocalModel(agg.provider, agg.name, agg.localTokens, agg.cloudTokens)
 		topModels = append(topModels, TopModel{
-			Name:     mu.Model,
-			Provider: mu.Provider,
+			Name:     agg.name,
+			Provider: agg.provider,
 			IsLocal:  isLocal,
-			Count:    runs,
-			Tokens:   max(mu.TotalTokens, 0),
+			Count:    agg.runs,
+			Tokens:   agg.tokens,
 		})
 	}
 	sort.Slice(topModels, func(i, j int) bool {
@@ -681,8 +789,99 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 		return topModels[i].Name < topModels[j].Name
 	})
+	allTopModels := make([]TopModel, len(topModels))
+	copy(allTopModels, topModels)
 	if len(topModels) > 5 {
 		topModels = topModels[:5]
+	}
+
+	// Build Story Deck model timeline, daily main-model stripes, and model rankings.
+	familyKeys := make([]string, 0, len(familyBuckets))
+	for k := range familyBuckets {
+		familyKeys = append(familyKeys, k)
+	}
+	sort.Strings(familyKeys)
+	familyTimeline := make([]FamilyShareBucket, 0, len(familyKeys))
+	for _, k := range familyKeys {
+		fb := familyBuckets[k]
+		if fb.total <= 0 {
+			continue
+		}
+		denom := float64(fb.total)
+		familyTimeline = append(familyTimeline, FamilyShareBucket{
+			Start:     k,
+			TotalRuns: fb.total,
+			Local:     round3(float64(fb.counts[ModelFamilyLocal]) / denom),
+			Claude:    round3(float64(fb.counts[ModelFamilyClaude]) / denom),
+			OpenAI:    round3(float64(fb.counts[ModelFamilyOpenAI]) / denom),
+			Gemini:    round3(float64(fb.counts[ModelFamilyGemini]) / denom),
+			Other:     round3(float64(fb.counts[ModelFamilyOther]) / denom),
+		})
+	}
+
+	modelDaysKeys := make([]string, 0, len(dayModels))
+	for d := range dayModels {
+		modelDaysKeys = append(modelDaysKeys, d)
+	}
+	sort.Strings(modelDaysKeys)
+	mainModelDays := make([]MainModelDay, 0, len(modelDaysKeys))
+	modelLeadDays := make(map[string]int)
+	for _, d := range modelDaysKeys {
+		var winner *dayModelScore
+		for _, cand := range dayModels[d] {
+			if winner == nil ||
+				cand.runs > winner.runs ||
+				(cand.runs == winner.runs && cand.tokens > winner.tokens) ||
+				(cand.runs == winner.runs && cand.tokens == winner.tokens && cand.model < winner.model) {
+				winner = cand
+			}
+		}
+		if winner != nil {
+			mainModelDays = append(mainModelDays, MainModelDay{
+				Day:    d,
+				Model:  winner.model,
+				Family: winner.family,
+			})
+			modelLeadDays[winner.model]++
+		}
+	}
+
+	mainModelRankMap := make(map[string]*MainModelRank)
+	for _, tm := range allTopModels {
+		fam := ClassifyModelFamily(tm.Provider, tm.Name, tm.IsLocal)
+		existing, ok := mainModelRankMap[tm.Name]
+		if !ok {
+			mainModelRankMap[tm.Name] = &MainModelRank{
+				Model:   tm.Name,
+				Family:  fam,
+				IsLocal: tm.IsLocal,
+				Days:    modelLeadDays[tm.Name],
+				Runs:    tm.Count,
+				Tokens:  tm.Tokens,
+			}
+		} else {
+			existing.Runs += tm.Count
+			existing.Tokens += tm.Tokens
+		}
+	}
+	mainModelRanking := make([]MainModelRank, 0, len(mainModelRankMap))
+	for _, rank := range mainModelRankMap {
+		mainModelRanking = append(mainModelRanking, *rank)
+	}
+	sort.Slice(mainModelRanking, func(i, j int) bool {
+		if mainModelRanking[i].Days != mainModelRanking[j].Days {
+			return mainModelRanking[i].Days > mainModelRanking[j].Days
+		}
+		if mainModelRanking[i].Runs != mainModelRanking[j].Runs {
+			return mainModelRanking[i].Runs > mainModelRanking[j].Runs
+		}
+		if mainModelRanking[i].Tokens != mainModelRanking[j].Tokens {
+			return mainModelRanking[i].Tokens > mainModelRanking[j].Tokens
+		}
+		return mainModelRanking[i].Model < mainModelRanking[j].Model
+	})
+	if len(mainModelRanking) > 8 {
+		mainModelRanking = mainModelRanking[:8]
 	}
 
 	localRatio := 0.0
@@ -756,9 +955,8 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	if hasInstalledAt {
 		utc := snap.InstalledAt.UTC()
 		installedAt = &utc
-		installedLocal := snap.InstalledAt.In(loc)
-		installedDate := time.Date(installedLocal.Year(), installedLocal.Month(), installedLocal.Day(), 0, 0, 0, 0, time.UTC)
-		todayDate := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.UTC)
+		installedDate := calendarDate(utc.In(loc))
+		todayDate := calendarDate(localNow)
 		daysSinceInstall = int(todayDate.Sub(installedDate).Hours()/24) + 1
 		if daysSinceInstall < 1 {
 			daysSinceInstall = 1
@@ -829,6 +1027,207 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	archetypeID, recommendedPalette := deriveArchetypeAndPalette(axes, activeDays, totalEvents)
 	seed := deriveDeterministicSeed(bounds.Year, totalEvents, activeDays, peakHour, axes)
 
+	// Story Deck additive series (all slices non-nil, deterministic order).
+	dailyKeys := make([]string, 0, len(dailyMap))
+	for dk := range dailyMap {
+		dailyKeys = append(dailyKeys, dk)
+	}
+	sort.Strings(dailyKeys)
+	dailyActivity := make([]DailyActivity, 0, len(dailyKeys))
+	for _, dk := range dailyKeys {
+		dailyActivity = append(dailyActivity, *dailyMap[dk])
+	}
+
+	devices := make([]Device, 0, len(snap.Devices))
+	for _, dev := range snap.Devices {
+		id := strings.TrimSpace(dev.ID)
+		label := strings.TrimSpace(dev.Label)
+		if id == "" && label == "" {
+			continue
+		}
+		kind := strings.TrimSpace(dev.Kind)
+		if kind != DeviceKindLaptop && kind != DeviceKindDesktop && kind != DeviceKindServer && kind != DeviceKindMobile {
+			kind = DeviceKindLaptop
+		}
+		status := "offline"
+		if strings.EqualFold(strings.TrimSpace(dev.Status), "online") {
+			status = "online"
+		}
+		devices = append(devices, Device{
+			ID:     id,
+			Label:  label,
+			Kind:   kind,
+			Status: status,
+		})
+	}
+
+	// Build weighted agent collaboration flow edges from rooms with >= 2 agents.
+	flowWeights := make(map[string]*AgentFlow)
+	for _, ra := range roomMap {
+		if len(ra.agentCounts) < 2 {
+			continue
+		}
+		ids := make([]string, 0, len(ra.agentCounts))
+		for id := range ra.agentCounts {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			iAnother := ra.agentRoles[ids[i]] == "anotherme"
+			jAnother := ra.agentRoles[ids[j]] == "anotherme"
+			if iAnother != jAnother {
+				return iAnother
+			}
+			if ra.agentCounts[ids[i]] != ra.agentCounts[ids[j]] {
+				return ra.agentCounts[ids[i]] > ra.agentCounts[ids[j]]
+			}
+			return ra.agentNames[ids[i]] < ra.agentNames[ids[j]]
+		})
+		leadID := ids[0]
+		leadName := strings.TrimSpace(ra.agentNames[leadID])
+		if leadName == "" {
+			leadName = leadID
+		}
+		for _, peerID := range ids[1:] {
+			peerName := strings.TrimSpace(ra.agentNames[peerID])
+			if peerName == "" {
+				peerName = peerID
+			}
+			if peerName == leadName {
+				continue
+			}
+			weight := min(ra.agentCounts[leadID], ra.agentCounts[peerID])
+			if weight <= 0 {
+				continue
+			}
+			key := leadName + "\x00" + peerName
+			edge, ok := flowWeights[key]
+			if !ok {
+				edge = &AgentFlow{FromName: leadName, ToName: peerName}
+				flowWeights[key] = edge
+			}
+			edge.Count += weight
+		}
+	}
+	agentFlows := make([]AgentFlow, 0, len(flowWeights))
+	for _, edge := range flowWeights {
+		agentFlows = append(agentFlows, *edge)
+	}
+	sort.Slice(agentFlows, func(i, j int) bool {
+		if agentFlows[i].Count != agentFlows[j].Count {
+			return agentFlows[i].Count > agentFlows[j].Count
+		}
+		if agentFlows[i].FromName != agentFlows[j].FromName {
+			return agentFlows[i].FromName < agentFlows[j].FromName
+		}
+		return agentFlows[i].ToName < agentFlows[j].ToName
+	})
+	if len(agentFlows) > 8 {
+		agentFlows = agentFlows[:8]
+	}
+
+	highlightRoomDaily := make([]HighlightRoomDay, 0)
+	if len(snap.HighlightRoomDaily) > 0 {
+		for _, item := range snap.HighlightRoomDaily {
+			if item.LocalDate != "" && item.Count > 0 {
+				highlightRoomDaily = append(highlightRoomDaily, HighlightRoomDay{
+					Day:   item.LocalDate,
+					Count: item.Count,
+				})
+			}
+		}
+		sort.Slice(highlightRoomDaily, func(i, j int) bool {
+			return highlightRoomDaily[i].Day < highlightRoomDaily[j].Day
+		})
+	} else if bestRoom != nil && len(bestRoom.dailyCounts) > 0 {
+		keys := make([]string, 0, len(bestRoom.dailyCounts))
+		for dk := range bestRoom.dailyCounts {
+			keys = append(keys, dk)
+		}
+		sort.Strings(keys)
+		for _, dk := range keys {
+			if c := bestRoom.dailyCounts[dk]; c > 0 {
+				highlightRoomDaily = append(highlightRoomDaily, HighlightRoomDay{Day: dk, Count: c})
+			}
+		}
+	}
+
+	// Build PeakWorkday from real bounded run durations, falling back to busiest active day (0 hours).
+	var peakWorkday *PeakWorkday
+	type dayRunAgg struct {
+		day      string
+		hours    float64
+		count    int
+		segments []PeakWorkdaySegment
+	}
+	runDayMap := make(map[string]*dayRunAgg)
+	for _, rd := range snap.RunDurations {
+		if rd.LocalDate == "" || rd.Hours <= 0 {
+			continue
+		}
+		agg, ok := runDayMap[rd.LocalDate]
+		if !ok {
+			agg = &dayRunAgg{day: rd.LocalDate}
+			runDayMap[rd.LocalDate] = agg
+		}
+		agg.hours += rd.Hours
+		agg.count += max(rd.Count, 0)
+		label := strings.TrimSpace(rd.Label)
+		if label == "" {
+			label = "Agent"
+		}
+		agg.segments = append(agg.segments, PeakWorkdaySegment{
+			Label: label,
+			Hours: round3(rd.Hours),
+			Count: max(rd.Count, 0),
+		})
+	}
+	var bestRunDay *dayRunAgg
+	for _, agg := range runDayMap {
+		if bestRunDay == nil || agg.hours > bestRunDay.hours ||
+			(agg.hours == bestRunDay.hours && agg.day < bestRunDay.day) {
+			bestRunDay = agg
+		}
+	}
+	if bestRunDay != nil && bestRunDay.hours > 0 {
+		sort.Slice(bestRunDay.segments, func(i, j int) bool {
+			if bestRunDay.segments[i].Hours != bestRunDay.segments[j].Hours {
+				return bestRunDay.segments[i].Hours > bestRunDay.segments[j].Hours
+			}
+			return bestRunDay.segments[i].Label < bestRunDay.segments[j].Label
+		})
+		segs := bestRunDay.segments
+		if len(segs) > 8 {
+			segs = segs[:8]
+		}
+		evTotal := bestRunDay.count
+		if da, ok := dailyMap[bestRunDay.day]; ok && da.TotalEvents > evTotal {
+			evTotal = da.TotalEvents
+		}
+		peakWorkday = &PeakWorkday{
+			Day:         bestRunDay.day,
+			AgentHours:  round3(bestRunDay.hours),
+			TotalEvents: evTotal,
+			Segments:    segs,
+		}
+	} else if len(dailyActivity) > 0 {
+		var busiest DailyActivity
+		for _, da := range dailyActivity {
+			if da.TotalEvents > busiest.TotalEvents {
+				busiest = da
+			}
+		}
+		if busiest.TotalEvents > 0 {
+			peakWorkday = &PeakWorkday{
+				Day:         busiest.Day,
+				AgentHours:  0,
+				TotalEvents: busiest.TotalEvents,
+				Segments:    []PeakWorkdaySegment{},
+			}
+		}
+	}
+
+	estimatedCostUsd := round2(float64(totalCostMicroUSD) / 1_000_000.0)
+
 	return Summary{
 		Meta: Meta{
 			Period:            bounds.Period,
@@ -898,7 +1297,38 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			Seed:               seed,
 			RecommendedPalette: recommendedPalette,
 		},
+		Story: &StoryData{
+			DailyActivity:      dailyActivity,
+			FamilyTimeline:     familyTimeline,
+			MainModelDays:      mainModelDays,
+			MainModelRanking:   mainModelRanking,
+			Devices:            devices,
+			AgentFlows:         agentFlows,
+			HighlightRoomDaily: highlightRoomDaily,
+			PeakWorkday:        peakWorkday,
+			TotalTokens:        totalTokens,
+			EstimatedCostUsd:   estimatedCostUsd,
+		},
 	}
+}
+
+// ClassifyModelFamily groups a (provider, model) into a canonical visual family.
+func ClassifyModelFamily(provider, model string, isLocal bool) string {
+	if isLocal {
+		return ModelFamilyLocal
+	}
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(m, "claude") || strings.Contains(m, "opus") || strings.Contains(m, "sonnet") || strings.Contains(m, "haiku") || p == "anthropic" || p == "claude" {
+		return ModelFamilyClaude
+	}
+	if strings.Contains(m, "gemini") || p == "google" || p == "gemini" || p == "antigravity" {
+		return ModelFamilyGemini
+	}
+	if strings.Contains(m, "gpt") || strings.Contains(m, "codex") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || p == "openai" || p == "codex" {
+		return ModelFamilyOpenAI
+	}
+	return ModelFamilyOther
 }
 
 // ClassifyLocalModel identifies whether a provider/model usage bucket ran locally.
@@ -1004,6 +1434,10 @@ func clamp01(v float64) float64 {
 		return 1
 	}
 	return v
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func round3(v float64) float64 {

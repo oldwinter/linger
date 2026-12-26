@@ -15,6 +15,7 @@ import {
   CompanionVaultKeyStore,
   createConfigAirGapAdapter,
   createElectronCompanionVaultKeyStore,
+  syncManualVirtualNetHostsToTeamHub,
   type SafeStorageBackend,
 } from "./companion-vault-keys.js";
 import { ConfigStore, isValidCompanionEndpointUrl } from "./config.js";
@@ -1320,6 +1321,667 @@ describe("DesktopIpcModule companion IPC handlers", () => {
       });
       expect(spiedSafeStorage.isEncryptionAvailable).not.toHaveBeenCalled();
       expect(spiedSafeStorage.getSelectedStorageBackend).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("persists companion.manualVirtualNetHosts via IPC, rejects invalid entries, and syncs to TeamHub", async () => {
+    const tmpDir = await makeTempDir();
+    const configPath = path.join(tmpDir, "config.json");
+    const config = new ConfigStore(configPath);
+    const SERVER = "http://127.0.0.1:8080";
+    config.update({ serverUrl: SERVER });
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir: path.join(tmpDir, "vault"),
+      downloadsDir: path.join(tmpDir, "downloads"),
+      safeStorage: createMockAesSafeStorage(),
+    });
+    const syncedSnapshots: (readonly string[])[] = [];
+
+    ipcHandlers.clear();
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+          syncManualVirtualNetHosts: (hosts, req) => {
+            if (req?.mode !== "startup") {
+              syncedSnapshots.push([...hosts]);
+            }
+          },
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus: new EventBus(),
+      },
+    );
+
+    await host.start();
+    try {
+      const invoke = async <T>(
+        channel: string,
+        ...args: unknown[]
+      ): Promise<T> =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+
+      const updated = await invoke<{ manualVirtualNetHosts?: string[] }>(
+        IPC.companionUpdateSettings,
+        {
+          manualVirtualNetHosts:
+            "10.126.126.2\uff0c10.200.0.5, studio.easytier.local",
+        },
+      );
+      expect(updated.manualVirtualNetHosts).toEqual([
+        "10.126.126.2",
+        "10.200.0.5",
+        "studio.easytier.local",
+      ]);
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.2",
+        "10.200.0.5",
+        "studio.easytier.local",
+      ]);
+      expect(syncedSnapshots).toEqual([
+        ["10.126.126.2", "10.200.0.5", "studio.easytier.local"],
+      ]);
+
+      await expect(
+        invoke(IPC.companionUpdateSettings, {
+          manualVirtualNetHosts: ["10.126.126.2:39081"],
+        }),
+      ).rejects.toThrow(/Invalid virtual LAN host/i);
+
+      await expect(
+        invoke(IPC.companionUpdateSettings, {
+          manualVirtualNetHosts: [
+            "10.1.0.1",
+            "10.1.0.2",
+            "10.1.0.3",
+            "10.1.0.4",
+            "10.1.0.5",
+            "10.1.0.6",
+            "10.1.0.7",
+            "10.1.0.8",
+            "10.1.0.9",
+          ],
+        }),
+      ).rejects.toThrow(/At most 8/i);
+
+      const cleared = await invoke<{ manualVirtualNetHosts?: string[] }>(
+        IPC.companionUpdateSettings,
+        { manualVirtualNetHosts: null },
+      );
+      expect(cleared.manualVirtualNetHosts).toEqual([]);
+      expect(syncedSnapshots[syncedSnapshots.length - 1]).toEqual([]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("syncManualVirtualNetHostsToTeamHub probes capability before PATCH, refuses legacy/remote servers, and prevents stale startup overwrites", async () => {
+    const requests: Array<{
+      url: string;
+      method?: string;
+      auth?: string;
+      body?: string;
+    }> = [];
+    let probePayload: Record<string, unknown> = {
+      items: [],
+      links_off: false,
+      vpn_addresses: [],
+      manual_virtual_net_hosts: [],
+    };
+    const fetchMock: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requests.push({
+        url,
+        method: init?.method,
+        auth: headers.get("authorization") ?? undefined,
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (init?.method === "GET") {
+        return new Response(JSON.stringify(probePayload), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    // 1. Explicit save on modern TeamHub: GET capability probe -> PATCH.
+    const loopbackRes = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.2"],
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(loopbackRes).toEqual({
+      ok: true,
+      status: 200,
+      remoteHosts: ["10.126.126.2"],
+    });
+    expect(requests).toEqual([
+      {
+        url: "http://127.0.0.1:8080/v0/mobile/relays",
+        method: "GET",
+        auth: "Bearer local-secret-token",
+        body: undefined,
+      },
+      {
+        url: "http://127.0.0.1:8080/v0/mobile/relays",
+        method: "PATCH",
+        auth: "Bearer local-secret-token",
+        body: JSON.stringify({ manual_virtual_net_hosts: ["10.126.126.2"] }),
+      },
+    ]);
+
+    // 2. Non-loopback remote targets are always refused without network calls.
+    requests.length = 0;
+    const remoteRes = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "https://remote.example.com",
+      hosts: ["10.126.126.2"],
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(remoteRes).toEqual({ ok: false });
+    expect(requests).toHaveLength(0);
+
+    // 3. Legacy TeamHub lacking manual_virtual_net_hosts/vpn_addresses skips PATCH cleanly.
+    requests.length = 0;
+    probePayload = { items: [], links_off: false };
+    const legacyRes = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.2"],
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(legacyRes).toEqual({ ok: false, status: 200, unsupported: true });
+    expect(requests.map((r) => r.method)).toEqual(["GET"]);
+
+    // 4. Startup sync does NOT clobber newer TeamHub hosts when no local change is pending.
+    requests.length = 0;
+    probePayload = {
+      items: [],
+      links_off: false,
+      vpn_addresses: ["10.126.126.9"],
+      manual_virtual_net_hosts: ["10.126.126.9"],
+    };
+    const startupKeepNewer = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.1"],
+      mode: "startup",
+      hasPendingSync: false,
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(startupKeepNewer).toEqual({
+      ok: true,
+      status: 200,
+      skippedPush: true,
+      remoteHosts: ["10.126.126.9"],
+    });
+    expect(requests.map((r) => r.method)).toEqual(["GET"]);
+
+    // 4b. Startup sync does NOT overwrite an explicit remote empty clear [] when no local change is pending.
+    requests.length = 0;
+    probePayload = {
+      items: [],
+      links_off: false,
+      vpn_addresses: [],
+      manual_virtual_net_hosts: [],
+    };
+    const startupRespectRemoteClear = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.1"],
+      mode: "startup",
+      hasPendingSync: false,
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(startupRespectRemoteClear).toEqual({
+      ok: true,
+      status: 200,
+      skippedPush: true,
+      remoteHosts: [],
+    });
+    expect(requests.map((r) => r.method)).toEqual(["GET"]);
+
+    // 5. Startup sync WITH pending explicit empty clear [] sends PATCH [] to clear non-empty TeamHub state.
+    requests.length = 0;
+    probePayload = {
+      items: [],
+      links_off: false,
+      vpn_addresses: ["10.126.126.9"],
+      manual_virtual_net_hosts: ["10.126.126.9"],
+    };
+    const startupClear = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: [],
+      mode: "startup",
+      hasPendingSync: true,
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(startupClear).toEqual({ ok: true, status: 200, remoteHosts: [] });
+    expect(requests.map((r) => r.method)).toEqual(["GET", "PATCH"]);
+    expect(requests[1]?.body).toBe(
+      JSON.stringify({ manual_virtual_net_hosts: [] }),
+    );
+  });
+
+  it("drops a pending startup write when a newer save wins during the capability probe", async () => {
+    const serverUrl = "http://127.0.0.1:8080";
+    let saved = ["10.126.126.2"];
+    const methods: string[] = [];
+    const result = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl,
+      hosts: saved,
+      mode: "startup",
+      hasPendingSync: true,
+      readConfig: () => ({
+        serverUrl,
+        companion: { manualVirtualNetHosts: saved },
+      }),
+      fetchImpl: async (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        saved = ["10.126.126.5"];
+        return Response.json({ manual_virtual_net_hosts: saved });
+      },
+    });
+    expect(methods).toEqual(["GET"]);
+    expect(result.ok).toBe(false);
+  });
+
+  it("refreshes Companion and Mesh modules on IPC update and reconciles startup sync without overwriting newer TeamHub state", async () => {
+    const tmpDir = await makeTempDir();
+    const configPath = path.join(tmpDir, "config.json");
+    const config = new ConfigStore(configPath);
+    const SERVER = "http://127.0.0.1:8080";
+    config.update({
+      serverUrl: SERVER,
+      companion: {
+        manualVirtualNetHosts: ["10.126.126.1"],
+      },
+    });
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir: path.join(tmpDir, "vault"),
+      downloadsDir: path.join(tmpDir, "downloads"),
+      safeStorage: createMockAesSafeStorage(),
+    });
+    const companionRefresh = vi.fn(async () => undefined);
+    const meshRefresh = vi.fn(async () => undefined);
+    const syncCalls: Array<{
+      hosts: readonly string[];
+      mode?: string;
+      hasPendingSync?: boolean;
+    }> = [];
+    let failExplicitSync = false;
+
+    ipcHandlers.clear();
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+    const bus = new EventBus();
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+          mobileCompanion: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            show: vi.fn(),
+            refreshManualVirtualNetHosts: companionRefresh,
+          },
+          tailscaleMesh: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            refreshManualVirtualNetHosts: meshRefresh,
+          },
+          syncManualVirtualNetHosts: async (hosts, req) => {
+            syncCalls.push({
+              hosts: [...hosts],
+              mode: req?.mode,
+              hasPendingSync: req?.hasPendingSync,
+            });
+            if (req?.mode === "startup" && !req.hasPendingSync) {
+              return {
+                ok: true,
+                status: 200,
+                skippedPush: true,
+                remoteHosts: ["10.126.126.9"],
+              };
+            }
+            if (failExplicitSync && req?.mode === "explicit") {
+              return { ok: false, status: 503 };
+            }
+            return { ok: true, status: 200, remoteHosts: [...hosts] };
+          },
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus,
+      },
+    );
+
+    await host.start();
+    try {
+      // Startup reconciliation adopts newer TeamHub hosts without overwriting them.
+      await vi.waitFor(() => {
+        expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+          "10.126.126.9",
+        ]);
+      });
+      expect(companionRefresh).toHaveBeenCalledTimes(1);
+      expect(meshRefresh).toHaveBeenCalledTimes(1);
+
+      // Explicit clear while TeamHub is down marks pendingSync=true, then reconnect flushes [].
+      failExplicitSync = true;
+      const invoke = async <T>(channel: string, ...args: unknown[]) =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+      await invoke(IPC.companionUpdateSettings, {
+        manualVirtualNetHosts: [],
+      });
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([]);
+      expect(config.get().companion?.manualVirtualNetHostsPendingSync).toBe(
+        true,
+      );
+      expect(companionRefresh).toHaveBeenCalledTimes(2);
+      expect(meshRefresh).toHaveBeenCalledTimes(2);
+
+      // TeamHub comes back -> startup sync delivers pending empty clear [] and clears pendingSync.
+      failExplicitSync = false;
+      bus.emit("local-server.changed");
+      await vi.waitFor(() => {
+        expect(
+          config.get().companion?.manualVirtualNetHostsPendingSync,
+        ).toBeUndefined();
+      });
+      expect(syncCalls.at(-1)).toEqual({
+        hosts: [],
+        mode: "startup",
+        hasPendingSync: true,
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("adopts remote manual hosts on startup when local config is undefined and discards stale startup adoption if user saves concurrently", async () => {
+    const tmpDir = await makeTempDir();
+    const configPath = path.join(tmpDir, "config.json");
+    const config = new ConfigStore(configPath);
+    const SERVER = "http://127.0.0.1:8080";
+    config.update({ serverUrl: SERVER }); // companion.manualVirtualNetHosts is intentionally undefined
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir: path.join(tmpDir, "vault"),
+      downloadsDir: path.join(tmpDir, "downloads"),
+      safeStorage: createMockAesSafeStorage(),
+    });
+    const companionRefresh = vi.fn(async () => undefined);
+    const meshRefresh = vi.fn(async () => undefined);
+
+    ipcHandlers.clear();
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+    const bus = new EventBus();
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    let startupCall = 0;
+    let resolveSlowStartup:
+      | ((res: {
+          ok: boolean;
+          status: number;
+          skippedPush?: boolean;
+          remoteHosts?: string[];
+        }) => void)
+      | undefined;
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+          mobileCompanion: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            show: vi.fn(),
+            refreshManualVirtualNetHosts: companionRefresh,
+          },
+          tailscaleMesh: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            refreshManualVirtualNetHosts: meshRefresh,
+          },
+          syncManualVirtualNetHosts: async (hosts, req) => {
+            if (req?.mode === "startup" && !req.hasPendingSync) {
+              startupCall += 1;
+              if (startupCall === 1) {
+                // First startup pass: local saved === undefined, adopt external browser host.
+                return {
+                  ok: true,
+                  status: 200,
+                  skippedPush: true,
+                  remoteHosts: ["easytier.home.arpa"],
+                };
+              }
+              if (startupCall === 2) {
+                // Second pass: external browser cleared remote hosts to [].
+                return {
+                  ok: true,
+                  status: 200,
+                  skippedPush: true,
+                  remoteHosts: [],
+                };
+              }
+              // Third pass: slow startup GET races with concurrent local IPC save.
+              return await new Promise((resolve) => {
+                resolveSlowStartup = resolve;
+              });
+            }
+            return { ok: true, status: 200, remoteHosts: [...hosts] };
+          },
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus,
+      },
+    );
+
+    await host.start();
+    try {
+      // 1. Even when saved === undefined, startup GET adopts remote hosts configured in browser.
+      await vi.waitFor(() => {
+        expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+          "easytier.home.arpa",
+        ]);
+      });
+      expect(companionRefresh).toHaveBeenCalledTimes(1);
+      expect(meshRefresh).toHaveBeenCalledTimes(1);
+
+      // 2. When another browser clears remote hosts to [], startup adopts [] cleanly.
+      bus.emit("local-server.changed");
+      await vi.waitFor(() => {
+        expect(config.get().companion?.manualVirtualNetHosts).toEqual([]);
+      });
+      expect(companionRefresh).toHaveBeenCalledTimes(2);
+      expect(meshRefresh).toHaveBeenCalledTimes(2);
+
+      // 3. Concurrent race: slow startup GET starts, user saves ["10.126.126.5"] via IPC
+      // (and explicit PATCH even finishes & clears pendingSync), then stale GET resolves ->
+      // stale remote ["stale.easytier.local"] MUST NOT overwrite user's saved list!
+      bus.emit("local-server.changed");
+      await vi.waitFor(() => {
+        expect(resolveSlowStartup).toBeDefined();
+      });
+      const invoke = async <T>(channel: string, ...args: unknown[]) =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+      await invoke(IPC.companionUpdateSettings, {
+        manualVirtualNetHosts: ["10.126.126.5"],
+      });
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.5",
+      ]);
+
+      resolveSlowStartup?.({
+        ok: true,
+        status: 200,
+        skippedPush: true,
+        remoteHosts: ["stale.easytier.local"],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.5",
+      ]);
+      expect(companionRefresh).toHaveBeenCalledTimes(3);
+      expect(meshRefresh).toHaveBeenCalledTimes(3);
     } finally {
       await host.stop("quit");
     }

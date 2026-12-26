@@ -253,6 +253,87 @@ class MacSigningTest(unittest.TestCase):
         self.assertIn(f"{expected_rel}:runtime", flags)
         self.assertFalse(any(item.startswith(f"{expected_rel}:") for item in entitlements))
 
+    def test_haptics_helper_layout_signing_and_public_api_only(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app)
+        raw_helper = os.path.join(app, "raw-haptics")
+        with open(raw_helper, "wb") as out:
+            out.write(MACHO)
+        computer_dir = os.path.join(app, "Contents", "Resources", "computer")
+        os.makedirs(computer_dir, exist_ok=True)
+        dest = self.mac.stage_haptics_helper(computer_dir, raw_helper)
+        os.remove(raw_helper)
+
+        self.assertEqual(dest, os.path.join(computer_dir, "linger-haptics"))
+        self.assertTrue(os.path.isfile(dest))
+        self.assertFalse(self.mac.bundled_node("Contents/Resources/computer/linger-haptics"))
+
+        args = self.mac.Signing("rcodesign", "id.p12", "id.password").app_args(app)
+        flags = [args[i + 1] for i, arg in enumerate(args) if arg == "--code-signature-flags"]
+        entitlements = [args[i + 1] for i, arg in enumerate(args) if arg == "--entitlements-xml-file"]
+        expected_rel = "Contents/Resources/computer/linger-haptics"
+        self.assertIn(f"{expected_rel}:runtime", flags)
+        self.assertFalse(any(item.startswith(f"{expected_rel}:") for item in entitlements))
+
+        swift_path = os.path.join(HERE, "mac", "linger-haptics.swift")
+        with open(swift_path, encoding="utf-8") as source:
+            swift_src = source.read()
+        self.assertIn("NSHapticFeedbackManager.defaultPerformer", swift_src)
+        for forbidden in ("MultitouchSupport", "MTActuator", "PrivateFrameworks", "dlopen", "raw:"):
+            self.assertNotIn(forbidden, swift_src)
+
+        toolchain = self._macos_swift_toolchain()
+        if toolchain is not None:
+            swiftc_bin, sdk_dir = toolchain
+            out_bin = os.path.join(app, "linger-haptics-compiled")
+            subprocess.run(
+                [swiftc_bin, "-sdk", sdk_dir, "-O", swift_path, "-o", out_bin],
+                check=True,
+            )
+            linked = subprocess.check_output(["otool", "-L", out_bin], encoding="utf-8")
+            self.assertIn("AppKit.framework", linked)
+            self.assertNotIn("PrivateFrameworks", linked)
+            proc = subprocess.run(
+                [out_bin],
+                input="alignment\nraw:6\nalignment,28,level\n",
+                text=True,
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+
+    def test_haptics_dispatches_short_lines_before_stdin_closes(self):
+        toolchain = self._macos_swift_toolchain()
+        if toolchain is None:
+            self.skipTest("macOS Swift toolchain required")
+        swiftc_bin, sdk_dir = toolchain
+        with open(os.path.join(HERE, "mac", "linger-haptics.swift"), encoding="utf-8") as source:
+            # Observe dispatch without actuating a real trackpad.
+            swift_src = source.read()
+            self.assertEqual(swift_src.count("performSequence(steps)"), 1)
+            probe = swift_src.replace(
+                "performSequence(steps)",
+                'FileHandle.standardOutput.write(Data([UInt8(steps.count)]))',
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = os.path.join(directory, "main.swift")
+            executable = os.path.join(directory, "input-probe")
+            with open(source_path, "w", encoding="utf-8") as out:
+                out.write(probe)
+            subprocess.run([swiftc_bin, "-sdk", sdk_dir, source_path, "-o", executable], check=True)
+            with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    for line, count in ((b"alignment\n", 1), (b"raw:6\nlevel,28,alignment\n", 3)):
+                        proc.stdin.write(line)
+                        proc.stdin.flush()
+                        self.assertTrue(select.select([proc.stdout], [], [], 3)[0], "dispatch waited for EOF")
+                        self.assertEqual(proc.stdout.read(1), bytes([count]))
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, 0)
+
     @staticmethod
     def _macos_swift_toolchain():
         if sys.platform != "darwin" or not os.path.isfile("/usr/bin/xcode-select"):
@@ -492,7 +573,17 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         thin = os.path.join(modules, "@img", "sharp", "sharp.node")
         fat = os.path.join(modules, "@cua", "driver")
         plain = os.path.join(modules, "canvas", "skia.node")
-        for path, data in ((thin, MACHO), (fat, b"\xca\xfe\xba\xbe\0\0\0\2" + b"\0" * 24), (plain, MACHO)):
+        fat_data = (
+            b"\xca\xfe\xba\xbe"
+            + (2).to_bytes(4, "big")
+            + (0x0100000C).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (0x01000007).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48 + len(MACHO)).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + MACHO
+            + MACHO
+        )
+        for path, data in ((thin, MACHO), (fat, fat_data), (plain, MACHO)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as out:
                 out.write(data)
@@ -606,13 +697,16 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         """A thin Mach-O with one LC_CODE_SIGNATURE: a CodeDirectory with flags
         and a CMS blob of cms bytes."""
         be = lambda value: value.to_bytes(4, "big")  # noqa: E731
-        directory = be(0xFADE0C02) + be(16) + be(0x20400) + be(flags)
+        directory = be(0xFADE0C02) + be(88) + be(0x20400) + be(flags) + b"\0" * 72
         blob = be(0xFADE0B01) + be(8 + len(cms)) + cms
         superblob = be(0xFADE0CC0) + be(28 + len(directory) + len(blob)) + be(2) \
             + be(0) + be(28) + be(0x10000) + be(28 + len(directory)) + directory + blob
         command = (0x1D).to_bytes(4, "little") + (16).to_bytes(4, "little") \
             + (48).to_bytes(4, "little") + len(superblob).to_bytes(4, "little")
-        header = b"\xcf\xfa\xed\xfe" + b"\0" * 12 + (1).to_bytes(4, "little") + b"\0" * 12
+        header = (
+            b"\xcf\xfa\xed\xfe" + b"\0" * 12
+            + (1).to_bytes(4, "little") + len(command).to_bytes(4, "little") + b"\0" * 8
+        )
         return header + command + superblob
 
     def test_developer_id_signature_needs_a_certificate_and_the_hardened_runtime(self):

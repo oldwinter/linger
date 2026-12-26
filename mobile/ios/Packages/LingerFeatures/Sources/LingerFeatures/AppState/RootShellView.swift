@@ -31,13 +31,6 @@ public struct RootShellView: View {
     public var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                if store.modeSession.preview && store.route != .connect {
-                    ModePreviewBanner(
-                        onReturnToSimple: { store.returnToSimpleMode() },
-                        onSetExpertDefault: { store.setInterfaceMode(.expert) }
-                    )
-                }
-
                 if store.shouldShowSessionExpiredBanner {
                     SessionExpiredRecoveryBanner(
                         onRePair: { store.openConnect(returnTo: store.route) },
@@ -130,6 +123,7 @@ public struct RootShellView: View {
         }
         .environment(\.townColors, colors)
         .environment(\.townLanguage, store.languagePreference)
+        .environment(\.interfaceLayoutPolicy, store.layoutPolicy)
         .preferredColorScheme(store.themePreference.preferredColorScheme)
         .sheet(isPresented: $store.showHostSwitcher) {
             HostSwitcherSheet(store: store) {
@@ -137,17 +131,17 @@ public struct RootShellView: View {
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, store.languagePreference)
+            .environment(\.interfaceLayoutPolicy, store.layoutPolicy)
         }
         .sheet(isPresented: $store.showModePicker) {
             InterfaceModeSheet(
-                currentChoice: store.modeSession.history.mode,
-                isSimpleActive: store.isSimpleMode,
+                currentChoice: store.interfaceMode,
                 onChoose: { store.setInterfaceMode($0) },
-                onPreviewExpert: { store.previewExpertMode() },
                 onDismiss: { store.showModePicker = false }
             )
             .environment(\.townColors, colors)
             .environment(\.townLanguage, store.languagePreference)
+            .environment(\.interfaceLayoutPolicy, store.layoutPolicy)
         }
         .sheet(
             isPresented: Binding(

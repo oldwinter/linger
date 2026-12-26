@@ -64,7 +64,7 @@ describe("Global search Labs gating and Black theme copy", () => {
     vi.restoreAllMocks();
   });
 
-  it("hides disabled Labs entries from start-view Quick navigation and reveals them only when enabled in Expert mode (#1001)", async () => {
+  it("hides disabled Labs entries from start-view Quick navigation and reveals allowed entries on opt-in in either mode (#1001)", async () => {
     const defaultRender = await renderSearchDialog({ simple: false });
     const defaultQuickNav = screen.getByRole("region", {
       name: "Quick navigation",
@@ -106,7 +106,7 @@ describe("Global search Labs gating and Black theme copy", () => {
     const simpleQuickNav = screen.getByRole("region", {
       name: "Quick navigation",
     });
-    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(12);
+    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(13);
     expect(
       within(simpleQuickNav).getByRole("option", {
         name: "Bot FM & Briefing",
@@ -116,8 +116,8 @@ describe("Global search Labs gating and Black theme copy", () => {
       within(simpleQuickNav).getByRole("option", { name: "World Radio" }),
     ).toBeVisible();
     expect(
-      within(simpleQuickNav).queryByRole("option", { name: "Live Studio" }),
-    ).toBeNull();
+      within(simpleQuickNav).getByRole("option", { name: "Live Studio" }),
+    ).toBeVisible();
   });
 
   it.each(["black", "\u7eaf\u9ed1"])(

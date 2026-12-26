@@ -725,3 +725,75 @@ func TestRPCBridgeAuditHardeningRedirectPathTraversalSecretKeysAndDraftAttachmen
 		t.Fatalf("normalizeArgumentsForDaemonAction did not promote non-empty message_body when body/body_text blank: %+v", normalized)
 	}
 }
+
+func TestHTTPTransportRPCErrorPreservesHTTPStatusAndRateLimitHeaders(t *testing.T) {
+	t.Parallel()
+	internalTok := "internal-test-token"
+	resetUnix := time.Now().Add(40 * time.Second).Unix()
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch mode {
+		case "429":
+			w.Header().Set("Retry-After", "33")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"GOOGLE_DIRECT_RATE_LIMITED","message":"Rate limit exceeded"}}`)
+		case "403_ratelimit":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", string(jsonNumber(resetUnix)))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"code":"GOOGLE_DIRECT_FORBIDDEN","message":"Quota exceeded"}}`)
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"code":"GOOGLE_DIRECT_INTERNAL","message":"Internal error"}}`)
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":"LOCAL_COMPUTER_OFFLINE","message":"Offline"}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	transport := NewHTTPTransport(srv.URL, internalTok, srv.Client(), slog.New(slog.DiscardHandler))
+	req := RPCRequest{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_1",
+		ComputerID:   "comp_1",
+		Action:       ActionGmailList,
+	}
+
+	mode = "429"
+	_, err := transport.Execute(context.Background(), req)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.HTTPStatusCode() != http.StatusTooManyRequests ||
+		rpcErr.RetryAfterDuration() != 33*time.Second || !rpcErr.IsRateLimited() || !rpcErr.Retryable {
+		t.Fatalf("429 RPCError mismatch: err=%v rpcErr=%+v", err, rpcErr)
+	}
+
+	mode = "403_ratelimit"
+	_, err = transport.Execute(context.Background(), req)
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.HTTPStatusCode() != http.StatusForbidden ||
+		!rpcErr.IsRateLimited() || rpcErr.RetryAfterDuration() < 25*time.Second {
+		t.Fatalf("403 rate-limit RPCError mismatch: err=%v rpcErr=%+v", err, rpcErr)
+	}
+
+	mode = "500"
+	_, err = transport.Execute(context.Background(), req)
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.HTTPStatusCode() != http.StatusInternalServerError ||
+		rpcErr.IsRateLimited() || rpcErr.RetryAfterDuration() != 0 {
+		t.Fatalf("500 RPCError mismatch: err=%v rpcErr=%+v", err, rpcErr)
+	}
+
+	mode = "503"
+	_, err = transport.Execute(context.Background(), req)
+	rpcErr = nil
+	if !errors.As(err, &rpcErr) || rpcErr.HTTPStatusCode() != http.StatusServiceUnavailable ||
+		!errors.Is(err, ErrHostOffline) {
+		t.Fatalf("503 RPCError mismatch: err=%v rpcErr=%+v", err, rpcErr)
+	}
+}
+
+func jsonNumber(v int64) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}

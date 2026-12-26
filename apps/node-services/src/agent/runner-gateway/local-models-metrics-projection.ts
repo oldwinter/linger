@@ -45,9 +45,12 @@ export interface AttributedLogRow {
 }
 
 export interface ModelEngineRowIndex {
-  readonly strataMap: ReadonlyMap<string, LocalModelStaticMetricsLogRow>;
-  readonly llamaMap: ReadonlyMap<string, LocalModelStaticMetricsLogRow>;
-  readonly strataServerMap: ReadonlyMap<string, LocalModelStaticMetricsLogRow>;
+  readonly strataMap: ReadonlyMap<string, LocalModelStaticMetricsLogRow[]>;
+  readonly llamaMap: ReadonlyMap<string, LocalModelStaticMetricsLogRow[]>;
+  readonly strataServerMap: ReadonlyMap<
+    string,
+    LocalModelStaticMetricsLogRow[]
+  >;
 }
 
 export type EngineRowIndex = ReadonlyMap<string, ModelEngineRowIndex>;
@@ -328,24 +331,24 @@ export function buildEngineRowIndex(
 ): EngineRowIndex {
   const byModel = new Map<string, ModelEngineRowIndex>();
   for (const model of models) {
-    const strataMap = new Map<string, LocalModelStaticMetricsLogRow>();
-    const llamaMap = new Map<string, LocalModelStaticMetricsLogRow>();
-    const strataServerMap = new Map<string, LocalModelStaticMetricsLogRow>();
+    const strataMap = new Map<string, LocalModelStaticMetricsLogRow[]>();
+    const llamaMap = new Map<string, LocalModelStaticMetricsLogRow[]>();
+    const strataServerMap = new Map<string, LocalModelStaticMetricsLogRow[]>();
     const isStrataEngine = model.log_source === "engine.log";
     for (const row of model.recent_rows) {
       if (row.prompt_tokens === undefined) continue;
-      if (isStrataEngine) {
-        strataMap.set(
-          `${row.prompt_tokens}:${row.read_tokens}:${row.gen_tokens}`,
-          row,
-        );
-      } else if (row.read_tokens === 0) {
-        // PolyStrata server.log-only fallback: prompt_tokens is total prompt
-        // tokens and read_tokens is 0 (distinguishable from llama.cpp).
-        strataServerMap.set(`${row.prompt_tokens}:${row.gen_tokens}`, row);
-      } else {
-        llamaMap.set(`${row.prompt_tokens}:${row.gen_tokens}`, row);
-      }
+      // server.log reports total prompt tokens with zero read tokens.
+      const bucket = isStrataEngine
+        ? strataMap
+        : row.read_tokens === 0
+          ? strataServerMap
+          : llamaMap;
+      const key = isStrataEngine
+        ? `${row.prompt_tokens}:${row.read_tokens}:${row.gen_tokens}`
+        : `${row.prompt_tokens}:${row.gen_tokens}`;
+      const rows = bucket.get(key);
+      if (rows) rows.push(row);
+      else bucket.set(key, [row]);
     }
     byModel.set(model.id, { strataMap, llamaMap, strataServerMap });
   }
@@ -353,7 +356,7 @@ export function buildEngineRowIndex(
 }
 
 /**
- * Enriches one `agent.model_request` row with exact engine-log timings from
+ * Consume requests newest first, once per snapshot. Enrich each with timings from
  * the matched model's bucket when available, falling back safely to
  * `(duration_ms - first_item_ms)` when `first_item_ms` is valid. Never blends
  * prefill latency into decode speed when `first_item_ms` is absent.
@@ -373,10 +376,10 @@ export function buildRequestMatchCandidate(
   const llamaKey = `${row.usageInput}:${row.usageOutput}`;
   const strataServerTotalKey = `${row.promptTotal}:${row.usageOutput}`;
   const engineRow = modelBucket
-    ? (modelBucket.strataMap.get(strataKey) ??
-      modelBucket.llamaMap.get(llamaKey) ??
-      modelBucket.strataServerMap.get(strataServerTotalKey) ??
-      modelBucket.strataServerMap.get(llamaKey) ??
+    ? (modelBucket.strataMap.get(strataKey)?.pop() ??
+      modelBucket.llamaMap.get(llamaKey)?.pop() ??
+      modelBucket.strataServerMap.get(strataServerTotalKey)?.pop() ??
+      modelBucket.strataServerMap.get(llamaKey)?.pop() ??
       null)
     : null;
 

@@ -589,10 +589,11 @@ func (s *Service) cleanupRuntimeHomesIdle(ctx context.Context, stateDir string) 
 	res.FreedBytes = report.TotalFreedBytes
 	res.CleanedItems = report.TotalRemovedDirs
 	res.SkippedActiveItems = report.TotalActiveDirs
-	res.SkippedItems = report.TotalActiveDirs
+	// This cleanup has no retention quota. Remaining homes include active
+	// leases, uncertain session activity and failed removals, each counted once.
+	res.SkippedItems = report.TotalAfterDirs
 	for _, p := range report.Providers {
 		if p.FailedRemovals > 0 {
-			res.SkippedItems += p.FailedRemovals
 			res.Errors = append(res.Errors, fmt.Sprintf("failed to remove %d runtime home(s) for %s", p.FailedRemovals, p.Provider))
 		}
 	}
