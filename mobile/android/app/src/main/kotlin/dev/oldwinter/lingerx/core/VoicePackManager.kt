@@ -3,7 +3,6 @@ package dev.oldwinter.lingerx.core
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.os.Build
 import dalvik.system.BaseDexClassLoader
@@ -267,10 +266,10 @@ class VoicePackManager(
         operationJob?.cancel()
         operationJob = scope.launch(Dispatchers.IO) {
             try {
-                val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
-                val installedVersionCode = installed?.let { packageVersionCode(it) } ?: BuildConfig.VERSION_CODE.toLong()
-                val installedCerts = ApkInstaller.signingDigests(installed)
-                val primaryCert = installedCerts.firstOrNull()
+                val (hostIdentity, installedMultipleSigners) = requireInstalledHostIdentity()
+                val installedVersionCode = hostIdentity.versionCode
+                val installedCerts = hostIdentity.signingCertDigests
+                val primaryCert = hostIdentity.primaryCertSha256
                 val userAgent = "LingerX-Mobile/${BuildConfig.VERSION_NAME} (Android/${abi})"
 
                 val manifestFetch = VoicePackDownloader.fetchManifestWithFailover(
@@ -349,6 +348,7 @@ class VoicePackManager(
                     apkFile = destFile,
                     expectedVersionCode = installedVersionCode,
                     installedCerts = installedCerts,
+                    installedHasMultipleSigners = installedMultipleSigners,
                 )
 
                 stagedApkFile = destFile
@@ -474,7 +474,7 @@ class VoicePackManager(
                 }
                 _state.update {
                     it.copy(
-                        phase = VoicePackPhase.INSTALLING,
+                        phase = VoicePackPhase.VERIFYING,
                         errorCode = null,
                         errorDetail = null,
                         pendingRoomId = setupRoom(pendingRoomId),
@@ -483,6 +483,14 @@ class VoicePackManager(
                 operationJob?.cancel()
                 operationJob = scope.launch(Dispatchers.IO) {
                     try {
+                        val (hostIdentity, installedMultipleSigners) = requireInstalledHostIdentity()
+                        VoicePackCatalog.verifyStagedApkDigest(validApk, validManifest.apkSha256)
+                        verifyDownloadedSplitApk(
+                            apkFile = validApk,
+                            expectedVersionCode = hostIdentity.versionCode,
+                            installedCerts = hostIdentity.signingCertDigests,
+                            installedHasMultipleSigners = installedMultipleSigners,
+                        )
                         commitSplitInstall(
                             apkFile = validApk,
                             manifest = validManifest,
@@ -492,12 +500,30 @@ class VoicePackManager(
                     } catch (ce: CancellationException) {
                         VoicePackPrefs.clearStagedMetadata(appContext)
                         throw ce
-                    } catch (err: Throwable) {
+                    } catch (err: VoicePackException) {
                         VoicePackPrefs.clearStagedMetadata(appContext)
                         VoicePackPrefs.clearPendingResume(appContext)
+                        VoicePackPrefs.clearCacheDir(appContext)
+                        stagedApkFile = null
+                        stagedManifest = null
                         _state.update {
                             it.copy(
                                 phase = VoicePackPhase.ERROR,
+                                cachedApkBytes = computeCachedBytes(),
+                                errorCode = err.code,
+                                errorDetail = err.message,
+                            )
+                        }
+                    } catch (err: Throwable) {
+                        VoicePackPrefs.clearStagedMetadata(appContext)
+                        VoicePackPrefs.clearPendingResume(appContext)
+                        VoicePackPrefs.clearCacheDir(appContext)
+                        stagedApkFile = null
+                        stagedManifest = null
+                        _state.update {
+                            it.copy(
+                                phase = VoicePackPhase.ERROR,
+                                cachedApkBytes = computeCachedBytes(),
                                 errorCode = VoicePackErrorCode.INSTALL_FAILED,
                                 errorDetail = err.message,
                             )
@@ -717,38 +743,37 @@ class VoicePackManager(
         }
     }
 
+    private fun requireInstalledHostIdentity(): Pair<InstalledHostIdentity, Boolean> {
+        val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
+            ?: throw VoicePackException(
+                VoicePackErrorCode.SIGNATURE_MISMATCH,
+                "Failed to read installed host package info; refusing unverified Voice Pack.",
+            )
+        val identity = VoicePackCatalog.requireInstalledHostIdentity(
+            installedVersionCode = ApkInstaller.packageVersionCode(installed),
+            installedCertDigests = ApkInstaller.signingDigests(installed),
+        )
+        return identity to ApkInstaller.hasMultipleSigners(installed)
+    }
+
     private fun verifyDownloadedSplitApk(
         apkFile: File,
         expectedVersionCode: Long,
         installedCerts: Set<String>,
+        installedHasMultipleSigners: Boolean = false,
     ) {
         val archive = runCatching { ApkInstaller.archiveInfo(appContext.packageManager, apkFile.absolutePath) }.getOrNull()
-            ?: throw VoicePackException(
-                VoicePackErrorCode.INVALID_APK,
-                "Downloaded file is not a valid Android Split APK.",
-            )
-        if (archive.packageName != appContext.packageName) {
-            throw VoicePackException(
-                VoicePackErrorCode.PACKAGE_MISMATCH,
-                "Split APK package ${archive.packageName} does not match ${appContext.packageName}.",
-            )
-        }
-        val archiveVersionCode = packageVersionCode(archive)
-        if (archiveVersionCode != expectedVersionCode) {
-            throw VoicePackException(
-                VoicePackErrorCode.VERSION_MISMATCH,
-                "Split APK versionCode $archiveVersionCode does not match installed build $expectedVersionCode.",
-            )
-        }
+        val archiveVersionCode = archive?.let { ApkInstaller.packageVersionCode(it) } ?: -1L
         val archiveCerts = ApkInstaller.signingDigests(archive)
-        if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() &&
-            installedCerts.intersect(archiveCerts).isEmpty()
-        ) {
-            throw VoicePackException(
-                VoicePackErrorCode.SIGNATURE_MISMATCH,
-                "Voice pack APK is signed with a different certificate than the installed app.",
-            )
-        }
+        VoicePackCatalog.verifySplitArchiveIdentity(
+            archivePackageName = archive?.packageName,
+            archiveVersionCode = archiveVersionCode,
+            archiveCertDigests = archiveCerts,
+            expectedPackageName = appContext.packageName,
+            expectedVersionCode = expectedVersionCode,
+            installedCertDigests = installedCerts,
+            requireAllSignersMatch = installedHasMultipleSigners || ApkInstaller.hasMultipleSigners(archive),
+        )
     }
 
     private fun computeInitialState(): VoicePackUiState {
@@ -839,12 +864,4 @@ class VoicePackManager(
         if (!dir.isDirectory) return 0L
         return dir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
     }
-
-    private fun packageVersionCode(info: PackageInfo): Long =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            info.versionCode.toLong()
-        }
 }
