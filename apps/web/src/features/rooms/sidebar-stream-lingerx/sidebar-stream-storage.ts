@@ -7,6 +7,8 @@ import {
 } from "@/lib/local-preference-keys";
 import { createPreferenceStorage } from "@/lib/preference-storage";
 
+import { clearFolderNeedsYouCursors } from "./folder-needs-you";
+
 const PREFERENCE_PREFIX =
   ACCOUNT_PREFERENCE_KEY_PREFIXES.sidebarStreamPreferences;
 const SIDEBAR_STREAM_CHANGED = "lingerx-sidebar-stream-changed";
@@ -153,6 +155,7 @@ export function hasSidebarStreamPreferences(): boolean {
 
 export function clearSidebarStreamPreferences(): void {
   storage.clear(PREFERENCE_PREFIX);
+  clearFolderNeedsYouCursors();
   notifyPreferenceChange(SIDEBAR_STREAM_CHANGED);
 }
 
