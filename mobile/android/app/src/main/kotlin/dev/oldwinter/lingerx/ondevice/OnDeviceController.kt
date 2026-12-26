@@ -6,6 +6,7 @@ import android.os.Build
 import dev.oldwinter.lingerx.core.NativePackId
 import dev.oldwinter.lingerx.core.NativePackManager
 import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -16,48 +17,84 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+
+internal object OnDeviceControllerInternalToken
 
 /**
  * Reactive controller for all on-device LLM features:
  * - Multi-engine SPI v2 ([OnDeviceEngineRouter] across LiteRT-LM & Linger Fast GGML)
- * - Resumable multi-artifact downloads, SAF `.litertlm` / `.gguf` & folder bundle imports
+ * - Resumable multi-artifact downloads routed exclusively through [ModelDownloadForegroundService]
+ *   and WorkManager timeout continuation, plus SAF `.litertlm` / `.gguf` & folder bundle imports
  * - Signed Split APK native runtime packs (`infer_pack_base_arm64` & Phase 2 `infer_pack_hexagon_arm64`)
  * - Real-time inference HUD telemetry ([LiveInferenceHudSample]) & structured [ThinkingEffort]
  * - Loopback OpenAI-compatible external server, Phone Pi Agent bridge, and in-app share server
  * - Multi-session local persistence strictly isolated from desktop Rooms
  */
-class OnDeviceController(
-    private val appContext: Context,
+class OnDeviceController internal constructor(
+    private val appContext: Context?,
     private val scope: CoroutineScope,
-    private val store: LocalChatStore = LocalChatStore(File(appContext.filesDir, "ondevice-llm")),
-    private val storage: OnDeviceModelStorage = OnDeviceModelStorage(File(appContext.filesDir, "ondevice-llm/models")),
-    private val nativePackManager: NativePackManager = NativePackManager(appContext, scope),
-    private val hardwareProvider: () -> DeviceHardwareProfile = {
-        val sentinel = File(appContext.filesDir, "ondevice-llm/vulkan_blacklist.sentinel")
-        val bridge = AndroidLingerInferNativeBridge(
-            nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
-        )
-        DeviceHardwareInspector.inspect(
-            context = appContext,
-            nativeBridge = bridge,
-            blacklistSentinelPath = sentinel.absolutePath,
-        )
-    },
-    private val desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
-    engineOverride: OnDeviceInferenceEngine? = null,
-    private val openAiClient: LocalOpenAiLoopbackClient = LocalOpenAiLoopbackClient(),
-    private val piClient: PhonePiBridgeClient = PhonePiBridgeClient(),
-    private val onShowToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    private val store: LocalChatStore,
+    private val storage: OnDeviceModelStorage,
+    private val nativePackManager: NativePackManager?,
+    private val hardwareProvider: () -> DeviceHardwareProfile,
+    private val desktopNotesProvider: () -> List<LocalSearchSnippet>,
+    engineOverride: OnDeviceInferenceEngine?,
+    private val openAiClient: LocalOpenAiLoopbackClient,
+    private val piClient: PhonePiBridgeClient,
+    private val downloadDispatcher: ModelDownloadDispatcher,
+    private val isMeteredNetworkProvider: () -> Boolean,
+    private val onShowToast: (message: String, isError: Boolean) -> Unit,
+    @Suppress("UNUSED_PARAMETER") token: OnDeviceControllerInternalToken,
 ) : Closeable {
+
+    constructor(
+        appContext: Context,
+        scope: CoroutineScope,
+        store: LocalChatStore = LocalChatStore(File(appContext.filesDir, "ondevice-llm")),
+        storage: OnDeviceModelStorage = OnDeviceModelStorage(File(appContext.filesDir, "ondevice-llm/models")),
+        nativePackManager: NativePackManager = NativePackManager(appContext, scope),
+        hardwareProvider: () -> DeviceHardwareProfile = {
+            val sentinel = File(appContext.filesDir, "ondevice-llm/vulkan_blacklist.sentinel")
+            val bridge = AndroidLingerInferNativeBridge(
+                nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
+            )
+            DeviceHardwareInspector.inspect(
+                context = appContext,
+                nativeBridge = bridge,
+                blacklistSentinelPath = sentinel.absolutePath,
+            )
+        },
+        desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
+        engineOverride: OnDeviceInferenceEngine? = null,
+        openAiClient: LocalOpenAiLoopbackClient = LocalOpenAiLoopbackClient(),
+        piClient: PhonePiBridgeClient = PhonePiBridgeClient(),
+        downloadDispatcher: ModelDownloadDispatcher = AndroidModelDownloadDispatcher(appContext),
+        isMeteredNetworkProvider: () -> Boolean = { OnDeviceModelStorage.isActiveNetworkMetered(appContext) },
+        onShowToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    ) : this(
+        appContext = appContext,
+        scope = scope,
+        store = store,
+        storage = storage,
+        nativePackManager = nativePackManager,
+        hardwareProvider = hardwareProvider,
+        desktopNotesProvider = desktopNotesProvider,
+        engineOverride = engineOverride,
+        openAiClient = openAiClient,
+        piClient = piClient,
+        downloadDispatcher = downloadDispatcher,
+        isMeteredNetworkProvider = isMeteredNetworkProvider,
+        onShowToast = onShowToast,
+        token = OnDeviceControllerInternalToken,
+    )
 
     private val _state = MutableStateFlow(OnDeviceUiState())
     val state: StateFlow<OnDeviceUiState> = _state.asStateFlow()
 
-    private val downloadJobs = ConcurrentHashMap<String, Job>()
     private var activeGenJob: Job? = null
     private val busId = "ctrl_${UUID.randomUUID().toString().take(8)}"
 
@@ -65,19 +102,20 @@ class OnDeviceController(
     private var activeExternalCancel: (() -> Unit)? = null
 
     private val engine: OnDeviceInferenceEngine = engineOverride ?: run {
+        val ctx = requireNotNull(appContext) { "appContext is required when engineOverride is null" }
         val liteRt = LiteRtLmEngineManager(
-            context = appContext,
+            context = ctx,
             hardwareProvider = hardwareProvider,
             localNotesProvider = { collectLocalSearchSnippets() },
         )
         val fastGgml = LingerFastEngineManager(
-            kvCacheDir = File(appContext.filesDir, "ondevice-llm/kv-cache"),
-            blacklistSentinelFile = File(appContext.filesDir, "ondevice-llm/vulkan_blacklist.sentinel"),
+            kvCacheDir = File(ctx.filesDir, "ondevice-llm/kv-cache"),
+            blacklistSentinelFile = File(ctx.filesDir, "ondevice-llm/vulkan_blacklist.sentinel"),
             hardwareProvider = hardwareProvider,
             localNotesProvider = { collectLocalSearchSnippets() },
             bridge = AndroidLingerInferNativeBridge(
                 nativeLibDirProvider = {
-                    nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64)
+                    nativePackManager?.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64)
                 },
             ),
         )
@@ -94,14 +132,27 @@ class OnDeviceController(
         observeNativePackStates()
         ModelDownloadServiceBus.register(busId) { progress ->
             _state.update { st ->
+                val diskBytes = when (progress.phase) {
+                    DownloadPhase.DOWNLOADED,
+                    DownloadPhase.FAILED,
+                    DownloadPhase.PAUSED,
+                    DownloadPhase.NOT_DOWNLOADED,
+                    -> storage.totalDiskUsageBytes()
+                    DownloadPhase.DOWNLOADING -> st.totalModelsDiskBytes
+                }
+                val nextConfig = if (progress.phase == DownloadPhase.DOWNLOADED && st.loadedModelId == null) {
+                    st.config.copy(selectedModelId = progress.modelId).also(store::saveConfig)
+                } else {
+                    st.config
+                }
                 st.copy(
                     downloads = st.downloads + (progress.modelId to progress),
-                    totalModelsDiskBytes = if (progress.phase == DownloadPhase.DOWNLOADED) {
-                        storage.totalDiskUsageBytes()
-                    } else {
-                        st.totalModelsDiskBytes
-                    },
+                    totalModelsDiskBytes = diskBytes,
+                    config = nextConfig,
                 )
+            }
+            if (progress.phase == DownloadPhase.FAILED) {
+                onShowToast(progress.errorMessage ?: "Model download failed", true)
             }
         }
     }
@@ -116,7 +167,12 @@ class OnDeviceController(
             listOf(initial)
         }
         val allModels = OnDeviceModelCatalog.curatedModels + imported
-        val downloadMap = allModels.associate { it.id to storage.currentDownloadState(it) }
+        val activeSnapshot = ModelDownloadServiceBus.snapshot()
+        val downloadMap = allModels.associate { spec ->
+            val live = activeSnapshot[spec.id]
+            val progress = if (live?.phase == DownloadPhase.DOWNLOADING) live else storage.currentDownloadState(spec)
+            spec.id to progress
+        }
         val shareToken = store.getOrCreateShareServerToken()
 
         _state.value = OnDeviceUiState(
@@ -126,8 +182,10 @@ class OnDeviceController(
             importedModels = imported,
             downloads = downloadMap,
             totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-            inferPack = nativePackManager.currentState(NativePackId.INFER_PACK_BASE_ARM64),
-            hexagonPack = nativePackManager.currentState(NativePackId.INFER_PACK_HEXAGON_ARM64),
+            inferPack = nativePackManager?.currentState(NativePackId.INFER_PACK_BASE_ARM64)
+                ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64),
+            hexagonPack = nativePackManager?.currentState(NativePackId.INFER_PACK_HEXAGON_ARM64)
+                ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64),
             sessions = sessions,
             activeSessionId = sessions.first().id,
             shareServer = ShareServerStatus(
@@ -140,13 +198,14 @@ class OnDeviceController(
     }
 
     private fun observeNativePackStates() {
+        val packMgr = nativePackManager ?: return
         scope.launch {
-            nativePackManager.stateFlow(NativePackId.INFER_PACK_BASE_ARM64).collect { packState ->
+            packMgr.stateFlow(NativePackId.INFER_PACK_BASE_ARM64).collect { packState ->
                 _state.update { it.copy(inferPack = packState) }
             }
         }
         scope.launch {
-            nativePackManager.stateFlow(NativePackId.INFER_PACK_HEXAGON_ARM64).collect { packState ->
+            packMgr.stateFlow(NativePackId.INFER_PACK_HEXAGON_ARM64).collect { packState ->
                 _state.update { it.copy(hexagonPack = packState) }
             }
         }
@@ -154,15 +213,16 @@ class OnDeviceController(
 
     fun refreshHardwareAndDisk() {
         scope.launch(Dispatchers.IO) {
-            nativePackManager.refreshStatus(NativePackId.INFER_PACK_BASE_ARM64)
-            nativePackManager.refreshStatus(NativePackId.INFER_PACK_HEXAGON_ARM64)
+            nativePackManager?.refreshStatus(NativePackId.INFER_PACK_BASE_ARM64)
+            nativePackManager?.refreshStatus(NativePackId.INFER_PACK_HEXAGON_ARM64)
             val hw = runCatching { hardwareProvider() }.getOrDefault(_state.value.hardware)
             val allModels = _state.value.allModels
             val currentDownloads = _state.value.downloads
+            val busSnapshot = ModelDownloadServiceBus.snapshot()
             val refreshedDownloads = allModels.associate { spec ->
-                val existing = currentDownloads[spec.id]
-                if (existing?.phase == DownloadPhase.DOWNLOADING) {
-                    spec.id to existing
+                val live = busSnapshot[spec.id] ?: currentDownloads[spec.id]
+                if (live?.phase == DownloadPhase.DOWNLOADING) {
+                    spec.id to live
                 } else {
                     spec.id to storage.currentDownloadState(spec)
                 }
@@ -180,13 +240,14 @@ class OnDeviceController(
 
     /** Runs the cached 64 MB UFS sequential read speed benchmark on Dispatchers.IO. */
     fun runUfsReadBenchmark(forceRefresh: Boolean = false) {
+        val ctx = appContext ?: return
         if (_state.value.ufsBenchmarkRunning) return
         _state.update { it.copy(ufsBenchmarkRunning = true) }
         scope.launch(Dispatchers.IO) {
             try {
                 val hw = _state.value.hardware
                 val mbPerSec = UfsReadSpeedBenchmark.getOrMeasure(
-                    cacheDir = File(appContext.filesDir, "ondevice-llm"),
+                    cacheDir = File(ctx.filesDir, "ondevice-llm"),
                     fingerprint = Build.FINGERPRINT.orEmpty(),
                     totalStorageBytes = hw.totalStorageBytes,
                     forceRefresh = forceRefresh,
@@ -205,19 +266,19 @@ class OnDeviceController(
     // --- Native Runtime Packs (Split APK) ---
 
     fun installInferPackBase() {
-        nativePackManager.startDownloadAndInstall(NativePackId.INFER_PACK_BASE_ARM64)
+        nativePackManager?.startDownloadAndInstall(NativePackId.INFER_PACK_BASE_ARM64)
     }
 
     fun installStagedInferPackBase() {
-        nativePackManager.installStagedPack(NativePackId.INFER_PACK_BASE_ARM64)
+        nativePackManager?.installStagedPack(NativePackId.INFER_PACK_BASE_ARM64)
     }
 
     fun cancelInferPackBaseDownload() {
-        nativePackManager.cancelDownload(NativePackId.INFER_PACK_BASE_ARM64)
+        nativePackManager?.cancelDownload(NativePackId.INFER_PACK_BASE_ARM64)
     }
 
     fun removeInferPackBase() {
-        nativePackManager.removePack(NativePackId.INFER_PACK_BASE_ARM64)
+        nativePackManager?.removePack(NativePackId.INFER_PACK_BASE_ARM64)
     }
 
     // --- Execution Source & Settings ---
@@ -388,7 +449,27 @@ class OnDeviceController(
             onShowToast(spec.comingSoonNote.ifBlank { "${spec.displayName} is coming in Phase 2" }, false)
             return
         }
-        if (spec.isImported || downloadJobs.containsKey(modelId)) return
+        if (spec.isImported) return
+        if (_state.value.downloads[modelId]?.phase == DownloadPhase.DOWNLOADING ||
+            ModelDownloadServiceBus.isActive(modelId)
+        ) {
+            return
+        }
+        val checksumError = storage.validateRemoteSpecChecksums(spec)
+        if (checksumError != null) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (
+                        modelId to storage.currentDownloadState(spec).copy(
+                            phase = DownloadPhase.FAILED,
+                            errorMessage = checksumError,
+                        )
+                        ),
+                )
+            }
+            onShowToast(checksumError, true)
+            return
+        }
         val cfg = _state.value.config
         val hw = _state.value.hardware
         val policy = DownloadPreflightPolicy(
@@ -396,7 +477,7 @@ class OnDeviceController(
             pauseOnLowBattery = cfg.pauseOnLowBattery,
             pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
         )
-        val isMetered = OnDeviceModelStorage.isActiveNetworkMetered(appContext)
+        val isMetered = isMeteredNetworkProvider()
         val preflight = storage.evaluatePreflight(spec, hw, policy, isMetered)
         if (!preflight.allowed) {
             val reason = preflight.blockReason ?: "Download blocked by device pre-flight policy"
@@ -417,67 +498,56 @@ class OnDeviceController(
             _state.update { it.copy(statusNotice = preflight.ufsAdvisory) }
         }
 
-        val job = scope.launch(Dispatchers.IO) {
-            try {
-                storage.downloadModel(
-                    spec = spec,
-                    mirror = cfg.downloadMirror,
-                    hardware = hw,
-                    preflightPolicy = policy,
-                    isMeteredNetwork = isMetered,
-                    onProgress = { progress ->
-                        _state.update { st ->
-                            st.copy(downloads = st.downloads + (modelId to progress))
-                        }
-                    },
-                )
-                _state.update { st ->
-                    st.copy(
-                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-                        config = if (st.loadedModelId == null) {
-                            st.config.copy(selectedModelId = modelId).also(store::saveConfig)
-                        } else {
-                            st.config
-                        },
-                    )
-                }
-            } catch (_: CancellationException) {
-                _state.update { st ->
-                    st.copy(totalModelsDiskBytes = storage.totalDiskUsageBytes())
-                }
-            } catch (t: Throwable) {
-                _state.update { st ->
-                    st.copy(
-                        downloads = st.downloads + (
-                            modelId to ModelDownloadProgress(
-                                modelId = modelId,
-                                phase = DownloadPhase.FAILED,
-                                downloadedBytes = storage.currentDownloadState(spec).downloadedBytes,
-                                totalBytes = spec.expectedSizeBytes,
-                                errorMessage = t.message ?: "Download failed",
-                            )
-                            ),
-                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-                    )
-                }
-                onShowToast(t.message ?: "Model download failed", true)
-            } finally {
-                downloadJobs.remove(modelId)
-            }
+        val initialProgress = storage.currentDownloadState(spec).copy(
+            phase = DownloadPhase.DOWNLOADING,
+            activeMirror = cfg.downloadMirror,
+            errorMessage = null,
+        )
+        _state.update { st ->
+            st.copy(downloads = st.downloads + (modelId to initialProgress))
         }
-        downloadJobs[modelId] = job
+        try {
+            downloadDispatcher.startDownload(modelId, cfg.downloadMirror)
+        } catch (t: Throwable) {
+            val msg = t.message ?: "Failed to start background model download service"
+            val failedProgress = storage.currentDownloadState(spec).copy(
+                phase = DownloadPhase.FAILED,
+                errorMessage = msg,
+            )
+            ModelDownloadServiceBus.clear(modelId)
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (modelId to failedProgress),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+            onShowToast(msg, true)
+        }
     }
 
     fun cancelDownload(modelId: String) {
-        downloadJobs.remove(modelId)?.cancel()
+        downloadDispatcher.cancelDownload(modelId)
+        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
+        if (ModelDownloadServiceBus.isActive(modelId)) {
+            ModelDownloadServiceBus.clear(modelId)
+        }
+        if (_state.value.downloads[modelId]?.phase == DownloadPhase.DOWNLOADING) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (modelId to storage.currentDownloadState(spec)),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+        }
     }
 
     fun importLocalModel(uri: Uri) {
+        val ctx = appContext ?: return
         if (_state.value.importingModel) return
         _state.update { it.copy(importingModel = true) }
         scope.launch(Dispatchers.IO) {
             try {
-                val spec = storage.importFromUri(appContext, uri)
+                val spec = storage.importFromUri(ctx, uri)
                 registerImportedSpec(spec)
             } catch (t: Throwable) {
                 _state.update { it.copy(importingModel = false) }
@@ -487,11 +557,12 @@ class OnDeviceController(
     }
 
     fun importLocalModelBundle(treeUri: Uri) {
+        val ctx = appContext ?: return
         if (_state.value.importingModel) return
         _state.update { it.copy(importingModel = true) }
         scope.launch(Dispatchers.IO) {
             try {
-                val spec = storage.importBundleFromTreeUri(appContext, treeUri)
+                val spec = storage.importBundleFromTreeUri(ctx, treeUri)
                 registerImportedSpec(spec)
             } catch (t: Throwable) {
                 _state.update { it.copy(importingModel = false) }
@@ -520,6 +591,7 @@ class OnDeviceController(
     fun deleteModel(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
         cancelDownload(modelId)
+        ModelDownloadServiceBus.clear(modelId)
         scope.launch(Dispatchers.IO) {
             if (_state.value.loadedModelId == modelId) {
                 stopGeneration()
@@ -558,14 +630,20 @@ class OnDeviceController(
 
     fun loadModel(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
-        val bundle = storage.resolveBundle(spec)
-        if (bundle == null) {
-            onShowToast("Download or import ${spec.displayName} first", true)
-            return
-        }
         if (_state.value.enginePhase == EngineRuntimePhase.LOADING) return
 
         scope.launch {
+            val bundle = withContext(Dispatchers.IO) { storage.resolveBundle(spec) }
+            if (bundle == null) {
+                _state.update { st ->
+                    st.copy(
+                        downloads = st.downloads + (modelId to storage.currentDownloadState(spec)),
+                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                    )
+                }
+                onShowToast("Download or import ${spec.displayName} first", true)
+                return@launch
+            }
             loadModelBundleInternal(bundle)
         }
     }
@@ -858,8 +936,16 @@ class OnDeviceController(
         val cfg = _state.value.config
         val targetSpec = _state.value.selectedModel
             ?: throw IllegalStateException("No on-device model downloaded yet. Download or import a model first.")
-        val bundle = storage.resolveBundle(targetSpec)
-            ?: throw IllegalStateException("Selected model ${targetSpec.displayName} is not downloaded yet.")
+        val bundle = withContext(Dispatchers.IO) { storage.resolveBundle(targetSpec) }
+        if (bundle == null) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (targetSpec.id to storage.currentDownloadState(targetSpec)),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+            throw IllegalStateException("Selected model ${targetSpec.displayName} is not downloaded or failed integrity verification.")
+        }
 
         if (engine.loadedModelId != targetSpec.id) {
             val loaded = loadModelBundleInternal(bundle)
@@ -954,8 +1040,6 @@ class OnDeviceController(
     override fun close() {
         ModelDownloadServiceBus.unregister(busId)
         stopGeneration()
-        downloadJobs.values.forEach { it.cancel() }
-        downloadJobs.clear()
         runCatching { shareServer.close() }
         runCatching { engine.close() }
     }

@@ -335,6 +335,8 @@ class NativePackManager(
 
                 verifyDownloadedSplitApk(
                     apkFile = destFile,
+                    spec = spec,
+                    expectedAbi = abi,
                     expectedVersionCode = installedVersionCode,
                     installedCerts = installedCerts,
                 )
@@ -416,7 +418,34 @@ class NativePackManager(
         val host = stagedHosts[packId] ?: "github.com"
         val job = scope.launch(Dispatchers.IO) {
             try {
+                val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
+                val installedVersionCode = installed?.let { packageVersionCode(it) } ?: BuildConfig.VERSION_CODE.toLong()
+                val installedCerts = ApkInstaller.signingDigests(installed)
+                val actualApkSha = computeFileSha256(apk)
+                if (!VoicePackCatalog.digestsEqual(actualApkSha, manifest.apkSha256)) {
+                    throw NativePackException(
+                        NativePackErrorCode.CHECKSUM_MISMATCH,
+                        "Staged native pack SHA-256 verification failed prior to install.",
+                    )
+                }
+                verifyDownloadedSplitApk(
+                    apkFile = apk,
+                    spec = spec,
+                    expectedAbi = manifest.abi,
+                    expectedVersionCode = installedVersionCode,
+                    installedCerts = installedCerts,
+                )
                 commitSplitInstall(spec, apk, manifest, host, flow)
+            } catch (err: NativePackException) {
+                clearStaged(spec)
+                flow.update {
+                    it.copy(
+                        phase = NativePackPhase.ERROR,
+                        cachedApkBytes = computeCachedBytes(spec),
+                        errorCode = err.code,
+                        errorDetail = err.message,
+                    )
+                }
             } catch (err: Throwable) {
                 NativePackPrefs.clearStagedMetadata(appContext, spec.splitName)
                 flow.update {
@@ -576,6 +605,8 @@ class NativePackManager(
 
     private fun verifyDownloadedSplitApk(
         apkFile: File,
+        spec: NativePackSpec,
+        expectedAbi: String,
         expectedVersionCode: Long,
         installedCerts: Set<String>,
     ) {
@@ -590,6 +621,24 @@ class NativePackManager(
             expectedVersionCode = expectedVersionCode,
             installedCertDigests = installedCerts,
         )
+        NativePackCatalog.verifySplitApkElfAlignment(
+            apkFile = apkFile,
+            spec = spec,
+            expectedAbi = expectedAbi,
+        )
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
     }
 
     private fun computeInitialState(spec: NativePackSpec): NativePackUiState {

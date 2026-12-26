@@ -50,13 +50,27 @@ class OnDeviceModelsAndHardwareTest {
         val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
         assertEquals(OnDeviceEngineFamily.LINGER_FAST_GGML, spark.engineFamily)
         assertEquals("spark2_5", spark.modelFamilyHint)
-        assertTrue(spark.downloadUrl(DownloadMirrorSource.MODELSCOPE).startsWith("https://modelscope.cn/models/"))
+        assertEquals(
+            "https://huggingface.co/XHToken/Spark-X2.6-4B-GGUF/resolve/main/Spark-X2.6-4B-Q4_K_M.gguf?download=true",
+            spark.downloadUrl(DownloadMirrorSource.HUGGINGFACE),
+        )
+        assertTrue(spark.downloadUrl(DownloadMirrorSource.MODELSCOPE).startsWith("https://modelscope.cn/models/XHToken/"))
 
         val minicpmV = OnDeviceModelCatalog.findById("minicpm-v-4.7-1b-q4km")!!
         assertTrue(minicpmV.supportsVision)
         assertEquals(listOf(256, 512, 1024), minicpmV.supportedVisionResolutions)
         assertEquals(2, minicpmV.resolvedArtifacts().size)
-        assertTrue(minicpmV.resolvedArtifacts().any { it.role == ModelArtifactRole.MMPROJ })
+        assertTrue(minicpmV.resolvedArtifacts().any { it.role == ModelArtifactRole.MMPROJ && it.fileName == "mmproj-model-f16.gguf" })
+
+        // Every downloadable curated model MUST pin a valid 64-hex SHA-256 on every required artifact.
+        for (spec in OnDeviceModelCatalog.curatedModels.filterNot { it.comingSoon }) {
+            for (artifact in spec.resolvedArtifacts().filterNot { it.optional }) {
+                assertTrue(
+                    "Curated model ${spec.id} artifact ${artifact.fileName} must pin a valid 64-hex SHA-256",
+                    OnDeviceModelStorage.isValidSha256Hex(artifact.sha256),
+                )
+            }
+        }
 
         val qwen4Moe = OnDeviceModelCatalog.findById("qwen4-35b-a3b-q4")!!
         assertTrue(qwen4Moe.comingSoon)

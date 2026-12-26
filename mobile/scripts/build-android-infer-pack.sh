@@ -36,6 +36,7 @@ LIBS_DIR=""
 OUT_DIR=""
 APK_FILENAME_OVERRIDE=""
 UNCOMPRESSED="false"
+RESOLVE_SDK_TOOLS_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -71,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       UNCOMPRESSED="true"
       shift
       ;;
+    --resolve-sdk-tools)
+      RESOLVE_SDK_TOOLS_DIR="$2"
+      shift 2
+      ;;
     -h|--help)
       sed -n '3,20p' "$0"
       exit 0
@@ -81,6 +86,92 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+resolve_highest_build_tools_dir() {
+  local sdk_root="$1"
+  python3 - "${sdk_root}" <<'PY'
+import os, re, sys
+
+root = os.path.join(sys.argv[1], "build-tools")
+preferred = os.path.join(root, "36.0.0")
+if os.path.isdir(preferred):
+    print(preferred)
+    sys.exit(0)
+if not os.path.isdir(root):
+    sys.exit(0)
+
+def natural_tokens(text):
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r"(\d+)", text)
+        if part
+    )
+
+def version_key(name):
+    m = re.match(r"^(\d+(?:\.\d+)*)(?:[- ](.+))?$", name)
+    if m:
+        nums = tuple(int(p) for p in m.group(1).split("."))
+        is_final = 1 if m.group(2) is None else 0
+        suffix = natural_tokens(m.group(2) or "")
+        return (1, nums, is_final, suffix)
+    return (0, (), 0, natural_tokens(name))
+
+candidates = [
+    entry
+    for entry in os.listdir(root)
+    if os.path.isdir(os.path.join(root, entry))
+]
+if candidates:
+    best = max(candidates, key=version_key)
+    print(os.path.join(root, best))
+PY
+}
+
+resolve_highest_android_jar() {
+  local sdk_root="$1"
+  python3 - "${sdk_root}" <<'PY'
+import os, re, sys
+
+root = os.path.join(sys.argv[1], "platforms")
+preferred = os.path.join(root, "android-36", "android.jar")
+if os.path.isfile(preferred):
+    print(preferred)
+    sys.exit(0)
+if not os.path.isdir(root):
+    sys.exit(0)
+
+def natural_tokens(text):
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r"(\d+)", text)
+        if part
+    )
+
+def platform_key(name):
+    m = re.match(r"^android-(\d+(?:\.\d+)*)(?:[- ](.+))?$", name)
+    if m:
+        nums = tuple(int(p) for p in m.group(1).split("."))
+        is_final = 1 if m.group(2) is None else 0
+        suffix = natural_tokens(m.group(2) or "")
+        return (1, nums, is_final, suffix)
+    return (0, (), 0, natural_tokens(name))
+
+candidates = [
+    entry
+    for entry in os.listdir(root)
+    if os.path.isfile(os.path.join(root, entry, "android.jar"))
+]
+if candidates:
+    best = max(candidates, key=platform_key)
+    print(os.path.join(root, best, "android.jar"))
+PY
+}
+
+if [[ -n "${RESOLVE_SDK_TOOLS_DIR}" ]]; then
+  printf 'BUILD_TOOLS_DIR=%s\n' "$(resolve_highest_build_tools_dir "${RESOLVE_SDK_TOOLS_DIR}")"
+  printf 'ANDROID_JAR=%s\n' "$(resolve_highest_android_jar "${RESOLVE_SDK_TOOLS_DIR}")"
+  exit 0
+fi
 
 case "${VARIANT}" in
   release|debug) ;;
@@ -134,17 +225,11 @@ if [[ -z "${SDK_HOME}" ]]; then
   exit 1
 fi
 
-BUILD_TOOLS_DIR="${SDK_HOME}/build-tools/36.0.0"
-if [[ ! -d "${BUILD_TOOLS_DIR}" ]]; then
-  BUILD_TOOLS_DIR="$(find "${SDK_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-fi
+BUILD_TOOLS_DIR="$(resolve_highest_build_tools_dir "${SDK_HOME}")"
 AAPT2="${BUILD_TOOLS_DIR}/aapt2"
 ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
 APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
-ANDROID_JAR="${SDK_HOME}/platforms/android-36/android.jar"
-if [[ ! -f "${ANDROID_JAR}" ]]; then
-  ANDROID_JAR="$(find "${SDK_HOME}/platforms" -maxdepth 2 -name android.jar | sort -V | tail -n 1)"
-fi
+ANDROID_JAR="$(resolve_highest_android_jar "${SDK_HOME}")"
 
 for tool in "${AAPT2}" "${ZIPALIGN}" "${APKSIGNER}"; do
   if [[ ! -x "${tool}" ]]; then

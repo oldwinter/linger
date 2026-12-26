@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -21,6 +22,7 @@ import androidx.work.WorkerParameters
 import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -28,13 +30,76 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * In-process progress broadcast bridge between [ModelDownloadForegroundService] /
- * [ModelDownloadResumeWorker] and active [OnDeviceController] instances.
+ * Structured command dispatched to [ModelDownloadForegroundService].
+ */
+data class ModelDownloadCommand(
+    val action: String,
+    val modelId: String,
+    val mirror: DownloadMirrorSource? = null,
+)
+
+/**
+ * Authoritative download dispatcher contract used by [OnDeviceController].
+ * Production Android code uses [AndroidModelDownloadDispatcher] to start/cancel
+ * [ModelDownloadForegroundService] and cancel queued [ModelDownloadResumeWorker] jobs;
+ * JVM unit tests inject a recording implementation without requiring an Android runtime.
+ */
+interface ModelDownloadDispatcher {
+    fun startDownload(modelId: String, mirror: DownloadMirrorSource)
+    fun cancelDownload(modelId: String)
+}
+
+/**
+ * Default Android implementation dispatching model download start/cancel commands to
+ * [ModelDownloadForegroundService] via [ContextCompat.startForegroundService] / [Context.startService]
+ * and clearing queued WorkManager continuations on cancel.
+ */
+class AndroidModelDownloadDispatcher internal constructor(
+    private val foregroundStarter: (ModelDownloadCommand) -> Unit,
+    private val serviceStarter: (ModelDownloadCommand) -> Unit,
+    private val workCanceller: (String) -> Unit,
+) : ModelDownloadDispatcher {
+
+    constructor(appContext: Context) : this(
+        foregroundStarter = { cmd ->
+            val intent = ModelDownloadForegroundService.startDownloadIntent(
+                context = appContext,
+                modelId = cmd.modelId,
+                mirror = cmd.mirror ?: DownloadMirrorSource.HUGGINGFACE,
+            )
+            ContextCompat.startForegroundService(appContext, intent)
+        },
+        serviceStarter = { cmd ->
+            val intent = ModelDownloadForegroundService.cancelDownloadIntent(
+                context = appContext,
+                modelId = cmd.modelId,
+            )
+            appContext.startService(intent)
+        },
+        workCanceller = { modelId -> ModelDownloadForegroundService.cancelWorkManagerResume(appContext, modelId) },
+    )
+
+    override fun startDownload(modelId: String, mirror: DownloadMirrorSource) {
+        foregroundStarter(ModelDownloadForegroundService.startDownloadCommand(modelId, mirror))
+    }
+
+    override fun cancelDownload(modelId: String) {
+        runCatching { workCanceller(modelId) }
+        runCatching { serviceStarter(ModelDownloadForegroundService.cancelDownloadCommand(modelId)) }
+    }
+}
+
+/**
+ * In-process shared progress repository and broadcast bridge between
+ * [ModelDownloadForegroundService] / [ModelDownloadResumeWorker] and active
+ * [OnDeviceController] instances so UI state survives controller recreation.
  */
 object ModelDownloadServiceBus {
     private val listeners = ConcurrentHashMap<String, (ModelDownloadProgress) -> Unit>()
+    private val latestProgress = ConcurrentHashMap<String, ModelDownloadProgress>()
 
     fun register(id: String, listener: (ModelDownloadProgress) -> Unit) {
         listeners[id] = listener
@@ -45,7 +110,181 @@ object ModelDownloadServiceBus {
     }
 
     fun emit(progress: ModelDownloadProgress) {
+        latestProgress[progress.modelId] = progress
         listeners.values.forEach { cb -> runCatching { cb(progress) } }
+    }
+
+    fun current(modelId: String): ModelDownloadProgress? = latestProgress[modelId]
+
+    fun snapshot(): Map<String, ModelDownloadProgress> = latestProgress.toMap()
+
+    fun isActive(modelId: String): Boolean = latestProgress[modelId]?.phase == DownloadPhase.DOWNLOADING
+
+    fun clear(modelId: String) {
+        latestProgress.remove(modelId)
+    }
+
+    internal fun clearStateForTesting() {
+        latestProgress.clear()
+    }
+}
+
+/**
+ * Pure JVM-testable lifecycle coordinator backing [ModelDownloadForegroundService].
+ * Owns per-model download jobs, cancellation, and Android 15+ `dataSync` timeout handoff
+ * to [ModelDownloadResumeWorker].
+ */
+internal class ModelDownloadServiceCoordinator(
+    private val scope: CoroutineScope,
+    private val store: LocalChatStore,
+    private val storage: OnDeviceModelStorage,
+    private val hardwareProvider: () -> DeviceHardwareProfile,
+    private val isMeteredNetworkProvider: () -> Boolean,
+    private val enqueueResume: (modelId: String, mirror: DownloadMirrorSource, wifiOnly: Boolean) -> Unit,
+    private val cancelResume: (modelId: String) -> Unit,
+    private val onNotificationUpdate: (spec: OnDeviceModelSpec, progress: ModelDownloadProgress) -> Unit = { _, _ -> },
+    private val onIdleStop: () -> Unit = {},
+    private val downloadRunner: suspend (
+        spec: OnDeviceModelSpec,
+        mirror: DownloadMirrorSource,
+        hardware: DeviceHardwareProfile,
+        policy: DownloadPreflightPolicy,
+        isMetered: Boolean,
+        onProgress: (ModelDownloadProgress) -> Unit,
+    ) -> File = { spec, mirror, hw, policy, isMetered, onProgress ->
+        storage.downloadModel(
+            spec = spec,
+            mirror = mirror,
+            hardware = hw,
+            preflightPolicy = policy,
+            isMeteredNetwork = isMetered,
+            onProgress = onProgress,
+        )
+    },
+) {
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeMirrors = ConcurrentHashMap<String, DownloadMirrorSource>()
+    private val idleStopped = AtomicBoolean(true)
+
+    fun hasActiveDownloads(): Boolean = activeJobs.isNotEmpty()
+
+    fun startDownload(modelId: String, mirror: DownloadMirrorSource): Boolean {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) {
+            stopIfIdle()
+            return false
+        }
+        if (activeJobs.containsKey(cleanId)) return true
+        val spec = OnDeviceModelCatalog.findById(cleanId, store.loadImportedModels())
+        if (spec == null) {
+            stopIfIdle()
+            return false
+        }
+        idleStopped.set(false)
+        activeMirrors[cleanId] = mirror
+
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val hw = runCatching { hardwareProvider() }.getOrDefault(DeviceHardwareProfile())
+                val cfg = store.loadConfig(hw)
+                val policy = DownloadPreflightPolicy(
+                    wifiOnly = cfg.wifiOnlyDownloads,
+                    pauseOnLowBattery = cfg.pauseOnLowBattery,
+                    pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
+                )
+                downloadRunner(
+                    spec,
+                    mirror,
+                    hw,
+                    policy,
+                    isMeteredNetworkProvider(),
+                ) { progress ->
+                    ModelDownloadServiceBus.emit(progress)
+                    onNotificationUpdate(spec, progress)
+                }
+            } catch (_: CancellationException) {
+                // Checkpoint preserved on disk in .part + .meta.json.
+                ModelDownloadServiceBus.emit(storage.currentDownloadState(spec))
+            } catch (err: Throwable) {
+                ModelDownloadServiceBus.emit(
+                    ModelDownloadProgress(
+                        modelId = cleanId,
+                        phase = DownloadPhase.FAILED,
+                        downloadedBytes = storage.currentDownloadState(spec).downloadedBytes,
+                        totalBytes = spec.expectedSizeBytes,
+                        errorMessage = err.message ?: "Download failed",
+                    ),
+                )
+            } finally {
+                activeJobs.remove(cleanId, job)
+                if (!activeJobs.containsKey(cleanId)) {
+                    activeMirrors.remove(cleanId)
+                }
+                if (activeJobs.isEmpty()) {
+                    stopIfIdle()
+                }
+            }
+        }
+        val previous = activeJobs.putIfAbsent(cleanId, job)
+        if (previous != null) {
+            job.cancel()
+            return true
+        }
+        job.start()
+        return true
+    }
+
+    fun cancelDownload(modelId: String) {
+        val cleanId = modelId.trim()
+        if (cleanId.isNotEmpty()) {
+            runCatching { cancelResume(cleanId) }
+            val existing = activeJobs.remove(cleanId)
+            activeMirrors.remove(cleanId)
+            existing?.cancel()
+            val spec = OnDeviceModelCatalog.findById(cleanId, store.loadImportedModels())
+            if (spec != null) {
+                ModelDownloadServiceBus.emit(storage.currentDownloadState(spec))
+            } else {
+                ModelDownloadServiceBus.clear(cleanId)
+            }
+        }
+        if (activeJobs.isEmpty()) {
+            stopIfIdle()
+        }
+    }
+
+    /**
+     * Handles Android 15+ `dataSync` FGS timeout: cancels live loops cleanly (preserving
+     * `.part` + `.meta.json` checkpoints), hands off every active model to WorkManager
+     * with its active mirror and Wi-Fi policy, and stops the foreground service immediately.
+     */
+    fun handleTimeout() {
+        val pending = activeMirrors.entries.map { it.key to it.value }
+        val jobs = activeJobs.values.toList()
+        activeJobs.clear()
+        activeMirrors.clear()
+        jobs.forEach { it.cancel() }
+
+        val hw = runCatching { hardwareProvider() }.getOrDefault(DeviceHardwareProfile())
+        val cfg = store.loadConfig(hw)
+        for ((modelId, mirror) in pending) {
+            enqueueResume(modelId, mirror, cfg.wifiOnlyDownloads)
+        }
+        stopIfIdle()
+    }
+
+    fun destroy() {
+        val jobs = activeJobs.values.toList()
+        activeJobs.clear()
+        activeMirrors.clear()
+        jobs.forEach { it.cancel() }
+    }
+
+    private fun stopIfIdle() {
+        if (activeJobs.isEmpty() && idleStopped.compareAndSet(false, true)) {
+            onIdleStop()
+        }
     }
 }
 
@@ -60,17 +299,45 @@ object ModelDownloadServiceBus {
 class ModelDownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeJobs = ConcurrentHashMap<String, Job>()
-    private val activeModelIds = ConcurrentHashMap.newKeySet<String>()
-
-    private lateinit var store: LocalChatStore
-    private lateinit var storage: OnDeviceModelStorage
+    private lateinit var coordinator: ModelDownloadServiceCoordinator
 
     override fun onCreate() {
         super.onCreate()
-        store = LocalChatStore(File(applicationContext.filesDir, "ondevice-llm"))
-        storage = OnDeviceModelStorage(File(applicationContext.filesDir, "ondevice-llm/models"))
+        val store = LocalChatStore(File(applicationContext.filesDir, "ondevice-llm"))
+        val storage = OnDeviceModelStorage(File(applicationContext.filesDir, "ondevice-llm/models"))
         ensureNotificationChannel(applicationContext)
+        coordinator = ModelDownloadServiceCoordinator(
+            scope = serviceScope,
+            store = store,
+            storage = storage,
+            hardwareProvider = { DeviceHardwareInspector.inspect(applicationContext) },
+            isMeteredNetworkProvider = { OnDeviceModelStorage.isActiveNetworkMetered(applicationContext) },
+            enqueueResume = { modelId, mirror, wifiOnly ->
+                enqueueWorkManagerResume(
+                    context = applicationContext,
+                    modelId = modelId,
+                    mirror = mirror,
+                    wifiOnly = wifiOnly,
+                )
+            },
+            cancelResume = { modelId -> cancelWorkManagerResume(applicationContext, modelId) },
+            onNotificationUpdate = { spec, progress ->
+                val pct = progress.fraction?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: -1
+                updateNotification(
+                    title = spec.displayName,
+                    text = if (progress.verifyingChecksum) {
+                        getString(R.string.ondevice_download_notif_verifying)
+                    } else {
+                        "$pct%"
+                    },
+                    progressPct = pct,
+                )
+            },
+            onIdleStop = {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            },
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -78,21 +345,15 @@ class ModelDownloadForegroundService : Service() {
         val modelId = intent?.getStringExtra(EXTRA_MODEL_ID)?.trim().orEmpty()
         when (action) {
             ACTION_CANCEL -> {
-                if (modelId.isNotEmpty()) {
-                    activeJobs.remove(modelId)?.cancel()
-                    activeModelIds.remove(modelId)
+                coordinator.cancelDownload(modelId)
+                if (!coordinator.hasActiveDownloads()) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
                 }
-                if (activeJobs.isEmpty()) stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                if (modelId.isEmpty()) {
-                    if (activeJobs.isEmpty()) stopSelf(startId)
-                    return START_NOT_STICKY
-                }
-                val mirrorName = intent?.getStringExtra(EXTRA_MIRROR).orEmpty()
-                val mirror = DownloadMirrorSource.entries.firstOrNull { it.name == mirrorName }
-                    ?: DownloadMirrorSource.HUGGINGFACE
+                // Always enter foreground promptly when started via startForegroundService.
                 startForegroundCompat(
                     buildNotification(
                         title = getString(R.string.ondevice_download_notif_title),
@@ -100,106 +361,45 @@ class ModelDownloadForegroundService : Service() {
                         progressPct = -1,
                     ),
                 )
-                launchDownload(modelId, mirror)
+                if (modelId.isEmpty()) {
+                    if (!coordinator.hasActiveDownloads()) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(startId)
+                    }
+                    return START_NOT_STICKY
+                }
+                val mirrorName = intent?.getStringExtra(EXTRA_MIRROR).orEmpty()
+                val mirror = DownloadMirrorSource.entries.firstOrNull { it.name == mirrorName }
+                    ?: DownloadMirrorSource.HUGGINGFACE
+                if (!coordinator.startDownload(modelId, mirror) && !coordinator.hasActiveDownloads()) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 return START_REDELIVER_INTENT
             }
             else -> {
-                if (activeJobs.isEmpty()) stopSelf(startId)
+                if (!coordinator.hasActiveDownloads()) stopSelf(startId)
                 return START_NOT_STICKY
             }
         }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15+ dataSync FGS timeout: cancel live loops cleanly (preserving `.part` + `.meta.json`
-        // checkpoints), hand off every pending model to WorkManager, and stop immediately.
-        val pendingIds = activeModelIds.toList()
-        activeJobs.values.forEach { it.cancel() }
-        activeJobs.clear()
-        activeModelIds.clear()
-
-        val cfg = store.loadConfig(DeviceHardwareInspector.inspect(applicationContext))
-        for (modelId in pendingIds) {
-            enqueueWorkManagerResume(
-                context = applicationContext,
-                modelId = modelId,
-                mirror = cfg.downloadMirror,
-                wifiOnly = cfg.wifiOnlyDownloads,
-            )
-        }
+        coordinator.handleTimeout()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
 
     override fun onDestroy() {
-        activeJobs.values.forEach { it.cancel() }
-        activeJobs.clear()
-        activeModelIds.clear()
+        if (::coordinator.isInitialized) {
+            coordinator.destroy()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun launchDownload(modelId: String, mirror: DownloadMirrorSource) {
-        if (activeJobs.containsKey(modelId)) return
-        val spec = OnDeviceModelCatalog.findById(modelId, store.loadImportedModels()) ?: run {
-            if (activeJobs.isEmpty()) stopSelf()
-            return
-        }
-        activeModelIds.add(modelId)
-        val job = serviceScope.launch {
-            try {
-                val hw = DeviceHardwareInspector.inspect(applicationContext)
-                val cfg = store.loadConfig(hw)
-                val policy = DownloadPreflightPolicy(
-                    wifiOnly = cfg.wifiOnlyDownloads,
-                    pauseOnLowBattery = cfg.pauseOnLowBattery,
-                    pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
-                )
-                storage.downloadModel(
-                    spec = spec,
-                    mirror = mirror,
-                    hardware = hw,
-                    preflightPolicy = policy,
-                    isMeteredNetwork = OnDeviceModelStorage.isActiveNetworkMetered(applicationContext),
-                    onProgress = { progress ->
-                        ModelDownloadServiceBus.emit(progress)
-                        val pct = progress.fraction?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: -1
-                        updateNotification(
-                            title = spec.displayName,
-                            text = if (progress.verifyingChecksum) {
-                                getString(R.string.ondevice_download_notif_verifying)
-                            } else {
-                                "$pct%"
-                            },
-                            progressPct = pct,
-                        )
-                    },
-                )
-            } catch (_: CancellationException) {
-                // Checkpoint preserved on disk in .part + .meta.json.
-            } catch (err: Throwable) {
-                ModelDownloadServiceBus.emit(
-                    ModelDownloadProgress(
-                        modelId = modelId,
-                        phase = DownloadPhase.FAILED,
-                        downloadedBytes = storage.currentDownloadState(spec).downloadedBytes,
-                        totalBytes = spec.expectedSizeBytes,
-                        errorMessage = err.message ?: "Download failed",
-                    ),
-                )
-            } finally {
-                activeJobs.remove(modelId)
-                activeModelIds.remove(modelId)
-                if (activeJobs.isEmpty()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            }
-        }
-        activeJobs[modelId] = job
-    }
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -238,18 +438,34 @@ class ModelDownloadForegroundService : Service() {
         const val CHANNEL_ID: String = "lingerx_ondevice_model_downloads"
         private const val NOTIFICATION_ID: Int = 4219
 
-        fun startDownloadIntent(context: Context, modelId: String, mirror: DownloadMirrorSource): Intent =
+        fun startDownloadCommand(modelId: String, mirror: DownloadMirrorSource): ModelDownloadCommand =
+            ModelDownloadCommand(action = ACTION_START, modelId = modelId, mirror = mirror)
+
+        fun cancelDownloadCommand(modelId: String): ModelDownloadCommand =
+            ModelDownloadCommand(action = ACTION_CANCEL, modelId = modelId)
+
+        fun toIntent(context: Context, command: ModelDownloadCommand): Intent =
             Intent(context.applicationContext, ModelDownloadForegroundService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_MODEL_ID, modelId)
-                putExtra(EXTRA_MIRROR, mirror.name)
+                action = command.action
+                putExtra(EXTRA_MODEL_ID, command.modelId)
+                if (command.mirror != null) {
+                    putExtra(EXTRA_MIRROR, command.mirror.name)
+                }
             }
 
+        fun startDownloadIntent(context: Context, modelId: String, mirror: DownloadMirrorSource): Intent =
+            toIntent(context, startDownloadCommand(modelId, mirror))
+
         fun cancelDownloadIntent(context: Context, modelId: String): Intent =
-            Intent(context.applicationContext, ModelDownloadForegroundService::class.java).apply {
-                action = ACTION_CANCEL
-                putExtra(EXTRA_MODEL_ID, modelId)
+            toIntent(context, cancelDownloadCommand(modelId))
+
+        fun workNameFor(modelId: String): String = "ondevice_model_resume_$modelId"
+
+        fun cancelWorkManagerResume(context: Context, modelId: String) {
+            runCatching {
+                WorkManager.getInstance(context.applicationContext).cancelUniqueWork(workNameFor(modelId))
             }
+        }
 
         fun enqueueWorkManagerResume(
             context: Context,
@@ -270,7 +486,7 @@ class ModelDownloadForegroundService : Service() {
                 .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                "ondevice_model_resume_$modelId",
+                workNameFor(modelId),
                 ExistingWorkPolicy.REPLACE,
                 request,
             )
@@ -310,6 +526,19 @@ class ModelDownloadResumeWorker(
         val store = LocalChatStore(File(applicationContext.filesDir, "ondevice-llm"))
         val storage = OnDeviceModelStorage(File(applicationContext.filesDir, "ondevice-llm/models"))
         val spec = OnDeviceModelCatalog.findById(modelId, store.loadImportedModels()) ?: return Result.failure()
+        val checksumErr = storage.validateRemoteSpecChecksums(spec)
+        if (checksumErr != null) {
+            ModelDownloadServiceBus.emit(
+                ModelDownloadProgress(
+                    modelId = modelId,
+                    phase = DownloadPhase.FAILED,
+                    downloadedBytes = storage.currentDownloadState(spec).downloadedBytes,
+                    totalBytes = spec.expectedSizeBytes,
+                    errorMessage = checksumErr,
+                ),
+            )
+            return Result.failure()
+        }
 
         return try {
             val hw = DeviceHardwareInspector.inspect(applicationContext)
@@ -329,6 +558,17 @@ class ModelDownloadResumeWorker(
             Result.success()
         } catch (_: CancellationException) {
             Result.retry()
+        } catch (err: IllegalArgumentException) {
+            ModelDownloadServiceBus.emit(
+                ModelDownloadProgress(
+                    modelId = modelId,
+                    phase = DownloadPhase.FAILED,
+                    downloadedBytes = storage.currentDownloadState(spec).downloadedBytes,
+                    totalBytes = spec.expectedSizeBytes,
+                    errorMessage = err.message ?: "Download failed",
+                ),
+            )
+            Result.failure()
         } catch (_: Throwable) {
             Result.retry()
         }

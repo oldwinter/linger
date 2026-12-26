@@ -140,7 +140,7 @@ internal data class ArtifactResumeMetadata(
 @Serializable
 internal data class BundleCommitManifest(
     val modelId: String,
-    val artifacts: Map<String, String>, // fileName -> verified sha256 or size marker
+    val artifacts: Map<String, String>, // fileName -> verified 64-hex sha256
     val committedAtMs: Long,
 )
 
@@ -180,9 +180,14 @@ class OnDeviceModelStorage(
         File(bundleDir(spec), ".bundle-complete.json")
 
     fun artifactFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
-        if (!spec.localPathOverride.isNullOrBlank() && artifact.role == ModelArtifactRole.WEIGHTS) {
+        if (!spec.localPathOverride.isNullOrBlank()) {
             val overrideFile = File(spec.localPathOverride)
-            return if (overrideFile.isDirectory) File(overrideFile, artifact.fileName) else overrideFile
+            if (overrideFile.isDirectory) {
+                return File(overrideFile, artifact.fileName)
+            }
+            if (artifact.role == ModelArtifactRole.WEIGHTS) {
+                return overrideFile
+            }
         }
         return if (spec.isMultiFileBundle) {
             File(bundleDir(spec), artifact.fileName)
@@ -199,6 +204,30 @@ class OnDeviceModelStorage(
     fun artifactMetaFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
         val target = artifactFile(spec, artifact)
         return File(target.parentFile ?: modelsRootDir, "${target.name}.meta.json")
+    }
+
+    fun artifactVerifiedMarkerFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
+        val target = artifactFile(spec, artifact)
+        return File(target.parentFile ?: modelsRootDir, "${target.name}.sha256")
+    }
+
+    /**
+     * Validates that every required remote artifact declares a valid 64-hex SHA-256 checksum.
+     * Local user-imported models (`isImported == true`) are exempt from remote checksum pinning.
+     * Returns null when valid, or an error description when invalid (fail-closed).
+     */
+    fun validateRemoteSpecChecksums(spec: OnDeviceModelSpec): String? {
+        if (spec.isImported) return null
+        val requiredArtifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        if (requiredArtifacts.isEmpty()) {
+            return "Model ${spec.displayName} declares no downloadable artifacts."
+        }
+        for (artifact in requiredArtifacts) {
+            if (!isValidSha256Hex(artifact.sha256)) {
+                return "Missing or invalid expected SHA-256 checksum for ${artifact.fileName}; refusing unverified remote download."
+            }
+        }
+        return null
     }
 
     fun modelFile(spec: OnDeviceModelSpec): File {
@@ -224,6 +253,27 @@ class OnDeviceModelStorage(
     fun resolveBundle(spec: OnDeviceModelSpec): EngineModelBundle? {
         if (!isDownloaded(spec)) return null
         val artifacts = spec.resolvedArtifacts()
+        if (!spec.isImported) {
+            val requiredArtifacts = artifacts.filterNot { it.optional }
+            for (artifact in requiredArtifacts) {
+                val f = artifactFile(spec, artifact)
+                val actual = runCatching { computeFileSha256(f) }.getOrNull()
+                if (actual == null || !digestsEqual(actual, artifact.sha256)) {
+                    purgeCorruptArtifact(spec, artifact)
+                    return null
+                }
+            }
+            // Verify any present optional artifact that declares an expected SHA-256.
+            for (artifact in artifacts.filter { it.optional }) {
+                val f = artifactFile(spec, artifact)
+                if (f.isFile && f.length() > 0L && isValidSha256Hex(artifact.sha256)) {
+                    val actual = runCatching { computeFileSha256(f) }.getOrNull()
+                    if (actual == null || !digestsEqual(actual, artifact.sha256)) {
+                        purgeCorruptArtifact(spec, artifact)
+                    }
+                }
+            }
+        }
         val primaryArtifact = artifacts.firstOrNull { it.role == ModelArtifactRole.WEIGHTS } ?: artifacts.first()
         val primaryFile = artifactFile(spec, primaryArtifact)
         if (!primaryFile.isFile || primaryFile.length() <= 0L) return null
@@ -258,12 +308,24 @@ class OnDeviceModelStorage(
     fun isDownloaded(spec: OnDeviceModelSpec): Boolean {
         if (spec.comingSoon) return false
         val requiredArtifacts = spec.resolvedArtifacts().filterNot { it.optional }
-        if (spec.isMultiFileBundle && !spec.isImported) {
-            if (!bundleCommitMarker(spec).isFile) return false
+        if (requiredArtifacts.isEmpty()) return false
+        if (spec.isImported) {
+            return requiredArtifacts.all { artifact ->
+                val f = artifactFile(spec, artifact)
+                f.isFile && f.length() > 0L
+            }
+        }
+        if (validateRemoteSpecChecksums(spec) != null) return false
+        if (spec.isMultiFileBundle) {
+            val commit = readBundleCommitManifest(spec) ?: return false
+            if (commit.modelId != spec.id) return false
+            for (artifact in requiredArtifacts) {
+                val recorded = commit.artifacts[artifact.fileName] ?: return false
+                if (!digestsEqual(recorded, artifact.sha256)) return false
+            }
         }
         return requiredArtifacts.all { artifact ->
-            val f = artifactFile(spec, artifact)
-            f.isFile && f.length() > 0L
+            isArtifactVerifiedOnDisk(spec, artifact)
         }
     }
 
@@ -288,7 +350,7 @@ class OnDeviceModelStorage(
             val finalFile = artifactFile(spec, artifact)
             val part = artifactPartFile(spec, artifact)
             when {
-                finalFile.isFile && finalFile.length() > 0L -> {
+                isArtifactVerifiedOnDisk(spec, artifact) -> {
                     partialSum += finalFile.length()
                     completedCount += 1
                 }
@@ -321,8 +383,7 @@ class OnDeviceModelStorage(
         val artifacts = spec.resolvedArtifacts().filterNot { it.optional }
         var remaining = 0L
         for (artifact in artifacts) {
-            val finalFile = artifactFile(spec, artifact)
-            if (finalFile.isFile && finalFile.length() > 0L) continue
+            if (isArtifactVerifiedOnDisk(spec, artifact)) continue
             val partLen = artifactPartFile(spec, artifact).takeIf { it.isFile }?.length() ?: 0L
             val expected = artifact.expectedSizeBytes.takeIf { it > 0L } ?: spec.expectedSizeBytes
             remaining += (expected - partLen).coerceAtLeast(0L)
@@ -430,8 +491,10 @@ class OnDeviceModelStorage(
             val finalFile = artifactFile(spec, artifact)
             val part = artifactPartFile(spec, artifact)
             val meta = artifactMetaFile(spec, artifact)
+            val verifiedMarker = artifactVerifiedMarkerFile(spec, artifact)
             if (part.exists()) deleted = part.delete() || deleted
             if (meta.exists()) deleted = meta.delete() || deleted
+            if (verifiedMarker.exists()) deleted = verifiedMarker.delete() || deleted
             if (finalFile.exists()) deleted = finalFile.delete() || deleted
         }
         if (spec.isMultiFileBundle && !spec.isImported) {
@@ -445,9 +508,10 @@ class OnDeviceModelStorage(
 
     /**
      * Downloads a single-file or multi-file manifest model bundle with:
+     * - Fail-closed mandatory 64-hex SHA-256 verification on ALL paths (existing final files,
+     *   HTTP 416 resume promotions, and fresh downloads — never trusts file size alone),
      * - 3-source automatic failover (ModelScope / HF-Mirror / HuggingFace),
      * - `ETag` / `If-Range` resume validation,
-     * - Mandatory streaming SHA-256 verification on every completion path (including HTTP 416),
      * - Atomic bundle commit & monotonic [SteadyDownloadTracker] progress/ETA reporting.
      */
     suspend fun downloadModel(
@@ -461,6 +525,11 @@ class OnDeviceModelStorage(
             spec.downloadUrlForArtifact(m, art)
         },
     ): File = withContext(Dispatchers.IO) {
+        val checksumError = validateRemoteSpecChecksums(spec)
+        if (checksumError != null) {
+            throw IOException(checksumError)
+        }
+
         val preflight = evaluatePreflight(spec, hardware, preflightPolicy, isMeteredNetwork)
         if (!preflight.allowed) {
             throw IOException(preflight.blockReason ?: "Download blocked by pre-flight policy")
@@ -472,21 +541,6 @@ class OnDeviceModelStorage(
         }
 
         val artifacts = spec.resolvedArtifacts().filterNot { it.optional }
-        if (isDownloaded(spec)) {
-            val total = artifacts.sumOf { artifactFile(spec, it).length() }
-            onProgress(
-                ModelDownloadProgress(
-                    modelId = spec.id,
-                    phase = DownloadPhase.DOWNLOADED,
-                    downloadedBytes = total,
-                    totalBytes = total,
-                    completedArtifactCount = artifacts.size,
-                    totalArtifactCount = artifacts.size,
-                ),
-            )
-            return@withContext modelFile(spec)
-        }
-
         val totalBundleExpected = artifacts.sumOf { it.expectedSizeBytes }.coerceAtLeast(spec.expectedSizeBytes)
         val initialBytes = artifacts.sumOf { art ->
             val fin = artifactFile(spec, art)
@@ -510,22 +564,30 @@ class OnDeviceModelStorage(
             currentCoroutineContext().ensureActive()
             val destFile = artifactFile(spec, artifact)
             if (destFile.isFile && destFile.length() > 0L) {
-                if (artifact.sha256.isNotBlank()) {
-                    val actual = computeFileSha256(destFile)
-                    if (!digestsEqual(actual, artifact.sha256)) {
-                        destFile.delete()
-                    } else {
-                        verifiedHashes[artifact.fileName] = actual
-                        completedBytesBeforeCurrent += destFile.length()
-                        completedArtifactCount += 1
-                        continue
-                    }
-                } else {
-                    verifiedHashes[artifact.fileName] = "size:${destFile.length()}"
-                    completedBytesBeforeCurrent += destFile.length()
-                    completedArtifactCount += 1
-                    continue
+                onProgress(
+                    ModelDownloadProgress(
+                        modelId = spec.id,
+                        phase = DownloadPhase.DOWNLOADING,
+                        downloadedBytes = completedBytesBeforeCurrent + destFile.length(),
+                        totalBytes = maxOf(totalBundleExpected, completedBytesBeforeCurrent + destFile.length()),
+                        activeArtifactFileName = artifact.fileName,
+                        completedArtifactCount = completedArtifactCount,
+                        totalArtifactCount = artifacts.size,
+                        verifyingChecksum = true,
+                    ),
+                )
+                val actual = computeFileSha256(destFile)
+                if (!digestsEqual(actual, artifact.sha256)) {
+                    purgeCorruptArtifact(spec, artifact)
+                    throw IOException(
+                        "Existing file SHA-256 verification failed for ${artifact.fileName}; deleted tampered or corrupted file.",
+                    )
                 }
+                writeVerifiedMarker(spec, artifact, actual)
+                verifiedHashes[artifact.fileName] = actual
+                completedBytesBeforeCurrent += destFile.length()
+                completedArtifactCount += 1
+                continue
             }
 
             val mirrorChain = resolveMirrorFailoverOrder(mirror, spec, artifact, urlResolver)
@@ -544,6 +606,7 @@ class OnDeviceModelStorage(
                 tracker = tracker,
                 onProgress = onProgress,
             )
+            writeVerifiedMarker(spec, artifact, verifiedDigest)
             verifiedHashes[artifact.fileName] = verifiedDigest
             completedBytesBeforeCurrent += destFile.length()
             completedArtifactCount += 1
@@ -632,6 +695,11 @@ class OnDeviceModelStorage(
         require(urlStr.startsWith("https://") || urlStr.startsWith("http://127.0.0.1")) {
             "Model download URL must use HTTPS"
         }
+        if (!isValidSha256Hex(artifact.sha256)) {
+            throw IOException(
+                "Missing or invalid expected SHA-256 checksum for ${artifact.fileName}; refusing unverified remote download.",
+            )
+        }
         val destFile = artifactFile(spec, artifact)
         destFile.parentFile?.mkdirs()
         val partFile = artifactPartFile(spec, artifact)
@@ -716,8 +784,8 @@ class OnDeviceModelStorage(
                 }
 
                 416 -> {
-                    // NEVER trust local file size alone on HTTP 416!
-                    // Always verify streaming SHA-256 (when declared) AND exact remote Content-Range total.
+                    // NEVER trust local file size alone on HTTP 416.
+                    // Always enforce a valid 64-hex expected SHA-256 AND exact remote Content-Range total.
                     val remoteTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
                     val exactSizeMatches = when {
                         remoteTotal > 0L -> existingBytes == remoteTotal
@@ -725,36 +793,29 @@ class OnDeviceModelStorage(
                         else -> false
                     }
                     if (existingBytes > 0L && partFile.isFile && exactSizeMatches) {
-                        if (artifact.sha256.isNotBlank()) {
-                            onProgress(
-                                ModelDownloadProgress(
-                                    modelId = spec.id,
-                                    phase = DownloadPhase.DOWNLOADING,
-                                    downloadedBytes = completedBytesBeforeCurrent + existingBytes,
-                                    totalBytes = maxOf(totalBundleExpected, completedBytesBeforeCurrent + existingBytes),
-                                    activeMirror = sourceMirror,
-                                    activeArtifactFileName = artifact.fileName,
-                                    completedArtifactCount = completedArtifactCount,
-                                    totalArtifactCount = totalArtifactCount,
-                                    verifyingChecksum = true,
-                                ),
-                            )
-                            val actualSha = computeFileSha256(partFile)
-                            if (digestsEqual(actualSha, artifact.sha256)) {
-                                promotePartFile(partFile, metaFile, destFile)
-                                return actualSha
-                            }
-                            // Corrupted partial file failed SHA-256 on 416: purge and reject!
-                            partFile.delete()
-                            metaFile.delete()
-                            throw IOException(
-                                "SHA-256 mismatch on HTTP 416 resume for ${artifact.fileName}; deleted corrupted partial file.",
-                            )
-                        } else if (remoteTotal > 0L && existingBytes == remoteTotal) {
-                            val actualSha = computeFileSha256(partFile)
+                        onProgress(
+                            ModelDownloadProgress(
+                                modelId = spec.id,
+                                phase = DownloadPhase.DOWNLOADING,
+                                downloadedBytes = completedBytesBeforeCurrent + existingBytes,
+                                totalBytes = maxOf(totalBundleExpected, completedBytesBeforeCurrent + existingBytes),
+                                activeMirror = sourceMirror,
+                                activeArtifactFileName = artifact.fileName,
+                                completedArtifactCount = completedArtifactCount,
+                                totalArtifactCount = totalArtifactCount,
+                                verifyingChecksum = true,
+                            ),
+                        )
+                        val actualSha = computeFileSha256(partFile)
+                        if (digestsEqual(actualSha, artifact.sha256)) {
                             promotePartFile(partFile, metaFile, destFile)
                             return actualSha
                         }
+                        partFile.delete()
+                        metaFile.delete()
+                        throw IOException(
+                            "SHA-256 mismatch on HTTP 416 resume for ${artifact.fileName}; deleted corrupted partial file.",
+                        )
                     }
                     partFile.delete()
                     metaFile.delete()
@@ -848,7 +909,7 @@ class OnDeviceModelStorage(
                 ),
             )
             val actualSha = computeFileSha256(partFile)
-            if (artifact.sha256.isNotBlank() && !digestsEqual(actualSha, artifact.sha256)) {
+            if (!digestsEqual(actualSha, artifact.sha256)) {
                 partFile.delete()
                 metaFile.delete()
                 throw IOException("SHA-256 verification failed for ${artifact.fileName}; corrupted file removed.")
@@ -1101,6 +1162,51 @@ class OnDeviceModelStorage(
         )
     }
 
+    private fun isArtifactVerifiedOnDisk(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): Boolean {
+        val f = artifactFile(spec, artifact)
+        if (!f.isFile || f.length() <= 0L) return false
+        if (spec.isImported) return true
+        if (!isValidSha256Hex(artifact.sha256)) return false
+        val marker = readVerifiedMarker(spec, artifact) ?: return false
+        return digestsEqual(marker, artifact.sha256)
+    }
+
+    private fun readVerifiedMarker(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): String? {
+        val marker = artifactVerifiedMarkerFile(spec, artifact)
+        if (!marker.isFile) return null
+        val text = runCatching { marker.readText(Charsets.UTF_8).trim().lowercase(Locale.ROOT) }.getOrNull()
+        return text?.takeIf { isValidSha256Hex(it) }
+    }
+
+    private fun writeVerifiedMarker(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec, sha256: String) {
+        val clean = sha256.trim().lowercase(Locale.ROOT)
+        require(isValidSha256Hex(clean)) { "Refusing to write non-SHA-256 verification marker" }
+        val marker = artifactVerifiedMarkerFile(spec, artifact)
+        marker.parentFile?.mkdirs()
+        val tmp = File(marker.parentFile, "${marker.name}.tmp")
+        tmp.writeText(clean, Charsets.UTF_8)
+        if (!tmp.renameTo(marker)) {
+            tmp.copyTo(marker, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun readBundleCommitManifest(spec: OnDeviceModelSpec): BundleCommitManifest? {
+        val marker = bundleCommitMarker(spec)
+        if (!marker.isFile) return null
+        return runCatching { json.decodeFromString<BundleCommitManifest>(marker.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun purgeCorruptArtifact(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec) {
+        artifactFile(spec, artifact).delete()
+        artifactVerifiedMarkerFile(spec, artifact).delete()
+        artifactPartFile(spec, artifact).delete()
+        artifactMetaFile(spec, artifact).delete()
+        if (spec.isMultiFileBundle && !spec.isImported) {
+            bundleCommitMarker(spec).delete()
+        }
+    }
+
     private fun promotePartFile(partFile: File, metaFile: File, destFile: File) {
         if (destFile.exists()) destFile.delete()
         if (!partFile.renameTo(destFile)) {
@@ -1234,10 +1340,20 @@ class OnDeviceModelStorage(
             return digest.digest().joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
         }
 
+        fun isValidSha256Hex(value: String): Boolean {
+            val clean = value.trim()
+            if (clean.length != 64) return false
+            for (ch in clean) {
+                val ok = (ch in '0'..'9') || (ch in 'a'..'f') || (ch in 'A'..'F')
+                if (!ok) return false
+            }
+            return true
+        }
+
         fun digestsEqual(aHex: String, bHex: String): Boolean {
             val a = aHex.trim().lowercase(Locale.ROOT)
             val b = bHex.trim().lowercase(Locale.ROOT)
-            if (a.length != 64 || b.length != 64) return false
+            if (!isValidSha256Hex(a) || !isValidSha256Hex(b)) return false
             return MessageDigest.isEqual(a.toByteArray(Charsets.US_ASCII), b.toByteArray(Charsets.US_ASCII))
         }
 
