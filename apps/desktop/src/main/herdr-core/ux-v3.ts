@@ -14,6 +14,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -37,7 +38,18 @@ export const FEATURE_HERDR_CORE_REWIND_V1 = "herdr_core_rewind_v1";
 export const FEATURE_HERDR_CORE_SEARCH_V1 = "herdr_core_search_v1";
 
 export const VALID_ARCHIVE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
-export const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/u;
+export const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+
+const MAX_SYMREF_DEPTH = 16;
+const ROOT_GIT_PSEUDOREFS = new Set([
+  "HEAD",
+  "FETCH_HEAD",
+  "ORIG_HEAD",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_HEAD",
+]);
 
 const MAX_ARCHIVE_ENTRIES = 512;
 const MAX_PAST_SESSIONS_CACHE = 256;
@@ -259,7 +271,7 @@ export function buildResumeArgv(
     case "claude":
       return ["claude", "--resume", sid];
     case "codex":
-      return ["codex", "resume", sid];
+      return ["codex", "resume", "--", sid];
     case "pi":
       return ["pi", "--resume", sid];
     default:
@@ -272,7 +284,11 @@ export function formatSafeResumeCommand(argv: readonly string[]): string {
   const parts: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (i === 0 || (i === 1 && (arg === "--resume" || arg === "resume"))) {
+    if (
+      i === 0 ||
+      (i === 1 && (arg === "--resume" || arg === "resume")) ||
+      (i === 2 && arg === "--" && argv[0] === "codex" && argv[1] === "resume")
+    ) {
       parts.push(arg);
       continue;
     }
@@ -281,6 +297,12 @@ export function formatSafeResumeCommand(argv: readonly string[]): string {
     parts.push(quoted);
   }
   return parts.join(" ");
+}
+
+function stripOuterSingleQuotes(token: string): string {
+  return token.length >= 2 && token.startsWith("'") && token.endsWith("'")
+    ? token.slice(1, -1)
+    : token;
 }
 
 export function resolveReopenArgv(entry: {
@@ -311,6 +333,21 @@ export function resolveReopenArgv(entry: {
     };
   }
   const fields = rawCmd.split(/\s+/u);
+  if (
+    fields.length === 4 &&
+    fields[0] === "codex" &&
+    fields[1] === "resume" &&
+    fields[2] === "--"
+  ) {
+    const unquotedSid = stripOuterSingleQuotes(fields[3]!);
+    if (!isValidSafeSessionId(unquotedSid)) {
+      return {
+        ok: false,
+        message: "Archive entry resume command contains an unsafe session_id.",
+      };
+    }
+    return { ok: true, argv: ["codex", "resume", "--", unquotedSid] };
+  }
   if (fields.length !== 3) {
     return {
       ok: false,
@@ -318,7 +355,7 @@ export function resolveReopenArgv(entry: {
         "Archive entry resume command is not an allowlisted resume invocation.",
     };
   }
-  const unquotedSid = fields[2]!.replace(/^'+|'+$/gu, "");
+  const unquotedSid = stripOuterSingleQuotes(fields[2]!);
   if (!isValidSafeSessionId(unquotedSid)) {
     return {
       ok: false,
@@ -329,7 +366,7 @@ export function resolveReopenArgv(entry: {
     return { ok: true, argv: ["claude", "--resume", unquotedSid] };
   }
   if (fields[0] === "codex" && fields[1] === "resume") {
-    return { ok: true, argv: ["codex", "resume", unquotedSid] };
+    return { ok: true, argv: ["codex", "resume", "--", unquotedSid] };
   }
   if (fields[0] === "pi" && fields[1] === "--resume") {
     return { ok: true, argv: ["pi", "--resume", unquotedSid] };
@@ -2858,6 +2895,71 @@ async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
   }
 }
 
+function isPathWithinDir(realBaseDir: string, candidatePath: string): boolean {
+  const rel = path.relative(realBaseDir, candidatePath);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isValidGitRefName(ref: string): boolean {
+  if (!ref || ref.length > 1024) return false;
+  if (
+    ref === "@" ||
+    ref.startsWith("-") ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.includes("//") ||
+    ref.includes("..") ||
+    ref.includes("@{")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+    const ch = ref[i]!;
+    if (
+      ch === "~" ||
+      ch === "^" ||
+      ch === ":" ||
+      ch === "?" ||
+      ch === "*" ||
+      ch === "[" ||
+      ch === "\\"
+    ) {
+      return false;
+    }
+  }
+  for (const seg of ref.split("/")) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readContainedRefFile(
+  realBaseDir: string,
+  relRefPath: string,
+): Promise<string | null> {
+  const fullPath = path.resolve(realBaseDir, ...relRefPath.split("/"));
+  if (!isPathWithinDir(realBaseDir, fullPath)) {
+    throw new Error("Git ref path escapes repository git directory");
+  }
+  let realTarget: string;
+  try {
+    realTarget = await realpath(fullPath);
+  } catch {
+    return null;
+  }
+  if (!isPathWithinDir(realBaseDir, realTarget)) {
+    throw new Error("Git ref symlink escapes repository git directory");
+  }
+  const info = await stat(realTarget).catch(() => null);
+  if (!info || !info.isFile()) return null;
+  return readFile(realTarget, "utf8").catch(() => null);
+}
+
 async function resolveGitDirsAsync(
   repoRoot: string,
 ): Promise<{ readonly gitDir: string; readonly commonDir: string }> {
@@ -2870,26 +2972,32 @@ async function resolveGitDirsAsync(
     const target = raw.slice("gitdir:".length).trim();
     gitDir = path.isAbsolute(target) ? target : path.resolve(repoRoot, target);
   }
-  let commonDir = gitDir;
-  const rawCommon = await readFile(
-    path.join(gitDir, "commondir"),
-    "utf8",
-  ).catch(() => "");
-  if (rawCommon.trim()) {
-    commonDir = path.isAbsolute(rawCommon.trim())
-      ? rawCommon.trim()
-      : path.resolve(gitDir, rawCommon.trim());
+  const realGitDir = await realpath(gitDir);
+  let realCommonDir = realGitDir;
+  const rawCommon = await readContainedRefFile(realGitDir, "commondir").catch(
+    () => null,
+  );
+  if (rawCommon?.trim()) {
+    const commonTarget = rawCommon.trim();
+    const resolvedCommon = path.isAbsolute(commonTarget)
+      ? commonTarget
+      : path.resolve(realGitDir, commonTarget);
+    realCommonDir = await realpath(resolvedCommon);
   }
-  return { gitDir, commonDir };
+  return { gitDir: realGitDir, commonDir: realCommonDir };
 }
 
 async function readHeadBranchAsync(gitDir: string): Promise<string> {
-  const head = (await readFile(path.join(gitDir, "HEAD"), "utf8")).trim();
+  const realGitDir = await realpath(gitDir);
+  const rawHead = await readContainedRefFile(realGitDir, "HEAD");
+  if (rawHead === null) throw new Error("Git HEAD not found");
+  const head = rawHead.trim();
   if (head.startsWith("ref:")) {
-    return head
-      .slice("ref:".length)
-      .trim()
-      .replace(/^refs\/heads\//u, "");
+    const target = head.slice("ref:".length).trim();
+    if (!isValidGitRefName(target)) {
+      throw new Error("Invalid symbolic HEAD ref");
+    }
+    return target.replace(/^refs\/heads\//u, "");
   }
   return head;
 }
@@ -2917,37 +3025,66 @@ async function resolveRefAsync(
   gitDir: string,
   commonDir: string,
   ref: string,
+  depth = 0,
+  visited: Set<string> = new Set(),
 ): Promise<string> {
+  if (depth > MAX_SYMREF_DEPTH) {
+    throw new Error("Symbolic ref resolution exceeded maximum depth");
+  }
   const trimmed = ref.trim();
   if (isHexOid(trimmed)) return trimmed.toLowerCase();
-  const candidates = trimmed.startsWith("refs/")
+  if (!isValidGitRefName(trimmed)) {
+    throw new Error("Invalid git ref name");
+  }
+  if (visited.has(trimmed)) {
+    throw new Error("Cyclic symbolic ref detected");
+  }
+  visited.add(trimmed);
+
+  const realGitDir = await realpath(gitDir);
+  const realCommonDir =
+    commonDir === gitDir ? realGitDir : await realpath(commonDir);
+  const dirs =
+    realCommonDir === realGitDir ? [realGitDir] : [realGitDir, realCommonDir];
+
+  const candidates = ROOT_GIT_PSEUDOREFS.has(trimmed)
     ? [trimmed]
-    : [
-        trimmed,
-        `refs/heads/${trimmed}`,
-        `refs/remotes/${trimmed}`,
-        `refs/tags/${trimmed}`,
-      ];
+    : trimmed.startsWith("refs/")
+      ? [trimmed]
+      : [
+          `refs/heads/${trimmed}`,
+          `refs/remotes/${trimmed}`,
+          `refs/tags/${trimmed}`,
+        ];
 
   for (const cand of candidates) {
-    for (const dir of [gitDir, commonDir]) {
-      const raw = await readFile(path.join(dir, cand), "utf8").catch(() => "");
+    for (const dir of dirs) {
+      const raw = await readContainedRefFile(dir, cand);
+      if (raw === null) continue;
       const val = raw.trim();
       if (!val) continue;
       if (val.startsWith("ref:")) {
+        visited.add(cand);
+        const target = val.slice("ref:".length).trim();
+        if (!isValidGitRefName(target)) {
+          throw new Error("Invalid symbolic ref target");
+        }
+        if (visited.has(target)) {
+          throw new Error("Cyclic symbolic ref detected");
+        }
         return resolveRefAsync(
-          gitDir,
-          commonDir,
-          val.slice("ref:".length).trim(),
+          realGitDir,
+          realCommonDir,
+          target,
+          depth + 1,
+          visited,
         );
       }
       if (isHexOid(val)) return val.toLowerCase();
     }
   }
-  const packed = await readFile(
-    path.join(commonDir, "packed-refs"),
-    "utf8",
-  ).catch(() => "");
+  const packed =
+    (await readContainedRefFile(realCommonDir, "packed-refs")) ?? "";
   for (const line of packed.split("\n")) {
     const clean = line.trim();
     if (!clean || clean.startsWith("#") || clean.startsWith("^")) continue;
@@ -2956,7 +3093,31 @@ async function resolveRefAsync(
       return oid.toLowerCase();
     }
   }
-  throw new Error(`Ref not found: ${ref}`);
+  throw new Error(`Ref not found: ${trimmed}`);
+}
+
+function parseDiffTreeNameStatusZ(raw: string): readonly string[] {
+  if (!raw) return [];
+  const tokens = raw.split("\0");
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i];
+    i += 1;
+    if (!status) continue;
+    const firstPath = tokens[i];
+    i += 1;
+    if (!firstPath) break;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const secondPath = tokens[i];
+      i += 1;
+      if (status.startsWith("R")) paths.push(firstPath);
+      if (secondPath) paths.push(secondPath);
+    } else {
+      paths.push(firstPath);
+    }
+  }
+  return paths;
 }
 
 async function gitReadOnlyOutput(
@@ -3001,25 +3162,37 @@ async function evaluateSquashZeroWriteAsync(
   readonly status: HerdrCoreLandedResult["status"];
   readonly conflictFiles?: string[];
 }> {
-  const diffOut = await gitReadOnlyOutput(repoRoot, [
-    "diff-tree",
-    "--no-commit-id",
-    "-r",
-    "--name-status",
-    mergeBase,
-    branchOid,
-  ]);
-  const lines = diffOut
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return { status: "squashed" };
+  let diffOut: string;
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      [
+        "-c",
+        "core.quotepath=false",
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "--name-status",
+        "-z",
+        mergeBase,
+        branchOid,
+      ],
+      {
+        cwd: repoRoot,
+        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
+      },
+    );
+    diffOut = stdout;
+  } catch {
+    return { status: "unknown" };
+  }
+  const filePaths = parseDiffTreeNameStatusZ(diffOut);
+  if (filePaths.length === 0) return { status: "squashed" };
 
   let allLanded = true;
   const conflicts: string[] = [];
-  for (const line of lines.slice(0, 200)) {
-    const parts = line.split("\t");
-    const filePath = parts[parts.length - 1];
+  for (const filePath of filePaths.slice(0, 200)) {
     if (!filePath) continue;
     const ancBlob = await gitReadOnlyOutput(repoRoot, [
       "rev-parse",
