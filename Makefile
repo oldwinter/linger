@@ -205,6 +205,7 @@ check-desktop:
 # requires CGO_ENABLED=1 and still passes -trimpath.
 COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
 COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
+COMPUTER_GO_UNIT_HEAVY_PACKAGES := ./internal/provider/native ./internal/provider ./internal/localmodels ./internal/linger/localtools ./internal/uiruntime
 
 check-computer-go-lint-race:
 	@$(PRUNE_GO_CACHE_AUTO)
@@ -215,15 +216,13 @@ check-computer-go-lint-race:
 		exit 1; \
 	fi
 	$(MAKE) -C apps/teamhub lint-go-daemon
-	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
-	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
+	cd apps/computer/local-daemon && GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
 
 check-computer-go-unit:
 	@$(PRUNE_GO_CACHE_AUTO)
 	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/platform/...
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/localmodels ./internal/provider/native ./internal/uiruntime
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $(COMPUTER_GO_UNIT_HEAVY_PACKAGES) ./internal/platform/... $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/provider$$|/internal/localmodels$$|/internal/linger/localtools$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$)')
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 
 check-computer-go: check-computer-go-lint-race check-computer-go-unit
@@ -243,19 +242,19 @@ check-teamhub-static:
 
 check-teamhub-test:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/teamhub test
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/teamhub test
 
 check-teamhub:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/teamhub check-code sqlc-verify
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/teamhub check-code sqlc-verify
 
 check-relay:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/relay check
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/relay check
 
 check-companion-cloud:
 	@$(PRUNE_GO_CACHE_AUTO)
-	CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check
 
 check-teamhub-tooling:
 	$(MAKE) -C apps/teamhub test-scripts

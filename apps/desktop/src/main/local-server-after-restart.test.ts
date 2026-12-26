@@ -82,7 +82,7 @@ import {
   installerArgs,
   withCheckout,
   checkout,
-} from "./local-server-test-helpers.js";
+} from "./local-server.test.helpers.js";
 
 vi.setConfig({ testTimeout: isWindowsHost ? 20_000 : 15_000 });
 
