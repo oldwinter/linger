@@ -2229,6 +2229,41 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps",
+      ({ params }) => ({
+        computer_id: params.computerId!,
+        online: true,
+        fail_closed: false,
+        system_entries: [],
+        entries: [],
+      }),
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps",
+      ({ body, params }) => ({
+        computer_id: params.computerId!,
+        online: true,
+        fail_closed: false,
+        system_entries: [],
+        entries: Array.isArray(
+          (body as { entries?: unknown[] } | null)?.entries,
+        )
+          ? (body as { entries: unknown[] }).entries
+          : [],
+      }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running",
+      ({ params }) => ({
+        computer_id: params.computerId!,
+        platform: "darwin",
+        apps: [],
+      }),
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/permissions",
       ({ params }) => {
         const computer = seed.localComputers.find(

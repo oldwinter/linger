@@ -1,0 +1,118 @@
+localComputerCuaBlockedApps:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getLocalComputerCuaBlockedApps
+    summary: Read immutable system-protected apps and user-blocked Computer Use apps on an owned Local Computer.
+    responses:
+      "200":
+        description: Current Computer Use blocked-apps snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/cua-blocked-apps.yaml#/components/schemas/LocalCuaBlockedAppsView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+  put:
+    tags: [Local Computers]
+    operationId: setLocalComputerCuaBlockedApps
+    summary: Replace the user-blocked Computer Use apps list on an owned Local Computer.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/cua-blocked-apps.yaml#/components/schemas/LocalCuaBlockedAppsUpdateRequest"
+    responses:
+      "200":
+        description: Updated Computer Use blocked-apps snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/cua-blocked-apps.yaml#/components/schemas/LocalCuaBlockedAppsView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+listLocalComputerCuaRunningApps:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: listLocalComputerCuaRunningApps
+    summary: List visible running applications (without window titles) on an owned Local Computer for the blocked-apps picker.
+    responses:
+      "200":
+        description: Visible running applications without sensitive window titles.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/cua-blocked-apps.yaml#/components/schemas/LocalCuaRunningAppsView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

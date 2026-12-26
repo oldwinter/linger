@@ -112,6 +112,8 @@ type linuxWindowInfo struct {
 	PID        int                `json:"pid"`
 	Title      string             `json:"title"`
 	AppName    string             `json:"app_name"`
+	Class      string             `json:"class,omitempty"`
+	WMClass    string             `json:"wm_class,omitempty"`
 	IsOnScreen bool               `json:"is_on_screen"`
 	Active     bool               `json:"active"`
 	ZIndex     int                `json:"z_index"`
@@ -253,6 +255,11 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	if name == "report_blocker" {
 		return op.reportBlocker(args)
 	}
+	if name != "list_windows" {
+		if blockErr := op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
+			return nil, blockErr
+		}
+	}
 	if name == "launch_app" {
 		lease, err := op.beginDesktop(ctx, true)
 		if err != nil {
@@ -289,15 +296,26 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		if listErr != nil {
 			return nil, listErr
 		}
-		filtered := filterLinuxWindows(windows, action.targetPID, action.targetApp)
+		visibleWindows, redactedCount := op.filterBlockedLinuxWindows(windows)
+		filtered := filterLinuxWindows(visibleWindows, action.targetPID, action.targetApp)
+		text := formatLinuxWindowList(filtered)
+		structured := map[string]any{"windows": filtered}
+		if redactedCount > 0 {
+			structured["redacted_blocked_count"] = redactedCount
+			text += fmt.Sprintf("\n(%d window(s) hidden by privacy blocklist)", redactedCount)
+		}
 		result, _ := json.Marshal(map[string]any{
-			"content":           []any{map[string]string{"type": "text", "text": formatLinuxWindowList(filtered)}},
-			"structuredContent": map[string]any{"windows": filtered},
+			"content":           []any{map[string]string{"type": "text", "text": text}},
+			"structuredContent": structured,
 		})
 		return result, nil
 	}
 	if name == "screenshot" {
 		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, 0, 0, ""); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		// The screenshot shows the Agent the window that is active now.
 		if window, err := lease.Action("active-window"); err == nil {
 			op.linuxWindow = window
@@ -313,6 +331,10 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	shot := func() ([]byte, error) { return lease.Action("screenshot") }
 	if name == "get_window_state" {
 		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if action.skipTree {
 			if action.targetWindowID > 0 {
 				gotPID, pidErr := activeWindowPID(lease, []byte(strconv.FormatInt(action.targetWindowID, 10)))
@@ -384,11 +406,21 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		}
 	}
 	if !action.opens() && !action.focuses() {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if err := op.checkWindow(lease, action); err != nil {
 			if errors.Is(err, errNoActiveWindow) {
 				return op.finishDesktop(lease, err, nil, map[string]any{}, nil)
 			}
 			return op.finishDesktop(lease, err, nil, map[string]any{}, readWindowState(lease))
+		}
+	}
+	if action.focuses() {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
 		}
 	}
 	var output []byte
@@ -530,6 +562,10 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 	stoppedNoActiveWindow := false
 	batchNotes := map[string]any{}
 	for i, action := range actions {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if action.opens() {
 			var markErr error
 			if mark, markErr = markLaunch(lease, action); markErr != nil {

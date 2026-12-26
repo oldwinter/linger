@@ -1836,6 +1836,10 @@ paths:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/getLocalComputerCliToolJob'
   /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/cancelLocalComputerCliToolJob'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/localComputerCuaBlockedApps'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/listLocalComputerCuaRunningApps'
   /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
     parameters:
       - $ref: '#/components/parameters/TenantId'

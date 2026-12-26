@@ -1,0 +1,148 @@
+components:
+  schemas:
+    CuaBlockedAppMatchKind:
+      type: string
+      enum:
+        - bundle_id
+        - process_name
+        - aumid
+        - wm_class
+      x-enum-varnames:
+        - CuaBlockedAppMatchKindBundleId
+        - CuaBlockedAppMatchKindProcessName
+        - CuaBlockedAppMatchKindAumid
+        - CuaBlockedAppMatchKindWmClass
+    CuaBlockedAppSource:
+      type: string
+      enum:
+        - preset
+        - picker
+        - custom
+        - imported_privacy_shield
+        - system
+      x-enum-varnames:
+        - CuaBlockedAppSourcePreset
+        - CuaBlockedAppSourcePicker
+        - CuaBlockedAppSourceCustom
+        - CuaBlockedAppSourceImportedPrivacyShield
+        - CuaBlockedAppSourceSystem
+    CuaBlockedAppUserSource:
+      type: string
+      enum:
+        - preset
+        - picker
+        - custom
+        - imported_privacy_shield
+      x-enum-varnames:
+        - CuaBlockedAppUserSourcePreset
+        - CuaBlockedAppUserSourcePicker
+        - CuaBlockedAppUserSourceCustom
+        - CuaBlockedAppUserSourceImportedPrivacyShield
+    CuaBlockedAppEntry:
+      type: object
+      required:
+        - id
+        - label
+        - match_kind
+        - pattern
+        - source
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        match_kind:
+          $ref: "#/components/schemas/CuaBlockedAppMatchKind"
+        pattern:
+          type: string
+        source:
+          $ref: "#/components/schemas/CuaBlockedAppSource"
+    CuaBlockedAppInput:
+      type: object
+      additionalProperties: false
+      required:
+        - match_kind
+        - pattern
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 120
+        match_kind:
+          $ref: "#/components/schemas/CuaBlockedAppMatchKind"
+        pattern:
+          type: string
+          minLength: 1
+          maxLength: 200
+        source:
+          $ref: "#/components/schemas/CuaBlockedAppUserSource"
+    LocalCuaBlockedAppsView:
+      type: object
+      required:
+        - computer_id
+        - online
+        - fail_closed
+        - system_entries
+        - entries
+      properties:
+        computer_id:
+          type: string
+        online:
+          type: boolean
+        unsupported:
+          type: boolean
+        updated_at:
+          type: string
+        fail_closed:
+          type: boolean
+        fail_closed_reason:
+          type: string
+        system_entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/CuaBlockedAppEntry"
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/CuaBlockedAppEntry"
+    LocalCuaBlockedAppsUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/CuaBlockedAppInput"
+    RunningCuaApp:
+      type: object
+      required:
+        - label
+        - match_kind
+        - pattern
+      properties:
+        label:
+          type: string
+        match_kind:
+          $ref: "#/components/schemas/CuaBlockedAppMatchKind"
+        pattern:
+          type: string
+    LocalCuaRunningAppsView:
+      type: object
+      required:
+        - computer_id
+        - platform
+        - apps
+      properties:
+        computer_id:
+          type: string
+        platform:
+          type: string
+        apps:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunningCuaApp"

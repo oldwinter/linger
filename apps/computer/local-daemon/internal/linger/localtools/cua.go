@@ -153,6 +153,11 @@ func (c *cuaSession) canUseMacAXFallback(ctx context.Context, pid int) bool {
 	if runtime.GOOS != "darwin" || pid <= 0 {
 		return false
 	}
+	if c.op != nil {
+		if store := c.op.blockedAppsStore(); store != nil && store.IsFailClosed() {
+			return false
+		}
+	}
 	if macAXFallbackAllowed(ctx, pid) {
 		return true
 	}
@@ -160,8 +165,15 @@ func (c *cuaSession) canUseMacAXFallback(ctx context.Context, pid int) bool {
 	if err != nil || strings.TrimSpace(lstart) == "" {
 		return false
 	}
-	bundleID, _, ok := pidAppIdentity(ctx, pid)
+	bundleID, appName, ok := pidAppIdentity(ctx, pid)
 	if !ok || strings.TrimSpace(bundleID) == "" || permission.IsProtectedMacApp(bundleID) {
+		return false
+	}
+	if c.op != nil && c.op.isBlockedAppIdentity(permission.CuaAppIdentity{
+		BundleID:    bundleID,
+		AppName:     appName,
+		ProcessName: appName,
+	}) {
 		return false
 	}
 	if c.op != nil && c.op.spec.ReviewsPermissions() {
@@ -793,6 +805,11 @@ func (c *cuaSession) checkHumanTakeoverBeforeWrite(
 }
 
 func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
+	if c.op != nil {
+		if blockErr := c.op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
+			return nil, blockErr
+		}
+	}
 	ht := c.humanTakeover()
 	var htOpID string
 	var htLeaseToken uint64
@@ -3448,6 +3465,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 				}
 			}
 		}
+		if c.op != nil {
+			result = c.op.redactBlockedListWindows(ctx, "darwin", result)
+		}
 		targetPID := singleListedPID(result, arguments)
 		if targetPID > 0 {
 			panelsAttemptedPID = targetPID
@@ -3461,6 +3481,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 			if panels, panelErr := allFloatingPanels(ctx); panelErr == nil && len(panels) > 0 {
 				result = appendMacFloatingPanels(result, 0, panels)
 			}
+		}
+		if c.op != nil {
+			result = c.op.redactBlockedListWindows(ctx, "darwin", result)
 		}
 		// Record ordinary windows before filterMacListWindows omits minimized
 		// or hidden documents so restoring one later never false-positives
