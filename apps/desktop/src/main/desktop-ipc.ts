@@ -1923,6 +1923,8 @@ export class DesktopIpcModule implements Module {
         handleMainFrame,
         () => app.getPath("userData"),
         ctx,
+        undefined,
+        localServer,
       ),
     );
   }
