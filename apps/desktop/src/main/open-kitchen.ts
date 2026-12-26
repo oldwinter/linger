@@ -472,14 +472,14 @@ export class OpenKitchenBridge {
   #sseBlockSeq = 0;
   #sseDeliveredSeq = 0;
   #cachedPackState: OptionalPackState | undefined;
+  readonly #watchers = { renderer: new Set<string>(), pip: new Set<string>() };
+  readonly #watchRequests = new Map<string, Promise<OpenKitchenActionResult>>();
   #lastDaemonInstanceId: string | undefined;
   #lastStateSeq = 0;
   #retiredDaemonInstanceIds = new Set<string>();
   #lastSnapshot: OpenKitchenSnapshot | undefined;
   #connectionEpoch = 0;
   #appliedVersion = 0;
-  readonly #watchers = { renderer: new Set<string>(), pip: new Set<string>() };
-  readonly #watchRequests = new Map<string, Promise<OpenKitchenActionResult>>();
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;

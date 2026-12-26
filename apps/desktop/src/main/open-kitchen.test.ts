@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -48,6 +49,47 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     await vi.waitFor(() => {
       expect(calls.at(-1)).toEqual([path, { watching: false }]);
     });
+  });
+
+  it("ignores late disconnects and destruction from a replaced renderer", async () => {
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }),
+    });
+    const start = vi
+      .spyOn(bridge, "startEventStream")
+      .mockImplementation(() => {});
+    const stop = vi.spyOn(bridge, "stopEventStream");
+    const old = new EventEmitter();
+    let current = old;
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+      () => current,
+    );
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", true, "pip");
+    current = new EventEmitter();
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    expect(start).toHaveBeenCalledTimes(2);
+    stop.mockClear();
+    old.emit("render-process-gone");
+    old.emit("destroyed");
+    expect(stop).not.toHaveBeenCalled();
+    expect(old.listenerCount("destroyed")).toBe(0);
+    handlers.get(IPC.openKitchenUnsubscribe)!();
+    expect(stop).toHaveBeenCalledTimes(1);
+    await bridge.setWatching("demo", false, "pip");
+    cleanup();
+    expect(current.listenerCount("destroyed")).toBe(0);
   });
 
   it("orders rapid reopens per session without stalling another session", async () => {
