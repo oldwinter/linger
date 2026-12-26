@@ -1086,16 +1086,25 @@ func loadModelPresetsMapStrict(stateDir string) (map[string]ModelPreset, error) 
 	return doc.Presets, nil
 }
 
-func lookupPresetForSpec(presets map[string]ModelPreset, spec DirectPiModelSpec) (ModelPreset, bool) {
-	if len(presets) == 0 {
-		return ModelPreset{}, false
+// A served name can also be a different model's catalog ID. Only legacy
+// specs without a catalog ID need the served name and Pi selector aliases.
+func (spec DirectPiModelSpec) presetModelID() string {
+	if id := strings.TrimSpace(spec.ModelID); id != "" {
+		return id
 	}
-	candidates := []string{
-		strings.TrimSpace(spec.ModelID),
-		strings.TrimSpace(spec.Model),
-		NormalizeLocalPiModel(spec.PiModel),
+	return strings.TrimSpace(spec.Model)
+}
+
+func presetKeysForSpec(spec DirectPiModelSpec) []string {
+	keys := []string{spec.presetModelID()}
+	if strings.TrimSpace(spec.ModelID) == "" {
+		keys = append(keys, NormalizeLocalPiModel(canonicalSpecPiModel(spec)))
 	}
-	for _, key := range candidates {
+	return keys
+}
+
+func lookupPresetForSpec[T ModelPreset | *ModelPreset](presets map[string]T, spec DirectPiModelSpec) (T, bool) {
+	for _, key := range presetKeysForSpec(spec) {
 		if key == "" {
 			continue
 		}
@@ -1103,25 +1112,6 @@ func lookupPresetForSpec(presets map[string]ModelPreset, spec DirectPiModelSpec)
 			return preset, true
 		}
 	}
-	return ModelPreset{}, false
-}
-
-func lookupActivePresetForSpec(active map[string]*ModelPreset, spec DirectPiModelSpec) (*ModelPreset, bool) {
-	if len(active) == 0 {
-		return nil, false
-	}
-	candidates := []string{
-		strings.TrimSpace(spec.ModelID),
-		strings.TrimSpace(spec.Model),
-		NormalizeLocalPiModel(spec.PiModel),
-	}
-	for _, key := range candidates {
-		if key == "" {
-			continue
-		}
-		if preset, ok := active[key]; ok {
-			return preset, true
-		}
-	}
-	return nil, false
+	var zero T
+	return zero, false
 }
