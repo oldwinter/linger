@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -116,9 +117,14 @@ export function useActivityGroupSummary({
       return;
     }
     const timer = setTimeout(() => {
+      unregister();
       activitySummaryStore.request(api, roomId, requestItem);
     }, ACTIVE_GROUP_STABILIZATION_MS);
-    return () => clearTimeout(timer);
+    const unregister = registerTeamHubCacheCleaner(() => clearTimeout(timer));
+    return () => {
+      unregister();
+      clearTimeout(timer);
+    };
   }, [effectiveSettled, requestItem, roomId, runtime]);
 
   return {
