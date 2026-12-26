@@ -250,6 +250,13 @@ func TestProgressScreenshotAndCuaPipBlockedAppSuppression(t *testing.T) {
 	}
 
 	// 2. cua_pip_feed.go MUST NOT capture or emit blocked app pixels; emits redacted placeholder.
+	origLinuxLookup := lookupLinuxWindowsForBlockCheck
+	t.Cleanup(func() { lookupLinuxWindowsForBlockCheck = origLinuxLookup })
+	lookupLinuxWindowsForBlockCheck = func(context.Context, *operation) []linuxWindowInfo {
+		return []linuxWindowInfo{
+			{WindowID: 77, PID: 123, AppName: "Safari", WMClass: "safari.Safari", IsOnScreen: true, Active: true},
+		}
+	}
 	mgr := &Manager{goos: "linux", cuaBlockedApps: store}
 	pip := newCuaPipController(mgr)
 	defer pip.Close()
@@ -713,5 +720,253 @@ func TestListRunningCuaAppsErrorPropagatedFromSeam(t *testing.T) {
 	mgr := &Manager{}
 	if _, err := mgr.ListRunningCuaApps(context.Background()); err == nil || !strings.Contains(err.Error(), "enumeration failed") {
 		t.Fatalf("expected running-apps error to propagate, got %v", err)
+	}
+}
+
+func TestHandleBlockedAppsChangedConcurrentWithWindowShareCallbacksNoDeadlock(t *testing.T) {
+	store := permission.NewCuaBlockedAppsStore("")
+	mgr := &Manager{
+		goos:       "darwin",
+		uiFeatures: computerconfig.UIFeatures{PiP: true},
+	}
+	pip := newCuaPipController(mgr)
+	defer pip.Close()
+	mgr.cuaPip = pip
+	mgr.SetCuaBlockedApps(store)
+
+	nativeOn := true
+	pip.mu.Lock()
+	pip.nativePipCapableOverride = &nativeOn
+	pip.mu.Unlock()
+
+	op1 := &operation{
+		manager:   mgr,
+		label:     "task-concurrent-1",
+		pauseGate: newPauseGate(time.Second),
+		cancel:    func() {},
+		cua:       &cuaSession{windowShare: &windowShareWatcher{}, windowShareShared: false},
+	}
+	op2 := &operation{
+		manager:   mgr,
+		label:     "task-concurrent-2",
+		pauseGate: newPauseGate(time.Second),
+		cancel:    func() {},
+		cua:       &cuaSession{windowShare: &windowShareWatcher{}, windowShareShared: false},
+	}
+
+	const iterations = 120
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(4)
+
+		// Goroutine 1: Repeatedly saves blocked/unblocked rules -> HandleBlockedAppsChanged.
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				if i%2 == 0 {
+					_, _ = store.Save([]permission.CuaBlockedAppEntry{
+						{ID: "preset-1pw", Label: "1Password", MatchKind: permission.CuaMatchKindBundleID, Pattern: "com.1password.1password", Source: permission.CuaBlockedSourcePreset},
+					})
+				} else {
+					_, _ = store.Save([]permission.CuaBlockedAppEntry{})
+				}
+			}
+		}()
+
+		// Goroutine 2: Simulates windowShareWatcher readLoop callbacks acquiring computerUseMu.
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				mgr.recordComputerUseWindow(op1, 101, "com.1password.1password", "1Password", 42)
+				mgr.recordComputerUseWindow(op2, 202, "com.apple.Notes", "Notes", 99)
+				mgr.handleWindowSharePauseToggled(i%2 == 0)
+				mgr.handleWindowShareStopped(windowShareStoppedEvent{
+					TaskID:        "task-concurrent-1",
+					WindowID:      42,
+					PID:           101,
+					BundleID:      "com.1password.1password",
+					StoppedByUser: false,
+				})
+			}
+		}()
+
+		// Goroutine 3: Acquires op.cuaMu and then computerUseMu (opposite order from the old bug).
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				op1.cuaMu.Lock()
+				_ = mgr.ActiveComputerUseApps()
+				op1.cuaMu.Unlock()
+				op2.cuaMu.Lock()
+				_ = mgr.ActiveComputerUseApps()
+				op2.cuaMu.Unlock()
+			}
+		}()
+
+		// Goroutine 4: Directly drives HandleBlockedAppsChanged + NativeState reads.
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				pip.HandleBlockedAppsChanged()
+				_ = pip.NativeState()
+			}
+		}()
+
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected between HandleBlockedAppsChanged, op.cuaMu, and windowShare callbacks")
+	}
+}
+
+func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T) {
+	origAppPath := appPathByName
+	origFront := frontmostPID
+	origPIDStart := lookupPIDStart
+	origPIDInfo := lookupPIDAppInfo
+	origWinOwner := lookupWindowOwnerPID
+	t.Cleanup(func() {
+		appPathByName = origAppPath
+		frontmostPID = origFront
+		lookupPIDStart = origPIDStart
+		lookupPIDAppInfo = origPIDInfo
+		lookupWindowOwnerPID = origWinOwner
+		pidAppCacheMu.Lock()
+		clear(pidAppCache)
+		pidAppCacheMu.Unlock()
+		windowOwnerCacheMu.Lock()
+		clear(windowOwnerCache)
+		windowOwnerCacheMu.Unlock()
+	})
+
+	appPathCalls := 0
+	frontCalls := 0
+	pidCalls := 0
+	appPathByName = func(context.Context, string) string {
+		appPathCalls++
+		return "/Applications/GhostApp.app"
+	}
+	frontmostPID = func(context.Context) (int, error) {
+		frontCalls++
+		return 123, nil
+	}
+	lookupPIDStart = func(_ context.Context, pid int) (string, error) {
+		return "Mon Dec 27 00:00:00 2026", nil
+	}
+	lookupPIDAppInfo = func(_ context.Context, pid int) (string, string, bool) {
+		pidCalls++
+		switch pid {
+		case 777:
+			return "com.apple.keychainaccess", "Keychain Access", true
+		case 778:
+			return "com.apple.Safari", "Safari", true
+		default:
+			return "", "", false
+		}
+	}
+	lookupWindowOwnerPID = func(_ context.Context, wid int) (int, bool, error) {
+		if wid == 888 {
+			return 777, true, nil
+		}
+		return 0, false, nil
+	}
+
+	emptyStore := permission.NewCuaBlockedAppsStore("")
+	op := &operation{manager: &Manager{goos: "darwin", cuaBlockedApps: emptyStore}}
+	op.reads.observe(json.RawMessage(`{"content":[{"type":"text","text":"window_id=888 pid=777\n- [1] Button \"Reveal\""}],"structuredContent":{"snapshot_id":"s1"}}`))
+
+	// 1. Name/app/title/path/script references to macOS protected apps are hard-denied with ZERO OS probes.
+	zeroProbeBlockedCases := []struct {
+		tool string
+		args string
+	}{
+		{tool: "launch_app", args: `{"name":"System Settings"}`},
+		{tool: "launch_app", args: `{"name":"System Preferences"}`},
+		{tool: "launch_app", args: `{"app":"Keychain Access"}`},
+		{tool: "launch_app", args: `{"name":"Passwords"}`},
+		{tool: "launch_app", args: `{"path":"/System/Applications/Passwords.app"}`},
+		{tool: "bring_to_front", args: `{"title":"SecurityAgent"}`},
+		{tool: "run_actions", args: `{"actions":[{"tool":"launch_app","name":"Keychain Access"}]}`},
+		{tool: "run_script", args: `{"script":"const app = getApp('Keychain Access'); app.activate();"}`},
+		{tool: "run_script", args: `{"script":"Application('System Settings').activate();"}`},
+	}
+	for _, tc := range zeroProbeBlockedCases {
+		err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+			t.Fatalf("%s(%s) expected %s denial with zero user rules, got %v", tc.tool, tc.args, permission.CodeCuaAppBlockedByUser, err)
+		}
+	}
+	if appPathCalls != 0 || frontCalls != 0 || pidCalls != 0 {
+		t.Fatalf("name/script protected-app checks must not probe OS, got appPath=%d front=%d pid=%d", appPathCalls, frontCalls, pidCalls)
+	}
+
+	// 2. Unblocked name-only call still triggers ZERO OS probes.
+	if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"name":"GhostApp"}`)); err != nil {
+		t.Fatalf("expected GhostApp to pass with zero user rules, got %v", err)
+	}
+	if appPathCalls != 0 || frontCalls != 0 || pidCalls != 0 {
+		t.Fatalf("unblocked GhostApp must skip OS probes, got appPath=%d front=%d pid=%d", appPathCalls, frontCalls, pidCalls)
+	}
+
+	// 3. Explicit pid, window_id, and element_token targeting a protected macOS app are hard-denied.
+	for _, tc := range []struct {
+		tool string
+		args string
+	}{
+		{tool: "get_window_state", args: `{"pid":777}`},
+		{tool: "get_window_state", args: `{"window_id":888}`},
+		{tool: "click", args: `{"element_token":"s1:1"}`},
+	} {
+		err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+			t.Fatalf("%s(%s) expected %s denial for protected pid/window/token, got %v", tc.tool, tc.args, permission.CodeCuaAppBlockedByUser, err)
+		}
+	}
+
+	// 4. Explicit unblocked pid is allowed.
+	if err := op.checkBlockedComputerCall(context.Background(), "get_window_state", json.RawMessage(`{"pid":778}`)); err != nil {
+		t.Fatalf("expected unblocked Safari pid=778 to pass, got %v", err)
+	}
+	if appPathCalls != 0 || frontCalls != 0 {
+		t.Fatalf("zero-rule fast path must never call appPathByName or frontmostPID, got appPath=%d front=%d", appPathCalls, frontCalls)
+	}
+}
+
+func TestWindowsLaunchAppChecksBothPathAndLaunchPath(t *testing.T) {
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "win-bw", Label: "Bitwarden", MatchKind: permission.CuaMatchKindProcessName, Pattern: "Bitwarden.exe", Source: permission.CuaBlockedSourcePreset},
+		{ID: "win-bank", Label: "BankApp", MatchKind: permission.CuaMatchKindAUMID, Pattern: "Bank.Secure_abc!App", Source: permission.CuaBlockedSourceCustom},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	origFg := windowsForegroundWindow
+	t.Cleanup(func() { windowsForegroundWindow = origFg })
+	windowsForegroundWindow = func(context.Context) (int, int64, error) { return 0, 0, nil }
+
+	op := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: store}}
+
+	blockedPayloads := []string{
+		`{"path":"C:\\Windows\\notepad.exe","launch_path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe"}`,
+		`{"path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe","launch_path":"C:\\Windows\\notepad.exe"}`,
+		`{"name":"Notepad","path":"C:\\Windows\\notepad.exe","launch_path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe"}`,
+		`{"path":"C:\\Windows\\notepad.exe","launch_path":"Bank.Secure_abc!App"}`,
+		`{"path":"Bank.Secure_abc!App","launch_path":"C:\\Windows\\notepad.exe"}`,
+	}
+	for _, raw := range blockedPayloads {
+		err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(raw))
+		if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+			t.Fatalf("launch_app(%s) expected %s denial, got %v", raw, permission.CodeCuaAppBlockedByUser, err)
+		}
+	}
+
+	if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"path":"C:\\Windows\\notepad.exe","launch_path":"C:\\Windows\\System32\\notepad.exe"}`)); err != nil {
+		t.Fatalf("expected allowed path+launch_path pair to pass, got %v", err)
 	}
 }

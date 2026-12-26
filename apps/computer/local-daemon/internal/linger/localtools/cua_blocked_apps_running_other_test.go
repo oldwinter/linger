@@ -124,8 +124,12 @@ func TestLinuxProductionForegroundCheckWiredWithoutTestSeam(t *testing.T) {
 		switch joined {
 		case "-root _NET_ACTIVE_WINDOW":
 			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-d":
+			return []byte("0  * DG: 1920x1080  VP: 0,0  WA: 0,0 1920x1080  Workspace 1\n1  - DG: 1920x1080  VP: N/A  WA: 0,0 1920x1080  Workspace 2\n"), nil
 		case "-lpGx":
 			return []byte("0x00100001  0 501 0 0 500 500 org.gnome.Terminal host bash\n0x00100002  0 502 600 100 400 400 org.keepassxc.KeePassXC host Secret Vault\n"), nil
+		case "-id 0x100002 _NET_WM_STATE":
+			return []byte("_NET_WM_STATE(ATOM) = _NET_WM_STATE_FOCUSED\n"), nil
 		default:
 			return nil, errors.New("unexpected args: " + joined)
 		}
@@ -140,6 +144,149 @@ func TestLinuxProductionForegroundCheckWiredWithoutTestSeam(t *testing.T) {
 	mgr := &Manager{goos: "linux", cuaBlockedApps: store}
 	if !mgr.isForegroundWindowBlocked(context.Background()) {
 		t.Fatal("expected production Linux window enumeration to detect visible background KeePassXC")
+	}
+}
+
+func TestLinuxWmctrlMinimizedAndOtherDesktopBlockedWindowsDoNotOverblock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only production enumeration test")
+	}
+	origLookup := lookupLinuxWindowsForBlockCheck
+	origRun := runRunningAppsCmd
+	origLook := lookPathRunningApps
+	origEnv := runningAppsGetenv
+	t.Cleanup(func() {
+		lookupLinuxWindowsForBlockCheck = origLookup
+		runRunningAppsCmd = origRun
+		lookPathRunningApps = origLook
+		runningAppsGetenv = origEnv
+	})
+
+	lookupLinuxWindowsForBlockCheck = nil
+	runningAppsGetenv = func(k string) string {
+		if k == "DISPLAY" {
+			return ":99"
+		}
+		return ""
+	}
+	lookPathRunningApps = func(name string) (string, error) {
+		switch name {
+		case "wmctrl":
+			return "/usr/bin/wmctrl", nil
+		case "xprop":
+			return "/usr/bin/xprop", nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+
+	wmctrlOut := "" +
+		"0x00100001  0 501 0 0 500 500 org.gnome.Terminal host bash\n" +
+		"0x00100002  0 502 600 100 400 400 org.keepassxc.KeePassXC host Minimized Vault\n" +
+		"0x00100003  1 503 100 100 400 400 bitwarden.Bitwarden host Other Workspace Vault\n"
+
+	runRunningAppsCmd = func(_ context.Context, _ int64, _ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "-root _NET_ACTIVE_WINDOW":
+			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-d":
+			return []byte("0  * DG: 1920x1080  VP: 0,0  WA: 0,0 1920x1080  Workspace 1\n1  - DG: 1920x1080  VP: N/A  WA: 0,0 1920x1080  Workspace 2\n"), nil
+		case "-lpGx":
+			return []byte(wmctrlOut), nil
+		case "-id 0x100002 _NET_WM_STATE":
+			return []byte("_NET_WM_STATE(ATOM) = _NET_WM_STATE_HIDDEN\n"), nil
+		default:
+			return nil, errors.New("unexpected args: " + joined)
+		}
+	}
+
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "kp", Label: "KeePassXC", MatchKind: permission.CuaMatchKindWMClass, Pattern: "org.keepassxc.KeePassXC", Source: permission.CuaBlockedSourcePicker},
+		{ID: "bw", Label: "Bitwarden", MatchKind: permission.CuaMatchKindWMClass, Pattern: "bitwarden.Bitwarden", Source: permission.CuaBlockedSourcePicker},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	mgr := &Manager{goos: "linux", cuaBlockedApps: store}
+	op := &operation{manager: mgr}
+
+	// Neither minimized KeePassXC nor other-workspace Bitwarden should over-block whole-screen capture.
+	if mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("minimized and other-workspace blocked windows must NOT over-block Linux foreground/whole-screen check")
+	}
+	if err := op.checkLinuxWholeScreenBlockedOS(context.Background()); err != nil {
+		t.Fatalf("checkLinuxWholeScreenBlockedOS should allow when blocked apps are minimized or on other desktops, got %v", err)
+	}
+
+	// Sticky (-1) non-hidden blocked window IS visible on current desktop and MUST block.
+	wmctrlOut += "0x00100004 -1 504 200 200 300 300 org.keepassxc.KeePassXC host Sticky Vault\n"
+	runRunningAppsCmd = func(_ context.Context, _ int64, _ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "-root _NET_ACTIVE_WINDOW":
+			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-d":
+			return []byte("0  * DG: 1920x1080  VP: 0,0  WA: 0,0 1920x1080  Workspace 1\n1  - DG: 1920x1080  VP: N/A  WA: 0,0 1920x1080  Workspace 2\n"), nil
+		case "-lpGx":
+			return []byte(wmctrlOut), nil
+		case "-id 0x100002 _NET_WM_STATE":
+			return []byte("_NET_WM_STATE(ATOM) = _NET_WM_STATE_HIDDEN\n"), nil
+		case "-id 0x100004 _NET_WM_STATE":
+			return []byte("_NET_WM_STATE(ATOM) = _NET_WM_STATE_STICKY\n"), nil
+		default:
+			return nil, errors.New("unexpected args: " + joined)
+		}
+	}
+	if !mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("sticky visible blocked window on desktop -1 MUST block")
+	}
+	if err := op.checkLinuxWholeScreenBlockedOS(context.Background()); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("expected sticky visible blocked window to deny with %s, got %v", permission.CodeCuaAppBlockedByUser, err)
+	}
+}
+
+func TestLinuxEmptyDisplayFailsClosedForBlockChecks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only DISPLAY fail-closed test")
+	}
+	origLookup := lookupLinuxWindowsForBlockCheck
+	origEnv := runningAppsGetenv
+	t.Cleanup(func() {
+		lookupLinuxWindowsForBlockCheck = origLookup
+		runningAppsGetenv = origEnv
+	})
+	lookupLinuxWindowsForBlockCheck = nil
+	runningAppsGetenv = func(string) string { return "" }
+
+	if _, err := lookupLinuxWindowsForBlockCheckOS(context.Background()); err == nil || !strings.Contains(err.Error(), "DISPLAY") {
+		t.Fatalf("lookupLinuxWindowsForBlockCheckOS with empty DISPLAY must return error, got %v", err)
+	}
+
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "kp", Label: "KeePassXC", MatchKind: permission.CuaMatchKindWMClass, Pattern: "org.keepassxc.KeePassXC", Source: permission.CuaBlockedSourcePicker},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	mgr := &Manager{goos: "linux", cuaBlockedApps: store}
+	op := &operation{manager: mgr}
+
+	if !mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("empty DISPLAY with active blocklist rules must fail closed in isForegroundWindowBlocked")
+	}
+	if err := op.checkLinuxWholeScreenBlockedOS(context.Background()); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("empty DISPLAY with active blocklist rules must fail closed with %s, got %v", permission.CodeCuaAppBlockedByUser, err)
+	}
+
+	// Empty store with no rules must NOT fail closed on empty DISPLAY.
+	emptyMgr := &Manager{goos: "linux", cuaBlockedApps: permission.NewCuaBlockedAppsStore("")}
+	emptyOp := &operation{manager: emptyMgr}
+	if emptyMgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("empty store with no rules must not fail closed")
+	}
+	if err := emptyOp.checkLinuxWholeScreenBlockedOS(context.Background()); err != nil {
+		t.Fatalf("empty store with no rules must not fail closed, got %v", err)
 	}
 }
 

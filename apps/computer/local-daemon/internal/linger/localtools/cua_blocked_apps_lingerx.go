@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -164,10 +165,10 @@ func (op *operation) checkBlockedComputerCall(ctx context.Context, tool string, 
 	// Fast-path when no user blocklist rules are configured: skip cross-OS
 	// foreground/path probes so unblocked calls (and human-takeover hooks)
 	// never trigger extra OS lookups, while preserving the lightweight macOS
-	// 4-app system-protected bundle guard on explicit arguments.
+	// 4-app system-protected guard on explicit arguments and IDs.
 	if store == nil || !store.HasRulesOrFailClosed() {
 		if op.effectiveGOOS() == "darwin" {
-			return op.checkProtectedMacArgsFast(args)
+			return op.checkProtectedMacArgsFast(ctx, tool, args)
 		}
 		return nil
 	}
@@ -189,7 +190,52 @@ func (op *operation) checkBlockedComputerCall(ctx context.Context, tool string, 
 	return op.blockedTargetError(target)
 }
 
-func (op *operation) checkProtectedMacArgsFast(args json.RawMessage) error {
+// protectedMacAppNameAliases maps normalized macOS protected system app names
+// and display titles to their canonical protected bundle ID so zero-rule fast
+// checks block name/app/title/script references without spawning OS lookups.
+var protectedMacAppNameAliases = map[string]struct {
+	bundleID string
+	label    string
+}{
+	"system settings":          {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"systemsettings":           {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"system preferences":       {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"systempreferences":        {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"passwords":                {bundleID: "com.apple.systempreferences", label: "Passwords"},
+	"apple passwords":          {bundleID: "com.apple.systempreferences", label: "Passwords"},
+	"com.apple.passwords":      {bundleID: "com.apple.systempreferences", label: "Passwords"},
+	"keychain access":          {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"keychainaccess":           {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"security agent":           {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
+	"securityagent":            {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
+	"notification center":      {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"user notification center": {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"usernotificationcenter":   {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+}
+
+func matchProtectedMacAppRef(raw string) (bundleID, label string, matched bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if permission.IsProtectedMacApp(trimmed) {
+		return trimmed, trimmed, true
+	}
+	norm := strings.ToLower(trimmed)
+	if strings.ContainsAny(norm, `/\`) {
+		norm = strings.ToLower(windowsPathBase(trimmed))
+	}
+	norm = strings.TrimSuffix(norm, ".app")
+	norm = strings.TrimSpace(norm)
+	if hit, ok := protectedMacAppNameAliases[norm]; ok {
+		return hit.bundleID, hit.label, true
+	}
+	return "", "", false
+}
+
+var protectedMacScriptAppLiteral = regexp.MustCompile(`(?i)(?:getApp|Application)\s*\(\s*["']([^"']+)["']\s*\)|application\s+["']([^"']+)["']`)
+
+func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string, args json.RawMessage) error {
 	if len(args) == 0 {
 		return nil
 	}
@@ -202,9 +248,47 @@ func (op *operation) checkProtectedMacArgsFast(args json.RawMessage) error {
 		if m == nil {
 			return nil
 		}
-		for _, key := range []string{"bundle_id", "bundleId"} {
-			if b, ok := m[key].(string); ok && permission.IsProtectedMacApp(b) {
-				return op.blockedTargetError(&permission.Desktop{BundleID: strings.TrimSpace(b), App: strings.TrimSpace(b)})
+		for _, key := range []string{"bundle_id", "bundleId", "name", "app", "app_name", "application", "title", "path", "launch_path"} {
+			if raw, ok := m[key].(string); ok {
+				if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
+					return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
+				}
+			}
+		}
+		// Only perform cached PID / window ownership checks when the call
+		// explicitly carries a pid, window_id, or element_token — never probe
+		// frontmost windows or app paths on generic name-only / no-target calls.
+		var pid int
+		if pids := positiveIntFields(m, "pid"); len(pids) > 0 {
+			pid = pids[0]
+		}
+		var wid int
+		if wids := positiveIntFields(m, "window_id", "windowId"); len(wids) > 0 {
+			wid = wids[0]
+		}
+		if token, _ := m["element_token"].(string); strings.TrimSpace(token) != "" {
+			if key, ok := op.reads.window(token); ok {
+				if pid == 0 && key.pid > 0 {
+					pid = int(key.pid)
+				}
+				if wid == 0 && key.window > 0 {
+					wid = int(key.window)
+				}
+			}
+		}
+		if pid == 0 && wid > 0 {
+			if ownerPID, found, err := windowOwnerPID(ctx, wid); err == nil && found && ownerPID > 0 {
+				pid = ownerPID
+			}
+		}
+		if pid > 0 {
+			if bundleID, appName, ok := pidAppIdentity(ctx, pid); ok {
+				if permission.IsProtectedMacApp(bundleID) {
+					return op.blockedTargetError(&permission.Desktop{BundleID: strings.TrimSpace(bundleID), App: firstNonEmptyCuaToken(appName, bundleID)})
+				}
+				if pBundle, pLabel, matched := matchProtectedMacAppRef(appName); matched {
+					return op.blockedTargetError(&permission.Desktop{BundleID: pBundle, App: pLabel})
+				}
 			}
 		}
 		return nil
@@ -217,11 +301,25 @@ func (op *operation) checkProtectedMacArgsFast(args json.RawMessage) error {
 			return err
 		}
 	}
+	if readStep, ok := payload["read"].(map[string]any); ok {
+		if err := checkMap(readStep); err != nil {
+			return err
+		}
+	}
 	if actions, ok := payload["actions"].([]any); ok {
 		for _, item := range actions {
 			step, _ := item.(map[string]any)
 			if err := checkMap(step); err != nil {
 				return err
+			}
+		}
+	}
+	if tool == "run_script" {
+		scriptBody := loadScriptBodyForBlockCheck(payload)
+		for _, match := range protectedMacScriptAppLiteral.FindAllStringSubmatch(scriptBody, -1) {
+			ref := firstNonEmptyCuaToken(match[1], match[2])
+			if bundleID, label, matched := matchProtectedMacAppRef(ref); matched {
+				return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
 			}
 		}
 	}
@@ -390,14 +488,30 @@ func (op *operation) resolveWindowsStepTarget(ctx context.Context, step map[stri
 			d.AUMID = bundle
 		}
 	}
-	if rawPath := firstStringField(step, "path", "launch_path"); rawPath != "" {
+	for _, key := range []string{"path", "launch_path"} {
+		rawPath := firstStringField(step, key)
+		if rawPath == "" {
+			continue
+		}
 		base := windowsPathBase(rawPath)
+		cand := &permission.Desktop{SkipPerAppGate: true}
+		if base != "" {
+			cand.ExeBase = base
+			cand.ProcessName = base
+			cand.App = base
+		}
+		if strings.Contains(rawPath, "!") {
+			cand.AUMID = rawPath
+		}
+		// Immediately surface any blocked path/launch_path so pairing an
+		// allowed path with a blocked launch_path (or vice versa) never bypasses.
+		if op.isBlockedDesktopTarget(cand) {
+			return cand
+		}
 		if base != "" {
 			if d.ExeBase == "" {
 				d.ExeBase = base
 			} else if !strings.EqualFold(d.ExeBase, base) && d.HostedExeBase == "" {
-				// Preserve both an explicit name/exe and an explicit path so
-				// neither field can mask a blocked executable path.
 				d.HostedExeBase = base
 			}
 			if d.ProcessName == "" {

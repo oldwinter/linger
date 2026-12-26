@@ -204,7 +204,7 @@ func lookupLinuxWindowsForBlockCheckOS(ctx context.Context) ([]linuxWindowInfo, 
 		return nil, nil
 	}
 	if strings.TrimSpace(runningAppsGetenv("DISPLAY")) == "" {
-		return nil, nil
+		return nil, errors.New("desktop display is unavailable (DISPLAY is not set)")
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, runningAppsQueryTimeout)
 	defer cancel()
@@ -217,7 +217,10 @@ func lookupLinuxWindowsForBlockCheckOS(ctx context.Context) ([]linuxWindowInfo, 
 		// Window title columns (9+) are intentionally discarded.
 		out, runErr := runRunningAppsCmd(queryCtx, 256*1024, wmctrlPath, "-lpGx")
 		if runErr == nil {
-			return parseWmctrlVisibleWindows(out, activeWID), nil
+			activeDesktop, hasActiveDesktop := queryLinuxActiveDesktopWmctrl(queryCtx, wmctrlPath)
+			windows := parseWmctrlVisibleWindows(out, activeWID, activeDesktop, hasActiveDesktop)
+			markHiddenLinuxWindowsViaXprop(queryCtx, windows)
+			return windows, nil
 		}
 	}
 
@@ -295,7 +298,47 @@ func queryLinuxActiveWindowIDOS(ctx context.Context) int64 {
 	return 0
 }
 
-func parseWmctrlVisibleWindows(out []byte, activeWID int64) []linuxWindowInfo {
+func queryLinuxActiveDesktopWmctrl(ctx context.Context, wmctrlPath string) (int, bool) {
+	out, err := runRunningAppsCmd(ctx, 32*1024, wmctrlPath, "-d")
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[1] != "*" {
+			continue
+		}
+		desk, parseErr := strconv.Atoi(fields[0])
+		if parseErr == nil {
+			return desk, true
+		}
+	}
+	return 0, false
+}
+
+func markHiddenLinuxWindowsViaXprop(ctx context.Context, windows []linuxWindowInfo) {
+	if len(windows) == 0 {
+		return
+	}
+	xpropPath, err := lookPathRunningApps("xprop")
+	if err != nil {
+		return
+	}
+	for i := range windows {
+		if !windows[i].IsOnScreen || windows[i].Active || windows[i].WindowID <= 0 {
+			continue
+		}
+		out, runErr := runRunningAppsCmd(ctx, 16*1024, xpropPath, "-id", fmt.Sprintf("0x%x", windows[i].WindowID), "_NET_WM_STATE")
+		if runErr != nil {
+			continue
+		}
+		if strings.Contains(string(out), "_NET_WM_STATE_HIDDEN") {
+			windows[i].IsOnScreen = false
+		}
+	}
+}
+
+func parseWmctrlVisibleWindows(out []byte, activeWID int64, activeDesktop int, hasActiveDesktop bool) []linuxWindowInfo {
 	var windows []linuxWindowInfo
 	idx := 0
 	for line := range strings.SplitSeq(string(out), "\n") {
@@ -307,6 +350,7 @@ func parseWmctrlVisibleWindows(out []byte, activeWID int64) []linuxWindowInfo {
 		if err != nil || wid <= 0 {
 			continue
 		}
+		desktop, deskErr := strconv.Atoi(fields[1])
 		pid, _ := strconv.Atoi(fields[2])
 		x, xErr := strconv.Atoi(fields[3])
 		y, yErr := strconv.Atoi(fields[4])
@@ -324,6 +368,11 @@ func parseWmctrlVisibleWindows(out []byte, activeWID int64) []linuxWindowInfo {
 		if xErr == nil && yErr == nil && wErr == nil && hErr == nil && w > 0 && h > 0 {
 			bounds = &linuxWindowBounds{X: x, Y: y, Width: w, Height: h}
 		}
+		isActive := activeWID > 0 && wid == activeWID
+		onCurrentDesktop := true
+		if hasActiveDesktop && deskErr == nil && desktop != -1 && desktop != activeDesktop {
+			onCurrentDesktop = false
+		}
 		idx++
 		windows = append(windows, linuxWindowInfo{
 			WindowID:   wid,
@@ -331,8 +380,8 @@ func parseWmctrlVisibleWindows(out []byte, activeWID int64) []linuxWindowInfo {
 			AppName:    appName,
 			Class:      appName,
 			WMClass:    rawClass,
-			IsOnScreen: true,
-			Active:     activeWID > 0 && wid == activeWID,
+			IsOnScreen: onCurrentDesktop || isActive,
+			Active:     isActive,
 			ZIndex:     idx,
 			Bounds:     bounds,
 		})
