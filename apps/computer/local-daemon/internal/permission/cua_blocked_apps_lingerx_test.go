@@ -344,3 +344,42 @@ func TestReviewerBlockedAppOverridesAllowGrantsAndNeverPrompts(t *testing.T) {
 		t.Fatalf("fail-closed store must NEVER prompt TeamHub/user, got %d requests", len(requester.requests))
 	}
 }
+
+func TestCuaBlockedAppsStoreMatchesLinuxDottedWMClassAndATSPI(t *testing.T) {
+	store := NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]CuaBlockedAppEntry{
+		{ID: "picker-ff", Label: "Firefox", MatchKind: CuaMatchKindWMClass, Pattern: "Navigator.firefox", Source: CuaBlockedSourcePicker},
+		{ID: "picker-kp", Label: "KeePassXC", MatchKind: CuaMatchKindWMClass, Pattern: "org.keepassxc.KeePassXC", Source: CuaBlockedSourcePicker},
+		{ID: "custom-bitwarden", Label: "Bitwarden", MatchKind: CuaMatchKindProcessName, Pattern: "Bitwarden", Source: CuaBlockedSourceCustom},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		id   CuaAppIdentity
+		want bool
+	}{
+		{name: "exact wmctrl firefox", id: CuaAppIdentity{WMClass: "Navigator.firefox"}, want: true},
+		{name: "case-insensitive firefox wm_class", id: CuaAppIdentity{WMClass: "navigator.Firefox"}, want: true},
+		{name: "short AT-SPI Firefox matches Navigator.firefox", id: CuaAppIdentity{AppName: "Firefox", ProcessName: "Firefox"}, want: true},
+		{name: "exact reverse-DNS KeePassXC", id: CuaAppIdentity{WMClass: "org.keepassxc.KeePassXC"}, want: true},
+		{name: "short AT-SPI KeePassXC matches org.keepassxc.KeePassXC", id: CuaAppIdentity{AppName: "KeePassXC", ProcessName: "KeePassXC"}, want: true},
+		{name: "2-segment X11 WM_CLASS matches reverse-DNS picker rule", id: CuaAppIdentity{WMClass: "keepassxc.KeePassXC", AppName: "KeePassXC"}, want: true},
+		{name: "manual process_name matches dotted Linux WM_CLASS", id: CuaAppIdentity{WMClass: "bitwarden.Bitwarden"}, want: true},
+		{name: "negative: org.keepassxc.KeePassXC must NOT match org.gnome.Terminal", id: CuaAppIdentity{WMClass: "org.gnome.Terminal", AppName: "Terminal", ProcessName: "gnome-terminal"}, want: false},
+		{name: "negative: generic prefix org must NOT match", id: CuaAppIdentity{AppName: "org", ProcessName: "org"}, want: false},
+		{name: "negative: generic instance Navigator must NOT match", id: CuaAppIdentity{AppName: "Navigator", ProcessName: "Navigator"}, want: false},
+		{name: "negative: Navigator.chromium must NOT match Navigator.firefox", id: CuaAppIdentity{WMClass: "Navigator.chromium", AppName: "Chromium"}, want: false},
+		{name: "negative: distinct reverse-DNS vendor prefix must NOT match", id: CuaAppIdentity{WMClass: "com.other.KeePassXC", AppName: "OtherVault"}, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, _, _ := store.MatchIdentity(tc.id)
+			if got != tc.want {
+				t.Fatalf("MatchIdentity(%+v) = %v, want %v", tc.id, got, tc.want)
+			}
+		})
+	}
+}

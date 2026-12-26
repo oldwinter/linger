@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
@@ -181,8 +182,9 @@ type cuaPipController struct {
 	cancelWatch              context.CancelFunc
 
 	// Test seams.
-	captureFrameFn func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error)
-	nowFn          func() time.Time
+	captureFrameFn      func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error)
+	nowFn               func() time.Time
+	onNativeBlockedStop func(taskIDs []string, windowIDs []uint32, stopAll bool)
 }
 
 func newCuaPipController(manager *Manager) *cuaPipController {
@@ -399,17 +401,110 @@ func (c *cuaPipController) SetDaemonAirgapPaused(paused bool) {
 	}
 }
 
-// HandleBlockedAppsChanged immediately advances capture generations and wipes
-// cached CUA PiP frames whenever the user updates blocked-app rules.
+// HandleBlockedAppsChanged immediately advances capture generations, wipes
+// cached CUA PiP frames, and stops live macOS 14+ native FloatingPIP
+// ScreenCaptureKit streams whenever the user updates blocked-app rules.
 func (c *cuaPipController) HandleBlockedAppsChanged() {
 	if c == nil {
 		return
 	}
+	store := (*permission.CuaBlockedAppsStore)(nil)
+	if c.manager != nil {
+		store = c.manager.CuaBlockedAppsStore()
+	}
+	failClosed := store != nil && store.IsFailClosed()
+	matchBlocked := func(pid int, bundleID, appName string, windowID uint32) bool {
+		if failClosed {
+			return true
+		}
+		if c.manager == nil {
+			return false
+		}
+		return c.manager.isWindowIdentityBlocked(context.Background(), pid, bundleID, appName, windowID)
+	}
+
 	c.mu.Lock()
 	c.advancePrivacyGenerationLocked()
+	nativeSupported := c.nativePipSupportedLocked()
 	hasSessions := len(c.sessions) > 0
+	hadNativeBounds := c.nativeBounds.Visible
+	onNativeStop := c.onNativeBlockedStop
+
+	var blockedTasks []string
+	var blockedWindows []uint32
+	stoppedNativeSessions := false
+	for sessionID, rec := range c.sessions {
+		if !matchBlocked(rec.pid, rec.bundleID, rec.appName, rec.windowID) {
+			continue
+		}
+		if rec.taskID != "" {
+			blockedTasks = append(blockedTasks, rec.taskID)
+		}
+		if rec.windowID != 0 {
+			blockedWindows = append(blockedWindows, rec.windowID)
+		}
+		if nativeSupported {
+			delete(c.sessions, sessionID)
+			stoppedNativeSessions = true
+		}
+	}
+	if nativeSupported && len(c.sessions) == 0 && c.nativeBounds.Visible {
+		c.nativeBounds = NativeCuaPipBounds{}
+	}
 	c.mu.Unlock()
-	if hasSessions && c.manager != nil && c.manager.openKitchen != nil {
+
+	stoppedWindowShare := false
+	if c.manager != nil {
+		var perOpWatchers []*windowShareWatcher
+		c.manager.computerUseMu.Lock()
+		for op, windows := range c.manager.computerUseWindows {
+			opMatched := false
+			for wid, entry := range windows {
+				if matchBlocked(entry.pid, entry.bundleID, entry.appName, entry.windowID) {
+					delete(windows, wid)
+					opMatched = true
+				}
+			}
+			if len(windows) == 0 {
+				delete(c.manager.computerUseWindows, op)
+			}
+			if opMatched && op != nil {
+				op.cuaMu.Lock()
+				if op.cua != nil && op.cua.windowShare != nil && !op.cua.windowShareShared {
+					perOpWatchers = append(perOpWatchers, op.cua.windowShare)
+				}
+				op.cuaMu.Unlock()
+			}
+		}
+		c.manager.computerUseMu.Unlock()
+
+		if shared := c.manager.sharedWindowShareIfStarted(); shared != nil {
+			if failClosed {
+				shared.stopAll()
+				stoppedWindowShare = true
+			} else {
+				if shared.stopMatchingIdentity(matchBlocked) {
+					stoppedWindowShare = true
+				}
+				for _, tid := range blockedTasks {
+					shared.stopTask(tid)
+					stoppedWindowShare = true
+				}
+			}
+		}
+		for _, watcher := range perOpWatchers {
+			if failClosed {
+				watcher.stopAll()
+				stoppedWindowShare = true
+			} else if watcher.stopMatchingIdentity(matchBlocked) {
+				stoppedWindowShare = true
+			}
+		}
+	}
+	if onNativeStop != nil && (failClosed || len(blockedTasks) > 0 || len(blockedWindows) > 0) {
+		onNativeStop(blockedTasks, blockedWindows, failClosed)
+	}
+	if (hasSessions || stoppedNativeSessions || stoppedWindowShare || hadNativeBounds) && c.manager != nil && c.manager.openKitchen != nil {
 		c.manager.openKitchen.NotifyCuaPipChanged()
 	}
 }
@@ -522,6 +617,16 @@ func (c *cuaPipController) RecordWindow(op *operation, pid int, bundleID, appNam
 	}
 	if c.isTargetBlocked(pid, bundleID, appName, windowID) {
 		c.ClearOperation(op)
+		if c.manager != nil {
+			if shared := c.manager.sharedWindowShareIfStarted(); shared != nil {
+				if taskID := strings.TrimSpace(op.label); taskID != "" {
+					shared.stopTask(taskID)
+				}
+				shared.stopMatchingIdentity(func(wPID int, wBundle, wApp string, wID uint32) bool {
+					return wID == windowID || c.manager.isWindowIdentityBlocked(context.Background(), wPID, wBundle, wApp, wID)
+				})
+			}
+		}
 		return
 	}
 	sessionID := cuaPipSessionIDForOp(op)

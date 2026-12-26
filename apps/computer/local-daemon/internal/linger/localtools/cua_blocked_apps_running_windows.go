@@ -4,6 +4,7 @@ package localtools
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -68,11 +69,19 @@ var runningAppsEnumCallback = sync.OnceValue(func() uintptr {
 
 func listRunningCuaAppsOS(_ context.Context) ([]permission.RunningCuaApp, error) {
 	runningAppsEnumState.Lock()
+	defer runningAppsEnumState.Unlock()
 	runningAppsEnumState.apps = nil
-	procEnumWindows.Call(runningAppsEnumCallback(), 0)
+	ok, _, callErr := procEnumWindows.Call(runningAppsEnumCallback(), 0)
+	if ok == 0 {
+		runningAppsEnumState.apps = nil
+		return nil, fmt.Errorf("failed to enumerate running Windows applications: %w", callErr)
+	}
 	out := make([]permission.RunningCuaApp, len(runningAppsEnumState.apps))
 	copy(out, runningAppsEnumState.apps)
 	runningAppsEnumState.apps = nil
-	runningAppsEnumState.Unlock()
 	return out, nil
+}
+
+func lookupLinuxWindowsForBlockCheckOS(_ context.Context) ([]linuxWindowInfo, error) {
+	return nil, nil
 }

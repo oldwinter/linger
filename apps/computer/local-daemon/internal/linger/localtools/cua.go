@@ -805,11 +805,6 @@ func (c *cuaSession) checkHumanTakeoverBeforeWrite(
 }
 
 func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
-	if c.op != nil {
-		if blockErr := c.op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
-			return nil, blockErr
-		}
-	}
 	ht := c.humanTakeover()
 	var htOpID string
 	var htLeaseToken uint64
@@ -878,6 +873,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			if resumed || rev != prevRev {
 				c.invalidateSnapshotsAfterPause()
 			}
+		}
+	}
+	if c.op != nil {
+		if blockErr := c.op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
+			return nil, blockErr
 		}
 	}
 	ctx, release, err := c.op.manager.holdLane(ctx, desktopLane)
@@ -1453,6 +1453,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		result, activatedForeground, extraFocusMs, err = c.sendInputDetailed(callCtx, name, arguments, appKeys, agentChrome)
 		if endSelfInject != nil {
 			endSelfInject()
+		}
+		if err == nil && c.op != nil && c.targetOS() == "windows" && (name == "get_desktop_state" || name == "screenshot" || resultContainsImage(result)) {
+			if blockErr := c.op.recheckWindowsPostCaptureBlocked(ctx, name, arguments); blockErr != nil {
+				return nil, blockErr
+			}
 		}
 	}
 	focusMs += extraFocusMs
@@ -3854,6 +3859,9 @@ func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string
 	}
 	bundleID, appName, _ := pidAppIdentity(ctx, pid)
 	if c.op != nil && c.op.manager != nil {
+		if c.op.manager.isWindowIdentityBlocked(ctx, pid, bundleID, appName, windowID) {
+			return
+		}
 		c.op.manager.recordComputerUseWindow(c.op, pid, bundleID, appName, windowID)
 	}
 	if c.windowShare != nil {

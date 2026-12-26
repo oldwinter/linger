@@ -161,8 +161,71 @@ func (op *operation) checkBlockedComputerCall(ctx context.Context, tool string, 
 			errNotSent,
 		)
 	}
+	// Fast-path when no user blocklist rules are configured: skip cross-OS
+	// foreground/path probes so unblocked calls (and human-takeover hooks)
+	// never trigger extra OS lookups, while preserving the lightweight macOS
+	// 4-app system-protected bundle guard on explicit arguments.
+	if store == nil || !store.HasRulesOrFailClosed() {
+		if op.effectiveGOOS() == "darwin" {
+			return op.checkProtectedMacArgsFast(args)
+		}
+		return nil
+	}
+	switch op.effectiveGOOS() {
+	case "windows":
+		if tool == "get_desktop_state" || tool == "screenshot" {
+			if blockErr := op.checkWindowsWholeScreenCaptureBlocked(ctx); blockErr != nil {
+				return blockErr
+			}
+		}
+	case "linux":
+		if tool == "get_desktop_state" || tool == "screenshot" {
+			if blockErr := op.checkLinuxWholeScreenBlockedOS(ctx); blockErr != nil {
+				return blockErr
+			}
+		}
+	}
 	target := op.resolveCrossOSAppTarget(ctx, tool, args)
 	return op.blockedTargetError(target)
+}
+
+func (op *operation) checkProtectedMacArgsFast(args json.RawMessage) error {
+	if len(args) == 0 {
+		return nil
+	}
+	var payload map[string]any
+	_ = json.Unmarshal(args, &payload)
+	if payload == nil {
+		return nil
+	}
+	checkMap := func(m map[string]any) error {
+		if m == nil {
+			return nil
+		}
+		for _, key := range []string{"bundle_id", "bundleId"} {
+			if b, ok := m[key].(string); ok && permission.IsProtectedMacApp(b) {
+				return op.blockedTargetError(&permission.Desktop{BundleID: strings.TrimSpace(b), App: strings.TrimSpace(b)})
+			}
+		}
+		return nil
+	}
+	if err := checkMap(payload); err != nil {
+		return err
+	}
+	if nested, ok := payload["args"].(map[string]any); ok {
+		if err := checkMap(nested); err != nil {
+			return err
+		}
+	}
+	if actions, ok := payload["actions"].([]any); ok {
+		for _, item := range actions {
+			step, _ := item.(map[string]any)
+			if err := checkMap(step); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // resolveCrossOSAppTarget identifies the target application across macOS,
@@ -176,8 +239,16 @@ func (op *operation) resolveCrossOSAppTarget(ctx context.Context, tool string, a
 	case "darwin":
 		return op.resolveDarwinAppTargetForBlock(ctx, tool, args)
 	case "windows":
+		store := op.blockedAppsStore()
+		if store == nil || !store.HasRulesOrFailClosed() {
+			return &permission.Desktop{SkipPerAppGate: true}
+		}
 		return op.resolveWindowsAppTarget(ctx, tool, args)
 	case "linux":
+		store := op.blockedAppsStore()
+		if store == nil || !store.HasRulesOrFailClosed() {
+			return &permission.Desktop{SkipPerAppGate: true}
+		}
 		return op.resolveLinuxAppTarget(ctx, tool, args)
 	default:
 		return &permission.Desktop{SkipPerAppGate: true}
@@ -319,10 +390,158 @@ func (op *operation) resolveWindowsStepTarget(ctx context.Context, step map[stri
 			d.AUMID = bundle
 		}
 	}
+	if rawPath := firstStringField(step, "path", "launch_path"); rawPath != "" {
+		base := windowsPathBase(rawPath)
+		if base != "" {
+			if d.ExeBase == "" {
+				d.ExeBase = base
+			} else if !strings.EqualFold(d.ExeBase, base) && d.HostedExeBase == "" {
+				// Preserve both an explicit name/exe and an explicit path so
+				// neither field can mask a blocked executable path.
+				d.HostedExeBase = base
+			}
+			if d.ProcessName == "" {
+				d.ProcessName = base
+			}
+			if d.App == "" {
+				d.App = base
+			}
+		}
+		if strings.Contains(rawPath, "!") {
+			if d.AUMID == "" {
+				d.AUMID = rawPath
+			} else if !strings.EqualFold(d.AUMID, rawPath) && d.HostedAUMID == "" {
+				d.HostedAUMID = rawPath
+			}
+		}
+	}
 	if d.App == "" && d.ProcessName == "" && d.ExeBase == "" && d.AUMID == "" && d.HostedExeBase == "" && d.HostedAUMID == "" && d.BundleID == "" {
 		return op.resolveWindowsForegroundTarget(ctx)
 	}
 	return d
+}
+
+func windowsPathBase(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, `\`, "/")
+	normalized = strings.TrimRight(normalized, "/")
+	if normalized == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
+		return strings.TrimSpace(normalized[idx+1:])
+	}
+	return normalized
+}
+
+func windowsWindowIdentityToCuaApp(w windowsWindowIdentity) permission.CuaAppIdentity {
+	proc := firstNonEmptyCuaToken(w.HostedExeBase, w.ExeBase)
+	return permission.CuaAppIdentity{
+		AppName:       proc,
+		ProcessName:   proc,
+		ExeBase:       strings.TrimSpace(w.ExeBase),
+		AUMID:         strings.TrimSpace(w.AUMID),
+		HostedExeBase: strings.TrimSpace(w.HostedExeBase),
+		HostedAUMID:   strings.TrimSpace(w.HostedAUMID),
+	}
+}
+
+// checkWindowsWholeScreenCaptureBlocked refuses whole-screen Windows captures
+// whenever the store is fail-closed, the foreground window is blocked, ANY
+// visible non-minimized window matches a blocked app, or enumeration fails.
+func (op *operation) checkWindowsWholeScreenCaptureBlocked(ctx context.Context) error {
+	if op == nil {
+		return nil
+	}
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	if fg := op.resolveWindowsForegroundTarget(ctx); fg != nil {
+		if err := op.blockedTargetError(fg); err != nil {
+			return err
+		}
+	}
+	windows, err := windowsEnumerateVisibleWindows()
+	if err != nil {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	for _, w := range windows {
+		if w.Minimized || (!w.Visible && !w.Exists) {
+			continue
+		}
+		if blocked, label, failClosed, _ := store.MatchIdentity(windowsWindowIdentityToCuaApp(w)); blocked {
+			return codedErrorf(
+				permission.CodeCuaAppBlockedByUser,
+				"%s: %w",
+				permission.FormatCuaAppBlockedMessage(label, failClosed),
+				errNotSent,
+			)
+		}
+	}
+	return nil
+}
+
+// recheckWindowsPostCaptureBlocked closes the Windows TOCTOU capture gap by
+// re-verifying blocked-app state after a driver screenshot returns and before
+// bytes are handed back to the caller.
+func (op *operation) recheckWindowsPostCaptureBlocked(ctx context.Context, tool string, arguments map[string]any) error {
+	if op == nil {
+		return nil
+	}
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	if tool == "get_desktop_state" || tool == "screenshot" || arguments == nil || arguments["window_id"] == nil {
+		return op.checkWindowsWholeScreenCaptureBlocked(ctx)
+	}
+	return op.blockedTargetError(op.resolveWindowsStepTarget(ctx, arguments))
+}
+
+func resultContainsImage(result json.RawMessage) bool {
+	if len(result) == 0 || !bytes.Contains(result, []byte(`"image"`)) {
+		return false
+	}
+	var envelope struct {
+		Content []struct {
+			Type string `json:"type"`
+			Data string `json:"data"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(result, &envelope) != nil {
+		return false
+	}
+	for _, item := range envelope.Content {
+		if item.Type == "image" && strings.TrimSpace(item.Data) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (op *operation) resolveWindowsRunActionsTarget(ctx context.Context, payload map[string]any) *permission.Desktop {
@@ -412,14 +631,217 @@ func loadScriptBodyForBlockCheck(payload map[string]any) string {
 	return ""
 }
 
+func (op *operation) queryLinuxVisibleWindowsForBlockCheck(ctx context.Context) ([]linuxWindowInfo, error) {
+	if lookupLinuxWindowsForBlockCheck != nil {
+		return lookupLinuxWindowsForBlockCheck(ctx, op), nil
+	}
+	return lookupLinuxWindowsForBlockCheckOS(ctx)
+}
+
+func (op *operation) checkLinuxWholeScreenBlockedWindows(windows []linuxWindowInfo) error {
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	for _, w := range windows {
+		if !w.IsOnScreen && !w.Active {
+			continue
+		}
+		if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
+			return blockErr
+		}
+	}
+	return nil
+}
+
+func (op *operation) checkLinuxWholeScreenBlockedOS(ctx context.Context) error {
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	windows, err := op.queryLinuxVisibleWindowsForBlockCheck(ctx)
+	if err != nil {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	return op.checkLinuxWholeScreenBlockedWindows(windows)
+}
+
+func (op *operation) checkLinuxWholeScreenBlocked(lease *localLinuxLease) error {
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	if lease == nil {
+		return op.checkLinuxWholeScreenBlockedOS(context.Background())
+	}
+	windows, err := queryLinuxWindows(lease)
+	if err != nil {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			err,
+		)
+	}
+	return op.checkLinuxWholeScreenBlockedWindows(windows)
+}
+
+func pointInLinuxBounds(b *linuxWindowBounds, x, y int) bool {
+	if b == nil || b.Width <= 0 || b.Height <= 0 {
+		return false
+	}
+	return x >= b.X && x < b.X+b.Width && y >= b.Y && y < b.Y+b.Height
+}
+
+func linuxWindowHigherInStack(a, b linuxWindowInfo) bool {
+	if a.Active != b.Active {
+		return a.Active
+	}
+	if a.ZIndex != b.ZIndex {
+		return a.ZIndex > b.ZIndex
+	}
+	return a.WindowID > b.WindowID
+}
+
+func (op *operation) checkLinuxCoordinatePointBlocked(windows []linuxWindowInfo, x, y int) error {
+	var top *linuxWindowInfo
+	anyBounds := false
+	for i := range windows {
+		w := windows[i]
+		if !w.IsOnScreen && !w.Active {
+			continue
+		}
+		if w.Bounds != nil && w.Bounds.Width > 0 && w.Bounds.Height > 0 {
+			anyBounds = true
+			if pointInLinuxBounds(w.Bounds, x, y) {
+				if top == nil || linuxWindowHigherInStack(w, *top) {
+					cp := w
+					top = &cp
+				}
+			}
+			continue
+		}
+		// If a visible blocked window has unknown geometry, fail closed rather
+		// than risking sending pointer coordinates into it.
+		if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
+			return blockErr
+		}
+	}
+	if top != nil {
+		return op.blockedTargetError(linuxDesktopFromWindow(*top))
+	}
+	if !anyBounds {
+		return op.checkLinuxWholeScreenBlockedWindows(windows)
+	}
+	return nil
+}
+
+func (op *operation) checkLinuxCoordinateActionBlocked(lease *localLinuxLease, action desktopAction) error {
+	if !action.hasCoords {
+		return nil
+	}
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	if lease == nil {
+		return nil
+	}
+	windows, err := queryLinuxWindows(lease)
+	if err != nil {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			err,
+		)
+	}
+	if err := op.checkLinuxCoordinatePointBlocked(windows, action.x, action.y); err != nil {
+		return err
+	}
+	if action.hasToCoords {
+		if err := op.checkLinuxCoordinatePointBlocked(windows, action.toX, action.toY); err != nil {
+			return err
+		}
+		midX := (action.x + action.toX) / 2
+		midY := (action.y + action.toY) / 2
+		if err := op.checkLinuxCoordinatePointBlocked(windows, midX, midY); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matchLinuxWindowsByTitle(windows []linuxWindowInfo, rawTitle string) []linuxWindowInfo {
+	want := strings.TrimSpace(rawTitle)
+	if want == "" {
+		return nil
+	}
+	wantLower := strings.ToLower(want)
+	var exact, foldExact, substr []linuxWindowInfo
+	for _, w := range windows {
+		t := strings.TrimSpace(w.Title)
+		switch {
+		case t == want:
+			exact = append(exact, w)
+		case strings.EqualFold(t, want):
+			foldExact = append(foldExact, w)
+		case strings.Contains(strings.ToLower(t), wantLower):
+			substr = append(substr, w)
+		}
+	}
+	switch {
+	case len(exact) > 0:
+		return exact
+	case len(foldExact) > 0:
+		return foldExact
+	default:
+		return substr
+	}
+}
+
 func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, args json.RawMessage) *permission.Desktop {
 	var payload map[string]any
 	_ = json.Unmarshal(args, &payload)
 
-	var windows []linuxWindowInfo
-	if lookupLinuxWindowsForBlockCheck != nil {
-		windows = lookupLinuxWindowsForBlockCheck(ctx, op)
-	}
+	windows, _ := op.queryLinuxVisibleWindowsForBlockCheck(ctx)
 
 	switch tool {
 	case "run_actions":
@@ -428,7 +850,7 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 				var first *permission.Desktop
 				for _, item := range actions {
 					step, _ := item.(map[string]any)
-					t := resolveLinuxStepTarget(step, windows)
+					t := op.resolveLinuxStepTarget(step, windows)
 					if first == nil && t != nil {
 						first = t
 					}
@@ -445,7 +867,7 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 	case "run_script":
 		var first *permission.Desktop
 		if scriptArgs, ok := payload["args"].(map[string]any); ok && len(scriptArgs) > 0 {
-			t := resolveLinuxStepTarget(scriptArgs, windows)
+			t := op.resolveLinuxStepTarget(scriptArgs, windows)
 			if op.isBlockedDesktopTarget(t) {
 				return t
 			}
@@ -477,9 +899,18 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 		}
 		return resolveLinuxActiveDesktop(windows)
 	case "get_desktop_state", "screenshot":
+		for _, w := range windows {
+			if !w.IsOnScreen && !w.Active {
+				continue
+			}
+			d := linuxDesktopFromWindow(w)
+			if op.isBlockedDesktopTarget(d) {
+				return d
+			}
+		}
 		return resolveLinuxActiveDesktop(windows)
 	default:
-		return resolveLinuxStepTarget(payload, windows)
+		return op.resolveLinuxStepTarget(payload, windows)
 	}
 }
 
@@ -503,7 +934,7 @@ func linuxDesktopFromWindow(w linuxWindowInfo) *permission.Desktop {
 	}
 }
 
-func resolveLinuxStepTarget(step map[string]any, windows []linuxWindowInfo) *permission.Desktop {
+func (op *operation) resolveLinuxStepTarget(step map[string]any, windows []linuxWindowInfo) *permission.Desktop {
 	if step == nil {
 		return resolveLinuxActiveDesktop(windows)
 	}
@@ -525,7 +956,10 @@ func resolveLinuxStepTarget(step map[string]any, windows []linuxWindowInfo) *per
 	if explicitApp != "" {
 		for _, w := range windows {
 			if matchesLinuxAppName(w.AppName, explicitApp) || matchesLinuxAppName(w.Class, explicitApp) || matchesLinuxAppName(w.WMClass, explicitApp) {
-				return linuxDesktopFromWindow(w)
+				d := linuxDesktopFromWindow(w)
+				if op.isBlockedDesktopTarget(d) {
+					return d
+				}
 			}
 		}
 		return &permission.Desktop{
@@ -536,10 +970,46 @@ func resolveLinuxStepTarget(step map[string]any, windows []linuxWindowInfo) *per
 			SkipPerAppGate: true,
 		}
 	}
+	if title := firstStringField(step, "title"); title != "" {
+		matches := matchLinuxWindowsByTitle(windows, title)
+		var first *permission.Desktop
+		for _, w := range matches {
+			d := linuxDesktopFromWindow(w)
+			if first == nil {
+				first = d
+			}
+			if op.isBlockedDesktopTarget(d) {
+				return d
+			}
+		}
+		if first != nil {
+			return first
+		}
+	}
+	if xVals := positiveIntFields(step, "x"); len(xVals) > 0 {
+		if yVals := positiveIntFields(step, "y"); len(yVals) > 0 {
+			var top *linuxWindowInfo
+			for i := range windows {
+				w := windows[i]
+				if (!w.IsOnScreen && !w.Active) || w.Bounds == nil {
+					continue
+				}
+				if pointInLinuxBounds(w.Bounds, xVals[0], yVals[0]) {
+					if top == nil || linuxWindowHigherInStack(w, *top) {
+						cp := w
+						top = &cp
+					}
+				}
+			}
+			if top != nil {
+				return linuxDesktopFromWindow(*top)
+			}
+		}
+	}
 	return resolveLinuxActiveDesktop(windows)
 }
 
-func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, targetPID int, targetWindowID int64, targetApp string) error {
+func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, targetPID int, targetWindowID int64, targetApp, targetTitle string) error {
 	store := op.blockedAppsStore()
 	if store == nil || !store.HasRulesOrFailClosed() {
 		return nil
@@ -597,7 +1067,15 @@ func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, target
 			}
 		}
 	}
-	if targetWindowID == 0 && targetPID == 0 && targetApp == "" {
+	if strings.TrimSpace(targetTitle) != "" {
+		candidates := filterLinuxWindows(windows, targetPID, targetApp)
+		for _, w := range matchLinuxWindowsByTitle(candidates, targetTitle) {
+			if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
+				return blockErr
+			}
+		}
+	}
+	if targetWindowID == 0 && targetPID == 0 && targetApp == "" && strings.TrimSpace(targetTitle) == "" {
 		return op.blockedTargetError(resolveLinuxActiveDesktop(windows))
 	}
 	return nil
@@ -649,6 +1127,7 @@ func (op *operation) redactBlockedListWindows(ctx context.Context, goos string, 
 
 	kept := make([]any, 0, len(rawSlice))
 	keptIDs := make(map[int64]bool, len(rawSlice))
+	redactedPIDs := make(map[int64]bool)
 	redacted := 0
 	onScreenCount := 0
 	appsSeen := map[string]bool{}
@@ -672,6 +1151,9 @@ func (op *operation) redactBlockedListWindows(ctx context.Context, goos string, 
 		}
 		if blocked {
 			redacted++
+			if item.PID > 0 {
+				redactedPIDs[int64(item.PID)] = true
+			}
 			continue
 		}
 		kept = append(kept, entry)
@@ -702,6 +1184,11 @@ func (op *operation) redactBlockedListWindows(ctx context.Context, goos string, 
 	syncWindowsLegacyList(sc, keptIDs)
 	if _, hasCount := sc["count"]; hasCount {
 		sc["count"] = len(kept)
+	}
+	if len(kept) == 0 {
+		if pidFloat, ok := asFloat64(sc["pid"]); ok && redactedPIDs[int64(pidFloat)] {
+			delete(sc, "pid")
+		}
 	}
 	envelope["structuredContent"] = sc
 
@@ -845,7 +1332,7 @@ func (m *Manager) isWindowIdentityBlocked(ctx context.Context, pid int, bundleID
 
 func (m *Manager) isForegroundWindowBlocked(ctx context.Context) bool {
 	store := m.CuaBlockedAppsStore()
-	if store == nil {
+	if store == nil || !store.HasRulesOrFailClosed() {
 		return false
 	}
 	if store.IsFailClosed() {
@@ -874,15 +1361,40 @@ func (m *Manager) isForegroundWindowBlocked(ctx context.Context) bool {
 	case "windows":
 		if pid, wid, err := windowsForegroundWindow(ctx); err == nil && (pid > 0 || wid > 0) {
 			d := windowsDesktopFromPIDAndWindow(int64(pid), wid)
-			blocked, _, _, _ := store.MatchDesktop(d)
-			return blocked
+			if blocked, _, _, _ := store.MatchDesktop(d); blocked {
+				return true
+			}
+		}
+		windows, err := windowsEnumerateVisibleWindows()
+		if err != nil {
+			return true
+		}
+		for _, w := range windows {
+			if w.Minimized || (!w.Visible && !w.Exists) {
+				continue
+			}
+			if blocked, _, _, _ := store.MatchIdentity(windowsWindowIdentityToCuaApp(w)); blocked {
+				return true
+			}
 		}
 	case "linux":
+		var windows []linuxWindowInfo
+		var err error
 		if lookupLinuxWindowsForBlockCheck != nil {
-			windows := lookupLinuxWindowsForBlockCheck(ctx, nil)
-			d := resolveLinuxActiveDesktop(windows)
-			blocked, _, _, _ := store.MatchDesktop(d)
-			return blocked
+			windows = lookupLinuxWindowsForBlockCheck(ctx, nil)
+		} else {
+			windows, err = lookupLinuxWindowsForBlockCheckOS(ctx)
+			if err != nil {
+				return true
+			}
+		}
+		for _, w := range windows {
+			if !w.IsOnScreen && !w.Active {
+				continue
+			}
+			if blocked, _, _, _ := store.MatchDesktop(linuxDesktopFromWindow(w)); blocked {
+				return true
+			}
 		}
 	}
 	return false

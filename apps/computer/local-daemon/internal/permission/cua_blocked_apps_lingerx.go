@@ -722,7 +722,6 @@ func cuaEntryMatchesIdentity(entry CuaBlockedAppEntry, id CuaAppIdentity) bool {
 			id.ExeBase,
 			id.HostedExeBase,
 			id.AppName,
-			id.WMClass,
 		} {
 			cTrim := strings.ToLower(strings.TrimSpace(cand))
 			if cTrim == "" {
@@ -732,29 +731,122 @@ func cuaEntryMatchesIdentity(entry CuaBlockedAppEntry, id CuaAppIdentity) bool {
 				return true
 			}
 		}
+		if strings.TrimSpace(id.WMClass) != "" {
+			return matchesLinuxClassToken(pattern, id.WMClass)
+		}
 		return false
 	default:
 		return false
 	}
 }
 
+var genericLinuxClassSegments = map[string]bool{
+	"org":         true,
+	"com":         true,
+	"net":         true,
+	"io":          true,
+	"app":         true,
+	"dev":         true,
+	"me":          true,
+	"co":          true,
+	"gov":         true,
+	"edu":         true,
+	"freedesktop": true,
+	"gnome":       true,
+	"kde":         true,
+	"gtk":         true,
+	"x11":         true,
+	"navigator":   true,
+	"main":        true,
+	"window":      true,
+}
+
+func splitLinuxClassSegments(value string) []string {
+	raw := strings.Split(strings.ToLower(strings.TrimSpace(value)), ".")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		seg = strings.TrimSpace(seg)
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+func isReverseDNSLinuxClass(segs []string) bool {
+	if len(segs) < 3 {
+		return false
+	}
+	switch segs[0] {
+	case "org", "com", "net", "io", "app", "dev", "me", "co", "gov", "edu":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesDottedLinuxClassToToken(dottedSegs []string, singleToken string) bool {
+	tokenStem := stripAppSuffix(singleToken)
+	if tokenStem == "" || genericLinuxClassSegments[tokenStem] {
+		return false
+	}
+	if len(dottedSegs) == 0 {
+		return false
+	}
+	// The trailing segment is the canonical X11 WM_CLASS class name or
+	// reverse-DNS desktop application identifier (e.g. "firefox" in
+	// "Navigator.firefox" or "keepassxc" in "org.keepassxc.KeePassXC").
+	if stripAppSuffix(dottedSegs[len(dottedSegs)-1]) == tokenStem {
+		return true
+	}
+	// For two-part "instance.Class" pairs (e.g. "keepassxc.KeePassXC"), also
+	// accept an exact match against a non-generic instance segment.
+	if len(dottedSegs) == 2 {
+		instStem := stripAppSuffix(dottedSegs[0])
+		if instStem != "" && !genericLinuxClassSegments[instStem] && instStem == tokenStem {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesLinuxClassToken(patternLower, candidate string) bool {
 	cand := strings.ToLower(strings.TrimSpace(candidate))
-	if cand == "" {
+	if cand == "" || patternLower == "" {
 		return false
 	}
 	if cand == patternLower || stripAppSuffix(cand) == stripAppSuffix(patternLower) {
 		return true
 	}
-	// X11 WM_CLASS values often appear as "instance.Class" or reverse-DNS
-	// desktop IDs like "org.keepassxc.KeePassXC". Match exact dot-delimited
-	// segments without loose substring matching.
-	if strings.Contains(cand, ".") && !strings.Contains(patternLower, ".") {
-		for seg := range strings.SplitSeq(cand, ".") {
-			if seg != "" && stripAppSuffix(seg) == stripAppSuffix(patternLower) {
-				return true
-			}
+	// X11 WM_CLASS values often appear as "instance.Class" (Navigator.firefox)
+	// or reverse-DNS desktop IDs (org.keepassxc.KeePassXC), while AT-SPI emits
+	// short app names (Firefox, KeePassXC). Match dot-delimited segments
+	// symmetrically without over-matching generic prefixes like "org" / "com".
+	patDotted := strings.Contains(patternLower, ".")
+	candDotted := strings.Contains(cand, ".")
+	patSegs := splitLinuxClassSegments(patternLower)
+	candSegs := splitLinuxClassSegments(cand)
+	switch {
+	case !patDotted && candDotted:
+		return matchesDottedLinuxClassToToken(candSegs, patternLower)
+	case patDotted && !candDotted:
+		return matchesDottedLinuxClassToToken(patSegs, cand)
+	case patDotted && candDotted:
+		if len(patSegs) == 0 || len(candSegs) == 0 {
+			return false
 		}
+		// Never equate two distinct reverse-DNS IDs (e.g. org.keepassxc.KeePassXC
+		// vs org.gnome.Terminal or com.other.KeePassXC).
+		if isReverseDNSLinuxClass(patSegs) && isReverseDNSLinuxClass(candSegs) {
+			return false
+		}
+		// Allow matching a reverse-DNS desktop ID (org.keepassxc.KeePassXC)
+		// against a 2-segment X11 WM_CLASS (keepassxc.KeePassXC) or two
+		// instance.Class pairs sharing the same non-generic trailing class token.
+		patLast := stripAppSuffix(patSegs[len(patSegs)-1])
+		candLast := stripAppSuffix(candSegs[len(candSegs)-1])
+		return patLast != "" && !genericLinuxClassSegments[patLast] && patLast == candLast
+	default:
+		return false
 	}
-	return false
 }

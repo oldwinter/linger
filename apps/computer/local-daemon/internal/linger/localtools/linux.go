@@ -312,7 +312,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	}
 	if name == "screenshot" {
 		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, 0, 0, ""); blockErr != nil {
+		if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -321,6 +321,12 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 			op.linuxWindow = window
 		}
 		output, err := lease.Action("screenshot")
+		if err == nil {
+			if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+				lease.Finish(true)
+				return nil, blockErr
+			}
+		}
 		lease.Finish(true)
 		if err != nil {
 			return nil, err
@@ -328,12 +334,30 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		result, _ := json.Marshal(map[string]any{"content": []any{screenImage(output)}})
 		return result, nil
 	}
-	shot := func() ([]byte, error) { return lease.Action("screenshot") }
+	shot := func() ([]byte, error) {
+		if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+			return nil, blockErr
+		}
+		out, shotErr := lease.Action("screenshot")
+		if shotErr != nil {
+			return nil, shotErr
+		}
+		if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+			return nil, blockErr
+		}
+		return out, nil
+	}
 	if name == "get_window_state" {
 		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
+		}
+		if action.skipTree || action.includeScreen {
+			if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+				lease.Finish(true)
+				return nil, blockErr
+			}
 		}
 		if action.skipTree {
 			if action.targetWindowID > 0 {
@@ -406,7 +430,11 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		}
 	}
 	if !action.opens() && !action.focuses() {
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
+		if blockErr := op.checkLinuxCoordinateActionBlocked(lease, action); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -418,7 +446,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		}
 	}
 	if action.focuses() {
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -547,7 +575,19 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 	if err != nil {
 		return nil, err
 	}
-	shot := func() ([]byte, error) { return lease.Action("screenshot") }
+	shot := func() ([]byte, error) {
+		if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+			return nil, blockErr
+		}
+		out, shotErr := lease.Action("screenshot")
+		if shotErr != nil {
+			return nil, shotErr
+		}
+		if blockErr := op.checkLinuxWholeScreenBlocked(lease); blockErr != nil {
+			return nil, blockErr
+		}
+		return out, nil
+	}
 	if !actions[0].opens() && !actions[0].focuses() {
 		if err := op.checkWindow(lease, actions[0]); err != nil {
 			if errors.Is(err, errNoActiveWindow) {
@@ -562,7 +602,11 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 	stoppedNoActiveWindow := false
 	batchNotes := map[string]any{}
 	for i, action := range actions {
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp); blockErr != nil {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
+		if blockErr := op.checkLinuxCoordinateActionBlocked(lease, action); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -968,6 +1012,10 @@ type desktopAction struct {
 	targetApp      string
 	includeScreen  bool
 	skipTree       bool
+	hasCoords      bool
+	x, y           int
+	hasToCoords    bool
+	toX, toY       int
 }
 
 func joinLinuxChord(parts []string) (string, error) {
@@ -1080,11 +1128,17 @@ func parseDesktopAction(name string, args json.RawMessage) (desktopAction, error
 		if params.X == nil || params.Y == nil {
 			return desktopAction{}, errors.New("x and y are required")
 		}
+		action.hasCoords = true
+		action.x = *params.X
+		action.y = *params.Y
 		action.values = []string{strconv.Itoa(*params.X), strconv.Itoa(*params.Y)}
 		if name == "drag" {
 			if params.ToX == nil || params.ToY == nil {
 				return desktopAction{}, errors.New("to_x and to_y are required")
 			}
+			action.hasToCoords = true
+			action.toX = *params.ToX
+			action.toY = *params.ToY
 			action.values = append(action.values, strconv.Itoa(*params.ToX), strconv.Itoa(*params.ToY))
 		}
 		if name == "click" && params.Button != "" {

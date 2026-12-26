@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
@@ -321,4 +324,394 @@ type staticCredLookup struct {
 
 func (s staticCredLookup) Lookup(string, string) (clicredential.Installation, error) {
 	return s.inst, nil
+}
+
+func TestCheckBlockedComputerCallFastPathSkipsOSProbesWhenNoRules(t *testing.T) {
+	origAppPath := appPathByName
+	origFront := frontmostPID
+	t.Cleanup(func() {
+		appPathByName = origAppPath
+		frontmostPID = origFront
+	})
+
+	appPathCalls := 0
+	frontCalls := 0
+	appPathByName = func(context.Context, string) string {
+		appPathCalls++
+		return "/Applications/GhostApp.app"
+	}
+	frontmostPID = func(context.Context) (int, error) {
+		frontCalls++
+		return 123, nil
+	}
+
+	emptyStore := permission.NewCuaBlockedAppsStore("")
+	op := &operation{manager: &Manager{goos: "darwin", cuaBlockedApps: emptyStore}}
+
+	if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"name":"GhostApp"}`)); err != nil {
+		t.Fatalf("expected unblocked launch_app to pass with empty store, got %v", err)
+	}
+	if appPathCalls != 0 || frontCalls != 0 {
+		t.Fatalf("empty store fast-path must skip OS probes, got appPathCalls=%d frontCalls=%d", appPathCalls, frontCalls)
+	}
+
+	// Protected macOS system bundle IDs must STILL be hard-denied without OS probes.
+	err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"bundle_id":"com.apple.keychainaccess"}`))
+	if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("expected protected macOS bundle_id to deny with %s, got %v", permission.CodeCuaAppBlockedByUser, err)
+	}
+	if appPathCalls != 0 || frontCalls != 0 {
+		t.Fatalf("protected bundle fast-path must not invoke OS probes, got appPathCalls=%d frontCalls=%d", appPathCalls, frontCalls)
+	}
+}
+
+func TestWindowsWholeScreenBackgroundAndTOCTOUPostCaptureBlock(t *testing.T) {
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "win-bw", Label: "Bitwarden", MatchKind: permission.CuaMatchKindProcessName, Pattern: "Bitwarden.exe", Source: permission.CuaBlockedSourcePreset},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	origInspect := windowsInspectWindow
+	origExe := windowsProcessExeBase
+	origFg := windowsForegroundWindow
+	origEnum := windowsEnumerateVisibleWindows
+	t.Cleanup(func() {
+		windowsInspectWindow = origInspect
+		windowsProcessExeBase = origExe
+		windowsForegroundWindow = origFg
+		windowsEnumerateVisibleWindows = origEnum
+	})
+
+	windowsForegroundWindow = func(context.Context) (int, int64, error) { return 100, 1001, nil }
+	windowsInspectWindow = func(pid, wid int64) windowsWindowIdentity {
+		if wid == 1001 || pid == 100 {
+			return windowsWindowIdentity{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"}
+		}
+		return windowsWindowIdentity{Exists: true, Visible: true, PID: 200, ExeBase: "Bitwarden.exe"}
+	}
+	windowsProcessExeBase = func(pid int64) string {
+		if pid == 100 {
+			return "notepad.exe"
+		}
+		return "Bitwarden.exe"
+	}
+
+	// 1. Visible non-minimized background Bitwarden blocks whole-screen capture before calling driver.
+	var visibleMu sync.Mutex
+	visibleWins := []windowsWindowIdentity{
+		{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"},
+		{Exists: true, Visible: true, Minimized: false, PID: 200, ExeBase: "Bitwarden.exe"},
+	}
+	windowsEnumerateVisibleWindows = func() ([]windowsWindowIdentity, error) {
+		visibleMu.Lock()
+		defer visibleMu.Unlock()
+		out := make([]windowsWindowIdentity, len(visibleWins))
+		copy(out, visibleWins)
+		return out, nil
+	}
+
+	driverCalls := 0
+	session := newMockWindowsCuaSession(t, func(name string, _ map[string]any) map[string]any {
+		driverCalls++
+		return map[string]any{
+			"content": []any{map[string]any{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString([]byte("secret-pixels"))}},
+		}
+	})
+	session.op = &operation{manager: &Manager{goos: "windows", cuaBlockedApps: store}}
+
+	if res, err := session.dispatchWindowsDriverCall(context.Background(), "get_desktop_state", map[string]any{}); err == nil || res != nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("expected background Bitwarden to block get_desktop_state, got res=%s err=%v", string(res), err)
+	}
+	if driverCalls != 0 {
+		t.Fatalf("driver must not be invoked when visible blocked window is present, got %d calls", driverCalls)
+	}
+
+	// 2. Minimized Bitwarden does NOT block whole-screen capture.
+	visibleMu.Lock()
+	visibleWins = []windowsWindowIdentity{
+		{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"},
+		{Exists: true, Visible: true, Minimized: true, PID: 200, ExeBase: "Bitwarden.exe"},
+	}
+	visibleMu.Unlock()
+	if res, err := session.dispatchWindowsDriverCall(context.Background(), "screenshot", map[string]any{}); err != nil || len(res) == 0 {
+		t.Fatalf("expected minimized Bitwarden not to block screenshot, got res=%s err=%v", string(res), err)
+	}
+
+	// 3. TOCTOU race: Bitwarden pops up DURING screenshot capture -> post-capture recheck discards bytes!
+	sessionTOCTOU := newMockWindowsCuaSession(t, func(string, map[string]any) map[string]any {
+		visibleMu.Lock()
+		visibleWins = []windowsWindowIdentity{
+			{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"},
+			{Exists: true, Visible: true, Minimized: false, PID: 200, ExeBase: "Bitwarden.exe"},
+		}
+		visibleMu.Unlock()
+		return map[string]any{
+			"content": []any{map[string]any{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString([]byte("leaked-toctou-pixels"))}},
+		}
+	})
+	sessionTOCTOU.op = &operation{manager: &Manager{goos: "windows", cuaBlockedApps: store}}
+
+	visibleMu.Lock()
+	visibleWins = []windowsWindowIdentity{
+		{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"},
+	}
+	visibleMu.Unlock()
+
+	res, err := sessionTOCTOU.dispatchWindowsDriverCall(context.Background(), "screenshot", map[string]any{})
+	if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("expected post-capture TOCTOU recheck to deny with %s, got res=%s err=%v", permission.CodeCuaAppBlockedByUser, string(res), err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("TOCTOU denial must discard screenshot bytes, got %s", string(res))
+	}
+}
+
+func TestWindowsLaunchAppPathBlockedAndResultRedacted(t *testing.T) {
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "win-bw", Label: "Bitwarden", MatchKind: permission.CuaMatchKindProcessName, Pattern: "Bitwarden.exe", Source: permission.CuaBlockedSourcePreset},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	origInspect := windowsInspectWindow
+	origExe := windowsProcessExeBase
+	origFg := windowsForegroundWindow
+	origPollDelay := windowsLaunchPollDelay
+	origPollMax := windowsLaunchPollMax
+	windowsLaunchPollDelay = 5 * time.Millisecond
+	windowsLaunchPollMax = 30 * time.Millisecond
+	t.Cleanup(func() {
+		windowsInspectWindow = origInspect
+		windowsProcessExeBase = origExe
+		windowsForegroundWindow = origFg
+		windowsLaunchPollDelay = origPollDelay
+		windowsLaunchPollMax = origPollMax
+	})
+
+	windowsForegroundWindow = func(context.Context) (int, int64, error) { return 100, 1001, nil }
+	windowsInspectWindow = func(pid, wid int64) windowsWindowIdentity {
+		if pid == 200 || wid == 2002 {
+			return windowsWindowIdentity{Exists: true, Visible: true, PID: 200, ExeBase: "Bitwarden.exe"}
+		}
+		return windowsWindowIdentity{Exists: true, Visible: true, PID: 100, ExeBase: "notepad.exe"}
+	}
+	windowsProcessExeBase = func(pid int64) string {
+		if pid == 200 {
+			return "Bitwarden.exe"
+		}
+		return "notepad.exe"
+	}
+
+	op := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: store}}
+
+	// 1. launch_app with path, launch_path, or spoofed name+path must hard-deny.
+	for _, rawArgs := range []string{
+		`{"path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe"}`,
+		`{"launch_path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe"}`,
+		`{"name":"Notepad","path":"C:\\Program Files\\Bitwarden\\Bitwarden.exe"}`,
+	} {
+		err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(rawArgs))
+		if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+			t.Fatalf("launch_app(%s) expected %s denial, got %v", rawArgs, permission.CodeCuaAppBlockedByUser, err)
+		}
+	}
+
+	// 2. callWindowsLaunchApp must redact any blocked window titles/PIDs returned by the driver.
+	session := newMockWindowsCuaSession(t, func(name string, _ map[string]any) map[string]any {
+		if name == "list_windows" {
+			return map[string]any{"structuredContent": map[string]any{"windows": []any{}}}
+		}
+		return map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": `Launched launcher (pid 200). Windows: - "Bitwarden Master Vault" [window_id: 2002]`}},
+			"structuredContent": map[string]any{
+				"pid":     200,
+				"running": true,
+				"windows": []any{
+					map[string]any{"window_id": 2002, "pid": 200, "title": "Bitwarden Master Vault", "app_name": "Bitwarden.exe", "is_on_screen": true},
+				},
+			},
+		}
+	})
+	session.op = op
+
+	res, err := session.callWindowsLaunchApp(context.Background(), map[string]any{"name": "CustomLauncher"})
+	if err != nil {
+		t.Fatalf("callWindowsLaunchApp: %v", err)
+	}
+	if strings.Contains(string(res), "Bitwarden Master Vault") {
+		t.Fatalf("launch_app result leaked blocked window title: %s", string(res))
+	}
+	if !strings.Contains(string(res), `"redacted_blocked_count":1`) {
+		t.Fatalf("expected redacted_blocked_count=1 in launch_app result, got %s", string(res))
+	}
+	var env struct {
+		Structured struct {
+			PID     any   `json:"pid"`
+			Windows []any `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(res, &env); err != nil {
+		t.Fatalf("unmarshal launch_app result: %v", err)
+	}
+	if len(env.Structured.Windows) != 0 || env.Structured.PID != nil {
+		t.Fatalf("expected blocked launch_app windows and pid stripped, got %+v", env.Structured)
+	}
+}
+
+func TestLinuxWholeScreenCoordinateAndTitleFocusBlocked(t *testing.T) {
+	op, driver, mgr := newFakeLinuxHarness(t, "1001", "bash - Terminal")
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "linux-kp", Label: "KeePassXC", MatchKind: permission.CuaMatchKindWMClass, Pattern: "org.keepassxc.KeePassXC", Source: permission.CuaBlockedSourcePicker},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	mgr.SetCuaBlockedApps(store)
+
+	linuxWins := []linuxWindowInfo{
+		{
+			WindowID:   1001,
+			PID:        501,
+			Title:      "bash - Terminal",
+			AppName:    "Terminal",
+			Class:      "gnome-terminal",
+			WMClass:    "org.gnome.Terminal",
+			IsOnScreen: true,
+			Active:     true,
+			ZIndex:     2,
+			Bounds:     &linuxWindowBounds{X: 0, Y: 0, Width: 500, Height: 500},
+		},
+		{
+			WindowID:   2002,
+			PID:        502,
+			Title:      "Work Vault - KeePassXC",
+			AppName:    "KeePassXC",
+			Class:      "KeePassXC",
+			WMClass:    "org.keepassxc.KeePassXC",
+			IsOnScreen: true,
+			Active:     false,
+			ZIndex:     1,
+			Bounds:     &linuxWindowBounds{X: 600, Y: 100, Width: 400, Height: 400},
+		},
+	}
+	origLookup := lookupLinuxWindowsForBlockCheck
+	t.Cleanup(func() { lookupLinuxWindowsForBlockCheck = origLookup })
+	lookupLinuxWindowsForBlockCheck = func(context.Context, *operation) []linuxWindowInfo {
+		return linuxWins
+	}
+
+	driver.onAction = func(command string, _ []string) ([]byte, string) {
+		if command == "list-windows" {
+			raw, _ := json.Marshal(linuxWins)
+			return raw, ""
+		}
+		return nil, ""
+	}
+
+	// 1. Visible background KeePassXC blocks Linux whole-screen screenshot and get_window_state(include_screenshot:true).
+	if _, err := op.linuxComputerCall(context.Background(), "screenshot", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux screenshot must deny when background blocked window is visible, got %v", err)
+	}
+	if _, err := op.linuxComputerCall(context.Background(), "get_window_state", json.RawMessage(`{"window_id":1001,"include_screenshot":true}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux get_window_state(include_screenshot:true) must deny when background blocked window is visible, got %v", err)
+	}
+	if _, err := op.linuxComputerCall(context.Background(), "get_window_state", json.RawMessage(`{"window_id":1001,"include_accessibility_tree":false}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux get_window_state(skipTree screenshot) must deny when background blocked window is visible, got %v", err)
+	}
+
+	// 2. Linux coordinate click/drag hitting visible background blocked window is hard-denied.
+	driver.resetCalls()
+	if _, err := op.linuxComputerCall(context.Background(), "click", json.RawMessage(`{"x":700,"y":200}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux click on visible background blocked window must deny, got %v", err)
+	}
+	if _, err := op.linuxComputerCall(context.Background(), "drag", json.RawMessage(`{"x":100,"y":100,"to_x":700,"to_y":200}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux drag into visible background blocked window must deny, got %v", err)
+	}
+	if len(driver.inputCalls()) != 0 {
+		t.Fatalf("blocked Linux coordinate calls must not send input to driver, got %+v", driver.inputCalls())
+	}
+
+	// 3. Coordinate click strictly inside active allowed Terminal is allowed (not blocked).
+	if _, err := op.linuxComputerCall(context.Background(), "click", json.RawMessage(`{"x":100,"y":100}`)); err != nil {
+		t.Fatalf("Linux click strictly inside allowed Terminal failed: %v", err)
+	}
+
+	// 4. focus_window / bring_to_front by {title: ...} targeting blocked window is denied even when Terminal is active.
+	driver.resetCalls()
+	if _, err := op.linuxComputerCall(context.Background(), "focus_window", json.RawMessage(`{"title":"Work Vault"}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux focus_window by blocked title must deny, got %v", err)
+	}
+	if _, err := op.linuxComputerCall(context.Background(), "bring_to_front", json.RawMessage(`{"title":"work vault - keepassxc"}`)); err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
+		t.Fatalf("Linux bring_to_front by blocked title must deny, got %v", err)
+	}
+	if len(driver.inputCalls()) != 0 {
+		t.Fatalf("blocked focus_window by title must not dispatch focus-window to driver, got %+v", driver.inputCalls())
+	}
+}
+
+func TestNativeFloatingPipStoppedImmediatelyWhenAppBlockedMidSession(t *testing.T) {
+	store := permission.NewCuaBlockedAppsStore("")
+	mgr := &Manager{
+		goos:       "darwin",
+		uiFeatures: computerconfig.UIFeatures{PiP: true},
+	}
+	pip := newCuaPipController(mgr)
+	defer pip.Close()
+	mgr.cuaPip = pip
+	mgr.SetCuaBlockedApps(store)
+
+	nativeOn := true
+	pip.mu.Lock()
+	pip.nativePipCapableOverride = &nativeOn
+	pip.nativeBounds = NativeCuaPipBounds{
+		Visible: true,
+		Corner:  3,
+		Bounds:  &WatchPipRect{X: 1000, Y: 600, Width: 320, Height: 200},
+	}
+	pip.mu.Unlock()
+
+	var stoppedTasks []string
+	var stoppedWindows []uint32
+	pip.onNativeBlockedStop = func(tasks []string, windows []uint32, _ bool) {
+		stoppedTasks = append(stoppedTasks, tasks...)
+		stoppedWindows = append(stoppedWindows, windows...)
+	}
+
+	op := &operation{manager: mgr, label: "task-1p"}
+	mgr.recordComputerUseWindow(op, 900, "com.1password.1password", "1Password", 42)
+	if state := pip.NativeState(); state == nil || !state.Supported || !state.Active || state.TaskCount != 1 {
+		t.Fatalf("expected active native PiP session before block, got %+v", state)
+	}
+
+	// Mid-session update blocks 1Password -> store OnChange triggers HandleBlockedAppsChanged immediately.
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "preset-1pw", Label: "1Password", MatchKind: permission.CuaMatchKindBundleID, Pattern: "com.1password.1password", Source: permission.CuaBlockedSourcePreset},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	if len(stoppedTasks) != 1 || stoppedTasks[0] != "task-1p" || len(stoppedWindows) != 1 || stoppedWindows[0] != 42 {
+		t.Fatalf("expected immediate native PiP stop for task-1p/window 42, got tasks=%v windows=%v", stoppedTasks, stoppedWindows)
+	}
+	if state := pip.NativeState(); state == nil || state.TaskCount != 0 || state.Active || state.Visible {
+		t.Fatalf("expected NativeState cleared after mid-session block, got %+v", state)
+	}
+	if activeApps := mgr.ActiveComputerUseApps(); len(activeApps) != 0 {
+		t.Fatalf("expected blocked app pruned from ActiveComputerUseApps, got %+v", activeApps)
+	}
+}
+
+func TestListRunningCuaAppsErrorPropagatedFromSeam(t *testing.T) {
+	orig := listRunningCuaAppsFn
+	t.Cleanup(func() { listRunningCuaAppsFn = orig })
+	listRunningCuaAppsFn = func(context.Context) ([]permission.RunningCuaApp, error) {
+		return nil, errors.New("enumeration failed")
+	}
+	mgr := &Manager{}
+	if _, err := mgr.ListRunningCuaApps(context.Background()); err == nil || !strings.Contains(err.Error(), "enumeration failed") {
+		t.Fatalf("expected running-apps error to propagate, got %v", err)
+	}
 }
