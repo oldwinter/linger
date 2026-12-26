@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { readRuntimeProfile } from "./runtime-profile.js";
+import { readRuntimeProfile, type NativeRuntime } from "./runtime-profile.js";
 import { homedir } from "node:os";
 import path from "node:path";
 import { readLinkedRuntimes, readSetupChoice } from "./setup-selection.js";
@@ -35,7 +35,7 @@ export interface PreparationOptions {
   platform?: NodeJS.Platform;
 }
 
-export type NativeRuntime = "codex" | "claude" | "pi" | "antigravity";
+export type { NativeRuntime };
 export type RuntimePreparationOptions = Omit<PreparationOptions, "dependency">;
 export interface RuntimeDependencies {
   probeRuntimes?: typeof probeRuntimesWithDaemon;

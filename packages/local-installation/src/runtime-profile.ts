@@ -6,7 +6,8 @@ import {
   privateDirectory,
   readPrivate,
 } from "./private-files.js";
-import type { NativeRuntime } from "./managed-runtimes.js";
+
+export type NativeRuntime = "codex" | "claude" | "pi" | "antigravity";
 
 const profileFiles = new Set([
   "auth.json",
