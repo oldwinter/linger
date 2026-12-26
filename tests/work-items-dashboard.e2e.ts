@@ -86,10 +86,13 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
     // Switch to Board view and confirm collapsed empty rails + wide active column.
     await screen.getByRole("button", "Board").tap();
     await expect(browser).toHaveURL(/view=board/);
-    const collapsedRailCount = await browser.evaluate(
-      () => document.querySelectorAll('[data-collapsed-rail="true"]').length,
+    await expect(screen.getByRole("button", "Board")).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
-    expect(collapsedRailCount).toBe(2);
+    await expect(browser.locator('[data-collapsed-rail="true"]')).toHaveCount(
+      2,
+    );
 
     // Clicking the board card title opens modal WorkItemPeek and closes WorkItemDetailDrawer.
     await screen
@@ -115,6 +118,7 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
     await expect(morePopover.getByRole("button", "Archived")).toBeVisible();
     await expect(morePopover.getByRole("combobox", "Sort")).toBeVisible();
     await browser.keyboard.press("Escape");
+    await expect(morePopover).toBeHidden();
 
     // Open Action Center via keyboard shortcut, inspect the Waiting group, and navigate to Story page.
     await browser.keyboard.press("Control+.");
