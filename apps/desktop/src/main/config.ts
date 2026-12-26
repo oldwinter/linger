@@ -807,6 +807,7 @@ export const strictDesktopConfig = z.object({
     handles: [],
     automationAsked: false,
   }),
+  pendingKitRepairHome: z.string().min(1).optional(),
   preferredRuntime: desktopPreferredRuntimeField,
   updateFeedUrl: desktopUpdateFeedUrlField,
   updateMirrorUrl: desktopUpdateMirrorUrlField,
