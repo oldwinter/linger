@@ -602,6 +602,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/prompt-optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refine an unsent draft prompt in place without persisting it. */
+    post: operations["optimizePrompt"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/another-me": {
     parameters: {
       query?: never;
@@ -13552,6 +13571,21 @@ export interface components {
         role: "user" | "assistant";
         content: string;
       }[];
+    };
+    /** @enum {string} */
+    PromptOptimizeMode: "chat" | "herdr";
+    PromptOptimizeRequest: {
+      /** @description Unsent draft prompt to refine without persisting to any Room or log. */
+      prompt: string;
+      /** @description Optional Room ID used to verify membership and prefer the Room's active model. */
+      room_id?: string;
+      mode?: components["schemas"]["PromptOptimizeMode"];
+      /** @description When true, only bound local models may process the draft; cloud models are never called. Server-side Air-Gap or enterprise cloud-block policies also force local_only. */
+      local_only?: boolean;
+    };
+    PromptOptimizeResponse: {
+      prompt: string;
+      model: string;
     };
     /**
      * @description Why the latest background model call failed: the Runtime is incompatible or its model is not available to the account, the Runtime needs sign-in, the Runtime is unavailable, or a cause the Human cannot act on. Clients show an unknown value as unknown.
@@ -32379,6 +32413,38 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  optimizePrompt: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PromptOptimizeRequest"];
+      };
+    };
+    responses: {
+      /** @description Refined prompt text and the model identifier that produced it. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PromptOptimizeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };
