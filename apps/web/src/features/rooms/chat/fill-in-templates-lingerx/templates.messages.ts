@@ -11,4 +11,18 @@ export const templateMessages = defineMessages("composerTemplates", {
   compare: "Compare two options",
   compareText:
     "Compare \u3010option A\u3011 and \u3010option B\u3011. List the pros and cons of each.",
+  customSectionLabel: "Custom & blueprint templates (this session)",
+  customBadge: "Custom",
+  addTemplateAction: "New template",
+  addTitlePlaceholder: "Template title (e.g. Weekly update)",
+  addTitleAria: "Custom template title",
+  addBodyPlaceholder:
+    "Draft text with at least one \u3010slot\u3011 placeholder\u2026",
+  addBodyAria: "Custom template draft text",
+  addSlotError:
+    "Include at least one bracketed slot like \u3010topic\u3011 so it stays draft-only.",
+  addTitleError: "Enter a short template title.",
+  addSaveAction: "Save template",
+  addCancelAction: "Cancel",
+  removeTemplateAria: "Remove template {title}",
 });

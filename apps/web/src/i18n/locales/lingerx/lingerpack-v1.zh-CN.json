@@ -1,0 +1,54 @@
+{
+  "lingerpackV1": {
+    "auditBlockedTitle": "安全校验已拦截该蓝图包",
+    "auditDraftOnlyBadge": "填空模板仅插草稿 · 0 自动发送",
+    "auditHideSampleChecks": "收起验货样本清单",
+    "auditRehearsalSeal": "发布方自报 {passed}/{total} 项样本 · 建议本地试跑",
+    "auditSafeBadge": "纯声明式配置 · 0 可执行脚本",
+    "auditSampleChecksNote": "仅静态查看样本定义 · 尚未在本地试跑",
+    "auditSummaryChecks": {
+      "other": "{count} 条离线验货样本"
+    },
+    "auditSummaryPersona": "Agent 角色配置",
+    "auditSummaryPromptBytes": "系统指令 {bytes} B",
+    "auditSummaryRulesOff": "Inbox _RULES.md 规则模板（导入默认关闭）",
+    "auditSummarySkills": {
+      "other": "{count} 个引用 Skill（绑定前请确认）"
+    },
+    "auditSummaryTemplates": {
+      "other": "{count} 个自定义 / 填空模板"
+    },
+    "auditViewSampleChecks": "查看验货样本清单",
+    "auditZeroSecretsBadge": "0 私密字段泄露",
+    "closeAction": "关闭",
+    "dialogTitle": "工作法蓝图（.lingerpack.json）",
+    "exportAgentLabel": "选择要导出的 Agent",
+    "exportAuthorLabel": "作者署名（勿填邮箱）",
+    "exportBlockedError": "脱敏复检仍发现敏感片段，已阻断导出。",
+    "exportCleanSummary": "未检出敏感字段 · 已验证 0 私密泄露。",
+    "exportDownloadAction": "下载 .lingerpack.json",
+    "exportIncludeRules": "附带默认 Inbox _RULES.md 规则模板（导入时默认关闭）",
+    "exportIncludeTemplates": "附带 {count} 个自定义 / 填空模板",
+    "exportNoAgents": "暂无可导出的 Agent。",
+    "exportPackNameLabel": "蓝图名称",
+    "exportPreviewAction": "离线脱敏并预览",
+    "exportRedactionSummary": "已在 {fields} 处字段脱敏 {count} 项敏感内容 · 已验证 0 私密泄露。",
+    "importChooseFile": "选择 .lingerpack.json",
+    "importConfirmAction": "安装蓝图",
+    "importConfirmSessionOnlyAction": "载入 / 模板（当前会话）",
+    "importDropHint": "仅接受纯声明式蓝图，安装前会在本地逐项审计字段与私密信息。",
+    "importDropTitle": "选择或粘贴 .lingerpack.json 文件",
+    "importFailedError": "安装蓝图失败，请稍后再试。",
+    "importFileTooLargeError": "文件超出 {maxKiB} KiB 蓝图体积上限，已拒读。",
+    "importPasteLabel": "或直接粘贴蓝图 JSON",
+    "importPastePlaceholder": "在此粘贴 .lingerpack.json 蓝图内容…",
+    "importSuccessSessionOnlyToast": "已为当前浏览器会话载入 {templates} 个自定义 / 填空模板。",
+    "importSuccessToast": "蓝图已安装：{templates} 个自定义 / 填空模板已就绪。",
+    "openButton": "工作法蓝图",
+    "sessionNoTemplatesNotice": "该蓝图不含可载入当前浏览器会话的自定义 / 填空模板。你可在此离线审计字段，或运行 teamhub pack import 创建持久化 Agent。",
+    "tabExport": "导出脱敏蓝图",
+    "tabImport": "导入蓝图",
+    "trustConfirmCheckbox": "我已审阅这份纯声明式蓝图的字段清单，确认导入其角色配置与自定义 / 填空模板。",
+    "trustConfirmSessionOnlyCheckbox": "我已审阅这份蓝图，确认将其中 {count} 个自定义 / 填空模板载入当前浏览器会话（不会持久化创建 Agent 或绑定 Skill；创建持久化 Agent 请使用 teamhub pack import）。"
+  }
+}

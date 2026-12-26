@@ -12,7 +12,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -61,7 +61,12 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import { lingerpackV1Messages } from "./lingerpack/lingerpack-v1.messages";
 import { skillsMessages as m } from "./skills.messages";
+
+const LazyLingerPackDialog = lazy(
+  () => import("./lingerpack/lingerpack-dialog"),
+);
 
 type SkillsHubTab = "library" | "agents" | "local";
 type LibraryCategory = "custom" | "platform" | "builtin";
@@ -143,6 +148,7 @@ export function SkillsSettingsPage() {
   >({});
   const [uploadDialogMode, setUploadDialogMode] =
     useState<SkillUploadDialogMode | null>(null);
+  const [blueprintDialogOpen, setBlueprintDialogOpen] = useState(false);
   const [matrixError, setMatrixError] = useState<string | null>(null);
   const [hubStatus, setHubStatus] = useState<string | null>(null);
   const [pendingUnbind, setPendingUnbind] = useState<PendingAgentUnbind | null>(
@@ -652,7 +658,16 @@ export function SkillsSettingsPage() {
           description={t(m.pageDescription)}
           title={t(m.pageTitle)}
         />
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            data-testid="skills-open-lingerpack-btn"
+            onClick={() => setBlueprintDialogOpen(true)}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(lingerpackV1Messages.openButton)}
+          </Button>
           <Button
             onClick={() => setUploadDialogMode("upload")}
             size="compact"
@@ -1318,6 +1333,15 @@ export function SkillsSettingsPage() {
             skill: pendingUnbind.skillName,
           })}
         />
+      ) : null}
+
+      {blueprintDialogOpen ? (
+        <Suspense fallback={null}>
+          <LazyLingerPackDialog
+            agents={allAgents}
+            onClose={() => setBlueprintDialogOpen(false)}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

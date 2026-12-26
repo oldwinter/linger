@@ -8,6 +8,18 @@
     "checklist": "整理成清单",
     "checklistText": "请把【内容】按优先级列成待办清单。",
     "compare": "比较两个选择",
-    "compareText": "比较【选项一】和【选项二】的优缺点。"
+    "compareText": "比较【选项一】和【选项二】的优缺点。",
+    "customSectionLabel": "自定义与蓝图模板（当前会话）",
+    "customBadge": "自定义",
+    "addTemplateAction": "新建模板",
+    "addTitlePlaceholder": "模板名称（例如：周报提炼）",
+    "addTitleAria": "自定义模板名称",
+    "addBodyPlaceholder": "输入草稿正文，至少包含一个【槽位】占位…",
+    "addBodyAria": "自定义模板正文",
+    "addSlotError": "请至少包含一个【槽位】占位符，确保只填草稿不自动发送。",
+    "addTitleError": "请填写简短的模板名称。",
+    "addSaveAction": "保存模板",
+    "addCancelAction": "取消",
+    "removeTemplateAria": "移除模板 {title}"
   }
 }
