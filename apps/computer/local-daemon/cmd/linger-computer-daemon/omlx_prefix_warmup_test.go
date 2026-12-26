@@ -330,3 +330,148 @@ func TestResolveLocalModelsIdleUnloadTTL(t *testing.T) {
 		t.Fatalf("explicit 300s TTL = %v, want 5m", got)
 	}
 }
+
+func TestOMLXPrefixWarmupRunnerWindowsGitBashParity(t *testing.T) {
+	var seenQueries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		seenQueries = append(seenQueries, r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                    1,
+			"marker":                     lingercontext.StaticPrefixEndMarker,
+			"compact_max_context_tokens": 128 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META-FULL", "compact": "META-COMPACT"},
+				"alter_ego": map[string]any{"full": "ALTER-FULL", "compact": "ALTER-COMPACT"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	const bashPath = `C:\Linger\resources\runtime\git-bash\bin\bash.exe`
+	type capturedCall struct {
+		bashPath string
+		content  string
+	}
+	var report *bool
+	var calls []capturedCall
+
+	runner := &omlxPrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension:  "/opt/tools/pi-mcp.mjs",
+		ToolGuide:            "ToolGuide",
+		HostEnvironmentGuide: lingercontext.WindowsHostEnvironmentGuide,
+		TeamHubCLI:           true,
+		WindowsGitBashPath:   bashPath,
+		WindowsGitBashReport: func() *bool { return report },
+		HTTPClient:           server.Client(),
+		HostTotalMemoryBytes: 24 << 30,
+		goos:                 "windows",
+		RunWarmup: func(_ context.Context, profile native.Profile, _ string, instructionsFile, _ string, _ json.RawMessage, _ ...native.PiOMLXWarmupOptions) error {
+			raw, err := os.ReadFile(instructionsFile)
+			if err != nil {
+				return err
+			}
+			calls = append(calls, capturedCall{
+				bashPath: profile.WindowsGitBashPath,
+				content:  string(raw),
+			})
+			return nil
+		},
+	}
+
+	target := localmodels.PrefixWarmupTarget{
+		ModelID:        "gemma-4-26b",
+		PiModel:        "localmodels-lib-omlx-gemma/Gemma-4-26B-4bit",
+		Engine:         localmodels.EngineOMLX,
+		WarmupMode:     localmodels.PrefixWarmupModeOMLXPrefill,
+		Pool:           "unified",
+		PoolTotalBytes: 24 << 30,
+		ContextTokens:  128 * 1024,
+	}
+
+	// 1. Unnegotiated report (nil): omits query param, disables Git Bash path and uses PowerShell-only guides.
+	if done, err := runner.Warmup(t.Context(), target); err != nil || !done {
+		t.Fatalf("unnegotiated Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	// 2. Negotiated false: passes windows_git_bash=0, clears profile path and uses PowerShell-only guides.
+	disabled := false
+	report = &disabled
+	if done, err := runner.Warmup(t.Context(), target); err != nil || !done {
+		t.Fatalf("windows_git_bash=0 Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	// 3. Negotiated true: passes windows_git_bash=1, forwards profile path and emits dual-shell + bash host guides.
+	enabled := true
+	report = &enabled
+	if done, err := runner.Warmup(t.Context(), target); err != nil || !done {
+		t.Fatalf("windows_git_bash=1 Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	// 4. Nil WindowsGitBashReport callback with non-empty path falls back to windows_git_bash=1.
+	runner.WindowsGitBashReport = nil
+	if done, err := runner.Warmup(t.Context(), target); err != nil || !done {
+		t.Fatalf("direct-path Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+
+	wantQueries := []string{"", "windows_git_bash=0", "windows_git_bash=1", "windows_git_bash=1"}
+	if !reflect.DeepEqual(seenQueries, wantQueries) {
+		t.Fatalf("static-prefixes/v1 queries = %q, want %q", seenQueries, wantQueries)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("calls = %d, want 4", len(calls))
+	}
+
+	wantPSPrompt := lingercontext.AssembleOMLXWarmupSystemPrompt(
+		"META-COMPACT",
+		lingercontext.PiDaemonStaticGuidesForGOOS("windows", nil, "ToolGuide", lingercontext.WindowsHostEnvironmentGuide, true, true, true, false),
+	)
+	wantDualPrompt := lingercontext.AssembleOMLXWarmupSystemPrompt(
+		"META-COMPACT",
+		lingercontext.PiDaemonStaticGuidesForGOOS("windows", nil, "ToolGuide", lingercontext.WindowsHostEnvironmentGuide, true, true, true, true),
+	)
+
+	for _, idx := range []int{0, 1} {
+		if calls[idx].bashPath != "" {
+			t.Fatalf("calls[%d].bashPath = %q, want empty", idx, calls[idx].bashPath)
+		}
+		if calls[idx].content != wantPSPrompt {
+			t.Fatalf("calls[%d] PowerShell prompt mismatch:\ngot =%q\nwant=%q", idx, calls[idx].content, wantPSPrompt)
+		}
+		if strings.Contains(calls[idx].content, "Shell on Windows: you have two shell tools") {
+			t.Fatalf("calls[%d] unexpectedly emitted dual-shell guide when windows_git_bash disabled", idx)
+		}
+	}
+	for _, idx := range []int{2, 3} {
+		if calls[idx].bashPath != bashPath {
+			t.Fatalf("calls[%d].bashPath = %q, want %q", idx, calls[idx].bashPath, bashPath)
+		}
+		if calls[idx].content != wantDualPrompt {
+			t.Fatalf("calls[%d] dual-shell prompt mismatch:\ngot =%q\nwant=%q", idx, calls[idx].content, wantDualPrompt)
+		}
+		if !strings.Contains(calls[idx].content, "Shell on Windows: you have two shell tools") {
+			t.Fatalf("calls[%d] missing Windows dual-shell guide: %q", idx, calls[idx].content)
+		}
+		if !strings.Contains(calls[idx].content, "Your shell runs Bash on Windows") {
+			t.Fatalf("calls[%d] missing Windows Git Bash host environment guide: %q", idx, calls[idx].content)
+		}
+	}
+
+	// Production path (goos == "") still propagates negotiated query param and WindowsGitBashPath.
+	seenQueries = nil
+	calls = nil
+	runner.goos = ""
+	runner.WindowsGitBashReport = func() *bool { return report }
+	report = &enabled
+	if done, err := runner.Warmup(t.Context(), target); err != nil || !done {
+		t.Fatalf("host-GOOS Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if len(seenQueries) != 1 || seenQueries[0] != "windows_git_bash=1" || len(calls) != 1 || calls[0].bashPath != bashPath {
+		t.Fatalf("host-GOOS parity mismatch: queries=%q calls=%+v", seenQueries, calls)
+	}
+}

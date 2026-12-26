@@ -806,6 +806,13 @@ func run(args []string) (resultErr error) {
 		ToolGuide:            resolver.ToolGuide,
 		HostEnvironmentGuide: resolver.HostEnvironmentGuide,
 		TeamHubCLI:           teamhubBin != "",
+		WindowsGitBashPath:   resolvedGitBashPath,
+		WindowsGitBashReport: func() *bool {
+			if localDaemon == nil {
+				return nil
+			}
+			return localDaemon.WindowsGitBashReport()
+		},
 		ContextViewsDir:      filepath.Join(computer.StateDirectory, "context-views"),
 		DisableMicroPrefix:   !computer.UIFeatures.MicroPrefix,
 		PinnedSkills:         pinnedMinimalSkills,

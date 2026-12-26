@@ -321,10 +321,12 @@ type activePrefixWarmup struct {
 }
 
 type prefixWarmupRetryState struct {
-	fp          prefixWarmupFingerprint
-	attempts    int
-	nextRetryAt time.Time
-	timer       *time.Timer
+	fp           prefixWarmupFingerprint
+	attempts     int
+	nextRetryAt  time.Time
+	timer        *time.Timer
+	stopGen      uint64
+	awaitingIdle bool
 }
 
 func isPolyStrataEngine(engine string) bool {
@@ -625,22 +627,36 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 			if _, running := l.prefixWarmups[id]; running {
 				continue
 			}
+			// Never launch a competing oMLX background prefill while an active user
+			// Run or model_invoke holds a lease on this model. If a retry is already
+			// due, mark it awaitingIdle so releasing the final lease triggers it
+			// cleanly without leaving a dead timer-less retry entry.
+			if pending.target.WarmupMode == PrefixWarmupModeOMLXPrefill {
+				if act := l.activity[id]; act != nil && act.activeLeases > 0 {
+					if retry, ok := l.prefixWarmupRetries[id]; ok && retry.fp == pending.fp &&
+						retry.attempts <= maxRetries && !now.Before(retry.nextRetryAt) {
+						if retry.timer != nil {
+							retry.timer.Stop()
+							retry.timer = nil
+						}
+						retry.awaitingIdle = true
+						retry.stopGen = expectedStopGen
+						l.prefixWarmupRetries[id] = retry
+					}
+					continue
+				}
+			}
 			if retry, ok := l.prefixWarmupRetries[id]; ok && retry.fp == pending.fp {
 				if retry.attempts > maxRetries || now.Before(retry.nextRetryAt) {
 					continue
 				}
-				if retry.timer != nil {
-					retry.timer.Stop()
-					retry.timer = nil
+				if retry.timer != nil || retry.awaitingIdle {
+					if retry.timer != nil {
+						retry.timer.Stop()
+						retry.timer = nil
+					}
+					retry.awaitingIdle = false
 					l.prefixWarmupRetries[id] = retry
-				}
-			}
-			// Never launch a competing oMLX background prefill while an active user
-			// Run or model_invoke holds a lease on this model; leave it unmarked so
-			// the next idle Refresh warms cleanly without blocking first-token TTFT.
-			if pending.target.WarmupMode == PrefixWarmupModeOMLXPrefill {
-				if act := l.activity[id]; act != nil && act.activeLeases > 0 {
-					continue
 				}
 			}
 			l.wg.Add(1)
@@ -819,6 +835,7 @@ func (l *Library) recordPrefixWarmupFailureLocked(modelID string, fp prefixWarmu
 	state := prefixWarmupRetryState{
 		fp:       fp,
 		attempts: attempts,
+		stopGen:  expectedStopGen,
 	}
 	var delay time.Duration
 	if attempts <= l.prefixWarmupRetryLimit() {
@@ -848,6 +865,25 @@ func (l *Library) triggerPrefixWarmupRetry(modelID string, fp prefixWarmupFinger
 	l.mu.Unlock()
 	defer l.wg.Done()
 	l.reconcilePrefixWarmups(&snap, expectedStopGen)
+}
+
+func (l *Library) takeIdleDeferredPrefixWarmupRetryLocked(modelID string) bool {
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.current == nil || !l.current.Available {
+		return false
+	}
+	if l.isUnloadingLocked(modelID) || l.isEngineRestartingLocked(modelID) {
+		return false
+	}
+	retry, ok := l.prefixWarmupRetries[modelID]
+	if !ok || !retry.awaitingIdle || retry.stopGen != l.stopGen || retry.attempts > l.prefixWarmupRetryLimit() {
+		return false
+	}
+	if l.now().Before(retry.nextRetryAt) {
+		return false
+	}
+	retry.awaitingIdle = false
+	l.prefixWarmupRetries[modelID] = retry
+	return true
 }
 
 func (l *Library) notifyPrefixWarmupInvalidated(piModel string) {

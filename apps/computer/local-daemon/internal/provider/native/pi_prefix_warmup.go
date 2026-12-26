@@ -69,20 +69,18 @@ func WarmupPiPrefixWithResult(
 	if err != nil {
 		return 0, fmt.Errorf("encode Pi strata_pin payload: %w", err)
 	}
-	extraEnv := map[string]string{
-		piStrataPinEnvKey:  string(pinJSON),
-		piOMLXWarmupEnvKey: "",
+	deferExternal := "1"
+	if !usesMinimalSkillIndex(RunSpec{
+		Model:              model,
+		ContextWindow:      opts.ContextWindow,
+		DisableMicroPrefix: opts.DisableMicroPrefix,
+	}) {
+		deferExternal = "0"
 	}
-	if opts.ContextWindow > 0 || opts.DisableMicroPrefix {
-		if usesMinimalSkillIndex(RunSpec{
-			Model:              model,
-			ContextWindow:      opts.ContextWindow,
-			DisableMicroPrefix: opts.DisableMicroPrefix,
-		}) {
-			extraEnv[piDeferExternalMCPEnvKey] = "1"
-		} else {
-			extraEnv[piDeferExternalMCPEnvKey] = "0"
-		}
+	extraEnv := map[string]string{
+		piStrataPinEnvKey:        string(pinJSON),
+		piOMLXWarmupEnvKey:       "",
+		piDeferExternalMCPEnvKey: deferExternal,
 	}
 	return warmupPiPrefixCore(ctx, profile, piPrefixWarmupCoreParams{
 		scratchDir:       opts.ScratchDir,
@@ -121,11 +119,18 @@ type PiOMLXWarmupOptions struct {
 // --thinking level and reconciled against get_state before sending the warm-up
 // prompt. When mcpConfig configures managed MCP servers, Pi loads them and
 // exposes mcp__* tools in the warm-up turn's tool declarations.
-func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage) error {
-	_, err := WarmupPiPrefixWithResult(ctx, profile, PiPrefixWarmupOptions{
-		ScratchDir: dir,
-		WorkDir:    dir,
-	}, instructionsFile, model, effort, pin, mcpConfig)
+func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage, opts ...PiPrefixWarmupOptions) error {
+	var opt PiPrefixWarmupOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if strings.TrimSpace(opt.ScratchDir) == "" {
+		opt.ScratchDir = dir
+	}
+	if strings.TrimSpace(opt.WorkDir) == "" {
+		opt.WorkDir = dir
+	}
+	_, err := WarmupPiPrefixWithResult(ctx, profile, opt, instructionsFile, model, effort, pin, mcpConfig)
 	return err
 }
 

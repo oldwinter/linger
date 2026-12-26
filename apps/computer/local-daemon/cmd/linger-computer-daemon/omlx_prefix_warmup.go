@@ -64,6 +64,8 @@ type omlxPrefixWarmupRunner struct {
 	ToolGuide            string
 	HostEnvironmentGuide string
 	TeamHubCLI           bool
+	WindowsGitBashPath   string
+	WindowsGitBashReport func() *bool
 	ContextViewsDir      string
 	DisableMicroPrefix   bool
 	PinnedSkills         *native.PinnedMinimalSkillsCache
@@ -73,6 +75,7 @@ type omlxPrefixWarmupRunner struct {
 	HostTotalMemoryBytes uint64
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) error
+	goos                 string
 }
 
 func resolveOMLXWarmupEffort(target localmodels.PrefixWarmupTarget) string {
@@ -119,7 +122,22 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 	// transient fetch failures before oMLX warm-up do not wipe a valid pin.
 	gen := r.PinnedSkills.Reserve(target.PiModel)
 
-	bundle, supported, err := r.staticPrefixes(ctx, contentURL)
+	activeGitBashPath := strings.TrimSpace(r.WindowsGitBashPath)
+	var queryGitBash *bool
+	if r.WindowsGitBashReport != nil {
+		report := r.WindowsGitBashReport()
+		if report == nil || !*report {
+			activeGitBashPath = ""
+		}
+		if report != nil {
+			enabled := *report && activeGitBashPath != ""
+			queryGitBash = &enabled
+		}
+	} else if activeGitBashPath != "" {
+		enabled := true
+		queryGitBash = &enabled
+	}
+	bundle, supported, err := r.staticPrefixes(ctx, contentURL, queryGitBash)
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +182,12 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		}
 	}
 
-	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, false)
+	var guides []string
+	if r.goos != "" {
+		guides = lingercontext.PiDaemonStaticGuidesForGOOS(r.goos, r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, activeGitBashPath != "")
+	} else {
+		guides = lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, activeGitBashPath != "")
+	}
 	contextWindow := 0
 	if target.ContextTokens <= uint64(math.MaxInt) {
 		contextWindow = int(target.ContextTokens)
@@ -256,6 +279,7 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		Env:                 install.Environment,
 		Logger:              slog.Default(),
 		ManagedMCPExtension: r.ManagedMCPExtension,
+		WindowsGitBashPath:  activeGitBashPath,
 		LocalEngine:         localEngine,
 	}
 	run := r.RunWarmup
@@ -316,10 +340,18 @@ func (r *omlxPrefixWarmupRunner) httpClient() *http.Client {
 	return defaultOMLXPrefixFetchClient
 }
 
-func (r *omlxPrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string) (omlxStaticPrefixBundle, bool, error) {
+func (r *omlxPrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string, windowsGitBash *bool) (omlxStaticPrefixBundle, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, defaultOMLXPrefixFetchTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, contentURL+"/static-prefixes/v1", nil)
+	endpoint := contentURL + "/static-prefixes/v1"
+	if windowsGitBash != nil {
+		if *windowsGitBash {
+			endpoint += "?windows_git_bash=1"
+		} else {
+			endpoint += "?windows_git_bash=0"
+		}
+	}
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return omlxStaticPrefixBundle{}, false, err
 	}

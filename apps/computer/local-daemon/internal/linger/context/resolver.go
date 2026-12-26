@@ -132,7 +132,16 @@ const StaticPrefixEndMarker = "<!-- LINGER_STATIC_PREFIX_END -->"
 // PiDaemonStaticGuides returns the trusted Daemon static guides added before
 // StaticPrefixEndMarker for managed Pi Runs, keeping warm-up aligned byte for byte.
 func PiDaemonStaticGuides(serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
-	return daemonStaticGuidesFor("trusted", "pi", runtime.GOOS, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
+	return PiDaemonStaticGuidesForGOOS(runtime.GOOS, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
+}
+
+// PiDaemonStaticGuidesForGOOS returns PiDaemonStaticGuides evaluated for a
+// specific GOOS (defaulting to runtime.GOOS when empty).
+func PiDaemonStaticGuidesForGOOS(goos string, serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return daemonStaticGuidesFor("trusted", "pi", goos, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
 }
 
 func daemonStaticGuidesFor(hostAccess, runtimeType, goos string, serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {

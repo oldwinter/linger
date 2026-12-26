@@ -434,6 +434,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 
 	runSpec := native.RunSpec{
 		Dir:                workingDir,
+		SkillsDir:          spec.ContextWorkspaceDir(),
 		Model:              spec.Model,
 		DefaultModel:       spec.DefaultModel,
 		ContextWindow:      spec.ContextWindow,

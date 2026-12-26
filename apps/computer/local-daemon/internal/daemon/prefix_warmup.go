@@ -88,7 +88,7 @@ type PrefixWarmupRunner struct {
 	DiskIdleWaitTimeout  time.Duration
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	ProbeEffortMeta      func(ctx context.Context, target localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta
-	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
+	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage, opts ...native.PiPrefixWarmupOptions) error
 	RunRoomWarmup        func(ctx context.Context, profile native.Profile, opts native.PiPrefixWarmupOptions, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) (int, error)
 	RunOMLXRoomWarmup    func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error)
 }
@@ -278,6 +278,12 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 
 	// Warm the default effort into host RAM first so interactive default
 	// sessions get immediate KV prefix reuse before background SSD pins run.
+	warmupOpts := native.PiPrefixWarmupOptions{
+		ScratchDir:         workDir,
+		WorkDir:            workDir,
+		ContextWindow:      contextWindow,
+		DisableMicroPrefix: r.DisableMicroPrefix,
+	}
 	ramCtx, ramCancel := context.WithTimeout(ctx, timeout)
 	for _, item := range prepared {
 		pin := native.StrataPinSpec{
@@ -286,7 +292,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 			Resident:    "ram",
 			Anchor:      bundle.Marker,
 		}
-		if err := run(ramCtx, profile, workDir, item.instructionsPath, target.PiModel, ramEffort, pin, mcpConfig); err != nil {
+		if err := run(ramCtx, profile, workDir, item.instructionsPath, target.PiModel, ramEffort, pin, mcpConfig, warmupOpts); err != nil {
 			ramCancel()
 			return false, err
 		}
@@ -348,7 +354,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 					idleWaitCancel()
 				}
 				stepCtx, stepCancel := context.WithTimeout(baseStepCtx, timeout)
-				stepErr := run(stepCtx, profile, workDir, item.instructionsPath, target.PiModel, effort, pin, mcpConfig)
+				stepErr := run(stepCtx, profile, workDir, item.instructionsPath, target.PiModel, effort, pin, mcpConfig, warmupOpts)
 				stepCancel()
 				preemptedByLease := isPreempted != nil && isPreempted()
 				if releaseIdle != nil {
@@ -526,7 +532,7 @@ func (d *Daemon) applyPinnedMinimalSkills(spec *provider.OperationSpec) {
 	}
 	effectiveModel := resolveEffectivePiModel(spec.Model, spec.DefaultModel)
 	pinned := d.pinnedMinimalSkills.Get(effectiveModel)
-	prefixBlock, extraBlock, matched := native.SplitPinnedPiMinimalSkills(spec.WorkingDirectory, pinned)
+	prefixBlock, extraBlock, matched := native.SplitPinnedPiMinimalSkills(spec.ContextWorkspaceDir(), pinned)
 	if !matched {
 		return
 	}
@@ -566,6 +572,7 @@ func (d *Daemon) reuseOrApplyPinnedMinimalSkills(
 		spec.DefaultModel == prepared.DefaultModel &&
 		spec.ContextWindow == prepared.ContextWindow &&
 		spec.WorkingDirectory == prepared.WorkingDirectory &&
+		spec.ContextWorkspaceDir() == prepared.ContextWorkspaceDir() &&
 		spec.SystemPrompt == prePinnedSystemPrompt &&
 		spec.StaticPrefixBytes == prePinnedStaticPrefixBytes {
 		spec.SystemPrompt = prepared.SystemPrompt

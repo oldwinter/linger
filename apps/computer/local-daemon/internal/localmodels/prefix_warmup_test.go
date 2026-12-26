@@ -1860,3 +1860,162 @@ func TestPrefixWarmupCancelFailsClosedBeforeFirstRefresh(t *testing.T) {
 		t.Fatalf("post-refresh cancelPrefixWarmup invalidated = %q, want [%q]", got, piModel)
 	}
 }
+
+func TestPrefixWarmupRetryDeferredByActiveOMLXLeaseResumesOnRelease(t *testing.T) {
+	newOMLXServer := func(t *testing.T) *OMLXBackend {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e","context_length":65536,"memory_bytes":6442450944}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+		return backend
+	}
+
+	t.Run("due_retry_timer_fires_during_active_lease_then_executes_on_release", func(t *testing.T) {
+		backend := newOMLXServer(t)
+		var calls atomic.Int32
+		firstFailed := make(chan struct{}, 1)
+
+		library := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+			WarmupOMLXPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case firstFailed <- struct{}{}:
+					default:
+					}
+					return false, errors.New("transient startup 503")
+				}
+				return true, nil
+			},
+		})
+		library.prefixWarmupRetryBaseDelay = 40 * time.Millisecond
+		t.Cleanup(library.Close)
+
+		snap := library.Refresh(context.Background())
+		if !snap.Available || len(snap.Models) != 1 {
+			t.Fatalf("unexpected oMLX snapshot: %+v", snap)
+		}
+		piModel := snap.Models[0].PiModel
+		modelID := snap.Models[0].ID
+
+		select {
+		case <-firstFailed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial warmup failure")
+		}
+		waitFor(t, "initial failure arms retry timer", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			r, ok := library.prefixWarmupRetries[modelID]
+			return ok && r.attempts == 1 && r.timer != nil && len(library.prefixWarmups) == 0
+		})
+
+		// Acquire a live lease before the 40ms retry timer fires.
+		release := library.AcquireUse(piModel)
+
+		// Wait until the due retry timer fires during the active lease and marks awaitingIdle.
+		waitFor(t, "due retry timer defers cleanly while lease active", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			r, ok := library.prefixWarmupRetries[modelID]
+			return ok && r.attempts == 1 && r.timer == nil && r.awaitingIdle
+		})
+		if calls.Load() != 1 {
+			t.Fatalf("calls while lease active = %d, want 1", calls.Load())
+		}
+
+		// Releasing the lease resumes the deferred retry automatically without any Refresh().
+		release()
+		waitFor(t, "deferred retry executes and succeeds after lease release", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed[modelID]
+			_, hasRetry := library.prefixWarmupRetries[modelID]
+			return calls.Load() == 2 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+	})
+
+	t.Run("in_flight_retry_preempted_by_lease_resumes_on_release", func(t *testing.T) {
+		backend := newOMLXServer(t)
+		var calls atomic.Int32
+		retryStarted := make(chan struct{}, 1)
+		retryCanceled := make(chan struct{}, 1)
+
+		library := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+			WarmupOMLXPrefix: func(ctx context.Context, _ PrefixWarmupTarget) (bool, error) {
+				switch calls.Add(1) {
+				case 1:
+					return false, errors.New("initial transient failure")
+				case 2:
+					select {
+					case retryStarted <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case retryCanceled <- struct{}{}:
+					default:
+					}
+					return false, ctx.Err()
+				default:
+					return true, nil
+				}
+			},
+		})
+		library.prefixWarmupRetryBaseDelay = 25 * time.Millisecond
+		t.Cleanup(library.Close)
+
+		snap := library.Refresh(context.Background())
+		if !snap.Available || len(snap.Models) != 1 {
+			t.Fatalf("unexpected oMLX snapshot: %+v", snap)
+		}
+		piModel := snap.Models[0].PiModel
+		modelID := snap.Models[0].ID
+
+		select {
+		case <-retryStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retry attempt 2 to start")
+		}
+
+		// Preempting the in-flight retry marks awaitingIdle so releasing the lease resumes it.
+		release := library.AcquireUse(piModel)
+		select {
+		case <-retryCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for AcquireUse to cancel in-flight retry")
+		}
+		library.mu.Lock()
+		r, ok := library.prefixWarmupRetries[modelID]
+		library.mu.Unlock()
+		if !ok || !r.awaitingIdle || r.timer != nil {
+			t.Fatalf("retry state after preemption = (ok=%t, %+v), want awaitingIdle=true timer=nil", ok, r)
+		}
+
+		release()
+		waitFor(t, "preempted retry resumes and succeeds after lease release", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed[modelID]
+			_, hasRetry := library.prefixWarmupRetries[modelID]
+			return calls.Load() == 3 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+	})
+}

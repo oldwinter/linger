@@ -1183,3 +1183,101 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		}
 	})
 }
+
+func TestWarmupPiPrefixDeferExternalMCPAndOptionsForwarding(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static prefix"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillsDir := filepath.Join(temp, "workspace", ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pin := StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram"}
+
+	for _, tc := range []struct {
+		name              string
+		ambientDefer      string
+		opts              []PiPrefixWarmupOptions
+		wantDeferExternal string
+		wantSkillsDir     string
+	}{
+		{
+			name:              "default_without_opts_overrides_ambient_zero_to_one",
+			ambientDefer:      "0",
+			wantDeferExternal: "1",
+		},
+		{
+			name:              "disable_micro_prefix_64k_overrides_ambient_one_to_zero_and_forwards_skills",
+			ambientDefer:      "1",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 64 * 1024, DisableMicroPrefix: true, SkillsDir: skillsDir}},
+			wantDeferExternal: "0",
+			wantSkillsDir:     skillsDir,
+		},
+		{
+			name:              "disable_micro_prefix_16k_defers_external_mcp",
+			ambientDefer:      "0",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 16 * 1024, DisableMicroPrefix: true}},
+			wantDeferExternal: "1",
+		},
+		{
+			name:              "default_micro_prefix_128k_defers_external_mcp",
+			ambientDefer:      "0",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 128 * 1024, DisableMicroPrefix: false}},
+			wantDeferExternal: "1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argvPath := filepath.Join(temp, tc.name+"-argv.txt")
+			recordPath := filepath.Join(temp, tc.name+"-record.json")
+			profile := Profile{
+				Program:             program,
+				ManagedMCPExtension: extPath,
+				Env: map[string]string{
+					piFakeEnv:                "prefix-warmup",
+					piFakeArgvEnv:            argvPath,
+					piFakeRecordEnv:          recordPath,
+					piDeferExternalMCPEnvKey: tc.ambientDefer,
+				},
+			}
+			if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil, tc.opts...); err != nil {
+				t.Fatalf("WarmupPiPrefix: %v", err)
+			}
+			rawRec, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rec struct {
+				DeferExternalMCP string `json:"defer_external_mcp"`
+			}
+			if err := json.Unmarshal(rawRec, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if rec.DeferExternalMCP != tc.wantDeferExternal {
+				t.Fatalf("LINGER_PI_DEFER_EXTERNAL_MCP = %q, want %q", rec.DeferExternalMCP, tc.wantDeferExternal)
+			}
+			rawArgv, err := os.ReadFile(argvPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			argv := strings.Split(strings.TrimSpace(string(rawArgv)), "\n")
+			skillIdx := slices.Index(argv, "--skill")
+			if tc.wantSkillsDir != "" {
+				if skillIdx < 0 || skillIdx+1 >= len(argv) || argv[skillIdx+1] != tc.wantSkillsDir {
+					t.Fatalf("argv = %q, want --skill %q", argv, tc.wantSkillsDir)
+				}
+			} else if skillIdx >= 0 {
+				t.Fatalf("argv unexpectedly passed --skill: %q", argv)
+			}
+		})
+	}
+}
