@@ -1061,15 +1061,26 @@ func run(args []string) (resultErr error) {
 			}
 			return client, true
 		},
-		WindowsGitBash:                daemonWindowsGitBash,
-		LocalModels:                   localModels,
-		LocalModelsStateDir:           localModelsStateDir,
-		DefaultIdleUnloadTTL:          idleUnloadTTL,
-		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:            downloadSourceFile,
-		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
-		DownloadSourceEnv:             baseProviderEnvironment,
-		AntigravityEnv:                currentProviderEnvironment,
+		WindowsGitBash:           daemonWindowsGitBash,
+		LocalModels:              localModels,
+		LocalModelsStateDir:      localModelsStateDir,
+		DefaultIdleUnloadTTL:     idleUnloadTTL,
+		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:       downloadSourceFile,
+		LegacyDownloadSourceFile: legacyDownloadSourceFile,
+		DownloadSourceEnv:        baseProviderEnvironment,
+		AntigravityEnv:           currentProviderEnvironment,
+		AntigravityCLIExecutable: func(ctx context.Context, _ map[string]string) string {
+			installed, ok, err := providerCatalog.Lookup(ctx, "antigravity")
+			if err != nil || !ok {
+				return ""
+			}
+			exe := strings.TrimSpace(installed.ExecutablePath)
+			if exe == "" || localworkspace.IsCustomAntigravityWrapperPath(exe, installed.ExecutableOverride) {
+				return ""
+			}
+			return exe
+		},
 		OnAntigravityRefreshRequested: antigravityRefreshRequester(runtimeRefreshTarget),
 		LocalSpeech:                   localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
