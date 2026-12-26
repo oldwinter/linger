@@ -479,8 +479,26 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
       </QueryClientProvider>,
     );
 
-    // Card 1 opens automatically on Desktop for brand-new Simple Mode user.
+    // Card 1 opens automatically on Desktop for brand-new Everyday Mode user.
     expect(await screen.findByTestId("onboarding-lx-card-1")).toBeVisible();
+    // "Try it" is secondary so "Continue" stays the single primary CTA.
+    const tryShortcutBtn = screen.getByTestId("onboarding-lx-try-shortcut");
+    expect(tryShortcutBtn).not.toHaveClass("bg-primary");
+    expect(tryShortcutBtn).toHaveClass("border-border");
+    expect(screen.getByTestId("onboarding-lx-next")).toHaveClass("bg-primary");
+
+    // Advanced shortcut presets & desktop tray/island toggles stay collapsed by default.
+    const customizeDisclosure = screen.getByTestId(
+      "onboarding-lx-step1-customize",
+    );
+    expect(customizeDisclosure).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByTestId("onboarding-lx-step1-customize-panel"),
+    ).toBeNull();
+
+    // Expanding the disclosure reveals shortcut presets & tray/island toggles.
+    fireEvent.click(customizeDisclosure);
+    expect(customizeDisclosure).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByTestId("onboarding-lx-toggle-tray")).toHaveAttribute(
       "aria-checked",
       "true",
@@ -550,6 +568,22 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
 
     fireEvent.click(screen.getByTestId("onboarding-lx-next"));
     expect(await screen.findByTestId("onboarding-lx-card-2")).toBeVisible();
+    // Step 2 shows calm plain-language assurance and canonical Everyday/Engineering Mode copy,
+    // tucking technical radar pills behind the "Technical details" disclosure by default.
+    expect(screen.getByTestId("onboarding-lx-card-2")).toHaveTextContent(
+      /Everyday Mode.*Engineering Mode/,
+    );
+    expect(screen.getByTestId("onboarding-lx-calm-assurance")).toBeVisible();
+    expect(screen.queryByTestId("onboarding-lx-tech-details-panel")).toBeNull();
+    expect(screen.getByTestId("onboarding-lx-bg-download")).toHaveTextContent(
+      "50%",
+    );
+
+    // Expanding Technical details reveals hardware, Ed25519, 0 B outbound, and engine pills.
+    const techToggle = screen.getByTestId("onboarding-lx-tech-details-toggle");
+    expect(techToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(techToggle);
+    expect(techToggle).toHaveAttribute("aria-expanded", "true");
     expect(
       screen.getByTestId("onboarding-lx-zero-outbound-pill"),
     ).toHaveTextContent("0 B outbound");
@@ -558,9 +592,6 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
     );
     expect(screen.getByTestId("onboarding-lx-engine-pills")).toHaveTextContent(
       "Ollama",
-    );
-    expect(screen.getByTestId("onboarding-lx-bg-download")).toHaveTextContent(
-      "50%",
     );
 
     const organizeStarter = screen.getByTestId(
@@ -684,8 +715,21 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
     expect(
       screen.getByTestId("onboarding-lx-milestone-quick_panel"),
     ).toHaveTextContent("Desktop app");
+    // Honest Milestone 1 & Milestone 6 copy and aligned Hide checklist button (S1-04).
+    expect(
+      screen.getByTestId("onboarding-lx-milestone-first_chat"),
+    ).not.toHaveTextContent(/green local badge/i);
+    expect(
+      screen.getByTestId("onboarding-lx-milestone-expert_preview"),
+    ).toHaveTextContent(/Engineering Mode/i);
+    expect(
+      screen.getByTestId("onboarding-lx-milestone-expert_preview"),
+    ).not.toHaveTextContent(/without changing your default/i);
+    expect(screen.getByTestId("onboarding-lx-hide-pill")).toHaveTextContent(
+      "Hide checklist",
+    );
 
-    // Hide home pill removes the topbar pill cleanly.
+    // Hide checklist removes the topbar pill cleanly.
     fireEvent.click(screen.getByTestId("onboarding-lx-hide-pill"));
     await waitFor(() =>
       expect(

@@ -807,7 +807,7 @@ describe("AccountMenu unsaved document logout confirmation", () => {
       <InterfaceContext
         value={
           {
-            simple: true,
+            simple: false,
             preview: false,
             choose: vi.fn(),
           } as unknown as React.ContextType<typeof InterfaceContext>
@@ -825,15 +825,128 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
 
     const menu = await openMenu();
-    const switchToEngineering = within(menu).getByRole("menuitem", {
-      name: "Switch to Engineering",
+    const switchToEveryday = within(menu).getByRole("menuitem", {
+      name: "Switch to Everyday",
     });
-    expect(switchToEngineering).toBeVisible();
+    expect(switchToEveryday).toBeVisible();
     const gatewayOption = within(menu).getByRole("menuitem", {
       name: "Gateway Mode",
     });
     fireEvent.click(gatewayOption);
     await waitFor(() => expect(enter).toHaveBeenCalledWith(undefined));
+  });
+
+  it("prunes Everyday AccountMenu to <= 6 calm items and removes the permanent Evolution Atlas red dot in both modes (S1-08)", async () => {
+    installDesktop(
+      { kind: "idle" },
+      {
+        diagnostics: { save: vi.fn(async () => {}) },
+        gatewayMode: {
+          getState: vi.fn(),
+          checkBusy: vi.fn(),
+          enter: vi.fn(),
+          exit: vi.fn(),
+          onState: vi.fn(() => () => {}),
+        },
+      },
+    );
+    const onboardingValue = {
+      completedCount: 1,
+      totalCount: 6,
+      state: { checklistDismissed: false, milestones: {} },
+      openGuide: vi.fn(),
+      openPhonePairing: vi.fn(),
+      setChecklistOpen: vi.fn(),
+    } as unknown as React.ContextType<typeof OnboardingLxContext>;
+
+    const view = render(
+      <InterfaceContext
+        value={
+          {
+            simple: true,
+            preview: false,
+            choose: vi.fn(),
+          } as unknown as React.ContextType<typeof InterfaceContext>
+        }
+      >
+        <OnboardingLxContext value={onboardingValue}>
+          <AccountMenu
+            identity={identity}
+            isPending={false}
+            onLogout={vi.fn()}
+            onNavigate={vi.fn()}
+            onOpenEvolutionAtlas={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenWrapped={vi.fn()}
+            tenantId="tenant-1"
+          />
+        </OnboardingLxContext>
+      </InterfaceContext>,
+    );
+
+    const everydayMenu = await openMenu();
+    const everydayItems = within(everydayMenu).getAllByRole("menuitem");
+    expect(everydayItems.length).toBeLessThanOrEqual(6);
+    expect(
+      within(everydayMenu).queryByTestId("account-menu-atmosphere-toggle"),
+    ).toBeNull();
+    expect(
+      within(everydayMenu).queryByTestId("account-menu-evolution-dot"),
+    ).toBeNull();
+    for (const hidden of [
+      "Gateway Mode",
+      "Save diagnostics",
+      "Evolution Atlas",
+      "LingerX Wrapped",
+      "Onboarding Guide",
+    ]) {
+      expect(
+        within(everydayMenu).queryByRole("menuitem", { name: hidden }),
+      ).toBeNull();
+    }
+    expect(
+      within(everydayMenu).getByRole("menuitem", {
+        name: /Getting started checklist/,
+      }),
+    ).toBeVisible();
+
+    // Engineering Mode keeps full power items while still omitting the permanent red dot on Evolution Atlas.
+    view.rerender(
+      <InterfaceContext
+        value={
+          {
+            simple: false,
+            preview: false,
+            choose: vi.fn(),
+          } as unknown as React.ContextType<typeof InterfaceContext>
+        }
+      >
+        <OnboardingLxContext value={onboardingValue}>
+          <AccountMenu
+            identity={identity}
+            isPending={false}
+            onLogout={vi.fn()}
+            onNavigate={vi.fn()}
+            onOpenEvolutionAtlas={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenWrapped={vi.fn()}
+            tenantId="tenant-1"
+          />
+        </OnboardingLxContext>
+      </InterfaceContext>,
+    );
+    expect(
+      within(everydayMenu).getByRole("menuitem", { name: "Evolution Atlas" }),
+    ).toBeVisible();
+    expect(
+      within(everydayMenu).queryByTestId("account-menu-evolution-dot"),
+    ).toBeNull();
+    expect(
+      within(everydayMenu).getByRole("menuitem", { name: "Gateway Mode" }),
+    ).toBeVisible();
+    expect(
+      within(everydayMenu).getByRole("menuitem", { name: "Save diagnostics" }),
+    ).toBeVisible();
   });
 
   it("supports roving tabIndex and Arrow keys on the theme radiogroup and mutes Live Atmosphere in Pure Black OLED", async () => {

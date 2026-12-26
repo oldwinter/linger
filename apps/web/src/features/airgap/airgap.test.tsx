@@ -198,6 +198,28 @@ describe("Air-Gapped Mode Web UI", () => {
     expect(setEnabled).not.toHaveBeenCalled();
   });
 
+  it("renders zero DOM footprint when Air-Gapped Mode is inactive and popover is closed (S1-07)", () => {
+    const { container } = renderWithAirgap(
+      <AirgapCapsule tenantId="tenant_1" />,
+      {
+        available: true,
+        enabled: false,
+        busy: false,
+        error: null,
+        blockedCount: 0,
+        enforcement: {
+          desktop: "inactive",
+          daemon: "inactive",
+          teamhub: "inactive",
+          nodeServices: "inactive",
+        },
+      },
+    );
+
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByTestId("airgap-capsule-trigger")).toBeNull();
+  });
+
   it("portals AirgapPopover into document.body with no-drag guards and closes on Escape or outside click", () => {
     renderWithAirgap(
       <div className="overflow-hidden" data-testid="clipping-header">
@@ -205,13 +227,13 @@ describe("Air-Gapped Mode Web UI", () => {
       </div>,
       {
         available: true,
-        enabled: false,
+        enabled: true,
         blockedCount: 0,
         enforcement: {
-          desktop: "inactive",
-          daemon: "inactive",
-          teamhub: "inactive",
-          nodeServices: "inactive",
+          desktop: "active",
+          daemon: "active",
+          teamhub: "active",
+          nodeServices: "active",
         },
       },
     );
