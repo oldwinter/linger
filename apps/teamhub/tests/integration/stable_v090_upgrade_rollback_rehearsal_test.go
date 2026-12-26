@@ -7,16 +7,18 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/demodata"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 )
 
 const (
@@ -95,20 +97,73 @@ func captureStableRehearsalDigest(ctx context.Context, t *testing.T, db *sql.DB)
 		t.Fatalf("capture rehearsal row counts: %v", err)
 	}
 
+	// Independently compute the expected package identity from the seeded file.
+	file := skill.PackageFile{Path: "SKILL.md", SizeBytes: 1}
+	for i := range file.SHA256 {
+		file.SHA256[i] = 0x32
+	}
+	wantHash := skill.CanonicalPackageDigest([]skill.PackageFile{file})
 	var canonicalPayload string
 	if err := db.QueryRowContext(ctx, `
 		SELECT concat_ws(
 			'|',
 			coalesce((SELECT string_agg(email, ',' ORDER BY email) FROM public.accounts), ''),
 			coalesce((SELECT string_agg(tenant_id || ':' || owner_actor_id || ':' || rules::text, ';' ORDER BY tenant_id, owner_actor_id) FROM public.proactive_guidelines), ''),
-			coalesce((SELECT string_agg(skill_id || ':' || name, ',' ORDER BY skill_id) FROM public.skills), '')
+			coalesce((SELECT string_agg(skill_id || ':' || name, ',' ORDER BY skill_id) FROM public.skills), ''),
+			s.latest_manifest_id, m.state, m.package_state, m.sealed_at, encode(m.content_hash, 'hex')
 		)
-	`).Scan(&canonicalPayload); err != nil {
-		t.Fatalf("capture rehearsal canonical digest: %v", err)
+		FROM public.skills s
+		JOIN public.skill_manifests m ON m.skill_id = s.skill_id AND m.manifest_id = s.latest_manifest_id
+		WHERE s.skill_id = 'rehearsal_skill_alpha' AND s.latest_manifest_id = 'manifest_rehearsal-alpha'
+		  AND m.state = 'active' AND m.package_state = 'sealed' AND m.sealed_at IS NOT NULL
+		  AND m.content_hash = $1
+	`, wantHash[:]).Scan(&canonicalPayload); err != nil {
+		t.Fatalf("capture rehearsal digest with linked active sealed manifest and expected hash: %v", err)
 	}
 	sum := sha256.Sum256([]byte(canonicalPayload))
 	digest.DataSHA256 = hex.EncodeToString(sum[:])
 	return digest
+}
+
+func assertStableTailSchema(ctx context.Context, t *testing.T, db *sql.DB, targetVersion int64, upgraded bool) {
+	t.Helper()
+	// 01043 deliberately keeps the origin binding across Down. All reversible
+	// tail columns must be gone before reapplying any IF NOT EXISTS statements.
+	var mismatch string
+	if err := db.QueryRowContext(ctx, `
+		SELECT coalesce(string_agg(rel || '.' || col, ', '), '')
+		FROM (VALUES
+		    ('public.accounts', 'generation_language', $1::boolean),
+		    ('public.personal_profile_revisions', 'language', $1),
+		    ('public.proactive_pending_wakes', 'plan_item_ids', $1),
+		    ('memory_index.tracking_items', 'notified_message_ids', $1),
+		    ('public.agent_local_runs', 'claim_not_before', $1),
+		    ('public.document_versions', 'image_width', $2::boolean),
+		    ('public.document_versions', 'image_height', $2),
+		    ('public.system_model_routes', 'runtime_temperature', true),
+		    ('public.trust_a2a_exchanges', 'origin_room_id', true)
+		) AS expected(rel, col, present)
+		WHERE EXISTS (
+		    SELECT 1 FROM pg_attribute
+		    WHERE attrelid = rel::regclass AND attname = col AND NOT attisdropped
+		) <> present
+	`, upgraded, upgraded && targetVersion >= 1044).Scan(&mismatch); err != nil || mismatch != "" {
+		t.Fatalf("tail column mismatch (upgraded=%v): %s err=%v", upgraded, mismatch, err)
+	}
+	var objectsReady bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT (to_regclass('memory_source.meeting_summary_inputs') IS NOT NULL) = $1
+		   AND (to_regclass('memory_index.tracking_item_revision_seq') IS NOT NULL) = $1
+		   AND (to_regprocedure('public.agent_local_run_is_background_only(text)') IS NOT NULL) = $1
+		   AND (to_regclass('public.gallery_hidden_items') IS NOT NULL) = $2
+		   AND EXISTS (
+		       SELECT 1 FROM pg_proc
+		       WHERE pronamespace = 'public'::regnamespace AND proname = 'place_agent_inbox_input'
+		         AND (pg_get_functiondef(oid) LIKE '%v_msg_fold_key%') = $1
+		   )
+	`, upgraded, upgraded && targetVersion >= 1044).Scan(&objectsReady); err != nil || !objectsReady {
+		t.Fatalf("tail object mismatch (upgraded=%v) err=%v", upgraded, err)
+	}
 }
 
 func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.DB, expectedRules string, targetVersion int64) {
@@ -131,23 +186,12 @@ func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.D
 		t.Fatalf("synthetic v0.9.0 guidelines/mandate preserved=%v err=%v", preserved, err)
 	}
 
+	assertStableTailSchema(ctx, t, db, targetVersion, true)
 	var schemaReady bool
 	if err := db.QueryRowContext(ctx, `
 		SELECT to_regclass('public.work_item_acceptance') IS NOT NULL
 		   AND to_regclass('public.task_budgets') IS NOT NULL
 		   AND to_regclass('public.task_budget_members') IS NOT NULL
-		   AND EXISTS(
-		       SELECT 1 FROM information_schema.columns
-		       WHERE table_schema = 'public' AND table_name = 'system_model_routes' AND column_name = 'runtime_temperature'
-		   )
-		   AND EXISTS(
-		       SELECT 1 FROM information_schema.columns
-		       WHERE table_schema = 'public' AND table_name = 'agent_local_runs' AND column_name = 'claim_not_before'
-		   )
-		   AND EXISTS(
-		       SELECT 1 FROM information_schema.columns
-		       WHERE table_schema = 'public' AND table_name = 'trust_a2a_exchanges' AND column_name = 'origin_room_id'
-		   )
 		   AND EXISTS(
 		       SELECT 1 FROM pg_trigger
 		       WHERE tgname = 'system_model_routes_clear_temp_on_follow' AND NOT tgisinternal
@@ -156,11 +200,6 @@ func assertUpgradedSchemaInvariants(ctx context.Context, t *testing.T, db *sql.D
 		       SELECT 1 FROM pg_constraint
 		       WHERE conname = 'agent_registrations_placement_check'
 		         AND pg_get_constraintdef(oid) LIKE '%''dsh''%'
-		   )
-		   AND EXISTS(
-		       SELECT 1 FROM pg_proc
-		       WHERE proname = 'place_agent_inbox_input'
-		         AND pg_get_functiondef(oid) LIKE '%v_msg_fold_key%'
 		   )
 	`).Scan(&schemaReady); err != nil || !schemaReady {
 		t.Fatalf("post-v0.9.0 upgraded schema invariants ready=%v err=%v", schemaReady, err)
@@ -238,6 +277,12 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if baselineDigest.AccountsCount == 0 || baselineDigest.GuidelinesCount != 1 || baselineDigest.SkillsCount != 1 {
 		t.Fatalf("unexpected synthetic v0.9.0 baseline counts: %+v", baselineDigest)
 	}
+	checkData := func(db *sql.DB) {
+		t.Helper()
+		if got := captureStableRehearsalDigest(ctx, t, db); got != baselineDigest {
+			t.Fatalf("synthetic data drift: got %+v want %+v", got, baselineDigest)
+		}
+	}
 
 	// Phase 3: Capture an exact pre-upgrade PostgreSQL snapshot before running migrations > 01015.
 	// Using PostgreSQL's native TEMPLATE snapshot guarantees deterministic rollback parity
@@ -248,15 +293,13 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("upgrade v0.9.0 -> HEAD failed: %v", err)
 	}
+	db := openMigrationTestDatabase(t, databaseURL)
+	checkData(db)
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("idempotent repeat migrations.Up failed: %v", err)
 	}
-	db := openMigrationTestDatabase(t, databaseURL)
 	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
-	upgradedDigest := captureStableRehearsalDigest(ctx, t, db)
-	if upgradedDigest != baselineDigest {
-		t.Fatalf("synthetic data mutated across v0.9.0 -> HEAD upgrade: got %+v want %+v", upgradedDigest, baselineDigest)
-	}
+	checkData(db)
 
 	// Phase 5 (Rollback Path A): Verify reversible tail step-down (HEAD -> 1035),
 	// fail-closed forward-only barrier at 01035, and clean forward recovery back to HEAD.
@@ -271,19 +314,25 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	if err != nil || tailVersion != stableForwardOnlyBarrier {
 		t.Fatalf("tail rollback version=%d want=%d err=%v", tailVersion, stableForwardOnlyBarrier, err)
 	}
-	if _, err := provider.DownTo(ctx, stableForwardOnlyBarrier-1); err == nil || !strings.Contains(strings.ToLower(err.Error()), "forward-only") {
-		t.Fatalf("expected forward-only guard at %d, got err=%v", stableForwardOnlyBarrier, err)
+	assertStableTailSchema(ctx, t, db, targetVersion, false)
+	checkData(db)
+	_, err = provider.DownTo(ctx, stableForwardOnlyBarrier-1)
+	var partial *goose.PartialError
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &partial) || partial.Failed.Source.Version != stableForwardOnlyBarrier ||
+		!errors.As(err, &pgErr) || pgErr.Code != "P0001" {
+		t.Fatalf("expected PostgreSQL P0001 at forward-only migration %d, got err=%v", stableForwardOnlyBarrier, err)
 	}
 	if version, err := provider.GetDBVersion(ctx); err != nil || version != stableForwardOnlyBarrier {
 		t.Fatalf("blocked rollback left version=%d, want %d, err=%v", version, stableForwardOnlyBarrier, err)
 	}
+	assertStableTailSchema(ctx, t, db, targetVersion, false)
+	checkData(db)
 	if err := migrations.Up(ctx, databaseURL); err != nil {
 		t.Fatalf("re-upgrade after tail rollback failed: %v", err)
 	}
 	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, targetVersion)
-	if recoveredDigest := captureStableRehearsalDigest(ctx, t, db); recoveredDigest != baselineDigest {
-		t.Fatalf("synthetic data drifted after tail rollback + re-upgrade: got %+v want %+v", recoveredDigest, baselineDigest)
-	}
+	checkData(db)
 
 	// Phase 6 (Rollback Path B): Restore pre-upgrade snapshot to a fresh isolated DB,
 	// verify exact v0.9.0 (01015) schema & data parity, then re-upgrade cleanly to HEAD.
@@ -304,22 +353,17 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	`).Scan(&hasPostUpgradeColumn); err != nil || hasPostUpgradeColumn {
 		t.Fatalf("restored v0.9.0 DB unexpectedly retained post-upgrade columns=%v err=%v", hasPostUpgradeColumn, err)
 	}
-	restoredDigest := captureStableRehearsalDigest(ctx, t, restoredDB)
-	if restoredDigest != baselineDigest {
-		t.Fatalf("restored v0.9.0 snapshot digest mismatch: got %+v want %+v", restoredDigest, baselineDigest)
-	}
+	checkData(restoredDB)
 
 	if err := migrations.Up(ctx, restoreURL); err != nil {
 		t.Fatalf("re-upgrade from restored v0.9.0 snapshot failed: %v", err)
 	}
+	checkData(restoredDB)
 	if err := migrations.Up(ctx, restoreURL); err != nil {
 		t.Fatalf("repeat idempotent upgrade after snapshot restore failed: %v", err)
 	}
 	assertUpgradedSchemaInvariants(ctx, t, restoredDB, syntheticRules, targetVersion)
-	finalDigest := captureStableRehearsalDigest(ctx, t, restoredDB)
-	if finalDigest != baselineDigest {
-		t.Fatalf("final re-upgraded digest mismatch: got %+v want %+v", finalDigest, baselineDigest)
-	}
+	checkData(restoredDB)
 	t.Logf("PASS: v0.9.0 (%d) -> HEAD (%d) upgrade, tail rollback/forward-only barrier, snapshot restore rollback, and re-upgrade verified (sha256=%s)",
-		stableV090MigrationVersion, targetVersion, fmt.Sprintf("%.16s", finalDigest.DataSHA256))
+		stableV090MigrationVersion, targetVersion, fmt.Sprintf("%.16s", baselineDigest.DataSHA256))
 }

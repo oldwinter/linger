@@ -23,6 +23,7 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -39,6 +40,8 @@ import {
   DAY_MS,
   STABLE_SOAK_MS,
   hasRequiredAssets,
+  isStableVersion,
+  normalizeVersion,
   requiredAssetsForVersion,
   selectStableRelease,
   weekStart,
@@ -72,7 +75,12 @@ function canonicalizePath(targetPath) {
 }
 
 function isSameOrDescendant(candidate, parent) {
-  return candidate === parent || candidate.startsWith(`${parent}${path.sep}`);
+  const relative = path.relative(parent.toLowerCase(), candidate.toLowerCase());
+  return (
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 }
 
 export function forbiddenLiveUserDirectories(
@@ -93,9 +101,25 @@ export function forbiddenLiveUserDirectories(
       path.join(root, ".config", "lingerx"),
       path.join(root, ".local", "share", "linger"),
       path.join(root, ".local", "share", "lingerx"),
+      path.join(root, ".local", "state", "linger"),
+      path.join(root, ".local", "state", "lingerx"),
+      path.join(root, ".cache", "linger"),
+      path.join(root, ".cache", "lingerx"),
+      path.join(root, "AppData", "Local", "Linger"),
+      path.join(root, "AppData", "Local", "LingerX"),
+      path.join(root, "AppData", "Roaming", "Linger"),
+      path.join(root, "AppData", "Roaming", "LingerX"),
     );
   }
-  for (const key of ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+  if (env.LINGER_HOME?.trim()) entries.push(env.LINGER_HOME.trim());
+  for (const key of [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+  ]) {
     const raw = String(env?.[key] ?? "").trim();
     if (!raw) continue;
     for (const xdgRoot of [path.resolve(raw), canonicalizePath(raw)]) {
@@ -116,18 +140,68 @@ export function assertSafeOutputPath(
   env = process.env,
 ) {
   if (!outputPath) return;
+  const reject = () => {
+    throw new Error(
+      "Isolation violation: use a new report under test-results/ or a private linger-rehearsal-* temporary directory",
+    );
+  };
+  if (
+    outputPath
+      .split(/[\\/]/)
+      .some((part) => /^\.git[. ]*$/i.test(part) || part === "..") ||
+    /[\\/]$/.test(outputPath) ||
+    (process.platform !== "win32" && /[\\:]/.test(outputPath))
+  )
+    reject();
   const rawResolved = path.resolve(outputPath);
-  const canonicalResolved = canonicalizePath(outputPath);
+  const root = isSameOrDescendant(
+    rawResolved,
+    path.join(repoRoot, "test-results"),
+  )
+    ? repoRoot
+    : os.tmpdir();
+  const parts = path.relative(root, rawResolved).split(path.sep);
+  if (
+    parts.length < 2 ||
+    (root === repoRoot
+      ? parts[0] !== "test-results"
+      : !/^linger-rehearsal-[\w-]+$/.test(parts[0]))
+  )
+    reject();
+
+  // Treat the system temp alias (e.g. /var -> /private/var) as trusted, but
+  // never follow links, including dangling links, inside the artifact tree.
+  let dest = realpathSync(root);
+  if (dest.split(path.sep).some((part) => /^\.git$/i.test(part))) reject();
+  for (const [index, part] of parts.entries()) {
+    if (/[. ]$|:/.test(part)) reject();
+    dest = path.join(dest, part);
+    const entry = lstatSync(dest, { throwIfNoEntry: false });
+    if (entry && (!entry.isDirectory() || index === parts.length - 1)) reject();
+    if (index === 0 && root !== repoRoot) {
+      if (!entry) reject();
+      if (
+        process.getuid &&
+        (entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0)
+      )
+        reject();
+    }
+  }
   for (const forbidden of forbiddenLiveUserDirectories(homeDir, env)) {
     if (
       isSameOrDescendant(rawResolved, forbidden) ||
-      isSameOrDescendant(canonicalResolved, forbidden)
+      isSameOrDescendant(dest, forbidden)
     ) {
-      throw new Error(
-        `Isolation violation: refusing to write rehearsal output inside live user directory ${forbidden}`,
-      );
+      reject();
     }
   }
+  return dest;
+}
+
+function writeReport(outputPath, content) {
+  const dest = assertSafeOutputPath(outputPath);
+  mkdirSync(path.dirname(dest), { recursive: true });
+  writeFileSync(dest, content, { flag: "wx", mode: 0o600 });
 }
 
 export function auditMigrationsSinceV090(
@@ -344,25 +418,38 @@ function reserveEphemeralPort() {
   });
 }
 
-function findPostgresBinDir() {
-  const candidates = [
-    process.env.LINGER_REHEARSAL_PG_BIN,
-    "/opt/homebrew/opt/postgresql@17/bin",
-    "/opt/homebrew/opt/postgresql/bin",
-    "/opt/homebrew/bin",
-    "/usr/local/opt/postgresql@17/bin",
-    "/usr/local/bin",
-    "/usr/lib/postgresql/17/bin",
-    "/usr/bin",
-  ].filter(Boolean);
+export function findPostgresBinDir(
+  platform = process.platform,
+  env = process.env,
+) {
+  const windows = platform === "win32";
+  const defaults = windows
+    ? [
+        path.join(
+          env.ProgramFiles || "C:\\Program Files",
+          "PostgreSQL",
+          "17",
+          "bin",
+        ),
+      ]
+    : [
+        "/opt/homebrew/opt/postgresql@17/bin",
+        "/opt/homebrew/opt/postgresql/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/opt/postgresql@17/bin",
+        "/usr/local/bin",
+        "/usr/lib/postgresql/17/bin",
+        "/usr/bin",
+      ];
 
-  for (const dir of candidates) {
+  const binaries = ["initdb", "pg_ctl", "psql", "createdb", "postgres"];
+  for (const dir of [env.LINGER_REHEARSAL_PG_BIN, ...defaults].filter(
+    Boolean,
+  )) {
     if (
-      existsSync(path.join(dir, "initdb")) &&
-      existsSync(path.join(dir, "pg_ctl")) &&
-      existsSync(path.join(dir, "psql")) &&
-      existsSync(path.join(dir, "createdb")) &&
-      existsSync(path.join(dir, "postgres"))
+      binaries.every((bin) =>
+        existsSync(path.join(dir, windows ? `${bin}.exe` : bin)),
+      )
     ) {
       return dir;
     }
@@ -373,23 +460,33 @@ function findPostgresBinDir() {
 const rehearsalTest = "TestStableV090UpgradeAndRollbackRehearsal";
 
 export function databaseRehearsalResult(result) {
-  const { status, stdout = "", stderr = "" } = result;
-  let failure = result.error?.message;
-  if (status === 0) {
+  const { status, stdout } = result;
+  // Only retain structured outcomes. Even one truncated line of Go or wrapper
+  // output can contain a DSN, a run token or data copied from the database.
+  let failure = "";
+  if (result.error) {
+    failure =
+      "Could not run the database rehearsal. Check Go, Bash and PostgreSQL 17 on PATH.";
+  } else if (status !== 0) {
+    failure = Number.isInteger(status)
+      ? `Database rehearsal or cluster teardown failed (exit ${status}).`
+      : "Database rehearsal terminated without an exit code.";
+  } else {
     try {
       // A successful go test process can still mean a skipped or missing test.
-      checkReport({ go: [rehearsalTest] }, undefined, stdout.split(/\r?\n/));
-    } catch (error) {
-      failure = error.message;
+      checkReport(
+        { go: [rehearsalTest] },
+        undefined,
+        (stdout ?? "").split(/\r?\n/),
+      );
+    } catch {
+      failure = `Missing or invalid pass evidence for ${rehearsalTest} (skips are not allowed).`;
     }
   }
   return {
     ok: status === 0 && !failure,
     exitCode: status,
-    outputTail: [stdout, stderr, failure]
-      .filter(Boolean)
-      .join("\n")
-      .slice(-4000),
+    outputTail: failure.slice(0, 4000),
   };
 }
 
@@ -426,9 +523,15 @@ async function runPostgresUpgradeRollbackRehearsal({
       );
     }
     // Share verification's isolated cluster, signal traps and checked teardown.
-    env.E2E_REAL_PG_BIN = path.resolve(pgBinDir);
+    const windows = process.platform === "win32";
+    env.E2E_REAL_PG_BIN = windows
+      ? path.resolve(pgBinDir).replaceAll("\\", "/")
+      : path.resolve(pgBinDir);
     env.TEAMHUB_TEST_POSTGRES_PORT = String(await reserveEphemeralPort());
-    command.unshift("bash", "scripts/verification/with-test-database.sh");
+    command.unshift(
+      windows ? "bash.exe" : "bash",
+      "scripts/verification/with-test-database.sh",
+    );
   }
 
   const result = spawnSync(command[0], command.slice(1), {
@@ -436,6 +539,7 @@ async function runPostgresUpgradeRollbackRehearsal({
     env,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
   });
   return {
     ...databaseRehearsalResult(result),
@@ -466,6 +570,12 @@ export function renderRehearsalMarkdown(report) {
   ].join("\n");
 }
 
+function validateVersion(version) {
+  if (!isStableVersion(version) || normalizeVersion(version) !== version) {
+    throw new Error("--target-version requires x.y.z");
+  }
+}
+
 export function parseArgs(argv) {
   const options = {
     dryRunOnly: false,
@@ -476,7 +586,7 @@ export function parseArgs(argv) {
   };
   const nextValue = (index, flag) => {
     const value = argv[index + 1];
-    if (!value || value.startsWith("--")) {
+    if (!value?.trim() || value.trimStart().startsWith("-")) {
       throw new Error(`${flag} requires a value`);
     }
     return value;
@@ -487,6 +597,7 @@ export function parseArgs(argv) {
       options.dryRunOnly = true;
     } else if (arg === "--target-version") {
       options.targetVersion = nextValue(i, "--target-version");
+      validateVersion(options.targetVersion);
       i += 1;
     } else if (arg === "--report") {
       options.reportPath = nextValue(i, "--report");
@@ -508,15 +619,28 @@ function usageText() {
     "Usage: node scripts/ci/rehearse-stable-upgrade.mjs [options]",
     "  --dry-run-only            Audit migrations and channel dry-run policy without launching PostgreSQL",
     "  --target-version <x.y.z>  Target release version for dry-run channel policy simulation (default: 0.14.0)",
-    "  --report <path>           Write sanitized JSON rehearsal report",
-    "  --markdown-out <path>     Write Markdown rehearsal summary",
+    "  --report <path>           Create a new sanitized JSON rehearsal report",
+    "  --markdown-out <path>     Create a new Markdown rehearsal summary",
+    "  Output roots: repository test-results/ or a private linger-rehearsal-* directory under the system temp directory.",
+    "  Local Windows rehearsals require Git Bash with OpenSSL, Go and PostgreSQL 17 (LINGER_REHEARSAL_PG_BIN).",
     "  --help                    Show usage",
   ].join("\n");
 }
 
 export async function runRehearsal(options) {
-  assertSafeOutputPath(options.reportPath);
-  assertSafeOutputPath(options.markdownOut);
+  if (options.targetVersion !== undefined)
+    validateVersion(options.targetVersion);
+  const json = assertSafeOutputPath(options.reportPath);
+  const markdown = assertSafeOutputPath(options.markdownOut);
+  if (
+    json &&
+    markdown &&
+    (isSameOrDescendant(json, markdown) || isSameOrDescendant(markdown, json))
+  ) {
+    throw new Error(
+      "--report and --markdown-out must refer to different files",
+    );
+  }
 
   const migrationAudit = auditMigrationsSinceV090();
   const channelSimulation = simulateStablePromotionPolicy({
@@ -540,14 +664,10 @@ export async function runRehearsal(options) {
   };
 
   if (options.reportPath) {
-    const dest = path.resolve(options.reportPath);
-    mkdirSync(path.dirname(dest), { recursive: true });
-    writeFileSync(dest, `${JSON.stringify(report, null, 2)}\n`);
+    writeReport(options.reportPath, `${JSON.stringify(report, null, 2)}\n`);
   }
   if (options.markdownOut) {
-    const dest = path.resolve(options.markdownOut);
-    mkdirSync(path.dirname(dest), { recursive: true });
-    writeFileSync(dest, renderRehearsalMarkdown(report));
+    writeReport(options.markdownOut, renderRehearsalMarkdown(report));
   }
   return report;
 }
@@ -568,6 +688,9 @@ async function main() {
   }
   try {
     const report = await runRehearsal(options);
+    if (!report.databaseRehearsal.ok) {
+      process.stderr.write(`${report.databaseRehearsal.outputTail}\n`);
+    }
     process.stdout.write(renderRehearsalMarkdown(report));
     process.exitCode = report.ok ? 0 : 1;
   } catch (error) {
