@@ -85,15 +85,16 @@ describe("panel sidebar width", () => {
     expect(clampPanelSidebarWidth(600, 620)).toBe(PANEL_SIDEBAR_MIN_WIDTH);
   });
 
-  it("auto-collapses the Room list only on compact docked laptop viewports (1120px to 1359px)", () => {
+  it("auto-collapses the Room list on docked laptop viewports including 1440px (1120px to 1519px)", () => {
     expect(PANEL_SIDEBAR_OVERLAY_BREAKPOINT).toBe(1120);
-    expect(PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT).toBe(1360);
+    expect(PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT).toBe(1520);
     expect(shouldAutoCollapseRoomList(1024)).toBe(false);
     expect(shouldAutoCollapseRoomList(1119)).toBe(false);
     expect(shouldAutoCollapseRoomList(1120)).toBe(true);
     expect(shouldAutoCollapseRoomList(1280)).toBe(true);
-    expect(shouldAutoCollapseRoomList(1359)).toBe(true);
-    expect(shouldAutoCollapseRoomList(1360)).toBe(false);
-    expect(shouldAutoCollapseRoomList(1440)).toBe(false);
+    expect(shouldAutoCollapseRoomList(1440)).toBe(true);
+    expect(shouldAutoCollapseRoomList(1519)).toBe(true);
+    expect(shouldAutoCollapseRoomList(1520)).toBe(false);
+    expect(shouldAutoCollapseRoomList(1600)).toBe(false);
   });
 });

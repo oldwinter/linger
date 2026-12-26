@@ -40,7 +40,12 @@ import type {
   TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
-import { roomQueryOptions } from "../room-queries";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import {
+  roomQueryOptions,
+  teamHubIdentityQueryOptions,
+  tenantAgentsQueryOptions,
+} from "../room-queries";
 import {
   AGENT_INFO_INTERACTIVE_CARD_CLASS,
   AGENT_INFO_SECTION_INSET_CLASS,
@@ -111,6 +116,10 @@ const SoulGrowthCard = lazy(() =>
   })),
 );
 
+const BackgroundCard = lazy(
+  () => import("@/features/helpers/background-card-lingerx/background-card"),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
@@ -122,6 +131,13 @@ const AGENT_INFO_TABS = [
 ] as const satisfies readonly (readonly [string, Message<string>])[];
 
 export type AgentInfoTab = (typeof AGENT_INFO_TABS)[number][0];
+
+const EVERYDAY_AGENT_INFO_TABS = [
+  AGENT_INFO_TABS[0],
+  AGENT_INFO_TABS[1],
+  AGENT_INFO_TABS[5],
+  AGENT_INFO_TABS[6],
+] as const satisfies readonly (readonly [AgentInfoTab, Message<string>])[];
 
 export function AgentInfoContent({
   actor,
@@ -171,6 +187,10 @@ export function AgentInfoContent({
   roomId?: string;
 }) {
   const t = useT();
+  const { client } = useTeamHubRuntime();
+  const interfaceMode = useInterfaceMode();
+  const simpleMode = Boolean(interfaceMode?.simple);
+  const visibleTabs = simpleMode ? EVERYDAY_AGENT_INFO_TABS : AGENT_INFO_TABS;
   const [tab, setTab] = useState<AgentInfoTab>(initialTab);
   const initialTabKey = `${initialTab}\u0000${initialTabRequestId ?? ""}`;
   const [prevInitialTabKey, setPrevInitialTabKey] =
@@ -179,6 +199,23 @@ export function AgentInfoContent({
     setPrevInitialTabKey(initialTabKey);
     setTab(initialTab);
   }
+  const activeTab: AgentInfoTab = visibleTabs.some(([id]) => id === tab)
+    ? tab
+    : "basic";
+  const identityQuery = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: simpleMode,
+  });
+  const tenantAgentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled: simpleMode,
+  });
+  const everydayAgent = simpleMode
+    ? tenantAgentsQuery.data?.items.find(
+        (candidate) => candidate.actor.id === actor.id,
+      )
+    : undefined;
+  const everydayAccountId = identityQuery.data?.account.id;
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const tabId = useId();
@@ -209,14 +246,14 @@ export function AgentInfoContent({
       el.removeEventListener("scroll", update);
       observer?.disconnect();
     };
-  }, []);
+  }, [visibleTabs.length]);
 
   useEffect(() => {
-    tabRefs.current[tab]?.scrollIntoView?.({
+    tabRefs.current[activeTab]?.scrollIntoView?.({
       block: "nearest",
       inline: "nearest",
     });
-  }, [tab]);
+  }, [activeTab]);
 
   return (
     <div className="agent-info-content flex h-full min-h-0 min-w-0 flex-col bg-sidebar/50">
@@ -254,31 +291,30 @@ export function AgentInfoContent({
             role="tablist"
             aria-label={t(agentInfoMessages.settingsTabs)}
           >
-            {AGENT_INFO_TABS.map(([id, label], index) => (
+            {visibleTabs.map(([id, label], index) => (
               <button
                 key={id}
                 type="button"
                 role="tab"
-                aria-selected={tab === id}
-                tabIndex={tab === id ? 0 : -1}
+                aria-selected={activeTab === id}
+                tabIndex={activeTab === id ? 0 : -1}
                 ref={(node) => {
                   tabRefs.current[id] = node;
                 }}
                 onKeyDown={(event) => {
                   const next =
                     event.key === "ArrowRight"
-                      ? (index + 1) % AGENT_INFO_TABS.length
+                      ? (index + 1) % visibleTabs.length
                       : event.key === "ArrowLeft"
-                        ? (index + AGENT_INFO_TABS.length - 1) %
-                          AGENT_INFO_TABS.length
+                        ? (index + visibleTabs.length - 1) % visibleTabs.length
                         : event.key === "Home"
                           ? 0
                           : event.key === "End"
-                            ? AGENT_INFO_TABS.length - 1
+                            ? visibleTabs.length - 1
                             : undefined;
                   if (next === undefined) return;
                   event.preventDefault();
-                  const key = AGENT_INFO_TABS[next]![0];
+                  const key = visibleTabs[next]![0];
                   setTab(key);
                   tabRefs.current[key]?.focus();
                 }}
@@ -286,7 +322,7 @@ export function AgentInfoContent({
                 id={`${tabId}-tab-${id}`}
                 onClick={() => setTab(id)}
                 className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-2.5 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
-                  tab === id
+                  activeTab === id
                     ? "bg-sidebar-muted text-foreground"
                     : "text-muted-foreground hover:bg-sidebar-muted/50 hover:text-foreground"
                 }`}
@@ -314,7 +350,7 @@ export function AgentInfoContent({
         </div>
       </div>
       <div
-        hidden={tab !== "basic"}
+        hidden={activeTab !== "basic"}
         className={agentInfoBasicTabPanelClass(Boolean(detailsActions))}
         role="tabpanel"
         id={`${tabId}-basic`}
@@ -322,6 +358,21 @@ export function AgentInfoContent({
       >
         {workingFolderCard}
         {details}
+        {simpleMode && everydayAccountId && everydayAgent ? (
+          <Suspense fallback={null}>
+            <BackgroundCard
+              key={JSON.stringify([everydayAccountId, tenantId, actor.id])}
+              accountId={everydayAccountId}
+              agentId={actor.id}
+              sponsor={Boolean(
+                currentActorId &&
+                currentActorId === everydayAgent.created_by.id &&
+                everydayAgent.status === "active",
+              )}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
         {batchAccountId ? (
           <div className={AGENT_INFO_SECTION_INSET_CLASS}>
             <button
@@ -472,7 +523,7 @@ export function AgentInfoContent({
         </div>
         {detailsActions}
       </div>
-      {tab === "tasks" ? (
+      {activeTab === "tasks" ? (
         <div
           className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
@@ -488,7 +539,7 @@ export function AgentInfoContent({
           </Suspense>
         </div>
       ) : null}
-      {tab === "routines" ? (
+      {activeTab === "routines" ? (
         <div
           className="agent-settings-column flex min-h-0 flex-1 flex-col"
           role="tabpanel"
@@ -498,7 +549,7 @@ export function AgentInfoContent({
           <AgentRoutines actor={actor} roomId={roomId} tenantId={tenantId} />
         </div>
       ) : null}
-      {tab === "look-around" ? (
+      {activeTab === "look-around" ? (
         <div
           className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
@@ -514,7 +565,7 @@ export function AgentInfoContent({
           </Suspense>
         </div>
       ) : null}
-      {tab === "connectors" ? (
+      {activeTab === "connectors" ? (
         <div
           className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
@@ -535,7 +586,7 @@ export function AgentInfoContent({
           </div>
         </div>
       ) : null}
-      {tab === "skills" ? (
+      {activeTab === "skills" ? (
         <div
           className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
@@ -551,7 +602,7 @@ export function AgentInfoContent({
           </Suspense>
         </div>
       ) : null}
-      {tab === "memory" ? (
+      {activeTab === "memory" ? (
         <div
           className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"

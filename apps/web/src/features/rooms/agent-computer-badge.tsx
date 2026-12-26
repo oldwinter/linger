@@ -108,12 +108,15 @@ function formatTagText(
  */
 export function AgentHostTag({
   className,
+  hideBelowSm = false,
   identity,
   onAccentSurface = false,
   showLocalName = false,
   variant = "pill",
 }: {
   className?: string;
+  /** Hides the host tag on narrow viewports (`< sm`) without conflicting `inline-flex` display utilities. */
+  hideBelowSm?: boolean;
   identity: AgentComputerIdentity;
   /** Adopts `.another-me-card-sub` ink tokens over tinted hero card fills. */
   onAccentSurface?: boolean;
@@ -125,13 +128,26 @@ export function AgentHostTag({
   const { computer } = identity;
   const label = formatTagText(computer, showLocalName, t);
   const tooltip = formatAgentComputerTooltip(identity, t);
+  // `cn()` concatenates classes without tailwind-merge, so omit the base
+  // `inline-flex` whenever responsive hiding (`hidden`) is active.
+  const hasExplicitHidden = Boolean(
+    className && /(?:^|\s)hidden(?:\s|$)/.test(className),
+  );
+  const displayClass = hideBelowSm
+    ? hasExplicitHidden
+      ? undefined
+      : "hidden sm:inline-flex"
+    : hasExplicitHidden
+      ? undefined
+      : "inline-flex";
 
   if (variant === "quiet") {
     const compactLocal = computer.isThisComputer && !showLocalName;
     return (
       <span
         className={cn(
-          "inline-flex min-w-0 items-center gap-0.5 text-[11px] leading-4 font-normal text-app-muted select-none",
+          displayClass,
+          "min-w-0 items-center gap-0.5 text-[11px] leading-4 font-normal text-app-muted select-none",
           compactLocal ? "shrink-0" : "max-w-[132px] shrink",
           onAccentSurface && "another-me-card-sub",
           className,
@@ -158,7 +174,8 @@ export function AgentHostTag({
   return (
     <span
       className={cn(
-        "inline-flex h-[18px] shrink-0 items-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] leading-none font-medium text-app-muted select-none",
+        displayClass,
+        "h-[18px] shrink-0 items-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] leading-none font-medium text-app-muted select-none",
         showLocalName ? "max-w-[176px]" : "max-w-[132px]",
         !computer.online
           ? "border-dashed border-border-hover bg-transparent"
