@@ -13,6 +13,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { parseEnv } from "node:util";
+import { instanceRoot, readPrivate } from "@linger/local-installation/instance";
 
 import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
 import { serviceCredential, sha256Hex } from "@linger/service-kit/node";
@@ -33,7 +35,8 @@ import {
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import type { DesktopAirgapHost } from "./desktop-ipc-airgap.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
-import type { ModuleContext } from "./modules.js";
+import type { LocalServerModule } from "./local-server.js";
+import { LOCAL_INSTANCE, type ModuleContext } from "./modules.js";
 
 const DEFAULT_ENABLED = true;
 const DEFAULT_EVERY_DAYS = 3;
@@ -481,6 +484,7 @@ export interface DesktopSoulGrowthControllerOptions {
   /** Optional loopback Node Services bridge resolver (single source of truth when running). */
   readonly resolveNodeServicesEndpoint?: () =>
     | SoulGrowthNodeServicesEndpoint
+    | Promise<SoulGrowthNodeServicesEndpoint | undefined>
     | undefined;
   /** Optional airgap state check; defaults to Electron airgap guard. */
   readonly isAirgapEnabled?: () => boolean;
@@ -512,6 +516,7 @@ export class DesktopSoulGrowthController {
   readonly #getActiveTenantId?: () => string | undefined;
   readonly #resolveNodeServicesEndpoint?: () =>
     | SoulGrowthNodeServicesEndpoint
+    | Promise<SoulGrowthNodeServicesEndpoint | undefined>
     | undefined;
   readonly #isAirgapEnabled: () => boolean;
   readonly #hasReadyLocalModel: () => boolean;
@@ -569,7 +574,7 @@ export class DesktopSoulGrowthController {
     routePath: string,
     body?: unknown,
   ): Promise<T | undefined> {
-    const endpoint = this.#resolveNodeServicesEndpoint?.();
+    const endpoint = await this.#resolveNodeServicesEndpoint?.();
     if (!endpoint) return undefined;
     const url = new URL(
       routePath,
@@ -578,25 +583,20 @@ export class DesktopSoulGrowthController {
         : `${endpoint.baseUrl}/`,
     ).toString();
     if (!isAirgapPermittedUrl(url)) {
-      return undefined;
+      throw new Error("Invalid local reflection endpoint");
     }
-    let response: Response;
-    try {
-      response = await this.#fetch(url, {
-        method,
-        redirect: "error",
-        signal: AbortSignal.timeout(LOOPBACK_TIMEOUT_MS),
-        headers: {
-          authorization: `Bearer ${endpoint.token}`,
-          ...(body !== undefined ? { "content-type": "application/json" } : {}),
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-    } catch {
-      // Loopback node-services unreachable; allow standalone offline local fallback.
-      return undefined;
-    }
-
+    // A dropped response can follow a committed mutation. Never replay it
+    // against the separate standalone store.
+    const response = await this.#fetch(url, {
+      method,
+      redirect: "error",
+      signal: AbortSignal.timeout(LOOPBACK_TIMEOUT_MS),
+      headers: {
+        authorization: `Bearer ${endpoint.token}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
     if (!response.ok) {
       // Fail closed on any explicit server rejection (400/401/403/404/5xx).
       let detail = `Soul-growth request rejected (${String(response.status)})`;
@@ -613,7 +613,14 @@ export class DesktopSoulGrowthController {
       throw new SoulGrowthProxyHttpError(response.status, detail);
     }
 
-    return (await response.json()) as T;
+    const result: unknown = await response.json();
+    if (
+      !isPlainRecord(result) ||
+      (method === "PATCH" && !isPlainRecord(result.config))
+    ) {
+      throw new Error("Invalid local reflection response");
+    }
+    return result as T;
   }
 
   async #assertNonSymlinkDir(dirPath: string): Promise<void> {
@@ -1118,6 +1125,31 @@ export class DesktopSoulGrowthController {
   }
 }
 
+type LocalReflectionHost = Pick<
+  LocalServerModule,
+  "ownsWindow" | "servesWindow" | "activeHome" | "localPorts"
+>;
+
+export async function resolveDesktopReflectionEndpoint(
+  localServer: LocalReflectionHost | undefined,
+  serverUrl: string | undefined,
+): Promise<SoulGrowthNodeServicesEndpoint | undefined> {
+  if (!localServer || !(await localServer.ownsWindow(serverUrl))) {
+    return resolveLoopbackNodeServicesEndpoint();
+  }
+  if (!(await localServer.servesWindow()))
+    throw new Error("Local server is not ready");
+  const home = await localServer.activeHome();
+  const port = (await localServer.localPorts())?.nodeServices;
+  const root = instanceRoot({ name: LOCAL_INSTANCE, home });
+  const env = await readPrivate(path.join(root, "services.env"));
+  const token =
+    env && serviceCredential("node-services-internal", parseEnv(env));
+  if (!port || !token)
+    throw new Error("Local reflection service is unavailable");
+  return { baseUrl: `http://127.0.0.1:${port}`, token };
+}
+
 function resolveLoopbackNodeServicesEndpoint(
   env: NodeJS.ProcessEnv = process.env,
 ): SoulGrowthNodeServicesEndpoint | undefined {
@@ -1186,6 +1218,7 @@ export function registerSoulGrowthIpc(
   getUserDataDir: () => string,
   ctx?: ModuleContext,
   overrideController?: DesktopSoulGrowthController,
+  localServer?: LocalReflectionHost,
 ): () => void {
   let lazyController: DesktopSoulGrowthController | undefined =
     overrideController;
@@ -1199,7 +1232,10 @@ export function registerSoulGrowthIpc(
         storageDir,
         getActiveTenantId: () => ctx?.config.get().tenantId,
         resolveNodeServicesEndpoint: () =>
-          resolveLoopbackNodeServicesEndpoint(),
+          resolveDesktopReflectionEndpoint(
+            localServer,
+            ctx?.config.get().serverUrl,
+          ),
         isAirgapEnabled: () => {
           if (isDesktopAirgapEnabled()) return true;
           if (!ctx) return false;

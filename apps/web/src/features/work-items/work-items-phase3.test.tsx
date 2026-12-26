@@ -237,10 +237,10 @@ describe("Work Items Dashboard Phase 3 features", () => {
     renderDashboard(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     const card = await screen.findByRole("link", {
-      name: /Drag me across columns/,
+      name: "Drag me across columns",
     });
     const managedCard = screen.getByRole("link", {
-      name: /Managed Agent task/,
+      name: "Managed Agent task",
     });
     expect(card).toHaveAttribute("draggable", "true");
     expect(managedCard).toHaveAttribute("draggable", "false");
@@ -278,7 +278,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
     // Failed drag-and-drop rolls back and surfaces an inline error alert.
     failNextTransition = true;
     const movedCard = within(inProgressColumn).getByRole("link", {
-      name: /Drag me across columns/,
+      name: "Drag me across columns",
     });
     fireEvent.dragStart(movedCard, { dataTransfer });
     const doneColumn = screen.getByRole("region", { name: "Done" });
@@ -610,7 +610,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
     ).toBeVisible();
 
     // Clicking another board card opens Peek and closes the drawer (mutual exclusion).
-    fireEvent.click(screen.getByRole("link", { name: /Second board card/ }));
+    fireEvent.click(screen.getByRole("link", { name: "Second board card" }));
     const peekDialog = await screen.findByRole("dialog", {
       name: "Second board card",
     });
@@ -686,7 +686,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
 
     // Dragging a Todo item onto Waiting transitions state to "waiting".
     const todoCard = screen.getByRole("link", {
-      name: /Start deployment audit/,
+      name: "Start deployment audit",
     });
     const dataTransfer = {
       dropEffect: "none",

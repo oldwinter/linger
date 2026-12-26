@@ -361,4 +361,30 @@ describe("DesktopTailscaleMeshSection", () => {
 
     setIntervalSpy.mockRestore();
   });
+
+  it("displays Virtual LAN status pill and vpn endpoint labels when virtual LAN addresses are discovered", async () => {
+    const { bridge } = makeBridge(
+      makeState({
+        hubRunning: true,
+        hubUrls: ["http://10.126.126.2:48220", "http://192.168.1.10:48220"],
+        hubEndpoints: [
+          { url: "http://10.126.126.2:48220", kind: "vpn" },
+          { url: "http://192.168.1.10:48220", kind: "lan" },
+        ],
+        lanAddresses: ["192.168.1.10"],
+        vpnAddresses: ["10.126.126.2"],
+        tailscale: {
+          cliAvailable: false,
+          running: false,
+          addresses: [],
+          peers: [],
+        },
+      }),
+    );
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+
+    expect(await screen.findByText("Virtual LAN: 10.126.126.2")).toBeTruthy();
+    expect(screen.getByText("http://10.126.126.2:48220")).toBeTruthy();
+  });
 });

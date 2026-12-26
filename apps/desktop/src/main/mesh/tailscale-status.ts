@@ -269,6 +269,7 @@ export function formatMeshUrl(
 export function buildHubReachableEndpoints(input: {
   readonly port: number;
   readonly tailscale: TailscaleStatusView;
+  readonly vpnAddresses?: readonly string[];
   readonly lanAddresses?: readonly string[];
   readonly allowLan?: boolean;
   readonly customHost?: string;
@@ -293,6 +294,9 @@ export function buildHubReachableEndpoints(input: {
   for (const ip of input.tailscale.addresses) {
     add(ip, "tailscale");
   }
+  for (const ip of input.vpnAddresses ?? []) {
+    add(ip, "vpn");
+  }
   if (input.allowLan) {
     for (const ip of input.lanAddresses ?? []) {
       add(ip, "lan");
@@ -304,6 +308,7 @@ export function buildHubReachableEndpoints(input: {
 export function buildHubReachableUrls(input: {
   readonly port: number;
   readonly tailscale: TailscaleStatusView;
+  readonly vpnAddresses?: readonly string[];
   readonly lanAddresses?: readonly string[];
   readonly allowLan?: boolean;
   readonly customHost?: string;

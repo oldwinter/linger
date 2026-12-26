@@ -1304,6 +1304,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
+		VPNNoiseURLs:          profile.VPNNoiseURLs,
 		HostPublicKey:         profile.HostPublicKey,
 		PhonePrivateKey:       noisePriv,
 		PreferredRoute:        profile.EffectivePreferredRoute(),

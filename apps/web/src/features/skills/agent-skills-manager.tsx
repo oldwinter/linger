@@ -182,23 +182,34 @@ interface EditingConfigState {
   readonly skillId: string;
 }
 
+interface AgentSkillsManagerProps {
+  readonly agentId: string;
+  readonly compact?: boolean;
+  readonly showHubLink?: boolean;
+  readonly tenantId: string;
+}
+
 /**
  * Town-aligned Skills manager for one Agent: single-row filter + Add menu + Skills Hub
  * deep link, SettingsGroup sections for Custom, Inherited Local, and collapsed Built-in
  * Skills, plus wide ModalDialog detail/preview/editor, searchable Library picker, and
  * ConfirmDialog removal guard.
  */
-export function AgentSkillsManager({
+export function AgentSkillsManager(props: AgentSkillsManagerProps) {
+  return (
+    <ScopedAgentSkillsManager
+      key={JSON.stringify([props.tenantId, props.agentId])}
+      {...props}
+    />
+  );
+}
+
+function ScopedAgentSkillsManager({
   agentId,
   compact: _compact = false,
   showHubLink = true,
   tenantId,
-}: {
-  readonly agentId: string;
-  readonly compact?: boolean;
-  readonly showHubLink?: boolean;
-  readonly tenantId: string;
-}) {
+}: AgentSkillsManagerProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();

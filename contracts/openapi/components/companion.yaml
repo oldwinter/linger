@@ -119,6 +119,14 @@ components:
           type: array
           items:
             type: string
+        vpn_addresses:
+          type: array
+          items:
+            type: string
+        manual_virtual_net_hosts:
+          type: array
+          items:
+            type: string
     CompanionGardenDeployment:
       type: object
       additionalProperties: false

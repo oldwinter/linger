@@ -48,6 +48,10 @@ type Dependencies struct {
 	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
+	// History reclaim optional ViewStore hooks (Tier 2 safe reclaim).
+	ActiveContextKeys      func() []string
+	SharedTaskBoundTargets func(context.Context) (map[string]int, error)
+	UnlinkSharedTaskTarget func(ctx context.Context, removedTargetPath string) (UnlinkedSharedTaskLinksResult, error)
 }
 
 type inFlightScan struct {
@@ -71,8 +75,9 @@ type Service struct {
 
 	cleanupMu sync.Mutex
 
-	awMu      sync.Mutex
-	migrateMu sync.Mutex
+	awMu            sync.Mutex
+	migrateMu       sync.Mutex
+	historyPolicyMu sync.Mutex
 
 	// Unexported test hooks for deterministic fault/race injection.
 	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
@@ -584,10 +589,11 @@ func (s *Service) cleanupRuntimeHomesIdle(ctx context.Context, stateDir string) 
 	res.FreedBytes = report.TotalFreedBytes
 	res.CleanedItems = report.TotalRemovedDirs
 	res.SkippedActiveItems = report.TotalActiveDirs
-	res.SkippedItems = report.TotalActiveDirs
+	// This cleanup has no retention quota. Remaining homes include active
+	// leases, uncertain session activity and failed removals, each counted once.
+	res.SkippedItems = report.TotalAfterDirs
 	for _, p := range report.Providers {
 		if p.FailedRemovals > 0 {
-			res.SkippedItems += p.FailedRemovals
 			res.Errors = append(res.Errors, fmt.Sprintf("failed to remove %d runtime home(s) for %s", p.FailedRemovals, p.Provider))
 		}
 	}

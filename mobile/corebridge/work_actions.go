@@ -1310,6 +1310,7 @@ func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMess
 				if err := session.Cache.AckOutbox(ctx, draft.id); err != nil {
 					return nil, "ACTION_FAILED", err
 				}
+				r.pocketOutboxChanged(ctx, session)
 				continue
 			}
 			// Conflicts require an explicit user decision and never expire after N retries.
@@ -1460,6 +1461,7 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 		if qErr := session.Cache.QueuePocketDraft(ctx, tenantID, note.ToPocketNote(), previous.id, newWorkOutboxKey(), workPocketOutboxKind, pl); qErr != nil {
 			return nil, "ACTION_FAILED", qErr
 		}
+		r.pocketOutboxChanged(ctx, session)
 		out := WorkPocketSaveResultDTO{Note: note, SaveState: "saved_offline", ExpectedUpdatedAt: expected, OutboxPending: 1, QueuedOffline: true}
 		if err != nil && !api.IsHostUnreachableError(err) {
 			out.Error = api.PresentError(err)
@@ -1479,6 +1481,7 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 			if err := session.Cache.AckOutbox(ctx, previous.id); err != nil {
 				return nil, "ACTION_FAILED", err
 			}
+			r.pocketOutboxChanged(ctx, session)
 		}
 		_ = session.Cache.UpsertPocketNotes(ctx, tenantID, []api.PocketNote{saved.ToPocketNote()})
 	}
@@ -1638,6 +1641,11 @@ func (r *Runtime) handleWorkPocketSendToAnotherMe(ctx context.Context, payload j
 }
 
 // --- Pocket Outbox & Cache Helpers ---
+
+func (r *Runtime) pocketOutboxChanged(ctx context.Context, session state.OutboxSession) {
+	r.store.RefreshCacheStats(ctx, session)
+	r.coalescer.MarkDirty("settings", "diagnostics")
+}
 
 // Reconnect can happen without the Work tab being visible. Avoid a network
 // round trip when there is nothing to replay.

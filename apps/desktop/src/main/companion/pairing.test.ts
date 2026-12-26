@@ -961,6 +961,34 @@ describe("PairingManager", () => {
     }
   });
 
+  it("keeps a refreshed session live and retries the same value after a snapshot write fails", async () => {
+    const { dir, manager } = createManager();
+    const result = await manager.pair({
+      pin: manager.openPairingWindow().pin,
+      device_name: "Test phone",
+      platform: "ios",
+    });
+    if (!result.ok) throw new Error("Expected a synthetic device");
+    const id = result.payload.device_id;
+    const file = path.join(dir, "device-sessions.json");
+    renameSync(file, file + ".prior");
+    mkdirSync(file);
+    try {
+      expect(() =>
+        manager.updateDeviceSession(id, "sample-next"),
+      ).not.toThrow();
+      expect(manager.getDeviceSession(id)?.session_cookie).toBe("sample-next");
+      expect(() => manager.flush()).toThrow();
+    } finally {
+      renameSync(file, file + ".blocked");
+      renameSync(file + ".prior", file);
+    }
+    manager.updateDeviceSession(id, "sample-next");
+    expect(
+      createManager({ dir }).manager.getDeviceSession(id)?.session_cookie,
+    ).toBe("sample-next");
+  });
+
   it("disables previous-token grace when rotationGraceMs is 0", async () => {
     const { manager } = createManager({ rotationGraceMs: 0 });
     const w = manager.openPairingWindow();
