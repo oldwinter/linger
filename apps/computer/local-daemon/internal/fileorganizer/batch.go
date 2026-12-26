@@ -173,12 +173,11 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 	if !undo && (b.Undoing || b.Stale) {
 		return errInvalid
 	}
+	if err := validateBatch(b, false); err != nil {
+		return err
+	}
 	for i := range b.Items {
-		it := &b.Items[i]
-		if !leaf(it.Source) || !leaf(it.Folder) || !leaf(it.Name) {
-			return errInvalid
-		}
-		reconcile(root, it)
+		reconcile(root, &b.Items[i])
 	}
 	if !undo {
 		if err := b.recoverDirectory(root); err != nil {
@@ -197,12 +196,14 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 				return err
 			}
 		}
+	} else {
+		b.Creating = ""
 	}
 	b.Undoing = undo
 	if err := save(); err != nil {
 		return err
 	}
-	for i := range b.Items {
+	for _, i := range batchIndices(len(b.Items), undo) {
 		it := &b.Items[i]
 		if undo && it.State != "moved" || !undo && it.State != "pending" {
 			continue
@@ -213,11 +214,11 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 				return err
 			}
 			if err := root.Mkdir(it.Folder, 0o700); err != nil {
-				return err
+				return b.failDirectoryCreate(it, err, save)
 			}
 			sub, id, err := child(root, it.Folder)
 			if err != nil {
-				return err
+				return b.failDirectoryCreate(it, err, save)
 			}
 			_ = sub.Close()
 			b.bindDirectory(it.Folder, id)

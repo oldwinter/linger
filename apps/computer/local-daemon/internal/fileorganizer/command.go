@@ -42,7 +42,7 @@ func load(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, v)
+	return unmarshalNonNull(data, v)
 }
 func write(path string, v any) error {
 	data, err := json.Marshal(v)
@@ -129,15 +129,14 @@ func readBatch(root *os.Root, dir, id, name string, b *batch) error {
 	if err := load(filepath.Join(dir, name), b); err != nil {
 		return err
 	}
-	if b.ID != name || b.RootID != id || len(b.Items) > maxFiles {
+	if b.ID != name || b.RootID != id {
 		return errInvalid
 	}
+	if err := validateBatch(b, true); err != nil {
+		return err
+	}
 	for i := range b.Items {
-		it := &b.Items[i]
-		if !leaf(it.Source) || !leaf(it.Folder) || !leaf(it.Name) {
-			return errInvalid
-		}
-		reconcile(root, it)
+		reconcile(root, &b.Items[i])
 	}
 	return nil
 }
@@ -150,6 +149,9 @@ func dispatch(r request) (result, error) {
 	canonical, err := filepath.EvalSymlinks(r.Root)
 	if err != nil || canonical != r.Root || filepath.Dir(canonical) == canonical {
 		return res, errInvalid
+	}
+	if err := validateStoragePath(canonical, r.Storage); err != nil {
+		return res, err
 	}
 	before, err := os.Lstat(canonical)
 	if err != nil || !before.IsDir() {
@@ -176,13 +178,19 @@ func dispatch(r request) (result, error) {
 		return res, err
 	}
 	lock, held, err := statefs.AcquireLock(filepath.Join(dir, "lock"))
-	if err != nil || !held {
-		return res, errors.New("busy")
+	if err != nil {
+		return res, err
+	}
+	if !held {
+		return res, errBusy
 	}
 	defer statefs.ReleaseLock(lock)
 	actionErr := r.execute(root, id, dir, &res)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if actionErr != nil {
+			return res, actionErr
+		}
 		return res, err
 	}
 	slices.Reverse(entries)
@@ -201,6 +209,9 @@ func dispatch(r request) (result, error) {
 		}
 		var b batch
 		if err := readBatch(root, dir, id, entry.Name(), &b); err != nil {
+			if actionErr != nil {
+				return res, actionErr
+			}
 			return res, err
 		}
 		res.Batches = append(res.Batches, b)
@@ -211,14 +222,12 @@ func dispatch(r request) (result, error) {
 // Run is a single bounded JSON exchange with the Desktop main process.
 // Never include filesystem errors, paths, or file contents in diagnostics.
 func Run(in io.Reader, out io.Writer) int {
-	dec := json.NewDecoder(io.LimitReader(in, 2<<20))
-	dec.DisallowUnknownFields()
 	var r request
-	if err := dec.Decode(&r); err != nil {
+	if err := decodeRequest(in, &r); err != nil {
 		return 1
 	}
 	res, err := dispatch(r)
-	res.Code = issue(err)
+	res.Code = resultCode(err)
 	if json.NewEncoder(out).Encode(res) != nil {
 		return 1
 	}
