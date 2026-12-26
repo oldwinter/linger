@@ -11,10 +11,63 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
-const maxAppendHeadingRunes = 200
+const (
+	maxAppendHeadingRunes = 200
+	maxAppendInboxRetries = 4
+)
+
+type pathLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type pathLockTable struct {
+	mu    sync.Mutex
+	locks map[string]*pathLockEntry
+}
+
+func (t *pathLockTable) lock(key string) func() {
+	t.mu.Lock()
+	if t.locks == nil {
+		t.locks = make(map[string]*pathLockEntry)
+	}
+	entry, ok := t.locks[key]
+	if !ok {
+		entry = &pathLockEntry{}
+		t.locks[key] = entry
+	}
+	entry.refs++
+	t.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		t.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(t.locks, key)
+		}
+		t.mu.Unlock()
+	}
+}
+
+var inboxWriteLocks pathLockTable
+
+func inboxLockKey(rootReal, finalRelPath string) string {
+	canonicalRoot := filepath.Clean(rootReal)
+	if resolved, err := filepath.EvalSymlinks(canonicalRoot); err == nil {
+		canonicalRoot = filepath.Clean(resolved)
+	}
+	key := filepath.Join(canonicalRoot, filepath.FromSlash(finalRelPath))
+	if isCaseInsensitiveHostOS() {
+		key = strings.ToLower(key)
+	}
+	return key
+}
 
 var sensitiveVaultExactNames = map[string]bool{
 	"id_rsa":               true,
@@ -714,6 +767,16 @@ func SafeAppendInboxFile(
 		return "", 0, false, newVaultError(ErrCodeInvalidPath, "Inbox writes only support .md or .markdown files.", http.StatusBadRequest)
 	}
 
+	finalRelPath = path.Join(normSub, normTarget)
+	unlock := inboxWriteLocks.lock(inboxLockKey(rootReal, finalRelPath))
+	defer unlock()
+
+	return safeAppendInboxUnlocked(rootReal, normSub, normTarget, finalRelPath, content, mode, trimmedHeading)
+}
+
+func safeAppendInboxUnlocked(
+	rootReal, normSub, normTarget, finalRelPath, content, mode, trimmedHeading string,
+) (string, int, bool, error) {
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
 		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
@@ -735,86 +798,129 @@ func SafeAppendInboxFile(
 		}
 	}
 
-	finalRelPath = path.Join(normSub, normTarget)
-	// Verify target is not an existing symlink.
-	existingInfo, lerr := subRoot.Lstat(normTarget)
-	exists := lerr == nil
-	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
-		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lerr, "Cannot inspect target file"), http.StatusForbidden)
-	}
-	if exists {
-		if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
-			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+	for attempt := 0; attempt < maxAppendInboxRetries; attempt++ {
+		// Verify target is not an existing symlink or non-regular file.
+		existingInfo, lerr := subRoot.Lstat(normTarget)
+		exists := lerr == nil
+		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lerr, "Cannot inspect target file"), http.StatusForbidden)
 		}
-		if mode == "create_only" {
-			return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
-		}
-	}
-
-	var nextBody string
-	if !exists {
-		if trimmedHeading != "" {
-			nextBody = fmt.Sprintf("## %s\n\n%s", trimmedHeading, content)
-		} else {
-			nextBody = content
-		}
-		if !strings.HasSuffix(nextBody, "\n") {
-			nextBody += "\n"
-		}
-		f, ferr := subRoot.OpenFile(normTarget, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if ferr != nil {
-			if errors.Is(ferr, os.ErrExist) {
+		if exists {
+			if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			}
+			if mode == "create_only" {
 				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
 			}
-			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Failed to create inbox note"), http.StatusInternalServerError)
 		}
-		n, werr := f.WriteString(nextBody)
-		cerr := f.Close()
+
+		if !exists {
+			var nextBody string
+			if trimmedHeading != "" {
+				nextBody = fmt.Sprintf("## %s\n\n%s", trimmedHeading, content)
+			} else {
+				nextBody = content
+			}
+			if !strings.HasSuffix(nextBody, "\n") {
+				nextBody += "\n"
+			}
+			f, ferr := subRoot.OpenFile(normTarget, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o644)
+			if ferr != nil {
+				if errors.Is(ferr, os.ErrExist) {
+					if mode == "create_only" {
+						return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
+					}
+					// Target was created concurrently (e.g., by an external process);
+					// re-verify it is a regular non-symlink file and fall back to append.
+					continue
+				}
+				return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Failed to create inbox note"), http.StatusInternalServerError)
+			}
+			n, werr := f.WriteString(nextBody)
+			cerr := f.Close()
+			if werr != nil || cerr != nil {
+				return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to write inbox note"), http.StatusInternalServerError)
+			}
+			return finalRelPath, n, true, nil
+		}
+
+		// Existing file append inside subRoot.
+		rf, rerr := subRoot.Open(normTarget)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			if linfo, lchk := subRoot.Lstat(normTarget); lchk == nil && (linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular()) {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			}
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
+		}
+		rinfo, serr := rf.Stat()
+		if serr != nil || !rinfo.Mode().IsRegular() {
+			_ = rf.Close()
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		if rinfo.Size() > MaxNoteFileBytes {
+			_ = rf.Close()
+			return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+		}
+		prevBytes, rerr := io.ReadAll(io.LimitReader(rf, MaxNoteFileBytes))
+		_ = rf.Close()
+		if rerr != nil {
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
+		}
+		if int64(len(prevBytes)+len(content)+len(trimmedHeading)+64) > MaxNoteFileBytes {
+			return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+		}
+		prev := string(prevBytes)
+		var addition strings.Builder
+		if prev != "" && !strings.HasSuffix(prev, "\n") {
+			addition.WriteString("\n")
+		}
+		if prev != "" {
+			addition.WriteString("\n")
+		}
+		if trimmedHeading != "" {
+			addition.WriteString("## ")
+			addition.WriteString(trimmedHeading)
+			addition.WriteString("\n\n")
+		}
+		addition.WriteString(content)
+		if !strings.HasSuffix(content, "\n") {
+			addition.WriteString("\n")
+		}
+		chunk := addition.String()
+
+		linfo, lchk := subRoot.Lstat(normTarget)
+		if lchk != nil {
+			if errors.Is(lchk, os.ErrNotExist) {
+				continue
+			}
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lchk, "Cannot inspect target file"), http.StatusForbidden)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+
+		wf, werr := subRoot.OpenFile(normTarget, os.O_WRONLY|os.O_APPEND, 0o644)
+		if werr != nil {
+			if errors.Is(werr, os.ErrNotExist) {
+				continue
+			}
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(werr, "Failed to open inbox note for append"), http.StatusInternalServerError)
+		}
+		winfo, wserr := wf.Stat()
+		if wserr != nil || !winfo.Mode().IsRegular() {
+			_ = wf.Close()
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		n, werr := wf.WriteString(chunk)
+		cerr := wf.Close()
 		if werr != nil || cerr != nil {
-			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to write inbox note"), http.StatusInternalServerError)
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to append inbox note"), http.StatusInternalServerError)
 		}
-		return finalRelPath, n, true, nil
+		return finalRelPath, n, false, nil
 	}
 
-	// Existing file append inside subRoot.
-	rf, rerr := subRoot.Open(normTarget)
-	if rerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
-	}
-	prevBytes, rerr := io.ReadAll(io.LimitReader(rf, MaxNoteFileBytes))
-	_ = rf.Close()
-	if rerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
-	}
-	if int64(len(prevBytes)+len(content)+len(trimmedHeading)+64) > MaxNoteFileBytes {
-		return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
-	}
-	prev := string(prevBytes)
-	var addition strings.Builder
-	if prev != "" && !strings.HasSuffix(prev, "\n") {
-		addition.WriteString("\n")
-	}
-	if prev != "" {
-		addition.WriteString("\n")
-	}
-	if trimmedHeading != "" {
-		addition.WriteString("## ")
-		addition.WriteString(trimmedHeading)
-		addition.WriteString("\n\n")
-	}
-	addition.WriteString(content)
-	if !strings.HasSuffix(content, "\n") {
-		addition.WriteString("\n")
-	}
-	chunk := addition.String()
-	wf, werr := subRoot.OpenFile(normTarget, os.O_WRONLY|os.O_APPEND, 0o644)
-	if werr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(werr, "Failed to open inbox note for append"), http.StatusInternalServerError)
-	}
-	n, werr := wf.WriteString(chunk)
-	cerr := wf.Close()
-	if werr != nil || cerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to append inbox note"), http.StatusInternalServerError)
-	}
-	return finalRelPath, n, false, nil
+	return "", 0, false, newVaultError(ErrCodeInternal, "Inbox note changed concurrently while appending; please retry.", http.StatusInternalServerError)
 }

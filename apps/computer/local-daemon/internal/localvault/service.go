@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -70,6 +71,7 @@ type Service struct {
 	now            func() time.Time
 	disableWatcher bool
 	vaults         map[string]*mountedVault
+	appendLocks    pathLockTable
 	closed         bool
 }
 
@@ -720,6 +722,14 @@ func (s *Service) AppendInbox(ctx context.Context, req AppendInboxRequest, allow
 			http.StatusForbidden,
 		)
 	}
+	lockSub := strings.Trim(strings.ReplaceAll(strings.TrimSpace(rec.WritableSubpath), `\`, "/"), "/")
+	lockRel := strings.TrimSpace(strings.ReplaceAll(req.RelativePath, `\`, "/"))
+	if lockSub != "" && strings.HasPrefix(lockRel, lockSub+"/") {
+		lockRel = strings.TrimPrefix(lockRel, lockSub+"/")
+	}
+	unlock := s.appendLocks.lock(inboxLockKey(rec.RootPath, path.Join(lockSub, lockRel)))
+	defer unlock()
+
 	finalRel, written, created, err := SafeAppendInboxFile(
 		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading,
 	)
