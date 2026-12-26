@@ -1,12 +1,5 @@
 import "@/app/room-chat-surface.css";
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -20,6 +13,7 @@ import { composerMessages } from "./composer.messages";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { useOptionalVoiceMaterials as readVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
+import { useRoomTransientState } from "./use-room-transient-state";
 import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
@@ -125,36 +119,17 @@ export function RoomChatImpl() {
             (!message.card || isProfileSetupCard(message)),
         ))),
   );
-  const [scopedCanStart, setScopedCanStart] = useState<{
-    roomId: string;
-    value: boolean;
-  }>({ roomId, value: false });
-  const canStart =
-    scopedCanStart.roomId === roomId ? scopedCanStart.value : false;
-  const handleStarterAvailabilityChange = useCallback(
-    (next: boolean) => {
-      setScopedCanStart((current) =>
-        current.roomId === roomId && current.value === next
-          ? current
-          : { roomId, value: next },
-      );
-    },
-    [roomId],
+  const [canStart, handleStarterAvailabilityChange] = useRoomTransientState(
+    tenantId,
+    roomId,
+    false,
   );
-  const [scopedDecisionDraft, setScopedDecisionDraft] = useState<{
-    roomId: string;
-    selection: DecisionDraftSelection;
-  } | null>(null);
-  const decisionDraftSelection =
-    scopedDecisionDraft?.roomId === roomId
-      ? scopedDecisionDraft.selection
-      : null;
-  const handleDecisionDraftSelection = useCallback(
-    (selection: DecisionDraftSelection | null) => {
-      setScopedDecisionDraft(selection ? { roomId, selection } : null);
-    },
-    [roomId],
-  );
+  const [decisionDraftSelection, handleDecisionDraftSelection] =
+    useRoomTransientState<DecisionDraftSelection | null>(
+      tenantId,
+      roomId,
+      null,
+    );
   const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {

@@ -23,6 +23,7 @@ import {
   observeAtlasVideoDirectPlayback,
   preflightAtlasVideoDaemonMedia,
   type AtlasVideosBridgeConfig,
+  type AtlasVideosClearCacheResult,
   type AtlasVideosStatusResponse,
 } from "@/features/teamhub/atlas-videos-client";
 import { useT } from "@/i18n/use-translation";
@@ -71,6 +72,7 @@ export interface AtlasStatusRefreshOptions {
    * - `"cache_clear"`: permanently invalidates all pre-delete snapshots.
    */
   readonly kind?: AtlasStatusRefreshKind;
+  readonly clearedCache?: AtlasVideosClearCacheResult;
 }
 
 export interface AtlasReleaseTheaterModalProps {
@@ -382,7 +384,7 @@ export function AtlasReleaseTheaterModal({
             size: formatCacheBytes(result.freedBytes),
           }),
         );
-        await onRefreshStatus({ kind: "cache_clear" });
+        await onRefreshStatus({ kind: "cache_clear", clearedCache: result });
       }
     } finally {
       setClearingCache(false);

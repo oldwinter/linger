@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -144,6 +145,56 @@ function seedRuntime(
 }
 
 describe("TeamBotsPanel cross-bot/cross-tenant isolation, RBAC props, and explicit error states", () => {
+  it.each(["success", "failure"])(
+    "ignores a late private %s after leaving and revisiting a bot",
+    async (result) => {
+      const runtime = createTestTeamHubRuntime();
+      seedRuntime(runtime);
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/team-bots/{botId}/private/messages",
+        () => pending,
+      );
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <TeamBotsPanel client={runtime.client} tenantId="ten-a" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      const input = () =>
+        screen.findByPlaceholderText("Message this Team Bot privately…");
+      fireEvent.change(await input(), { target: { value: "First visit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send privately" }));
+      await waitFor(() => expect(client.isMutating()).toBe(1));
+      fireEvent.click(screen.getByText("Finance Bot A"));
+      expect(await input()).toHaveValue("");
+      fireEvent.click(screen.getByText("Legal Bot A"));
+      fireEvent.change(await input(), { target: { value: "New draft" } });
+      await act(async () => {
+        finish(
+          result === "success"
+            ? Response.json({})
+            : teamHubErrorResponse(
+                500,
+                "INTERNAL_ERROR",
+                "Previous visit failed",
+              ),
+        );
+      });
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      expect(await input()).toHaveValue("New draft");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    },
+  );
+
   it("resets private drafts when switching selected bot and when switching tenantId", async () => {
     const runtime = createTestTeamHubRuntime();
     seedRuntime(runtime);

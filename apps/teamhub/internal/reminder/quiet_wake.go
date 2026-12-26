@@ -230,33 +230,58 @@ func (w *worker) Work(ctx context.Context, job *river.Job[deliverArgs]) error {
 // returns how long to wait when the Room is still in conversation, and zero
 // once delivered or when the wake was already delivered or cancelled.
 func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Time, quiet time.Duration) (time.Duration, error) {
-	queries := store.New(pool)
-	wake, err := queries.GetPendingWakeRoom(ctx, wakeID)
+	wake, err := store.New(pool).GetPendingWakeRoom(ctx, wakeID)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && wake.DeliveredAt.Valid {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
+	// Ordinary wakes need just one pass. If a quiet batch needs Tracking
+	// Items, release the Room and lock those items first, like Done and
+	// Memory. Recheck the queue under the Room lock before any writes.
+	var locks store.LockDeliveryTrackingItemsParams
+	for {
+		wait, err := deliverBatch(ctx, pool, wake.RoomID, wakeID, now, quiet, &locks)
+		if !errors.Is(err, errDeliveryLocksChanged) {
+			return wait, err
+		}
+	}
+}
+
+var errDeliveryLocksChanged = errors.New("quiet wake batch needs different tracking locks")
+
+// deliverBatch updates locks for the next transaction only when the due
+// batch has changed. Database errors go back to the worker unchanged.
+func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string, now time.Time, quiet time.Duration, locks *store.LockDeliveryTrackingItemsParams) (time.Duration, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	queries = queries.WithTx(tx)
-	if err := queries.LockRoomPendingWakes(ctx, wake.RoomID); err != nil {
+	queries := store.New(tx)
+	open, err := lockDeliveryItems(ctx, queries, *locks)
+	if err != nil {
 		return 0, err
 	}
-	pending, err := queries.ListUndeliveredWakes(ctx, wake.RoomID)
-	if err != nil || len(pending) == 0 {
+	if err := queries.LockRoomPendingWakes(ctx, roomID); err != nil {
 		return 0, err
 	}
-	last, err := queries.GetRoomLastConversationAt(ctx, wake.RoomID)
+	pending, err := queries.ListUndeliveredWakes(ctx, roomID)
+	if err != nil || !slices.ContainsFunc(pending, func(w store.ProactivePendingWake) bool { return w.ID == wakeID }) {
+		return 0, err
+	}
+	last, err := queries.GetRoomLastConversationAt(ctx, roomID)
 	if err != nil {
 		return 0, err
 	}
 	if wait := deliverWait(pending, now, Wait(last, now, quiet)); wait > 0 {
 		return wait, nil
+	}
+	required := deliveryLocks(pending, now)
+	if !slices.Equal(required.Ids, locks.Ids) || !slices.Equal(required.RebuildOwners, locks.RebuildOwners) {
+		*locks = required
+		return 0, errDeliveryLocksChanged
 	}
 	deliver, snooze, err := planWakeDelivery(pending, wakeID, now, func(item store.ProactivePendingWake) (bool, error) {
 		if item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
@@ -338,25 +363,11 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 	if err != nil {
 		return 0, err
 	}
-	// Lock all matters together. Wakes retain their Room order, which may
-	// be the exact reverse of the order used by a concurrent Memory batch.
-	var ids, owners []string
 	rebuild := make(map[string][]string)
 	for _, item := range deliver {
-		if item.TrackingItemID.Valid {
-			ids = append(ids, item.TrackingItemID.String)
+		if item.Source == SourcePlan && len(item.PlanItemIds) == 0 {
+			rebuild[item.AuthorActorID] = nil
 		}
-		if item.Source == SourcePlan {
-			ids = append(ids, item.PlanItemIds...)
-			if len(item.PlanItemIds) == 0 {
-				owners = append(owners, item.AuthorActorID)
-				rebuild[item.AuthorActorID] = nil
-			}
-		}
-	}
-	open, err := lockDeliveryItems(ctx, queries, ids, owners)
-	if err != nil {
-		return 0, err
 	}
 	for id, row := range open {
 		if _, ok := rebuild[row.OwnerActorID]; ok {
@@ -401,7 +412,7 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 			return 0, err
 		}
 	}
-	if err := queries.DeleteOldDeliveredWakes(ctx, wake.RoomID); err != nil {
+	if err := queries.DeleteOldDeliveredWakes(ctx, roomID); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -410,13 +421,34 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 	return snooze, nil
 }
 
+// deliveryLocks collects due items together so the query can lock in item
+// order even when delivery order is the reverse of a concurrent Memory batch.
+func deliveryLocks(pending []store.ProactivePendingWake, now time.Time) store.LockDeliveryTrackingItemsParams {
+	var locks store.LockDeliveryTrackingItemsParams
+	for _, item := range pending {
+		if !isWakeDue(item, now) {
+			continue
+		}
+		if item.TrackingItemID.Valid {
+			locks.Ids = append(locks.Ids, item.TrackingItemID.String)
+		}
+		if item.Source == SourcePlan {
+			locks.Ids = append(locks.Ids, item.PlanItemIds...)
+			if len(item.PlanItemIds) == 0 {
+				locks.RebuildOwners = append(locks.RebuildOwners, item.AuthorActorID)
+			}
+		}
+	}
+	return locks
+}
+
 // lockDeliveryItems returns the open items behind a batch of persisted
 // deliveries. Only a legacy plan needs all open items of its owner.
-func lockDeliveryItems(ctx context.Context, q *store.Queries, ids, owners []string) (map[string]store.LockDeliveryTrackingItemsRow, error) {
-	if len(ids) == 0 && len(owners) == 0 {
+func lockDeliveryItems(ctx context.Context, q *store.Queries, locks store.LockDeliveryTrackingItemsParams) (map[string]store.LockDeliveryTrackingItemsRow, error) {
+	if len(locks.Ids) == 0 && len(locks.RebuildOwners) == 0 {
 		return nil, nil
 	}
-	rows, err := q.LockDeliveryTrackingItems(ctx, store.LockDeliveryTrackingItemsParams{Ids: ids, RebuildOwners: owners})
+	rows, err := q.LockDeliveryTrackingItems(ctx, locks)
 	if err != nil {
 		return nil, err
 	}

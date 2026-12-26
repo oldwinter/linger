@@ -180,7 +180,7 @@ describe("Computer permission card", () => {
     ).not.toBeInTheDocument();
     expect(document.querySelector(".card-prompt")).toBeNull();
     const allow = await within(screenCard).findByRole("button", {
-      name: "Allow",
+      name: /^Allow:/,
     });
     expect(within(group).getByText("0 / 2")).toBeVisible();
     expect(
@@ -190,7 +190,7 @@ describe("Computer permission card", () => {
     ).toBeVisible();
     fireEvent.click(allow);
     // One step runs at a time; the next button returns once it answered.
-    const settings = screen.getByRole("button", { name: "Open Settings" });
+    const settings = screen.getByRole("button", { name: /^Open Settings:/ });
     await waitFor(() => expect(settings).toBeEnabled());
     fireEvent.click(settings);
     await waitFor(() =>
@@ -246,7 +246,9 @@ describe("Computer permission card", () => {
     fireEvent.click(decline);
     expect(await screen.findByRole("alert")).toHaveTextContent("Try again");
     expect(decline).toBeEnabled();
-    expect(await screen.findByRole("button", { name: "Allow" })).toBeEnabled();
+    expect(
+      await screen.findByRole("button", { name: /^Allow:/ }),
+    ).toBeEnabled();
   });
 
   it("does not poll or offer actions after the request expires", async () => {
@@ -267,7 +269,7 @@ describe("Computer permission card", () => {
       ),
     });
     fireEvent.click(
-      await screen.findByRole("button", { name: "Relaunch LingerX" }),
+      await screen.findByRole("button", { name: /^Relaunch LingerX:/ }),
     );
     expect(screen.getByText("Allowed")).toBeVisible();
     expect(screen.getByText("1 / 2")).toBeVisible();
@@ -305,7 +307,7 @@ describe("Computer permission card", () => {
       },
     });
     fireEvent.click(
-      await screen.findByRole("button", { name: "Open Settings" }),
+      await screen.findByRole("button", { name: /^Open Settings:/ }),
     );
     // System Settings lists the app as CuaDriver, so the card names it.
     expect(screen.getByText("Let CuaDriver see your screen")).toBeVisible();
@@ -321,7 +323,7 @@ describe("Computer permission card", () => {
       }),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Relaunch CuaDriver" }),
+      await screen.findByRole("button", { name: /^Relaunch CuaDriver:/ }),
     );
     await waitFor(() =>
       expect(requests.at(-1)).toEqual({
@@ -332,7 +334,7 @@ describe("Computer permission card", () => {
     );
     // If the relaunch did not pick up a grant, the owner can reopen the pane.
     expect(
-      await screen.findByRole("button", { name: "Open Settings" }),
+      await screen.findByRole("button", { name: /^Open Settings:/ }),
     ).toBeVisible();
   });
 
@@ -345,10 +347,10 @@ describe("Computer permission card", () => {
       ),
     });
     expect(
-      await screen.findByRole("button", { name: "Open Settings" }),
+      await screen.findByRole("button", { name: /^Open Settings:/ }),
     ).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "Allow" }),
+      screen.queryByRole("button", { name: /^Allow:/ }),
     ).not.toBeInTheDocument();
   });
 
@@ -356,7 +358,7 @@ describe("Computer permission card", () => {
     const act = vi.fn().mockResolvedValue(undefined);
     desktopOn("computer-mac", act);
     const { requests } = setup();
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Allow:/ }));
     await waitFor(() =>
       expect(act).toHaveBeenCalledWith({
         action: "prompt",
@@ -390,7 +392,7 @@ describe("Computer permission card", () => {
         ],
       },
     });
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Allow:/ }));
     await waitFor(() =>
       expect(requests.filter(({ method }) => method === "POST")).toEqual([
         {
@@ -409,7 +411,7 @@ describe("Computer permission card", () => {
 
   it("lets the owner act from a browser", async () => {
     const { requests } = setup();
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Allow:/ }));
     await waitFor(() =>
       expect(requests.filter(({ method }) => method === "POST")).toEqual([
         {

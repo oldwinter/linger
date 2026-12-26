@@ -263,6 +263,19 @@ export function EvolutionAtlasPage() {
       const seq = ++statusSeqRef.current;
       if (kind === "cache_clear") {
         clearFloorSeqRef.current = Math.max(clearFloorSeqRef.current, seq);
+        // DELETE reports what remains on disk, even after a partial clear.
+        // Keep that snapshot if the follow-up status read fails.
+        const cleared = options?.clearedCache;
+        if (
+          mountedRef.current &&
+          cleared &&
+          Object.keys(cleared.versions).length > 0
+        ) {
+          const { cacheDirBytes, versions } = cleared;
+          setVideoStatus((current) =>
+            current ? { ...current, cacheDirBytes, versions } : current,
+          );
+        }
         if (deferredStatusRef.current && deferredStatusRef.current.seq < seq) {
           deferredStatusRef.current = null;
         }

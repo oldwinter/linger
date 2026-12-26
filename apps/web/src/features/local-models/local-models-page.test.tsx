@@ -29,6 +29,7 @@ import { localComputersQueryOptions } from "@/features/local-computer/local-comp
 
 import { ModelsPage } from "./local-models-page";
 import type { LocalModelsView } from "./local-models-queries";
+import { localModelsStaticMetricsQueryKey } from "./local-models-static-metrics-queries";
 import {
   gb,
   gpuPool,
@@ -148,11 +149,13 @@ function CurrentSearch() {
 async function renderPage(
   fixture: Fixture,
   search = "",
-  options: { strictMode?: boolean } = {},
+  options: { strictMode?: boolean; queryClient?: QueryClient } = {},
 ) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+  const queryClient =
+    options.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
   await queryClient.ensureQueryData(
     localComputersQueryOptions(fixture.runtime.client, tenantId),
   );
@@ -395,6 +398,161 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture, "?computer=computer-win");
     await waitFor(() => expect(statuses()).toEqual(["Qwen3.5 9B"]));
     expect(within(card("Qwen3.5 9B")).getByText("Recommended")).toBeVisible();
+  });
+
+  it.each([
+    ["Recheck memory", "cached"],
+    ["Start Gemma 3 27B", "cached"],
+    ["Stop Qwen3 Coder 30B", "cached"],
+    ["Recheck memory", "in order"],
+    ["Recheck memory", "late success"],
+    ["Start Gemma 3 27B", "late success"],
+    ["Stop Qwen3 Coder 30B", "late success"],
+    ["Recheck memory", "late error"],
+  ])(
+    "refreshes expanded performance after %s without reopening the row (%s)",
+    async (action, timing) => {
+      const fixture = setup();
+      const reads: {
+        signal: AbortSignal;
+        release: (response: Response) => void;
+      }[] = [];
+      fixture.runtime.server.on(
+        "GET",
+        staticMetricsPath,
+        ({ request }) =>
+          new Promise<Response>((release) => {
+            reads.push({ signal: request.signal, release });
+          }),
+      );
+      const metrics = (samples: number) =>
+        Response.json({
+          computer_id: "computer-lab",
+          available: true,
+          online: true,
+          viewer_is_owner: true,
+          captured_at: "2026-12-22T09:00:00Z",
+          models: [
+            {
+              id: "qwen3-coder-30b:Q4_K_M",
+              display_name: "Qwen3 Coder 30B",
+              sample_count: samples,
+              decode_points: [],
+              ttft_points: [],
+              prefill_points: [],
+            },
+          ],
+        });
+      await renderPage(fixture);
+      await findModels();
+      const recheck = screen.getByRole("button", { name: "Recheck memory" });
+      await waitFor(() => expect(recheck).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+      await waitFor(() => expect(reads).toHaveLength(1));
+      try {
+        if (timing === "cached") {
+          reads[0]!.release(metrics(1));
+          expect(await screen.findByText("Last 1 request")).toBeVisible();
+        }
+        fireEvent.click(screen.getByRole("button", { name: action }));
+        const confirmation = screen.queryByRole("dialog");
+        if (confirmation)
+          fireEvent.click(
+            within(confirmation).getByRole("button", { name: "Stop" }),
+          );
+        await waitFor(() => expect(reads).toHaveLength(2));
+        if (timing !== "cached") expect(reads[0]!.signal.aborted).toBe(true);
+        expect(reads[1]!.signal.aborted).toBe(false);
+        if (timing === "in order") {
+          await reactAct(async () => reads[0]!.release(metrics(1)));
+          expect(screen.queryByText("Last 1 request")).toBeNull();
+        }
+        reads[1]!.release(metrics(2));
+        expect(await screen.findByText("Last 2 requests")).toBeVisible();
+        if (timing === "late success" || timing === "late error") {
+          await reactAct(async () =>
+            reads[0]!.release(
+              timing === "late error"
+                ? teamHubErrorResponse(503, "LOCAL_COMPUTER_OFFLINE")
+                : metrics(1),
+            ),
+          );
+          expect(screen.getByText("Last 2 requests")).toBeVisible();
+          expect(screen.queryByText("Last 1 request")).toBeNull();
+        }
+      } finally {
+        for (const read of reads) read.release(metrics(0));
+      }
+    },
+  );
+
+  it("invalidates only the exact metrics key without reading a collapsed model", async () => {
+    const fixture = setup();
+    const queryClient = new QueryClient();
+    const key = localModelsStaticMetricsQueryKey(tenantId, "computer-lab");
+    const others = [
+      localModelsStaticMetricsQueryKey("another-tenant", "computer-lab"),
+      localModelsStaticMetricsQueryKey(tenantId, "computer-mac"),
+      [...key, "details"],
+    ];
+    const metrics = vi.fn();
+    fixture.runtime.server.on("GET", staticMetricsPath, metrics);
+    await renderPage(fixture, "", { queryClient });
+    await findModels();
+    const recheck = screen.getByRole("button", { name: "Recheck memory" });
+    await waitFor(() => expect(recheck).toBeEnabled());
+    const signals: AbortSignal[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads = others.map((queryKey) =>
+      queryClient.prefetchQuery({
+        queryKey,
+        queryFn: async ({ signal }) => {
+          signals.push(signal);
+          await held;
+          return [];
+        },
+      }),
+    );
+    try {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+      fireEvent.click(recheck);
+      await waitFor(() =>
+        expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true),
+      );
+      expect(metrics).not.toHaveBeenCalled();
+      expect(signals.map((signal) => signal.aborted)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      for (const other of others)
+        expect(queryClient.getQueryState(other)?.isInvalidated).toBe(false);
+    } finally {
+      release();
+      await Promise.all(reads);
+    }
+  });
+
+  it("keeps recheck usable when an older server lacks static metrics", async () => {
+    const fixture = setup();
+    const metrics = vi.fn(() => teamHubErrorResponse(404, "NOT_FOUND"));
+    fixture.runtime.server.on("GET", staticMetricsPath, metrics);
+    await renderPage(fixture);
+    await findModels();
+    const recheck = screen.getByRole("button", { name: "Recheck memory" });
+    await waitFor(() => expect(recheck).toBeEnabled());
+    expect(metrics).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(1));
+    fireEvent.click(recheck);
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(recheck).toBeEnabled());
+    expect(
+      screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
+    ).toBeVisible();
   });
 
   it("expands each row on its own to show a model's key figures", async () => {

@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -29,7 +29,9 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   teamBotKnowledgeQueryOptions,
@@ -160,11 +162,10 @@ function TeamBotsPanelBody({
   const effectiveBot =
     bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = effectiveBot?.id ?? "";
-  const previousBotIdRef = useRef(effectiveBotId);
+  const botVisitRef = useRef(0);
 
-  useEffect(() => {
-    if (previousBotIdRef.current === effectiveBotId) return;
-    previousBotIdRef.current = effectiveBotId;
+  useLayoutEffect(() => {
+    botVisitRef.current += 1;
     setPrivateInput("");
     setMemoryKey("");
     setMemoryContent("");
@@ -244,12 +245,16 @@ function TeamBotsPanelBody({
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     if (pendingActionsRef.current.has(lockKey)) return { ok: false };
     pendingActionsRef.current.add(lockKey);
+    // Publishing belongs to the directory. All other actions belong to one visit.
+    const visit = botVisitRef.current;
+    const isCurrent = () =>
+      lockKey === "publishBot" || visit === botVisitRef.current;
     setFeedback(null);
     try {
       const value = await fn();
-      return { ok: true, value };
+      return isCurrent() ? { ok: true, value } : { ok: false };
     } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
+      if (isCurrent()) setFeedback({ tone: "danger", text: errorMessage(err) });
       return { ok: false };
     } finally {
       pendingActionsRef.current.delete(lockKey);
@@ -613,21 +618,6 @@ function TeamBotsPanelBody({
                   data-team-bot-card={bot.slug}
                   key={bot.id}
                   onClick={() => {
-                    if (bot.id !== effectiveBotId) {
-                      setPrivateInput("");
-                      setMemoryKey("");
-                      setMemoryContent("");
-                      setConnectorId("");
-                      setConnectorLabel("");
-                      setConnectorScopes("");
-                      setContribTitle("");
-                      setContribSummary("");
-                      setContribContent("");
-                      setContribTags("");
-                      setRoomId("room_team_general");
-                      setCandidateBody("");
-                      setFeedback(null);
-                    }
                     setSelectedBotId(bot.id);
                     setLeakCheckResult(null);
                   }}
@@ -829,6 +819,15 @@ function TeamBotsPanelBody({
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(mem.memory_key)
+                                        ? t(uxa.deletePrivateMemoryTarget, {
+                                            key: compactAriaTarget(
+                                              mem.memory_key,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateMemory.isPending
@@ -902,6 +901,19 @@ function TeamBotsPanelBody({
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(
+                                        conn.connector_label ||
+                                          conn.connector_id,
+                                      )
+                                        ? t(uxa.deletePrivateConnectorTarget, {
+                                            name: compactAriaTarget(
+                                              conn.connector_label ||
+                                                conn.connector_id,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateConnector.isPending
@@ -1141,6 +1153,13 @@ function TeamBotsPanelBody({
                             {canManage && item.status === "pending_approval" ? (
                               <div className="flex items-center gap-2 pt-1">
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.approveContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending
@@ -1161,6 +1180,13 @@ function TeamBotsPanelBody({
                                   {t(m.approveContribAction)}
                                 </Button>
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.rejectContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending

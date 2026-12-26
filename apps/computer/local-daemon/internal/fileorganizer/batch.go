@@ -2,18 +2,19 @@ package fileorganizer
 
 import (
 	"errors"
-	"io"
 	"os"
 )
 
 type batch struct {
-	ID       string `json:"id"`
-	Created  int64  `json:"created"`
-	RootID   string `json:"rootId"`
-	Creating string `json:"creating,omitempty"`
-	Stale    bool   `json:"stale,omitempty"`
-	Undoing  bool   `json:"undoing"`
-	Items    []item `json:"items"`
+	ID            string `json:"id"`
+	Created       int64  `json:"created"`
+	RootID        string `json:"rootId"`
+	Creating      string `json:"creating,omitempty"`
+	CreatingToken string `json:"creatingToken,omitempty"`
+	CleanupToken  string `json:"cleanupToken,omitempty"`
+	Stale         bool   `json:"stale,omitempty"`
+	Undoing       bool   `json:"undoing"`
+	Items         []item `json:"items"`
 }
 
 func issue(err error) string {
@@ -139,46 +140,28 @@ func (b *batch) bindDirectory(folder, id string) {
 			b.Items[i].DirID = id
 		}
 	}
+	if b.CreatingToken != "" {
+		b.CleanupToken = b.CreatingToken
+	}
 	b.Creating = ""
+	b.CreatingToken = ""
 }
 
 // An interrupted mkdir can leave a directory with no recorded identity.
-// Accept only a real, empty child at that exact proposed name.
+// Accept only a real child carrying this batch's sole ownership marker.
 func (b *batch) recoverDirectory(root *os.Root) error {
-	if b.Creating == "" {
-		return nil
-	}
-	sub, id, err := child(root, b.Creating)
-	if errors.Is(err, os.ErrNotExist) {
-		b.Creating = ""
-		return nil
-	}
-	if err != nil {
-		return errChanged
-	}
-	defer sub.Close()
-	f, err := sub.Open(".")
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err = f.Readdirnames(1); !errors.Is(err, io.EOF) {
-		return errChanged
-	}
-	b.bindDirectory(b.Creating, id)
-	return nil
+	return b.recoverOwnedDirectory(root)
 }
 
 func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 	if !undo && (b.Undoing || b.Stale) {
 		return errInvalid
 	}
+	if err := validateBatchWithPolicy(b, false, resolveBatchNamePolicy(root, b)); err != nil {
+		return err
+	}
 	for i := range b.Items {
-		it := &b.Items[i]
-		if !leaf(it.Source) || !leaf(it.Folder) || !leaf(it.Name) {
-			return errInvalid
-		}
-		reconcile(root, it)
+		reconcile(root, &b.Items[i])
 	}
 	if !undo {
 		if err := b.recoverDirectory(root); err != nil {
@@ -197,30 +180,25 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 				return err
 			}
 		}
+	} else {
+		b.retireCreating()
 	}
 	b.Undoing = undo
 	if err := save(); err != nil {
 		return err
 	}
-	for i := range b.Items {
+	if err := b.cleanupBatchMarker(root); err != nil {
+		return err
+	}
+	for _, i := range batchIndices(len(b.Items), undo) {
 		it := &b.Items[i]
 		if undo && it.State != "moved" || !undo && it.State != "pending" {
 			continue
 		}
 		if !undo && it.DirID == "" {
-			b.Creating = it.Folder
-			if err := save(); err != nil {
+			if err := b.createOwnedDirectory(root, it, save); err != nil {
 				return err
 			}
-			if err := root.Mkdir(it.Folder, 0o700); err != nil {
-				return err
-			}
-			sub, id, err := child(root, it.Folder)
-			if err != nil {
-				return err
-			}
-			_ = sub.Close()
-			b.bindDirectory(it.Folder, id)
 		}
 		it.Issue = ""
 		if undo {
@@ -229,6 +207,9 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 			it.State = "moving"
 		}
 		if err := save(); err != nil {
+			return err
+		}
+		if err := b.cleanupBatchMarker(root); err != nil {
 			return err
 		}
 		err := move(root, *it, undo)

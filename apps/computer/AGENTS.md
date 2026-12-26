@@ -721,10 +721,10 @@
   `list_windows`. It changes guidance only. Prefix any flag with `-` to disable
   it individually (for example `"-pip,-think_gears"`), or set `"off"` to
   restore legacy pre-overhaul behavior across Daemon, QuickJS runtime, and Pi
-  extension (note: `micro_prefix` reverts the Daemon's local Pi skill-index
-  cutoff from 32K (64K for managed local and BYOK models) to 16K; Agent
-  Service's server-side minimal tier — 32K general, 64K for managed local and
-  BYOK models — remains a static cross-service baseline).
+  extension. During Pi warm-up, the Daemon can pin the skill index for contexts
+  up to 32K (64K for managed Pi models, including local and BYOK models).
+  Disabling `micro_prefix` lowers both limits to 16K. The Agent Service keeps
+  its 64K minimal instruction threshold for all models.
 - Pi UI masking preserves cached prefixes until 85% of the context window
   after the compaction reserve. Use Pi's current usage for this decision and
   check the estimated post-edit history against the compaction threshold.
@@ -887,15 +887,15 @@ To bump a pinned runtime version (e.g., Codex, Claude Code, or Antigravity):
   source, package, shared Runtime, or generated Runner Gateway changes. Run `make check-scripts-heavy` only for installer,
   uninstaller, release generator, publish, or image paths;
   ordinary Computer tests, fixtures, documentation, and example configuration
-  do not require the full installer lifecycle gate. CI runs
-  `make check-computer-go` (the daemon's Go unit tests plus
-  `apps/desktop/scripts/build-daemon.mjs --all` and `--verify-teamhub-launcher`)
-  when `local-daemon/`
-  changes, and `check (computer-go-windows)` builds every daemon package for
-  Windows and tests only `cmd/linger-computer-launcher`, `cmd/linger-pi-launcher`, `cmd/linger-teamhub-launcher`, `internal/computercli`,
-  `internal/computerconfig`, `internal/localmodels`, and `internal/process`
-  there; other packages (`internal/uiruntime`, `internal/provider/native`, and
-  so on) are not tested on Windows in CI. The rest of `check-computer` stays
+  do not require the full installer lifecycle gate. CI splits
+  `make check-computer-go` into lint/race and unit checks for daemon changes.
+  `make check-desktop` builds the daemon with `build-daemon.mjs --all`.
+  The Windows `teamhub-cli-windows` job builds and runs the TeamHub launcher.
+  `check (computer-go-windows)` builds every daemon package for Windows and
+  runs selected tests there, including `cmd/linger-teamhub-launcher` and
+  `internal/localmodels`. Packages such as `internal/uiruntime` and
+  `internal/provider/native` get compile coverage only in that job.
+  The rest of `check-computer` stays
   local. CI does not replace the
   corresponding local verification.
 - When installer or lifecycle behavior changes, verify it under a temporary

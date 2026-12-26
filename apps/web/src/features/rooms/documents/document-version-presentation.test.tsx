@@ -114,7 +114,7 @@ describe("Document Version knowledge presentation", () => {
     ).toBeNull();
 
     // Clicking Request fix invokes the forwarded onRequestLintFix callback with page title.
-    fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
     await waitFor(() => {
       expect(onRequestLintFix).toHaveBeenCalledTimes(1);
     });

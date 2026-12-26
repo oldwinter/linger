@@ -278,24 +278,13 @@ function RecoveryTimelinePanelContent({
     };
   }, [selectionScope]);
 
-  const [restoreConfirm, setRestoreConfirm] = useState<{
-    id: string;
+  const [confirmation, setConfirmation] = useState<{
+    action: "restore" | "delete";
     scope: string;
   } | null>(null);
-  const [deleteConfirm, setDeleteConfirm] = useState<{
-    id: string;
-    scope: string;
-  } | null>(null);
-  const restoreConfirmId =
-    restoreConfirm?.scope === selectionScope &&
-    safeSnapshots.some((s) => s.id === restoreConfirm.id)
-      ? restoreConfirm.id
-      : null;
-  const deleteConfirmId =
-    deleteConfirm?.scope === selectionScope &&
-    safeSnapshots.some((s) => s.id === deleteConfirm.id)
-      ? deleteConfirm.id
-      : null;
+  if (confirmation && confirmation.scope !== selectionScope) {
+    setConfirmation(null);
+  }
 
   async function runScopedAction(action: () => Promise<void>) {
     if (actionPendingRef.current) return;
@@ -316,6 +305,11 @@ function RecoveryTimelinePanelContent({
   const diffFiles = Array.isArray(diffQuery.data?.files)
     ? diffQuery.data.files
     : [];
+
+  function setRestoreConfirm() {
+    if (!selectedSnapshot || restorePending) return;
+    setConfirmation({ action: "restore", scope: selectionScope });
+  }
 
   return (
     <>
@@ -533,8 +527,8 @@ function RecoveryTimelinePanelContent({
                     aria-label={t(m.snapshotDeleteAction)}
                     data-voice-risk="never"
                     onClick={() =>
-                      setDeleteConfirm({
-                        id: selectedSnapshot.id,
+                      setConfirmation({
+                        action: "delete",
                         scope: selectionScope,
                       })
                     }
@@ -546,12 +540,7 @@ function RecoveryTimelinePanelContent({
                   <Button
                     data-voice-risk="never"
                     loading={restorePending}
-                    onClick={() =>
-                      setRestoreConfirm({
-                        id: selectedSnapshot.id,
-                        scope: selectionScope,
-                      })
-                    }
+                    onClick={setRestoreConfirm}
                     size="compact"
                     tone="primary"
                   >
@@ -638,20 +627,20 @@ function RecoveryTimelinePanelContent({
       />
 
       {/* Reversible Restore Confirmation Dialog */}
-      {restoreConfirmId ? (
+      {confirmation?.action === "restore" && selectedSnapshot ? (
         <ModalDialog
           description={t(m.snapshotRestoreDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
-              <Button onClick={() => setRestoreConfirm(null)} tone="secondary">
+              <Button onClick={() => setConfirmation(null)} tone="secondary">
                 {t(m.cancel)}
               </Button>
               <Button
                 data-voice-risk="never"
                 loading={restorePending}
                 onClick={() => {
-                  const target = restoreConfirmId;
-                  setRestoreConfirm(null);
+                  const target = selectedSnapshot.id;
+                  setConfirmation(null);
                   void runScopedAction(() => onRestoreSnapshot(target));
                 }}
                 tone="primary"
@@ -661,35 +650,36 @@ function RecoveryTimelinePanelContent({
               </Button>
             </div>
           }
-          onClose={() => setRestoreConfirm(null)}
+          onClose={() => setConfirmation(null)}
           size="sm"
           title={t(m.snapshotRestoreTitle)}
         >
           <SnapshotSummaryCard
             isExpert={isExpert}
             locale={language}
-            snapshot={safeSnapshots.find((s) => s.id === restoreConfirmId)}
+            snapshot={selectedSnapshot}
             t={t}
           />
         </ModalDialog>
       ) : null}
 
       {/* Delete Snapshot Confirmation Dialog */}
-      {deleteConfirmId ? (
+      {confirmation?.action === "delete" && selectedSnapshot ? (
         <ModalDialog
           description={t(m.snapshotDeleteDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
-              <Button onClick={() => setDeleteConfirm(null)} tone="secondary">
+              <Button onClick={() => setConfirmation(null)} tone="secondary">
                 {t(m.cancel)}
               </Button>
               <Button
                 data-voice-risk="never"
                 loading={deletePending}
                 onClick={() => {
-                  const target = deleteConfirmId;
-                  setDeleteConfirm(null);
-                  void runScopedAction(() => onDeleteSnapshot(target));
+                  setConfirmation(null);
+                  void runScopedAction(() =>
+                    onDeleteSnapshot(selectedSnapshot.id),
+                  );
                 }}
                 tone="danger"
               >
@@ -697,14 +687,14 @@ function RecoveryTimelinePanelContent({
               </Button>
             </div>
           }
-          onClose={() => setDeleteConfirm(null)}
+          onClose={() => setConfirmation(null)}
           size="sm"
           title={t(m.snapshotDeleteTitle)}
         >
           <SnapshotSummaryCard
             isExpert={isExpert}
             locale={language}
-            snapshot={safeSnapshots.find((s) => s.id === deleteConfirmId)}
+            snapshot={selectedSnapshot}
             t={t}
           />
         </ModalDialog>

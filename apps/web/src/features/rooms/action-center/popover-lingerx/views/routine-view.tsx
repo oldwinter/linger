@@ -538,11 +538,16 @@ export function RoutinePopoverView({
             <p className="text-xs text-muted-foreground" role="status">
               {t(commonMessages.loading)}
             </p>
+          ) : runsQuery.isError ? (
+            <p className="text-xs text-destructive" role="alert">
+              {t(rrm.loadFailed)}
+            </p>
           ) : runs.length === 0 ? (
             <p className="rounded-xl border border-dashed border-border/80 px-3.5 py-4 text-center text-xs text-muted-foreground">
               {t(rrm.emptyTitle)}
             </p>
-          ) : (
+          ) : null}
+          {runs.length > 0 ? (
             <ul
               className="flex flex-col gap-2"
               data-testid="activity-popover-routine-runs"
@@ -613,7 +618,7 @@ export function RoutinePopoverView({
                 );
               })}
             </ul>
-          )}
+          ) : null}
         </section>
       </div>
 

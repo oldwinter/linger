@@ -45,6 +45,7 @@ import { SlackChannelCard } from "./channels/providers/slack-channel-card";
 import { DingTalkChannelCard } from "./channels/providers/dingtalk-channel-card";
 import { MatrixChannelCard } from "./channels/providers/matrix-channel-card";
 import { MattermostChannelCard } from "./channels/providers/mattermost-channel-card";
+import { useDisconnectConfirmation } from "./channels/use-disconnect-confirmation";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -545,15 +546,10 @@ function WeChatChannelCard({
     if (hasError) setOpen(true);
   }
   const [copiedId, setCopiedId] = useState(false);
-  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] =
+    useDisconnectConfirmation(binding);
   const copyTimer = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
-
-  useEffect(() => {
-    if (!binding) {
-      setConfirmDisconnectOpen(false);
-    }
-  }, [binding]);
 
   useEffect(() => {
     mountedRef.current = true;
