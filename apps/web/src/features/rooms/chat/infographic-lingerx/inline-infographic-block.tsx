@@ -217,7 +217,13 @@ export function InlineInfographicBlock({
       setState(streaming ? { kind: "loading" } : { kind: "error" });
       return;
     }
-    host.replaceChildren(document.importNode(svgNode, true));
+    const imported = document.importNode(svgNode, true);
+    if (imported instanceof SVGElement) {
+      imported.style.display = "block";
+      imported.style.height = "auto";
+      imported.style.maxWidth = "100%";
+    }
+    host.replaceChildren(imported);
   }, [mode, state, streaming]);
 
   const handleDownloadSvg = useCallback(() => {
@@ -487,7 +493,7 @@ export function InlineInfographicBlock({
           <div
             aria-label={t(m.canvasLabel)}
             className={cn(
-              "flex w-full items-center justify-center p-0 select-none [&_svg]:block [&_svg]:h-auto [&_svg]:max-w-full",
+              "flex w-full items-center justify-center p-0 select-none",
               state.kind !== "ready" && "hidden",
               !dragging && "transition-transform duration-100 ease-out",
             )}

@@ -37,6 +37,7 @@ const DISALLOWED_SVG_TAGS = new Set([
   "select",
   "set",
   "source",
+  "style",
   "textarea",
   "track",
   "video",
@@ -47,7 +48,6 @@ const ALLOWED_FOREIGN_OBJECT_HTML_TAGS = new Set(["br", "div", "p", "span"]);
 const SAFE_INLINE_STYLE_PROPERTIES = new Set([
   "align-content",
   "align-items",
-  "background",
   "background-color",
   "box-sizing",
   "color",
@@ -84,10 +84,12 @@ const SAFE_INLINE_STYLE_PROPERTIES = new Set([
 const SAFE_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
 
-const DANGEROUS_URI_SCHEME_RE =
-  /(?:javascript|vbscript|livescript)\s*:|data\s*:\s*text\/html|data\s*:\s*image\/svg\+xml|expression\s*\(|-moz-binding|@import/i;
+const DANGEROUS_CSS_OR_SCHEME_RE =
+  /(?:(?:-webkit-)?image-set|cross-fade|src|element|expression)\s*\(|-moz-binding|(?:https?|javascript|vbscript|livescript|data|blob|file|ftp)\s*:|\/\//i;
 
-const CSS_URL_CALL_RE = /url\(\s*([^)]*)\)/gi;
+const CSS_URL_OPEN_RE = /url\s*\(/gi;
+
+const SAFE_LOCAL_FRAGMENT_RE = /^#[A-Za-z0-9_.:-]+$/;
 
 const RESOURCE_FIELD_LINE_RE = /^(\s*)(icon|illus)(\s*[:\s]\s*)(.+)$/i;
 
@@ -179,19 +181,33 @@ function stripAsciiControlChars(value: string): string {
 
 function containsDangerousUrlOrScheme(value: string): boolean {
   const normalized = stripAsciiControlChars(value);
-  if (DANGEROUS_URI_SCHEME_RE.test(normalized)) {
+  if (
+    normalized.includes("\\") ||
+    normalized.includes("/*") ||
+    normalized.includes("@") ||
+    DANGEROUS_CSS_OR_SCHEME_RE.test(normalized)
+  ) {
     return true;
   }
-  CSS_URL_CALL_RE.lastIndex = 0;
+
+  CSS_URL_OPEN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = CSS_URL_CALL_RE.exec(normalized)) !== null) {
-    const rawTarget = match[1]!
-      .trim()
-      .replace(/^['"]|['"]$/g, "")
-      .trim();
-    if (!rawTarget.startsWith("#")) {
+  while ((match = CSS_URL_OPEN_RE.exec(normalized)) !== null) {
+    const argStart = match.index + match[0].length;
+    const closeIdx = normalized.indexOf(")", argStart);
+    if (closeIdx === -1) {
       return true;
     }
+    const rawInner = normalized.slice(argStart, closeIdx).trim();
+    const unquoted =
+      (rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+      (rawInner.startsWith("'") && rawInner.endsWith("'"))
+        ? rawInner.slice(1, -1).trim()
+        : rawInner;
+    if (!SAFE_LOCAL_FRAGMENT_RE.test(unquoted)) {
+      return true;
+    }
+    CSS_URL_OPEN_RE.lastIndex = closeIdx + 1;
   }
   return false;
 }
@@ -210,26 +226,6 @@ function sanitizeInlineStyleValue(styleText: string): string {
     safeDeclarations.push(`${prop}: ${val}`);
   }
   return safeDeclarations.join("; ");
-}
-
-function sanitizeStyleSheetText(cssText: string): string {
-  const normalized = stripAsciiControlChars(cssText);
-  // Remove @import rules and any url(...) that is not a local fragment (#id).
-  const withoutImports = normalized.replace(/@import[^;]*;?/gi, "");
-  const withoutExternalUrls = withoutImports.replace(
-    CSS_URL_CALL_RE,
-    (fullMatch, rawInner: string) => {
-      const target = rawInner
-        .trim()
-        .replace(/^['"]|['"]$/g, "")
-        .trim();
-      return target.startsWith("#") ? fullMatch : "none";
-    },
-  );
-  if (DANGEROUS_URI_SCHEME_RE.test(withoutExternalUrls)) {
-    return "";
-  }
-  return withoutExternalUrls;
 }
 
 function sanitizeForeignObjectSubtree(foreignObject: Element): void {
@@ -286,9 +282,9 @@ function sanitizeForeignObjectSubtree(foreignObject: Element): void {
 /**
  * Main-thread SVG sanitizer combining `DOMPurify` with a deterministic
  * single-pass DOM/CSS/URI/`<foreignObject>` scrubber:
- * - Strips `<script>`, `on*` event handlers, `javascript:`/`vbscript:`/`data:text/html` URIs;
- * - Blocks external `<image href="http...">` and `<use href="http...">`;
- * - Strips external CSS `url(http...)` and `@import`;
+ * - Strips `<script>`, `<style>`, `on*` event handlers, and dangerous URI schemes;
+ * - Blocks external `<image href="http...">`, `<use href="http...">`, and CSS exfiltration
+ *   (backslash escapes, comments, `image-set()`, `cross-fade()`, `src()`, `element()`, `@`-rules);
  * - Restricts `<foreignObject>` children to inert text wrappers (`<span>`/`<div>`/`<p>`/`<br>`)
  *   with safe typographic styles only.
  */
@@ -324,6 +320,7 @@ export function sanitizeInfographicSvg(rawSvg: string): string {
       "select",
       "set",
       "source",
+      "style",
       "textarea",
       "track",
       "video",
@@ -346,16 +343,6 @@ export function sanitizeInfographicSvg(rawSvg: string): string {
       continue;
     }
 
-    if (tag === "style") {
-      const cleanedCss = sanitizeStyleSheetText(el.textContent ?? "");
-      if (cleanedCss.trim()) {
-        el.textContent = cleanedCss;
-      } else {
-        el.remove();
-      }
-      continue;
-    }
-
     // Scrub attributes on the SVG element.
     let removeElement = false;
     let hasValidImageHref = false;
@@ -372,6 +359,20 @@ export function sanitizeInfographicSvg(rawSvg: string): string {
         continue;
       }
 
+      if (attrName === "xmlns") {
+        if (attrValue !== "http://www.w3.org/2000/svg") {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+
+      if (attrName === "xmlns:xlink") {
+        if (attrValue !== "http://www.w3.org/1999/xlink") {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+
       if (attrName === "href" || attrName === "xlink:href") {
         const trimmed = stripAsciiControlChars(attrValue).trim();
         if (tag === "image") {
@@ -381,7 +382,7 @@ export function sanitizeInfographicSvg(rawSvg: string): string {
             removeElement = true;
             break;
           }
-        } else if (!trimmed.startsWith("#")) {
+        } else if (!SAFE_LOCAL_FRAGMENT_RE.test(trimmed)) {
           if (tag === "use") {
             removeElement = true;
             break;

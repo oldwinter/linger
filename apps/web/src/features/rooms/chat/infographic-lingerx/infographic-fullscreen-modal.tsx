@@ -20,6 +20,7 @@ import { createPortal } from "react-dom";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { getOpenModalDialogs } from "@/lib/modal-presence";
 
 import { infographicMessages as m } from "./infographic-lingerx.messages";
 
@@ -31,8 +32,6 @@ const WHEEL_ZOOM_OUT = 0.95;
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-const TOP_MODAL_SELECTOR = '[role="dialog"][aria-modal="true"], dialog[open]';
 
 export interface InfographicFullscreenModalProps {
   readonly onClose: () => void;
@@ -48,9 +47,7 @@ function clampZoom(value: number): number {
 }
 
 function isTopMostModal(dialog: HTMLElement): boolean {
-  const modals = Array.from(
-    document.querySelectorAll<HTMLElement>(TOP_MODAL_SELECTOR),
-  );
+  const modals = getOpenModalDialogs();
   return modals.length === 0 || modals[modals.length - 1] === dialog;
 }
 
@@ -105,7 +102,13 @@ export function InfographicFullscreenModal({
       host.replaceChildren();
       return;
     }
-    host.replaceChildren(document.importNode(svgNode, true));
+    const imported = document.importNode(svgNode, true);
+    if (imported instanceof SVGElement) {
+      imported.style.maxHeight = "80vh";
+      imported.style.maxWidth = "90vw";
+      imported.style.height = "auto";
+    }
+    host.replaceChildren(imported);
   }, [sanitizedSvg]);
 
   // Keyboard navigation: top-most modal yield, Escape close, and full Tab/Shift+Tab focus trap.
@@ -116,6 +119,13 @@ export function InfographicFullscreenModal({
       if (!isTopMostModal(dialog)) return;
 
       if (event.key === "Escape") {
+        if (
+          event.defaultPrevented ||
+          event.isComposing ||
+          event.keyCode === 229
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         handleClose();
@@ -217,16 +227,19 @@ export function InfographicFullscreenModal({
     <div
       aria-label={t(m.fullscreenDialogLabel)}
       aria-modal="true"
-      className="fixed inset-0 z-[150] flex flex-col bg-app-canvas/95 backdrop-blur-sm focus:outline-none"
+      className="fixed inset-0 flex flex-col bg-app-canvas/95 backdrop-blur-sm focus:outline-none"
       data-testid="infographic-fullscreen-modal"
       ref={dialogRef}
       role="dialog"
+      style={{ zIndex: 150 }}
       tabIndex={-1}
     >
       {/* Top right-aligned toolbar with WebkitAppRegion: no-drag clearing macOS traffic lights */}
       <div
-        className="flex shrink-0 items-center justify-end gap-1.5 border-b border-app-border bg-app-surface/90 px-4 py-2.5 pl-24"
-        style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+        className="flex shrink-0 items-center justify-end gap-1.5 border-b border-app-border bg-app-surface px-4 py-2.5"
+        style={
+          { paddingLeft: "6rem", WebkitAppRegion: "no-drag" } as CSSProperties
+        }
       >
         <div className="inline-flex items-center gap-1 rounded-lg border border-app-border bg-app-surface-soft px-1.5 py-0.5">
           <button
@@ -244,7 +257,7 @@ export function InfographicFullscreenModal({
             <Icon icon={ZoomOutIcon} size={15} />
           </button>
           <span
-            className="min-w-[3.25rem] text-center text-xs font-medium text-app-ink tabular-nums select-none"
+            className="min-w-12 text-center text-xs font-medium text-app-ink tabular-nums select-none"
             data-testid="infographic-fullscreen-zoom-pct"
           >
             {zoomPercent}%
@@ -328,7 +341,7 @@ export function InfographicFullscreenModal({
         <div
           aria-label={t(m.canvasLabel)}
           className={cn(
-            "flex max-h-full max-w-full items-center justify-center [&_svg]:max-h-[80vh] [&_svg]:max-w-[90vw] [&_svg]:h-auto",
+            "flex max-h-full max-w-full items-center justify-center",
             !dragging && "transition-transform duration-100 ease-out",
           )}
           ref={svgHostRef}

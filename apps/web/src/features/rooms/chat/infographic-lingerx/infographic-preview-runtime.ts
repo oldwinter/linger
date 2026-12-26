@@ -15,6 +15,10 @@ const SYSTEM_FONT_STACK =
   "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif";
 
 const LOADED_EVENT_WAIT_MS = 1_200;
+const CANVAS_PADDING = 16;
+const COMPARE_SIMPLE_ITEM_MIN_WIDTH = 264;
+const COMPARE_SIMPLE_ITEM_MIN_GAP = 10;
+const COMPARE_BINARY_MIN_ROW_GAP = 40;
 
 /**
  * Hard-blocks outbound network APIs BEFORE importing `@antv/infographic`,
@@ -119,6 +123,59 @@ async function loadInfographicRuntime(): Promise<AntvInfographicModule> {
         ),
       );
 
+      // Give horizontal binary comparison templates enough column width and row
+      // gap so multi-line system sans-serif labels never collide across rows.
+      if (mod.getTemplates && mod.getTemplate && mod.registerTemplate) {
+        for (const templateName of mod.getTemplates()) {
+          if (!templateName.startsWith("compare-binary-horizontal-")) continue;
+          const template = mod.getTemplate(templateName);
+          if (!template?.design) continue;
+          const rawStructure = template.design.structure;
+          const structureObj =
+            typeof rawStructure === "string"
+              ? { type: rawStructure }
+              : rawStructure && typeof rawStructure === "object"
+                ? rawStructure
+                : null;
+          if (structureObj?.type !== "compare-binary-horizontal") continue;
+
+          const currentRowGap =
+            typeof structureObj.gap === "number" ? structureObj.gap : 0;
+          const nextStructure: Record<string, unknown> = {
+            ...structureObj,
+            gap: Math.max(currentRowGap, COMPARE_BINARY_MIN_ROW_GAP),
+          };
+
+          const nextItems = template.design.items?.map((item) => {
+            const itemObj =
+              typeof item === "string"
+                ? { type: item }
+                : item && typeof item === "object"
+                  ? item
+                  : null;
+            if (itemObj?.type !== "simple") return item;
+            const currentWidth =
+              typeof itemObj.width === "number" ? itemObj.width : 0;
+            const currentGap =
+              typeof itemObj.gap === "number" ? itemObj.gap : 0;
+            return {
+              ...itemObj,
+              gap: Math.max(currentGap, COMPARE_SIMPLE_ITEM_MIN_GAP),
+              width: Math.max(currentWidth, COMPARE_SIMPLE_ITEM_MIN_WIDTH),
+            };
+          });
+
+          mod.registerTemplate(templateName, {
+            ...template,
+            design: {
+              ...template.design,
+              ...(nextItems ? { items: nextItems } : {}),
+              structure: nextStructure,
+            },
+          });
+        }
+      }
+
       return mod;
     })();
   }
@@ -154,6 +211,145 @@ function hasExplicitColorBg(source: string): boolean {
   return false;
 }
 
+interface SvgBox {
+  readonly height: number;
+  readonly width: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+const NON_VISUAL_SVG_TAGS = new Set([
+  "defs",
+  "desc",
+  "metadata",
+  "style",
+  "title",
+]);
+
+function parseViewBox(raw: string | null): SvgBox | null {
+  if (!raw) return null;
+  const parts = raw
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  if (
+    parts.length !== 4 ||
+    !parts.every((value) => Number.isFinite(value)) ||
+    parts[2]! <= 0 ||
+    parts[3]! <= 0
+  ) {
+    return null;
+  }
+  return {
+    height: parts[3]!,
+    width: parts[2]!,
+    x: parts[0]!,
+    y: parts[1]!,
+  };
+}
+
+/**
+ * Expands `<foreignObject>` containers whose wrapped HTML `<span>` text exceeds
+ * the declared SVG `height` attribute so `getBBox()` reflects the true vertical
+ * extent and bottom lines never clip at the edge of the SVG viewport.
+ */
+function expandOverflowingForeignObjects(svg: SVGSVGElement): void {
+  const foreignObjects = svg.querySelectorAll("foreignObject");
+  for (const fo of foreignObjects) {
+    const span = fo.querySelector("span");
+    if (!(span instanceof HTMLElement)) continue;
+    const declaredHeight = Number.parseFloat(fo.getAttribute("height") ?? "");
+    const declaredY = Number.parseFloat(fo.getAttribute("y") ?? "0");
+    if (!Number.isFinite(declaredHeight) || declaredHeight <= 0) continue;
+
+    const prevHeight = span.style.height;
+    const prevAlignContent = span.style.alignContent;
+    span.style.height = "auto";
+    span.style.alignContent = "flex-start";
+    const measuredHeight = Math.ceil(
+      Math.max(span.scrollHeight, span.offsetHeight),
+    );
+    span.style.height = prevHeight;
+    span.style.alignContent = prevAlignContent;
+
+    if (measuredHeight > declaredHeight + 1) {
+      const delta = measuredHeight - declaredHeight;
+      const verticalAlign = (
+        fo.getAttribute("data-vertical-align") ?? ""
+      ).toUpperCase();
+      let nextY = declaredY;
+      if (verticalAlign === "MIDDLE") {
+        nextY = declaredY - delta / 2;
+      } else if (verticalAlign === "BOTTOM") {
+        nextY = declaredY - delta;
+      }
+      fo.setAttribute("y", String(Math.round(nextY * 100) / 100));
+      fo.setAttribute("height", String(measuredHeight));
+    }
+  }
+}
+
+function measureSvgContentBBox(svg: SVGSVGElement): SvgBox | null {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  for (const child of Array.from(svg.children)) {
+    const tag = child.tagName.toLowerCase();
+    if (NON_VISUAL_SVG_TAGS.has(tag)) continue;
+    if (child.getAttribute("data-element-type") === "background") continue;
+    if (typeof (child as SVGGraphicsElement).getBBox !== "function") continue;
+    try {
+      const box = (child as SVGGraphicsElement).getBBox();
+      if (
+        Number.isFinite(box.x) &&
+        Number.isFinite(box.y) &&
+        Number.isFinite(box.width) &&
+        Number.isFinite(box.height) &&
+        (box.width > 0 || box.height > 0)
+      ) {
+        minX = Math.min(minX, box.x);
+        minY = Math.min(minY, box.y);
+        maxX = Math.max(maxX, box.x + box.width);
+        maxY = Math.max(maxY, box.y + box.height);
+      }
+    } catch {
+      // Ignore non-rendered SVG children without a bounding box.
+    }
+  }
+
+  if (
+    Number.isFinite(minX) &&
+    Number.isFinite(minY) &&
+    maxX > minX &&
+    maxY > minY
+  ) {
+    return {
+      height: maxY - minY,
+      width: maxX - minX,
+      x: minX,
+      y: minY,
+    };
+  }
+
+  try {
+    const fallbackBox = svg.getBBox();
+    if (fallbackBox.width > 0 && fallbackBox.height > 0) {
+      return {
+        height: fallbackBox.height,
+        width: fallbackBox.width,
+        x: fallbackBox.x,
+        y: fallbackBox.y,
+      };
+    }
+  } catch {
+    // Fallback below when getBBox is unavailable.
+  }
+
+  return null;
+}
+
 function normalizeRenderedSvg(
   svg: SVGSVGElement,
   preserveBackground: boolean,
@@ -162,59 +358,85 @@ function normalizeRenderedSvg(
   svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
   svg.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
 
+  const bgRects = Array.from(
+    svg.querySelectorAll<SVGElement>('[data-element-type="background"]'),
+  );
   if (!preserveBackground) {
     svg.style.backgroundColor = "transparent";
-    const bgRects = svg.querySelectorAll<SVGElement>(
-      '[data-element-type="background"]',
-    );
     for (const bg of bgRects) {
       bg.setAttribute("fill", "transparent");
       bg.style.fill = "transparent";
     }
   }
 
-  const existingViewBox = svg.getAttribute("viewBox");
-  if (!existingViewBox) {
-    let width = Number.parseFloat(svg.getAttribute("width") ?? "");
-    let height = Number.parseFloat(svg.getAttribute("height") ?? "");
-    if (
-      !Number.isFinite(width) ||
-      width <= 0 ||
-      !Number.isFinite(height) ||
-      height <= 0
-    ) {
-      try {
-        const bbox = svg.getBBox();
-        if (bbox.width > 0 && bbox.height > 0) {
-          svg.setAttribute(
-            "viewBox",
-            `${bbox.x} ${bbox.y} ${bbox.width} ${bbox.height}`,
-          );
-          width = bbox.width;
-          height = bbox.height;
-        }
-      } catch {
-        width = fallbackWidth;
-        height = Math.round(fallbackWidth * 0.6);
-      }
-    }
-    if (!svg.getAttribute("viewBox") && width > 0 && height > 0) {
-      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  expandOverflowingForeignObjects(svg);
+
+  const existingViewBox = parseViewBox(svg.getAttribute("viewBox"));
+  const contentBBox = measureSvgContentBBox(svg);
+
+  let finalBox: SvgBox | null = existingViewBox;
+  if (contentBBox) {
+    const paddedMinX = Math.floor(contentBBox.x - CANVAS_PADDING);
+    const paddedMinY = Math.floor(contentBBox.y - CANVAS_PADDING);
+    const paddedMaxX = Math.ceil(
+      contentBBox.x + contentBBox.width + CANVAS_PADDING,
+    );
+    const paddedMaxY = Math.ceil(
+      contentBBox.y + contentBBox.height + CANVAS_PADDING,
+    );
+    if (existingViewBox) {
+      const minX = Math.min(existingViewBox.x, paddedMinX);
+      const minY = Math.min(existingViewBox.y, paddedMinY);
+      const maxX = Math.max(
+        existingViewBox.x + existingViewBox.width,
+        paddedMaxX,
+      );
+      const maxY = Math.max(
+        existingViewBox.y + existingViewBox.height,
+        paddedMaxY,
+      );
+      finalBox = {
+        height: maxY - minY,
+        width: maxX - minX,
+        x: minX,
+        y: minY,
+      };
+    } else {
+      finalBox = {
+        height: paddedMaxY - paddedMinY,
+        width: paddedMaxX - paddedMinX,
+        x: paddedMinX,
+        y: paddedMinY,
+      };
     }
   }
 
-  const viewBoxParts = (svg.getAttribute("viewBox") ?? "")
-    .trim()
-    .split(/[\s,]+/)
-    .map(Number);
-  if (
-    viewBoxParts.length === 4 &&
-    viewBoxParts.every((n) => Number.isFinite(n)) &&
-    viewBoxParts[2]! > 0 &&
-    viewBoxParts[3]! > 0
-  ) {
-    svg.setAttribute("width", String(Math.round(viewBoxParts[2]!)));
-    svg.setAttribute("height", String(Math.round(viewBoxParts[3]!)));
+  if (!finalBox) {
+    const attrWidth = Number.parseFloat(svg.getAttribute("width") ?? "");
+    const attrHeight = Number.parseFloat(svg.getAttribute("height") ?? "");
+    const width =
+      Number.isFinite(attrWidth) && attrWidth > 0 ? attrWidth : fallbackWidth;
+    const height =
+      Number.isFinite(attrHeight) && attrHeight > 0
+        ? attrHeight
+        : Math.round(fallbackWidth * 0.6);
+    finalBox = { height, width, x: 0, y: 0 };
+  }
+
+  svg.setAttribute(
+    "viewBox",
+    `${finalBox.x} ${finalBox.y} ${finalBox.width} ${finalBox.height}`,
+  );
+  svg.setAttribute("width", String(Math.round(finalBox.width)));
+  svg.setAttribute("height", String(Math.round(finalBox.height)));
+
+  for (const bg of bgRects) {
+    if (bg.tagName.toLowerCase() === "rect") {
+      bg.setAttribute("x", String(finalBox.x));
+      bg.setAttribute("y", String(finalBox.y));
+      bg.setAttribute("width", String(finalBox.width));
+      bg.setAttribute("height", String(finalBox.height));
+    }
   }
 
   svg.style.fontFamily = SYSTEM_FONT_STACK;
@@ -278,7 +500,7 @@ async function renderInfographic(
       container: host,
       editable: false,
       interactions: [],
-      padding: 0,
+      padding: CANVAS_PADDING,
       plugins: [],
       width: renderWidth,
     });
