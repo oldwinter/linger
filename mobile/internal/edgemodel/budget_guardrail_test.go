@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -545,4 +546,350 @@ func TestConcurrentLoadModelRespectsCumulativeMemoryCap(t *testing.T) {
 	if succeeded != 1 {
 		t.Fatalf("expected exactly 1 of 2 concurrent 600 MB loads to succeed under 1000 MB cap, got %d (errs=%v)", succeeded, errs)
 	}
+}
+
+func TestBridgeInferenceEvaluateBudgetAndStatusEnforceCumulativeCap(t *testing.T) {
+	t.Run("InferenceAndEvaluateBudgetBlockOverCapAndAllowResidentOrWithinCap", func(t *testing.T) {
+		var (
+			embedMemMB atomic.Int64
+			chatCalls  atomic.Int64
+			embedCalls atomic.Int64
+		)
+		embedMemMB.Store(600)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(ModelTinyText05B), "memory_mb": 600, "status": "loaded"},
+						{"id": string(ModelEmbedMultilingual), "memory_mb": embedMemMB.Load(), "status": "ready"},
+						{"id": string(ModelEdgeChat15B), "memory_mb": 600, "status": "ready"},
+					},
+				})
+			case "/v1/chat/completions":
+				chatCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": string(ModelTinyText05B),
+					"choices": []map[string]any{
+						{"message": map[string]string{"content": `{"title":"Bridge Note","cleaned_text":"Ship fix.","tags":["mobile"],"todos":["Verify budget"]}`}},
+					},
+				})
+			case "/v1/embeddings":
+				embedCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{
+						{"index": 0, "embedding": []float32{0.6, 0.8, 0.0, 0.0}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+
+		st := em.ProbeBridge(context.Background())
+		if !st.BridgeReachable || !st.Budget.Allowed || st.Budget.Degraded {
+			t.Fatalf("expected healthy bridge with 600 MB resident <= 1000 MB cap, got %+v", st)
+		}
+
+		// Already-resident ModelTinyText05B (600 MB <= 1000 MB) is allowed without double-counting.
+		if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed {
+			t.Fatalf("expected already-resident %s allowed under 1000 MB cap, got %+v", ModelTinyText05B, dec)
+		}
+		note, err := em.StructurePocketNote(context.Background(), "um ship fix")
+		if err != nil {
+			t.Fatalf("StructurePocketNote via resident bridge model: %v", err)
+		}
+		if note.Backend != BackendLlamaCpp || chatCalls.Load() != 1 {
+			t.Fatalf("expected resident bridge model to serve StructurePocketNote, got backend=%s chatCalls=%d", note.Backend, chatCalls.Load())
+		}
+
+		// Requesting another 600 MB model (600 + 600 = 1200 MB > 1000 MB) must be blocked in
+		// EvaluateBudget, activeBridgeIfAllowed, EmbedTexts, and scenario helpers.
+		if dec := em.EvaluateBudget(ModelEmbedMultilingual); dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected EvaluateBudget(%s) blocked when 600+600 > 1000 MB, got %+v", ModelEmbedMultilingual, dec)
+		}
+		if dec := em.EvaluateBudget(ModelEdgeChat15B); dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected EvaluateBudget(%s) blocked when 600+600 > 1000 MB, got %+v", ModelEdgeChat15B, dec)
+		}
+		if eng, kind := em.activeBridgeIfAllowed(ModelEmbedMultilingual); eng != nil || kind != BackendBuiltin {
+			t.Fatalf("expected activeBridgeIfAllowed(%s) fallback to builtin, got eng=%v kind=%s", ModelEmbedMultilingual, eng, kind)
+		}
+		vecs, err := em.EmbedTexts(context.Background(), []string{"budget check"})
+		if err != nil {
+			t.Fatalf("EmbedTexts fallback: %v", err)
+		}
+		if embedCalls.Load() != 0 || len(vecs) != 1 || len(vecs[0]) != DefaultEmbeddingDim {
+			t.Fatalf("expected EmbedTexts to fall back to builtin without calling bridge, embedCalls=%d dim=%d", embedCalls.Load(), len(vecs[0]))
+		}
+		ans, err := em.AnswerOfflineEmergency(context.Background(), "When is release?", []GroundingItem{
+			{SourceType: "memory", SourceID: "m1", Title: "Release", Snippet: "Ship on Friday"},
+		})
+		if err != nil {
+			t.Fatalf("AnswerOfflineEmergency fallback: %v", err)
+		}
+		if ans.Backend != BackendBuiltin || chatCalls.Load() != 1 {
+			t.Fatalf("expected AnswerOfflineEmergency to fall back to builtin when 600+600 > 1000 MB, backend=%s chatCalls=%d", ans.Backend, chatCalls.Load())
+		}
+
+		// Once combined footprint fits (600 + 300 = 900 MB <= 1000 MB), bridge embeddings proceed.
+		embedMemMB.Store(300)
+		_ = em.ProbeBridge(context.Background())
+		if dec := em.EvaluateBudget(ModelEmbedMultilingual); !dec.Allowed {
+			t.Fatalf("expected EvaluateBudget(%s) allowed for 600+300 <= 1000 MB, got %+v", ModelEmbedMultilingual, dec)
+		}
+		vecs, err = em.EmbedTexts(context.Background(), []string{"budget check"})
+		if err != nil {
+			t.Fatalf("EmbedTexts via bridge: %v", err)
+		}
+		if embedCalls.Load() != 1 || len(vecs) != 1 || len(vecs[0]) != 4 {
+			t.Fatalf("expected bridge embedding call when 600+300 <= 1000 MB, embedCalls=%d dim=%d", embedCalls.Load(), len(vecs[0]))
+		}
+	})
+
+	t.Run("StatusAndGuardrailStatusReflectOverCapResidentBridgeModels", func(t *testing.T) {
+		var bothLoaded atomic.Bool
+		bothLoaded.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				st := "ready"
+				if bothLoaded.Load() {
+					st = "loaded"
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(ModelTinyText05B), "memory_mb": 600, "status": st},
+						{"id": string(ModelEdgeChat15B), "memory_mb": 600, "status": st},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+
+		st := em.ProbeBridge(context.Background())
+		if st.Budget.Allowed || !st.Budget.Degraded || st.Budget.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected Status().Budget degraded on 1200 MB resident > 1000 MB cap, got %+v", st.Budget)
+		}
+		if !st.Guardrails.Degraded || st.Guardrails.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected Status().Guardrails degraded on 1200 MB resident > 1000 MB cap, got %+v", st.Guardrails)
+		}
+		if gs := em.GuardrailStatus(); !gs.Degraded || gs.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected GuardrailStatus() degraded on 1200 MB resident > 1000 MB cap, got %+v", gs)
+		}
+		if prof := findModelProfile(t, st.Models, ModelTinyText05B); prof.State != ModelStatePaused {
+			t.Fatalf("expected over-cap loaded bridge model paused in status snapshot, got %s", prof.State)
+		}
+		if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+			t.Fatalf("expected activeBridgeIfAllowed blocked while resident 1200 MB > 1000 MB, got eng=%v kind=%s", eng, kind)
+		}
+
+		// When bridge reports 0 models loaded, Status returns to healthy/non-degraded.
+		bothLoaded.Store(false)
+		st = em.ProbeBridge(context.Background())
+		if !st.Budget.Allowed || st.Budget.Degraded || st.Guardrails.Degraded {
+			t.Fatalf("expected healthy Status when 0 bridge models are loaded, got budget=%+v guardrails=%+v", st.Budget, st.Guardrails)
+		}
+	})
+}
+
+func TestLoadModelChargesBuiltinFallbackAtActualBackendSize(t *testing.T) {
+	var residentMemMB atomic.Int64
+	residentMemMB.Store(600)
+
+	// Bridge only advertises ModelEdgeChat15B (loaded); it does NOT advertise ModelTinyText05B.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"backend": "llama_cpp",
+				"data": []map[string]any{
+					{"id": string(ModelEdgeChat15B), "memory_mb": residentMemMB.Load(), "status": "loaded"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	em := New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		BridgeURL:         srv.URL,
+		MaxMemoryMB:       1000,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 4096,
+		Thermal:           ThermalNominal,
+	}})
+	_ = em.ProbeBridge(context.Background())
+
+	// ModelTinyText05B falls back to BackendBuiltin (16 MiB), NOT its 480 MB bridge footprint,
+	// so 600 MiB resident + 16 MiB builtin = 616 MiB <= 1000 MiB must succeed.
+	if err := em.LoadModel(ModelTinyText05B); err != nil {
+		t.Fatalf("expected builtin fallback LoadModel(%s) to succeed at 600+16 MiB <= 1000 MiB, got %v", ModelTinyText05B, err)
+	}
+	prof := findModelProfile(t, em.Status().Models, ModelTinyText05B)
+	if prof.State != ModelStateLoaded || prof.ActiveBackend != BackendBuiltin {
+		t.Fatalf("expected %s loaded on %s, got state=%s backend=%s", ModelTinyText05B, BackendBuiltin, prof.State, prof.ActiveBackend)
+	}
+
+	// When resident bridge memory + 16 MiB builtin fallback exceeds MaxMemoryMB (992 + 16 = 1008 > 1000),
+	// LoadModel must still fail closed.
+	residentMemMB.Store(992)
+	_ = em.ProbeBridge(context.Background())
+	err := em.LoadModel(ModelTinyText05B)
+	if err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+		t.Fatalf("expected builtin fallback rejected when 992+16 MiB > 1000 MiB, got err=%v", err)
+	}
+}
+
+func TestBridgeReportedResidencySurvivesLocalUnloadUntilReprobe(t *testing.T) {
+	t.Run("LocalUnloadDoesNotClearBridgeResidencyUntilBridgeReportsUnloaded", func(t *testing.T) {
+		var modelAStatus atomic.Value
+		modelAStatus.Store("loaded")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(ModelTinyText05B), "memory_mb": 600, "status": modelAStatus.Load().(string)},
+						{"id": string(ModelEdgeChat15B), "memory_mb": 600, "status": "available"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+		_ = em.ProbeBridge(context.Background())
+
+		// Local UnloadModel only changes local catalog state; model A remains resident on the bridge.
+		if err := em.UnloadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel(%s): %v", ModelTinyText05B, err)
+		}
+
+		// Loading model B (600 MB + 600 MB bridge-resident A = 1200 MB > 1000 MB) must still be rejected.
+		if err := em.LoadModel(ModelEdgeChat15B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("expected LoadModel(%s) blocked while %s remains bridge-resident, got err=%v", ModelEdgeChat15B, ModelTinyText05B, err)
+		}
+		if dec := em.EvaluateBudget(ModelEdgeChat15B); dec.Allowed || dec.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected EvaluateBudget(%s) blocked while %s remains bridge-resident, got %+v", ModelEdgeChat15B, ModelTinyText05B, dec)
+		}
+		if eng, kind := em.activeBridgeIfAllowed(ModelEdgeChat15B); eng != nil || kind != BackendBuiltin {
+			t.Fatalf("expected activeBridgeIfAllowed(%s) blocked while %s remains bridge-resident, got eng=%v kind=%s", ModelEdgeChat15B, ModelTinyText05B, eng, kind)
+		}
+
+		// Re-loading model A itself must not double-count its bridge residency (600 MB <= 1000 MB).
+		if err := em.LoadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("re-loading bridge-resident %s failed unexpectedly: %v", ModelTinyText05B, err)
+		}
+		if err := em.UnloadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel(%s) second time: %v", ModelTinyText05B, err)
+		}
+
+		// Once the bridge actually reports model A as available and we re-probe, model B fits and loads.
+		modelAStatus.Store("available")
+		_ = em.ProbeBridge(context.Background())
+		if err := em.LoadModel(ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(%s) to succeed after bridge confirmed %s unloaded, got %v", ModelEdgeChat15B, ModelTinyText05B, err)
+		}
+		prof := findModelProfile(t, em.Status().Models, ModelEdgeChat15B)
+		if prof.State != ModelStateLoaded || prof.ActiveBackend != BackendLlamaCpp {
+			t.Fatalf("expected %s loaded on %s, got state=%s backend=%s", ModelEdgeChat15B, BackendLlamaCpp, prof.State, prof.ActiveBackend)
+		}
+	})
+
+	t.Run("NonCatalogBridgeResidentModelCountsTowardCumulativeCap", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": "custom-qwen-3b", "memory_mb": 700, "status": "loaded"},
+						{"id": string(ModelTinyText05B), "memory_mb": 480, "status": "ready"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModel(ModelTinyText05B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("expected LoadModel blocked by 700 MB non-catalog resident + 480 MB > 1000 MB, got err=%v", err)
+		}
+		if dec := em.EvaluateBudget(ModelTinyText05B); dec.Allowed || dec.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected EvaluateBudget blocked by non-catalog resident model, got %+v", dec)
+		}
+		if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+			t.Fatalf("expected activeBridgeIfAllowed blocked by non-catalog resident model, got eng=%v kind=%s", eng, kind)
+		}
+	})
 }
