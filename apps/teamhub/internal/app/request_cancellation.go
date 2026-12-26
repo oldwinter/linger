@@ -344,3 +344,148 @@ func sameErrorValue(err, target error) bool {
 	}
 	return ev.Interface() == tv.Interface()
 }
+
+// safeErrorIs reports whether any node in err's unwrap tree matches target,
+// using bounded, typed-nil-safe, panic-recovering traversal.
+func safeErrorIs(err, target error) bool {
+	if isNilError(err) || isNilError(target) {
+		return false
+	}
+	steps := 0
+	return walkErrorIs(err, target, &steps)
+}
+
+func walkErrorIs(err, target error, steps *int) bool {
+	if isNilError(err) || !consumeErrorStep(steps) {
+		return false
+	}
+	matched, ok := safeLeafMatches(err, target)
+	if !ok {
+		return false
+	}
+	if matched {
+		return true
+	}
+	children, hasMulti, ok := safeUnwrapMulti(err)
+	if !ok {
+		return false
+	}
+	if hasMulti {
+		for _, child := range children {
+			if walkErrorIs(child, target, steps) {
+				return true
+			}
+		}
+		return false
+	}
+	hasSingle, ok, inner := safeUnwrapSingle(err)
+	if !ok || !hasSingle || inner == nil {
+		return false
+	}
+	return walkErrorIs(inner, target, steps)
+}
+
+// safeErrorIsUnmixed reports whether every leaf in err's unwrap tree matches
+// target (peeling single-child joins such as errors.Join(target, nil) while
+// rejecting multi-child joins containing any unrelated branch).
+func safeErrorIsUnmixed(err, target error) bool {
+	if isNilError(err) || isNilError(target) {
+		return false
+	}
+	steps := 0
+	return onlyMatchingError(err, nil, func(leaf error) (bool, bool) {
+		return safeLeafMatches(leaf, target)
+	}, &steps)
+}
+
+// safeErrorAs finds the first non-nil error of type T in err's unwrap tree,
+// using bounded, typed-nil-safe, panic-recovering traversal.
+func safeErrorAs[T error](err error) (T, bool) {
+	var zero T
+	if isNilError(err) {
+		return zero, false
+	}
+	steps := 0
+	return walkErrorAs[T](err, &steps)
+}
+
+func walkErrorAs[T error](err error, steps *int) (T, bool) {
+	var zero T
+	if isNilError(err) || !consumeErrorStep(steps) {
+		return zero, false
+	}
+	if val, matched, ok := matchErrorType[T](err); !ok {
+		return zero, false
+	} else if matched {
+		return val, true
+	}
+	children, hasMulti, ok := safeUnwrapMulti(err)
+	if !ok {
+		return zero, false
+	}
+	if hasMulti {
+		for _, child := range children {
+			if val, matched := walkErrorAs[T](child, steps); matched {
+				return val, true
+			}
+		}
+		return zero, false
+	}
+	hasSingle, ok, inner := safeUnwrapSingle(err)
+	if !ok || !hasSingle || inner == nil {
+		return zero, false
+	}
+	return walkErrorAs[T](inner, steps)
+}
+
+// safeErrorAsUnmixed extracts a non-nil leaf error of type T from an unmixed
+// single-error chain (allowing single-child joins like errors.Join(e, nil)),
+// rejecting multi-child joins, typed-nil values, panicking Unwrap/As methods,
+// and cycles exceeding maxErrorTraversalSteps.
+func safeErrorAsUnmixed[T error](err error) (T, bool) {
+	var zero T
+	steps := 0
+	for {
+		var ok bool
+		err, ok = unwrapSingleChildJoin(err, &steps)
+		if !ok {
+			return zero, false
+		}
+		_, hasMulti, ok := safeUnwrapMulti(err)
+		if !ok || hasMulti {
+			return zero, false
+		}
+		hasSingle, ok, inner := safeUnwrapSingle(err)
+		if !ok {
+			return zero, false
+		}
+		if hasSingle && inner != nil {
+			err = inner
+			continue
+		}
+		val, matched, ok := matchErrorType[T](err)
+		return val, ok && matched
+	}
+}
+
+func matchErrorType[T error](err error) (val T, matched, ok bool) {
+	if direct, isType := err.(T); isType && !isNilError(direct) { //nolint:errorlint // walks the Unwrap tree explicitly with bounded, typed-nil-safe traversal
+		return direct, true, true
+	}
+	custom, hasAs := err.(interface{ As(any) bool })
+	if !hasAs {
+		return val, false, true
+	}
+	defer func() {
+		if recover() != nil {
+			var zero T
+			val = zero
+			matched = false
+			ok = false
+		}
+	}()
+	if custom.As(&val) && !isNilError(val) {
+		return val, true, true
+	}
+	return val, false, true
+}

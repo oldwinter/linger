@@ -110,6 +110,32 @@ func TestSampleSystemTelemetryViewStates(t *testing.T) {
 	if err != nil || view.Online || view.Telemetry != nil {
 		t.Fatalf("unexpected disconnect view=%+v err=%v", view, err)
 	}
+
+	// Single-child joins around offline or unsupported still classify cleanly.
+	fake.err = fmt.Errorf("system telemetry probe: %w", errors.Join(roomagent.ErrLocalComputerOffline, nil))
+	view, err = application.sampleSystemTelemetryView(context.Background(), onlineComputer, "actor_owner")
+	if err != nil || view.Online || view.Telemetry != nil {
+		t.Fatalf("unexpected single-child offline view=%+v err=%v", view, err)
+	}
+	fake.err = fmt.Errorf("system telemetry probe: %w", errors.Join(&roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_UNSUPPORTED", Message: "upgrade"}, nil))
+	view, err = application.sampleSystemTelemetryView(context.Background(), onlineComputer, "actor_owner")
+	if err != nil || !view.Online || view.Supported || view.Telemetry != nil {
+		t.Fatalf("unexpected single-child unsupported view=%+v err=%v", view, err)
+	}
+
+	// Mixed multi-child errors containing offline or unsupported must stay failures.
+	pgErr := &pgconn.PgError{Code: "08006", Message: "connection failure"}
+	for _, mixedErr := range []error{
+		errors.Join(context.Canceled, roomagent.ErrLocalComputerOffline, pgErr),
+		fmt.Errorf("system telemetry probe: %w", errors.Join(context.Canceled, roomagent.ErrLocalComputerOffline, pgErr)),
+		errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_UNSUPPORTED", Message: "upgrade"}, pgErr),
+		fmt.Errorf("system telemetry probe: %w", errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_UNSUPPORTED", Message: "upgrade"}, pgErr)),
+	} {
+		fake.err = mixedErr
+		if _, err := application.sampleSystemTelemetryView(context.Background(), onlineComputer, "actor_owner"); err == nil {
+			t.Fatalf("mixed error %v unexpectedly returned 200 view instead of error", mixedErr)
+		}
+	}
 }
 
 func TestWriteSystemTelemetryFailureMapping(t *testing.T) {
@@ -517,6 +543,30 @@ func TestSystemTelemetryFailureCancellationAndMapping(t *testing.T) {
 			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
 			wantLogLevel:    "WARN",
 			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:         "mixed refusal timeout with Canceled and pg08006 stays 502",
+			err:          wrapProbe(errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_TIMEOUT"}, pgConnErr)),
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:         "mixed refusal unsupported with Canceled and pg08006 stays 502",
+			err:          wrapProbe(errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_UNSUPPORTED"}, pgConnErr)),
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:         "single-child join around refusal failed still logs refused",
+			err:          wrapProbe(errors.Join(&roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_FAILED", Message: "probe err"}, nil)),
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.refused",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -982,6 +1032,9 @@ func TestSystemTelemetryClientCancellationHTTPRequestLog(t *testing.T) {
 	}{
 		{name: "mixed cancel cause", cause: errors.Join(context.Canceled, &pgconn.PgError{Code: "08006", Message: "connection failure"})},
 		{name: "mixed deadline cause", cause: errors.Join(context.DeadlineExceeded, &pgconn.PgError{Code: "08006", Message: "connection failure"})},
+		{name: "mixed refusal timeout cause", cause: errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_TIMEOUT", Message: "timeout"}, &pgconn.PgError{Code: "08006", Message: "connection failure"})},
+		{name: "mixed refusal unsupported cause", cause: errors.Join(context.Canceled, &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_UNSUPPORTED", Message: "upgrade"}, &pgconn.PgError{Code: "08006", Message: "connection failure"})},
+		{name: "mixed offline cause", cause: errors.Join(context.Canceled, roomagent.ErrLocalComputerOffline, &pgconn.PgError{Code: "08006", Message: "connection failure"})},
 	} {
 		for _, proto := range []struct {
 			name  string

@@ -16,6 +16,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type syntheticCanceledWrapper struct {
@@ -41,6 +43,12 @@ type panickingIsError struct{}
 func (panickingIsError) Error() string { return "panicking Is error" }
 
 func (panickingIsError) Is(error) bool { panic("boom in Is") }
+
+type panickingAsError struct{}
+
+func (panickingAsError) Error() string { return "panicking As error" }
+
+func (panickingAsError) As(any) bool { panic("boom in As") }
 
 type panickingSingleUnwrapError struct{}
 
@@ -603,6 +611,114 @@ func TestRequestCancellationMalformedErrorsDoNotPanicOrHang(t *testing.T) {
 			if isRequestDeadlineError(ctxTimeout, tc.err) {
 				t.Fatalf("malformed timeout cause unexpectedly matched self: %T", tc.err)
 			}
+		})
+	}
+}
+
+func TestRequestCancellationMalformedHandlerErrorsDoNotPanicOrHang(t *testing.T) {
+	var typedNilURLErr *url.Error
+	malformed := []struct {
+		name string
+		err  error
+	}{
+		{"typed-nil *url.Error", typedNilURLErr},
+		{"wrapped typed-nil *url.Error", fmt.Errorf("wrap: %w", typedNilURLErr)},
+		{"join with typed-nil *url.Error", errors.Join(context.Canceled, typedNilURLErr)},
+		{"panicking Is", panickingIsError{}},
+		{"wrapped panicking Is", fmt.Errorf("wrap: %w", panickingIsError{})},
+		{"panicking As", panickingAsError{}},
+		{"wrapped panicking As", fmt.Errorf("wrap: %w", panickingAsError{})},
+		{"panicking single Unwrap", panickingSingleUnwrapError{}},
+		{"panicking multi Unwrap", panickingMultiUnwrapError{}},
+		{"cyclic single Unwrap", cyclicSingleUnwrapError{}},
+		{"cyclic multi Unwrap", cyclicMultiUnwrapError{}},
+	}
+
+	now := time.Now().UTC()
+	onlineComputer := agentruntimestate.LocalComputer{
+		ComputerID:  "computer_1",
+		DisplayName: "Mac mini M6",
+		Status:      "online",
+		LastSeenAt:  &now,
+		Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_1", OwnerActorID: "actor_owner"},
+	}
+
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			canceledCtx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			t.Run("internalError", func(t *testing.T) {
+				var logs bytes.Buffer
+				a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v0/test", nil).WithContext(canceledCtx)
+				c.Set("request_id", "req-malformed")
+				a.internalError(c, "test handler", tc.err)
+				if rec.Code != http.StatusInternalServerError || c.GetBool("request_canceled") {
+					t.Fatalf("status=%d canceled=%v body=%s logs=%s", rec.Code, c.GetBool("request_canceled"), rec.Body.String(), logs.String())
+				}
+			})
+
+			t.Run("writeAgentRuntimeStateError", func(t *testing.T) {
+				var logs bytes.Buffer
+				a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v0/test", nil).WithContext(canceledCtx)
+				c.Set("request_id", "req-malformed")
+				if !a.writeAgentRuntimeStateError(c, "touch Local Computer", tc.err) {
+					t.Fatal("error not handled")
+				}
+				if rec.Code != http.StatusInternalServerError || c.GetBool("request_canceled") {
+					t.Fatalf("status=%d canceled=%v body=%s logs=%s", rec.Code, c.GetBool("request_canceled"), rec.Body.String(), logs.String())
+				}
+			})
+
+			t.Run("writeSystemTelemetryFailure", func(t *testing.T) {
+				var logs bytes.Buffer
+				a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v0/test", nil).WithContext(canceledCtx)
+				c.Set("request_id", "req-malformed")
+				a.writeSystemTelemetryFailure(c, "computer_1", tc.err)
+				if rec.Code != http.StatusBadGateway || c.GetBool("request_canceled") {
+					t.Fatalf("status=%d canceled=%v body=%s logs=%s", rec.Code, c.GetBool("request_canceled"), rec.Body.String(), logs.String())
+				}
+			})
+
+			t.Run("getLocalComputerSystemTelemetry", func(t *testing.T) {
+				var logs bytes.Buffer
+				a := &App{
+					logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
+					localComputers: &fakeSystemTelemetryManagement{err: tc.err},
+					localComputerGetter: func(_ context.Context, _ string) (agentruntimestate.LocalComputer, error) {
+						return onlineComputer, nil
+					},
+				}
+				engine := gin.New()
+				engine.Use(a.requestContext())
+				engine.Use(func(c *gin.Context) {
+					c.Set(principalKey, principal{
+						Session: store.GetActiveSessionRow{
+							AccountID:     "acct_owner",
+							HumanTenantID: "tenant_1",
+							HumanActorID:  "actor_owner",
+						},
+					})
+					c.Next()
+				})
+				engine.GET("/v0/tenants/:tenantId/local-computers/:computerId/system-telemetry", a.getLocalComputerSystemTelemetry)
+
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/v0/tenants/tenant_1/local-computers/computer_1/system-telemetry", nil).WithContext(canceledCtx)
+				engine.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("status=%d want 502; body=%s logs=%s", rec.Code, rec.Body.String(), logs.String())
+				}
+			})
 		})
 	}
 }

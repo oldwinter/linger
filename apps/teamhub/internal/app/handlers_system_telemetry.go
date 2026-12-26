@@ -178,7 +178,7 @@ func (a *App) systemTelemetryComputer(c *gin.Context) (agentruntimestate.LocalCo
 	}
 	computer, err := a.getLocalComputerForStream(c.Request.Context(), computerID)
 	switch {
-	case errors.Is(err, agentruntimestate.ErrNotFound), errors.Is(err, agentruntimestate.ErrInvalid),
+	case safeErrorIs(err, agentruntimestate.ErrNotFound), safeErrorIs(err, agentruntimestate.ErrInvalid),
 		err == nil && (computer.Owner.TenantID != tenantID || computer.Status == "removed"):
 		a.writeError(c, http.StatusNotFound, "LOCAL_COMPUTER_NOT_FOUND", "Local Computer was not found")
 		return agentruntimestate.LocalComputer{}, "", false
@@ -209,15 +209,15 @@ func (a *App) sampleSystemTelemetryView(ctx context.Context, computer agentrunti
 		OwnerActorID: computer.Owner.OwnerActorID,
 		ComputerID:   computer.ComputerID,
 	})
-	var refusal *roomagent.SystemTelemetryError
 	switch {
-	case errors.Is(err, roomagent.ErrLocalComputerOffline):
+	case safeErrorIsUnmixed(err, roomagent.ErrLocalComputerOffline):
 		view.Online = false
 		return view, nil
-	case errors.As(err, &refusal) && refusal.Code == "SYSTEM_TELEMETRY_UNSUPPORTED":
-		view.Supported = false
-		return view, nil
 	case err != nil:
+		if refusal, ok := safeErrorAsUnmixed[*roomagent.SystemTelemetryError](err); ok && refusal.Code == "SYSTEM_TELEMETRY_UNSUPPORTED" {
+			view.Supported = false
+			return view, nil
+		}
 		return httpapi.SystemTelemetryView{}, err
 	}
 	public, err := convertJSON[httpapi.SystemTelemetrySnapshot](snapshot)
@@ -246,24 +246,25 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 		c.Abort()
 		return
 	}
-	var refusal *roomagent.SystemTelemetryError
 	switch {
 	case isRequestDeadlineError(reqCtx, err):
 		a.log().Warn("system_telemetry.timeout", "computer_id", computerID)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
-	case !isNilError(err) && errors.As(err, &refusal):
-		switch refusal.Code {
-		case "SYSTEM_TELEMETRY_TIMEOUT", "SYSTEM_TELEMETRY_EXPIRED":
-			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
-		case "SYSTEM_TELEMETRY_UNSUPPORTED":
-			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeUnsupported)
-		case string(httpapi.SystemTelemetryErrorCodeServiceUnavailable):
-			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeServiceUnavailable)
-		default:
-			a.log().Warn("system_telemetry.refused", "computer_id", computerID, "refusal_code", refusal.Code)
-			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
-		}
 	default:
+		if refusal, ok := safeErrorAsUnmixed[*roomagent.SystemTelemetryError](err); ok {
+			switch refusal.Code {
+			case "SYSTEM_TELEMETRY_TIMEOUT", "SYSTEM_TELEMETRY_EXPIRED":
+				a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
+			case "SYSTEM_TELEMETRY_UNSUPPORTED":
+				a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeUnsupported)
+			case string(httpapi.SystemTelemetryErrorCodeServiceUnavailable):
+				a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeServiceUnavailable)
+			default:
+				a.log().Warn("system_telemetry.refused", "computer_id", computerID, "refusal_code", refusal.Code)
+				a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
+			}
+			return
+		}
 		a.log().Warn("system_telemetry.failed", "computer_id", computerID, "error", err)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
 	}
