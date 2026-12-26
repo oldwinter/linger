@@ -137,35 +137,37 @@ func inspectStyle(style string) ElementVisibility {
 			}
 			continue
 		}
-		var vals [3]cssToken
-		n := 0
-		valid := true
-		for {
-			vt := scanner.next()
-			if vt.kind == cssTokenEOF || vt.kind == cssTokenSemicolon {
-				break
-			}
-			if n < len(vals) {
-				vals[n] = vt
-				n++
-			} else {
-				valid = false
-				scanner.skipToSemicolon()
-				break
-			}
+		first := scanner.next()
+		if first.kind == cssTokenEOF || first.kind == cssTokenSemicolon {
+			continue
 		}
-		if !valid || n == 0 {
+		if first.kind != cssTokenIdent {
+			scanner.skipToSemicolon()
 			continue
 		}
 		important := false
-		if n == 3 && vals[1].kind == cssTokenBang && vals[2].kind == cssTokenIdent && lowerASCII(vals[2].value) == "important" {
+		second := scanner.next()
+		switch second.kind {
+		case cssTokenEOF, cssTokenSemicolon:
+		case cssTokenBang:
+			third := scanner.next()
+			if third.kind != cssTokenIdent || lowerASCII(third.value) != "important" {
+				if third.kind != cssTokenEOF && third.kind != cssTokenSemicolon {
+					scanner.skipToSemicolon()
+				}
+				continue
+			}
+			fourth := scanner.next()
+			if fourth.kind != cssTokenEOF && fourth.kind != cssTokenSemicolon {
+				scanner.skipToSemicolon()
+				continue
+			}
 			important = true
-			n = 1
-		}
-		if n != 1 || vals[0].kind != cssTokenIdent {
+		default:
+			scanner.skipToSemicolon()
 			continue
 		}
-		value := lowerASCII(vals[0].value)
+		value := lowerASCII(first.value)
 		// Ignore unsupported values rather than clearing an explicit hide.
 		switch name {
 		case "display":

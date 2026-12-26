@@ -403,6 +403,26 @@ func TestInspectBlocksSemicolonsInParenthesesURLsAndBlocks(t *testing.T) {
 			want:  ElementVisibility{SkipSubtree: true},
 		},
 		{
+			name:  "malformed display with bare bang does not swallow next declaration",
+			style: "display:none !;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "malformed display with bogus priority does not swallow next declaration",
+			style: "display:none !bogus;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "malformed display with extra token after important does not swallow next declaration",
+			style: "display:none !important extra;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "malformed display with leading bang does not swallow next declaration",
+			style: "display:!important;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
 			name:  "escaped semicolon does not split declaration",
 			style: `display:none;color:red\;display:block`,
 			want:  ElementVisibility{SkipSubtree: true},
