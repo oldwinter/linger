@@ -42,7 +42,7 @@ export type ModelDetailReadinessKind =
 
 export interface ModelDetailMetadata {
   readonly id: string;
-  readonly simpleName: string;
+  readonly simpleName?: string;
   readonly expertName: string;
   readonly sourceKind: ModelDetailSourceKind;
   readonly offline: boolean;
@@ -104,29 +104,34 @@ function nonEmptyString(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-const SIMPLE_TITLE_FALLBACK_LOCAL = "Local model";
-const SIMPLE_TITLE_FALLBACK_CLOUD = "Cloud model";
+const SIMPLE_TITLE_FALLBACK_SENTINEL = "__lingerx_simple_fallback__";
 
 /**
  * Produces a jargon-free title for Everyday (Simple) mode across local,
- * cloud, and Magpie gateway models without dropping human-readable names.
+ * cloud, and Magpie gateway models. Returns `undefined` when stripping leaves
+ * nothing usable so callers render a localized fallback label.
  */
 export function resolveSimpleModelTitle(
   fallbackName: string,
   localModel: LocalModel | undefined,
-  sourceKind: ModelDetailSourceKind,
-): string {
-  const safeFallback =
-    sourceKind === "local"
-      ? SIMPLE_TITLE_FALLBACK_LOCAL
-      : SIMPLE_TITLE_FALLBACK_CLOUD;
-
+): string | undefined {
   if (localModel) {
-    return formatSimpleModelName(localModel, safeFallback);
+    const cleaned = formatSimpleModelName(
+      localModel,
+      SIMPLE_TITLE_FALLBACK_SENTINEL,
+    );
+    if (
+      !cleaned ||
+      cleaned === SIMPLE_TITLE_FALLBACK_SENTINEL ||
+      containsSimpleModeJargon(cleaned)
+    ) {
+      return undefined;
+    }
+    return cleaned;
   }
 
   const candidate = fallbackName.trim();
-  if (!candidate) return safeFallback;
+  if (!candidate) return undefined;
 
   // Reuse formatSimpleModelName's stripping pipeline on a synthetic record so
   // any cloud/gateway label containing raw quant/engine tokens is sanitized.
@@ -139,8 +144,18 @@ export function resolveSimpleModelTitle(
     name: candidate,
     quant: "",
   };
-  const cleaned = formatSimpleModelName(synthetic, safeFallback);
-  return containsSimpleModeJargon(cleaned) ? safeFallback : cleaned;
+  const cleaned = formatSimpleModelName(
+    synthetic,
+    SIMPLE_TITLE_FALLBACK_SENTINEL,
+  );
+  if (
+    !cleaned ||
+    cleaned === SIMPLE_TITLE_FALLBACK_SENTINEL ||
+    containsSimpleModeJargon(cleaned)
+  ) {
+    return undefined;
+  }
+  return cleaned;
 }
 
 function resolveFit(
@@ -371,11 +386,7 @@ export function resolveModelDetailMetadata({
     nonEmptyString(gatewayModel?.display_name) ??
     nonEmptyString(fallbackName) ??
     rawId;
-  const simpleName = resolveSimpleModelTitle(
-    fallbackName,
-    localModel,
-    sourceKind,
-  );
+  const simpleName = resolveSimpleModelTitle(fallbackName, localModel);
 
   return {
     activeParameters: nonEmptyString(localModel?.active_parameters),

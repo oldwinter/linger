@@ -36,7 +36,6 @@
     "metricSource": "来源",
     "metricReasoning": "思考强度",
     "metricPosture": "运行档位",
-    "valueContextTokens": "{value} tokens",
     "valueActiveParams": "{total}（{active}）",
     "valueQuantWithBpw": "{quant} · {bpw} bpw",
     "valueBpwOnly": "{bpw} bpw",

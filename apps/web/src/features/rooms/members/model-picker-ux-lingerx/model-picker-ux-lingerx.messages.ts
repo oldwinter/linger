@@ -55,7 +55,6 @@ export const modelPickerUxMessages = defineMessages("modelPickerUxLingerx", {
   metricPosture: "Posture",
 
   // Expert mode value formatters
-  valueContextTokens: "{value} tokens",
   valueActiveParams: "{total} ({active})",
   valueQuantWithBpw: "{quant} · {bpw} bpw",
   valueBpwOnly: "{bpw} bpw",

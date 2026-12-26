@@ -437,7 +437,14 @@ export function ModelDetailHoverCard({
 
   if (!detail || !coords) return null;
 
-  const title = isSimple ? detail.simpleName : detail.expertName;
+  const title = isSimple
+    ? detail.simpleName ||
+      t(
+        detail.sourceKind === "local"
+          ? m.simpleFallbackModelName
+          : m.simpleFallbackCloudModelName,
+      )
+    : detail.expertName;
   const readiness = readinessLabel(detail.readinessKind, t);
   const simpleFluency =
     isSimple && detail.fluency
@@ -479,6 +486,43 @@ export function ModelDetailHoverCard({
         zIndex: 105,
       }}
     >
+      <ModelDetailCardContent
+        capabilityLabels={capabilityLabels}
+        detail={detail}
+        expertRows={expertRows}
+        isSimple={isSimple}
+        readiness={readiness}
+        simpleFluency={simpleFluency}
+        title={title}
+        warningChips={warningChips}
+      />
+    </div>,
+    portalRoot,
+  );
+}
+
+function ModelDetailCardContent({
+  capabilityLabels,
+  detail,
+  expertRows,
+  isSimple,
+  readiness,
+  simpleFluency,
+  title,
+  warningChips,
+}: {
+  readonly capabilityLabels: CapabilityLabels;
+  readonly detail: ModelDetailMetadata;
+  readonly expertRows: readonly TelemetryRow[];
+  readonly isSimple: boolean;
+  readonly readiness: string;
+  readonly simpleFluency: string | null;
+  readonly title: string;
+  readonly warningChips: readonly string[];
+}) {
+  const t = useT();
+  return (
+    <>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-semibold leading-snug text-foreground">
@@ -604,7 +648,6 @@ export function ModelDetailHoverCard({
           {t(m.offlineHint)}
         </p>
       ) : null}
-    </div>,
-    portalRoot,
+    </>
   );
 }

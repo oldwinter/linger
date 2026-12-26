@@ -73,6 +73,9 @@ describe("ThinkingEffortSlider", () => {
     const thumb = screen.getByTestId("thinking-effort-slider-thumb");
     mockSliderRect(slider, 200);
 
+    expect(slider).toHaveAttribute("aria-hidden", "true");
+    expect(slider).not.toHaveAttribute("aria-label");
+    expect(slider).not.toHaveAttribute("aria-disabled");
     expect(thumb.style.transform).toBe("translateX(0%)");
     expect(thumb.className).toContain("motion-reduce:transition-none");
 
@@ -152,6 +155,9 @@ describe("ThinkingEffortSlider", () => {
 
     const slider = screen.getByTestId("thinking-effort-slider");
     mockSliderRect(slider, 200);
+    expect(slider).toHaveAttribute("aria-hidden", "true");
+    expect(slider).not.toHaveAttribute("aria-label");
+    expect(slider).not.toHaveAttribute("aria-disabled");
     expect(slider).toHaveAttribute("data-disabled", "true");
 
     fireEvent.pointerDown(slider, { button: 0, clientX: 175, pointerId: 1 });

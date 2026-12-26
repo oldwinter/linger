@@ -68,6 +68,7 @@ import {
 
 const POPOVER_MAX_WIDTH_PX = 240;
 const POPOVER_ESTIMATED_HEIGHT_PX = 232;
+const POPOVER_ESTIMATED_HEIGHT_WITH_SLIDER_PX = 268;
 const VIEWPORT_MARGIN_PX = 12;
 const COMPACT_VIEWPORT_MARGIN_PX = 8;
 const POPOVER_GAP_PX = 6;
@@ -120,7 +121,10 @@ interface ErrorState {
   readonly revisionKey: string;
 }
 
-function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
+function computePopoverCoords(
+  triggerRect: DOMRect,
+  showSlider: boolean,
+): PopoverCoords {
   const vw =
     typeof window !== "undefined" && window.innerWidth > 0
       ? window.innerWidth
@@ -163,8 +167,10 @@ function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
     };
   }
 
-  const openAbove =
-    spaceAbove >= POPOVER_ESTIMATED_HEIGHT_PX || spaceAbove >= spaceBelow;
+  const estimatedHeight = showSlider
+    ? POPOVER_ESTIMATED_HEIGHT_WITH_SLIDER_PX
+    : POPOVER_ESTIMATED_HEIGHT_PX;
+  const openAbove = spaceAbove >= estimatedHeight || spaceAbove >= spaceBelow;
 
   if (openAbove) {
     const maxHeight = Math.min(spaceAbove, viewportBudget);
@@ -339,6 +345,14 @@ function ThinkingEffortMenu({
     allowed.length >= THINKING_EFFORT_SLIDER_MIN_STOPS &&
     allowed.length <= THINKING_EFFORT_SLIDER_MAX_STOPS;
 
+  const chooseEffort = useCallback(
+    (effort: TeamHubAgentReasoningEffort) => {
+      setFocusedEffort(null);
+      onChooseEffort(effort);
+    },
+    [onChooseEffort],
+  );
+
   // Move focus into the menu on mount only if focus still belongs to the
   // trigger/body/menu — never steal focus from another input or search field.
   useEffect(() => {
@@ -376,7 +390,7 @@ function ThinkingEffortMenu({
         const chosen = allowed[slotIndex];
         if (chosen) {
           event.preventDefault();
-          onChooseEffort(chosen);
+          chooseEffort(chosen);
           return;
         }
       }
@@ -482,73 +496,28 @@ function ThinkingEffortMenu({
             activeEffort={activeEffort}
             allowed={allowed}
             disabled={optionsDisabled}
-            onChooseEffort={onChooseEffort}
+            onChooseEffort={chooseEffort}
             previewEffort={focusedEffort}
           />
         </div>
       ) : null}
 
       <div className="space-y-0.5">
-        {allowed.map((effort, index) => {
-          const selected = effort === activeEffort;
-          const isDefault = effort === defaultEffort;
-          const label = reasoningEffortShortLabel(effort, t);
-          const showShortcutBadge = index < 4 && !coarsePointer;
-          return (
-            <button
-              aria-checked={selected}
-              className={cn(
-                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-100 focus-visible:bg-accent focus-visible:outline-none motion-reduce:transition-none",
-                selected
-                  ? "bg-accent/70 font-medium text-foreground"
-                  : "text-foreground/90 hover:bg-accent",
-                optionsDisabled && "cursor-not-allowed opacity-55",
-              )}
-              data-effort-option={effort}
-              data-voice-risk="never"
-              disabled={optionsDisabled}
-              key={effort}
-              onClick={() => onChooseEffort(effort)}
-              onFocus={() => setFocusedEffort(effort)}
-              ref={(node) => {
-                itemRefs.current[index] = node;
-              }}
-              role="menuitemradio"
-              tabIndex={selected && !optionsDisabled ? 0 : -1}
-              type="button"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate">{label}</span>
-                {isDefault ? (
-                  <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
-                    {t(m.thinkingDefaultBadge)}
-                  </span>
-                ) : null}
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                {showShortcutBadge ? (
-                  <kbd
-                    aria-hidden="true"
-                    className="pointer-events-none inline-flex size-4 shrink-0 items-center justify-center rounded border border-border bg-muted/60 font-mono text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
-                    data-effort-shortcut={index + 1}
-                  >
-                    {index + 1}
-                  </kbd>
-                ) : null}
-                <span className="inline-flex size-4 shrink-0 items-center justify-center">
-                  {selected ? (
-                    <Icon
-                      aria-hidden="true"
-                      className="text-foreground"
-                      icon={Tick02Icon}
-                      size={13}
-                    />
-                  ) : null}
-                </span>
-              </span>
-            </button>
-          );
-        })}
+        {allowed.map((effort, index) => (
+          <ThinkingEffortOptionRow
+            buttonRef={(node) => {
+              itemRefs.current[index] = node;
+            }}
+            effort={effort}
+            isDefault={effort === defaultEffort}
+            key={effort}
+            onChoose={() => chooseEffort(effort)}
+            onFocus={() => setFocusedEffort(effort)}
+            optionsDisabled={optionsDisabled}
+            selected={effort === activeEffort}
+            shortcutIndex={index < 4 && !coarsePointer ? index + 1 : undefined}
+          />
+        ))}
       </div>
 
       {workspaceGrantInvalid ? (
@@ -605,6 +574,80 @@ function ThinkingEffortMenu({
 
   if (typeof document === "undefined") return content;
   return createPortal(content, document.body);
+}
+
+function ThinkingEffortOptionRow({
+  buttonRef,
+  effort,
+  isDefault,
+  onChoose,
+  onFocus,
+  optionsDisabled,
+  selected,
+  shortcutIndex,
+}: {
+  readonly buttonRef: (node: HTMLButtonElement | null) => void;
+  readonly effort: TeamHubAgentReasoningEffort;
+  readonly isDefault: boolean;
+  readonly onChoose: () => void;
+  readonly onFocus: () => void;
+  readonly optionsDisabled: boolean;
+  readonly selected: boolean;
+  readonly shortcutIndex: number | undefined;
+}) {
+  const t = useT();
+  const label = reasoningEffortShortLabel(effort, t);
+  return (
+    <button
+      aria-checked={selected}
+      className={cn(
+        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-100 focus-visible:bg-accent focus-visible:outline-none motion-reduce:transition-none",
+        selected
+          ? "bg-accent/70 font-medium text-foreground"
+          : "text-foreground/90 hover:bg-accent",
+        optionsDisabled && "cursor-not-allowed opacity-55",
+      )}
+      data-effort-option={effort}
+      data-voice-risk="never"
+      disabled={optionsDisabled}
+      onClick={onChoose}
+      onFocus={onFocus}
+      ref={buttonRef}
+      role="menuitemradio"
+      tabIndex={selected && !optionsDisabled ? 0 : -1}
+      type="button"
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="truncate">{label}</span>
+        {isDefault ? (
+          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+            {t(m.thinkingDefaultBadge)}
+          </span>
+        ) : null}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        {shortcutIndex !== undefined ? (
+          <kbd
+            aria-hidden="true"
+            className="pointer-events-none inline-flex size-4 shrink-0 items-center justify-center rounded border border-border bg-muted/60 font-mono text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
+            data-effort-shortcut={shortcutIndex}
+          >
+            {shortcutIndex}
+          </kbd>
+        ) : null}
+        <span className="inline-flex size-4 shrink-0 items-center justify-center">
+          {selected ? (
+            <Icon
+              aria-hidden="true"
+              className="text-foreground"
+              icon={Tick02Icon}
+              size={13}
+            />
+          ) : null}
+        </span>
+      </span>
+    </button>
+  );
 }
 
 interface UpdateEffortInput {
@@ -805,13 +848,22 @@ export function ThinkingEffortPopover({
     tenantId,
   });
 
+  const showSlider = Boolean(
+    resolved &&
+    resolved.allowed.length >= THINKING_EFFORT_SLIDER_MIN_STOPS &&
+    resolved.allowed.length <= THINKING_EFFORT_SLIDER_MAX_STOPS,
+  );
+
   // Sync portal coordinates on open, window resize, and ancestor scroll.
   useLayoutEffect(() => {
     if (!isOpen || !triggerRef.current) return;
     const syncCoords = () => {
       if (!triggerRef.current) return;
       setCoords(
-        computePopoverCoords(triggerRef.current.getBoundingClientRect()),
+        computePopoverCoords(
+          triggerRef.current.getBoundingClientRect(),
+          showSlider,
+        ),
       );
     };
     syncCoords();
@@ -821,7 +873,7 @@ export function ThinkingEffortPopover({
       window.removeEventListener("resize", syncCoords);
       window.removeEventListener("scroll", syncCoords, true);
     };
-  }, [isOpen]);
+  }, [isOpen, showSlider]);
 
   const closePopover = useCallback(() => setOpen(false), []);
   usePopoverDismiss({

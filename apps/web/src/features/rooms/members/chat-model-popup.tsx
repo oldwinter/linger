@@ -78,6 +78,9 @@ export default function ChatModelPopup({
     seq: number;
   } | null>(null);
   const detailSeq = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollActiveRef = useRef(false);
+  const programmaticScrollRafRef = useRef<number | null>(null);
   const drag = useRef<string | null>(null);
   const trailingClick = useRef<number | undefined>(undefined);
   const rows = useRef(new Map<string, HTMLButtonElement>());
@@ -129,10 +132,28 @@ export default function ChatModelPopup({
     clearTrailingClick();
     trailingClick.current = window.setTimeout(clearTrailingClick, 0);
   }, [clearTrailingClick]);
+  const clearProgrammaticScrollGuard = useCallback(() => {
+    programmaticScrollActiveRef.current = false;
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+      programmaticScrollRafRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearProgrammaticScrollGuard, [clearProgrammaticScrollGuard]);
+
   function focus(key: string) {
     const row = rows.current.get(key);
-    row?.scrollIntoView?.({ block: "nearest" });
-    row?.focus({ preventScroll: true });
+    if (!row) return;
+    programmaticScrollActiveRef.current = true;
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+    }
+    programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+      programmaticScrollActiveRef.current = false;
+      programmaticScrollRafRef.current = null;
+    });
+    row.scrollIntoView?.({ block: "nearest" });
+    row.focus({ preventScroll: true });
   }
   const { popupRef, portalRoot, position, style, supportsPopover } =
     useAnchoredSelectPopup({
@@ -197,9 +218,21 @@ export default function ChatModelPopup({
   }, [failed]);
   useEffect(() => {
     if (!activeDetail) return;
-    const hideOnScroll = () => setActiveDetail(null);
-    window.addEventListener("scroll", hideOnScroll, true);
-    return () => window.removeEventListener("scroll", hideOnScroll, true);
+    const handleScroll = (event: Event) => {
+      if (
+        event.target === listRef.current &&
+        programmaticScrollActiveRef.current
+      ) {
+        detailSeq.current += 1;
+        setActiveDetail((current) =>
+          current ? { ...current, seq: detailSeq.current } : null,
+        );
+        return;
+      }
+      setActiveDetail(null);
+    };
+    window.addEventListener("scroll", handleScroll, true);
+    return () => window.removeEventListener("scroll", handleScroll, true);
   }, [activeDetail]);
 
   // A drop is the only drag event that commits. Keep the previous projection
@@ -385,7 +418,10 @@ export default function ChatModelPopup({
             role: "listbox",
             id,
             "aria-label": t(agentRuntimeMessages.modelLabel),
-            onScroll: () => setActiveDetail(null),
+            ref: listRef,
+            onPointerDown: clearProgrammaticScrollGuard,
+            onTouchStart: clearProgrammaticScrollGuard,
+            onWheel: clearProgrammaticScrollGuard,
           }}
           header={
             <>
@@ -399,6 +435,7 @@ export default function ChatModelPopup({
                   placeholder={t(m.filterModels)}
                   className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
                   onChange={(event) => setQuery(event.target.value)}
+                  onFocus={() => setActiveDetail(null)}
                   value={query}
                 />
               </label>
@@ -657,7 +694,7 @@ export default function ChatModelPopup({
       <ModelDetailHoverCard
         anchorEl={activeDetail?.anchorEl ?? null}
         detail={activeDetailRow?.detail ?? null}
-        layoutKey={`${position.left}:${position.top}:${position.width}:${position.side}:${activeDetail?.seq ?? 0}`}
+        layoutKey={`${position.left}:${position.top}:${position.width}:${position.side}:${pinSignature}:${filter}:${activeDetail?.seq ?? 0}`}
         popupRef={popupRef}
         portalRoot={portalRoot}
         supportsPopover={supportsPopover}

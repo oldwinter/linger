@@ -3,7 +3,6 @@
     "thinkingQuickTriggerAria": "思考强度：{effort}。切换思考强度",
     "thinkingQuickTriggerTooltip": "思考强度：{effort}",
     "thinkingPopoverHeading": "思考强度",
-    "thinkingEffortSliderAria": "思考强度滑块",
     "thinkingDefaultBadge": "默认",
     "thinkingSaving": "正在切换思考强度…",
     "thinkingSaveFailed": "无法更新思考强度。",

@@ -763,6 +763,201 @@ describe("Model picker hover detail card & metadata resolver", () => {
     );
     expect(requestsAfterOpen).not.toHaveBeenCalled();
   });
+
+  it("renders localized zh-CN fallback titles for jargon-only and empty model names in Everyday mode", async () => {
+    stubMatchMedia(false);
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    await setLanguage("zh-CN");
+
+    const localJargon = makeLocalModel({
+      display_name: "",
+      id: "local-jargon",
+      name: "q4_k_m-gguf",
+      pi_model: "localmodels-lib-omlx/q4_k_m-gguf",
+      quant: "Q4_K_M",
+    });
+    const localEngineOnly = makeLocalModel({
+      display_name: "oMLX",
+      id: "local-engine-only",
+      name: "oMLX",
+      pi_model: "localmodels-lib-omlx/omlx",
+      quant: "Q4_K_M",
+    });
+    const view = makeLocalModelsView([localJargon, localEngineOnly]);
+
+    const fallbackChoices: ModelChoice[] = [
+      {
+        children: "Local Jargon",
+        detail: resolveModelDetailMetadata({
+          fallbackName: "q4_k_m-gguf",
+          localModel: localJargon,
+          localModelsView: view,
+          rawId: "localmodels-lib-omlx/q4_k_m-gguf",
+        }),
+        label: "Local Jargon",
+        name: "Local Jargon",
+        value: "localmodels-lib-omlx/q4_k_m-gguf",
+      },
+      {
+        children: "Local Engine Only",
+        detail: resolveModelDetailMetadata({
+          fallbackName: "oMLX",
+          localModel: localEngineOnly,
+          localModelsView: view,
+          rawId: "localmodels-lib-omlx/omlx",
+        }),
+        label: "Local Engine Only",
+        name: "Local Engine Only",
+        value: "localmodels-lib-omlx/omlx",
+      },
+      {
+        children: "Cloud Jargon",
+        detail: resolveModelDetailMetadata({
+          fallbackName: "q4_k_m-gguf",
+          rawId: "openai/q4_k_m-gguf",
+        }),
+        label: "Cloud Jargon",
+        name: "Cloud Jargon",
+        value: "openai/q4_k_m-gguf",
+      },
+      {
+        children: "Cloud Empty",
+        detail: resolveModelDetailMetadata({
+          fallbackName: "",
+          rawId: "openai/empty-name",
+        }),
+        label: "Cloud Empty",
+        name: "Cloud Empty",
+        value: "openai/empty-name",
+      },
+    ];
+
+    render(
+      wrapInterfaceMode(
+        "simple",
+        <ModelSettingSelect
+          disabled={false}
+          onValueChange={vi.fn()}
+          options={fallbackChoices}
+          scope={SCOPE}
+          value={fallbackChoices[0]!.value}
+        />,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("combobox"));
+    const listbox = await screen.findByRole("listbox");
+    const popup = listbox.closest("[data-select-portal]") as HTMLElement;
+    mockPopupGeometry(popup, { height: 280, left: 100, top: 120, width: 340 });
+
+    for (const [optionName, expectedZh] of [
+      ["Local Jargon", "\u672c\u5730\u6a21\u578b"],
+      ["Local Engine Only", "\u672c\u5730\u6a21\u578b"],
+      ["Cloud Jargon", "\u4e91\u7aef\u6a21\u578b"],
+      ["Cloud Empty", "\u4e91\u7aef\u6a21\u578b"],
+    ] as const) {
+      fireEvent.mouseEnter(
+        screen.getByRole("option", { name: optionName }).parentElement!,
+      );
+      const card = await screen.findByTestId("model-detail-hover-card");
+      expect(card.textContent).toContain(expectedZh);
+      expect(card.textContent).not.toContain("Local model");
+      expect(card.textContent).not.toContain("Cloud model");
+      expect(containsSimpleModeJargon(card.textContent ?? "")).toBe(false);
+    }
+  });
+
+  it("keeps hover detail card visible and realigned on programmatic focus scrollIntoView, but hides on user scroll, external scroll, and search focus", async () => {
+    stubMatchMedia(false);
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const choices = buildRichChoices();
+    render(
+      wrapInterfaceMode(
+        "expert",
+        <ModelSettingSelect
+          disabled={false}
+          onValueChange={vi.fn()}
+          options={choices}
+          scope={SCOPE}
+          value={choices[0]!.value}
+        />,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("combobox"));
+    const listbox = await screen.findByRole("listbox");
+    const popup = listbox.closest("[data-select-portal]") as HTMLElement;
+    mockPopupGeometry(popup, { height: 280, left: 100, top: 120, width: 340 });
+
+    const firstOption = screen.getByRole("option", { name: "Qwen3 14B" });
+    const secondOption = screen.getByRole("option", { name: "Llama 3.3 70B" });
+    const secondRow = secondOption.parentElement!;
+
+    let anchorTop = 180;
+    vi.spyOn(secondRow, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(100, anchorTop, 340, 44),
+    );
+
+    // Keyboard ArrowDown calls focus() which triggers programmatic scrollIntoView.
+    fireEvent.keyDown(firstOption, { key: "ArrowDown" });
+    expect(secondOption).toHaveFocus();
+    const cardBeforeScroll = await screen.findByTestId(
+      "model-detail-hover-card",
+    );
+    expect(cardBeforeScroll).toHaveAttribute(
+      "data-model-detail-id",
+      "localmodels-lib-llama/llama-70b",
+    );
+    expect(cardBeforeScroll.style.top).toBe("180px");
+
+    // Programmatic list scroll right after focus() must NOT dismiss the card and MUST realign top.
+    anchorTop = 216;
+    fireEvent.scroll(listbox);
+    const cardAfterProgrammaticScroll = screen.getByTestId(
+      "model-detail-hover-card",
+    );
+    expect(cardAfterProgrammaticScroll).toBeVisible();
+    expect(cardAfterProgrammaticScroll.style.top).toBe("216px");
+
+    // Genuine user wheel + list scroll immediately dismisses the card.
+    fireEvent.wheel(listbox);
+    fireEvent.scroll(listbox);
+    expect(screen.queryByTestId("model-detail-hover-card")).toBeNull();
+
+    // Re-trigger via ArrowDown, flush the rAF guard, then manual list scroll dismisses it.
+    fireEvent.keyDown(secondOption, { key: "ArrowDown" });
+    expect(await screen.findByTestId("model-detail-hover-card")).toBeVisible();
+    while (rafQueue.length > 0) {
+      rafQueue.shift()!(16);
+    }
+    fireEvent.scroll(listbox);
+    expect(screen.queryByTestId("model-detail-hover-card")).toBeNull();
+
+    // External container scroll dismisses even immediately after focus().
+    fireEvent.keyDown(secondOption, { key: "ArrowUp" });
+    expect(await screen.findByTestId("model-detail-hover-card")).toBeVisible();
+    fireEvent.scroll(window);
+    expect(screen.queryByTestId("model-detail-hover-card")).toBeNull();
+
+    // Focusing search input clears active hover card cleanly.
+    fireEvent.mouseEnter(firstOption.parentElement!);
+    expect(await screen.findByTestId("model-detail-hover-card")).toBeVisible();
+    fireEvent.focus(screen.getByRole("searchbox"));
+    expect(screen.queryByTestId("model-detail-hover-card")).toBeNull();
+  });
 });
 
 describe("ChatModelPopup pinned 1-4 quick-select", () => {

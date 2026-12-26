@@ -9,7 +9,6 @@ import {
 } from "@/lib/haptics-lingerx";
 
 import { reasoningEffortShortLabel } from "../../members/use-agent-model-selection";
-import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
 
 export const THINKING_EFFORT_SLIDER_MIN_STOPS = 2;
 export const THINKING_EFFORT_SLIDER_MAX_STOPS = 8;
@@ -193,8 +192,7 @@ export function ThinkingEffortSlider({
 
   return (
     <div
-      aria-disabled={disabled || undefined}
-      aria-label={t(m.thinkingEffortSliderAria)}
+      aria-hidden="true"
       className={cn(
         "relative flex select-none items-center rounded-lg border border-border bg-muted/60 p-0.5",
         disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer",
