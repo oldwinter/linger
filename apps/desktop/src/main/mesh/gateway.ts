@@ -133,7 +133,6 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
-const LOCAL_ONLY_PATH_RE = /^\/v0\/local(?:\/|$)/iu;
 const FORBIDDEN_RAW_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00)/iu;
 const FORBIDDEN_DECODED_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00|2e)/iu;
 
@@ -154,7 +153,7 @@ function isLocalOnlyPath(rawUrl = "/"): boolean {
     rawPath.includes("\\") ||
     FORBIDDEN_RAW_PATH_ESCAPES_RE.test(rawPath) ||
     hasDotSegment(rawPath) ||
-    LOCAL_ONLY_PATH_RE.test(posix.normalize(rawPath))
+    /^\/v0\/local(?:\/|$)/iu.test(posix.normalize(rawPath))
   ) {
     return true;
   }
@@ -169,7 +168,8 @@ function isLocalOnlyPath(rawUrl = "/"): boolean {
     ) {
       return true;
     }
-    return LOCAL_ONLY_PATH_RE.test(posix.normalize(decoded));
+    const path = decoded.toLowerCase();
+    return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
   } catch {
     return true;
   }
