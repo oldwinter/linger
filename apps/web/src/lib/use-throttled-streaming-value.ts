@@ -51,36 +51,28 @@ export function useThrottledStreamingValue<T>(
     const now = Date.now();
     const elapsed = now - lastEmitAtRef.current;
     if (elapsed >= intervalMs) {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
       lastEmitAtRef.current = now;
       setThrottled((prev) => (Object.is(prev, value) ? prev : value));
       return;
     }
 
-    if (timerRef.current === null) {
-      const remaining = Math.max(0, intervalMs - elapsed);
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        lastEmitAtRef.current = Date.now();
-        setThrottled((prev) =>
-          Object.is(prev, latestRef.current) ? prev : latestRef.current,
-        );
-      }, remaining);
-    }
-  }, [value, throttleActive, intervalMs]);
+    const remaining = Math.max(0, intervalMs - elapsed);
+    const timer = setTimeout(() => {
+      timerRef.current = null;
+      lastEmitAtRef.current = Date.now();
+      setThrottled((prev) =>
+        Object.is(prev, latestRef.current) ? prev : latestRef.current,
+      );
+    }, remaining);
+    timerRef.current = timer;
 
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
+    return () => {
+      clearTimeout(timer);
+      if (timerRef.current === timer) {
         timerRef.current = null;
       }
-    },
-    [],
-  );
+    };
+  }, [value, throttleActive, intervalMs]);
 
   return throttleActive ? throttled : value;
 }

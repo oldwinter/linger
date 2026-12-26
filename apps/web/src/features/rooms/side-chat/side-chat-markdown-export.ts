@@ -165,11 +165,25 @@ function sanitizeStem(input: string): string {
     firstDot >= 0 ? stem.slice(0, firstDot) : stem
   ).toUpperCase();
   if (WINDOWS_RESERVED_BASENAMES.has(baseUpper)) {
-    const prefixed = Array.from(`export-${stem}`);
-    stem = prefixed.slice(0, MAX_STEM_CODE_POINTS).join("");
+    const prefixed = Array.from(`export-${stem}`).slice(
+      0,
+      MAX_STEM_CODE_POINTS,
+    );
+    let endTrimmed = prefixed.length;
+    while (
+      endTrimmed > 0 &&
+      (prefixed[endTrimmed - 1] === "." || prefixed[endTrimmed - 1] === "-")
+    ) {
+      endTrimmed -= 1;
+    }
+    stem = prefixed.slice(0, endTrimmed).join("");
   }
 
   return stem;
+}
+
+function sanitizeMarkdownHeadingText(value: string): string {
+  return value.replace(/[\r\n]+/gu, " ").trim();
 }
 
 function compareMessagesAscending(
@@ -313,11 +327,15 @@ export function formatSideChatMarkdown({
   readonly title: string;
 }): string {
   const headingTitle =
-    title.trim() || t(b14a.exportMarkdownDefaultSideChatTitle);
+    sanitizeMarkdownHeadingText(title) ||
+    sanitizeMarkdownHeadingText(t(b14a.exportMarkdownDefaultSideChatTitle));
+  const cleanParentLabel = parentRoomLabel
+    ? sanitizeMarkdownHeadingText(parentRoomLabel)
+    : "";
   const metaLines: string[] = [];
-  if (parentRoomLabel?.trim()) {
+  if (cleanParentLabel) {
     metaLines.push(
-      `- ${t(b14a.exportMarkdownHeadingParent)}: ${parentRoomLabel.trim()}`,
+      `- ${t(b14a.exportMarkdownHeadingParent)}: ${cleanParentLabel}`,
     );
   }
   metaLines.push(`- ${t(b14a.exportMarkdownHeadingExportedAt)}: ${exportedAt}`);
@@ -328,29 +346,30 @@ export function formatSideChatMarkdown({
   const sections: string[] = [`# ${headingTitle}`, metaLines.join("\n"), "---"];
 
   for (const message of messages) {
+    const cleanAuthor =
+      typeof message.author?.display_name === "string"
+        ? sanitizeMarkdownHeadingText(message.author.display_name)
+        : "";
     const author =
-      typeof message.author?.display_name === "string" &&
-      message.author.display_name.trim()
-        ? message.author.display_name.trim()
-        : message.author?.kind === "agent"
-          ? "Agent"
-          : "User";
+      cleanAuthor || (message.author?.kind === "agent" ? "Agent" : "User");
     const timestamp =
       typeof message.created_at === "string" && message.created_at.trim()
         ? ` · ${message.created_at.trim()}`
         : "";
     const body = extractMessageText(message);
     const attachmentNames = Array.isArray(message.attachments)
-      ? message.attachments
-          .map((item) =>
+      ? message.attachments.flatMap((item) => {
+          if (
             item &&
             typeof item === "object" &&
             "filename" in item &&
             typeof item.filename === "string"
-              ? item.filename.trim()
-              : "",
-          )
-          .filter(Boolean)
+          ) {
+            const name = item.filename.trim();
+            return name ? [name] : [];
+          }
+          return [];
+        })
       : [];
     const parts: string[] = [`## ${author}${timestamp}`];
     if (body) parts.push(body);

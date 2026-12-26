@@ -60,13 +60,31 @@ describe("sanitizeSideChatExportFilename", () => {
     expect(filename).not.toContain("\u2066");
   });
 
-  it("guards Windows reserved device names regardless of case or dotted extension", () => {
+  it("guards Windows reserved device names regardless of case or dotted extension and strips trailing dots/hyphens after truncation", () => {
     expect(sanitizeSideChatExportFilename("CON")).toBe("export-CON.md");
     expect(sanitizeSideChatExportFilename("nul")).toBe("export-nul.md");
     expect(sanitizeSideChatExportFilename("Com1")).toBe("export-Com1.md");
     expect(sanitizeSideChatExportFilename("LPT9.notes")).toBe(
       "export-LPT9.notes.md",
     );
+    // Long Windows reserved name whose `export-` prefix causes truncation right on `.` or `-`.
+    const longDotted = `CON.${"a".repeat(49)}.tail-extra`;
+    const dottedOut = sanitizeSideChatExportFilename(longDotted);
+    expect(Array.from(dottedOut).length).toBeLessThanOrEqual(
+      SIDE_CHAT_EXPORT_MAX_FILENAME_CODE_POINTS,
+    );
+    expect(dottedOut.endsWith(".md")).toBe(true);
+    expect(dottedOut.endsWith("..md")).toBe(false);
+    expect(dottedOut.endsWith("-.md")).toBe(false);
+
+    const longHyphen = `NUL.${"b".repeat(49)}-tail-extra`;
+    const hyphenOut = sanitizeSideChatExportFilename(longHyphen);
+    expect(Array.from(hyphenOut).length).toBeLessThanOrEqual(
+      SIDE_CHAT_EXPORT_MAX_FILENAME_CODE_POINTS,
+    );
+    expect(hyphenOut.endsWith(".md")).toBe(true);
+    expect(hyphenOut.endsWith("..md")).toBe(false);
+    expect(hyphenOut.endsWith("-.md")).toBe(false);
   });
 
   it("truncates to <= 64 Unicode code points without splitting emoji surrogate pairs", () => {
@@ -170,6 +188,34 @@ describe("fetchSideChatExportMessages & exportSideChatToMarkdown", () => {
     expect(markdown).not.toContain("Main room secret");
     expect(markdown).not.toContain("Other tenant secret");
     expect(markdown).not.toContain("Internal tool call");
+  });
+
+  it("collapses CR/LF newlines in headingTitle and author display names into single spaces", () => {
+    const markdown = formatSideChatMarkdown({
+      exportedAt: "2026-12-27T02:00:00Z",
+      messages: [
+        makeMessage("msg-ml-1", {
+          author: {
+            display_name: "Alice\r\n## Injected\nHeading",
+            id: "actor-1",
+            kind: "human",
+            tenant_id: "tenant-1",
+          },
+          raw_message: "Body stays intact.",
+        }),
+      ],
+      parentRoomLabel: "Parent\r\nRoom",
+      title: "Line One\r\nLine Two\nLine Three",
+    });
+
+    const lines = markdown.split("\n");
+    expect(lines[0]).toBe("# Line One Line Two Line Three");
+    expect(markdown).toContain("- Parent Room: Parent Room");
+    expect(
+      lines.some((line) =>
+        line.startsWith("## Alice ## Injected Heading · 2026-12-27T01:00:00Z"),
+      ),
+    ).toBe(true);
   });
 
   it("honors AbortSignal cancellation and refuses to download empty side chats", async () => {

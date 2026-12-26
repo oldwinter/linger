@@ -26,6 +26,7 @@ import {
   resetPowerSavingModeForTest,
   setPowerSavingMode,
 } from "@/app/power-saving";
+import * as toastStore from "@/components/ui/toast-store";
 import { usePrefersReducedMotion as useCrewReducedMotion } from "@/features/crew/use-reduced-motion";
 import { usePrefersReducedMotion as useStudioReducedMotion } from "@/features/live-studio/queries";
 import { BrowserPreferencesSettings } from "@/features/settings/browser-preferences-settings";
@@ -768,5 +769,234 @@ describe("B14a Sub-Feature 4: Side Chat & /btw Markdown export UI mounts", () =>
       string,
     ];
     expect(filename).toBe("btw-Side-Cabin.md");
+  });
+
+  it("aborts in-flight SideChatStrip export on room/tenant switch with 0 downloads and 0 toasts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const toastSpy = vi.spyOn(toastStore, "showToast");
+    let capturedSignal: AbortSignal | undefined;
+    let resolveMessages: ((value: unknown) => void) | undefined;
+
+    const sideChatA: TeamHubSideChatSummary = {
+      archived_at: undefined,
+      created_at: "2026-12-27T01:00:00Z",
+      id: "room_sc_a",
+      run_state: "idle",
+      side_chat_kind: "standard",
+      side_chat_of_room_id: "room-main",
+      tenant_id: TENANT_ID,
+      title: "Side Chat A",
+      unread_message_count: 0,
+      updated_at: "2026-12-27T01:05:00Z",
+    };
+    const sideRoomA: TeamHubRoom = {
+      created_at: "2026-12-27T01:00:00Z",
+      id: "room_sc_a",
+      kind: "direct",
+      name: "Side Chat A",
+      side_chat_of_room_id: "room-main",
+      tenant_id: TENANT_ID,
+      updated_at: "2026-12-27T01:05:00Z",
+    } as TeamHubRoom;
+    const sideRoomB: TeamHubRoom = {
+      created_at: "2026-12-27T01:00:00Z",
+      id: "room_sc_b",
+      kind: "direct",
+      name: "Side Chat B",
+      side_chat_of_room_id: "room-main",
+      tenant_id: "tenant-other",
+      updated_at: "2026-12-27T01:05:00Z",
+    } as TeamHubRoom;
+
+    runtime.client.api.GET = vi
+      .fn()
+      .mockImplementation((path: string, init?: { signal?: AbortSignal }) => {
+        if (path === "/v0/rooms/{roomId}/side-chats") {
+          return Promise.resolve({ data: { items: [sideChatA] } });
+        }
+        if (path === "/v0/rooms/{roomId}/messages") {
+          capturedSignal = init?.signal;
+          return new Promise((resolve) => {
+            resolveMessages = resolve;
+          });
+        }
+        return Promise.resolve({ data: { items: [] } });
+      }) as typeof runtime.client.api.GET;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const renderWith = (room: TeamHubRoom, tenant: string) => (
+      <StrictMode>
+        <MemoryRouter initialEntries={[`/t/${tenant}/rooms/${room.id}/chat`]}>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <SideChatStrip
+                canCreate
+                creating={false}
+                currentRoom={room}
+                directRoomId="room-main"
+                mainChatLabel="Main Chat"
+                onCreateSideChat={vi.fn()}
+                runningRoomIds={[]}
+                tenantId={tenant}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      </StrictMode>
+    );
+
+    const view = render(renderWith(sideRoomA, TENANT_ID));
+    const exportBtn = await screen.findByTestId("side-chat-export-button");
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+    expect(exportBtn).toHaveAttribute("title", "Exporting Markdown…");
+
+    // Switch room & tenant while export is still in flight.
+    view.rerender(renderWith(sideRoomB, "tenant-other"));
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Late server response must produce 0 downloads and 0 toasts.
+    await act(async () => {
+      resolveMessages?.({
+        data: {
+          items: [
+            {
+              attachments: [],
+              author: {
+                display_name: "Atlas",
+                id: "agent-atlas",
+                kind: "agent",
+                tenant_id: TENANT_ID,
+              },
+              created_at: "2026-12-27T01:02:00Z",
+              id: "msg-late-1",
+              message_kind: "conversation",
+              raw_message: "Stale export message",
+              room_id: "room_sc_a",
+              room_seq: 1,
+              segments: [{ content: "Stale export message", type: "text" }],
+              tenant_id: TENANT_ID,
+            },
+          ],
+          page: { has_more: false },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(downloadMock.triggerArtifactDownload).not.toHaveBeenCalled();
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("aborts in-flight BtwSideCabin export on parent room/tenant switch with 0 downloads and 0 toasts/feedback", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const toastSpy = vi.spyOn(toastStore, "showToast");
+    let capturedSignal: AbortSignal | undefined;
+    let resolveExportMessages: ((value: unknown) => void) | undefined;
+
+    writeBtwCabinSession(
+      { accountId: ACCOUNT_ID, parentRoomId: "room-main", tenantId: TENANT_ID },
+      {
+        cabinId: "room_btw_abort",
+        draft: "",
+        targetAgentActorId: "agent-atlas",
+      },
+    );
+
+    runtime.client.api.GET = vi.fn().mockImplementation(
+      (
+        path: string,
+        init?: {
+          params?: { query?: { limit?: number } };
+          signal?: AbortSignal;
+        },
+      ) => {
+        if (
+          path === "/v0/rooms/{roomId}/messages" &&
+          init?.params?.query?.limit === 100
+        ) {
+          capturedSignal = init.signal;
+          return new Promise((resolve) => {
+            resolveExportMessages = resolve;
+          });
+        }
+        return Promise.resolve({
+          data: { items: [], page: { has_more: false } },
+        });
+      },
+    ) as typeof runtime.client.api.GET;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const renderCabin = (parentRoomId: string, tenantId: string) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <BtwSideCabin
+            accountId={ACCOUNT_ID}
+            agentMembers={[{ displayName: "Atlas", id: "agent-atlas" }]}
+            client={runtime.client}
+            insertComposerDraft={vi.fn().mockReturnValue(true)}
+            mainRunSteerable={null}
+            onClose={vi.fn()}
+            parentRoomId={parentRoomId}
+            tenantId={tenantId}
+          />
+        </QueryClientProvider>
+      </StrictMode>
+    );
+
+    const view = render(renderCabin("room-main", TENANT_ID));
+    const exportBtn = screen.getByTestId("btw-side-cabin-export");
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+    expect(exportBtn).toHaveAttribute("title", "Exporting Markdown…");
+
+    // Switch parent room and tenant mid-export.
+    view.rerender(renderCabin("room-other", "tenant-other"));
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Late response must produce 0 downloads, 0 toasts, and 0 stale feedback.
+    await act(async () => {
+      resolveExportMessages?.({
+        data: {
+          items: [
+            {
+              attachments: [],
+              author: {
+                display_name: "Atlas",
+                id: "agent-atlas",
+                kind: "agent",
+                tenant_id: TENANT_ID,
+              },
+              created_at: "2026-12-27T01:10:00Z",
+              id: "msg-btw-late",
+              message_kind: "conversation",
+              raw_message: "Stale btw message",
+              room_id: "room_btw_abort",
+              room_seq: 1,
+              segments: [{ content: "Stale btw message", type: "text" }],
+              tenant_id: TENANT_ID,
+            },
+          ],
+          page: { has_more: false },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(downloadMock.triggerArtifactDownload).not.toHaveBeenCalled();
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByTestId("btw-side-cabin-feedback"),
+    ).not.toBeInTheDocument();
   });
 });

@@ -13,6 +13,7 @@ import {
   type KeyboardEvent,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -166,11 +167,16 @@ export function BtwSideCabin({
 
   const cabinRef = useRef<HTMLElement>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const currentScopeRef = useRef({ parentRoomId, tenantId });
   const mountedRef = useRef(true);
   const composingRef = useRef(false);
   const recapComposingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    currentScopeRef.current = { parentRoomId, tenantId };
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -482,29 +488,36 @@ export function BtwSideCabin({
     recapMutation.mutate({ activeCabinId: cabinId, summary: trimmed });
   }
 
+  interface BtwExportVariables {
+    readonly activeCabinId: string;
+    readonly controller: AbortController;
+    readonly parentRoomId: string;
+    readonly tenantId: string;
+  }
+
+  function isBtwExportCurrent(variables: BtwExportVariables): boolean {
+    return (
+      mountedRef.current &&
+      !variables.controller.signal.aborted &&
+      exportAbortRef.current === variables.controller &&
+      currentScopeRef.current.tenantId === variables.tenantId &&
+      currentScopeRef.current.parentRoomId === variables.parentRoomId
+    );
+  }
+
   const exportMutation = useMutation({
-    mutationFn: async (activeCabinId: string) => {
-      exportAbortRef.current?.abort();
-      const controller = new AbortController();
-      exportAbortRef.current = controller;
-      try {
-        return await exportSideChatToMarkdown({
-          client,
-          fallbackStem: "btw-side-cabin",
-          sideChatId: activeCabinId,
-          signal: controller.signal,
-          t,
-          tenantId,
-          title: t(b14a.exportMarkdownDefaultBtwTitle),
-        });
-      } finally {
-        if (exportAbortRef.current === controller) {
-          exportAbortRef.current = null;
-        }
-      }
-    },
-    onSuccess: (result) => {
-      if (!mountedRef.current) return;
+    mutationFn: async (variables: BtwExportVariables) =>
+      exportSideChatToMarkdown({
+        client,
+        fallbackStem: "btw-side-cabin",
+        sideChatId: variables.activeCabinId,
+        signal: variables.controller.signal,
+        t,
+        tenantId: variables.tenantId,
+        title: t(b14a.exportMarkdownDefaultBtwTitle),
+      }),
+    onSuccess: (result, variables) => {
+      if (!isBtwExportCurrent(variables)) return;
       if (result.status === "empty") {
         setFeedback({
           text: t(b14a.exportMarkdownEmptyNotice),
@@ -519,9 +532,9 @@ export function BtwSideCabin({
         });
       }
     },
-    onError: (error) => {
+    onError: (error, variables) => {
       if (
-        !mountedRef.current ||
+        !isBtwExportCurrent(variables) ||
         (error instanceof DOMException && error.name === "AbortError")
       ) {
         return;
@@ -531,7 +544,21 @@ export function BtwSideCabin({
         tone: "danger",
       });
     },
+    onSettled: (_data, _error, variables) => {
+      if (exportAbortRef.current === variables.controller) {
+        exportAbortRef.current = null;
+      }
+    },
   });
+
+  const resetExportMutation = exportMutation.reset;
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      resetExportMutation();
+    };
+  }, [tenantId, parentRoomId, resetExportMutation]);
 
   function handleStartFresh() {
     exportAbortRef.current?.abort();
@@ -558,7 +585,9 @@ export function BtwSideCabin({
   }
 
   function handleExportMarkdown() {
-    if (exportMutation.isPending) return;
+    if (exportAbortRef.current && !exportAbortRef.current.signal.aborted) {
+      return;
+    }
     if (!cabinId) {
       setFeedback({
         text: t(b14a.exportMarkdownEmptyNotice),
@@ -566,7 +595,14 @@ export function BtwSideCabin({
       });
       return;
     }
-    exportMutation.mutate(cabinId);
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    exportMutation.mutate({
+      activeCabinId: cabinId,
+      controller,
+      parentRoomId,
+      tenantId,
+    });
   }
 
   function handleClose() {
@@ -682,14 +718,22 @@ export function BtwSideCabin({
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <Button
-              aria-label={t(b14a.exportBtwMarkdownAria)}
+              aria-label={t(
+                exportMutation.isPending
+                  ? b14a.exportMarkdownExporting
+                  : b14a.exportBtwMarkdownAria,
+              )}
               className="min-h-11 min-w-11 !rounded-lg border-0 text-app-muted md:min-h-8 md:min-w-8"
               data-testid="btw-side-cabin-export"
               data-voice-readonly=""
               disabled={exportMutation.isPending}
               onClick={handleExportMarkdown}
               size="compactIcon"
-              title={t(b14a.exportMarkdownAction)}
+              title={t(
+                exportMutation.isPending
+                  ? b14a.exportMarkdownExporting
+                  : b14a.exportMarkdownAction,
+              )}
               tone="ghost"
             >
               <Icon icon={Download01Icon} size={15} />
