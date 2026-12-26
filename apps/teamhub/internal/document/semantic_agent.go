@@ -9,17 +9,18 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 )
 
-// admitPrincipalSemanticAuthority checks that the Agent may still write the
-// Document and collects what the Runtime needs: the title, the body's Assets
-// plus the one an image edit places, and the sequence an expected Revision
-// pins. It locks nothing the Runtime's save waits for.
+// admitPrincipalSemanticAuthority checks that an already-revalidated Agent
+// Principal may still write the Document and collects what the Runtime needs:
+// the title, the body's Assets plus the one an image edit places, and the
+// sequence an expected Revision pins. It locks nothing the Runtime's save waits
+// for. Callers must revalidate input.Principal inside tx first.
 func admitPrincipalSemanticAuthority(ctx context.Context, tx pgx.Tx, input ApplySemanticMutationInput) (semanticAdmission, error) {
 	var a semanticAdmission
 	p := input.Principal
-	if p == nil || agentcredential.RevalidateInTx(ctx, tx, *p) != nil {
+	if p == nil {
 		return a, ErrNotFound
 	}
-	writable, err := principalSemanticStillWritable(ctx, tx, p.CredentialID, p.TenantID, p.AgentActorID, input.DocumentID)
+	writable, err := principalSemanticStillWritable(ctx, tx, p, input.DocumentID)
 	if err != nil {
 		return a, err
 	}
@@ -83,23 +84,59 @@ func admitPrincipalSemanticAuthority(ctx context.Context, tx pgx.Tx, input Apply
 	return a, nil
 }
 
-func principalSemanticStillWritable(ctx context.Context, tx pgx.Tx, credentialID, tenantID, actorID, documentID string) (bool, error) {
-	var p agentcredential.Principal
-	err := tx.QueryRow(ctx, `SELECT credential.id,credential.tenant_id,credential.agent_actor_id,credential.agent_management_id FROM agent_access_credentials credential
- JOIN agent_registrations registration ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
- AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
- WHERE credential.id=$1 AND credential.tenant_id=$2 AND credential.agent_actor_id=$3 AND `+agentcredential.LiveSQL+`
- FOR SHARE OF credential,registration`, credentialID, tenantID, actorID).Scan(&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+func revalidateSemanticPrincipalInTx(ctx context.Context, tx pgx.Tx, p *agentcredential.Principal) (agentcredential.Principal, error) {
+	if p == nil {
+		return agentcredential.Principal{}, ErrNotFound
+	}
+	verified, err := agentcredential.RevalidatePrincipalInTx(ctx, tx, *p)
+	if errors.Is(err, agentcredential.ErrInvalid) {
+		return agentcredential.Principal{}, ErrNotFound
 	}
 	if err != nil {
-		return false, err
+		return agentcredential.Principal{}, err
+	}
+	return verified, nil
+}
+
+// principalSemanticStillWritable reports whether an already-revalidated Agent
+// Principal is within its Run Token write scope and holds active write access
+// to documentID inside tx. Callers must revalidate p in tx first via
+// revalidateSemanticPrincipalInTx so the credential/Run Token, registration,
+// enterprise membership, and Run liveness stay locked FOR SHARE.
+func principalSemanticStillWritable(ctx context.Context, tx pgx.Tx, p *agentcredential.Principal, documentID string) (bool, error) {
+	if !principalSemanticScopeAllowed(p, documentID) {
+		return false, nil
 	}
 	var writable bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM resolve_agent_document_access_v2($1,$2) access JOIN documents document
- ON document.id=$2 AND document.tenant_id=access.tenant_id AND document.status='active' WHERE access.can_write AND access.tenant_id=$3)`, p.AgentID, documentID, tenantID).Scan(&writable)
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM resolve_agent_document_access_v2($1,$2) access JOIN documents document
+ ON document.id=$2 AND document.tenant_id=access.tenant_id AND document.status='active'
+ WHERE access.can_write AND access.tenant_id=$3 AND access.actor_id=$4)`,
+		p.AgentID, documentID, p.TenantID, p.AgentActorID).Scan(&writable)
 	return writable, err
+}
+
+func principalSemanticScopeAllowed(p *agentcredential.Principal, documentID string) bool {
+	if p == nil || p.CredentialID == "" || p.TenantID == "" || p.AgentActorID == "" || p.AgentID == "" || documentID == "" {
+		return false
+	}
+	if p.IsReadOnlySweep() {
+		return false
+	}
+	if p.RunToken != nil {
+		if p.RunToken.TenantID != p.TenantID || p.RunToken.AgentActorID != p.AgentActorID || p.RunToken.AgentID != p.AgentID {
+			return false
+		}
+		if p.RunToken.PolicyMode != "" && p.RunToken.PolicyMode != agentcredential.PolicyModeDefault {
+			return false
+		}
+		if p.RunToken.ContextKind == agentcredential.ContextKindLookAround {
+			return false
+		}
+		if p.RunToken.ContextKind == agentcredential.ContextKindDocument && p.RunToken.ContextID != documentID {
+			return false
+		}
+	}
+	return true
 }
 
 func principalCreationAuthority(ctx context.Context, tx pgx.Tx, input CreateAgentDocumentInput) (agentDocumentCreationAuthority, error) {

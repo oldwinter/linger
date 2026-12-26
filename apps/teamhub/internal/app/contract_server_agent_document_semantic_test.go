@@ -8,8 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentdocument"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -122,4 +125,111 @@ func performAgentDocumentSemanticRequest(t *testing.T, app *App, body any) *http
 	response := httptest.NewRecorder()
 	newAgentAPIContractTestEngine(app).ServeHTTP(response, request)
 	return response
+}
+
+func TestAgentDocumentSemanticMutationRunTokenMiddlewareAndReadOnlySweep(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+
+	validToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_handler_valid",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_1",
+		AgentID:            "agent_1",
+		RunID:              "run_1",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweepToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_handler_sweep",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_1",
+		AgentID:            "agent_1",
+		RunID:              "run_2",
+		ContextKind:        agentcredential.ContextKindLookAround,
+		ContextID:          "la_1",
+		PolicyMode:         agentcredential.PolicyModeReadOnlySweep,
+		AssignmentRevision: 1,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_handler_expired",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_1",
+		AgentID:            "agent_1",
+		RunID:              "run_3",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IAT:                now.Add(-20 * time.Minute).Unix(),
+		EXP:                now.Add(-5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := 0
+	app := &App{
+		signingKey: signingKey,
+		agentDocumentSemanticMutations: fakeAgentDocumentSemanticService{
+			apply: func(ctx context.Context, token string, input agentdocument.SemanticInput) (agentdocument.SemanticResult, error) {
+				called++
+				if token != validToken {
+					t.Fatalf("unexpected token forwarded: %q", token)
+				}
+				if got := agentauth.TargetFromContext(ctx); got != (agentauth.Target{Kind: "room", ID: "room_1"}) {
+					t.Fatalf("unexpected context target: %+v", got)
+				}
+				return agentdocument.SemanticResult{
+					SemanticMutationResult: document.SemanticMutationResult{
+						SemanticMutationID: "mutation_rt_1",
+						Status:             document.SemanticMutationApplied,
+						RevisionID:         "rev_rt_1",
+						HistoryEntryID:     "hist_rt_1",
+					},
+				}, nil
+			},
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "request-run-token-test") })
+	engine.POST("/api/agent/v1/document-semantic-mutations", app.agentAPITarget, app.applyAgentDocumentSemanticMutation)
+
+	send := func(token string) *httptest.ResponseRecorder {
+		encoded, err := json.Marshal(validAgentDocumentSemanticBody())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/document-semantic-mutations", bytes.NewReader(encoded))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		return resp
+	}
+
+	if resp := send(validToken); resp.Code != http.StatusOK || called != 1 {
+		t.Fatalf("valid run token status=%d called=%d body=%s", resp.Code, called, resp.Body.String())
+	}
+	if resp := send(sweepToken); resp.Code != http.StatusForbidden || called != 1 {
+		t.Fatalf("read_only_sweep status=%d called=%d body=%s", resp.Code, called, resp.Body.String())
+	} else {
+		assertAgentAPIError(t, resp, teamhubagentapi.AgentApiErrorCodeOperationForbidden)
+	}
+	if resp := send(expiredToken); resp.Code != http.StatusUnauthorized || called != 1 {
+		t.Fatalf("expired run token status=%d called=%d body=%s", resp.Code, called, resp.Body.String())
+	}
 }

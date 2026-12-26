@@ -76,17 +76,16 @@ func (s *Service) ApplySemanticMutation(
 	if err := idempotency.Lock(ctx, tx, key); err != nil {
 		return SemanticMutationResult{}, err
 	}
-	if agentcredential.RevalidateInTx(ctx, tx, *input.Principal) != nil {
-		return SemanticMutationResult{}, ErrNotFound
+	verifiedPrincipal, err := revalidateSemanticPrincipalInTx(ctx, tx, input.Principal)
+	if err != nil {
+		return SemanticMutationResult{}, err
 	}
+	input.Principal = &verifiedPrincipal
 	if replay, found, err := semanticMutationReplay(ctx, tx, key, requestHash[:]); err != nil || found {
 		if err != nil {
 			return replay, err
 		}
-		writable, writeErr := principalSemanticStillWritable(
-			ctx, tx, input.Principal.CredentialID, input.Principal.TenantID,
-			input.Principal.AgentActorID, input.DocumentID,
-		)
+		writable, writeErr := principalSemanticStillWritable(ctx, tx, input.Principal, input.DocumentID)
 		if writeErr != nil {
 			return SemanticMutationResult{}, writeErr
 		}
