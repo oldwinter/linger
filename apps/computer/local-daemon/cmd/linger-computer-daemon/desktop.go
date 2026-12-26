@@ -138,6 +138,7 @@ type desktopLine struct {
 	Module                string                        `json:"module,omitempty"`
 	Mode                  string                        `json:"mode,omitempty"`
 	Source                string                        `json:"source,omitempty"`
+	StopManagedServices   bool                          `json:"stop_managed_services"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -165,6 +166,7 @@ type desktopChannel struct {
 	onModuleSet              func(module string, enabled bool) error
 	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
+	onPrepareShutdown        func(stopManagedServices bool)
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -228,7 +230,12 @@ func (c *desktopChannel) receive(line desktopLine) {
 		if line.Reason != "" {
 			c.shutdownReason = line.Reason
 		}
+		cb := c.onPrepareShutdown
+		stopManagedServices := line.StopManagedServices
 		c.mu.Unlock()
+		if cb != nil {
+			cb(stopManagedServices)
+		}
 	case "permission.response":
 		// A response after its request timed out has no waiter.
 		if reply, ok := c.pending[line.ID]; ok {

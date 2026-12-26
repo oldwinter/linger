@@ -142,6 +142,8 @@ func (a *App) updateRoomSideChat(c *gin.Context) {
 	switch {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat update request is invalid")
+	case errors.Is(err, collaboration.ErrSideChatNotIdle):
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_NOT_IDLE", "This Side Chat is no longer idle")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
 		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for top-level Direct or Group Rooms")
 	case errors.Is(err, collaboration.ErrRoomArchived):

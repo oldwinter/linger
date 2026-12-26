@@ -252,6 +252,12 @@ is_dir_writable() {
 }
 
 if [ -n "$CUSTOM_INSTALL_DIR" ]; then
+  if [ "$TARGET" = "macos-aarch64" ]; then
+    # Keep the root slash for validation, and preserve spaces in bundle names.
+    while [ "$CUSTOM_INSTALL_DIR" != "/" ] && [ "${CUSTOM_INSTALL_DIR%/}" != "$CUSTOM_INSTALL_DIR" ]; do
+      CUSTOM_INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}"
+    done
+  fi
   case "$CUSTOM_INSTALL_DIR" in
     "/" | "." | "..")
       die "Refusing unsafe LINGERX_INSTALL_DIR: $CUSTOM_INSTALL_DIR"
@@ -260,7 +266,7 @@ if [ -n "$CUSTOM_INSTALL_DIR" ]; then
   if [ "$TARGET" = "macos-aarch64" ]; then
     case "$CUSTOM_INSTALL_DIR" in
       *.app) INSTALL_DIR="$CUSTOM_INSTALL_DIR" ;;
-      *) INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}/LingerX.app" ;;
+      *) INSTALL_DIR="$CUSTOM_INSTALL_DIR/LingerX.app" ;;
     esac
   else
     INSTALL_DIR="${CUSTOM_INSTALL_DIR%/}"

@@ -126,7 +126,7 @@ export function mountSoulGrowthRoutes(
         tail[0] === "config" &&
         request.method === "PATCH"
       ) {
-        const tenantAuth = service.authorizeTenant(tenantId);
+        const tenantAuth = await service.resolveTenantAuthorization(tenantId);
         if (!tenantAuth.authorized) {
           return errorResponse(
             tenantAuth.status,
@@ -201,7 +201,10 @@ export function mountSoulGrowthRoutes(
           return errorResponse(400, "invalid_agent_id", "Invalid agentId");
         }
 
-        const auth = service.authorizeTenantAgent(tenantId, agentId);
+        const auth = await service.resolveTenantAgentAuthorization(
+          tenantId,
+          agentId,
+        );
         if (!auth.authorized) {
           return errorResponse(auth.status, auth.code, auth.message);
         }

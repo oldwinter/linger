@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
@@ -896,7 +897,10 @@ func mapDirectGoogleExecutionError(err error) (composio.ToolExecution, error) {
 	case errors.Is(err, directgoogle.ErrInvalid):
 		return composio.ToolExecution{}, errors.Join(externalsource.ErrInvalid, err)
 	case errors.Is(err, directgoogle.ErrHostOffline):
-		return directGoogleRefusal("Direct Google OAuth runs through your Local Computer, and no online Local Computer is available."), nil
+		return directGoogleRefusalWithStatus(
+			"Direct Google OAuth runs through your Local Computer, and no online Local Computer is available.",
+			http.StatusServiceUnavailable,
+		), nil
 	case errors.Is(err, directgoogle.ErrDaemonUnsupported):
 		return directGoogleRefusal("Update your Local Computer Daemon to version 0.76.0 or newer to use Direct Google OAuth."), nil
 	case errors.Is(err, directgoogle.ErrUnsupportedAction):
@@ -909,6 +913,14 @@ func mapDirectGoogleExecutionError(err error) (composio.ToolExecution, error) {
 func directGoogleRefusal(reason string) composio.ToolExecution {
 	encoded, _ := json.Marshal(reason)
 	return composio.ToolExecution{Successful: false, Error: encoded}
+}
+
+func directGoogleRefusalWithStatus(reason string, statusCode int) composio.ToolExecution {
+	exec := directGoogleRefusal(reason)
+	if statusCode > 0 {
+		exec.Data = map[string]any{"status_code": statusCode}
+	}
+	return exec
 }
 
 func searchQueryTokens(query string) []string {

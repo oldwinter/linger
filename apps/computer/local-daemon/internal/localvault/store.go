@@ -103,6 +103,37 @@ type VaultStore struct {
 	counts       storeCounts
 	countsValid  bool
 	now          func() time.Time
+	readNoteFn   func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
+	walkDirFn    func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
+}
+
+func isUnderSkippedDir(relPath string, skipped map[string]bool) bool {
+	if len(skipped) == 0 {
+		return false
+	}
+	if skipped[""] {
+		return true
+	}
+	for prefix := range skipped {
+		if relPath == prefix || strings.HasPrefix(relPath, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	errNoteNonRegular = errors.New("vault note is not a regular file")
+	errNoteTooLarge   = errors.New("vault note exceeds maximum size")
+	errNoteBinary     = errors.New("vault note is binary or non-UTF-8")
+)
+
+func shouldEvictOnReadError(err error) bool {
+	return errors.Is(err, errNoteBinary) ||
+		errors.Is(err, errNoteTooLarge) ||
+		errors.Is(err, errNoteNonRegular) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission)
 }
 
 // OpenVaultStore opens or creates a private SQLite FTS5 index at dbPath.
@@ -224,18 +255,32 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
 		s.setLastError(err.Error())
-		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault directory: %v", err), http.StatusBadRequest)
+		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, "Mounted vault directory is missing or inaccessible.", http.StatusBadRequest)
 	}
 	defer root.Close()
 
 	var candidates []indexedFileCandidate
 	seen := map[string]bool{}
-	walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
+	skippedDirPrefixes := map[string]bool{}
+	walkFn := s.walkDirFn
+	if walkFn == nil {
+		walkFn = fs.WalkDir
+	}
+	walkErr := walkFn(root.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if werr != nil {
-			//nolint:nilerr // intentionally skip unreadable entries while scanning user vault
+			// Preserve indexed notes under directories that hit transient read errors
+			// (e.g. EIO, EMFILE, EBUSY); permanent missing/permission errors still evict.
+			if !errors.Is(werr, os.ErrNotExist) && !errors.Is(werr, os.ErrPermission) {
+				normDir := path.Clean(strings.ReplaceAll(rel, `\`, "/"))
+				if normDir == "." {
+					skippedDirPrefixes[""] = true
+				} else {
+					skippedDirPrefixes[normDir] = true
+				}
+			}
 			return nil
 		}
 		if rel == "." {
@@ -291,7 +336,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	var removedIDs []int64
 	if !forceFull {
 		for rel, st := range existing {
-			if !seen[rel] {
+			if !seen[rel] && !isUnderSkippedDir(rel, skippedDirPrefixes) {
 				removedIDs = append(removedIDs, st.noteID)
 			}
 		}
@@ -309,8 +354,22 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 				continue
 			}
 		}
-		data, rerr := readRegularInsideRoot(root, cand.relPath, MaxNoteFileBytes)
+		readFn := s.readNoteFn
+		if readFn == nil {
+			readFn = readRegularInsideRoot
+		}
+		data, rerr := readFn(root, cand.relPath, MaxNoteFileBytes)
 		if rerr != nil {
+			if ctx.Err() != nil {
+				return ReindexResult{}, ctx.Err()
+			}
+			// Evict stale index rows only on deterministic permanent content/access errors;
+			// preserve existing index entries across transient I/O failures (e.g. EMFILE, EIO).
+			if !forceFull && shouldEvictOnReadError(rerr) {
+				if st, ok := existing[cand.relPath]; ok {
+					removedIDs = append(removedIDs, st.noteID)
+				}
+			}
 			continue
 		}
 		sum := sha256.Sum256(data)
@@ -489,7 +548,6 @@ func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath strin
 		return err
 	}
 	s.countsValid = false
-	s.lastSyncedAt = s.now()
 	return nil
 }
 
@@ -500,15 +558,24 @@ func readRegularInsideRoot(root *os.Root, relPath string, maxBytes int64) ([]byt
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
-		return nil, errors.New("not a readable bounded file")
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNoteNonRegular
+	}
+	if info.Size() > maxBytes {
+		return nil, errNoteTooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes {
-		return nil, errors.New("file too large")
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errNoteTooLarge
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return nil, errors.New("binary file")
+		return nil, errNoteBinary
 	}
 	return data, nil
 }
@@ -543,7 +610,11 @@ func upsertNoteInTx(
 		return err
 	}
 
-	aliasesJSON, _ := json.Marshal(parsed.Aliases)
+	aliases := parsed.Aliases
+	if aliases == nil {
+		aliases = []string{}
+	}
+	aliasesJSON, _ := json.Marshal(aliases)
 	fmJSON, _ := json.Marshal(parsed.Frontmatter)
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO vault_notes (
@@ -616,7 +687,7 @@ func upsertNoteInTx(
 // following Obsidian's resolution precedence: exact path -> path without .md ->
 // unique basename -> title -> alias.
 func resolveAllLinksInTx(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes`)
+	rows, err := tx.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes ORDER BY rel_path ASC`)
 	if err != nil {
 		return err
 	}
@@ -642,11 +713,13 @@ func resolveAllLinksInTx(ctx context.Context, tx *sql.Tx) error {
 		if lt := strings.ToLower(strings.TrimSpace(title)); lt != "" {
 			byTitle[lt] = append(byTitle[lt], id)
 		}
-		var aliases []string
-		if json.Unmarshal([]byte(aliasesRaw), &aliases) == nil {
-			for _, a := range aliases {
-				if la := strings.ToLower(strings.TrimSpace(a)); la != "" {
-					byAlias[la] = append(byAlias[la], id)
+		if aliasesRaw != "" && aliasesRaw != "[]" && aliasesRaw != "null" {
+			var aliases []string
+			if json.Unmarshal([]byte(aliasesRaw), &aliases) == nil {
+				for _, a := range aliases {
+					if la := strings.ToLower(strings.TrimSpace(a)); la != "" {
+						byAlias[la] = append(byAlias[la], id)
+					}
 				}
 			}
 		}
@@ -786,6 +859,9 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 		limit = MaxSearchLimit
 	}
 	ftsQuery := BuildFTSQuery(req.Query)
+	if strings.TrimSpace(req.Query) != "" && ftsQuery == "" {
+		return []SearchHit{}, nil
+	}
 	normTags := make([]string, 0, len(req.Tags))
 	for _, t := range req.Tags {
 		if nt := normalizeTag(t); nt != "" {
@@ -1038,23 +1114,14 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		return noteID, resolvedRel, title, err
 	}
 
-	target := strings.TrimSpace(wikilink)
-	target = strings.TrimPrefix(target, "![[")
-	target = strings.TrimPrefix(target, "[[")
-	target = strings.TrimSuffix(target, "]]")
-	if idx := strings.IndexByte(target, '|'); idx >= 0 {
-		target = strings.TrimSpace(target[:idx])
-	}
-	if idx := strings.IndexByte(target, '#'); idx >= 0 {
-		target = strings.TrimSpace(target[:idx])
-	}
+	target, _, _ := splitWikilinkInner(stripWikilinkBrackets(wikilink))
 	if target == "" {
 		return 0, "", "", newVaultError(ErrCodeInvalidInput, "Either path or wikilink is required.", http.StatusBadRequest)
 	}
 	lt := strings.ToLower(strings.ReplaceAll(target, `\`, "/"))
 	ltNoExt := strings.TrimSuffix(strings.TrimSuffix(lt, ".md"), ".markdown")
 
-	rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes`)
+	rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes ORDER BY rel_path ASC`)
 	if qerr != nil {
 		return 0, "", "", qerr
 	}

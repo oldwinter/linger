@@ -573,7 +573,17 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         thin = os.path.join(modules, "@img", "sharp", "sharp.node")
         fat = os.path.join(modules, "@cua", "driver")
         plain = os.path.join(modules, "canvas", "skia.node")
-        for path, data in ((thin, MACHO), (fat, b"\xca\xfe\xba\xbe\0\0\0\2" + b"\0" * 24), (plain, MACHO)):
+        fat_data = (
+            b"\xca\xfe\xba\xbe"
+            + (2).to_bytes(4, "big")
+            + (0x0100000C).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (0x01000007).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48 + len(MACHO)).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + MACHO
+            + MACHO
+        )
+        for path, data in ((thin, MACHO), (fat, fat_data), (plain, MACHO)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as out:
                 out.write(data)
@@ -687,13 +697,16 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         """A thin Mach-O with one LC_CODE_SIGNATURE: a CodeDirectory with flags
         and a CMS blob of cms bytes."""
         be = lambda value: value.to_bytes(4, "big")  # noqa: E731
-        directory = be(0xFADE0C02) + be(16) + be(0x20400) + be(flags)
+        directory = be(0xFADE0C02) + be(88) + be(0x20400) + be(flags) + b"\0" * 72
         blob = be(0xFADE0B01) + be(8 + len(cms)) + cms
         superblob = be(0xFADE0CC0) + be(28 + len(directory) + len(blob)) + be(2) \
             + be(0) + be(28) + be(0x10000) + be(28 + len(directory)) + directory + blob
         command = (0x1D).to_bytes(4, "little") + (16).to_bytes(4, "little") \
             + (48).to_bytes(4, "little") + len(superblob).to_bytes(4, "little")
-        header = b"\xcf\xfa\xed\xfe" + b"\0" * 12 + (1).to_bytes(4, "little") + b"\0" * 12
+        header = (
+            b"\xcf\xfa\xed\xfe" + b"\0" * 12
+            + (1).to_bytes(4, "little") + len(command).to_bytes(4, "little") + b"\0" * 8
+        )
         return header + command + superblob
 
     def test_developer_id_signature_needs_a_certificate_and_the_hardened_runtime(self):

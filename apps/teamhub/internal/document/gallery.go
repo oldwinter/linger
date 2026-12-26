@@ -174,13 +174,13 @@ func normalizeGallerySearchPattern(raw string) (trimmed string, pattern string, 
 	return trimmed, b.String(), true
 }
 
-func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query string, hiddenOnly bool) (string, error) {
+func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query string, hiddenOnly *bool) (string, error) {
 	payload := struct {
 		TenantID   string              `json:"tenant_id"`
 		Origin     GalleryOriginFilter `json:"origin"`
 		RoomID     string              `json:"room_id"`
 		Query      string              `json:"query"`
-		HiddenOnly bool                `json:"hidden_only"`
+		HiddenOnly *bool               `json:"hidden_only,omitempty"`
 	}{
 		TenantID:   tenantID,
 		Origin:     origin,
@@ -193,6 +193,28 @@ func galleryFilterKey(tenantID string, origin GalleryOriginFilter, roomID, query
 		return "", fmt.Errorf("encode gallery filter: %w", err)
 	}
 	return string(encoded), nil
+}
+
+func galleryPageCursor(input ListGalleryInput, origin GalleryOriginFilter, query string) (string, *cursorState, error) {
+	// Keep visible-page cursors readable by servers predating hidden_only.
+	var mode *bool
+	if input.HiddenOnly {
+		mode = &input.HiddenOnly
+	}
+	key, err := galleryFilterKey(input.TenantID, origin, input.RoomID, query, mode)
+	if err != nil {
+		return "", nil, err
+	}
+	cursor, err := decodeCursor(input.Cursor, "gallery", input.AccountID, key)
+	if !input.HiddenOnly && errors.Is(err, ErrInvalidInput) {
+		// The first restore-capable servers wrote an explicit false instead.
+		explicit, keyErr := galleryFilterKey(input.TenantID, origin, input.RoomID, query, &input.HiddenOnly)
+		if keyErr != nil {
+			return "", nil, keyErr
+		}
+		cursor, err = decodeCursor(input.Cursor, "gallery", input.AccountID, explicit)
+	}
+	return key, cursor, err
 }
 
 // ListGallery returns cross-conversation raster images accessible to the caller
@@ -211,11 +233,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 	if !ok {
 		return GalleryPage{}, ErrInvalidInput
 	}
-	filterKey, err := galleryFilterKey(input.TenantID, origin, input.RoomID, trimmedQuery, input.HiddenOnly)
-	if err != nil {
-		return GalleryPage{}, err
-	}
-	cursor, err := decodeCursor(input.Cursor, "gallery", input.AccountID, filterKey)
+	filterKey, cursor, err := galleryPageCursor(input, origin, trimmedQuery)
 	if err != nil {
 		return GalleryPage{}, err
 	}

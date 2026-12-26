@@ -27,6 +27,10 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// TaskSettledHook reacts after a managed Task execution commits a non-running
+// reconciliation transition.
+type TaskSettledHook func(ctx context.Context, tenantID, taskID, workItemState, resolution string) error
+
 // Service owns managed Task execution state transitions, worker leases, and
 // quota-recovery sweeps backed by PostgreSQL.
 type Service struct {
@@ -34,6 +38,7 @@ type Service struct {
 	mu                    sync.RWMutex
 	quotaWaitScheduler    QuotaWaitScheduler
 	interruptRecoveryGate InterruptRecoveryGate
+	taskSettledHooks      []TaskSettledHook
 	logger                *slog.Logger
 }
 
@@ -87,6 +92,36 @@ func (s *Service) notifyInterruptTaskSettled(taskID string) {
 	gate := s.getInterruptRecoveryGate()
 	if notifier, ok := gate.(interruptTaskSettlementNotifier); ok {
 		notifier.NoteTaskSettled(taskID)
+	}
+}
+
+// OnTaskSettled subscribes a post-commit hook invoked when a managed Task
+// execution reconciles out of running state.
+func (s *Service) OnTaskSettled(hook TaskSettledHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.mu.Lock()
+	s.taskSettledHooks = append(s.taskSettledHooks, hook)
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyTaskSettled(ctx context.Context, snap ExecutionSnapshot) {
+	if s == nil || snap.TenantID == "" || snap.TaskID == "" {
+		return
+	}
+	s.mu.RLock()
+	hooks := append([]TaskSettledHook(nil), s.taskSettledHooks...)
+	s.mu.RUnlock()
+	for _, hook := range hooks {
+		if err := hook(ctx, snap.TenantID, snap.TaskID, snap.WorkItemState, snap.Resolution); err != nil {
+			s.log().WarnContext(ctx, "task_execution.settled_hook_failed",
+				"tenant_id", snap.TenantID,
+				"task_id", snap.TaskID,
+				"state", snap.WorkItemState,
+				"error", err,
+			)
+		}
 	}
 }
 
