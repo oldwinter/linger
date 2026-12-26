@@ -501,6 +501,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   // older concurrent getWorkState response cannot overwrite newer state.
   #workStateSeq = 0;
   #appliedWorkStateSeq = 0;
+  #lastWorkStateReadSeq = 0;
+  #unavailableSettlementSeq = 0;
   readonly #acceptedAt = new Map<string, number>();
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
@@ -1404,8 +1406,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
       // A read started during the RPC can still see the pre-commit queue.
-      const refreshed = this.#appliedWorkStateSeq !== appliedAtStart;
+      const refreshed = this.#lastWorkStateReadSeq > appliedAtStart;
       this.#appliedWorkStateSeq = ++this.#workStateSeq;
+      this.#unavailableSettlementSeq = this.#appliedWorkStateSeq;
       for (const runId of result.failed_run_ids) {
         this.#locallyQueuedRuns.delete(runId);
         this.#acceptedAt.delete(runId);
@@ -1529,7 +1532,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     await this.#refreshWorkState();
   }
 
-  async #refreshWorkState(): Promise<{
+  async #refreshWorkState(recheckSettlement = true): Promise<{
     readonly state: Awaited<
       ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
     >;
@@ -1541,10 +1544,22 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     const state = await this.#client.getWorkState(this.#contextKey);
     const invalidatedMeanwhile =
       readStartedAtTick < this.#minValidWaitingSnapshotTick;
-    if (this.#closed || seq < this.#appliedWorkStateSeq) {
+    if (this.#closed) return { state, stale: true };
+    if (seq < this.#appliedWorkStateSeq) {
+      // A positive read may be on either side of the settlement commit.
+      // Starting one fresh read advances the sequence for every late peer.
+      if (
+        recheckSettlement &&
+        state.has_pending_work &&
+        mark === this.#queuedWorkMark &&
+        this.#workStateSeq === this.#unavailableSettlementSeq
+      ) {
+        return this.#refreshWorkState(false);
+      }
       return { state, stale: true };
     }
     this.#appliedWorkStateSeq = seq;
+    this.#lastWorkStateReadSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
     // stale positive only costs one empty claim, which refreshes again.
     const queuedMeanwhile = mark !== this.#queuedWorkMark;
