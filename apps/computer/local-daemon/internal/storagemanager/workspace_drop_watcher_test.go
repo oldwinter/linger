@@ -459,187 +459,299 @@ func TestWorkspaceDropWatcherRetryOnDispatchErrorAndNoRehashWhenNotMoved(t *test
 	})
 }
 
-func TestWorkspaceDropWatcherLifecycleAndTargetReset(t *testing.T) {
-	t.Run("parent context cancellation clears running state and permits restart", func(t *testing.T) {
-		watcher := NewWorkspaceDropWatcher(DropWatcherOptions{PollInterval: time.Hour})
-		ctx, cancel := context.WithCancel(context.Background())
-		watcher.Start(ctx)
-		if !watcher.IsRunning() {
-			t.Fatal("watcher did not start")
-		}
-		cancel()
-		deadline := time.Now().Add(time.Second)
-		for watcher.IsRunning() && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if watcher.IsRunning() {
-			t.Fatal("watcher remained running after parent context cancellation")
-		}
-
-		watcher.Start(context.Background())
-		if !watcher.IsRunning() {
-			t.Fatal("watcher could not restart after context cancellation")
-		}
-		watcher.Stop()
-	})
-
-	t.Run("changing a target clears old workspace dedupe and stats", func(t *testing.T) {
-		wsA := t.TempDir()
-		wsB := t.TempDir()
-		rules := DefaultDropRules()
-		rules.Enabled = true
-		rules.MoveToProcessed = false
-		for _, ws := range []string{wsA, wsB} {
-			if _, err := EnsureDropInboxScaffold(ws, rules); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		var now = time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
-		var batches []DropBatchEvent
-		watcher := NewWorkspaceDropWatcher(DropWatcherOptions{
-			Now: func() time.Time { return now },
-			OnBatch: func(_ context.Context, batch DropBatchEvent) error {
-				batches = append(batches, batch)
-				return nil
-			},
-		})
-		writeDrop := func(ws, name string) {
-			t.Helper()
-			if err := os.WriteFile(filepath.Join(ws, DropInboxDirName, name), []byte("same-content"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		scanAfter := func(delta time.Duration) {
-			now = now.Add(delta)
-			watcher.ScanOnce(context.Background())
-		}
-
-		if err := watcher.Register(DropTarget{AgentID: "agent_reset", WorkspaceDir: wsA}); err != nil {
-			t.Fatal(err)
-		}
-		writeDrop(wsA, "a.txt")
-		watcher.ScanOnce(context.Background())
-		scanAfter(time.Second)
-		scanAfter(3 * time.Second)
-		if len(batches) != 1 {
-			t.Fatalf("workspace A batches=%d, want 1", len(batches))
-		}
-
-		if err := watcher.Register(DropTarget{AgentID: "agent_reset", WorkspaceDir: wsB}); err != nil {
-			t.Fatal(err)
-		}
-		processed, rejected, lastAt := watcher.Stats("agent_reset")
-		if processed != 0 || rejected != 0 || !lastAt.IsZero() {
-			t.Fatalf("target state was not reset: processed=%d rejected=%d last=%v", processed, rejected, lastAt)
-		}
-		writeDrop(wsB, "b.txt")
-		watcher.ScanOnce(context.Background())
-		scanAfter(time.Second)
-		scanAfter(3 * time.Second)
-		if len(batches) != 2 || batches[1].WorkspaceDir != wsB {
-			t.Fatalf("workspace B did not dispatch after target replacement: %+v", batches)
-		}
-	})
-}
-
-func TestWorkspaceDropWatcherWithoutDispatcherLeavesFilesUntouched(t *testing.T) {
-	wsDir := t.TempDir()
-	rules := DefaultDropRules()
-	rules.Enabled = true
-	if _, err := EnsureDropInboxScaffold(wsDir, rules); err != nil {
-		t.Fatal(err)
+func TestDropWatcherRestartsAfterCancellation(t *testing.T) {
+	w := NewWorkspaceDropWatcher(DropWatcherOptions{PollInterval: time.Hour})
+	t.Cleanup(w.Stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w.Start(ctx)
+	w.mu.Lock()
+	done := w.done
+	w.mu.Unlock()
+	if done == nil {
+		t.Fatal("watcher did not start")
 	}
-	name := "pending.txt"
-	if err := os.WriteFile(filepath.Join(wsDir, DropInboxDirName, name), []byte("must remain"), 0o600); err != nil {
-		t.Fatal(err)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not exit after parent context cancellation")
 	}
-
-	now := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
-	watcher := NewWorkspaceDropWatcher(DropWatcherOptions{Now: func() time.Time { return now }})
-	if err := watcher.Register(DropTarget{AgentID: "agent_no_dispatch", WorkspaceDir: wsDir}); err != nil {
-		t.Fatal(err)
+	if w.IsRunning() {
+		t.Fatal("watcher remained running after cancellation")
 	}
-	watcher.ScanOnce(context.Background())
-	now = now.Add(time.Second)
-	watcher.ScanOnce(context.Background())
-	now = now.Add(3 * time.Second)
-	watcher.ScanOnce(context.Background())
-	if _, err := os.Stat(filepath.Join(wsDir, DropInboxDirName, name)); err != nil {
-		t.Fatalf("file was removed without a dispatcher: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(wsDir, DropInboxDirName, DropProcessedDirName, name)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("file was archived without a dispatcher, err=%v", err)
-	}
-	processed, _, _ := watcher.Stats("agent_no_dispatch")
-	if processed != 0 {
-		t.Fatalf("file was counted processed without a dispatcher: %d", processed)
+	w.Start(t.Context())
+	if !w.IsRunning() {
+		t.Fatal("watcher could not restart")
 	}
 }
 
 func TestDropWorkspaceRootRejectsSymlink(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "target")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(root, "link")
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EnsureDropInboxScaffold(link, DefaultDropRules()); !errors.Is(err, ErrUnsafeWorkspacePath) {
-		t.Fatalf("EnsureDropInboxScaffold followed symlink root: %v", err)
+		t.Fatalf("scaffold error = %v", err)
 	}
 	if _, _, err := ReadDropRulesFromWorkspace(link); !errors.Is(err, ErrUnsafeWorkspacePath) {
-		t.Fatalf("ReadDropRulesFromWorkspace followed symlink root: %v", err)
+		t.Fatalf("rules error = %v", err)
 	}
-	watcher := NewWorkspaceDropWatcher(DropWatcherOptions{})
-	if err := watcher.Register(DropTarget{AgentID: "agent_symlink_root", WorkspaceDir: link}); !errors.Is(err, ErrUnsafeWorkspacePath) {
-		t.Fatalf("Register accepted symlink root: %v", err)
+	w := NewWorkspaceDropWatcher(DropWatcherOptions{})
+	if err := w.Register(DropTarget{AgentID: "agent", WorkspaceDir: link}); !errors.Is(err, ErrUnsafeWorkspacePath) {
+		t.Fatalf("registration error = %v", err)
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected scaffold contents: %v, %v", entries, err)
 	}
 }
 
-func TestWorkspaceDropWatcherRejectsOverfullInboxWithoutPartialDispatch(t *testing.T) {
-	wsDir := t.TempDir()
-	rules := DefaultDropRules()
-	rules.Enabled = true
-	if _, err := EnsureDropInboxScaffold(wsDir, rules); err != nil {
-		t.Fatal(err)
-	}
-	inboxDir := filepath.Join(wsDir, DropInboxDirName)
-	for i := range maxInboxDirScanEntries + 1 {
-		name := filepath.Join(inboxDir, fmt.Sprintf("drop-%04d.txt", i))
-		if err := os.WriteFile(name, []byte("payload"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	now := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
-	var batches int
-	watcher := NewWorkspaceDropWatcher(DropWatcherOptions{
-		Now: func() time.Time { return now },
-		OnBatch: func(context.Context, DropBatchEvent) error {
-			batches++
-			return nil
+func TestDropInboxConfigRegistersPreviewOnPutOnly(t *testing.T) {
+	s := NewService(Dependencies{
+		StateDirectory: t.TempDir(),
+		HomeDirectory:  t.TempDir(),
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{AgentID: "agent"}}, nil
 		},
 	})
-	if err := watcher.Register(DropTarget{AgentID: "agent_overfull", WorkspaceDir: wsDir}); err != nil {
-		t.Fatal(err)
+	status, err := s.AssistantDropInboxStatus(t.Context(), "agent")
+	if err != nil || status.WorkspacePath != "" || status.RulesExists {
+		t.Fatalf("unregistered preview: %+v, %v", status, err)
 	}
-	watcher.ScanOnce(context.Background())
-	now = now.Add(time.Second)
-	watcher.ScanOnce(context.Background())
-	now = now.Add(3 * time.Second)
-	watcher.ScanOnce(context.Background())
-	if batches != 0 {
-		t.Fatalf("overfull Inbox partially dispatched %d batches", batches)
+	status, err = s.ConfigureAssistantDropInbox(t.Context(), DropInboxConfigUpdateRequest{AgentID: "agent", ScaffoldOnly: true})
+	if err != nil || status.Enabled || !status.RulesExists {
+		t.Fatalf("scaffold: %+v, %v", status, err)
 	}
-	entries, err := os.ReadDir(inboxDir)
+	summary, err := s.AssistantWorkspacesSummary(t.Context())
+	if err != nil || len(summary.Assistants) != 1 || !summary.Assistants[0].Registered || summary.Assistants[0].EffectivePath != status.WorkspacePath {
+		t.Fatalf("expected persistent registration: %+v, %v", summary, err)
+	}
+}
+
+func TestDropRulesTogglePreservesOversizedRendering(t *testing.T) {
+	ws := t.TempDir()
+	path, err := EnsureDropInboxScaffold(ws, DefaultDropRules())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != maxInboxDirScanEntries+3 { // max+1 files plus _processed and _RULES.md
-		t.Fatalf("overfull Inbox was mutated, entries=%d", len(entries))
+	original := bytes.Repeat([]byte("a"), maxDropRulesFileBytes)
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := WriteDropRulesEnabled(ws, true); err == nil {
+		t.Fatal("accepted an update that would leave the rules unreadable")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("original rules changed on error: %v", err)
+	}
+}
+
+// Each pair of scans observes a new file and advances beyond its debounce.
+func newDropTestWatcher(t *testing.T, move bool, dispatch DropBatchDispatcher) (*WorkspaceDropWatcher, DropTarget, func()) {
+	t.Helper()
+	target := DropTarget{AgentID: "agent", WorkspaceDir: t.TempDir()}
+	rules := DefaultDropRules()
+	rules.Enabled = true
+	rules.MoveToProcessed = move
+	if _, err := EnsureDropInboxScaffold(target.WorkspaceDir, rules); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	w := NewWorkspaceDropWatcher(DropWatcherOptions{
+		Now:            func() time.Time { return now },
+		DedupeCapacity: 1,
+		OnBatch:        dispatch,
+	})
+	if err := w.Register(target); err != nil {
+		t.Fatal(err)
+	}
+	return w, target, func() {
+		w.ScanOnce(t.Context())
+		now = now.Add(4 * time.Second)
+	}
+}
+
+func writeDropTestFile(t *testing.T, target DropTarget, name, body string) string {
+	t.Helper()
+	path := filepath.Join(target.WorkspaceDir, DropInboxDirName, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWorkspaceDropWatcherWithoutDispatcherLeavesFilesUntouched(t *testing.T) {
+	w, target, scan := newDropTestWatcher(t, true, nil)
+	path := writeDropTestFile(t, target, "pending.txt", "must remain")
+	scan()
+	scan()
+	if got, err := os.ReadFile(path); err != nil || string(got) != "must remain" {
+		t.Fatalf("file changed without a dispatcher: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), DropProcessedDirName, "pending.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected archive: %v", err)
+	}
+	if n, _, last := w.Stats(target.AgentID); n != 0 || !last.IsZero() {
+		t.Fatalf("recorded nonexistent dispatch: %d, %v", n, last)
+	}
+}
+
+func TestWorkspaceDropWatcherDrainsLargeInboxInBoundedBatches(t *testing.T) {
+	batches := 0
+	w, target, scan := newDropTestWatcher(t, true, func(_ context.Context, batch DropBatchEvent) error {
+		if len(batch.Files) != DefaultDropMaxBatchFiles {
+			t.Fatalf("batch size = %d", len(batch.Files))
+		}
+		batches++
+		return nil
+	})
+	for i := range maxInboxDirScanEntries + 1 {
+		name := fmt.Sprintf("drop-%04d.txt", i)
+		writeDropTestFile(t, target, name, name)
+	}
+	scan()
+	if n := len(w.targets[target.AgentID].pending); n == 0 || n > maxInboxDirScanEntries {
+		t.Fatalf("expected a bounded first scan, got %d files", n)
+	}
+	scan()
+	entries, err := os.ReadDir(filepath.Join(target.WorkspaceDir, DropInboxDirName))
+	if err != nil || batches != 1 || len(entries) != maxInboxDirScanEntries+3-DefaultDropMaxBatchFiles {
+		t.Fatalf("batches = %d, entries = %d, err = %v", batches, len(entries), err)
+	}
+}
+
+func TestWorkspaceDropWatcherKeepsReplacementDuringDispatch(t *testing.T) {
+	var batches []DropBatchEvent
+	w, target, scan := newDropTestWatcher(t, true, func(_ context.Context, batch DropBatchEvent) error {
+		batches = append(batches, batch)
+		if len(batches) == 1 {
+			path := filepath.Join(batch.InboxDir, "a.txt")
+			original, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := filepath.Join(batch.WorkspaceDir, "next.txt")
+			if err := os.WriteFile(next, []byte("later"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(next, original.ModTime(), original.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(next, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	file := writeDropTestFile(t, target, "a.txt", "first")
+	scan()
+	scan()
+	if data, err := os.ReadFile(file); err != nil || string(data) != "later" {
+		t.Fatalf("new drop consumed before dispatch: %q, %v", data, err)
+	}
+	scan()
+	scan()
+	if n, _, _ := w.Stats(target.AgentID); n != 2 || len(batches) != 2 || batches[0].Files[0].SHA256 == batches[1].Files[0].SHA256 {
+		t.Fatalf("expected two distinct dispatches: %+v", batches)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(file), DropProcessedDirName, "a.txt"))
+	if err != nil || string(data) != "later" {
+		t.Fatalf("wrong archived content: %q, %v", data, err)
+	}
+}
+
+func TestWorkspaceDropWatcherRegistrationOwnsDispatch(t *testing.T) {
+	var watcher *WorkspaceDropWatcher
+	var batches []DropBatchEvent
+	w, target, scan := newDropTestWatcher(t, true, func(ctx context.Context, batch DropBatchEvent) error {
+		batches = append(batches, batch)
+		if len(batches) == 1 {
+			watcher.ScanOnce(ctx)
+			watcher.Unregister(batch.AgentID)
+			if err := watcher.Register(DropTarget{AgentID: batch.AgentID, WorkspaceDir: batch.WorkspaceDir}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	watcher = w
+	path := writeDropTestFile(t, target, "a.txt", "first")
+	scan()
+	scan()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("stale callback moved the file: %v", err)
+	}
+	if n, _, last := w.Stats(target.AgentID); n != 0 || !last.IsZero() {
+		t.Fatalf("stale callback updated new registration: %d, %v", n, last)
+	}
+	scan()
+	scan()
+	if len(batches) != 2 {
+		t.Fatalf("got %d batches after re-registration", len(batches))
+	}
+	target.WorkspaceDir = t.TempDir()
+	if _, _, err := WriteDropRulesEnabled(target.WorkspaceDir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Register(target); err != nil {
+		t.Fatal(err)
+	}
+	if n, rejected, last := w.Stats(target.AgentID); n != 0 || rejected != 0 || !last.IsZero() {
+		t.Fatalf("target retained stats: %d, %d, %v", n, rejected, last)
+	}
+	writeDropTestFile(t, target, "b.txt", "first")
+	scan()
+	scan()
+	if len(batches) != 3 || batches[2].WorkspaceDir != target.WorkspaceDir {
+		t.Fatalf("old workspace suppressed new dispatch: %+v", batches)
+	}
+}
+
+func TestWorkspaceDropWatcherRetriesArchiveOnly(t *testing.T) {
+	var calls int
+	_, target, scan := newDropTestWatcher(t, true, func(_ context.Context, batch DropBatchEvent) error {
+		calls++
+		if calls == 1 {
+			archive := filepath.Join(batch.InboxDir, DropProcessedDirName)
+			if err := os.Rename(archive, filepath.Join(batch.WorkspaceDir, "saved")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(archive, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	file := writeDropTestFile(t, target, "a.txt", "first")
+	archive := filepath.Join(filepath.Dir(file), DropProcessedDirName)
+	scan()
+	scan()
+	if err := os.Rename(archive, filepath.Join(target.WorkspaceDir, "blocked")); err != nil {
+		t.Fatal(err)
+	}
+	scan()
+	scan()
+	data, err := os.ReadFile(filepath.Join(archive, "a.txt"))
+	if err != nil || string(data) != "first" || calls != 1 {
+		t.Fatalf("archive = %q, callbacks = %d, err = %v", data, calls, err)
+	}
+}
+
+func TestWorkspaceDropWatcherDedupeAcrossEviction(t *testing.T) {
+	var batches []DropBatchEvent
+	w, target, scan := newDropTestWatcher(t, false, func(_ context.Context, batch DropBatchEvent) error {
+		batches = append(batches, batch)
+		return nil
+	})
+	writeDropTestFile(t, target, "a.txt", "first")
+	writeDropTestFile(t, target, "b.txt", "first")
+	writeDropTestFile(t, target, "c.txt", "second")
+	for range 5 {
+		scan()
+	}
+	if len(batches) != 1 || len(batches[0].Files) != 2 || w.hashCount.Load() != 3 {
+		t.Fatalf("duplicate dispatch or rehash: %+v, hashes = %d", batches, w.hashCount.Load())
 	}
 }
 
@@ -725,7 +837,11 @@ func TestDropInboxSecurityAuditHardening(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(inboxDir, "dup.txt"), []byte(fmt.Sprintf("v%d", i)), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := moveProcessedDropFiles(inboxRoot, []string{"dup.txt"}, fixedNow); err != nil {
+			file, err := inboxRoot.Lstat("dup.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := moveProcessedDropFiles(inboxRoot, []os.FileInfo{file}, fixedNow); err != nil {
 				t.Fatalf("move #%d failed: %v", i, err)
 			}
 		}

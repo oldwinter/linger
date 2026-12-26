@@ -165,19 +165,13 @@ func ParseDropRules(raw []byte) (DropRules, error) {
 // workspaceDir using os.Root confinement so symlinks cannot escape.
 func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rulesPath string, err error) {
 	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
-	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
-		return "", ErrUnsafeWorkspacePath
-	}
-	if err := validateDropWorkspaceDir(cleanDir, true); err != nil {
+	if err := validateDropWorkspaceDir(cleanDir); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
 		return "", fmt.Errorf("create assistant workspace dir: %w", err)
 	}
-	if err := validateDropWorkspaceDir(cleanDir, false); err != nil {
-		return "", err
-	}
-	wsRoot, err := os.OpenRoot(cleanDir)
+	wsRoot, err := openStateRoot(cleanDir)
 	if err != nil {
 		return "", fmt.Errorf("open workspace os.Root: %w", err)
 	}
@@ -188,7 +182,7 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 			return "", err
 		}
 	}
-	inboxRoot, err := wsRoot.OpenRoot(DropInboxDirName)
+	inboxRoot, err := openDropInboxRoot(wsRoot)
 	if err != nil {
 		return "", fmt.Errorf("open Inbox os.Root: %w", err)
 	}
@@ -202,12 +196,15 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 		if !errors.Is(statErr, fs.ErrNotExist) {
 			return "", fmt.Errorf("stat %s: %w", DropRulesFileName, statErr)
 		}
+		content := RenderDropRulesMarkdown(initialRules)
+		if len(content) > maxDropRulesFileBytes {
+			return "", errors.New("_RULES.md exceeds maximum allowed size")
+		}
 		f, createErr := inboxRoot.OpenFile(DropRulesFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if createErr != nil && !errors.Is(createErr, fs.ErrExist) {
 			return "", fmt.Errorf("create %s: %w", DropRulesFileName, createErr)
 		}
 		if f != nil {
-			content := RenderDropRulesMarkdown(initialRules)
 			_, writeErr := f.Write(content)
 			closeErr := f.Close()
 			if writeErr != nil {
@@ -227,42 +224,44 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 // ReadDropRulesFromWorkspace reads and parses Inbox/_RULES.md via os.Root.
 // Symlinks or non-regular files fail closed with ErrUnsafeWorkspacePath.
 func ReadDropRulesFromWorkspace(workspaceDir string) (DropRules, bool, error) {
-	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
-	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
-		return DefaultDropRules(), false, ErrUnsafeWorkspacePath
-	}
-	if err := validateDropWorkspaceDir(cleanDir, true); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return DefaultDropRules(), false, nil
-		}
-		return DefaultDropRules(), false, err
-	}
-	wsRoot, err := os.OpenRoot(cleanDir)
+	inboxRoot, err := openDropInbox(workspaceDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return DefaultDropRules(), false, nil
 		}
-		return DefaultDropRules(), false, err
-	}
-	defer wsRoot.Close()
-
-	inboxInfo, err := wsRoot.Lstat(DropInboxDirName)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return DefaultDropRules(), false, nil
-		}
-		return DefaultDropRules(), false, err
-	}
-	if inboxInfo.Mode()&fs.ModeSymlink != 0 || !inboxInfo.IsDir() {
-		return DefaultDropRules(), false, fmt.Errorf("%w: Inbox must be a real directory", ErrUnsafeWorkspacePath)
-	}
-
-	inboxRoot, err := wsRoot.OpenRoot(DropInboxDirName)
-	if err != nil {
 		return DefaultDropRules(), false, err
 	}
 	defer inboxRoot.Close()
+	return readDropRules(inboxRoot)
+}
 
+func openDropInbox(workspaceDir string) (*os.Root, error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
+	if err := validateDropWorkspaceDir(cleanDir); err != nil {
+		return nil, err
+	}
+	wsRoot, err := openStateRoot(cleanDir)
+	if err != nil {
+		return nil, err
+	}
+	defer wsRoot.Close()
+	return openDropInboxRoot(wsRoot)
+}
+
+func openDropInboxRoot(wsRoot *os.Root) (*os.Root, error) {
+	root, exists, link, err := openRealSubroot(wsRoot, DropInboxDirName)
+	switch {
+	case link, err == nil && exists && root == nil:
+		return nil, fmt.Errorf("%w: Inbox must be a real directory", ErrUnsafeWorkspacePath)
+	case err != nil:
+		return nil, err
+	case !exists:
+		return nil, fs.ErrNotExist
+	}
+	return root, nil
+}
+
+func readDropRules(inboxRoot *os.Root) (DropRules, bool, error) {
 	info, err := inboxRoot.Lstat(DropRulesFileName)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -282,6 +281,13 @@ func ReadDropRulesFromWorkspace(workspaceDir string) (DropRules, bool, error) {
 		return DefaultDropRules(), true, err
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return DefaultDropRules(), true, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return DefaultDropRules(), true, ErrUnsafeWorkspacePath
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxDropRulesFileBytes+1))
 	if err != nil {
 		return DefaultDropRules(), true, err
@@ -297,26 +303,27 @@ func WriteDropRulesEnabled(workspaceDir string, enabled bool) (DropRules, string
 	if err != nil {
 		return DefaultDropRules(), "", err
 	}
-	current, _, err := ReadDropRulesFromWorkspace(workspaceDir)
+	inboxRoot, err := openDropInbox(workspaceDir)
+	if err != nil {
+		return DefaultDropRules(), "", err
+	}
+	defer inboxRoot.Close()
+	current, _, err := readDropRules(inboxRoot)
 	if err != nil {
 		return DefaultDropRules(), "", err
 	}
 	current.Enabled = enabled
 	rendered := RenderDropRulesMarkdown(current)
 
-	wsRoot, err := os.OpenRoot(filepath.Clean(workspaceDir))
-	if err != nil {
-		return DefaultDropRules(), "", err
+	if len(rendered) > maxDropRulesFileBytes {
+		return DefaultDropRules(), "", errors.New("_RULES.md exceeds maximum allowed size")
 	}
-	defer wsRoot.Close()
-	inboxRoot, err := wsRoot.OpenRoot(DropInboxDirName)
-	if err != nil {
-		return DefaultDropRules(), "", err
-	}
-	defer inboxRoot.Close()
 
 	info, err := inboxRoot.Lstat(DropRulesFileName)
-	if err == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+	if err != nil {
+		return DefaultDropRules(), "", err
+	}
+	if !info.Mode().IsRegular() {
 		return DefaultDropRules(), "", fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
 	}
 	var rnd [8]byte
@@ -354,27 +361,20 @@ func ensureRootSubdir(root *os.Root, name string) error {
 		if mkErr := root.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
 			return fmt.Errorf("mkdir %s: %w", name, mkErr)
 		}
-		return nil
+		info, err = root.Lstat(name)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", name, err)
+		}
 	}
-	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+	if isSymlinkOrReparse(info) || !info.IsDir() {
 		return fmt.Errorf("%w: %s must be a real directory", ErrUnsafeWorkspacePath, name)
 	}
 	return nil
 }
 
-func validateDropWorkspaceDir(cleanDir string, allowMissing bool) error {
-	if err := verifyNoSymlinkAncestors(cleanDir, runtime.GOOS); err != nil {
-		return err
+func validateDropWorkspaceDir(cleanDir string) error {
+	if !filepath.IsAbs(cleanDir) {
+		return ErrUnsafeWorkspacePath
 	}
-	info, err := os.Lstat(cleanDir)
-	if err != nil {
-		if allowMissing && errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("%w: workspace root must be a real directory", ErrUnsafeWorkspacePath)
-	}
-	return nil
+	return verifyNoSymlinkAncestors(cleanDir, runtime.GOOS)
 }
