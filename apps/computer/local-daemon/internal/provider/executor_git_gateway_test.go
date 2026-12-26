@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -16,6 +18,7 @@ import (
 func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t *testing.T) {
 	env := map[string]string{
 		"GIT_CONFIG_COUNT":        "1",
+		"GIT_CONFIG":              "/tmp/evil",
 		"GIT_CONFIG_KEY_0":        "user.name",
 		"GIT_CONFIG_VALUE_0":      "Dev",
 		"GITHUB_TOKEN":            "ghp_HOST_SECRET_MUST_BE_STRIPPED",
@@ -58,7 +61,7 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 	if env["GIT_TERMINAL_PROMPT"] != "0" {
 		t.Fatalf("GIT_TERMINAL_PROMPT = %q, want 0", env["GIT_TERMINAL_PROMPT"])
 	}
-	for _, stripped := range []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND"} {
+	for _, stripped := range []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_CONFIG", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND"} {
 		if _, exists := env[stripped]; exists {
 			t.Fatalf("sensitive git env key %q was not stripped", stripped)
 		}
@@ -69,7 +72,7 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 	if _, ok := env["GH_TOKEN"]; ok {
 		t.Fatalf("GH_TOKEN must not be injected without a secure gh loopback wrapper")
 	}
-	if env["GIT_CONFIG_GLOBAL"] != "" || env["GIT_CONFIG_NOSYSTEM"] != "1" {
+	if env["GIT_CONFIG_GLOBAL"] == "" || env["GIT_CONFIG_NOSYSTEM"] != "1" {
 		t.Fatalf("git config isolation missing: %+v", env)
 	}
 	for _, key := range []string{"NO_PROXY", "no_proxy"} {
@@ -197,10 +200,105 @@ func TestGitGatewayEnvironmentCannotAuthenticateGhWithCapabilityToken(t *testing
 		// Exercise the installed gh binary with the exact sanitized environment.
 		// --version is local-only and proves no credential is required or
 		// implicitly supplied by this gateway setup.
+		home := t.TempDir()
 		cmd := exec.Command(gh, "--version")
-		cmd.Env = []string{"PATH=" + env["PATH"], "GITHUB_API_URL=" + env["GITHUB_API_URL"], "NO_PROXY=" + env["NO_PROXY"], "no_proxy=" + env["no_proxy"]}
+		cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + home, "GH_CONFIG_DIR=" + t.TempDir(), "GITHUB_API_URL=" + env["GITHUB_API_URL"], "NO_PROXY=" + env["NO_PROXY"], "no_proxy=" + env["no_proxy"]}
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("sanitized gh --version failed: %v (%s)", err, output)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		status := exec.CommandContext(ctx, gh, "auth", "status", "--hostname", "api.github.com")
+		status.Env = cmd.Env
+		output, err := status.CombinedOutput()
+		if err == nil {
+			t.Fatalf("gh auth status unexpectedly succeeded without a token: %s", output)
+		}
+		if strings.Contains(string(output), "lx_gitcap_") {
+			t.Fatalf("gh auth status output leaked capability token: %s", output)
+		}
+	}
+}
+
+func TestGitGatewayGlobalConfigSupportsGitAndCommitWithoutHostConfig(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is unavailable")
+	}
+	home := t.TempDir()
+	global, err := os.CreateTemp(t.TempDir(), "global-gitconfig-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalPath := global.Name()
+	_ = global.Close()
+	auth, err := os.CreateTemp(t.TempDir(), "gateway-auth-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authPath := auth.Name()
+	_ = auth.Close()
+	if err := os.WriteFile(authPath, []byte("Authorization: Bearer lx_gitcap_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": home, "PATH": os.Getenv("PATH")}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{
+		GitBaseURL:       "http://127.0.0.1:43210/git",
+		APIBaseURL:       "http://127.0.0.1:43210/api",
+		CapabilityToken:  "lx_gitcap_test",
+		GlobalConfigPath: globalPath,
+		AuthHeaderPath:   authPath,
+	})
+	commandEnv := make([]string, 0, len(env))
+	for key, value := range env {
+		commandEnv = append(commandEnv, key+"="+value)
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(git, args...)
+		cmd.Dir = dir
+		cmd.Env = commandEnv
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, output)
+		}
+	}
+	runGit("", "config", "--global", "--list")
+	runGit("", "config", "--global", "user.name", "Linger Bot")
+	runGit("", "config", "--global", "user.email", "bot@example.com")
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", "file.txt")
+	runGit(repo, "commit", "-m", "initial")
+	contents, err := os.ReadFile(globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(contents), "Linger Bot") || strings.Contains(string(contents), "extraHeader") {
+		t.Fatalf("unsafe or missing global config contents: %q", contents)
+	}
+}
+
+func TestMalformedGitGatewayBindingLeavesNeutralGitConfig(t *testing.T) {
+	env := map[string]string{
+		"GITHUB_TOKEN":        "host-secret",
+		"GH_TOKEN":            "host-secret",
+		"GIT_CONFIG":          "/tmp/evil",
+		"GIT_CONFIG_GLOBAL":   "/tmp/host-config",
+		"GIT_CONFIG_NOSYSTEM": "0",
+	}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{APIBaseURL: "http://127.0.0.1:1/api"})
+	if env["GIT_CONFIG_GLOBAL"] != os.DevNull || env["GIT_CONFIG_NOSYSTEM"] != "1" || env["GIT_CONFIG_COUNT"] != "0" {
+		t.Fatalf("malformed binding left non-neutral git config: %+v", env)
+	}
+	for _, key := range []string{"GITHUB_TOKEN", "GH_TOKEN", "GIT_CONFIG"} {
+		if _, ok := env[key]; ok {
+			t.Fatalf("malformed binding retained %s", key)
 		}
 	}
 }

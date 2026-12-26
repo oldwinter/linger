@@ -436,6 +436,11 @@ func decodeSafePathSegments(raw string) ([]string, error) {
 		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "\x00\r\n\\") {
 			return nil, fmt.Errorf("unsafe path segment")
 		}
+		for _, sub := range strings.Split(decoded, "/") {
+			if sub == "" || sub == "." || sub == ".." {
+				return nil, fmt.Errorf("unsafe decoded path segment")
+			}
+		}
 		parts = append(parts, decoded)
 	}
 	return parts, nil

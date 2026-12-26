@@ -45,7 +45,7 @@ func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
 	}
 }
 
-func TestResidentShapeEnvDropsRotatingGitGatewayCredentials(t *testing.T) {
+func TestResidentShapeEnvRetainsRotatingGitGatewayCredentials(t *testing.T) {
 	input := []string{
 		"PATH=/usr/bin",
 		"GITHUB_API_URL=http://127.0.0.1:1234/api",
@@ -56,12 +56,29 @@ func TestResidentShapeEnvDropsRotatingGitGatewayCredentials(t *testing.T) {
 	}
 	for _, fn := range []func([]string) []string{claudeShapeEnv, antigravityShapeEnv, piShapeEnv} {
 		got := fn(input)
-		if len(got) != 1 || got[0] != "PATH=/usr/bin" {
-			t.Fatalf("resident shape retained rotating gateway env: %v", got)
+		if len(got) != len(input) {
+			t.Fatalf("resident shape dropped rotating gateway env: %v", got)
 		}
 	}
-	if isResidentDynamicGatewayEnv("user.name") {
-		t.Fatal("ordinary git config key treated as rotating gateway env")
+}
+
+func TestResidentGatewayShapeChangesAcrossCapabilityLeaseRotation(t *testing.T) {
+	base := map[string]string{"PATH": "/usr/bin", "GITHUB_API_URL": "http://127.0.0.1:1234/api"}
+	withToken := func(token string) map[string]string {
+		env := map[string]string{}
+		for key, value := range base {
+			env[key] = value
+		}
+		env["GIT_CONFIG_COUNT"] = "1"
+		env["GIT_CONFIG_KEY_0"] = "http.http://127.0.0.1:1234/git/.extraHeader"
+		env["GIT_CONFIG_VALUE_0"] = "Authorization: Bearer " + token
+		return env
+	}
+	if codexEnvDigest(withToken("lx_gitcap_tok1")) == codexEnvDigest(withToken("lx_gitcap_tok2")) {
+		t.Fatal("resident digest ignored capability rotation")
+	}
+	if codexEnvDigest(base) == codexEnvDigest(withToken("lx_gitcap_tok2")) {
+		t.Fatal("gateway-enabled turn could adopt a resident without gateway config")
 	}
 }
 

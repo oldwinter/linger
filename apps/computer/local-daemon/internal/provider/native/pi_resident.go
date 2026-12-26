@@ -137,23 +137,9 @@ func piShapeEnv(env []string) []string {
 		if process.IsLineageEnvKey(name) {
 			continue
 		}
-		if isResidentDynamicGatewayEnv(name) {
-			continue
-		}
 		out = append(out, entry)
 	}
 	return out
-}
-
-// Gateway capability credentials rotate per operation and must never become a
-// resident shape input. A parked process receives only the stable runtime
-// shape, while per-operation credentials are owned by the active lease.
-func isResidentDynamicGatewayEnv(name string) bool {
-	upper := strings.ToUpper(name)
-	return upper == "GH_TOKEN" || upper == "GITHUB_TOKEN" || upper == "GITHUB_API_URL" ||
-		upper == "GIT_CONFIG_COUNT" || upper == "GIT_CONFIG_PARAMETERS" ||
-		upper == "GIT_CONFIG_GLOBAL" || upper == "GIT_CONFIG_SYSTEM" || upper == "GIT_CONFIG_NOSYSTEM" ||
-		strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_")
 }
 
 // piFileFingerprint hashes one file; a missing file hashes as empty.

@@ -439,7 +439,8 @@
         "GITHUB_API_URL",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_NOSYSTEM"
+        "GIT_CONFIG_NOSYSTEM",
+        "LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"
       ]
     }
   }

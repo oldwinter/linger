@@ -130,12 +130,14 @@ func (s *GitGatewayService) BindOperation(operationID, agentID string, readOnlyS
 		return nil, err
 	}
 	return &provider.GitGatewayBinding{
-		GitBaseURL:      lease.GitBaseURL,
-		APIBaseURL:      lease.APIBaseURL,
-		CapabilityToken: lease.CapabilityToken,
-		ReadOnlySweep:   lease.ReadOnlySweep,
-		AllowedRepos:    lease.AllowedRepos,
-		Release:         lease.Release,
+		GitBaseURL:       lease.GitBaseURL,
+		APIBaseURL:       lease.APIBaseURL,
+		CapabilityToken:  lease.CapabilityToken,
+		ReadOnlySweep:    lease.ReadOnlySweep,
+		AllowedRepos:     lease.AllowedRepos,
+		GlobalConfigPath: lease.GlobalConfigPath,
+		AuthHeaderPath:   lease.AuthHeaderPath,
+		Release:          lease.Release,
 	}, nil
 }
 

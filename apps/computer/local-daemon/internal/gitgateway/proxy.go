@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -60,12 +61,14 @@ type OperationLeaseSpec struct {
 // Lease is an active per-Operation loopback capability grant. Call Release
 // immediately when the Operation ends or cancels.
 type Lease struct {
-	CapabilityToken string
-	GitBaseURL      string // e.g. http://127.0.0.1:<port>/git
-	APIBaseURL      string // e.g. http://127.0.0.1:<port>/api
-	ReadOnlySweep   bool
-	AllowedRepos    []string
-	Release         func()
+	CapabilityToken  string
+	GitBaseURL       string // e.g. http://127.0.0.1:<port>/git
+	APIBaseURL       string // e.g. http://127.0.0.1:<port>/api
+	ReadOnlySweep    bool
+	AllowedRepos     []string
+	GlobalConfigPath string
+	AuthHeaderPath   string
+	Release          func()
 }
 
 type activeLease struct {
@@ -74,6 +77,8 @@ type activeLease struct {
 	agentID       string
 	readOnlySweep bool
 	createdAt     time.Time
+	globalConfig  string
+	authHeader    string
 }
 
 // Proxy serves Git Smart HTTP (/git/...) and GitHub REST API (/api/...) over a
@@ -91,6 +96,7 @@ type Proxy struct {
 	allowHTTPTest    bool
 	maxReceivePackSz int64
 	leases           map[string]activeLease
+	transportCloser  interface{ CloseIdleConnections() }
 	closed           bool
 
 	listener net.Listener
@@ -144,7 +150,9 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 			ResponseHeaderTimeout: 30 * time.Second,
 		}
 	}
+	var transportCloser interface{ CloseIdleConnections() }
 	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		transportCloser = closer
 		airgap.RegisterTransport(closer)
 	}
 
@@ -167,6 +175,7 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 		allowHTTPTest:    allowHTTPTest,
 		maxReceivePackSz: maxPack,
 		leases:           make(map[string]activeLease),
+		transportCloser:  transportCloser,
 	}
 	p.client = &http.Client{
 		Transport: transport,
@@ -242,16 +251,31 @@ func (p *Proxy) MintLease(spec OperationLeaseSpec) (Lease, error) {
 		return Lease{}, fmt.Errorf("mint git gateway capability token: %w", err)
 	}
 	token := capabilityTokenPrefix + hex.EncodeToString(raw)
+	globalConfig, err := createLeaseFile("linger-git-config-", nil)
+	if err != nil {
+		return Lease{}, fmt.Errorf("create git gateway config: %w", err)
+	}
+	authHeader, err := createLeaseFile("linger-git-auth-", []byte("Authorization: Bearer "+token+"\n"))
+	if err != nil {
+		_ = os.Remove(globalConfig)
+		return Lease{}, fmt.Errorf("create git gateway auth header: %w", err)
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
+		_ = os.Remove(globalConfig)
+		_ = os.Remove(authHeader)
 		return Lease{}, ErrProxyClosed
 	}
 	if !p.policy.Enabled {
+		_ = os.Remove(globalConfig)
+		_ = os.Remove(authHeader)
 		return Lease{}, ErrPolicyDisabled
 	}
 	if len(p.leases) >= maxActiveLeases {
+		_ = os.Remove(globalConfig)
+		_ = os.Remove(authHeader)
 		return Lease{}, ErrLeaseLimitReached
 	}
 	p.leases[token] = activeLease{
@@ -260,21 +284,28 @@ func (p *Proxy) MintLease(spec OperationLeaseSpec) (Lease, error) {
 		agentID:       strings.TrimSpace(spec.AgentID),
 		readOnlySweep: spec.ReadOnlySweep,
 		createdAt:     time.Now().UTC(),
+		globalConfig:  globalConfig,
+		authHeader:    authHeader,
 	}
 	allowedCopy := append([]string(nil), p.policy.AllowedRepos...)
 
 	var once sync.Once
 	return Lease{
-		CapabilityToken: token,
-		GitBaseURL:      p.baseURL + "/git",
-		APIBaseURL:      p.baseURL + "/api",
-		ReadOnlySweep:   spec.ReadOnlySweep,
-		AllowedRepos:    allowedCopy,
+		CapabilityToken:  token,
+		GitBaseURL:       p.baseURL + "/git",
+		APIBaseURL:       p.baseURL + "/api",
+		ReadOnlySweep:    spec.ReadOnlySweep,
+		AllowedRepos:     allowedCopy,
+		GlobalConfigPath: globalConfig,
+		AuthHeaderPath:   authHeader,
 		Release: func() {
 			once.Do(func() {
 				p.mu.Lock()
+				lease := p.leases[token]
 				delete(p.leases, token)
 				p.mu.Unlock()
+				_ = os.Remove(lease.globalConfig)
+				_ = os.Remove(lease.authHeader)
 			})
 		},
 	}, nil
@@ -301,12 +332,50 @@ func (p *Proxy) Close() error {
 		return nil
 	}
 	p.closed = true
+	leases := make([]activeLease, 0, len(p.leases))
+	for _, lease := range p.leases {
+		leases = append(leases, lease)
+	}
 	clear(p.leases)
 	srv := p.server
 	p.mu.Unlock()
+	for _, lease := range leases {
+		_ = os.Remove(lease.globalConfig)
+		_ = os.Remove(lease.authHeader)
+	}
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	if p.transportCloser != nil {
+		airgap.UnregisterTransport(p.transportCloser)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return srv.Shutdown(ctx)
+}
+
+func createLeaseFile(prefix string, contents []byte) (string, error) {
+	f, err := os.CreateTemp("", prefix)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if _, err := f.Write(contents); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	closeErr := f.Close()
+	if closeErr != nil {
+		_ = os.Remove(name)
+		return "", closeErr
+	}
+	return name, nil
 }
 
 func (p *Proxy) authenticateRequest(r *http.Request) (activeLease, Policy, bool) {
@@ -656,6 +725,10 @@ func (p *Proxy) forwardUpstream(
 		target.Path = decoded
 	} else {
 		target.RawPath = ""
+	}
+	if _, err := decodeSafePathSegments(target.Path); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "upstream_request_error", "unsafe upstream request path")
+		return
 	}
 	target.RawQuery = rawQuery
 	if airgap.Enabled() {

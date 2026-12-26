@@ -424,6 +424,16 @@ func RegisterTransport(tr closer) {
 	stateMu.Unlock()
 }
 
+// UnregisterTransport removes a transport from the idle-connection registry.
+func UnregisterTransport(tr closer) {
+	if tr == nil {
+		return
+	}
+	stateMu.Lock()
+	delete(transports, tr)
+	stateMu.Unlock()
+}
+
 func closeAllIdleConnections() {
 	stateMu.RLock()
 	items := make([]closer, 0, len(transports))

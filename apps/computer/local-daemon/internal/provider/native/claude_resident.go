@@ -87,9 +87,6 @@ func claudeShapeEnv(env []string) []string {
 		if strings.EqualFold(name, "TMPDIR") || strings.EqualFold(name, "TMP") || strings.EqualFold(name, "TEMP") || strings.EqualFold(name, "GOTMPDIR") || strings.EqualFold(name, "CLAUDE_CODE_TMPDIR") || strings.EqualFold(name, "TMPPREFIX") || process.IsLineageEnvKey(name) {
 			continue
 		}
-		if isResidentDynamicGatewayEnv(name) {
-			continue
-		}
 		out = append(out, entry)
 	}
 	return out

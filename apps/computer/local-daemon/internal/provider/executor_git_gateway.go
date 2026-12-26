@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -16,12 +17,14 @@ import (
 // Git & GitHub gateway lease minted on the host Daemon. Real host credentials
 // never enter child_env.
 type GitGatewayBinding struct {
-	GitBaseURL      string
-	APIBaseURL      string
-	CapabilityToken string
-	ReadOnlySweep   bool
-	AllowedRepos    []string
-	Release         func()
+	GitBaseURL       string
+	APIBaseURL       string
+	CapabilityToken  string
+	ReadOnlySweep    bool
+	AllowedRepos     []string
+	GlobalConfigPath string
+	AuthHeaderPath   string
+	Release          func()
 }
 
 // applyGitGatewayEnvironment injects git config and GitHub API loopback
@@ -36,13 +39,17 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 	// binding. This also covers malformed/expired bindings on early return.
 	deleteCaseInsensitiveKeys(env,
 		"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_API_URL", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+		"LINGER_GIT_GATEWAY_AUTH_HEADER_FILE",
+		"GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
 		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
 	deleteIndexedGitConfigEnvironment(env)
 	gitBase := strings.TrimRight(strings.TrimSpace(binding.GitBaseURL), "/")
 	apiBase := strings.TrimRight(strings.TrimSpace(binding.APIBaseURL), "/")
 	capToken := strings.TrimSpace(binding.CapabilityToken)
 	if gitBase == "" || capToken == "" {
+		env["GIT_CONFIG_GLOBAL"] = os.DevNull
+		env["GIT_CONFIG_NOSYSTEM"] = "1"
+		env["GIT_CONFIG_COUNT"] = "0"
 		return
 	}
 
@@ -66,9 +73,11 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		"SSH_AUTH_SOCK",
 		"GIT_CONFIG_COUNT",
 		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG",
 		"GIT_CONFIG_GLOBAL",
 		"GIT_CONFIG_SYSTEM",
 		"GIT_CONFIG_NOSYSTEM",
+		"LINGER_GIT_GATEWAY_AUTH_HEADER_FILE",
 	)
 	deleteIndexedGitConfigEnvironment(env)
 	env["GIT_TERMINAL_PROMPT"] = "0"
@@ -91,11 +100,18 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)] = item.value
 	}
 	env["GIT_CONFIG_COUNT"] = strconv.Itoa(len(preservedConfig) + len(entries))
-	env["GIT_CONFIG_GLOBAL"] = ""
+	globalConfig := strings.TrimSpace(binding.GlobalConfigPath)
+	if globalConfig == "" {
+		globalConfig = os.DevNull
+	}
+	env["GIT_CONFIG_GLOBAL"] = globalConfig
 	env["GIT_CONFIG_NOSYSTEM"] = "1"
 
 	if apiBase != "" {
 		env["GITHUB_API_URL"] = apiBase
+	}
+	if authHeader := strings.TrimSpace(binding.AuthHeaderPath); authHeader != "" {
+		env["LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"] = authHeader
 	}
 	appendLoopbackNoProxy(env, "NO_PROXY")
 	appendLoopbackNoProxy(env, "no_proxy")

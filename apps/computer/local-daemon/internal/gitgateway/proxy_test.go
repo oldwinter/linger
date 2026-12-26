@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -512,6 +513,147 @@ func TestProxyRejectsExistingLeaseWhenAirgapEnabled(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("airgap request reached upstream, hits = %d", hits.Load())
+	}
+}
+
+func TestProxyRejectsEncodedDotDotTraversalEndToEnd(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource("fixture-token"),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL,
+		GitUpstreamBaseURL: upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "traversal-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	for _, suffix := range []string{
+		"/repos/oldwinter/linger/contents/..%2F..%2Fsecrets",
+		"/repos/oldwinter/linger/contents/..%2f..%2f..%2fother-repo%2fpulls",
+		"/repos/oldwinter/linger/branches/..%2F..%2Fpulls",
+		"/repos/oldwinter/linger/contents/%2e%2e%2fsecrets",
+		"/repos/oldwinter/linger/contents/%2F..%2Fpulls",
+	} {
+		req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+suffix, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403", suffix, resp.StatusCode)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("encoded traversal reached upstream %d times", upstreamHits.Load())
+	}
+}
+
+func TestGatewayAuthHeaderFileAuthenticatesLoopbackOnly(t *testing.T) {
+	const realPAT = "github_pat_real_upstream_only"
+	var upstreamAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource(realPAT),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL,
+		GitUpstreamBaseURL: upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "auth-file-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	data, err := os.ReadFile(lease.AuthHeaderPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/pulls", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(data))
+	key, value, ok := strings.Cut(line, ":")
+	if !ok || !strings.EqualFold(strings.TrimSpace(key), "Authorization") {
+		t.Fatalf("invalid auth header file: %q", line)
+	}
+	req.Header.Set("Authorization", strings.TrimSpace(value))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || upstreamAuth != "Bearer "+realPAT {
+		t.Fatalf("loopback auth status=%d upstream auth=%q", resp.StatusCode, upstreamAuth)
+	}
+	if strings.Contains(upstreamAuth, lease.CapabilityToken) {
+		t.Fatal("capability token leaked upstream")
+	}
+	configPath, authPath := lease.GlobalConfigPath, lease.AuthHeaderPath
+	lease.Release()
+	for _, path := range []string{configPath, authPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("lease file %q was not removed on release, err=%v", path, err)
+		}
+	}
+}
+
+type trackingTransport struct{ closes atomic.Int32 }
+
+func (t *trackingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("tracking transport should not round trip")
+}
+
+func (t *trackingTransport) CloseIdleConnections() { t.closes.Add(1) }
+
+func TestProxyCloseUnregistersAirgapTransport(t *testing.T) {
+	transport := &trackingTransport{}
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Transport:          transport,
+		APIUpstreamBaseURL: "http://api.test",
+		GitUpstreamBaseURL: "http://git.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = airgap.SetEnabled(false, "transport-test", false)
+	if err := proxy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed := transport.closes.Load()
+	if _, err := airgap.SetEnabled(true, "transport-test", false); err != nil {
+		t.Fatal(err)
+	}
+	defer airgap.SetEnabled(false, "transport-test-cleanup", false)
+	if transport.closes.Load() != closed {
+		t.Fatalf("airgap toggling after Proxy.Close used deregistered transport: before=%d after=%d", closed, transport.closes.Load())
 	}
 }
 

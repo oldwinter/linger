@@ -53,9 +53,6 @@ func codexEnvDigest(env map[string]string) string {
 		if process.IsLineageEnvKey(name) {
 			continue
 		}
-		if isResidentDynamicGatewayEnv(name) {
-			continue
-		}
 		binary.BigEndian.PutUint64(size[:], uint64(len(entry)))
 		_, _ = sum.Write(size[:])
 		_, _ = sum.Write([]byte(entry))
