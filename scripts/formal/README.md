@@ -1,8 +1,8 @@
 # Formal verification gate
 
-Run the repository-owned gate with `pnpm formal:check` (or `make check-formal`).
+Run the repository-owned gate with `pnpm formal:check`.
 Run the full non-vacuity mutation suite across all TLC models with
-`node scripts/formal/formal-gate.mjs --mutate` (or `make check-formal-mutate`).
+`node scripts/formal/formal-gate.mjs --mutate`.
 
 ## Architecture
 

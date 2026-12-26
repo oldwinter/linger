@@ -4,7 +4,7 @@
 .PHONY: check-computer check-computer-go check-computer-go-lint-race check-computer-go-unit check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
 .PHONY: check-teamhub check-teamhub-static check-teamhub-test check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
-.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-windows-console-spawns check-scripts-heavy check-docs check-repository check-repository-gate check-tear check-formal check-formal-mutate
+.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-windows-console-spawns check-scripts-heavy check-docs check-repository check-repository-gate check-tear
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
 .PHONY: check-release-cache-core check-release-cache
 .PHONY: check-container-web check-container-node-services check-container-other check-containers
@@ -235,12 +235,6 @@ check-voice-runtime:
 
 check-tear:
 	pnpm test:tear
-
-check-formal:
-	pnpm formal:check
-
-check-formal-mutate:
-	node scripts/formal/formal-gate.mjs --mutate
 
 check-teamhub-static:
 	@$(PRUNE_GO_CACHE_AUTO)
