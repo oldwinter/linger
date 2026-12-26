@@ -1,6 +1,7 @@
 package lingerpack
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -17,11 +18,7 @@ type piiRule struct {
 	replacement string
 }
 
-var (
-	webURLPattern          = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftps?)://[^\s"'` + "`" + `<>)\],;]+`)
-	windowsHostPathPattern = regexp.MustCompile(`(?i)(?:file://[^/\s"'` + "`" + `<>)\],;]*/*)?[a-z]:[\\/]+users[\\/]+[a-z0-9._-]+(?:[\\/]+[^\s"'` + "`" + `<>)\],;\\/]+)*[\\/]*`)
-	unixHostPathPattern    = regexp.MustCompile(`(?i)(?:file://[^/\s"'` + "`" + `<>)\],;]*)?(?:/+(?:users|home))/+[a-z0-9._-]+(?:/+[^\s"'` + "`" + `<>)\],;/]+)*/*`)
-)
+var windowsHostPathPattern = regexp.MustCompile(`(?i)(?:file://(?:\[[0-9a-f:.]+\]|[^/\s"'` + "`" + `<>)\],;|{}\[\]?#]*)/*)?[a-z]:[\\/]+users[\\/]+[a-z0-9._-]+(?:[\\/]+[^\s"'` + "`" + `<>)\],;|{}\[\]?#\\/]+)*[\\/]*`)
 
 // Extra LingerPack-specific redaction rules layered cleanly on top of
 // agentpackage.RedactFiles / agentpackage.ScanContent to strip host paths,
@@ -100,14 +97,11 @@ func findWindowsHostPathSpans(text string) [][2]int {
 	spans := make([][2]int, 0, len(raw))
 	for _, loc := range raw {
 		start, end := loc[0], loc[1]
-		if hasFileSchemePrefix(text[start:end]) {
-			if start > 0 && isASCIILetterOrDigit(text[start-1]) {
-				continue
-			}
-			spans = append(spans, [2]int{start, end})
-			continue
-		}
-		if start > 0 && isWindowsDriveBoundaryBlocker(text[start-1]) {
+		match := text[start:end]
+		if !hasFileSchemePrefix(match) && start > 0 && isURLSchemeChar(text[start-1]) && strings.HasPrefix(match[2:], "//") {
+			// Skip non-file URL schemes whose authority is "users" (e.g.
+			// https://users/alice or ssh://users/alice) where "s://users/..."
+			// would otherwise resemble a drive letter followed by "//".
 			continue
 		}
 		spans = append(spans, [2]int{start, end})
@@ -116,67 +110,296 @@ func findWindowsHostPathSpans(text string) [][2]int {
 }
 
 func findUnixHostPathSpans(text string) [][2]int {
-	raw := unixHostPathPattern.FindAllStringIndex(text, -1)
-	if len(raw) == 0 {
-		return nil
-	}
-	var webSpans [][]int
+	var webSpans [][2]int
 	webSpansComputed := false
-	spans := make([][2]int, 0, len(raw))
-	for _, loc := range raw {
-		start, end := loc[0], loc[1]
+	webIdx := 0
+	var spans [][2]int
+
+	for i := 0; i < len(text); {
+		rel := strings.IndexByte(text[i:], '/')
+		if rel < 0 {
+			break
+		}
+		slashStart := i + rel
+		rootStart := slashStart
+		for rootStart < len(text) && text[rootStart] == '/' {
+			rootStart++
+		}
+		var rootLen int
+		switch {
+		case hasASCIIFoldPrefix(text[rootStart:], "users/"):
+			rootLen = len("users")
+		case hasASCIIFoldPrefix(text[rootStart:], "home/"):
+			rootLen = len("home")
+		default:
+			i = rootStart
+			continue
+		}
+		userStart := rootStart + rootLen
+		for userStart < len(text) && text[userStart] == '/' {
+			userStart++
+		}
+		userEnd := userStart
+		for userEnd < len(text) && isUsernameByte(text[userEnd]) {
+			userEnd++
+		}
+		if userEnd == userStart {
+			i = userStart
+			continue
+		}
+		end := scanUnixPathTail(text, userEnd)
+
+		start := slashStart
+		fileURI := false
+		if fileStart, ok := matchFileURIPrefixBefore(text, slashStart, rootStart); ok {
+			if len(spans) == 0 || fileStart >= spans[len(spans)-1][1] {
+				start = fileStart
+				fileURI = true
+			}
+		}
+
 		match := text[start:end]
-		if hasFileSchemePrefix(match) {
-			if start > 0 && isASCIILetterOrDigit(text[start-1]) {
+		if fileURI {
+			// Defer file://C:/users/... to host_path_windows so ScanPack and
+			// ScanPackJSON emit a single finding without a unix duplicate.
+			if isWindowsDriveFileURI(match) {
+				i = end
 				continue
 			}
 			spans = append(spans, [2]int{start, end})
+			i = end
 			continue
 		}
+
 		if !webSpansComputed {
-			webSpans = webURLPattern.FindAllStringIndex(text, -1)
+			webSpans = findWebURLSpans(text)
 			webSpansComputed = true
 		}
-		if offsetInSpans(start, webSpans) {
+		for webIdx < len(webSpans) && webSpans[webIdx][1] <= start {
+			webIdx++
+		}
+		if webIdx < len(webSpans) && start >= webSpans[webIdx][0] && start < webSpans[webIdx][1] {
+			i = end
 			continue
 		}
+
 		if start > 0 {
 			prev := text[start-1]
-			if isUnixPathContinuationByte(prev) {
-				continue
-			}
 			// Skip non-file URL authorities like ssh://users/alice or redis://home/0
-			// where "users"/"home" is the host rather than a local filesystem path.
-			if prev == ':' && strings.HasPrefix(match, "//") {
+			// where "users"/"home" is the host rather than a rooted filesystem path.
+			if prev == ':' && strings.HasPrefix(match, "//") && !strings.HasPrefix(match, "///") {
+				i = end
 				continue
 			}
-			// Defer c:/users/... to host_path_windows so ScanPack does not emit a
-			// duplicate host_path_unix finding for Windows drive paths.
-			if prev == ':' && hasUsersPathPrefix(match) && isWindowsDrivePrefix(text, start) {
+			// Defer Windows drive paths like c:/users/... and file:///C:/users/...
+			// to host_path_windows so ScanPack does not emit a duplicate finding.
+			if prev == ':' && hasUsersPathPrefix(match) && isWindowsDriveMatchPrefix(text, start, match) {
+				i = end
+				continue
+			}
+			if !isUnixPathStartAllowed(text, start) {
+				i = end
 				continue
 			}
 		}
+
 		spans = append(spans, [2]int{start, end})
+		i = end
 	}
 	return spans
 }
 
+// findWebURLSpans locates ordinary web URL spans (scheme + authority including
+// IPv6 literals + path), stopping strictly before query/fragment/delimiter
+// characters so smuggled host paths like ?next=/Users/... or #/Users/... are
+// never exempt from redaction.
+func findWebURLSpans(text string) [][2]int {
+	var spans [][2]int
+	for pos := 0; pos < len(text); {
+		rel := strings.Index(text[pos:], "://")
+		if rel < 0 {
+			break
+		}
+		sep := pos + rel
+		schemeStart, ok := matchWebURLSchemeBefore(text, sep)
+		if !ok {
+			pos = sep + 3
+			continue
+		}
+		authStart := sep + 3
+		end, ok := scanWebURLAuthorityAndPath(text, authStart)
+		if !ok {
+			pos = authStart
+			continue
+		}
+		spans = append(spans, [2]int{schemeStart, end})
+		pos = end
+	}
+	return spans
+}
+
+func matchWebURLSchemeBefore(text string, sep int) (int, bool) {
+	for _, scheme := range []string{"https", "http", "wss", "ws"} {
+		n := len(scheme)
+		if sep < n {
+			continue
+		}
+		start := sep - n
+		if !strings.EqualFold(text[start:sep], scheme) {
+			continue
+		}
+		if start > 0 && isWordByte(text[start-1]) {
+			return 0, false
+		}
+		return start, true
+	}
+	return 0, false
+}
+
+func scanWebURLAuthorityAndPath(text string, i int) (int, bool) {
+	if i >= len(text) {
+		return 0, false
+	}
+	if text[i] == '[' {
+		j := i + 1
+		for j < len(text) && isIPv6LiteralByte(text[j]) {
+			j++
+		}
+		if j == i+1 || j >= len(text) || text[j] != ']' {
+			return 0, false
+		}
+		i = j + 1
+	} else {
+		hostStart := i
+		for i < len(text) && text[i] != '/' && text[i] != ':' && !isPathEndDelimiter(text[i]) {
+			i++
+		}
+		if i == hostStart {
+			return 0, false
+		}
+	}
+	if i < len(text) && text[i] == ':' {
+		p := i + 1
+		for p < len(text) && text[p] >= '0' && text[p] <= '9' {
+			p++
+		}
+		if p > i+1 {
+			i = p
+		}
+	}
+	if i < len(text) && text[i] == '/' {
+		i++
+		for i < len(text) && !isPathEndDelimiter(text[i]) {
+			i++
+		}
+	}
+	return i, true
+}
+
+func scanUnixPathTail(text string, pos int) int {
+	for pos < len(text) && text[pos] == '/' {
+		pos++
+		for pos < len(text) && text[pos] != '/' && !isPathEndDelimiter(text[pos]) {
+			pos++
+		}
+	}
+	return pos
+}
+
+func matchFileURIPrefixBefore(text string, slashStart, rootStart int) (int, bool) {
+	// Empty-authority file:///users/... has >=3 slashes starting at slashStart.
+	if rootStart-slashStart >= 3 && slashStart >= len("file:") && strings.EqualFold(text[slashStart-len("file:"):slashStart], "file:") {
+		return slashStart - len("file:"), true
+	}
+	// Named or IPv6 authority file://<host>/users/... precedes slashStart.
+	authStart := slashStart
+	if authStart > 0 && text[authStart-1] == ']' {
+		j := authStart - 2
+		for j >= 0 && isIPv6LiteralByte(text[j]) {
+			j--
+		}
+		if j >= 0 && text[j] == '[' && j < authStart-2 {
+			authStart = j
+		}
+	} else {
+		for authStart > 0 && text[authStart-1] != '/' && !isPathEndDelimiter(text[authStart-1]) {
+			authStart--
+		}
+	}
+	if authStart >= len("file://") && strings.EqualFold(text[authStart-len("file://"):authStart], "file://") {
+		return authStart - len("file://"), true
+	}
+	return 0, false
+}
+
+func hasASCIIFoldPrefix(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := range len(lowerPrefix) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func hasFileSchemePrefix(s string) bool {
-	return len(s) >= len("file://") && strings.EqualFold(s[:len("file://")], "file://")
+	return hasASCIIFoldPrefix(s, "file://")
 }
 
 func hasUsersPathPrefix(s string) bool {
-	trimmed := strings.TrimLeft(s, "/")
-	return len(trimmed) >= len("users/") && strings.EqualFold(trimmed[:len("users/")], "users/")
+	return hasASCIIFoldPrefix(strings.TrimLeft(s, "/"), "users/")
 }
 
-func offsetInSpans(offset int, spans [][]int) bool {
-	for _, sp := range spans {
-		if offset >= sp[0] && offset < sp[1] {
-			return true
-		}
+func isWindowsDriveFileURI(match string) bool {
+	rest := match[len("file://"):]
+	slash := strings.IndexByte(rest, '/')
+	if slash != 2 || !isASCIILetter(rest[0]) || rest[1] != ':' {
+		return false
 	}
-	return false
+	return hasUsersPathPrefix(rest[slash:])
+}
+
+func isWindowsDriveMatchPrefix(text string, slashIdx int, match string) bool {
+	if slashIdx < 2 || text[slashIdx-1] != ':' || !isASCIILetter(text[slashIdx-2]) {
+		return false
+	}
+	if slashIdx > 2 && isURLSchemeChar(text[slashIdx-3]) && strings.HasPrefix(match, "//") {
+		return false
+	}
+	return true
+}
+
+func isUnixPathStartAllowed(text string, start int) bool {
+	tokenStart := start
+	for tokenStart > 0 {
+		b := text[tokenStart-1]
+		if isUnixTokenDelimiter(b) {
+			break
+		}
+		if b == ':' && !(tokenStart+1 < len(text) && text[tokenStart] == '/' && text[tokenStart+1] == '/') {
+			break
+		}
+		tokenStart--
+	}
+	if tokenStart == start {
+		return true
+	}
+	prefix := text[tokenStart:start]
+	if prefix[0] == '/' {
+		return true
+	}
+	// Literal escape sequences like \n/users/... or \t/home/... in plain text
+	// are line/tab delimiters, not relative directory names.
+	if tokenStart > 0 && text[tokenStart-1] == '\\' && len(prefix) == 1 && (prefix[0] == 'n' || prefix[0] == 'r' || prefix[0] == 't') {
+		return true
+	}
+	return strings.Contains(prefix, "://")
 }
 
 func isASCIILetter(b byte) bool {
@@ -187,19 +410,35 @@ func isASCIILetterOrDigit(b byte) bool {
 	return isASCIILetter(b) || (b >= '0' && b <= '9')
 }
 
-func isWindowsDriveBoundaryBlocker(b byte) bool {
+func isWordByte(b byte) bool {
+	return isASCIILetterOrDigit(b) || b == '_'
+}
+
+func isUsernameByte(b byte) bool {
 	return isASCIILetterOrDigit(b) || b == '.' || b == '_' || b == '-'
 }
 
-func isUnixPathContinuationByte(b byte) bool {
-	return isWindowsDriveBoundaryBlocker(b) || b == '/' || b == '\\'
+func isIPv6LiteralByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
 }
 
-func isWindowsDrivePrefix(text string, slashIdx int) bool {
-	if slashIdx < 2 || text[slashIdx-1] != ':' || !isASCIILetter(text[slashIdx-2]) {
+func isURLSchemeChar(b byte) bool {
+	return isASCIILetterOrDigit(b) || b == '+' || b == '.' || b == '-'
+}
+
+func isPathEndDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\v', '\f',
+		'"', '\'', '`',
+		'<', '>', ')', ']', ',', ';', '|', '{', '}', '[', '?', '#':
+		return true
+	default:
 		return false
 	}
-	return slashIdx == 2 || !isWindowsDriveBoundaryBlocker(text[slashIdx-3])
+}
+
+func isUnixTokenDelimiter(b byte) bool {
+	return isPathEndDelimiter(b) || b == '(' || b == '=' || b == '\\'
 }
 
 // RedactionEntry summarizes sanitized spans in one declarative field without
@@ -402,28 +641,69 @@ func VerifyZeroSecrets(pack Pack) ([]ResidualFinding, error) {
 	return findings, nil
 }
 
-// ScanPackJSON audits raw serialized .lingerpack.json bytes using both
-// agentpackage.ScanContent and LingerPack's PII/path/token rules.
+// ScanPackJSON audits raw serialized .lingerpack.json bytes (plus decoded JSON
+// string tokens when valid JSON is present) using both agentpackage.ScanContent
+// and LingerPack's PII/path/token rules.
 func ScanPackJSON(raw []byte) []ResidualFinding {
 	text := string(raw)
 	findings := make([]ResidualFinding, 0)
+	seenRules := make(map[string]struct{})
 
-	for _, f := range agentpackage.ScanContent("pack.lingerpack.json", text) {
-		findings = append(findings, ResidualFinding{
-			FieldPath: f.File,
-			Rule:      f.Rule,
-			Line:      f.Line,
-		})
-	}
-	for _, rule := range lingerPackPIIRules {
-		if len(rule.matchSpans(text)) > 0 {
+	scanText := func(candidate string) {
+		if candidate == "" {
+			return
+		}
+		for _, f := range agentpackage.ScanContent("pack.lingerpack.json", candidate) {
+			if _, dup := seenRules[f.Rule]; dup {
+				continue
+			}
+			seenRules[f.Rule] = struct{}{}
 			findings = append(findings, ResidualFinding{
-				FieldPath: "pack.lingerpack.json",
-				Rule:      rule.name,
+				FieldPath: f.File,
+				Rule:      f.Rule,
+				Line:      f.Line,
 			})
 		}
+		for _, rule := range lingerPackPIIRules {
+			if _, dup := seenRules[rule.name]; dup {
+				continue
+			}
+			if len(rule.matchSpans(candidate)) > 0 {
+				seenRules[rule.name] = struct{}{}
+				findings = append(findings, ResidualFinding{
+					FieldPath: "pack.lingerpack.json",
+					Rule:      rule.name,
+				})
+			}
+		}
+	}
+
+	scanText(text)
+	if decoded := extractJSONStringText(raw); decoded != "" && decoded != text {
+		scanText(decoded)
 	}
 	return findings
+}
+
+func extractJSONStringText(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var sb strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		s, ok := tok.(string)
+		if !ok || s == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(s)
+	}
+	return sb.String()
 }
 
 func clonePack(in Pack) Pack {

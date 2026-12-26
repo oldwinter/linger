@@ -1,6 +1,7 @@
 package lingerpack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,6 +154,20 @@ func TestSanitizePackAndVerifyZeroSecretsHostPathCaseAndSlashVariants(t *testing
 			wantExact: "Load [REDACTED:host_path] now.",
 		},
 		{
+			name:      "unix file 127.0.0.1 URI",
+			prompt:    "Load file://127.0.0.1/home/bob.dev/.env now.",
+			leaked:    []string{"bob.dev", ".env"},
+			wantRule:  "host_path_unix",
+			wantExact: "Load [REDACTED:host_path] now.",
+		},
+		{
+			name:      "unix file IPv6 loopback URI",
+			prompt:    "Load file://[::1]/users/alice.admin/.env now.",
+			leaked:    []string{"alice.admin", ".env"},
+			wantRule:  "host_path_unix",
+			wantExact: "Load [REDACTED:host_path] now.",
+		},
+		{
 			name:      "unix double-slash path evasion",
 			prompt:    "Read //users//alice.admin//.ssh/id_ed25519 now.",
 			leaked:    []string{"alice.admin", "id_ed25519"},
@@ -186,6 +201,146 @@ func TestSanitizePackAndVerifyZeroSecretsHostPathCaseAndSlashVariants(t *testing
 			leaked:    []string{"bob.dev"},
 			wantRule:  "host_path_unix",
 			wantExact: "PATH=/usr/bin:[REDACTED:host_path]",
+		},
+		{
+			name:      "vscode file URI unix Users path",
+			prompt:    "Open vscode://file/Users/alice/.ssh/id_rsa now.",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Open vscode://file[REDACTED:host_path] now.",
+		},
+		{
+			name:      "vscode file URI unix home path",
+			prompt:    "Open vscode://file/home/alice/.ssh/id_rsa now.",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Open vscode://file[REDACTED:host_path] now.",
+		},
+		{
+			name:      "rooted var home path",
+			prompt:    "Key /var/home/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Key /var[REDACTED:host_path]",
+		},
+		{
+			name:      "rooted mnt home path",
+			prompt:    "Key /mnt/home/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Key /mnt[REDACTED:host_path]",
+		},
+		{
+			name:      "rooted macOS private Users path",
+			prompt:    "Key /private/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Key /private[REDACTED:host_path]",
+		},
+		{
+			name:      "rooted macOS System Volumes Data Users path",
+			prompt:    "Key /System/Volumes/Data/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "Key /System/Volumes/Data[REDACTED:host_path]",
+		},
+		{
+			name:      "windows path preceded by word prefix",
+			prompt:    `prefixC:\Users\alice\.ssh\id_rsa`,
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_windows",
+			wantExact: "prefix[REDACTED:host_path]",
+		},
+		{
+			name:      "windows path preceded by underscore",
+			prompt:    `log_C:\Users\alice\secret.txt`,
+			leaked:    []string{"alice", "secret.txt"},
+			wantRule:  "host_path_windows",
+			wantExact: "log_[REDACTED:host_path]",
+		},
+		{
+			name:      "windows path preceded by dot",
+			prompt:    `note.C:\Users\alice\secret.txt`,
+			leaked:    []string{"alice", "secret.txt"},
+			wantRule:  "host_path_windows",
+			wantExact: "note.[REDACTED:host_path]",
+		},
+		{
+			name:      "windows path preceded by hyphen",
+			prompt:    `x-C:\Users\alice\secret.txt`,
+			leaked:    []string{"alice", "secret.txt"},
+			wantRule:  "host_path_windows",
+			wantExact: "x-[REDACTED:host_path]",
+		},
+		{
+			name:      "windows path preceded by digit",
+			prompt:    `1C:\Users\alice\secret.txt`,
+			leaked:    []string{"alice", "secret.txt"},
+			wantRule:  "host_path_windows",
+			wantExact: "1[REDACTED:host_path]",
+		},
+		{
+			name:      "xfile prefixed unix file URI",
+			prompt:    "xfile:///Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "x[REDACTED:host_path]",
+		},
+		{
+			name:      "xfile prefixed windows file URI",
+			prompt:    "xfile:///C:/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_windows",
+			wantExact: "x[REDACTED:host_path]",
+		},
+		{
+			name:      "profile prefixed home file URI",
+			prompt:    "profile:///home/alice/.env",
+			leaked:    []string{"alice", ".env"},
+			wantRule:  "host_path_unix",
+			wantExact: "pro[REDACTED:host_path]",
+		},
+		{
+			name:      "digit prefixed file URI",
+			prompt:    "1file:///users/alice/.env",
+			leaked:    []string{"alice", ".env"},
+			wantRule:  "host_path_unix",
+			wantExact: "1[REDACTED:host_path]",
+		},
+		{
+			name:      "web URL query smuggling unix host path",
+			prompt:    "http://evil.com?next=/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "http://evil.com?next=[REDACTED:host_path]",
+		},
+		{
+			name:      "web URL fragment smuggling unix host path",
+			prompt:    "https://example.com/#/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "https://example.com/#[REDACTED:host_path]",
+		},
+		{
+			name:      "web URL pipe smuggling unix host path",
+			prompt:    "https://example.com/foo|/Users/alice/.ssh/id_rsa",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "https://example.com/foo|[REDACTED:host_path]",
+		},
+		{
+			name:      "web URL bracket smuggling unix host path",
+			prompt:    "https://example.com[/Users/alice/.ssh/id_rsa]",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "https://example.com[[REDACTED:host_path]]",
+		},
+		{
+			name:      "web URL brace smuggling unix host path",
+			prompt:    "https://example.com{/Users/alice/.ssh/id_rsa}",
+			leaked:    []string{"alice", "id_rsa"},
+			wantRule:  "host_path_unix",
+			wantExact: "https://example.com{[REDACTED:host_path]}",
 		},
 	}
 
@@ -259,10 +414,12 @@ func TestSanitizePackPreservesOrdinaryWebURLsAndRelativePaths(t *testing.T) {
 		"Profile: https://example.com/users/alice/profile",
 		"Docs: https://docs.example.com/home/getting-started",
 		"Mixed case URL: http://example.org/Users/Alice/settings",
-		"Redirect URL: https://example.com/login?next=/users/alice",
-		"Fragment URL: https://example.com/app#/home/overview",
+		"WebSocket URL: wss://host/users/1",
+		"IPv6 loopback URL: http://[::1]/home/alice/dashboard",
+		"IPv6 with port: https://[2001:db8::1]:8443/users/alice/profile",
 		"Markdown link: [Guide](https://docs.example.com/home/start)",
-		"Relative docs: docs/users/guide.md and ./home/index.html",
+		"Markdown IPv6 link: [Local](http://[::1]/home/alice/dashboard)",
+		"Relative docs: docs/users/guide.md, ./home/index.html, ../users/alice, api/users/alice, src/home/index.ts",
 		"Scheme host edge: https://users/alice and ssh://users/alice",
 	}, "\n")
 
@@ -297,6 +454,108 @@ func TestSanitizePackPreservesOrdinaryWebURLsAndRelativePaths(t *testing.T) {
 	if sanitizedMixed.Persona.SystemPrompt != wantMixed {
 		t.Fatalf("mixed prompt = %q, want %q (summary=%+v)", sanitizedMixed.Persona.SystemPrompt, wantMixed, mixedSummary)
 	}
+
+	// Web URL path preserved while query-smuggled host path on same URL is redacted.
+	queryMixed := testCleanPack("See https://example.com/users/alice/profile?next=/Users/bob.secret/.ssh/id_rsa")
+	sanitizedQueryMixed, _, err := SanitizePack(queryMixed)
+	if err != nil {
+		t.Fatalf("SanitizePack(queryMixed): %v", err)
+	}
+	wantQueryMixed := "See https://example.com/users/alice/profile?next=[REDACTED:host_path]"
+	if sanitizedQueryMixed.Persona.SystemPrompt != wantQueryMixed {
+		t.Fatalf("queryMixed prompt = %q, want %q", sanitizedQueryMixed.Persona.SystemPrompt, wantQueryMixed)
+	}
+}
+
+func TestScanPackJSONEscapedPathsAndSingleRuleWindowsFileURI(t *testing.T) {
+	t.Run("ScanPackJSON catches JSON-escaped host paths", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			rawJSON  string
+			wantRule string
+		}{
+			{
+				name:     "escaped forward slashes",
+				rawJSON:  `{"system_prompt":"\/users\/alice\/.ssh\/id_rsa"}`,
+				wantRule: "host_path_unix",
+			},
+			{
+				name:     "unicode escaped unix slashes",
+				rawJSON:  `{"system_prompt":"\u002fusers\u002falice\u002f.ssh\u002fid_rsa"}`,
+				wantRule: "host_path_unix",
+			},
+			{
+				name:     "unicode escaped windows backslashes",
+				rawJSON:  `{"system_prompt":"C:\u005cUsers\u005calice\u005csecret.txt"}`,
+				wantRule: "host_path_windows",
+			},
+			{
+				name:     "json newline escape before unix path",
+				rawJSON:  `{"system_prompt":"line1\n/users/alice/.ssh/id_rsa"}`,
+				wantRule: "host_path_unix",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				findings := ScanPackJSON([]byte(tc.rawJSON))
+				matched := false
+				for _, f := range findings {
+					if f.Rule == tc.wantRule {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Fatalf("ScanPackJSON missed %q for %s; findings=%+v", tc.wantRule, tc.rawJSON, findings)
+				}
+			})
+		}
+	})
+
+	t.Run("file://C:/users/... emits single host_path_windows finding without unix duplicate", func(t *testing.T) {
+		p := testCleanPack("URI: file://C:/users/alice/.env")
+
+		scanFindings := ScanPack(p)
+		if len(scanFindings) != 1 || scanFindings[0].Rule != "host_path_windows" {
+			t.Fatalf("ScanPack findings = %+v, want single host_path_windows finding", scanFindings)
+		}
+
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		jsonFindings := ScanPackJSON(raw)
+		if len(jsonFindings) != 1 || jsonFindings[0].Rule != "host_path_windows" {
+			t.Fatalf("ScanPackJSON findings = %+v, want single host_path_windows finding", jsonFindings)
+		}
+
+		sanitized, summary, err := SanitizePack(p)
+		if err != nil {
+			t.Fatalf("SanitizePack: %v", err)
+		}
+		if sanitized.Persona.SystemPrompt != "URI: [REDACTED:host_path]" || summary.TotalRedactions != 1 {
+			t.Fatalf("SanitizePack got prompt=%q summary=%+v", sanitized.Persona.SystemPrompt, summary)
+		}
+	})
+
+	t.Run("linear-time two-pointer sweep on 256 KiB alternating URL and path payload", func(t *testing.T) {
+		unit := []byte("https://example.com/a /users/a/x ")
+		reps := (256 * 1024) / len(unit)
+		payload := string(bytes.Repeat(unit, reps))
+
+		start := time.Now()
+		spans := findUnixHostPathSpans(payload)
+		elapsed := time.Since(start)
+
+		if len(spans) != reps {
+			t.Fatalf("findUnixHostPathSpans found %d spans, want %d", len(spans), reps)
+		}
+		// Linear-time execution stays well under 100ms even under -race.
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("findUnixHostPathSpans took %v on %d bytes, expected < 100ms linear-time execution", elapsed, len(payload))
+		}
+	})
 }
 
 func TestIdempotentImporterApplyPanicUnblocksWaitersAndAllowsRetry(t *testing.T) {
