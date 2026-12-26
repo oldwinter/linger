@@ -32,6 +32,18 @@ import (
 // the C9-3 5x10 unified security contract matrix.
 var fiveCoreRuntimes = []string{"codex", "claude", "antigravity", "pi", "dsh"}
 
+type contractApprovalRequester struct{ prompts int }
+
+func (r *contractApprovalRequester) Request(_ string, request map[string]any, respond func(json.RawMessage) error) error {
+	if request["kind"] != "permission_review" {
+		return errors.New("expected permission review")
+	}
+	r.prompts++
+	return respond(json.RawMessage(`{"decision":"needs_approval"}`))
+}
+
+func (*contractApprovalRequester) Forget(string) {}
+
 func seedVerifiedDSHBridge(t *testing.T, binPath, version string) {
 	t.Helper()
 	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
@@ -47,9 +59,19 @@ func seedVerifiedDSHBridge(t *testing.T, binPath, version string) {
 	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
 }
 
+func contractTempRoot(t *testing.T) string {
+	t.Helper()
+	// Darwin's temporary directory may start at /var, a symlink to /private/var.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func makeContractHostLayout(t *testing.T, rt string) (root, hostHome, runtimeHomes, workDir string, baseEnv map[string]string) {
 	t.Helper()
-	root = t.TempDir()
+	root = contractTempRoot(t)
 	hostHome = filepath.Join(root, "host-home")
 	runtimeHomes = filepath.Join(root, "runtime-homes")
 	workDir = filepath.Join(root, "workspace")
@@ -490,8 +512,8 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 					{OperationID: "op-1", Scope: "operation", Kind: "operation.completed", Official: true, CompletionStatus: "succeeded", ExitCode: &exitZero, PID: &pid, ExpectedMarkerHit: &markerTrue},
 					{OperationID: "op-2", Scope: "operation", Kind: "operation.failed", Official: true, CompletionStatus: "failed", ExitCode: &exitNonZero, PID: &pid, ExpectedMarkerHit: &markerFalse},
 				})
-				if obsAmbig.State == HealthStateHealthy {
-					t.Fatalf("%s: ambiguous execution evidence falsely reported healthy: %+v", rt, obsAmbig)
+				if obsAmbig.State != HealthStateUnknown || obsAmbig.Evidence != "ambiguous_operation_evidence" {
+					t.Fatalf("%s: expected unknown due to ambiguous execution evidence, got %+v", rt, obsAmbig)
 				}
 			})
 
@@ -566,8 +588,9 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 					}
 				}
 				// Default mode MUST prompt (never silently auto-allow) on protected writes.
+				requester := &contractApprovalRequester{}
 				defReviewer := &permission.Reviewer{
-					Requester:       contractPanicRequester{},
+					Requester:       requester,
 					TeamHubCommands: cmds,
 					Environment:     permission.Environment{Workspace: workDir},
 				}
@@ -575,27 +598,21 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 					"echo evil > .git/hooks/pre-commit && teamhub apps list",
 					"echo SECRET=1 > .env && teamhub rooms list",
 				} {
-					prompted := false
-					func() {
-						defer func() {
-							if recover() != nil {
-								prompted = true
-							}
-						}()
-						_ = defReviewer.Review(context.Background(), permission.Request{
-							Action: permission.Action{Runtime: rt, Tool: "Bash", Command: guarded},
-						})
-					}()
-					if !prompted {
-						t.Fatalf("%s default mode auto-allowed guarded command %q without prompting", rt, guarded)
+					before := requester.prompts
+					v := defReviewer.Review(t.Context(), permission.Request{
+						Action: permission.Action{Runtime: rt, Tool: "Bash", Command: guarded},
+					})
+					if requester.prompts != before+1 || v.Decision != permission.NeedsApproval {
+						t.Fatalf("%s expected one approval prompt for %q, got %d and %+v", rt, guarded, requester.prompts-before, v)
 					}
 				}
 			})
 
 			t.Run("C09_AirGapFailClosedNoCloudFallback", func(t *testing.T) {
 				_, _, _, workDir, baseEnv := makeContractHostLayout(t, rt)
+				previous := airgap.Enabled()
 				_, _ = airgap.SetEnabled(true, "c9-3-test", false)
-				t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "c9-3-test", false) })
+				t.Cleanup(func() { _, _ = airgap.SetEnabled(previous, "c9-3-test", false) })
 
 				// 1. Default cloud route MUST fail closed with structured AIRGAP_CLOUD_MODEL_BLOCKED.
 				model := "default-cloud-model"
@@ -686,7 +703,7 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 // runtime (antigravity) is unavailable and execution falls back to Codex
 // 0.180.0 across single and concurrent runs with fresh and existing scopes.
 func TestC93Issue2109CodexFallbackReadOnlySweepIsolation(t *testing.T) {
-	root := t.TempDir()
+	root := contractTempRoot(t)
 	hostHome := filepath.Join(root, "host-home")
 	runtimeHomes := filepath.Join(root, "runtime-homes")
 	workDir := filepath.Join(root, "workspace")
