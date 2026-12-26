@@ -1,0 +1,315 @@
+//go:build unix
+
+package botimport
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func runWithFIFOWatchdog(t *testing.T, fifoPath string, fn func()) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(500 * time.Millisecond):
+		// Unblock any reader stuck in open(fifo, O_RDONLY) so test exits cleanly.
+		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = w.Close()
+		}
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return false
+	}
+}
+
+func TestHardeningLingerX_BlocksFIFOAndUnixSocketWithoutBlocking(t *testing.T) {
+	t.Run("SafeReadWithinRoot_rejects_direct_FIFO_without_blocking", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(botDir, "SOUL.md")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		var readErr error
+		finished := runWithFIFOWatchdog(t, fifoPath, func() {
+			_, readErr = SafeReadWithinRoot(botDir, fifoPath, MaxImportedFileBytes)
+		})
+		if !finished {
+			t.Fatalf("SafeReadWithinRoot blocked >500ms attempting to open FIFO %s", fifoPath)
+		}
+		if !errors.Is(readErr, ErrSensitivePathBlocked) {
+			t.Fatalf("SafeReadWithinRoot(FIFO) err = %v, want ErrSensitivePathBlocked", readErr)
+		}
+	})
+
+	t.Run("SafeReadWithinRoot_rejects_symlink_to_FIFO_without_blocking", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(botDir, "pipe.txt")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		linkPath := filepath.Join(botDir, "MEMORY.md")
+		if err := os.Symlink(fifoPath, linkPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		var readErr error
+		finished := runWithFIFOWatchdog(t, fifoPath, func() {
+			_, readErr = SafeReadWithinRoot(botDir, linkPath, MaxImportedFileBytes)
+		})
+		if !finished {
+			t.Fatalf("SafeReadWithinRoot blocked >500ms on symlink to FIFO")
+		}
+		if !errors.Is(readErr, ErrSensitivePathBlocked) {
+			t.Fatalf("SafeReadWithinRoot(symlink->FIFO) err = %v, want ErrSensitivePathBlocked", readErr)
+		}
+	})
+
+	t.Run("SafeReadWithinRoot_rejects_unix_socket_without_host_path_leak", func(t *testing.T) {
+		// Use a short /tmp dir because Unix socket paths are limited to ~104-108 bytes.
+		tmpDir, err := os.MkdirTemp("", "bi-sock-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+		sockPath := filepath.Join(tmpDir, "SOUL.md")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix socket: %v", err)
+		}
+		defer ln.Close()
+
+		_, readErr := SafeReadWithinRoot(tmpDir, sockPath, MaxImportedFileBytes)
+		if !errors.Is(readErr, ErrSensitivePathBlocked) {
+			t.Fatalf("SafeReadWithinRoot(unix socket) err = %v, want ErrSensitivePathBlocked", readErr)
+		}
+		if strings.Contains(readErr.Error(), tmpDir) {
+			t.Errorf("SafeReadWithinRoot(unix socket) leaked host path %q in %q", tmpDir, readErr.Error())
+		}
+	})
+
+	t.Run("DiscoverAndPreview_skips_FIFO_and_socket_without_blocking", func(t *testing.T) {
+		tmpHome, err := os.MkdirTemp("", "bi-fifo-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpHome) })
+
+		botDir := filepath.Join(tmpHome, ".orca", "bots", "pipe-bot")
+		writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Safe instructions.\n")
+		fifoPath := filepath.Join(botDir, "MEMORY.md")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(botDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sockPath := filepath.Join(botDir, "skills", "s.md")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix socket: %v", err)
+		}
+		defer ln.Close()
+
+		var preview ImportPreview
+		var discErr error
+		finished := runWithFIFOWatchdog(t, fifoPath, func() {
+			preview, discErr = DiscoverAndPreview(PreviewOptions{
+				HomeDir: tmpHome,
+				Sources: []SourceKind{SourceOrca},
+			})
+		})
+		if !finished {
+			t.Fatalf("DiscoverAndPreview blocked >500ms on FIFO in bot directory")
+		}
+		if discErr != nil {
+			t.Fatalf("DiscoverAndPreview = %v", discErr)
+		}
+		if len(preview.Candidates) != 1 {
+			t.Fatalf("Candidates = %d, want 1", len(preview.Candidates))
+		}
+		cand := preview.Candidates[0]
+		if len(cand.Files) != 1 || cand.Files[0].RelativePath != "SOUL.md" {
+			t.Fatalf("expected only SOUL.md, got %+v", cand.Files)
+		}
+		for _, w := range cand.Warnings {
+			if strings.Contains(w, tmpHome) {
+				t.Errorf("candidate warning leaked host path %q: %q", tmpHome, w)
+			}
+		}
+	})
+}
+
+func TestHardeningLingerX_DanglingEscapingAndCyclicSymlinksZeroHostPathLeak(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	botDir := filepath.Join(home, ".orca", "bots", "sym-bot")
+	writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Valid instructions.\n")
+
+	// 1. Dangling symlink pointing outside bot root.
+	outsideMissing := filepath.Join(outside, "nonexistent-private-host-file.md")
+	danglingOutside := filepath.Join(botDir, "MEMORY.md")
+	if err := os.Symlink(outsideMissing, danglingOutside); err != nil {
+		t.Fatalf("symlink dangling outside: %v", err)
+	}
+
+	// 2. Dangling symlink pointing to sensitive .env inside bot root.
+	danglingSensitive := filepath.Join(botDir, "AGENTS.md")
+	if err := os.Symlink(filepath.Join(botDir, ".env"), danglingSensitive); err != nil {
+		t.Fatalf("symlink dangling sensitive: %v", err)
+	}
+
+	// 3. Symlink cycle inside bot root.
+	cycleA := filepath.Join(botDir, "README.md")
+	cycleB := filepath.Join(botDir, "loop-peer.md")
+	if err := os.Symlink(cycleB, cycleA); err != nil {
+		t.Fatalf("symlink cycle A: %v", err)
+	}
+	if err := os.Symlink(cycleA, cycleB); err != nil {
+		t.Fatalf("symlink cycle B: %v", err)
+	}
+
+	// 4. Escaping framework root symlink (~/.openclaw -> outside).
+	if err := os.Symlink(outside, filepath.Join(home, ".openclaw")); err != nil {
+		t.Fatalf("symlink outside framework root: %v", err)
+	}
+
+	// 5. Unreadable regular file (when not running as root).
+	unreadable := filepath.Join(botDir, "memory", "unreadable.md")
+	writeFixtureFile(t, unreadable, "Should not leak host path on EACCES.\n")
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatalf("chmod 0000: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+	}
+
+	if _, err := SafeReadWithinRoot(botDir, danglingOutside, MaxImportedFileBytes); !errors.Is(err, ErrSymlinkEscapeBlocked) {
+		t.Errorf("SafeReadWithinRoot(dangling outside) err = %v, want ErrSymlinkEscapeBlocked", err)
+	} else if strings.Contains(err.Error(), outside) {
+		t.Errorf("SafeReadWithinRoot(dangling outside) leaked outside path in %q", err.Error())
+	}
+
+	if _, err := SafeReadWithinRoot(botDir, danglingSensitive, MaxImportedFileBytes); !errors.Is(err, ErrSensitivePathBlocked) {
+		t.Errorf("SafeReadWithinRoot(dangling .env) err = %v, want ErrSensitivePathBlocked", err)
+	} else if strings.Contains(err.Error(), botDir) {
+		t.Errorf("SafeReadWithinRoot(dangling .env) leaked botDir in %q", err.Error())
+	}
+
+	if _, err := SafeReadWithinRoot(botDir, cycleA, MaxImportedFileBytes); !errors.Is(err, ErrSymlinkEscapeBlocked) {
+		t.Errorf("SafeReadWithinRoot(symlink cycle) err = %v, want ErrSymlinkEscapeBlocked", err)
+	} else if strings.Contains(err.Error(), botDir) {
+		t.Errorf("SafeReadWithinRoot(symlink cycle) leaked botDir in %q", err.Error())
+	}
+
+	preview, err := DiscoverAndPreview(PreviewOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("DiscoverAndPreview = %v", err)
+	}
+	for _, w := range preview.Warnings {
+		if strings.Contains(w, home) || strings.Contains(w, outside) {
+			t.Errorf("preview warning leaked host path: %q", w)
+		}
+	}
+	if len(preview.Candidates) != 1 {
+		t.Fatalf("Candidates = %d, want 1", len(preview.Candidates))
+	}
+	cand := preview.Candidates[0]
+	for _, w := range cand.Warnings {
+		if strings.Contains(w, home) || strings.Contains(w, outside) || strings.Contains(w, "nonexistent-private-host-file") {
+			t.Errorf("candidate warning leaked host path: %q", w)
+		}
+	}
+	for _, expectedSkipped := range []string{"MEMORY.md", "AGENTS.md", "README.md"} {
+		found := false
+		for _, s := range cand.SkippedSensitiveFiles {
+			if s == expectedSkipped {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected %q in SkippedSensitiveFiles, got %v", expectedSkipped, cand.SkippedSensitiveFiles)
+		}
+	}
+}
+
+func TestHardeningLingerX_CaseAndUnicodeNFCNFDCollisions(t *testing.T) {
+	home := t.TempDir()
+	botDir := filepath.Join(home, ".orca", "bots", "collision-bot")
+
+	// Check whether the host filesystem is case-sensitive and preserves distinct NFC/NFD filenames.
+	upperMeta := filepath.Join(botDir, "BOT.JSON")
+	lowerMeta := filepath.Join(botDir, "bot.json")
+	writeFixtureFile(t, upperMeta, `{"name":"Canonical First Bot","description":"Canonical First Desc"}`)
+	writeFixtureFile(t, lowerMeta, `{"name":"Colliding Second Bot","description":"Colliding Second Desc"}`)
+	uInfo, err1 := os.Lstat(upperMeta)
+	lInfo, err2 := os.Lstat(lowerMeta)
+	if err1 != nil || err2 != nil || os.SameFile(uInfo, lInfo) {
+		t.Skip("host filesystem is case-insensitive; cannot materialize colliding case variants")
+	}
+
+	writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Canonical soul instructions.\n")
+	writeFixtureFile(t, filepath.Join(botDir, "soul.md"), "Colliding duplicate soul instructions.\n")
+
+	nfcSkill := filepath.Join(botDir, "skills", "caf\u00e9.md")
+	nfdSkill := filepath.Join(botDir, "skills", "cafe\u0301.md")
+	writeFixtureFile(t, nfcSkill, "NFC skill content.\n")
+	writeFixtureFile(t, nfdSkill, "NFD colliding skill content.\n")
+	nfcInfo, err3 := os.Lstat(nfcSkill)
+	nfdInfo, err4 := os.Lstat(nfdSkill)
+	hasDistinctNFCNFD := err3 == nil && err4 == nil && !os.SameFile(nfcInfo, nfdInfo)
+
+	preview, err := DiscoverAndPreview(PreviewOptions{
+		HomeDir: home,
+		Sources: []SourceKind{SourceOrca},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverAndPreview = %v", err)
+	}
+	if len(preview.Candidates) != 1 {
+		t.Fatalf("Candidates = %d, want 1", len(preview.Candidates))
+	}
+	cand := preview.Candidates[0]
+
+	if cand.Name != "Canonical First Bot" {
+		t.Errorf("candidate Name = %q, want %q (colliding bot.json must not silently overwrite BOT.JSON)", cand.Name, "Canonical First Bot")
+	}
+	if strings.Contains(cand.CompiledInstructions, "Colliding duplicate soul instructions") {
+		t.Errorf("colliding soul.md content was imported alongside SOUL.md")
+	}
+	if hasDistinctNFCNFD && len(cand.Files) != 3 {
+		t.Errorf("Files = %d (%+v), want 3 (one per canonical case/NFC path)", len(cand.Files), cand.Files)
+	}
+	hasCollisionWarning := false
+	for _, w := range cand.Warnings {
+		if strings.Contains(strings.ToLower(w), "collid") {
+			hasCollisionWarning = true
+			break
+		}
+	}
+	if !hasCollisionWarning {
+		t.Errorf("expected collision warning in candidate.Warnings, got %v", cand.Warnings)
+	}
+}
