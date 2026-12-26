@@ -20,6 +20,7 @@ import { cn } from "@/lib/cn";
 import {
   actionReceiptMessages as m,
   receiptNetworkMessages as network,
+  receiptOutcomeMessages as outcomes,
 } from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
@@ -95,6 +96,22 @@ function buildActionReceiptVisibilityMenuItems(
   }));
 }
 
+function formatOutcomes(receipt: MessageActionReceipt, t: Translate) {
+  if (!receipt.incompleteSteps?.length) return [];
+  let succeeded = receipt.totalSteps;
+  const rows = receipt.incompleteSteps.map(({ status, count, samples }) => {
+    succeeded -= count;
+    return { label: t(outcomes[status], { count }), samples };
+  });
+  if (succeeded > 0) {
+    rows.push({
+      label: t(outcomes.succeeded, { count: succeeded }),
+      samples: [],
+    });
+  }
+  return rows;
+}
+
 function formatReadItem(item: ActionReceiptReadItem, t: Translate): string {
   switch (item.kind) {
     case "files":
@@ -157,6 +174,7 @@ interface ActionReceiptDetailsCardProps {
   readonly isLocal: boolean;
   readonly receiveOnly: boolean;
   readonly networkPath: string | undefined;
+  readonly outcomeRows: ReturnType<typeof formatOutcomes>;
   readonly readParts: readonly string[];
   readonly readSamples: readonly string[];
   readonly receipt: MessageActionReceipt;
@@ -177,6 +195,7 @@ function ActionReceiptDetailsCard({
   isLocal,
   receiveOnly,
   networkPath,
+  outcomeRows,
   readParts,
   readSamples,
   receipt,
@@ -198,7 +217,25 @@ function ActionReceiptDetailsCard({
       id={detailsId}
     >
       <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
-        <dt className="font-medium text-app-muted">{t(m.labelRead)}</dt>
+        {outcomeRows.length > 0 ? (
+          <>
+            <dt className="font-medium text-app-muted">
+              {t(outcomes.results)}
+            </dt>
+            <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+              {outcomeRows.map(({ label, samples }) => (
+                <div key={label}>{[label, ...samples].join(" · ")}</div>
+              ))}
+            </dd>
+          </>
+        ) : null}
+        <dt className="font-medium text-app-muted">
+          {t(
+            outcomeRows.length && readParts.length
+              ? outcomes.readAttempts
+              : m.labelRead,
+          )}
+        </dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
             {readParts.length > 0 ? readParts.join(sep) : t(m.readSourceNone)}
@@ -210,7 +247,13 @@ function ActionReceiptDetailsCard({
           ) : null}
         </dd>
 
-        <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
+        <dt className="font-medium text-app-muted">
+          {t(
+            outcomeRows.length && wroteParts.length
+              ? outcomes.writeAttempts
+              : m.labelWrote,
+          )}
+        </dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
             {wroteParts.length > 0
@@ -228,7 +271,7 @@ function ActionReceiptDetailsCard({
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           {untouchedParts.length > 0
             ? untouchedParts.join(sep)
-            : t(m.untouchedNone)}
+            : t(outcomeRows.length ? outcomes.noExclusions : m.untouchedNone)}
         </dd>
 
         <dt className="font-medium text-app-muted">
@@ -391,9 +434,13 @@ export function ActionReceiptBarView({
   const detailsId = useId();
   const sep = t(m.listSeparator);
 
+  const outcomeRows = formatOutcomes(receipt, t);
   const readParts = receipt.readItems.map((item) => formatReadItem(item, t));
+  const confirmedApps = receipt.externalAppActions.map((item) =>
+    formatExternalApp(item, t),
+  );
   const wroteParts = [
-    ...receipt.externalAppActions.map((item) => formatExternalApp(item, t)),
+    ...confirmedApps,
     ...receipt.writeItems.map((item) => formatWriteItem(item, t)),
   ];
   const untouchedParts = receipt.untouched.map((kind) =>
@@ -445,8 +492,15 @@ export function ActionReceiptBarView({
   const compactClauses = [readSummary, wroteSummary].filter(
     (clause): clause is string => Boolean(clause),
   );
-  const narrativeClauses =
-    compactClauses.length > 0
+  const narrativeClauses = outcomeRows.length
+    ? [
+        ...confirmedApps.slice(0, 2),
+        ...outcomeRows.map((row) => row.label),
+        ...(outcomeRows.length === 1 && !confirmedApps.length
+          ? [...readParts, ...wroteParts].slice(0, 2)
+          : []),
+      ]
+    : compactClauses.length > 0
       ? compactClauses
       : untouchedSummary
         ? [untouchedSummary]
@@ -584,6 +638,7 @@ export function ActionReceiptBarView({
           isLocal={isLocal}
           receiveOnly={receiveOnly}
           networkPath={networkPath}
+          outcomeRows={outcomeRows}
           readParts={readParts}
           readSamples={readSamples}
           receipt={receipt}
