@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1042,6 +1044,11 @@ func TestUpdateAccessRollbackAndServiceErrorSanitization(t *testing.T) {
 		}
 		defer func() { _ = os.Chmod(regDir, 0o700) }()
 
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		defer slog.SetDefault(prevLogger)
+
 		_, uerr := svc.UpdateAccess(ctx, AccessUpdateRequest{
 			VaultID:         st.VaultID,
 			AccessMode:      AccessAppendInbox,
@@ -1051,6 +1058,14 @@ func TestUpdateAccessRollbackAndServiceErrorSanitization(t *testing.T) {
 		assertVaultErrCode(t, uerr, ErrCodeInternal)
 		if strings.Contains(uerr.Error(), secretStateParent) || strings.Contains(uerr.Error(), "HostSecretStateDir77") || strings.Contains(uerr.Error(), "registry.json") {
 			t.Fatalf("UpdateAccess error leaked host state directory path: %q", uerr.Error())
+		}
+		// P3-4: Emitted slog.Warn records must also never leak host state directory paths.
+		logText := logBuf.String()
+		if !strings.Contains(logText, "localvault.save_registry_failed") {
+			t.Fatalf("expected save_registry_failed warning log, got %q", logText)
+		}
+		if strings.Contains(logText, secretStateParent) || strings.Contains(logText, "HostSecretStateDir77") || strings.Contains(logText, "registry.json") {
+			t.Fatalf("slog.Warn leaked host state directory path: %q", logText)
 		}
 
 		// In-memory record must be rolled back completely to read_only / OriginalLabel.
@@ -1287,4 +1302,261 @@ func TestSecurityColonADSAndNestedCanonicalComponents(t *testing.T) {
 		_, _, rerr := SafeResolveFile(vaultDir, rel)
 		assertVaultErrCode(t, rerr, ErrCodeSensitivePath)
 	}
+}
+
+// Round 3 (P2-1 & P3-1): List/blockquote container-relative 4-space and tab fences,
+// plus top-level 4-space indented code blocks excluded in both ParseMarkdown and findHeadingLineRange.
+func TestListContainerFencesAndIndentedCodeBlocks(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := createTestVault(t, true)
+
+	bulletDoc := "# Bullet Container\n\n" +
+		"- item\n\n" +
+		"    ```markdown\n" +
+		"    #fake-list-tag [[FakeListLink]]\n" +
+		"    ## Fake List Heading\n" +
+		"    ```\n\n" +
+		"#after-list-tag\n" +
+		"[[AfterLink]]\n" +
+		"## Real After Heading\n\n" +
+		"Real after body.\n"
+
+	orderedAndTabDoc := "# Ordered And Tab\n\n" +
+		"1. ordered item\n\n" +
+		"    ```markdown\n" +
+		"    #fake-ordered-tag [[FakeOrderedLink]]\n" +
+		"    ## Fake Ordered Heading\n" +
+		"    ```\n\n" +
+		"- tab list item\n\n" +
+		"\t```markdown\n" +
+		"\t#fake-tab-tag [[FakeTabLink]]\n" +
+		"\t## Fake Tab Heading\n" +
+		"\t```\n\n" +
+		"> - quoted list item\n" +
+		">\n" +
+		">     ```markdown\n" +
+		">     #fake-bq-tag [[FakeBQLink]]\n" +
+		">     ```\n" +
+		">\n" +
+		"> #real-bq-tag\n\n" +
+		"## Real Ordered After\n\n" +
+		"#real-ordered-tag [[RealOrderedLink]]\n"
+
+	indentedDoc := "# Top\n\n" +
+		"    ## Fake Indented Heading\n" +
+		"    #fake-indented-tag [[FakeIndentedLink]]\n" +
+		"    fake-indented-body\n\n" +
+		"## Real Heading\n\n" +
+		"Real indented-after body #real-after-indented [[RealAfterIndented]].\n"
+
+	for rel, body := range map[string]string{
+		"Bullet.md":   bulletDoc,
+		"Ordered.md":  orderedAndTabDoc,
+		"Indented.md": indentedDoc,
+	} {
+		if err := os.WriteFile(filepath.Join(vaultDir, rel), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertTagPresence := func(name string, parsed ParsedNote, want, forbid []string) {
+		t.Helper()
+		set := map[string]bool{}
+		for _, tg := range parsed.Tags {
+			set[tg] = true
+		}
+		for _, w := range want {
+			if !set[w] {
+				t.Fatalf("%s: expected tag %q in %v", name, w, parsed.Tags)
+			}
+		}
+		for _, f := range forbid {
+			if set[f] {
+				t.Fatalf("%s: forbidden tag %q leaked into %v", name, f, parsed.Tags)
+			}
+		}
+	}
+	assertLinkTargets := func(name string, parsed ParsedNote, want, forbid []string) {
+		t.Helper()
+		set := map[string]bool{}
+		for _, lk := range parsed.Links {
+			set[lk.RawTarget] = true
+		}
+		for _, w := range want {
+			if !set[w] {
+				t.Fatalf("%s: expected link %q in %+v", name, w, parsed.Links)
+			}
+		}
+		for _, f := range forbid {
+			if set[f] {
+				t.Fatalf("%s: forbidden link %q leaked into %+v", name, f, parsed.Links)
+			}
+		}
+	}
+
+	pBullet := ParseMarkdown("Bullet.md", bulletDoc)
+	assertTagPresence("Bullet.md", pBullet, []string{"after-list-tag"}, []string{"fake-list-tag"})
+	assertLinkTargets("Bullet.md", pBullet, []string{"AfterLink"}, []string{"FakeListLink"})
+	for _, ch := range pBullet.Chunks {
+		if strings.Contains(ch.HeadingPath, "Fake List Heading") {
+			t.Fatalf("Bullet.md extracted heading inside list fence: %+v", ch)
+		}
+	}
+
+	pOrdered := ParseMarkdown("Ordered.md", orderedAndTabDoc)
+	assertTagPresence("Ordered.md", pOrdered, []string{"real-ordered-tag", "real-bq-tag"}, []string{"fake-ordered-tag", "fake-tab-tag", "fake-bq-tag"})
+	assertLinkTargets("Ordered.md", pOrdered, []string{"RealOrderedLink"}, []string{"FakeOrderedLink", "FakeTabLink", "FakeBQLink"})
+
+	pIndented := ParseMarkdown("Indented.md", indentedDoc)
+	assertTagPresence("Indented.md", pIndented, []string{"real-after-indented"}, []string{"fake-indented-tag"})
+	assertLinkTargets("Indented.md", pIndented, []string{"RealAfterIndented"}, []string{"FakeIndentedLink"})
+	for _, ch := range pIndented.Chunks {
+		if strings.Contains(ch.HeadingPath, "Fake Indented Heading") {
+			t.Fatalf("Indented.md extracted heading inside 4-space indented code block: %+v", ch)
+		}
+	}
+
+	svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+	st, err := svc.Mount(ctx, MountRequest{RootPath: vaultDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify findHeadingLineRange ignores headings inside list fences and 4-space indented code blocks.
+	bulletLines := strings.Split(strings.TrimSuffix(bulletDoc, "\n"), "\n")
+	if _, _, found := findHeadingLineRange(bulletLines, "Fake List Heading"); found {
+		t.Fatal("findHeadingLineRange matched heading inside list-indented code fence")
+	}
+	indentedLines := strings.Split(strings.TrimSuffix(indentedDoc, "\n"), "\n")
+	if _, _, found := findHeadingLineRange(indentedLines, "Fake Indented Heading"); found {
+		t.Fatal("findHeadingLineRange matched heading inside 4-space indented code block")
+	}
+
+	readReal, err := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "Indented.md", Heading: "Real Heading"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(readReal.Content, "fake-indented-body") || !strings.Contains(readReal.Content, "Real indented-after body") {
+		t.Fatalf("Read Real Heading returned wrong section: %q", readReal.Content)
+	}
+}
+
+// Round 3 (P3-2): Inline tag extraction rejects HTML attributes, quoted strings,
+// and Markdown link reference definitions while preserving legitimate CJK/punctuation tags.
+func TestInlineTagHTMLAttributesQuotesAndRefDefs(t *testing.T) {
+	doc := strings.Join([]string{
+		"# HTML Quotes And RefDefs",
+		`HTML <a href="#secret-section">x</a> and <div title="a > b" data-x="#hidden-attr">ok</div>`,
+		`Quoted "#quoted-tag" and '#single-quoted' and comparison x < 5 #after-lt`,
+		"[Jump][jump]",
+		"",
+		"[ref]: #ref-tag",
+		"[jump]: #def-section",
+		"(#paren-tag),#comma-tag \u5b8c\u6210\uff01#cjk-bang \uff08\u8bf4\u660e\uff09#cjk-paren \u300c\u6807\u9898\u300d#cjk-quote \u300a\u4e66\u300b#cjk-book",
+	}, "\n")
+
+	parsed := ParseMarkdown("HtmlTags.md", doc)
+	got := map[string]bool{}
+	for _, tg := range parsed.Tags {
+		got[tg] = true
+	}
+
+	for _, want := range []string{"after-lt", "paren-tag", "comma-tag", "cjk-bang", "cjk-paren", "cjk-quote", "cjk-book"} {
+		if !got[want] {
+			t.Fatalf("expected legitimate tag %q in %v", want, parsed.Tags)
+		}
+	}
+	for _, bad := range []string{"secret-section", "hidden-attr", "quoted-tag", "single-quoted", "ref-tag", "def-section"} {
+		if got[bad] {
+			t.Fatalf("forbidden false tag %q extracted into %v", bad, parsed.Tags)
+		}
+	}
+}
+
+// Round 3 (P3-3): Transient directory ReadDir errors during WalkDir preserve indexed notes
+// in the affected subtree, while permanent ErrNotExist/ErrPermission errors still evict.
+func TestSyncWalkDirTransientSubtreePreservedPermanentEvicted(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	for _, rel := range []string{
+		"Projects/Active.md",
+		"Projects/Nested/Deep.md",
+		"ProjectsOther/Sibling.md",
+		"LockedDir/Secret.md",
+		"Deleted.md",
+	} {
+		full := filepath.Join(vaultDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		token := strings.NewReplacer("/", "-", ".md", "").Replace(strings.ToLower(rel))
+		if err := os.WriteFile(full, []byte("# "+rel+"\n\ntoken-"+token+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := OpenVaultStore(filepath.Join(base, "index.sqlite"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if _, err := store.Sync(ctx, "lvlt_walk1234", "WalkVault", vaultDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove Deleted.md on disk; simulate transient EIO on Projects/ and permanent ErrPermission on LockedDir/.
+	if err := os.Remove(filepath.Join(vaultDir, "Deleted.md")); err != nil {
+		t.Fatal(err)
+	}
+	store.walkDirFn = func(fsys fs.FS, root string, fn fs.WalkDirFunc) error {
+		return fs.WalkDir(fsys, root, func(rel string, d fs.DirEntry, werr error) error {
+			if rel == "Projects" {
+				if err := fn(rel, d, &os.PathError{Op: "readdirent", Path: rel, Err: syscall.EIO}); err != nil {
+					return err
+				}
+				return fs.SkipDir
+			}
+			if rel == "LockedDir" {
+				if err := fn(rel, d, &os.PathError{Op: "open", Path: rel, Err: os.ErrPermission}); err != nil {
+					return err
+				}
+				return fs.SkipDir
+			}
+			return fn(rel, d, werr)
+		})
+	}
+
+	if _, err := store.Sync(ctx, "lvlt_walk1234", "WalkVault", vaultDir, false); err != nil {
+		t.Fatalf("Sync with transient+permanent WalkDir errors failed: %v", err)
+	}
+
+	rec := VaultRecord{VaultID: "lvlt_walk1234", VaultName: "WalkVault", RootPath: vaultDir}
+	mustFind := func(query, wantPath string) {
+		t.Helper()
+		hits, serr := store.Search(ctx, rec, SearchRequest{Query: query}, 5)
+		if serr != nil || len(hits) != 1 || hits[0].RelPath != wantPath {
+			t.Fatalf("expected %q to match %q, got hits=%+v err=%v", query, wantPath, hits, serr)
+		}
+	}
+	mustNotFind := func(query string) {
+		t.Helper()
+		hits, serr := store.Search(ctx, rec, SearchRequest{Query: query}, 5)
+		if serr != nil || len(hits) != 0 {
+			t.Fatalf("expected %q to be evicted (0 hits), got hits=%+v err=%v", query, hits, serr)
+		}
+	}
+
+	// Transient EIO subtree notes and unaffected sibling must remain indexed.
+	mustFind("token-projects-active", "Projects/Active.md")
+	mustFind("token-projects-nested-deep", "Projects/Nested/Deep.md")
+	mustFind("token-projectsother-sibling", "ProjectsOther/Sibling.md")
+	// Permanent ErrPermission subtree and deleted file must be evicted.
+	mustNotFind("token-lockeddir-secret")
+	mustNotFind("token-deleted")
 }

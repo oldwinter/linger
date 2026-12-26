@@ -48,6 +48,7 @@ var (
 	wikilinkRe   = regexp.MustCompile(`(!?)\[\[([^\]\r\n]+)\]\]`)
 	hexColorRe   = regexp.MustCompile(`^[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$`)
 	pureDigitsRe = regexp.MustCompile(`^[0-9]+$`)
+	linkRefDefRe = regexp.MustCompile(`^[ ]{0,3}\[[^\[\]\r\n]+\]:\s*\S`)
 )
 
 // ParseMarkdown extracts YAML frontmatter, heading hierarchy, inline tags,
@@ -117,19 +118,15 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		chunkBuf = nil
 	}
 
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
+	blockState := newMarkdownBlockState()
 
 	for idx := bodyStart; idx < len(lines); idx++ {
 		lineNo := idx + 1
 		line := lines[idx]
 		trimmed := strings.TrimSpace(line)
 
-		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(line, inFence, fenceChar, fenceLen); isFenceLine {
-			inFence = nextInFence
-			fenceChar = nextChar
-			fenceLen = nextLen
+		content, isCode := blockState.step(line)
+		if isCode {
 			if len(chunkBuf) == 0 {
 				chunkStartLine = lineNo
 			}
@@ -137,8 +134,8 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 			continue
 		}
 
-		if !inFence {
-			if m := atxHeadingRe.FindStringSubmatch(trimmed); m != nil {
+		if content != "" {
+			if m := atxHeadingRe.FindStringSubmatch(content); m != nil {
 				level := len(m[1])
 				headingText := strings.TrimSpace(m[2])
 				if level == 1 && !firstH1Seen && !hasFrontmatterTitle && headingText != "" {
@@ -161,7 +158,7 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 				}
 			}
 
-			cleanedLine := stripInlineCode(line)
+			cleanedLine := stripInlineCode(content)
 			for _, tag := range extractInlineTags(cleanedLine) {
 				tagSet[tag] = true
 			}
@@ -383,43 +380,233 @@ func normalizeTag(raw string) string {
 	return strings.ToLower(t)
 }
 
-func updateFenceState(line string, inFence bool, fenceChar byte, fenceLen int) (nextInFence bool, nextChar byte, nextLen int, isFenceLine bool) {
-	// Per CommonMark section 4.5, a code fence may be indented by at most 3 spaces (never 4+ spaces or tabs).
-	indent := 0
-	for indent < len(line) && line[indent] == ' ' {
-		indent++
+// markdownBlockState tracks CommonMark blockquote/list container indentation,
+// fenced code blocks (section 4.5), and indented code blocks (section 4.4)
+// across both ParseMarkdown and findHeadingLineRange.
+type markdownBlockState struct {
+	inFence             bool
+	fenceChar           byte
+	fenceLen            int
+	fenceContainer      int
+	fenceQuoteDepth     int
+	inIndentedCode      bool
+	containerIndent     int
+	containerQuoteDepth int
+	inParagraph         bool
+}
+
+func newMarkdownBlockState() markdownBlockState {
+	return markdownBlockState{}
+}
+
+func stripBlockquoteAndMeasureIndent(line string) (afterIndent string, indent, quoteDepth int) {
+	i := 0
+	lineCol := 0
+	baseCol := 0
+	n := len(line)
+
+	// Strip zero or more CommonMark blockquote markers (`>` preceded by 0..3 spaces).
+	for i < n {
+		j := i
+		c := lineCol
+		for j < n {
+			if line[j] == ' ' {
+				c++
+				j++
+			} else if line[j] == '\t' {
+				c += 4 - (c % 4)
+				j++
+			} else {
+				break
+			}
+		}
+		if j < n && line[j] == '>' && c-baseCol <= 3 {
+			quoteDepth++
+			i = j + 1
+			lineCol = c + 1
+			if i < n && line[i] == ' ' {
+				i++
+				lineCol++
+				baseCol = lineCol
+			} else if i < n && line[i] == '\t' {
+				// Per CommonMark section 2.2, the optional space after '>' consumes
+				// one column from the tab stop and the remaining columns count as indent.
+				baseCol = lineCol + 1
+				lineCol += 4 - (lineCol % 4)
+				i++
+			} else {
+				baseCol = lineCol
+			}
+			continue
+		}
+		break
 	}
-	if indent >= 4 || (indent < len(line) && line[indent] == '\t') {
-		return inFence, fenceChar, fenceLen, false
+
+	for i < n {
+		if line[i] == ' ' {
+			lineCol++
+			i++
+		} else if line[i] == '\t' {
+			lineCol += 4 - (lineCol % 4)
+			i++
+		} else {
+			break
+		}
 	}
-	afterIndent := line[indent:]
+	return line[i:], lineCol - baseCol, quoteDepth
+}
+
+func parseListMarkerWidth(afterIndent string, startCol int) (contentOffset int, ok bool) {
+	n := len(afterIndent)
+	if n == 0 {
+		return 0, false
+	}
+	markerEnd := 0
+	switch afterIndent[0] {
+	case '-', '*', '+':
+		markerEnd = 1
+	default:
+		for markerEnd < n && markerEnd < 9 && afterIndent[markerEnd] >= '0' && afterIndent[markerEnd] <= '9' {
+			markerEnd++
+		}
+		if markerEnd == 0 || markerEnd >= n || (afterIndent[markerEnd] != '.' && afterIndent[markerEnd] != ')') {
+			return 0, false
+		}
+		markerEnd++
+	}
+	if markerEnd == n {
+		return markerEnd + 1, true
+	}
+	if afterIndent[markerEnd] != ' ' && afterIndent[markerEnd] != '\t' {
+		return 0, false
+	}
+	wsCols := 0
+	col := startCol + markerEnd
+	j := markerEnd
+	for j < n {
+		if afterIndent[j] == ' ' {
+			wsCols++
+			col++
+			j++
+		} else if afterIndent[j] == '\t' {
+			step := 4 - (col % 4)
+			wsCols += step
+			col += step
+			j++
+		} else {
+			break
+		}
+	}
+	if j == n || wsCols >= 5 {
+		// Per CommonMark section 5.2, an empty list item or one starting with an indented
+		// code block uses a single space after the marker for its content column.
+		wsCols = 1
+	}
+	return markerEnd + wsCols, true
+}
+
+func matchFenceMarker(afterIndent string) (ch byte, count int, rest string, ok bool) {
 	if len(afterIndent) < 3 {
-		return inFence, fenceChar, fenceLen, false
+		return 0, 0, "", false
 	}
-	ch := afterIndent[0]
+	ch = afterIndent[0]
 	if ch != '`' && ch != '~' {
-		return inFence, fenceChar, fenceLen, false
+		return 0, 0, "", false
 	}
-	count := 0
 	for count < len(afterIndent) && afterIndent[count] == ch {
 		count++
 	}
 	if count < 3 {
-		return inFence, fenceChar, fenceLen, false
+		return 0, 0, "", false
 	}
-	rest := afterIndent[count:]
-	if !inFence {
-		// Per CommonMark section 4.5, a backtick opening fence info string must not contain backticks.
-		if ch == '`' && strings.IndexByte(rest, '`') >= 0 {
-			return false, 0, 0, false
+	return ch, count, afterIndent[count:], true
+}
+
+func (s *markdownBlockState) step(line string) (content string, isCode bool) {
+	afterIndent, indent, quoteDepth := stripBlockquoteAndMeasureIndent(line)
+
+	// Leaving a blockquote closes any fenced block opened inside it.
+	if s.inFence && quoteDepth < s.fenceQuoteDepth {
+		s.inFence = false
+		s.fenceChar = 0
+		s.fenceLen = 0
+		s.fenceContainer = 0
+		s.fenceQuoteDepth = 0
+	}
+
+	if afterIndent == "" {
+		if s.inFence {
+			return "", true
 		}
-		return true, ch, count, true
+		s.inParagraph = false
+		return "", false
 	}
-	// Per CommonMark section 4.5, a closing fence must have no trailing non-whitespace characters.
-	if ch == fenceChar && count >= fenceLen && strings.TrimSpace(rest) == "" {
-		return false, 0, 0, true
+
+	if s.inFence {
+		if indent <= s.fenceContainer+3 {
+			if ch, count, rest, ok := matchFenceMarker(afterIndent); ok &&
+				ch == s.fenceChar && count >= s.fenceLen && strings.TrimSpace(rest) == "" {
+				s.inFence = false
+				s.fenceChar = 0
+				s.fenceLen = 0
+				s.fenceContainer = 0
+				s.fenceQuoteDepth = 0
+			}
+		}
+		return "", true
 	}
-	return inFence, fenceChar, fenceLen, false
+
+	if quoteDepth != s.containerQuoteDepth {
+		s.containerIndent = 0
+		s.containerQuoteDepth = quoteDepth
+		s.inIndentedCode = false
+		s.inParagraph = false
+	}
+
+	// Dedenting below an active list container exits the list unless a new list marker starts here.
+	if indent < s.containerIndent {
+		s.containerIndent = 0
+	}
+
+	// CommonMark section 4.4: indented code blocks are >= containerIndent+4 and cannot
+	// interrupt an active paragraph.
+	if indent >= s.containerIndent+4 && (s.inIndentedCode || !s.inParagraph) {
+		s.inIndentedCode = true
+		return "", true
+	}
+	s.inIndentedCode = false
+
+	// CommonMark section 4.5: fenced code blocks may be indented up to containerIndent+3
+	// and can interrupt a paragraph.
+	if indent <= s.containerIndent+3 {
+		if ch, count, rest, ok := matchFenceMarker(afterIndent); ok {
+			if ch != '`' || strings.IndexByte(rest, '`') < 0 {
+				s.inFence = true
+				s.fenceChar = ch
+				s.fenceLen = count
+				s.fenceContainer = s.containerIndent
+				s.fenceQuoteDepth = quoteDepth
+				s.inParagraph = false
+				return "", true
+			}
+		}
+	}
+
+	// Track active bullet / ordered list container column for nested fenced or indented blocks.
+	if indent <= s.containerIndent+3 {
+		if width, ok := parseListMarkerWidth(afterIndent, indent); ok {
+			s.containerIndent = indent + width
+			s.containerQuoteDepth = quoteDepth
+		}
+	}
+
+	trimmed := strings.TrimSpace(afterIndent)
+	if atxHeadingRe.MatchString(trimmed) {
+		s.inParagraph = false
+	} else {
+		s.inParagraph = true
+	}
+	return trimmed, false
 }
 
 func stripInlineCode(line string) string {
@@ -474,7 +661,7 @@ func isTagBoundaryRune(r rune) bool {
 		return false
 	}
 	switch r {
-	case '/', '-', '_', '#', '\\', '&':
+	case '/', '-', '_', '#', '\\', '&', '"', '\'':
 		return false
 	default:
 		return true
@@ -485,9 +672,23 @@ func isTagStartRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
-func markdownLinkDestMask(runes []rune) []bool {
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+func excludedTagMask(runes []rune) []bool {
 	n := len(runes)
 	var mask []bool
+	markRange := func(start, end int) {
+		if mask == nil {
+			mask = make([]bool, n)
+		}
+		for k := start; k < end; k++ {
+			mask[k] = true
+		}
+	}
+
+	// Mask Markdown inline link destinations `](...)` with nested/escaped paren support.
 	for i := 0; i < n-1; i++ {
 		if runes[i] != ']' || runes[i+1] != '(' {
 			continue
@@ -508,31 +709,60 @@ func markdownLinkDestMask(runes []rune) []bool {
 			p++
 		}
 		if depth == 0 {
-			if mask == nil {
-				mask = make([]bool, n)
-			}
-			for k := i + 2; k < p-1; k++ {
-				mask[k] = true
-			}
+			markRange(i+2, p-1)
 			i = p - 1
 		}
 	}
+
+	// Mask HTML tags and attributes (e.g. `<a href="#secret-section">`) while
+	// leaving bare comparisons like `x < 5 #tag` untouched.
+	for i := 0; i < n-1; i++ {
+		if runes[i] != '<' {
+			continue
+		}
+		next := runes[i+1]
+		if !isASCIILetter(next) && next != '/' && next != '!' {
+			continue
+		}
+		var quote rune
+		p := i + 2
+		for p < n {
+			ch := runes[p]
+			if quote != 0 {
+				if ch == quote {
+					quote = 0
+				}
+			} else if ch == '"' || ch == '\'' {
+				quote = ch
+			} else if ch == '>' {
+				markRange(i, p+1)
+				i = p
+				break
+			}
+			p++
+		}
+	}
+
 	return mask
 }
 
 func extractInlineTags(line string) []string {
+	// Markdown link reference definitions (`[label]: #dest`) never carry inline tags.
+	if linkRefDefRe.MatchString(line) {
+		return nil
+	}
 	var tags []string
 	runes := []rune(line)
 	n := len(runes)
-	inLinkDest := markdownLinkDestMask(runes)
+	excluded := excludedTagMask(runes)
 	for i := 0; i < n; i++ {
 		if runes[i] != '#' {
 			continue
 		}
-		if inLinkDest != nil && inLinkDest[i] {
+		if excluded != nil && excluded[i] {
 			continue
 		}
-		// Must be start of line or preceded by whitespace / non-path punctuation,
+		// Must be start of line or preceded by whitespace / non-quote non-path punctuation,
 		// and never an Obsidian self-heading wikilink [[#Heading]].
 		if i > 0 {
 			prev := runes[i-1]

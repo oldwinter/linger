@@ -104,6 +104,22 @@ type VaultStore struct {
 	countsValid  bool
 	now          func() time.Time
 	readNoteFn   func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
+	walkDirFn    func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
+}
+
+func isUnderSkippedDir(relPath string, skipped map[string]bool) bool {
+	if len(skipped) == 0 {
+		return false
+	}
+	if skipped[""] {
+		return true
+	}
+	for prefix := range skipped {
+		if relPath == prefix || strings.HasPrefix(relPath, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -245,12 +261,26 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 
 	var candidates []indexedFileCandidate
 	seen := map[string]bool{}
-	walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
+	skippedDirPrefixes := map[string]bool{}
+	walkFn := s.walkDirFn
+	if walkFn == nil {
+		walkFn = fs.WalkDir
+	}
+	walkErr := walkFn(root.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if werr != nil {
-			//nolint:nilerr // intentionally skip unreadable entries while scanning user vault
+			// Preserve indexed notes under directories that hit transient read errors
+			// (e.g. EIO, EMFILE, EBUSY); permanent missing/permission errors still evict.
+			if !errors.Is(werr, os.ErrNotExist) && !errors.Is(werr, os.ErrPermission) {
+				normDir := path.Clean(strings.ReplaceAll(rel, `\`, "/"))
+				if normDir == "." {
+					skippedDirPrefixes[""] = true
+				} else {
+					skippedDirPrefixes[normDir] = true
+				}
+			}
 			return nil
 		}
 		if rel == "." {
@@ -306,7 +336,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	var removedIDs []int64
 	if !forceFull {
 		for rel, st := range existing {
-			if !seen[rel] {
+			if !seen[rel] && !isUnderSkippedDir(rel, skippedDirPrefixes) {
 				removedIDs = append(removedIDs, st.noteID)
 			}
 		}

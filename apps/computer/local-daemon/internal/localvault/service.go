@@ -100,7 +100,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		vaults:         map[string]*mountedVault{},
 	}
 	if err := svc.loadRegistry(); err != nil {
-		slog.Warn("localvault.load_registry_failed", "error", err)
+		slog.Warn("localvault.load_registry_failed", "error", sanitizeLogError(err, "Failed to load local vault registry"))
 	}
 	return svc, nil
 }
@@ -156,12 +156,26 @@ func (s *Service) loadRegistry() error {
 		}
 		mv, err := s.openMountedVault(rec)
 		if err != nil {
-			slog.Warn("localvault.open_persisted_failed", "vault_id", rec.VaultID, "error", err)
+			slog.Warn("localvault.open_persisted_failed", "vault_id", rec.VaultID, "error", sanitizeLogError(err, "Failed to open persisted local vault index"))
 			continue
 		}
 		s.vaults[rec.VaultID] = mv
 	}
 	return nil
+}
+
+func sanitizeLogError(err error, fallback string) string {
+	if err == nil {
+		return ""
+	}
+	var ve *VaultError
+	if errors.As(err, &ve) {
+		if ve.Code != "" {
+			return ve.Code + ": " + ve.Message
+		}
+		return ve.Message
+	}
+	return describeSafeFSError(err, fallback)
 }
 
 func sanitizeServiceError(err error, fallback string) error {
@@ -198,7 +212,7 @@ func (s *Service) saveRegistryLocked() error {
 	}
 	encoded = append(encoded, '\n')
 	if err := pfs.WriteFile(s.registryPath, encoded, false); err != nil {
-		slog.Warn("localvault.save_registry_failed", "error", err)
+		slog.Warn("localvault.save_registry_failed", "error", sanitizeLogError(err, "Failed to persist local vault registry"))
 		return newVaultError(ErrCodeInternal, describeSafeFSError(err, "Failed to persist local vault registry"), http.StatusInternalServerError)
 	}
 	return nil
@@ -305,7 +319,7 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	mv, err := s.openMountedVault(rec)
 	if err != nil {
 		s.mu.Unlock()
-		slog.Warn("localvault.open_store_failed", "vault_id", rec.VaultID, "error", err)
+		slog.Warn("localvault.open_store_failed", "vault_id", rec.VaultID, "error", sanitizeLogError(err, "Failed to initialize local vault index"))
 		return VaultStatus{}, sanitizeServiceError(err, "Failed to initialize local vault index")
 	}
 	s.vaults[rec.VaultID] = mv
@@ -322,7 +336,7 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	s.mu.Unlock()
 
 	if _, err := snap.store.Sync(ctx, snap.record.VaultID, snap.record.VaultName, snap.record.RootPath, false); err != nil {
-		slog.Warn("localvault.initial_sync_failed", "vault_id", snap.record.VaultID, "error", err)
+		slog.Warn("localvault.initial_sync_failed", "vault_id", snap.record.VaultID, "error", sanitizeLogError(err, "Initial local vault sync failed"))
 	}
 	return s.statusFor(ctx, snap, true), nil
 }
@@ -355,7 +369,7 @@ func (s *Service) Unmount(selector string) error {
 		_ = os.Remove(idxBase + suffix)
 	}
 	if closeErr != nil {
-		slog.Warn("localvault.unmount_close_failed", "vault_id", vaultID, "error", closeErr)
+		slog.Warn("localvault.unmount_close_failed", "vault_id", vaultID, "error", sanitizeLogError(closeErr, "Failed to close local vault index"))
 		return sanitizeServiceError(closeErr, "Failed to close local vault index")
 	}
 	return nil
@@ -977,20 +991,14 @@ func findHeadingLineRange(lines []string, queryHeading string) (startLine, endLi
 	if want == "" {
 		return 0, 0, false
 	}
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
+	blockState := newMarkdownBlockState()
 	matchLevel := 0
 	for i, line := range lines {
-		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(line, inFence, fenceChar, fenceLen); isFenceLine {
-			inFence, fenceChar, fenceLen = nextInFence, nextChar, nextLen
+		content, isCode := blockState.step(line)
+		if isCode || content == "" {
 			continue
 		}
-		if inFence {
-			continue
-		}
-		trimmed := strings.TrimSpace(line)
-		m := atxHeadingRe.FindStringSubmatch(trimmed)
+		m := atxHeadingRe.FindStringSubmatch(content)
 		if m == nil {
 			continue
 		}
