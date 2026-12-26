@@ -64,8 +64,17 @@ export function FolderNeedsYouBadge({
         setTooltipPos(null);
       }
     };
+    const handleViewportChange = () => {
+      setTooltipPos(null);
+    };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleViewportChange, true);
+    window.addEventListener("resize", handleViewportChange, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("resize", handleViewportChange, true);
+    };
   }, [tooltipPos]);
 
   if (summary.pendingCount <= 0) return null;

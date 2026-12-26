@@ -18,6 +18,7 @@ import {
   QUESTION_PREVIEW_MAX_HEIGHT_PX,
   QUESTION_PREVIEW_MIN_HEIGHT_PX,
   QUESTION_SHORT_VIEWPORT_PX,
+  scrollContainerToTop,
 } from "./question-sticky-context";
 
 const OWNER = {
@@ -528,5 +529,212 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
     expect(
       screen.queryByTestId("question-sticky-context-strip"),
     ).not.toBeInTheDocument();
+  });
+
+  it("in ultra-short (<148px) Back to draft mode, Cmd+Enter and Ctrl+Enter in textarea submit instead of jumping back to draft", async () => {
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const singleCard = makeQuestionCard({
+      question: {
+        questions: [
+          {
+            id: "single-short",
+            input: "radio",
+            options: [
+              { id: "opt-1", label: "Keep rollout incremental for week one" },
+              { id: "opt-2", label: "Open to all members right away" },
+            ],
+            prompt: "Confirm rollout pacing in short viewport",
+          },
+        ],
+      },
+    });
+
+    render(
+      <QuestionDecision
+        card={singleCard}
+        currentActorId={OWNER.id}
+        messageId="msg-short-submit"
+        onDecision={onDecision}
+        roomId="room-1"
+        tenantId="tenant-a"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Other…" }));
+    const textarea = screen.getByTestId<HTMLTextAreaElement>(
+      "question-other-textarea",
+    );
+    fireEvent.change(textarea, { target: { value: "Ship on Wednesday" } });
+    textarea.focus();
+    textarea.setSelectionRange(0, 4);
+
+    const scrollBody = screen.getByTestId("question-card-scroll-body");
+    setScrollContainerHeight(scrollBody, 132);
+    scrollBody.scrollTop = 140;
+    fireEvent.scroll(scrollBody);
+
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    // Cmd+Enter submits instead of triggering Back to draft.
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
+    expect(onDecision).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        answers: { "single-short": "Ship on Wednesday" },
+        decision: "submit",
+      }),
+    );
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+    expect(scrollBody.scrollTop).toBe(0);
+
+    // Ctrl+Enter also submits instead of triggering Back to draft.
+    fireEvent.keyDown(textarea, { ctrlKey: true, key: "Enter" });
+    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+  });
+
+  it("in ultra-short (<148px) Back to draft mode, Enter on Next/Send or a ChoiceRow button activates that control instead of pulling focus back to textarea", () => {
+    render(
+      <QuestionDecision
+        card={makeQuestionCard()}
+        currentActorId={OWNER.id}
+        messageId="msg-short-controls"
+        onDecision={vi.fn()}
+        roomId="room-1"
+        tenantId="tenant-a"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Other…" }));
+    const textarea = screen.getByTestId<HTMLTextAreaElement>(
+      "question-other-textarea",
+    );
+    fireEvent.change(textarea, { target: { value: "Draft note" } });
+    textarea.focus();
+    textarea.setSelectionRange(0, 5);
+
+    const scrollBody = screen.getByTestId("question-card-scroll-body");
+    setScrollContainerHeight(scrollBody, 132);
+    scrollBody.scrollTop = 140;
+    fireEvent.scroll(scrollBody);
+
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    // Pressing Enter on a ChoiceRow button must not be intercepted by Back to draft.
+    const choiceButton = screen.getByRole("button", {
+      name: "Keep rollout incremental for week one",
+    });
+    choiceButton.focus();
+    const choiceEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    choiceButton.dispatchEvent(choiceEnter);
+    expect(choiceEnter.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(choiceButton);
+    expect(scrollBody.scrollTop).toBe(0);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    // Pressing Enter on Next button must not be intercepted and clicking it advances to step 2.
+    const nextButton = screen.getByRole("button", { name: "Next" });
+    nextButton.focus();
+    const nextEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    nextButton.dispatchEvent(nextEnter);
+    expect(nextEnter.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(nextButton);
+    expect(scrollBody.scrollTop).toBe(0);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    fireEvent.click(nextButton);
+    expect(
+      screen.getByText("Which day works best for the announcement?"),
+    ).toBeVisible();
+  });
+
+  it("in ultra-short (<148px) Back to draft mode, Escape and plain unmodified Enter on Back to draft or textarea still restore exact scrollTop, focus, and selection", () => {
+    render(
+      <QuestionDecision
+        card={makeQuestionCard()}
+        currentActorId={OWNER.id}
+        messageId="msg-short-restore"
+        onDecision={vi.fn()}
+        roomId="room-1"
+        tenantId="tenant-a"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Other…" }));
+    const textarea = screen.getByTestId<HTMLTextAreaElement>(
+      "question-other-textarea",
+    );
+    fireEvent.change(textarea, {
+      target: { value: "Preserve exact caret range here" },
+    });
+    textarea.focus();
+    textarea.setSelectionRange(9, 20);
+
+    const scrollBody = screen.getByTestId("question-card-scroll-body");
+    setScrollContainerHeight(scrollBody, 132);
+    scrollBody.scrollTop = 152;
+    fireEvent.scroll(scrollBody);
+
+    // 1. Escape restores exact scrollTop, focus, and selection.
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    textarea.blur();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(scrollBody.scrollTop).toBe(152);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(9);
+    expect(textarea.selectionEnd).toBe(20);
+
+    // 2. Plain unmodified Enter on Back to draft button restores exact state.
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    const backBtn = screen.getByTestId("question-back-to-draft-button");
+    backBtn.focus();
+    fireEvent.keyDown(backBtn, { key: "Enter" });
+    expect(scrollBody.scrollTop).toBe(152);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(9);
+    expect(textarea.selectionEnd).toBe(20);
+
+    // 3. Plain unmodified Enter on textarea restores exact state.
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    textarea.focus();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(scrollBody.scrollTop).toBe(152);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(9);
+    expect(textarea.selectionEnd).toBe(20);
+  });
+
+  it("scrollContainerToTop preserves asynchronous smooth scroll without synchronously forcing scrollTop to 0", () => {
+    const container = document.createElement("div");
+    container.scrollTop = 160;
+    const scrollTo = vi.fn();
+    container.scrollTo = scrollTo;
+
+    scrollContainerToTop(container, true);
+    expect(scrollTo).toHaveBeenCalledWith({ behavior: "smooth", top: 0 });
+    expect(container.scrollTop).toBe(160);
+
+    // Non-smooth ("auto") resets scrollTop immediately.
+    scrollContainerToTop(container, false);
+    expect(scrollTo).toHaveBeenLastCalledWith({ behavior: "auto", top: 0 });
+    expect(container.scrollTop).toBe(0);
+
+    // Throwing scrollTo falls back to direct scrollTop = 0.
+    container.scrollTop = 90;
+    container.scrollTo = vi.fn(() => {
+      throw new Error("not implemented");
+    });
+    scrollContainerToTop(container, true);
+    expect(container.scrollTop).toBe(0);
   });
 });

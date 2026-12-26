@@ -395,6 +395,23 @@ describe("Module B: Custom folder orange Needs You badge & direct jump without e
     expect(zhTooltip.textContent).not.toMatch(JARGON_PATTERN);
     fireEvent.blur(badge);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Capture-phase scroll on a nested container and window resize both auto-close an open focused tooltip.
+    fireEvent.focus(badge);
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    const nestedScroller = document.createElement("div");
+    document.body.appendChild(nestedScroller);
+    try {
+      fireEvent.scroll(nestedScroller);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+      fireEvent.focus(badge);
+      expect(screen.getByRole("tooltip")).toBeVisible();
+      fireEvent(window, new Event("resize"));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    } finally {
+      nestedScroller.remove();
+    }
   });
 
   it("clicks directly to pending decision messages without ever expanding a collapsed folder and cycles round-robin across multiple pending items", () => {

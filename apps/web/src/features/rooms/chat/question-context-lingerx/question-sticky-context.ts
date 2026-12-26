@@ -214,8 +214,7 @@ export function scrollContainerToTop(
   if (typeof container.scrollTo === "function") {
     try {
       container.scrollTo({ behavior, top: 0 });
-      // Keep jsdom scrollTop in sync when scrollTo is mocked or no-op.
-      if (behavior === "auto" || container.scrollTop !== 0) {
+      if (behavior === "auto") {
         container.scrollTop = 0;
       }
       return;

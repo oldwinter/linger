@@ -282,13 +282,30 @@ export function useQuestionStickyContext({
         if (hasStackedModalAbove(cardRootRef.current)) return;
         const target = event.target;
         const cardRoot = cardRootRef.current;
-        if (
-          event.key === "Enter" &&
-          target instanceof Node &&
-          cardRoot &&
-          !cardRoot.contains(target)
-        ) {
-          return;
+        if (event.key === "Enter") {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            event.shiftKey
+          ) {
+            return;
+          }
+          if (
+            target instanceof Node &&
+            cardRoot &&
+            !cardRoot.contains(target)
+          ) {
+            return;
+          }
+          if (
+            target instanceof Element &&
+            target.closest(
+              'button:not([data-testid="question-back-to-draft-button"]), a, input, select, [role="button"]',
+            )
+          ) {
+            return;
+          }
         }
         event.preventDefault();
         event.stopPropagation();
