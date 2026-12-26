@@ -130,7 +130,13 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
     return { label: m.statusCanceling, tone: "warning" };
   }
   if (run.status === "skipped_precheck" && isQuotaGuardReceipt(run.summary)) {
-    return { label: gm.quotaGuardBadge, tone: "warning" };
+    const parsed = parseQuotaGuardDetail(run.summary);
+    return {
+      label: parsed?.unrescheduled
+        ? gm.quotaGuardSkippedBadge
+        : gm.quotaGuardBadge,
+      tone: "warning",
+    };
   }
   if (
     run.status === "skipped_overlap" &&
@@ -229,19 +235,34 @@ function formatGuardrailSummary(
     const parsed = parseQuotaGuardDetail(run.summary);
     if (parsed?.usedPercent !== undefined) {
       const threshold = parsed.thresholdPercent ?? 90;
-      if (parsed.resetsAt) {
-        return t(gm.quotaGuardDetailWithReset, {
+      if (parsed.unrescheduled) {
+        return t(gm.quotaGuardDetailUnrescheduled, {
           used: parsed.usedPercent,
           threshold,
-          reset: formatTabularDateTime(parsed.resetsAt, locale),
         });
+      }
+      if (parsed.resetsAt) {
+        return t(
+          parsed.isRetry
+            ? gm.quotaGuardDetailRetry
+            : gm.quotaGuardDetailWithReset,
+          {
+            used: parsed.usedPercent,
+            threshold,
+            reset: formatTabularDateTime(parsed.resetsAt, locale),
+          },
+        );
       }
       return t(gm.quotaGuardDetailNoReset, {
         used: parsed.usedPercent,
         threshold,
       });
     }
-    return t(gm.quotaGuardDetailFallback);
+    return t(
+      parsed?.unrescheduled
+        ? gm.quotaGuardDetailUnrescheduledFallback
+        : gm.quotaGuardDetailFallback,
+    );
   }
   if (
     run.status === "skipped_overlap" &&

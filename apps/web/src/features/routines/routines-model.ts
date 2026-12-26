@@ -744,6 +744,8 @@ export interface ParsedQuotaGuardDetail {
   readonly usedPercent?: number;
   readonly thresholdPercent?: number;
   readonly resetsAt?: string;
+  readonly isRetry?: boolean;
+  readonly unrescheduled?: boolean;
 }
 
 export function isQuotaGuardReceipt(
@@ -767,6 +769,8 @@ export function parseQuotaGuardDetail(
     /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))\b/u.exec(
       detail,
     );
+  const unrescheduled = detail.includes("skipped without auto-rescheduling");
+  const isRetry = !unrescheduled && detail.includes("retry at ");
   const usedPercent = usedMatch
     ? Number.parseInt(usedMatch[1]!, 10)
     : undefined;
@@ -781,6 +785,8 @@ export function parseQuotaGuardDetail(
       ? { thresholdPercent }
       : {}),
     ...(resetMatch?.[1] ? { resetsAt: resetMatch[1] } : {}),
+    ...(isRetry ? { isRetry: true } : {}),
+    ...(unrescheduled ? { unrescheduled: true } : {}),
   };
 }
 

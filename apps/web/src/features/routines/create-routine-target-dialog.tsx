@@ -42,7 +42,8 @@ export function CreateRoutineTargetDialog({
 }) {
   const t = useT();
   const [query, setQuery] = useState("");
-  const [unavailableExpanded, setUnavailableExpanded] = useState(false);
+  const [unavailableExpandedOverride, setUnavailableExpandedOverride] =
+    useState<boolean | null>(null);
   const unavailableListId = useId();
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -82,10 +83,16 @@ export function CreateRoutineTargetDialog({
   const hasAnyTargets = rooms.length > 0 || ineligibleRooms.length > 0;
   const hasAnyMatches =
     hasSelectableMatches || matchingIneligibleRooms.length > 0;
-  const showUnavailableExpanded =
-    unavailableExpanded ||
+  const autoExpandedUnavailable =
     rooms.length === 0 ||
     (normalizedQuery.length > 0 && matchingIneligibleRooms.length > 0);
+  const showUnavailableExpanded =
+    unavailableExpandedOverride ?? autoExpandedUnavailable;
+
+  function handleQueryChange(nextQuery: string) {
+    setQuery(nextQuery);
+    setUnavailableExpandedOverride(null);
+  }
 
   return (
     <ModalDialog
@@ -101,7 +108,7 @@ export function CreateRoutineTargetDialog({
           clearLabel={t(m.clearSearch)}
           containerClassName="bg-card"
           dataTestId="routine-target-search-input"
-          onChange={setQuery}
+          onChange={handleQueryChange}
           placeholder={t(m.chooseTargetSearchPlaceholder)}
           value={query}
         />
@@ -175,9 +182,7 @@ export function CreateRoutineTargetDialog({
                   data-testid="routine-target-unavailable-toggle"
                   data-voice-readonly=""
                   onClick={() =>
-                    setUnavailableExpanded((current) =>
-                      showUnavailableExpanded && !current ? false : !current,
-                    )
+                    setUnavailableExpandedOverride(!showUnavailableExpanded)
                   }
                   type="button"
                 >

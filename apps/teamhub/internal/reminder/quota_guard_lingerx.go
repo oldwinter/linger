@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,6 +27,23 @@ const (
 	// the built-in high-quota protection guard so clients can render a calm,
 	// plain-language status badge without requiring schema changes.
 	QuotaGuardDetailPrefix = "Quota guard:"
+	// QuotaGuardFallbackRetryDelay is the short bounded backoff used for
+	// one-shot / once_wait / RRULE Routines when quota blocks execution while
+	// ResetsAt is missing or stale (in the past), preventing silent consumption.
+	QuotaGuardFallbackRetryDelay = 15 * time.Minute
+	// MaxQuotaGuardFallbackRetries caps consecutive fallback retries without a
+	// future ResetsAt before honestly skipping without auto-rescheduling.
+	MaxQuotaGuardFallbackRetries = 12
+	// MaxQuotaGuardFallbackHorizon bounds total elapsed fallback deferral time
+	// from the original scheduled run_at for one-shot / once_wait Routines.
+	MaxQuotaGuardFallbackHorizon = 24 * time.Hour
+)
+
+// Exact 1:1 parity with Local Daemon's AntigravityModelBucket classification
+// (apps/computer/local-daemon/internal/provider/antigravity_bucket.go).
+var (
+	antigravityGeminiBucketPattern = regexp.MustCompile(`(?i)^(?:(?:google/)?(?:gemini|gemma)-|tab_)`)
+	antigravity3PBucketPattern     = regexp.MustCompile(`(?i)^(?:anthropic/|openai/)?(?:claude-|gpt-|o[134](?:-|$))`)
 )
 
 // QuotaGuardDecision reports the outcome of a lock-free quota telemetry check
@@ -295,29 +313,29 @@ func selectActiveAntigravityAccount(snapshot antigravityaccounts.Snapshot) (anti
 	return antigravityaccounts.Account{}, false
 }
 
+// preferredQuotaBucketFamily mirrors Local Daemon's AntigravityModelBucket
+// rules 1:1: first-party Gemini/Gemma/tab models map to "gemini", third-party
+// Claude/GPT/o1/o3/o4 models map to "3p", and empty/default/unrecognized
+// models (including deepseek) return "" ("all").
 func preferredQuotaBucketFamily(effectiveModel string) string {
-	lower := strings.ToLower(strings.TrimSpace(effectiveModel))
-	if lower == "" || lower == "antigravity-default" {
+	trimmed := strings.TrimSpace(effectiveModel)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") || strings.EqualFold(trimmed, "antigravity-default") {
 		return ""
 	}
-	switch {
-	case strings.Contains(lower, "claude"),
-		strings.Contains(lower, "anthropic"),
-		strings.Contains(lower, "gpt"),
-		strings.Contains(lower, "openai"),
-		strings.Contains(lower, "deepseek"),
-		strings.Contains(lower, "3p"),
-		strings.HasPrefix(lower, "o1"),
-		strings.HasPrefix(lower, "o3"),
-		strings.HasPrefix(lower, "o4"):
-		return "3p"
-	case strings.Contains(lower, "gemini"):
+	if antigravityGeminiBucketPattern.MatchString(trimmed) {
 		return "gemini"
-	default:
-		return ""
 	}
+	if antigravity3PBucketPattern.MatchString(trimmed) {
+		return "3p"
+	}
+	return ""
 }
 
+// selectQuotaBucket selects the matching bucket for effectiveModel. When a
+// specific bucket family ("gemini" or "3p") is identified, ONLY buckets in
+// that family or "all" are considered; if none exist in an incomplete
+// snapshot, it returns ok=false (fail open honestly) instead of crossing into
+// an unrelated model family.
 func selectQuotaBucket(buckets []antigravityaccounts.QuotaBucket, effectiveModel string) (antigravityaccounts.QuotaBucket, bool) {
 	if len(buckets) == 0 {
 		return antigravityaccounts.QuotaBucket{}, false
@@ -331,9 +349,10 @@ func selectQuotaBucket(buckets []antigravityaccounts.QuotaBucket, effectiveModel
 				matched = append(matched, b)
 			}
 		}
-		if len(matched) > 0 {
-			return highestUsageQuotaBucket(matched), true
+		if len(matched) == 0 {
+			return antigravityaccounts.QuotaBucket{}, false
 		}
+		return highestUsageQuotaBucket(matched), true
 	}
 	return highestUsageQuotaBucket(buckets), true
 }
@@ -379,11 +398,48 @@ func formatQuotaGuardDetail(d QuotaGuardDecision) string {
 	))
 }
 
+func formatQuotaGuardFallbackRetryDetail(used, threshold int, retryAt time.Time) string {
+	if threshold <= 0 {
+		threshold = DefaultQuotaGuardThresholdPercent
+	}
+	return formatFireDetail(fmt.Sprintf(
+		"%s current usage is %d%% (>=%d%% protection threshold); reset window unavailable or stale, deferred automatically to retry at %s.",
+		QuotaGuardDetailPrefix,
+		used,
+		threshold,
+		retryAt.UTC().Format(time.RFC3339),
+	))
+}
+
+func formatQuotaGuardSkippedCycleDetail(used, threshold int) string {
+	if threshold <= 0 {
+		threshold = DefaultQuotaGuardThresholdPercent
+	}
+	return formatFireDetail(fmt.Sprintf(
+		"%s current usage is %d%% (>=%d%% protection threshold); skipped this cycle and will try again on the next scheduled run.",
+		QuotaGuardDetailPrefix,
+		used,
+		threshold,
+	))
+}
+
+func formatQuotaGuardSkippedWithoutRescheduleDetail(used, threshold int, reason string) string {
+	if threshold <= 0 {
+		threshold = DefaultQuotaGuardThresholdPercent
+	}
+	return formatFireDetail(fmt.Sprintf(
+		"%s current usage is %d%% (>=%d%% protection threshold); skipped without auto-rescheduling (%s).",
+		QuotaGuardDetailPrefix,
+		used,
+		threshold,
+		reason,
+	))
+}
+
 // QuotaGuardDeferUntil returns the deterministic auto-resume timestamp
 // (ResetsAt + 30..45s jitter via DeterministicQuotaResumeAt) when decision
 // blocks execution and carries a valid ResetsAt within 7 days of now.
-// Returns nil when ResetsAt is absent, already past, or beyond 7 days so the
-// scheduler falls back to skipping normally to the next cycle.
+// Returns nil when ResetsAt is absent, already past, or beyond 7 days.
 func QuotaGuardDeferUntil(routineID string, decision QuotaGuardDecision, now time.Time) *time.Time {
 	if !decision.Blocked || decision.ResetsAt == nil || decision.ResetsAt.IsZero() {
 		return nil
@@ -395,4 +451,127 @@ func QuotaGuardDeferUntil(routineID string, decision QuotaGuardDecision, now tim
 	}
 	resumeAt := taskexecution.DeterministicQuotaResumeAt(routineID, resetsAt, nowUTC)
 	return &resumeAt
+}
+
+// QuotaGuardSchedulePlanInput captures the inputs needed to decide whether a
+// quota-blocked occurrence should defer to ResetsAt, defer to a short bounded
+// retry (preventing silent consumption of once/once_wait/RRULE on stale cache),
+// or skip honestly without auto-rescheduling.
+type QuotaGuardSchedulePlanInput struct {
+	RoutineID                 string
+	CadenceKind               string
+	Decision                  QuotaGuardDecision
+	OriginalRunAt             *time.Time
+	Now                       time.Time
+	ConsecutiveQuotaGuardRuns int
+}
+
+// QuotaGuardSchedulePlan describes the next_run_at deferral and honest receipt
+// detail for a quota-blocked Routine occurrence.
+type QuotaGuardSchedulePlan struct {
+	DeferUntil *time.Time
+	Exhausted  bool
+	Detail     string
+}
+
+// PlanQuotaGuardScheduleAction plans the safe schedule transition when the
+// quota guard blocks an occurrence. One-shot (once / once_wait) and RRULE
+// routines never get silently consumed on missing or stale/past ResetsAt: they
+// receive a bounded 15m+jitter fallback retry (up to 12 retries / 24h), and if
+// truly exhausted or reset > 7d, emit an honest skipped-without-rescheduling
+// receipt instead of claiming the run was deferred.
+func PlanQuotaGuardScheduleAction(in QuotaGuardSchedulePlanInput) QuotaGuardSchedulePlan {
+	nowUTC := in.Now.UTC()
+	used := in.Decision.UsedPercent
+	threshold := in.Decision.ThresholdPercent
+	if threshold <= 0 {
+		threshold = DefaultQuotaGuardThresholdPercent
+	}
+
+	if deferUntil := QuotaGuardDeferUntil(in.RoutineID, in.Decision, nowUTC); deferUntil != nil {
+		return QuotaGuardSchedulePlan{
+			DeferUntil: deferUntil,
+			Exhausted:  false,
+			Detail:     formatQuotaGuardDetail(in.Decision),
+		}
+	}
+
+	consumable := in.CadenceKind == "once" || in.CadenceKind == "once_wait" || in.CadenceKind == "rrule"
+	// ResetsAt explicitly known to be more than 7 days away cannot be auto-deferred.
+	if in.Decision.ResetsAt != nil && !in.Decision.ResetsAt.IsZero() &&
+		in.Decision.ResetsAt.UTC().Sub(nowUTC) > taskexecution.MaxQuotaResumeHorizon {
+		if consumable {
+			return QuotaGuardSchedulePlan{
+				DeferUntil: nil,
+				Exhausted:  true,
+				Detail:     formatQuotaGuardSkippedWithoutRescheduleDetail(used, threshold, "quota reset exceeds 7-day auto-defer horizon"),
+			}
+		}
+		return QuotaGuardSchedulePlan{
+			DeferUntil: nil,
+			Exhausted:  false,
+			Detail:     formatQuotaGuardSkippedCycleDetail(used, threshold),
+		}
+	}
+
+	if !consumable {
+		return QuotaGuardSchedulePlan{
+			DeferUntil: nil,
+			Exhausted:  false,
+			Detail:     formatQuotaGuardSkippedCycleDetail(used, threshold),
+		}
+	}
+
+	// Missing or stale/past ResetsAt on once / once_wait / RRULE: use a short
+	// bounded retry so a stale quota snapshot never eats the user's occurrence.
+	withinCount := in.ConsecutiveQuotaGuardRuns < MaxQuotaGuardFallbackRetries
+	withinHorizon := in.OriginalRunAt == nil || in.OriginalRunAt.IsZero() || nowUTC.Sub(in.OriginalRunAt.UTC()) < MaxQuotaGuardFallbackHorizon
+	if withinCount && withinHorizon {
+		retryBase := nowUTC.Add(QuotaGuardFallbackRetryDelay)
+		retryAt := taskexecution.DeterministicQuotaResumeAt(in.RoutineID, retryBase, nowUTC)
+		return QuotaGuardSchedulePlan{
+			DeferUntil: &retryAt,
+			Exhausted:  false,
+			Detail:     formatQuotaGuardFallbackRetryDetail(used, threshold, retryAt),
+		}
+	}
+
+	return QuotaGuardSchedulePlan{
+		DeferUntil: nil,
+		Exhausted:  true,
+		Detail:     formatQuotaGuardSkippedWithoutRescheduleDetail(used, threshold, "auto-defer retry limit reached"),
+	}
+}
+
+// countConsecutiveQuotaGuardRunsTx counts the trailing consecutive quota-guard
+// deferral rows for routineID within the last 24h without requiring migrations.
+func countConsecutiveQuotaGuardRunsTx(ctx context.Context, tx pgx.Tx, tenantID, routineID string, now time.Time) (int, error) {
+	cutoff := now.UTC().Add(-MaxQuotaGuardFallbackHorizon)
+	rows, err := tx.Query(ctx, `
+SELECT status, summary
+FROM routine_runs
+WHERE tenant_id = $1::text
+  AND routine_id = $2::text
+  AND started_at >= $3::timestamptz
+ORDER BY started_at DESC, id DESC
+LIMIT $4`,
+		tenantID, routineID, cutoff, MaxQuotaGuardFallbackRetries,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	consecutive := 0
+	for rows.Next() {
+		var status, summary string
+		if scanErr := rows.Scan(&status, &summary); scanErr != nil {
+			return 0, scanErr
+		}
+		if status == RunStatusSkippedPrecheck && strings.HasPrefix(strings.TrimSpace(summary), QuotaGuardDetailPrefix) {
+			consecutive++
+			continue
+		}
+		break
+	}
+	return consecutive, rows.Err()
 }

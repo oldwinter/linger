@@ -288,4 +288,130 @@ func TestAntigravityQuotaGuardHonestTelemetryAndFailOpen(t *testing.T) {
 			t.Fatalf("past ResetsAt got %s, want nil", got)
 		}
 	})
+
+	t.Run("cross-family isolation fails open when target bucket family is missing from snapshot", func(t *testing.T) {
+		// Healthy 3p (Claude/GPT) routine MUST NOT be blocked by Gemini 95% usage
+		// when the snapshot is missing the 3p bucket!
+		guard := NewAntigravityQuotaGuard(AntigravityQuotaGuardConfig{
+			ThresholdPercent: 90,
+			AntigravityAccountsCaller: func(_ context.Context, _ antigravityaccounts.Request) (antigravityaccounts.Snapshot, error) {
+				return antigravityaccounts.Snapshot{
+					CurrentAccount: antigravityaccounts.CurrentAccount{Present: true, AccountID: "acct_1"},
+					Accounts: []antigravityaccounts.Account{
+						{
+							ID:       "acct_1",
+							IsActive: true,
+							QuotaBuckets: []antigravityaccounts.QuotaBucket{
+								{ID: "b1", Bucket: "gemini", Window: "5h", UsedPercent: 95, ResetsAt: &resetsAt},
+							},
+						},
+					},
+				}, nil
+			},
+			resolveTarget: func(_ context.Context, _ Reminder) (quotaGuardTarget, bool, error) {
+				return quotaGuardTarget{
+					tenantID:         "ten_1",
+					ownerActorID:     "actor_owner",
+					computerID:       "comp_1",
+					localRuntimeType: "antigravity",
+					effectiveModel:   "claude-sonnet-4-5",
+				}, true, nil
+			},
+		})
+		decision, err := guard(context.Background(), makeRoutine("routine_3p_missing", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if decision.Available || decision.Blocked {
+			t.Fatalf("missing 3p bucket must fail open, got %+v", decision)
+		}
+	})
+
+	t.Run("bucket classification matches Local Daemon AntigravityModelBucket 1:1", func(t *testing.T) {
+		cases := []struct {
+			model string
+			want  string
+		}{
+			{model: "gemini-2.5-pro", want: "gemini"},
+			{model: "google/gemini-2.5-flash", want: "gemini"},
+			{model: "gemma-3-27b", want: "gemini"},
+			{model: "tab_flash", want: "gemini"},
+			{model: "claude-sonnet-4-5", want: "3p"},
+			{model: "anthropic/claude-opus-4", want: "3p"},
+			{model: "openai/gpt-5", want: "3p"},
+			{model: "o1", want: "3p"},
+			{model: "o3-mini", want: "3p"},
+			{model: "o4-mini", want: "3p"},
+			{model: "deepseek-r1", want: ""},
+			{model: "antigravity-default", want: ""},
+			{model: "default", want: ""},
+			{model: "", want: ""},
+		}
+		for _, tc := range cases {
+			if got := preferredQuotaBucketFamily(tc.model); got != tc.want {
+				t.Fatalf("preferredQuotaBucketFamily(%q) = %q, want %q", tc.model, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("one-shot, once_wait, and COUNT=1 RRULE with stale/missing ResetsAt defer safely instead of being consumed", func(t *testing.T) {
+		staleReset := now.Add(-35 * time.Second)
+		blockedStale := QuotaGuardDecision{
+			Available:        true,
+			Blocked:          true,
+			UsedPercent:      93,
+			ThresholdPercent: 90,
+			ResetsAt:         &staleReset,
+		}
+		for _, kind := range []string{"once", "once_wait", "rrule"} {
+			plan := PlanQuotaGuardScheduleAction(QuotaGuardSchedulePlanInput{
+				RoutineID:                 "rt_stale_" + kind,
+				CadenceKind:               kind,
+				Decision:                  blockedStale,
+				OriginalRunAt:             &now,
+				Now:                       now,
+				ConsecutiveQuotaGuardRuns: 0,
+			})
+			if plan.Exhausted || plan.DeferUntil == nil {
+				t.Fatalf("kind=%s stale ResetsAt must defer instead of consuming: %+v", kind, plan)
+			}
+			delta := plan.DeferUntil.Sub(now)
+			if delta < QuotaGuardFallbackRetryDelay+30*time.Second || delta > QuotaGuardFallbackRetryDelay+45*time.Second {
+				t.Fatalf("kind=%s fallback retry delta = %s, want within [15m30s, 15m45s]", kind, delta)
+			}
+			if !strings.HasPrefix(plan.Detail, QuotaGuardDetailPrefix) {
+				t.Fatalf("kind=%s detail %q missing prefix", kind, plan.Detail)
+			}
+		}
+
+		// Exhausted retries or >7d reset reports honest non-deferred copy (never claiming deferred).
+		exhausted := PlanQuotaGuardScheduleAction(QuotaGuardSchedulePlanInput{
+			RoutineID:                 "rt_exhausted",
+			CadenceKind:               "once",
+			Decision:                  QuotaGuardDecision{Available: true, Blocked: true, UsedPercent: 95, ThresholdPercent: 90},
+			OriginalRunAt:             &now,
+			Now:                       now,
+			ConsecutiveQuotaGuardRuns: MaxQuotaGuardFallbackRetries,
+		})
+		if !exhausted.Exhausted || exhausted.DeferUntil != nil {
+			t.Fatalf("expected exhausted non-deferred plan, got %+v", exhausted)
+		}
+		if !strings.Contains(exhausted.Detail, "skipped without auto-rescheduling") || strings.Contains(strings.ToLower(exhausted.Detail), "deferred") {
+			t.Fatalf("exhausted detail %q must honestly say skipped without auto-rescheduling", exhausted.Detail)
+		}
+
+		far := now.Add(8 * 24 * time.Hour)
+		farPlan := PlanQuotaGuardScheduleAction(QuotaGuardSchedulePlanInput{
+			RoutineID:   "rt_far",
+			CadenceKind: "once",
+			Decision:    QuotaGuardDecision{Available: true, Blocked: true, UsedPercent: 95, ThresholdPercent: 90, ResetsAt: &far},
+			Now:         now,
+		})
+		if !farPlan.Exhausted || farPlan.DeferUntil != nil {
+			t.Fatalf("expected >7d reset on once to stop deferring, got %+v", farPlan)
+		}
+		if !strings.Contains(farPlan.Detail, "skipped without auto-rescheduling") {
+			t.Fatalf(">7d detail %q must honestly say skipped without auto-rescheduling", farPlan.Detail)
+		}
+	})
 }

@@ -6,18 +6,25 @@ export const routinesGuardrailsMessages = defineMessages("routinesGuardrails", {
     "Time spent waiting for your confirmation does not count toward the timeout.",
   skippedPendingApprovalBadge: "Waiting for approval",
   skippedPendingApprovalSummary:
-    "The previous run is still waiting for your confirmation, so this trigger was skipped to avoid duplicates. Time spent waiting for your confirmation does not count toward the timeout.",
+    "This conversation still has a pending confirmation, so this trigger was skipped to avoid duplicates. Time spent waiting for your confirmation does not count toward the timeout.",
 
   // Quota guard honest telemetry copy
   quotaGuardBadge: "Paused for quota",
+  quotaGuardSkippedBadge: "Skipped for quota",
   quotaGuardDetailWithReset:
     "Current usage reached {used}% (protection threshold {threshold}%). Paused automatically and will resume after quota resets at {reset}.",
+  quotaGuardDetailRetry:
+    "Current usage reached {used}% (protection threshold {threshold}%). Paused automatically and will retry at {reset}.",
   quotaGuardDetailNoReset:
     "Current usage reached {used}% (protection threshold {threshold}%). Deferred this run to protect your remaining quota.",
+  quotaGuardDetailUnrescheduled:
+    "Current usage reached {used}% (protection threshold {threshold}%). Skipped this run without auto-rescheduling.",
   quotaGuardDetailFallback:
     "Paused automatically to protect remaining quota. It will resume automatically once quota resets.",
+  quotaGuardDetailUnrescheduledFallback:
+    "Skipped this run without auto-rescheduling to protect remaining quota.",
   quotaGuardDialogNote:
-    "Built-in 90% quota protection: scheduled automations pause automatically until reset for accounts that report live usage percentage. Local models and accounts without live telemetry are unaffected.",
+    "Built-in quota protection: scheduled automations pause automatically until reset when usage nears the limit for accounts that report live usage percentage. Local models and accounts without live telemetry are unaffected.",
 
   // Ineligible target picker copy
   unavailableSectionTitle: "Unavailable conversations ({count})",

@@ -294,16 +294,86 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
     expect(row).toHaveAttribute("aria-disabled", "true");
     expect(row).toHaveTextContent(labels.get("ops-archived")!);
     expect(labels.get("ops-active")).not.toBe(labels.get("ops-archived"));
+
+    // P3-2: Clicking the auto-expanded disclosure toggle must collapse and re-expand cleanly.
+    const toggle = screen.getByTestId("routine-target-unavailable-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByTestId("routine-target-ineligible-ops-archived"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByTestId("routine-target-ineligible-ops-archived"),
+    ).toBeInTheDocument();
+
+    // Collapsing again, then editing the search query resets the manual override and auto-expands.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.change(searchInput, { target: { value: "Archive" } });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByTestId("routine-target-ineligible-ops-archived"),
+    ).toBeInTheDocument();
+  });
+
+  it("allows collapsing and re-expanding unavailable conversations when no selectable targets exist", () => {
+    const archivedOps = makeRoom("ops-archived", {
+      kind: "room",
+      name: "Ops",
+      archived_at: "2026-12-01T00:00:00Z",
+    });
+    const labels = buildRoutineRoomLabels(
+      [],
+      new Map([[archivedOps.id, archivedOps]]),
+      undefined,
+      [archivedOps],
+    );
+
+    render(
+      <CreateRoutineTargetDialog
+        ineligibleRooms={[{ room: archivedOps, reason: "room_archived" }]}
+        labelsById={labels}
+        onClose={() => undefined}
+        onSelect={() => undefined}
+        rooms={[]}
+      />,
+    );
+
+    const toggle = screen.getByTestId("routine-target-unavailable-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByTestId("routine-target-ineligible-ops-archived"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByTestId("routine-target-ineligible-ops-archived"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByTestId("routine-target-ineligible-ops-archived"),
+    ).toBeInTheDocument();
   });
 
   it("renders amber quota protection badge and approval-pause copy in zh-CN without exposing skipped_precheck", async () => {
     await setLanguage("zh-CN");
     const quotaDetail =
       "Quota guard: current usage is 92% (>=90% protection threshold); deferred automatically and will resume after reset at 2026-12-27T04:00:00Z.";
+    const unrescheduledQuotaDetail =
+      "Quota guard: current usage is 94% (>=90% protection threshold); skipped without auto-rescheduling (quota reset exceeds 7-day auto-defer horizon).";
     const approvalOverlapDetail =
-      "Pending approval: previous run is still waiting for human confirmation.";
+      "Pending approval: this conversation still has a pending human confirmation.";
     const expectedQuotaBadge =
       zhCnGuardrailsShard.routinesGuardrails.quotaGuardBadge;
+    const expectedSkippedQuotaBadge =
+      zhCnGuardrailsShard.routinesGuardrails.quotaGuardSkippedBadge;
     const expectedNoTimeoutText =
       zhCnGuardrailsShard.routinesGuardrails.waitingApprovalNoTimeout;
 
@@ -313,6 +383,11 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
       thresholdPercent: 90,
       resetsAt: "2026-12-27T04:00:00Z",
     });
+    expect(parseQuotaGuardDetail(unrescheduledQuotaDetail)).toEqual({
+      usedPercent: 94,
+      thresholdPercent: 90,
+      unrescheduled: true,
+    });
     expect(isPendingApprovalOverlapReceipt(approvalOverlapDetail)).toBe(true);
 
     const runtime = createTestTeamHubRuntime();
@@ -321,6 +396,10 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
         makeRun("run-quota", {
           status: "skipped_precheck",
           summary: quotaDetail,
+        }),
+        makeRun("run-quota-unrescheduled", {
+          status: "skipped_precheck",
+          summary: unrescheduledQuotaDetail,
         }),
         makeRun("run-approval-overlap", {
           status: "skipped_overlap",
@@ -385,6 +464,13 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
     expect(quotaRunRow).not.toHaveTextContent("skipped_precheck");
     expect(quotaRunRow).toHaveTextContent("92%");
 
+    const unrescheduledRow = screen.getByTestId(
+      "routine-run-row-run-quota-unrescheduled",
+    );
+    expect(unrescheduledRow).toHaveTextContent(expectedSkippedQuotaBadge);
+    expect(unrescheduledRow).not.toHaveTextContent(expectedQuotaBadge);
+    expect(unrescheduledRow).toHaveTextContent("94%");
+
     const overlapRow = screen.getByTestId(
       "routine-run-row-run-approval-overlap",
     );
@@ -402,7 +488,7 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
     expect(listRow).not.toHaveTextContent("skipped_precheck");
   });
 
-  it("renders the honest 90% quota protection note in RoutineDialog", async () => {
+  it("renders the honest threshold-agnostic quota protection note in RoutineDialog", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -426,7 +512,8 @@ describe("Routines Guardrails (Module 1/2/3)", () => {
     );
 
     const note = await screen.findByTestId("routine-quota-guard-note");
-    expect(note).toHaveTextContent("90%");
+    expect(note).toHaveTextContent("quota protection");
     expect(note).toHaveTextContent("Local models");
+    expect(note).not.toHaveTextContent("90%");
   });
 });

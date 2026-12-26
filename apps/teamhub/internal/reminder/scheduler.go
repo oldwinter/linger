@@ -250,17 +250,36 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
 	// Defer automatically without waking the Agent when live Antigravity quota
-	// reaches the protection threshold, keeping enabled=true for auto-resume.
+	// reaches the protection threshold, keeping enabled=true for auto-resume
+	// (including bounded fallback retry on stale/missing ResetsAt for one-shot
+	// and RRULE routines so they are never silently consumed).
 	if quotaDecision.Available && quotaDecision.Blocked {
-		deferUntil := QuotaGuardDeferUntil(record.ID, quotaDecision, now)
-		advance, recordOutcome, err := advanceSchedule(deferUntil)
+		consecutive := 0
+		if record.CadenceKind.String == "once" || record.CadenceKind.String == "once_wait" || record.CadenceKind.String == "rrule" {
+			var countErr error
+			consecutive, countErr = countConsecutiveQuotaGuardRunsTx(ctx, tx, record.TenantID, record.ID, now)
+			if countErr != nil {
+				return ScheduleResult{}, false, countErr
+			}
+		}
+		var origRunAt *time.Time
+		if record.RunAt.Valid {
+			ts := record.RunAt.Time.UTC()
+			origRunAt = &ts
+		}
+		plan := PlanQuotaGuardScheduleAction(QuotaGuardSchedulePlanInput{
+			RoutineID:                 record.ID,
+			CadenceKind:               record.CadenceKind.String,
+			Decision:                  quotaDecision,
+			OriginalRunAt:             origRunAt,
+			Now:                       now,
+			ConsecutiveQuotaGuardRuns: consecutive,
+		})
+		advance, recordOutcome, err := advanceSchedule(plan.DeferUntil)
 		if err != nil {
 			return ScheduleResult{}, false, err
 		}
-		detail := formatFireDetail(quotaDecision.Detail)
-		if detail == "" {
-			detail = formatQuotaGuardDetail(quotaDecision)
-		}
+		detail := formatFireDetail(plan.Detail)
 		outStatus, outDetail := recordOutcome(RunStatusSkippedPrecheck, detail)
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 			ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
@@ -478,7 +497,7 @@ func scheduledTriggerKind(record store.RoomReminder) string {
 	return RunTriggerScheduled
 }
 
-const pendingApprovalOverlapDetail = "Pending approval: previous run is still waiting for human confirmation."
+const pendingApprovalOverlapDetail = "Pending approval: this conversation still has a pending human confirmation."
 
 // isPreviousOccurrenceUnfinished reports whether the Routine still has an
 // undelivered quiet wake, a non-terminal trigger Message, or a pending human

@@ -444,6 +444,12 @@ export function RoutineListRow({
   const isQuotaGuardDeferred =
     routine.last_fire_status === "skipped_precheck" &&
     isQuotaGuardReceipt(routine.last_fire_detail);
+  const parsedQuotaGuard = isQuotaGuardDeferred
+    ? parseQuotaGuardDetail(routine.last_fire_detail)
+    : null;
+  const quotaGuardBadgeLabel = parsedQuotaGuard?.unrescheduled
+    ? t(gm.quotaGuardSkippedBadge)
+    : t(gm.quotaGuardBadge);
   const isPendingApprovalOverlap =
     routine.last_fire_status === "skipped_overlap" &&
     isPendingApprovalOverlapReceipt(routine.last_fire_detail);
@@ -453,22 +459,36 @@ export function RoutineListRow({
       return missingSourceDiagnostic.sanitizedDetail ?? "";
     }
     if (isQuotaGuardDeferred) {
-      const parsed = parseQuotaGuardDetail(routine.last_fire_detail);
-      if (parsed?.usedPercent !== undefined) {
-        const threshold = parsed.thresholdPercent ?? 90;
-        if (parsed.resetsAt) {
-          return t(gm.quotaGuardDetailWithReset, {
-            used: parsed.usedPercent,
+      if (parsedQuotaGuard?.usedPercent !== undefined) {
+        const threshold = parsedQuotaGuard.thresholdPercent ?? 90;
+        if (parsedQuotaGuard.unrescheduled) {
+          return t(gm.quotaGuardDetailUnrescheduled, {
+            used: parsedQuotaGuard.usedPercent,
             threshold,
-            reset: formatTabularDateTime(parsed.resetsAt, locale),
           });
         }
+        if (parsedQuotaGuard.resetsAt) {
+          return t(
+            parsedQuotaGuard.isRetry
+              ? gm.quotaGuardDetailRetry
+              : gm.quotaGuardDetailWithReset,
+            {
+              used: parsedQuotaGuard.usedPercent,
+              threshold,
+              reset: formatTabularDateTime(parsedQuotaGuard.resetsAt, locale),
+            },
+          );
+        }
         return t(gm.quotaGuardDetailNoReset, {
-          used: parsed.usedPercent,
+          used: parsedQuotaGuard.usedPercent,
           threshold,
         });
       }
-      return t(gm.quotaGuardDetailFallback);
+      return t(
+        parsedQuotaGuard?.unrescheduled
+          ? gm.quotaGuardDetailUnrescheduledFallback
+          : gm.quotaGuardDetailFallback,
+      );
     }
     if (isPendingApprovalOverlap) {
       return t(gm.skippedPendingApprovalSummary);
@@ -480,12 +500,13 @@ export function RoutineListRow({
     isQuotaGuardDeferred,
     locale,
     missingSourceDiagnostic,
+    parsedQuotaGuard,
     routine.last_fire_detail,
     t,
   ]);
   const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
   const lastFireLabel = isQuotaGuardDeferred
-    ? t(gm.quotaGuardBadge)
+    ? quotaGuardBadgeLabel
     : isPendingApprovalOverlap
       ? t(gm.skippedPendingApprovalBadge)
       : typeof routine.last_fire_status === "string" && routine.last_fire_status
@@ -618,7 +639,7 @@ export function RoutineListRow({
               ) : null}
 
               {isQuotaGuardDeferred ? (
-                <StatusPill tone="warning">{t(gm.quotaGuardBadge)}</StatusPill>
+                <StatusPill tone="warning">{quotaGuardBadgeLabel}</StatusPill>
               ) : null}
 
               {!isSimple &&

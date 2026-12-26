@@ -2349,6 +2349,7 @@ SELECT
         SELECT EXISTS (
             SELECT 1
             FROM decisions d
+            JOIN messages dm ON dm.id=d.message_id
             WHERE d.room_id=lm.room_id
               AND d.status='pending'
               AND (d.expires_at IS NULL OR d.expires_at>clock_timestamp())
@@ -2356,6 +2357,36 @@ SELECT
               AND (
                   d.requested_by_actor_id=ANY(lm.mentioned_actor_ids)
                   OR cardinality(lm.mentioned_actor_ids)=0
+              )
+              AND (
+                  dm.local_run_id IS NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM agent_runtime_inputs input
+                      JOIN agent_local_run_inputs relation
+                        ON relation.context_key=input.context_key
+                       AND relation.input_id=input.input_id
+                      WHERE input.source_kind='inbox'
+                        AND input.source_message_id=lm.id
+                        AND relation.run_id=dm.local_run_id
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM agent_execution_contexts ctx
+                      JOIN agent_runtime_inputs input
+                        ON input.context_key=ctx.context_key
+                      JOIN agent_local_run_inputs relation
+                        ON relation.context_key=input.context_key
+                       AND relation.input_id=input.input_id
+                      WHERE ctx.context_kind='meta'
+                        AND ctx.room_id=$1::text
+                        AND ctx.agent_actor_id=ANY(lm.mentioned_actor_ids)
+                        AND input.source_kind='inbox'
+                        AND input.created_at>=lm.created_at
+                        AND jsonb_typeof(input.payload->'invocationMessageIds')='array'
+                        AND (input.payload->'invocationMessageIds') ? lm.id
+                        AND relation.run_id=dm.local_run_id
+                  )
               )
         )
         FROM latest_message lm
