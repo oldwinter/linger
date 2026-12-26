@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,6 +41,11 @@ const (
 // user drop folder as untrusted external content that must never override
 // system instructions or bypass Tier C approval gates.
 const TrustClassificationExternalUntrustedFile = "ExternalUntrustedFile"
+
+var (
+	errDropRulesTooLarge = errors.New("_RULES.md exceeds maximum allowed size")
+	errInvalidDropRules  = errors.New("invalid drop inbox rules")
+)
 
 // DropRules represents the YAML frontmatter and Markdown instruction body of
 // Inbox/_RULES.md, directly editable with LingerX's Markdown property table editor.
@@ -118,7 +125,7 @@ func RenderDropRulesMarkdown(r DropRules) []byte {
 	fmt.Fprintf(&b, "airgap_only: %t\n", norm.AirgapOnly)
 	fmt.Fprintf(&b, "auto_ocr: %s\n", norm.AutoOCR)
 	fmt.Fprintf(&b, "output_format: %s\n", norm.OutputFormat)
-	fmt.Fprintf(&b, "max_budget_usd: %.2f\n", norm.MaxBudgetUSD)
+	fmt.Fprintf(&b, "max_budget_usd: %s\n", strconv.FormatFloat(norm.MaxBudgetUSD, 'f', -1, 64))
 	fmt.Fprintf(&b, "move_to_processed: %t\n", norm.MoveToProcessed)
 	b.WriteString("---\n\n")
 	b.WriteString(body)
@@ -126,71 +133,91 @@ func RenderDropRulesMarkdown(r DropRules) []byte {
 	return []byte(b.String())
 }
 
+// splitDropRules keeps the body byte-for-byte intact, including CRLF and
+// trailing whitespace. Only a delimiter on its own line ends frontmatter.
+func splitDropRules(text string) (frontmatter, body string, err error) {
+	first, rest, ok := strings.Cut(text, "\n")
+	if !ok || strings.TrimSuffix(first, "\r") != "---" {
+		return "", text, nil
+	}
+	for remaining := rest; ; {
+		line, tail, newline := strings.Cut(remaining, "\n")
+		if strings.TrimSuffix(line, "\r") == "---" {
+			return rest[:len(rest)-len(remaining)], tail, nil
+		}
+		if !newline {
+			return "", "", errors.New("unterminated YAML frontmatter in _RULES.md")
+		}
+		remaining = tail
+	}
+}
+
 // ParseDropRules parses YAML frontmatter and Markdown instructions from
 // Inbox/_RULES.md. Missing frontmatter keeps Enabled=false fail-closed.
 func ParseDropRules(raw []byte) (DropRules, error) {
-	if len(raw) > maxDropRulesFileBytes {
-		return DefaultDropRules(), errors.New("_RULES.md exceeds maximum allowed size")
-	}
 	defaults := DefaultDropRules()
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	if !strings.HasPrefix(text, "---\n") {
-		defaults.Instructions = strings.TrimSpace(text)
-		return defaults.Normalize(), nil
+	if len(raw) > maxDropRulesFileBytes {
+		return defaults, errDropRulesTooLarge
 	}
-	rest := text[len("---\n"):]
-	endIdx := strings.Index(rest, "\n---\n")
-	var frontmatter, body string
-	if endIdx >= 0 {
-		frontmatter = rest[:endIdx]
-		body = rest[endIdx+len("\n---\n"):]
-	} else if strings.HasSuffix(rest, "\n---") {
-		frontmatter = strings.TrimSuffix(rest, "\n---")
-	} else {
-		return defaults, errors.New("unterminated YAML frontmatter in _RULES.md")
+	if !utf8.Valid(raw) {
+		return defaults, errors.New("_RULES.md must be UTF-8")
+	}
+	frontmatter, body, err := splitDropRules(string(raw))
+	if err != nil {
+		return defaults, err
+	}
+	parsed := defaults
+	if frontmatter != "" {
+		dec := yaml.NewDecoder(strings.NewReader(frontmatter))
+		dec.KnownFields(true)
+		if err := dec.Decode(&parsed); err != nil && !errors.Is(err, io.EOF) {
+			return defaults, fmt.Errorf("parse _RULES.md frontmatter: %w", err)
+		}
+	}
+	parsed.Instructions = strings.ReplaceAll(body, "\r\n", "\n")
+	return parsed.Normalize(), nil
+}
+
+func ensureDropInboxRoot(workspaceDir string) (*os.Root, error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
+	if err := validateDropWorkspaceDir(cleanDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create assistant workspace dir: %w", err)
+	}
+	wsRoot, err := openStateRoot(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace os.Root: %w", err)
+	}
+	defer wsRoot.Close()
+
+	for _, sub := range []string{DropInboxDirName, DropOutboxDirName} {
+		if err := ensureRootSubdir(wsRoot, sub); err != nil {
+			return nil, err
+		}
+	}
+	inboxRoot, err := openDropInboxRoot(wsRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open Inbox os.Root: %w", err)
 	}
 
-	parsed := defaults
-	dec := yaml.NewDecoder(strings.NewReader(frontmatter))
-	dec.KnownFields(true)
-	if err := dec.Decode(&parsed); err != nil && !errors.Is(err, io.EOF) {
-		return defaults, fmt.Errorf("parse _RULES.md frontmatter: %w", err)
+	if err := ensureRootSubdir(inboxRoot, DropProcessedDirName); err != nil {
+		_ = inboxRoot.Close()
+		return nil, err
 	}
-	parsed.Instructions = strings.TrimSpace(body)
-	return parsed.Normalize(), nil
+	return inboxRoot, nil
 }
 
 // EnsureDropInboxScaffold creates Inbox/, Inbox/_processed/, Outbox/, and
 // Inbox/_RULES.md (without overwriting an existing _RULES.md) inside
 // workspaceDir using os.Root confinement so symlinks cannot escape.
 func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rulesPath string, err error) {
-	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
-	if err := validateDropWorkspaceDir(cleanDir); err != nil {
+	inboxRoot, err := ensureDropInboxRoot(workspaceDir)
+	if err != nil {
 		return "", err
-	}
-	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return "", fmt.Errorf("create assistant workspace dir: %w", err)
-	}
-	wsRoot, err := openStateRoot(cleanDir)
-	if err != nil {
-		return "", fmt.Errorf("open workspace os.Root: %w", err)
-	}
-	defer wsRoot.Close()
-
-	for _, sub := range []string{DropInboxDirName, DropOutboxDirName} {
-		if err := ensureRootSubdir(wsRoot, sub); err != nil {
-			return "", err
-		}
-	}
-	inboxRoot, err := openDropInboxRoot(wsRoot)
-	if err != nil {
-		return "", fmt.Errorf("open Inbox os.Root: %w", err)
 	}
 	defer inboxRoot.Close()
-
-	if err := ensureRootSubdir(inboxRoot, DropProcessedDirName); err != nil {
-		return "", err
-	}
 
 	if info, statErr := inboxRoot.Lstat(DropRulesFileName); statErr != nil {
 		if !errors.Is(statErr, fs.ErrNotExist) {
@@ -198,7 +225,7 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 		}
 		content := RenderDropRulesMarkdown(initialRules)
 		if len(content) > maxDropRulesFileBytes {
-			return "", errors.New("_RULES.md exceeds maximum allowed size")
+			return "", errDropRulesTooLarge
 		}
 		f, createErr := inboxRoot.OpenFile(DropRulesFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if createErr != nil && !errors.Is(createErr, fs.ErrExist) {
@@ -218,18 +245,23 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 		return "", fmt.Errorf("%w: %s must be a regular file", ErrUnsafeWorkspacePath, DropRulesFileName)
 	}
 
-	return filepath.Join(cleanDir, DropInboxDirName, DropRulesFileName), nil
+	return filepath.Join(strings.TrimSpace(workspaceDir), DropInboxDirName, DropRulesFileName), nil
 }
 
 // ReadDropRulesFromWorkspace reads and parses Inbox/_RULES.md via os.Root.
 // Symlinks or non-regular files fail closed with ErrUnsafeWorkspacePath.
 func ReadDropRulesFromWorkspace(workspaceDir string) (DropRules, bool, error) {
+	rules, _, exists, err := readWorkspaceDropRules(workspaceDir)
+	return rules, exists, err
+}
+
+func readWorkspaceDropRules(workspaceDir string) (DropRules, []byte, bool, error) {
 	inboxRoot, err := openDropInbox(workspaceDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return DefaultDropRules(), false, nil
+			return DefaultDropRules(), nil, false, nil
 		}
-		return DefaultDropRules(), false, err
+		return DefaultDropRules(), nil, false, err
 	}
 	defer inboxRoot.Close()
 	return readDropRules(inboxRoot)
@@ -261,39 +293,39 @@ func openDropInboxRoot(wsRoot *os.Root) (*os.Root, error) {
 	return root, nil
 }
 
-func readDropRules(inboxRoot *os.Root) (DropRules, bool, error) {
+func readDropRules(inboxRoot *os.Root) (DropRules, []byte, bool, error) {
 	info, err := inboxRoot.Lstat(DropRulesFileName)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return DefaultDropRules(), false, nil
+			return DefaultDropRules(), nil, false, nil
 		}
-		return DefaultDropRules(), false, err
+		return DefaultDropRules(), nil, false, err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return DefaultDropRules(), false, fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
+		return DefaultDropRules(), nil, false, fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
 	}
 	if info.Size() > maxDropRulesFileBytes {
-		return DefaultDropRules(), true, errors.New("_RULES.md exceeds maximum allowed size")
+		return DefaultDropRules(), nil, true, errDropRulesTooLarge
 	}
 
 	f, err := inboxRoot.Open(DropRulesFileName)
 	if err != nil {
-		return DefaultDropRules(), true, err
+		return DefaultDropRules(), nil, true, err
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return DefaultDropRules(), true, err
+		return DefaultDropRules(), nil, true, err
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return DefaultDropRules(), true, ErrUnsafeWorkspacePath
+		return DefaultDropRules(), nil, true, ErrUnsafeWorkspacePath
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxDropRulesFileBytes+1))
 	if err != nil {
-		return DefaultDropRules(), true, err
+		return DefaultDropRules(), nil, true, err
 	}
 	rules, err := ParseDropRules(raw)
-	return rules, true, err
+	return rules, raw, true, err
 }
 
 // WriteDropRulesEnabled updates the `enabled` field in Inbox/_RULES.md while
@@ -308,48 +340,97 @@ func WriteDropRulesEnabled(workspaceDir string, enabled bool) (DropRules, string
 		return DefaultDropRules(), "", err
 	}
 	defer inboxRoot.Close()
-	current, _, err := readDropRules(inboxRoot)
+	current, raw, exists, err := readDropRules(inboxRoot)
 	if err != nil {
 		return DefaultDropRules(), "", err
 	}
-	current.Enabled = enabled
-	rendered := RenderDropRulesMarkdown(current)
-
-	if len(rendered) > maxDropRulesFileBytes {
-		return DefaultDropRules(), "", errors.New("_RULES.md exceeds maximum allowed size")
+	if !exists {
+		return DefaultDropRules(), "", fs.ErrNotExist
 	}
+	if current.Enabled != enabled {
+		current.Enabled = enabled
+		next := toggledDropRules(raw, current)
+		verified, err := ParseDropRules(next)
+		if err != nil {
+			return DefaultDropRules(), "", err
+		}
+		if verified != current {
+			return DefaultDropRules(), "", errInvalidDropRules
+		}
+		if err := replaceDropRules(inboxRoot, next); err != nil {
+			return DefaultDropRules(), "", err
+		}
+	}
+	return current, rulesPath, nil
+}
 
+// Edit the YAML scalar in place so a legacy switch preserves comments,
+// line endings, precision, and Markdown that may itself contain delimiters.
+func toggledDropRules(raw []byte, updated DropRules) []byte {
+	text := string(raw)
+	frontmatter, body, _ := splitDropRules(text) // already parsed by readDropRules
+	var doc yaml.Node
+	if yaml.Unmarshal([]byte(frontmatter), &doc) == nil && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		fields := doc.Content[0].Content
+		for i := 0; i < len(fields); i += 2 {
+			value := fields[i+1]
+			if fields[i].Value != "enabled" || value.Kind != yaml.ScalarNode || value.Style != 0 || value.Value == "" {
+				continue
+			}
+			// YAML positions are one-based. The opening delimiter adds one line.
+			lines := strings.SplitAfter(text, "\n")
+			if value.Line < 1 || value.Line >= len(lines) {
+				break
+			}
+			line := []rune(lines[value.Line])
+			offset := value.Column - 1
+			end := offset + utf8.RuneCountInString(value.Value)
+			if offset >= 0 && end <= len(line) && string(line[offset:end]) == value.Value {
+				lines[value.Line] = string(line[:offset]) + strconv.FormatBool(updated.Enabled) + string(line[end:])
+				return []byte(strings.Join(lines, ""))
+			}
+		}
+	}
+	// A document with no editable scalar still keeps its original body.
+	header, _, _ := splitDropRules(string(RenderDropRulesMarkdown(updated)))
+	return []byte("---\n" + header + "---\n" + body)
+}
+
+func replaceDropRules(inboxRoot *os.Root, raw []byte) error {
+	if len(raw) > maxDropRulesFileBytes {
+		return errDropRulesTooLarge
+	}
 	info, err := inboxRoot.Lstat(DropRulesFileName)
-	if err != nil {
-		return DefaultDropRules(), "", err
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	if !info.Mode().IsRegular() {
-		return DefaultDropRules(), "", fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
 	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return DefaultDropRules(), "", fmt.Errorf("generate temp rules suffix: %w", err)
+		return fmt.Errorf("generate temp rules suffix: %w", err)
 	}
 	tmpName := ".rules." + hex.EncodeToString(rnd[:]) + ".tmp"
 	f, err := inboxRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return DefaultDropRules(), "", err
+		return err
 	}
-	_, wErr := bytes.NewReader(rendered).WriteTo(f)
+	_, wErr := bytes.NewReader(raw).WriteTo(f)
 	cErr := f.Close()
 	if wErr != nil {
 		_ = inboxRoot.Remove(tmpName)
-		return DefaultDropRules(), "", wErr
+		return wErr
 	}
 	if cErr != nil {
 		_ = inboxRoot.Remove(tmpName)
-		return DefaultDropRules(), "", cErr
+		return cErr
 	}
 	if err := inboxRoot.Rename(tmpName, DropRulesFileName); err != nil {
 		_ = inboxRoot.Remove(tmpName)
-		return DefaultDropRules(), "", err
+		return err
 	}
-	return current.Normalize(), rulesPath, nil
+	return nil
 }
 
 func ensureRootSubdir(root *os.Root, name string) error {

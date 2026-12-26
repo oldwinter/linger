@@ -168,6 +168,7 @@ type WorkspaceDropWatcher struct {
 	hashCount        atomic.Int64
 
 	cancel      context.CancelFunc
+	stopping    <-chan struct{}
 	done        chan struct{}
 	cursorEpoch uint64
 }
@@ -283,6 +284,7 @@ func (w *WorkspaceDropWatcher) Start(ctx context.Context) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	w.cancel = cancel
+	w.stopping = loopCtx.Done()
 	w.done = done
 	poll := w.pollInterval
 	w.mu.Unlock()
@@ -292,6 +294,7 @@ func (w *WorkspaceDropWatcher) Start(ctx context.Context) {
 			cancel()
 			w.mu.Lock()
 			w.cancel = nil
+			w.stopping = nil
 			w.done = nil
 			w.closeCursorsLocked()
 			close(done)
@@ -398,7 +401,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		return
 	}
 	defer inboxRoot.Close()
-	rules, exists, err := readDropRules(inboxRoot)
+	rules, _, exists, err := readDropRules(inboxRoot)
 	if err != nil {
 		w.logger.Warn("drop_watcher.rules_error", "agent_id", agentID, "error", err)
 		return
@@ -887,7 +890,9 @@ type DropInboxStatus struct {
 	RulesExists    bool      `json:"rules_exists"`
 	Enabled        bool      `json:"enabled"`
 	Rules          DropRules `json:"rules"`
+	RulesMarkdown  string    `json:"rules_markdown"`
 	WatcherRunning bool      `json:"watcher_running"`
+	WatcherActive  bool      `json:"watcher_active"`
 	LastBatchAtMs  int64     `json:"last_batch_at_ms,omitempty"`
 	ProcessedCount int       `json:"processed_count"`
 	RejectedCount  int       `json:"rejected_count"`
@@ -895,8 +900,9 @@ type DropInboxStatus struct {
 
 // DropInboxConfigUpdateRequest is accepted by PUT /v1/storage/assistant-workspaces/drop-inbox.
 type DropInboxConfigUpdateRequest struct {
-	AgentID string `json:"agent_id"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	AgentID       string  `json:"agent_id"`
+	Enabled       *bool   `json:"enabled,omitempty"`
+	RulesMarkdown *string `json:"rules_markdown,omitempty"`
 	// ScaffoldOnly creates Inbox/, Outbox/, and default _RULES.md (enabled: false)
 	// without enabling background watching.
 	ScaffoldOnly bool `json:"scaffold_only,omitempty"`
@@ -922,7 +928,7 @@ func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) 
 		}
 		return status, nil
 	}
-	rules, exists, err := ReadDropRulesFromWorkspace(wsPath)
+	rules, raw, exists, err := readWorkspaceDropRules(wsPath)
 	if err != nil {
 		return DropInboxStatus{}, err
 	}
@@ -935,6 +941,7 @@ func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) 
 		RulesExists:   exists,
 		Enabled:       exists && rules.Enabled,
 		Rules:         rules,
+		RulesMarkdown: string(raw),
 	}
 	s.attachDropWatcherStatus(&status)
 	return status, nil
@@ -954,6 +961,13 @@ func (s *Service) attachDropWatcherStatus(status *DropInboxStatus) {
 		return
 	}
 	status.WatcherRunning = w.done != nil && w.onBatch != nil
+	// A canceled loop may still be draining a callback before Stop returns.
+	select {
+	case <-w.stopping:
+		status.WatcherActive = false
+	default:
+		status.WatcherActive = status.WatcherRunning
+	}
 	status.ProcessedCount = st.processedCount
 	status.RejectedCount = st.rejectedCount
 	if !st.lastBatchAt.IsZero() {
@@ -961,19 +975,42 @@ func (s *Service) attachDropWatcherStatus(status *DropInboxStatus) {
 	}
 }
 
-// ConfigureAssistantDropInbox scaffolds Inbox/, Outbox/, and Inbox/_RULES.md
-// and optionally updates `enabled`, registering/unregistering with the
-// Service's WorkspaceDropWatcher when configured.
+// ConfigureAssistantDropInbox creates the scaffold, updates just the switch,
+// or saves the supplied rules document verbatim and returns the disk snapshot.
 func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInboxConfigUpdateRequest) (DropInboxStatus, error) {
 	trimmed := strings.TrimSpace(req.AgentID)
 	if trimmed == "" {
 		return DropInboxStatus{}, ErrInvalidAgentID
 	}
+	// Validate before registering a workspace or creating any files.
+	if req.RulesMarkdown != nil {
+		if len(*req.RulesMarkdown) > maxDropRulesFileBytes {
+			return DropInboxStatus{}, errDropRulesTooLarge
+		}
+		if req.ScaffoldOnly || strings.TrimSpace(*req.RulesMarkdown) == "" {
+			return DropInboxStatus{}, errInvalidDropRules
+		}
+		rules, err := ParseDropRules([]byte(*req.RulesMarkdown))
+		if err != nil || (req.Enabled != nil && rules.Enabled != *req.Enabled) {
+			return DropInboxStatus{}, errInvalidDropRules
+		}
+	} else if req.Enabled == nil && !req.ScaffoldOnly {
+		return DropInboxStatus{}, errInvalidDropRules
+	}
 	wsPath, _, err := s.resolveAssistantWorkspacePath(ctx, trimmed, true)
 	if err != nil {
 		return DropInboxStatus{}, err
 	}
-	if req.Enabled != nil && !req.ScaffoldOnly {
+	if req.RulesMarkdown != nil {
+		root, err := ensureDropInboxRoot(wsPath)
+		if err != nil {
+			return DropInboxStatus{}, err
+		}
+		defer root.Close()
+		if err := replaceDropRules(root, []byte(*req.RulesMarkdown)); err != nil {
+			return DropInboxStatus{}, err
+		}
+	} else if req.Enabled != nil && !req.ScaffoldOnly {
 		if _, _, err := WriteDropRulesEnabled(wsPath, *req.Enabled); err != nil {
 			return DropInboxStatus{}, err
 		}
@@ -985,6 +1022,11 @@ func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInbox
 	status, err := s.AssistantDropInboxStatus(ctx, trimmed)
 	if err != nil {
 		return DropInboxStatus{}, err
+	}
+	if !status.RulesExists || strings.TrimSpace(status.RulesMarkdown) == "" || status.WorkspacePath != wsPath ||
+		(req.RulesMarkdown != nil && status.RulesMarkdown != *req.RulesMarkdown) ||
+		(!req.ScaffoldOnly && req.Enabled != nil && status.Enabled != *req.Enabled) {
+		return DropInboxStatus{}, errors.New("drop inbox rules changed before readback")
 	}
 	if s.dropWatcher != nil {
 		if status.Enabled {
