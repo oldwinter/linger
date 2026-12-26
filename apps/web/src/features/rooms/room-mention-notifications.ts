@@ -17,6 +17,11 @@ import {
   useRoomMentionMute,
   useRoomMentionSnooze,
 } from "./room-mention-snooze";
+import {
+  evaluateSubsessionNotification,
+  type SubsessionNotificationEventKind,
+  type SubsessionOrigin,
+} from "./subsession-notification-policy";
 
 const BODY_LIMIT = 160;
 
@@ -68,8 +73,14 @@ export function roomMentionNotices(
   activeRoomId: string | undefined,
   seen: RoomMentionMessages | undefined,
   quietRooms: ReadonlySet<string> = NO_QUIET_ROOMS,
+  options?: {
+    readonly subsessionCompletionNotifications?: boolean;
+    readonly subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
+  },
 ): RoomMentionNotice[] {
   if (!seen) return [];
+  const subsessionEnabled = Boolean(options?.subsessionCompletionNotifications);
+  const originsByRoomId = options?.subsessionOriginsByRoomId;
   return rooms.flatMap((room) => {
     const message = room.latest_message;
     if (
@@ -82,6 +93,15 @@ export function roomMentionNotices(
       seen.get(room.id) === message.id
     )
       return [];
+    const subsessionOrigin = originsByRoomId?.get(room.id);
+    if (subsessionOrigin !== undefined) {
+      const verdict = evaluateSubsessionNotification(
+        subsessionOrigin,
+        "completion",
+        subsessionEnabled,
+      );
+      if (verdict.suppress) return [];
+    }
     const text = markdownPlainText(message.raw_message).trim();
     if (!text) return [];
     return [
@@ -92,6 +112,35 @@ export function roomMentionNotices(
         title: room.name,
       },
     ];
+  });
+}
+
+export interface SubsessionActivityNoticeInput {
+  readonly eventKind: SubsessionNotificationEventKind;
+  readonly id: string;
+  readonly origin: SubsessionOrigin;
+  readonly roomId?: string;
+  readonly title: string;
+  readonly body: string;
+}
+
+/**
+ * Filters background sub-session activity notices through the same cross-channel
+ * policy used by TeamHub mobile push and proactive dispatch: approvals,
+ * Needs You items, and Question Cards always bypass; user-initiated and unknown
+ * origins fail open; agent-spawned completions/failures stay quiet by default.
+ */
+export function filterSubsessionActivityNotices(
+  candidates: readonly SubsessionActivityNoticeInput[],
+  subsessionCompletionNotifications: boolean,
+): SubsessionActivityNoticeInput[] {
+  return candidates.filter((candidate) => {
+    const verdict = evaluateSubsessionNotification(
+      candidate.origin,
+      candidate.eventKind,
+      subsessionCompletionNotifications,
+    );
+    return verdict.notify;
   });
 }
 
@@ -238,6 +287,8 @@ export function useRoomMentionNotifications({
   openActionCenter,
   roomId,
   rooms,
+  subsessionCompletionNotifications = false,
+  subsessionOriginsByRoomId,
 }: {
   accountId?: string;
   needsYouInbox?: TeamHubNeedsYouInbox;
@@ -245,6 +296,8 @@ export function useRoomMentionNotifications({
   openActionCenter?: () => void;
   roomId: string | undefined;
   rooms: readonly TeamHubRoomListItem[] | undefined;
+  subsessionCompletionNotifications?: boolean;
+  subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
 }) {
   // undefined until the first reading, which is the baseline.
   const seen = useRef<RoomMentionMessages | undefined>(undefined);
@@ -267,6 +320,10 @@ export function useRoomMentionNotifications({
       roomId,
       seen.current,
       quietRoomIds(snooze, mute, new Date()),
+      {
+        subsessionCompletionNotifications,
+        subsessionOriginsByRoomId,
+      },
     );
     seen.current = roomMentionMessages(rooms);
     if (paused) return;
@@ -288,7 +345,16 @@ export function useRoomMentionNotifications({
         notification.close();
       };
     }
-  }, [mute, open, paused, roomId, rooms, snooze]);
+  }, [
+    mute,
+    open,
+    paused,
+    roomId,
+    rooms,
+    snooze,
+    subsessionCompletionNotifications,
+    subsessionOriginsByRoomId,
+  ]);
 
   const needsYouGeneratedAt = isRecord(needsYouInbox)
     ? nonEmptyString(needsYouInbox.generated_at)

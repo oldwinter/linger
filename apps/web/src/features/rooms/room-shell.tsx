@@ -122,6 +122,7 @@ import {
 } from "./route-loading-surface";
 import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
+import { useAccountNotificationPreferences } from "@/features/settings/notification-preferences";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
 import { resolveShellPageTitle, useRoomWindowTitle } from "./room-unread-title";
@@ -406,6 +407,8 @@ function RoomShellReady({
     [actionCenterState.overlay, actionCenterState.seq, actionCenterState.tab],
   );
   const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
+  const { subsessionCompletionNotifications } =
+    useAccountNotificationPreferences(identity.account.id);
   useRoomMentionNotifications({
     accountId: identity.account.id,
     needsYouInbox: needsYouInbox.data,
@@ -413,6 +416,7 @@ function RoomShellReady({
     openActionCenter: openActionCenterForNotification,
     roomId: activeRoomId,
     rooms: roomsQuery.data?.items,
+    subsessionCompletionNotifications,
   });
   useEffect(
     () =>

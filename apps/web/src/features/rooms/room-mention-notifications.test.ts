@@ -20,6 +20,7 @@ import {
   setDesktopNotificationPause,
 } from "./desktop-notification-pause";
 import {
+  filterSubsessionActivityNotices,
   needsYouInboxCount,
   needsYouNoticeKeys,
   needsYouNotices,
@@ -833,5 +834,105 @@ describe("needsYouInbox helpers defensive guards", () => {
     renderNotifications([room("a", { mentions: 3 })], open);
     expect(setBadgeCount).toHaveBeenCalledWith(3);
     await Promise.resolve();
+  });
+
+  it("silences agent_spawned sub-session completion mentions by default while failing open for user_initiated and unknown origins and bypassing approvals", () => {
+    const seen = roomMentionMessages([
+      room("bg_agent", { message: { id: "m1", text: "started" } }),
+      room("user_chat", { message: { id: "m2", text: "started" } }),
+      room("unknown_room", { message: { id: "m3", text: "started" } }),
+    ]);
+    const origins = new Map([
+      ["bg_agent", "agent_spawned" as const],
+      ["user_chat", "user_initiated" as const],
+      ["unknown_room", "unknown" as const],
+    ]);
+    const updatedRooms = [
+      room("bg_agent", {
+        mentions: 1,
+        message: { id: "m4", text: "@Bo background task finished" },
+      }),
+      room("user_chat", {
+        mentions: 1,
+        message: { id: "m5", text: "@Bo user side chat update" },
+      }),
+      room("unknown_room", {
+        mentions: 1,
+        message: { id: "m6", text: "@Bo unknown origin update" },
+      }),
+    ];
+
+    const quietDefault = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        subsessionCompletionNotifications: false,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(quietDefault.map((notice) => notice.roomId)).toEqual([
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    const optedIn = roomMentionNotices(
+      updatedRooms,
+      undefined,
+      seen,
+      undefined,
+      {
+        subsessionCompletionNotifications: true,
+        subsessionOriginsByRoomId: origins,
+      },
+    );
+    expect(optedIn.map((notice) => notice.roomId)).toEqual([
+      "bg_agent",
+      "user_chat",
+      "unknown_room",
+    ]);
+
+    const activityFiltered = filterSubsessionActivityNotices(
+      [
+        {
+          body: "Done",
+          eventKind: "completion",
+          id: "n1",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Timed out",
+          eventKind: "failure",
+          id: "n2",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Approve external write",
+          eventKind: "approval",
+          id: "n3",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Which account?",
+          eventKind: "question_card",
+          id: "n4",
+          origin: "agent_spawned",
+          title: "Background worker",
+        },
+        {
+          body: "Finished",
+          eventKind: "completion",
+          id: "n5",
+          origin: "unknown",
+          title: "Unknown worker",
+        },
+      ],
+      false,
+    );
+    expect(activityFiltered.map((item) => item.id)).toEqual(["n3", "n4", "n5"]);
   });
 });

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -344,6 +345,75 @@ func TestHerdrCoreReportIsBlocked(t *testing.T) {
 	for _, tc := range cases {
 		if got := herdrCoreReportIsBlocked(tc.report); got != tc.want {
 			t.Errorf("%s: herdrCoreReportIsBlocked = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestEvaluateHerdrCoreSubsessionPolicyMatrix(t *testing.T) {
+	t.Parallel()
+
+	type originCase struct {
+		name           string
+		labels         map[string]string
+		parent         string
+		isAgentSpawned bool
+	}
+	origins := []originCase{
+		{
+			name:           "agent_spawned label",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "agent_spawned"},
+			isAgentSpawned: true,
+		},
+		{
+			name:           "child parent without user label",
+			labels:         map[string]string{HerdrCoreLabelRoom: "room-1"},
+			parent:         "parent-term-1",
+			isAgentSpawned: true,
+		},
+		{
+			name:           "user_initiated label overrides parent",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "user_initiated"},
+			parent:         "parent-term-1",
+			isAgentSpawned: false,
+		},
+		{
+			name:           "unknown origin fails open",
+			labels:         map[string]string{HerdrCoreLabelRoom: "room-1"},
+			parent:         "",
+			isAgentSpawned: false,
+		},
+	}
+	kinds := []string{HerdrCoreAgentFinished, HerdrCoreAgentError, HerdrCoreAgentBlocked}
+
+	for _, origin := range origins {
+		for _, kind := range kinds {
+			for _, settingEnabled := range []bool{false, true} {
+				report := blockedHerdrCoreReport(2, 200)
+				report.Kind = kind
+				report.Labels = origin.labels
+				report.Parent = origin.parent
+				ev := HerdrCoreEvent("tenant_1", "owner_1", report)
+				if ev.HerdrCore == nil || ev.HerdrCore.Parent != origin.parent {
+					t.Fatalf("HerdrCoreEvent lost Parent=%q: %+v", origin.parent, ev.HerdrCore)
+				}
+
+				decision := EvaluateHerdrCoreSubsessionPolicy(ev, settingEnabled)
+				if !decision.RecordHistory {
+					t.Fatalf("%s/%s/enabled=%v: RecordHistory=false", origin.name, kind, settingEnabled)
+				}
+
+				wantSuppress := origin.isAgentSpawned &&
+					(kind == HerdrCoreAgentFinished || kind == HerdrCoreAgentError) &&
+					!settingEnabled
+				if decision.Suppress != wantSuppress {
+					t.Fatalf("%s/%s/enabled=%v: Suppress=%v Reason=%q, want %v",
+						origin.name, kind, settingEnabled, decision.Suppress, decision.Reason, wantSuppress)
+				}
+				if kind == HerdrCoreAgentBlocked && decision.Reason != notificationprefs.ReasonMandatoryBypassActionable {
+					t.Fatalf("%s/blocked/enabled=%v: Reason=%q, want mandatory bypass",
+						origin.name, settingEnabled, decision.Reason)
+				}
+			}
 		}
 	}
 }

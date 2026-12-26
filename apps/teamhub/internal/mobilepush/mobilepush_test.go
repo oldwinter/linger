@@ -15,6 +15,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -612,4 +613,116 @@ func TestRetryDedupCacheBoundsTTLAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestSubsessionNotificationPolicyMatrixAndWorkerDispatch(t *testing.T) {
+	t.Parallel()
+
+	const human = "actor_human_sub"
+	phone := store.ListPushTargetsForRoomRow{
+		ID:                 "phone_sub_1",
+		AccountID:          "acc_sub_1",
+		HumanActorID:       human,
+		PushReplies:        true,
+		PushDecisions:      true,
+		PushGrant:          "grant_sub_1",
+		PushServiceUrl:     "https://push.example.test",
+		ReadThroughRoomSeq: 5,
+	}
+
+	origins := []string{"agent_spawned", "user_initiated", "unknown", ""}
+	settings := []bool{false, true}
+
+	for _, origin := range origins {
+		for _, enabled := range settings {
+			// Ordinary reply / completion event
+			reply := store.GetMobilePushMessageRow{
+				RoomSeq:            10,
+				FromAgent:          true,
+				MessageKind:        "conversation",
+				FromDirectAgent:    true,
+				DirectHumanActorID: human,
+				SubsessionOrigin:   origin,
+			}
+			wantReply := KindMessage
+			if origin == "agent_spawned" && !enabled {
+				wantReply = ""
+			}
+			if got := ClassifyWithPolicy(reply, phone, enabled); got != wantReply {
+				t.Fatalf("reply origin=%q enabled=%v: got %q, want %q", origin, enabled, got, wantReply)
+			}
+
+			// Approval / Question Card decision event ALWAYS bypasses quiet mode.
+			decision := reply
+			decision.DeciderActorIds = []string{human}
+			if got := ClassifyWithPolicy(decision, phone, enabled); got != KindDecision {
+				t.Fatalf("decision origin=%q enabled=%v: got %q, want %q", origin, enabled, got, KindDecision)
+			}
+		}
+	}
+
+	// Verify live Worker dispatch obeys notificationprefs.Service across toggle off -> on.
+	prefs := notificationprefs.New(notificationprefs.Config{})
+	var deliveredKinds []string
+	var mu sync.Mutex
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sendRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			mu.Lock()
+			deliveredKinds = append(deliveredKinds, req.Kind)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	phone.PushServiceUrl = server.URL
+	fakeStore := &fakePushStore{
+		message: store.GetMobilePushMessageRow{
+			TenantID:           "ten_1",
+			RoomID:             "room_sub_1",
+			EventID:            "evt_sub_1",
+			RoomSeq:            10,
+			FromAgent:          true,
+			MessageKind:        "conversation",
+			FromDirectAgent:    true,
+			DirectHumanActorID: human,
+			SubsessionOrigin:   "agent_spawned",
+		},
+		targets: []store.ListPushTargetsForRoomRow{phone},
+	}
+	worker := NewWorkerWithStore(fakeStore, "host_1", server.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	worker.SetNotificationPreferences(prefs)
+	oldTime := time.Now().Add(-2 * time.Minute)
+	fakeStore.message.OccurredAt.Time = oldTime
+	fakeStore.message.OccurredAt.Valid = true
+
+	// Default OFF: agent_spawned ordinary reply is silenced.
+	if err := worker.Work(t.Context(), &river.Job[Args]{Args: Args{EventID: "evt_sub_1", TenantID: "ten_1"}}); err != nil {
+		t.Fatalf("worker.Work default off: %v", err)
+	}
+	if len(deliveredKinds) != 0 {
+		t.Fatalf("default off delivered %v, want none", deliveredKinds)
+	}
+
+	// Default OFF: approval decision on the SAME agent_spawned sub-session penetrates immediately.
+	fakeStore.message.DeciderActorIds = []string{human}
+	if err := worker.Work(t.Context(), &river.Job[Args]{Args: Args{EventID: "evt_sub_1", TenantID: "ten_1"}}); err != nil {
+		t.Fatalf("worker.Work approval bypass: %v", err)
+	}
+	if len(deliveredKinds) != 1 || deliveredKinds[0] != KindDecision {
+		t.Fatalf("approval bypass delivered %v, want [%q]", deliveredKinds, KindDecision)
+	}
+
+	// Opt-in ON: ordinary reply on agent_spawned sub-session now notifies.
+	fakeStore.message.DeciderActorIds = nil
+	if _, err := prefs.Update("acc_sub_1", notificationprefs.Preferences{SubsessionCompletionNotifications: true}); err != nil {
+		t.Fatalf("update prefs true: %v", err)
+	}
+	if err := worker.Work(t.Context(), &river.Job[Args]{Args: Args{EventID: "evt_sub_1", TenantID: "ten_1"}}); err != nil {
+		t.Fatalf("worker.Work opted-in on: %v", err)
+	}
+	if len(deliveredKinds) != 2 || deliveredKinds[1] != KindMessage {
+		t.Fatalf("opted-in delivered %v, want second kind %q", deliveredKinds, KindMessage)
+	}
 }

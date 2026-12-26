@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -149,11 +150,18 @@ type retryDedupEntry struct {
 // within the last half minute.
 type Presence func(accountID, roomID string) bool
 
+// SubsessionPreferenceReader reads whether an Account opted in to notifications
+// for agent-spawned background sub-session completions and failures.
+type SubsessionPreferenceReader interface {
+	SubsessionCompletionNotificationsEnabled(accountID string) bool
+}
+
 // Worker works push jobs.
 type Worker struct {
 	river.WorkerDefaults[Args]
 	queries               Store
 	liveActivityStore     LiveActivityStore
+	notificationPrefs     SubsessionPreferenceReader
 	hostID                string
 	hostName              string
 	defaultPushServiceURL string
@@ -213,6 +221,14 @@ func (w *Worker) SetDefaultPushServiceURL(serviceURL string) *Worker {
 // Live Activity start attributes when a job does not supply one.
 func (w *Worker) SetHostName(hostName string) *Worker {
 	w.hostName = SanitizeLiveActivityLabel(hostName)
+	return w
+}
+
+// SetNotificationPreferences attaches the per-Account notification preference
+// store so mobile push honors the same sub-session quiet policy as desktop and
+// web notifications.
+func (w *Worker) SetNotificationPreferences(prefs SubsessionPreferenceReader) *Worker {
+	w.notificationPrefs = prefs
 	return w
 }
 
@@ -287,7 +303,8 @@ func (w *Worker) deliver(ctx context.Context, facts store.GetMobilePushMessageRo
 
 	var failed error
 	for _, target := range targets {
-		kind := Classify(facts, target)
+		subsessionEnabled := w.notificationPrefs != nil && w.notificationPrefs.SubsessionCompletionNotificationsEnabled(target.AccountID)
+		kind := ClassifyWithPolicy(facts, target, subsessionEnabled)
 		if kind == "" || (!target.PushWhenActive && w.present(target.AccountID, facts.RoomID)) {
 			continue
 		}
@@ -573,15 +590,21 @@ func (w *Worker) dropGrant(ctx context.Context, target store.ListPushTargetsForR
 	return err
 }
 
-// Classify decides which alert, if any, one phone gets for a Message: a
-// pending decision outranks a reply. A reply alerts in the Human's direct
-// chat with an Agent, or in a group when the Agent mentions them, and only
-// while the phone has not read that far.
+// Classify decides which alert, if any, one phone gets for a Message using the
+// default quiet sub-session preference (off).
 func Classify(facts store.GetMobilePushMessageRow, target store.ListPushTargetsForRoomRow) string {
+	return ClassifyWithPolicy(facts, target, false)
+}
+
+// ClassifyWithPolicy decides which alert, if any, one phone gets for a Message:
+// pending decisions and question cards always bypass sub-session quiet mode,
+// while ordinary replies from explicitly agent-spawned background sub-sessions
+// stay quiet unless subsessionCompletionNotifications is enabled. Unknown and
+// user-initiated origins fail open so alerts are never missed.
+func ClassifyWithPolicy(facts store.GetMobilePushMessageRow, target store.ListPushTargetsForRoomRow, subsessionCompletionNotifications bool) string {
 	switch {
 	case len(facts.DeciderActorIds) > 0:
-		// Only the Human the card asks; another member of the Space may not
-		// even see the Room.
+		// Decisions/approvals/question cards always bypass sub-session quiet mode.
 		if target.PushDecisions && slices.Contains(facts.DeciderActorIds, target.HumanActorID) {
 			return KindDecision
 		}
@@ -590,6 +613,15 @@ func Classify(facts store.GetMobilePushMessageRow, target store.ListPushTargetsF
 		return ""
 	case !target.PushReplies || target.ReadThroughRoomSeq >= facts.RoomSeq:
 		return ""
+	}
+	if strings.TrimSpace(facts.SubsessionOrigin) != "" {
+		origin := notificationprefs.NormalizeOrigin(facts.SubsessionOrigin)
+		decision := notificationprefs.EvaluateSubsessionNotification(origin, notificationprefs.EventCompletion, subsessionCompletionNotifications)
+		if decision.Suppress {
+			return ""
+		}
+	}
+	switch {
 	case facts.FromDirectAgent && facts.DirectHumanActorID == target.HumanActorID:
 		return KindMessage
 	case slices.Contains(facts.MentionedActorIds, target.HumanActorID):

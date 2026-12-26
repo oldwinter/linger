@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -20,8 +21,12 @@ import {
   clearDesktopNotificationPauses,
   setDesktopNotificationPause,
 } from "@/features/rooms/desktop-notification-pause";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import subsessionZhCN from "@/i18n/locales/lingerx/subsession-notifications.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
 
@@ -271,5 +276,118 @@ describe("Desktop notifications pause", () => {
       `${zhCN.accountSettings.pausedUntil} ${formatted}${zhCN.accountSettings.pausedUntilEnd}`,
     );
     expect(within(status).getByText(formatted)).toHaveClass("tabular-nums");
+  });
+});
+
+describe("Sub-session completion notifications setting", () => {
+  it("defaults off with Everyday Mode EN and zh-CN copy and stays visible even when browser notifications are unsupported", async () => {
+    vi.stubGlobal("Notification", undefined);
+
+    const { rerender } = render(
+      <DesktopNotificationsSettings accountId="account-sub" embedded />,
+    );
+
+    const toggle = screen.getByTestId(
+      "subsession-completion-notifications-switch",
+    );
+    expect(toggle).toHaveAttribute("role", "switch");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByText("Sub-session completion notifications"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        /Keep automatic background sub-tasks quiet when they finish or fail/u,
+      ),
+    ).toBeVisible();
+
+    await setLanguage("zh-CN");
+    rerender(<DesktopNotificationsSettings accountId="account-sub" embedded />);
+    expect(
+      screen.getByText(subsessionZhCN.subsessionNotifications.toggleLabel),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        subsessionZhCN.subsessionNotifications.toggleDescription,
+      ),
+    ).toBeVisible();
+  });
+
+  it("persists toggles to TeamHub across remount and rolls back cleanly on save error", async () => {
+    stubNotification("granted");
+    const runtime = createTestTeamHubRuntime();
+    const putBodies: Array<{ subsession_completion_notifications?: boolean }> =
+      [];
+    let persisted = false;
+    let shouldFail = false;
+
+    runtime.server
+      .on("GET", "/v0/account/notification-preferences", () => ({
+        subsession_completion_notifications: persisted,
+      }))
+      .on("PUT", "/v0/account/notification-preferences", ({ body }) => {
+        if (shouldFail) {
+          return teamHubErrorResponse(500, "INTERNAL_ERROR", "save failed");
+        }
+        const payload = (body ?? {}) as {
+          subsession_completion_notifications?: boolean;
+        };
+        putBodies.push(payload);
+        persisted = Boolean(payload.subsession_completion_notifications);
+        return { subsession_completion_notifications: persisted };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DesktopNotificationsSettings accountId="account-sub" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = screen.getByTestId(
+      "subsession-completion-notifications-switch",
+    );
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(putBodies).toEqual([
+        { subsession_completion_notifications: true },
+      ]),
+    );
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    // Remount with a fresh QueryClient to simulate full reload/restart.
+    unmount();
+    const freshQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={freshQueryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DesktopNotificationsSettings accountId="account-sub" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const reloadedToggle = screen.getByTestId(
+      "subsession-completion-notifications-switch",
+    );
+    await waitFor(() =>
+      expect(reloadedToggle).toHaveAttribute("aria-checked", "true"),
+    );
+
+    // Server error rolls back the optimistic flip and shows an alert.
+    shouldFail = true;
+    fireEvent.click(reloadedToggle);
+    expect(
+      await screen.findByTestId("subsession-completion-notifications-error"),
+    ).toBeVisible();
+    expect(reloadedToggle).toHaveAttribute("aria-checked", "true");
   });
 });

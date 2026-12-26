@@ -379,6 +379,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/account/notification-preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the signed-in Account's notification preferences. */
+    get: operations["getAccountNotificationPreferences"];
+    /** Update the signed-in Account's notification preferences. */
+    put: operations["putAccountNotificationPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/account/password": {
     parameters: {
       query?: never;
@@ -13180,6 +13198,17 @@ export interface components {
       language: "en" | "zh-CN";
       /** @description Restore a device's saved choice only if the Account has none. */
       only_if_unset?: boolean;
+    };
+    AccountNotificationPreferences: {
+      /**
+       * @description When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+       * @default false
+       */
+      subsession_completion_notifications: boolean;
+    };
+    AccountNotificationPreferencesUpdateRequest: {
+      /** @description Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications. */
+      subsession_completion_notifications: boolean;
     };
     PasswordChangeRequest: {
       current_password: string;
@@ -31956,6 +31985,55 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  putAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AccountNotificationPreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
     };
   };
   changePassword: {

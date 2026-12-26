@@ -1,0 +1,7 @@
+{
+  "subsessionNotifications": {
+    "toggleLabel": "助手后台子会话完成通知",
+    "toggleDescription": "助手自动派生的后台子任务完成或失败时保持安静，由主对话统一汇报；需要你审批或回答时仍会第一时间提醒。",
+    "saveFailed": "暂时无法保存这项通知设置，请稍后重试。"
+  }
+}

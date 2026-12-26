@@ -149,11 +149,36 @@ SELECT e.tenant_id, e.room_id, e.event_id, e.room_seq, e.occurred_at,
            SELECT 1 FROM room_agent_runs run
            WHERE run.context_room_id = e.room_id AND run.status = 'running'
              AND NOT agent_local_run_replied(run.run_id)
-       )::boolean AS run_active
+       )::boolean AS run_active,
+       -- Provenance of a background sub-session or delegated task work Room so
+       -- mobile push applies the same quiet-by-default policy as desktop/web.
+       -- Top-level direct/group Rooms leave this empty (never suppressed).
+       coalesce((
+           SELECT CASE
+               WHEN wi.task_source_key LIKE 'task_delegation:%' OR wi.task_source_key LIKE 'agent_dispatch:%' THEN 'agent_spawned'
+               WHEN wi_creator.kind = 'agent' THEN 'agent_spawned'
+               WHEN wi_creator.kind = 'human' THEN 'user_initiated'
+               ELSE 'unknown'
+           END
+           FROM work_item_room_links link
+           JOIN work_items wi ON wi.id = link.work_item_id AND wi.tenant_id = link.tenant_id
+           LEFT JOIN actors wi_creator ON wi_creator.id = wi.created_by_actor_id AND wi_creator.tenant_id = wi.tenant_id
+           WHERE link.room_id = r.id
+             AND link.tenant_id = r.tenant_id
+             AND link.link_type = 'work'
+           ORDER BY link.created_at DESC
+           LIMIT 1
+       ), CASE
+           WHEN r.side_chat_of_room_id IS NOT NULL AND room_creator.kind = 'agent' THEN 'agent_spawned'
+           WHEN r.side_chat_of_room_id IS NOT NULL AND room_creator.kind = 'human' THEN 'user_initiated'
+           WHEN r.side_chat_of_room_id IS NOT NULL THEN 'unknown'
+           ELSE ''
+       END)::text AS subsession_origin
 FROM room_events e
 JOIN messages m ON m.id = e.resource_id
 JOIN actors author ON author.id = m.author_actor_id
 JOIN rooms r ON r.id = e.room_id
+LEFT JOIN actors room_creator ON room_creator.id = r.created_by_actor_id AND room_creator.tenant_id = r.tenant_id
 LEFT JOIN rooms parent_room ON parent_room.id = r.parent_room_id AND parent_room.deleted_at IS NULL
 WHERE e.event_id = $1 AND e.event_type = 'message.created'
   AND r.deleted_at IS NULL

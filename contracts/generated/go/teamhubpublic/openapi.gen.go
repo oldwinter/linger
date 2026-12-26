@@ -18134,6 +18134,18 @@ type Account struct {
 	Id Id `json:"id"`
 }
 
+// AccountNotificationPreferences defines model for AccountNotificationPreferences.
+type AccountNotificationPreferences struct {
+	// SubsessionCompletionNotifications When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
+}
+
+// AccountNotificationPreferencesUpdateRequest defines model for AccountNotificationPreferencesUpdateRequest.
+type AccountNotificationPreferencesUpdateRequest struct {
+	// SubsessionCompletionNotifications Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
+}
+
 // AccountProfile defines model for AccountProfile.
 type AccountProfile struct {
 	// AvatarImage Uploaded JPEG or PNG data URL; empty string restores the default avatar.
@@ -41188,6 +41200,9 @@ type ChangeEmailJSONRequestBody = EmailChangeRequest
 
 // SetAccountGenerationLanguageJSONRequestBody defines body for SetAccountGenerationLanguage for application/json ContentType.
 type SetAccountGenerationLanguageJSONRequestBody = GenerationLanguageRequest
+
+// PutAccountNotificationPreferencesJSONRequestBody defines body for PutAccountNotificationPreferences for application/json ContentType.
+type PutAccountNotificationPreferencesJSONRequestBody = AccountNotificationPreferencesUpdateRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = PasswordChangeRequest

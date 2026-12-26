@@ -1,0 +1,39 @@
+accountNotificationPreferences:
+  get:
+    tags: [Authentication]
+    operationId: getAccountNotificationPreferences
+    summary: Read the signed-in Account's notification preferences.
+    responses:
+      "200":
+        description: Effective notification preferences for the signed-in Account.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/notification-preferences.yaml#/components/schemas/AccountNotificationPreferences"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "500":
+        $ref: "../components/common.yaml#/components/responses/InternalError"
+  put:
+    tags: [Authentication]
+    operationId: putAccountNotificationPreferences
+    summary: Update the signed-in Account's notification preferences.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/notification-preferences.yaml#/components/schemas/AccountNotificationPreferencesUpdateRequest"
+    responses:
+      "200":
+        description: Saved notification preferences for the signed-in Account.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/notification-preferences.yaml#/components/schemas/AccountNotificationPreferences"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "500":
+        $ref: "../components/common.yaml#/components/responses/InternalError"

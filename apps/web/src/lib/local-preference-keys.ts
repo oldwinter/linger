@@ -21,6 +21,8 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   roomSnooze: "room-snooze.v1:",
   roomUnreadFilter: "room-unread-filter.v1:",
   sidebarStreamPreferences: "lingerx:sidebar-stream:v1:",
+  subsessionCompletionNotifications:
+    "lingerx:subsession-completion-notifications:v1:",
 } as const;
 
 /** Removes all account-scoped browser preference keys without importing feature hooks. */
