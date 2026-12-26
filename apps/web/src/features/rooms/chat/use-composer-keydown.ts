@@ -49,6 +49,7 @@ export function useComposerKeyDown({
   picker: {
     activeMentionIndex,
     activePickerLength,
+    appDiscovery,
     atPickerItems,
     availableMentionTabs,
     closePicker,
@@ -209,6 +210,15 @@ export function useComposerKeyDown({
       return;
     }
     event.preventDefault();
+    // An app selection must not become a send or queue action just because
+    // the list has not loaded yet. Escape still dismisses the picker.
+    if (
+      mentionQuery &&
+      (mentionTab === "apps" ||
+        (mentionTab === "all" && appDiscovery?.isLoading))
+    ) {
+      return;
+    }
     if (enterAction === "queue") {
       void send("queue");
       return;
