@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildCrosscheckJobPlan,
+  buildCrosscheckRunId,
   buildTraceConfig,
   classifyCrosscheckOutcome,
   parseJsonlTrace,
@@ -1328,7 +1330,7 @@ describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail
     );
   });
 
-  it("validates both repository crosscheck manifests and rejects malformed manifests or minTraces shortfalls", async () => {
+  it("validates both repository crosscheck manifests and rejects malformed manifests", () => {
     const gateManifest = loadManifest();
     for (const entry of gateManifest.models) {
       expect(entry.crosscheck?.manifest).toBeTruthy();
@@ -1365,8 +1367,60 @@ describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail
         expect.stringContaining("negativeProbes"),
       ]),
     );
+  });
 
-    // Fail closed when tracesDir has fewer traces than minTraces (including 0 traces).
+  it("partitions real traces and negative probes into strictly disjoint workdirs even when filenames collide", () => {
+    const realRunId = buildCrosscheckRunId(
+      "real",
+      1,
+      "neg_acked-leads-db.jsonl",
+    );
+    const probeRunId = buildCrosscheckRunId("negative", 1, "acked-leads-db");
+    expect(realRunId).not.toBe(probeRunId);
+    expect(realRunId.startsWith("traces")).toBe(true);
+    expect(probeRunId.startsWith("probes")).toBe(true);
+
+    const jobs = buildCrosscheckJobPlan(
+      [
+        { name: "neg_acked-leads-db.jsonl", steps: [{ action: "A" }] },
+        { name: "a-b.jsonl", steps: [{ action: "A" }] },
+        { name: "a.b.jsonl", steps: [{ action: "A" }] },
+      ],
+      [
+        {
+          id: "acked-leads-db",
+          description: "colliding probe name",
+          steps: [{ action: "B" }],
+        },
+        {
+          id: "neg_acked-leads-db",
+          description: "prefixed probe name",
+          steps: [{ action: "B" }],
+        },
+      ],
+    );
+    expect(jobs).toHaveLength(5);
+    expect(new Set(jobs.map((job) => job.runId)).size).toBe(5);
+    expect(
+      jobs
+        .filter((job) => job.kind === "real")
+        .every((job) => job.runId.startsWith("traces")),
+    ).toBe(true);
+    expect(
+      jobs
+        .filter((job) => job.kind === "negative")
+        .every((job) => job.runId.startsWith("probes")),
+    ).toBe(true);
+
+    expect(() => buildCrosscheckRunId("other" as "real", 1, "x")).toThrow(
+      /Invalid crosscheck job kind/,
+    );
+    expect(() => buildCrosscheckRunId("real", 0, "x")).toThrow(
+      /Invalid crosscheck job index/,
+    );
+  });
+
+  it("fails closed when tracesDir is missing or has fewer traces than minTraces", async () => {
     const dir = mkdtempSync(join(tmpdir(), "linger-crosscheck-min-"));
     try {
       const modelSpec = join(dir, "Mini.tla");

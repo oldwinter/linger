@@ -85,6 +85,7 @@ interface RunnerLifecycleTraceStep {
   readonly qActiveNonBg: number;
   readonly qProbing: boolean;
   readonly gateState: GateState;
+  readonly chainKept: boolean;
   readonly fgQuiet: boolean;
   readonly bgProbeActive: number;
   readonly liveWaiter: LiveWaiterState;
@@ -92,7 +93,16 @@ interface RunnerLifecycleTraceStep {
   readonly opRecoveryPhase: OpRecoveryPhase;
   readonly opRecoveryCount: number;
   readonly opRecoveryEpoch: number;
+  readonly opSucceeded?: boolean;
+  readonly liveSucceeded?: boolean;
+  readonly bgSucceeded?: boolean;
+  readonly isChainCall?: boolean;
 }
+
+type StepOutcomeFields =
+  | { readonly opSucceeded: boolean }
+  | { readonly liveSucceeded: boolean }
+  | { readonly bgSucceeded: boolean; readonly isChainCall: boolean };
 
 interface RecordedTrace {
   readonly name: string;
@@ -144,11 +154,33 @@ function assertLifecycleInvariants(
       expect(s.liveWaiter, `${label}: passthrough never waits`).not.toBe(
         "waiting",
       );
+      expect(s.fgQuiet, `${label}: passthrough never sets fgQuiet`).toBe(false);
+      expect(s.chainKept, `${label}: passthrough never sets chainKept`).toBe(
+        false,
+      );
     } else {
       expect(
         s.qActiveNonBg,
         `${label}: protected single-slot cap`,
       ).toBeLessThanOrEqual(1);
+    }
+    if (s.action === "DeliverTerminal") {
+      expect(typeof s.opSucceeded, `${label}: opSucceeded required`).toBe(
+        "boolean",
+      );
+    }
+    if (s.action === "ReleaseLiveWaiter") {
+      expect(typeof s.liveSucceeded, `${label}: liveSucceeded required`).toBe(
+        "boolean",
+      );
+    }
+    if (s.action === "FinishBackgroundProbe") {
+      expect(typeof s.bgSucceeded, `${label}: bgSucceeded required`).toBe(
+        "boolean",
+      );
+      expect(typeof s.isChainCall, `${label}: isChainCall required`).toBe(
+        "boolean",
+      );
     }
     expect(s.execAfterAccept, `${label}: NoExecutionAfterAcceptance`).toBe(
       false,
@@ -457,7 +489,7 @@ class RunnerGatewayTraceHarness {
     return summary.lanes.find((l) => l.runtime_type === this.runtime);
   }
 
-  record(action: string): void {
+  record(action: string, outcome?: StepOutcomeFields): void {
     const lane = this.#laneHealth();
     const qActive = lane?.active_leases ?? 0;
     const qSuspended = lane?.suspended_leases ?? 0;
@@ -466,7 +498,15 @@ class RunnerGatewayTraceHarness {
     ).length;
     const qActiveNonBg = Math.max(0, qActive - bgProbeActive);
     const qProbing = lane?.probing_concurrency != null;
-    const fgQuiet = Boolean(lane?.quiet_window_active);
+    const quietRemainingMs = lane?.quiet_window_remaining_ms ?? 0;
+    const fgQuiet =
+      this.strategy === "latency" || this.strategy === "pinned_local"
+        ? quietRemainingMs > CHAIN_NEXT_STEP_MS
+        : false;
+    const chainKept =
+      this.strategy !== "passthrough" &&
+      quietRemainingMs > 0 &&
+      quietRemainingMs <= CHAIN_NEXT_STEP_MS;
 
     const step: RunnerLifecycleTraceStep = {
       action,
@@ -489,6 +529,7 @@ class RunnerGatewayTraceHarness {
       qActiveNonBg,
       qProbing,
       gateState: "none",
+      chainKept,
       fgQuiet,
       bgProbeActive,
       liveWaiter: this.#liveWaiter,
@@ -496,6 +537,7 @@ class RunnerGatewayTraceHarness {
       opRecoveryPhase: this.#opRecoveryPhase,
       opRecoveryCount: this.#opRecoveryCount,
       opRecoveryEpoch: this.#opRecoveryEpoch,
+      ...(outcome ?? {}),
     };
     this.steps.push(step);
   }
@@ -898,7 +940,7 @@ class RunnerGatewayTraceHarness {
     this.#opLeaseState = "none";
     this.#opResumePending = false;
     await this.#syncLiveWaiterAdmission();
-    this.record("DeliverTerminal");
+    this.record("DeliverTerminal", { opSucceeded: kind === "completed" });
   }
 
   async cancelTimeout(): Promise<void> {
@@ -1046,7 +1088,7 @@ class RunnerGatewayTraceHarness {
         this.#opResumePending = false;
       }
     }
-    this.record("ReleaseLiveWaiter");
+    this.record("ReleaseLiveWaiter", { liveSucceeded: true });
   }
 
   async startBackgroundCall(): Promise<void> {
@@ -1120,7 +1162,10 @@ class RunnerGatewayTraceHarness {
     });
     await active.promise;
     await flushMicrotasks();
-    this.record("FinishBackgroundProbe");
+    this.record("FinishBackgroundProbe", {
+      bgSucceeded: true,
+      isChainCall: false,
+    });
   }
 
   async expireFgQuiet(): Promise<void> {
@@ -1532,7 +1577,11 @@ class ModelQueueTraceHarness {
     return this.#lane()?.probing_concurrency != null;
   }
 
-  record(action: string): void {
+  get hasActiveChainBg(): boolean {
+    return this.#bgLeases.some((entry) => entry.chain !== undefined);
+  }
+
+  record(action: string, outcome?: StepOutcomeFields): void {
     const lane = this.#lane();
     const qActive = lane?.active_leases ?? 0;
     const qSuspended = lane?.suspended_leases ?? 0;
@@ -1540,12 +1589,17 @@ class ModelQueueTraceHarness {
     const qActiveNonBg = Math.max(0, qActive - bgProbeActive);
     const qProbing = lane?.probing_concurrency != null;
 
-    const realWarm = Boolean(lane?.quiet_window_active);
+    const quietRemainingMs = lane?.quiet_window_remaining_ms ?? 0;
     const fgQuiet =
       this.strategy === "latency" || this.strategy === "pinned_local"
-        ? realWarm && !this.#chainKept
+        ? quietRemainingMs > CHAIN_NEXT_STEP_MS
         : false;
+    const chainKept =
+      this.strategy !== "passthrough" &&
+      quietRemainingMs > 0 &&
+      quietRemainingMs <= CHAIN_NEXT_STEP_MS;
     this.#fgQuiet = fgQuiet;
+    this.#chainKept = chainKept;
 
     this.steps.push({
       action,
@@ -1568,6 +1622,7 @@ class ModelQueueTraceHarness {
       qActiveNonBg,
       qProbing,
       gateState: this.#gateState,
+      chainKept,
       fgQuiet,
       bgProbeActive,
       liveWaiter: this.#liveWaiter,
@@ -1575,6 +1630,7 @@ class ModelQueueTraceHarness {
       opRecoveryPhase: "idle",
       opRecoveryCount: 0,
       opRecoveryEpoch: 0,
+      ...(outcome ?? {}),
     });
   }
 
@@ -1623,13 +1679,13 @@ class ModelQueueTraceHarness {
 
   async suspendOp(): Promise<void> {
     if (!this.#opLease) throw new Error("Expected op lease");
-    this.#opLease.suspend();
-    await flushMicrotasks();
     this.#gwOpPhase = "waiting_background";
     this.#opLeaseState = "suspended";
     if (this.#gateHalfOpenHolder === "op") {
       this.#gateHalfOpenHolder = "none";
     }
+    this.#opLease.suspend();
+    await flushMicrotasks();
     await this.#checkLiveWaiterAdmitted();
     this.record("DeliverBgWaiting");
   }
@@ -1666,7 +1722,6 @@ class ModelQueueTraceHarness {
       this.#daemonLedger = "terminal";
       this.record("DaemonCompleteOp");
     }
-    const wasActive = this.#opLeaseState === "active";
     const outcome = succeeded ? "operation.completed" : "operation.failed";
     this.#opLease.release({ outcome });
     this.#opLease = undefined;
@@ -1676,15 +1731,9 @@ class ModelQueueTraceHarness {
       if (succeeded) this.#gateState = "none";
       this.#gateHalfOpenHolder = "none";
     }
-    if (
-      wasActive &&
-      (this.strategy === "latency" || this.strategy === "pinned_local")
-    ) {
-      this.#fgQuiet = true;
-    }
     await flushMicrotasks();
     await this.#checkLiveWaiterAdmitted();
-    this.record("DeliverTerminal");
+    this.record("DeliverTerminal", { opSucceeded: succeeded });
   }
 
   async queueLiveWaiter(): Promise<void> {
@@ -1740,11 +1789,8 @@ class ModelQueueTraceHarness {
       if (succeeded) this.#gateState = "none";
       this.#gateHalfOpenHolder = "none";
     }
-    if (this.strategy === "latency" || this.strategy === "pinned_local") {
-      this.#fgQuiet = true;
-    }
     await flushMicrotasks();
-    this.record("ReleaseLiveWaiter");
+    this.record("ReleaseLiveWaiter", { liveSucceeded: succeeded });
   }
 
   async startBackgroundCall(
@@ -2005,11 +2051,11 @@ class ModelQueueTraceHarness {
 
   async expireGateCooldown(): Promise<void> {
     this.#nowMs += 5_100;
+    this.#gateState = "half_open";
     await vi.advanceTimersByTimeAsync(5_100);
     // Refresh triggers `#drain` even if no timer was scheduled when waiting was empty.
     this.queue.refreshEndpoint(this.endpoint);
     await flushMicrotasks();
-    this.#gateState = "half_open";
     this.record("GateCooldownExpire");
   }
 
@@ -2036,27 +2082,17 @@ class ModelQueueTraceHarness {
         { deferDrain: true },
       );
     }
-    const hadProbingBefore = this.isProbing;
+    const isChainCall = item.chain !== undefined && !item.chain.signal.aborted;
     item.lease.release({ outcome: succeeded ? "completed" : "failed" });
     if (this.#gateHalfOpenHolder === "bg") {
       if (succeeded) this.#gateState = "none";
       this.#gateHalfOpenHolder = "none";
     }
     await flushMicrotasks();
-    if (
-      this.strategy !== "passthrough" &&
-      succeeded &&
-      item.chain &&
-      !item.chain.signal.aborted &&
-      this.#gateState === "none" &&
-      !hadProbingBefore &&
-      this.#lane()?.quiet_window_active
-    ) {
-      this.#chainKept = true;
-    } else if (this.#gateState !== "none") {
-      this.#chainKept = false;
-    }
-    this.record("FinishBackgroundProbe");
+    this.record("FinishBackgroundProbe", {
+      bgSucceeded: succeeded,
+      isChainCall,
+    });
   }
 
   async expireChainKeep(): Promise<void> {
@@ -2723,6 +2759,7 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
 
             if (
               !opStarted &&
+              !h.chainKept &&
               h.gwOpState === "none" &&
               (strategy === "passthrough" ||
                 (h.bgCount === 0 &&
@@ -2743,12 +2780,19 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
                 h.gwOpPhase === "waiting_background" &&
                 h.opLeaseState === "suspended"
               ) {
-                choices.push(() => h.resumeOp());
+                if (!h.chainKept && !h.hasActiveChainBg) {
+                  choices.push(() => h.resumeOp());
+                }
                 choices.push(() => h.finishOp(rand() < 0.7));
               }
             }
 
-            if (h.gwOpState !== "none" && h.liveWaiter === "none") {
+            if (
+              h.gwOpState !== "none" &&
+              h.liveWaiter === "none" &&
+              !h.chainKept &&
+              !h.hasActiveChainBg
+            ) {
               choices.push(() => h.queueLiveWaiter());
             }
             if (h.liveWaiter === "admitted") {

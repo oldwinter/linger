@@ -866,8 +866,8 @@ DaemonCompleteOp ==
        liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
-(* Daemon delivers terminal -> RunnerOperations.receiveOperation -> #retireOperation -> ModelLease.release (cancels pendingResume, clears gate on operation.completed, extends fgQuiet only if active) *)
-DeliverTerminal ==
+(* Daemon delivers terminal -> RunnerOperations.receiveOperation -> #retireOperation -> ModelLease.release (cancels pendingResume, clears gate on operation.completed, extends fgQuiet only if active and succeeded) *)
+DeliverTerminalWithOutcome(opSucceeded) ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ daemonConnEpoch = connEpoch
   /\ daemonTerminalPending
@@ -875,7 +875,6 @@ DeliverTerminal ==
   /\ daemonTerminalPending' = FALSE
   /\ IF gwOpState \in {"running", "terminal_retained"}
        THEN
-         \E opSucceeded \in {TRUE, FALSE} :
          LET releasedActive == IF opLeaseState = "active" THEN 1 ELSE 0
              releasedSusp == IF opLeaseState \in {"suspended", "resuming"} THEN 1 ELSE 0
              afterActive == qActive - releasedActive
@@ -947,6 +946,12 @@ DeliverTerminal ==
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
+
+DeliverTerminal ==
+  /\ daemonTerminalPending
+  /\ IF gwOpState \in {"running", "terminal_retained"}
+       THEN \E opSucceeded \in {TRUE, FALSE} : DeliverTerminalWithOutcome(opSucceeded)
+       ELSE DeliverTerminalWithOutcome(FALSE)
 
 (* Non-task RunnerOperationState.#cancel times out -> #complete -> #onSchedulingChange -> #retireOperation -> ModelLease.release (outcome="retired", cancels pendingResume, never extends fgQuiet; admitted waiter occupies any warm place) *)
 GatewayCancelTimeout ==
@@ -1335,10 +1340,9 @@ GateCooldownExpire ==
      >>
 
 (* One background model_invoke completes -> ModelLease.release -> #releaseHalfOpenLease / #releaseBatchCohortLease / #releaseProbeWaveLease / #keepForChain -> #drain / #prune *)
-FinishBackgroundProbe ==
+FinishBackgroundProbeWithOutcome(bgSucceeded, isChainCall) ==
   /\ bgProbeActive > 0
-  /\ \E bgSucceeded \in {TRUE, FALSE}, isChainCall \in {TRUE, FALSE} :
-     LET afterBg == bgProbeActive - 1
+  /\ LET afterBg == bgProbeActive - 1
          afterActive == qActive - 1
          clearedGate == (gateHalfOpen = "bg" /\ bgSucceeded)
          nextGateState == IF clearedGate THEN "none" ELSE gateState
@@ -1450,6 +1454,11 @@ FinishBackgroundProbe ==
        qStrategy, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
+FinishBackgroundProbe ==
+  /\ bgProbeActive > 0
+  /\ \E bgSucceeded \in {TRUE, FALSE}, isChainCall \in {TRUE, FALSE} :
+       FinishBackgroundProbeWithOutcome(bgSucceeded, isChainCall)
+
 (* CHAIN_NEXT_STEP_MS timer expires or chain AbortSignal aborts -> state.kept.release() -> #drain/#prune *)
 ChainKeepExpire ==
   /\ chainKept
@@ -1517,10 +1526,9 @@ QueueLiveWaiter ==
      >>
 
 (* The admitted second interactive Run finishes and releases its ModelLease -> extends fgQuiet on constrained local endpoints only on completed outcomes when no resuming op immediately occupies the place -> #drain *)
-ReleaseLiveWaiter ==
+ReleaseLiveWaiterWithOutcome(liveSucceeded) ==
   /\ liveWaiter = "admitted"
-  /\ \E liveSucceeded \in {TRUE, FALSE} :
-     LET afterActive == qActive - 1
+  /\ LET afterActive == qActive - 1
          afterNonBg == qActiveNonBg - 1
          clearedGate == (gateHalfOpen = "live" /\ liveSucceeded)
          nextGateState == IF clearedGate THEN "none" ELSE gateState
@@ -1583,6 +1591,10 @@ ReleaseLiveWaiter ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
+
+ReleaseLiveWaiter ==
+  /\ liveWaiter = "admitted"
+  /\ \E liveSucceeded \in {TRUE, FALSE} : ReleaseLiveWaiterWithOutcome(liveSucceeded)
 
 (* Settled end state: no operation or waiter is stuck; protocol may idle *)
 Quiescent ==

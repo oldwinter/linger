@@ -609,12 +609,63 @@ async function mapWithConcurrency(items, concurrency, fn) {
   return results;
 }
 
-function sanitizeRunId(label, index) {
+/**
+ * Builds a collision-free relative workspace path partitioned by job kind
+ * (`traces/t0001_<slug>` vs `probes/p0001_<slug>`), preventing any real trace
+ * filename (such as `neg_<probeId>.jsonl`) from colliding with a negative probe.
+ */
+export function buildCrosscheckRunId(kind, index, label) {
+  if (kind !== "real" && kind !== "negative") {
+    throw new Error(`Invalid crosscheck job kind: ${String(kind)}`);
+  }
+  if (!Number.isSafeInteger(index) || index < 1) {
+    throw new Error(`Invalid crosscheck job index: ${String(index)}`);
+  }
   const cleaned = String(label)
     .replace(/\.jsonl$/i, "")
     .replace(/[^A-Za-z0-9_-]+/g, "_")
     .slice(0, 64);
-  return `r${String(index).padStart(3, "0")}_${cleaned || "trace"}`;
+  const bucket = kind === "real" ? "traces" : "probes";
+  const prefix = kind === "real" ? "t" : "p";
+  const fallback = kind === "real" ? "trace" : "probe";
+  return path.join(
+    bucket,
+    `${prefix}${String(index).padStart(4, "0")}_${cleaned || fallback}`,
+  );
+}
+
+/**
+ * Builds the combined real-trace and negative-probe job list and fails closed
+ * if any two jobs would share the same normalized workspace path.
+ */
+export function buildCrosscheckJobPlan(realTraces, negativeProbes) {
+  const jobs = [
+    ...realTraces.map((trace, idx) => ({
+      kind: "real",
+      name: trace.name,
+      runId: buildCrosscheckRunId("real", idx + 1, trace.name),
+      steps: trace.steps,
+    })),
+    ...negativeProbes.map((probe, idx) => ({
+      kind: "negative",
+      name: probe.id,
+      description: probe.description,
+      runId: buildCrosscheckRunId("negative", idx + 1, probe.id),
+      steps: probe.steps,
+    })),
+  ];
+
+  const seenRunDirs = new Set();
+  for (const job of jobs) {
+    const normalized = path.normalize(job.runId);
+    if (seenRunDirs.has(normalized)) {
+      throw new Error(
+        `Duplicate crosscheck workspace path "${normalized}" for ${job.kind}:${job.name}`,
+      );
+    }
+    seenRunDirs.add(normalized);
+  }
+  return jobs;
 }
 
 async function replaySingleTrace({
@@ -794,21 +845,7 @@ export async function runCrosscheckSuite({
     const resolvedConcurrency =
       concurrency ?? Math.min(4, os.availableParallelism());
 
-    const jobs = [
-      ...realTraces.map((trace, idx) => ({
-        kind: "real",
-        name: trace.name,
-        runId: sanitizeRunId(trace.name, idx + 1),
-        steps: trace.steps,
-      })),
-      ...manifest.negativeProbes.map((probe, idx) => ({
-        kind: "negative",
-        name: probe.id,
-        description: probe.description,
-        runId: sanitizeRunId(`neg_${probe.id}`, idx + 1),
-        steps: probe.steps,
-      })),
-    ];
+    const jobs = buildCrosscheckJobPlan(realTraces, manifest.negativeProbes);
 
     const replayStarted = Date.now();
     const jobResults = await mapWithConcurrency(

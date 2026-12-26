@@ -36,6 +36,7 @@ StateMatches(e) ==
   /\ qActiveNonBg' = e.qActiveNonBg
   /\ qProbing' = e.qProbing
   /\ gateState' = e.gateState
+  /\ chainKept' = e.chainKept
   /\ fgQuiet' = e.fgQuiet
   /\ bgProbeActive' = e.bgProbeActive
   /\ liveWaiter' = e.liveWaiter
@@ -63,7 +64,10 @@ ActionStep(e) ==
   \/ (e.action = "DaemonDrainRejectStart" /\ DaemonDrainRejectStart)
   \/ (e.action = "DeliverAccepted" /\ DeliverAccepted)
   \/ (e.action = "DaemonCompleteOp" /\ DaemonCompleteOp)
-  \/ (e.action = "DeliverTerminal" /\ DeliverTerminal)
+  \/ (e.action = "DeliverTerminal"
+        /\ "opSucceeded" \in DOMAIN e
+        /\ e.opSucceeded \in BOOLEAN
+        /\ DeliverTerminalWithOutcome(e.opSucceeded))
   \/ (e.action = "GatewayCancelTimeout" /\ GatewayCancelTimeout)
   \/ (e.action = "DeliverBgWaiting" /\ DeliverBgWaiting)
   \/ (e.action = "DeliverBgResumed" /\ DeliverBgResumed)
@@ -75,11 +79,19 @@ ActionStep(e) ==
   \/ (e.action = "StartBatchCohortTrial" /\ StartBatchCohortTrial)
   \/ (e.action = "ObserveByokOverload" /\ ObserveByokOverload)
   \/ (e.action = "GateCooldownExpire" /\ GateCooldownExpire)
-  \/ (e.action = "FinishBackgroundProbe" /\ FinishBackgroundProbe)
+  \/ (e.action = "FinishBackgroundProbe"
+        /\ "bgSucceeded" \in DOMAIN e
+        /\ e.bgSucceeded \in BOOLEAN
+        /\ "isChainCall" \in DOMAIN e
+        /\ e.isChainCall \in BOOLEAN
+        /\ FinishBackgroundProbeWithOutcome(e.bgSucceeded, e.isChainCall))
   \/ (e.action = "ChainKeepExpire" /\ ChainKeepExpire)
   \/ (e.action = "FgQuietExpire" /\ FgQuietExpire)
   \/ (e.action = "QueueLiveWaiter" /\ QueueLiveWaiter)
-  \/ (e.action = "ReleaseLiveWaiter" /\ ReleaseLiveWaiter)
+  \/ (e.action = "ReleaseLiveWaiter"
+        /\ "liveSucceeded" \in DOMAIN e
+        /\ e.liveSucceeded \in BOOLEAN
+        /\ ReleaseLiveWaiterWithOutcome(e.liveSucceeded))
   \/ (e.action = "Quiescent" /\ Quiescent)
 
 Logged(e) ==
