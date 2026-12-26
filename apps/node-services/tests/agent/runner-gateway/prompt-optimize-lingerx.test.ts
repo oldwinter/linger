@@ -135,6 +135,8 @@ const wrapEnvelope = (refinedPrompt: string) =>
   JSON.stringify({ refined_prompt: refinedPrompt });
 
 describe("sanitizePromptOptimizeOutput", () => {
+  const zhEveryone = "@\u6240\u6709\u4eba";
+
   it.each([
     ["> Reply\n\ncheck notes", "Please check notes.\n\n> Reply"],
     ["> Reply\n\ncheck notes", "> Reply\nPlease check notes."],
@@ -143,6 +145,15 @@ describe("sanitizePromptOptimizeOutput", () => {
     ["@Alex /review ask @Robin", "@Alex ask @Robin /review please."],
     ["@Alex /review ask @Robin", "@Alex Please ask @Robin."],
     ["summarize @Plan.md", "Please summarize @Plan.txt."],
+    [
+      `Review ${zhEveryone}.\u6708\u62a5 notes`,
+      `Please review ${zhEveryone}.\u5468\u62a5 notes.`,
+    ],
+    [
+      `Review ${zhEveryone}.\uff11\uff12 notes`,
+      `Please review ${zhEveryone}.\uff13\uff14 notes.`,
+    ],
+    [`Review ${zhEveryone}.md`, `Please review ${zhEveryone}.txt.`],
     ["summarize /\u7ffb\u8bd1 notes", "Please summarize these notes."],
     [
       "> line one\n> line two\n\ncheck",
@@ -154,6 +165,26 @@ describe("sanitizePromptOptimizeOutput", () => {
     (original, edited) => {
       expect(sanitizePromptOptimizeOutput(wrapEnvelope(edited), original)).toBe(
         original,
+      );
+    },
+  );
+
+  it.each([
+    [
+      `Review ${zhEveryone}.\u6708\u62a5`,
+      `Please review ${zhEveryone}.\u6708\u62a5.`,
+    ],
+    [`Review ${zhEveryone}.md`, `Please review ${zhEveryone}.md.`],
+    [`Ask ${zhEveryone}.`, `Please ask ${zhEveryone}!`],
+    [
+      `${zhEveryone}\u548c @Alex \u6838\u5bf9`,
+      `${zhEveryone} \u548c @Alex \u8bf7\u6838\u5bf9\u3002`,
+    ],
+  ])(
+    "allows prose edits around an unchanged reference in %s",
+    (original, edited) => {
+      expect(sanitizePromptOptimizeOutput(wrapEnvelope(edited), original)).toBe(
+        edited,
       );
     },
   );

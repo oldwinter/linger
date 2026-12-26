@@ -492,7 +492,7 @@ const ABSOLUTE_PATH_PATTERN =
 const RELATIVE_PATH_PATTERN =
   /^[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+(?::\d+(?:[:-]\d+)?)?/;
 const STRUCTURED_REF_PATTERN =
-  /^(?:@[eE][vV][eE][rR][yY][oO][nN][eE](?=$|[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Thai}]|(?![\p{L}\p{M}\p{N}_@/]|[.-][\p{L}\p{N}]))|@\u6240\u6709\u4EBA(?![@/_]|\.[A-Za-z0-9])|@"[^"\r\n]+"|@[^\s,;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|[/$][\p{L}\p{N}][\p{L}\p{N}_.:-]*)/u;
+  /^(?:@[eE][vV][eE][rR][yY][oO][nN][eE](?=$|[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Thai}]|(?![\p{L}\p{M}\p{N}_@/]|[.-][\p{L}\p{N}]))|@\u6240\u6709\u4EBA(?![@/_]|\.[\p{L}\p{N}])|@"[^"\r\n]+"|@[^\s,;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|[/$][\p{L}\p{N}][\p{L}\p{N}_.:-]*)/u;
 
 const NON_PATH_SLASH_PAIRS: ReadonlySet<string> = new Set([
   "and/or",
