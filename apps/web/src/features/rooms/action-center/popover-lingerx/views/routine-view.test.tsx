@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { isInaccessible, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  isInaccessible,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { expect, it } from "vitest";
 
@@ -9,31 +15,56 @@ import { setLanguage } from "@/i18n/language";
 import zhPopover from "@/i18n/locales/lingerx/activity-popover.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import {
+  teamHubErrorResponse,
+  type TestRouteHandler,
+} from "@/test/teamhub-test-server";
 
 import { RoutinePopoverView } from "./routine-view";
 
 const defaultSummary = "quiet run: no changes or owner action needed";
 const customSummary = `${defaultSummary} (project A only)`;
 
+const startedAt = "2026-12-24T02:50:00Z";
+const routineId = "daily-check";
+
+function renderHistory(loadRuns: TestRouteHandler) {
+  const runtime = createTestTeamHubRuntime();
+  const routine: TeamHubRoutine = {
+    cadence: { hour: 2, kind: "daily", minute: 50, timezone: "UTC" },
+    created_at: startedAt,
+    created_by_actor_id: runtime.seed.identity.actors[0]!.id,
+    enabled: true,
+    id: routineId,
+    instruction: "Check for changes",
+    name: "Daily check",
+    revision: 1,
+    room_id: runtime.seed.rooms[0]!.id,
+    updated_at: startedAt,
+  };
+  runtime.server.on("GET", "/v0/routines/{routineId}/runs", loadRuns);
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <RoutinePopoverView
+            itemKey="routine:daily-check"
+            nowMs={Date.parse(startedAt)}
+            routine={routine}
+            tenantId={runtime.seed.tenant.id}
+          />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+}
+
 it.each(["en", "zh-CN"] as const)(
   "exposes quiet runs and localizes only their default summary in %s",
   async (language) => {
     await setLanguage(language);
-    const runtime = createTestTeamHubRuntime();
-    const startedAt = "2026-12-24T02:50:00Z";
-    const routine: TeamHubRoutine = {
-      cadence: { hour: 2, kind: "daily", minute: 50, timezone: "UTC" },
-      created_at: startedAt,
-      created_by_actor_id: runtime.seed.identity.actors[0]!.id,
-      enabled: true,
-      id: "daily-check",
-      instruction: "Check for changes",
-      name: "Daily check",
-      revision: 1,
-      room_id: runtime.seed.rooms[0]!.id,
-      updated_at: startedAt,
-    };
-    runtime.server.on("GET", "/v0/routines/{routineId}/runs", () => ({
+    renderHistory(() => ({
       items: [
         { status: "skipped_quiet", summary: defaultSummary },
         { status: "skipped_quiet", summary: customSummary },
@@ -50,27 +81,12 @@ it.each(["en", "zh-CN"] as const)(
       ].map((run, index) => ({
         ...run,
         id: `run-${index}`,
-        routine_id: routine.id,
+        routine_id: routineId,
         started_at: startedAt,
         trigger_kind: "scheduled",
       })),
       page: { has_more: false },
     }));
-
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <MemoryRouter>
-            <RoutinePopoverView
-              itemKey="routine:daily-check"
-              nowMs={Date.parse(startedAt)}
-              routine={routine}
-              tenantId={runtime.seed.tenant.id}
-            />
-          </MemoryRouter>
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>,
-    );
 
     const zh = language === "zh-CN";
     const region = screen.getByRole("region", {
@@ -116,3 +132,50 @@ it.each(["en", "zh-CN"] as const)(
     );
   },
 );
+
+it("distinguishes a failed history request from zero runs and preserves cached quiet completions", async () => {
+  await setLanguage("en");
+  let page: "error" | "empty" | "quiet" = "error";
+  renderHistory(() => {
+    if (page === "error") return teamHubErrorResponse(503, "INTERNAL");
+    return {
+      items:
+        page === "empty"
+          ? []
+          : [
+              {
+                id: "last-quiet",
+                routine_id: routineId,
+                started_at: startedAt,
+                trigger_kind: "scheduled",
+                status: "skipped_quiet",
+                summary: defaultSummary,
+              },
+            ],
+      page: { has_more: false },
+    };
+  });
+  const history = within(screen.getByRole("region", { name: "Recent runs" }));
+  const refresh = history.getByRole("button", { name: "Refresh" });
+  const failure = "Could not load run history.";
+  const empty = "No runs recorded yet";
+  const quiet = "No changes. No action needed.";
+
+  expect(await history.findByRole("alert")).toHaveTextContent(failure);
+  expect(history.queryByText(empty)).toBeNull();
+
+  page = "empty";
+  fireEvent.click(refresh);
+  expect(await history.findByText(empty)).toBeVisible();
+  expect(history.queryByRole("alert")).toBeNull();
+
+  page = "quiet";
+  fireEvent.click(refresh);
+  expect(await history.findByText(quiet)).toBeVisible();
+
+  page = "error";
+  fireEvent.click(refresh);
+  expect(await history.findByRole("alert")).toHaveTextContent(failure);
+  expect(history.getByText(quiet)).toBeVisible();
+  expect(history.queryByText(empty)).toBeNull();
+});
