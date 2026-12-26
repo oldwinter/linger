@@ -2156,7 +2156,9 @@ export class ComputerDaemonModule implements Module {
         daemon_computer_id: reportedComputerId,
         expected_computer_id: computerId,
       });
-      await this.#terminateHandle(attached, "computer_changed");
+      await this.#terminateHandle(attached, {
+        shutdownReason: "computer_changed",
+      });
       if (this.#stopping || generation !== this.#launchGeneration) {
         return { outcome: "aborted" };
       }
