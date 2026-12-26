@@ -29,6 +29,14 @@ describe("node-services Vitest isolation partition", () => {
         "const level = process.env.AGENT_LOG_LEVEL; vi.fn();",
       ),
     ).toBe(false);
+    expect(
+      needsNodeServicesIsolation(
+        'const enabled = process.env.LINGER_GO_LOCAL_DAEMON_TEST === "1";',
+      ),
+    ).toBe(false);
+    expect(
+      needsNodeServicesIsolation('const ok = process.env.NODE_ENV == "test";'),
+    ).toBe(false);
   });
 
   it("partitions every roles, agent, and document test file cleanly without overlap or leakage", () => {
@@ -46,6 +54,17 @@ describe("node-services Vitest isolation partition", () => {
       "tests/agent/observability/agent-log.test.ts",
     );
     expect(document.isolated).toContain("tests/document/main.test.ts");
+
+    // E2E files that only read process.env (=== "1") stay discoverable under --project agent.
+    expect(agent.shared).toContain(
+      "tests/agent/runner-gateway/p0-agent-runtime-e2e.test.ts",
+    );
+    expect(agent.shared).toContain(
+      "tests/agent/runner-gateway/upgrade-resume-e2e.test.ts",
+    );
+    expect(agent.shared).toContain(
+      "tests/agent/runner-gateway/go-local-daemon-process.test.ts",
+    );
 
     // Stateless tests stay in shared projects and never overlap isolated files.
     expect(roles.shared.length).toBeGreaterThan(0);

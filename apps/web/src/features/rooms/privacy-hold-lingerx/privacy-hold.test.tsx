@@ -76,7 +76,8 @@ describe("Group privacy review", () => {
         clearDraft,
       } as unknown as MessageComposerHandle,
     };
-    const people = [member("me")];
+    let people = [member("me")];
+    const onDismiss = () => undefined;
     const scope = {
       accountId: "owner",
       actorId: "me",
@@ -85,14 +86,18 @@ describe("Group privacy review", () => {
       threadId: "main",
       sideChatId: null as string | null,
     };
-    function Example() {
+    function Example({
+      members,
+    }: {
+      readonly members: readonly TeamHubRoomMember[];
+    }) {
       const hold = usePrivacyHold({
         ...scope,
         enabled: true,
-        members: [...people],
+        members,
         hasDraft: true,
         composer,
-        onDismiss: () => undefined,
+        onDismiss,
       });
       return (
         <>
@@ -111,7 +116,7 @@ describe("Group privacy review", () => {
     }
     const app = () => (
       <QueryClientProvider client={client}>
-        <Example />
+        <Example members={people} />
       </QueryClientProvider>
     );
     const view = render(app());
@@ -126,7 +131,7 @@ describe("Group privacy review", () => {
           member: person,
         }),
       );
-      if (roomId === "room" && actorId === "me") people.push(person);
+      if (roomId === "room" && actorId === "me") people = [...people, person];
       view.rerender(app());
     }
     return {

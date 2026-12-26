@@ -327,20 +327,20 @@ describe("#1608 herdr-core SSE null reconcile & workbench layout 500 recovery", 
       defaultOptions: { queries: { retry: false } },
     });
 
-    function Harness() {
+    function Harness({ qc }: { readonly qc: QueryClient }) {
       const state = useHerdrCoreEvents({
         client,
         computerId: "comp-1",
         enabled: true,
         includeFinished: true,
-        queryClient,
+        queryClient: qc,
       });
       return <div data-testid="sse-state">{state}</div>;
     }
 
     render(
       <QueryClientProvider client={queryClient}>
-        <Harness />
+        <Harness qc={queryClient} />
       </QueryClientProvider>,
     );
 

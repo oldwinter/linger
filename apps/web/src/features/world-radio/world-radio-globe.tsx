@@ -107,35 +107,23 @@ if (import.meta.env.MODE === "test") {
   });
 }
 
-export const WorldRadioGlobe = memo(function WorldRadioGlobe(
-  props: WorldRadioGlobeProps,
-) {
-  const {
-    active = true,
-    activeStation,
-    ariaLabel,
-    compact = false,
-    countryLock = null,
-    externalRotationLon = null,
-    favorites = [],
-    favoritesOnly = false,
-    interactive = true,
-    onClickCountry,
-    onRotationChange,
-    onSelectStation,
-    showReticle = false,
-    stations,
-    theme,
-  } = props;
-  const lastObservedPropsRef = useRef<WorldRadioGlobeProps | null>(null);
-  if (
-    import.meta.env.MODE === "test" &&
-    globeRenderObserverForTest &&
-    lastObservedPropsRef.current !== props
-  ) {
-    lastObservedPropsRef.current = props;
-    globeRenderObserverForTest();
-  }
+export const WorldRadioGlobe = memo(function WorldRadioGlobe({
+  active = true,
+  activeStation,
+  ariaLabel,
+  compact = false,
+  countryLock = null,
+  externalRotationLon = null,
+  favorites = [],
+  favoritesOnly = false,
+  interactive = true,
+  onClickCountry,
+  onRotationChange,
+  onSelectStation,
+  showReticle = false,
+  stations,
+  theme,
+}: WorldRadioGlobeProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [atlas, setAtlas] = useState<WorldRadioAtlasData | null>(null);
@@ -187,6 +175,9 @@ export const WorldRadioGlobe = memo(function WorldRadioGlobe(
       stations,
       theme,
     };
+    if (import.meta.env.MODE === "test") {
+      globeRenderObserverForTest?.();
+    }
   });
 
   // Load world-atlas lazily only when mounted & active.

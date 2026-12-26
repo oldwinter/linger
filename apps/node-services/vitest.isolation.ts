@@ -6,7 +6,7 @@ import { join } from "node:path";
 // globals, or mutates `process.env` directly runs in a dedicated isolated
 // project so shared workers never leak module or env state across files.
 const ISOLATION_PATTERN =
-  /\bvi\.(mock|doMock|unmock|resetModules|stubEnv|stubGlobal)\(|\bprocess\.env(?:\.[A-Za-z0-9_]+|\[[^\]]+\])\s*=|\bdelete\s+process\.env(?:\.[A-Za-z0-9_]+|\[[^\]]+\])/;
+  /\bvi\.(mock|doMock|unmock|resetModules|stubEnv|stubGlobal)\(|\bprocess\.env(?:\.[A-Za-z0-9_]+|\[[^\]]+\])\s*=(?!=)|\bdelete\s+process\.env(?:\.[A-Za-z0-9_]+|\[[^\]]+\])/;
 
 export const AGENT_PROCESS_TEST =
   "tests/agent/executor/agent-manager-process.test.ts";
