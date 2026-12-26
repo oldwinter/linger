@@ -12,11 +12,15 @@ import { PERSONAL_WIKI_NODE_TYPES } from "../../src/llm-wiki/personal-wiki-node-
 import { rawSourceReference } from "../../src/llm-wiki/personal-wiki-policy.js";
 import {
   BASE_BATCH_PAGE_OUTPUT_CAP_CHARS,
+  BASE_MEETING_OUTPUT_CAP_CHARS,
   computeBatchOutputCapChars,
+  computeMeetingOutputCapChars,
   escalatedOutputCapChars,
   HARD_BATCH_STEP_OUTPUT_CAP_CHARS,
+  HARD_MEETING_OUTPUT_CAP_CHARS,
   HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS,
   isBlankRunawayOutput,
+  isUnicodeSpaceCodePoint,
   MAX_BATCH_PAGE_OUTPUT_CAP_CHARS,
 } from "../../src/llm-wiki/wiki-output-budget.js";
 import {
@@ -26,6 +30,7 @@ import {
 import { renderSessionSource } from "../../src/llm-wiki/wiki-session-source.js";
 import {
   ModelCallError,
+  ModelRunBudget,
   type ModelChainCallRequest,
 } from "../../src/runtime-model-call.js";
 import { stubModelCall } from "../model-call-stub.js";
@@ -333,6 +338,151 @@ describe("wiki-output-budget invariants", () => {
       ),
     ).toBe(HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS);
   });
+
+  it("matches Go unicode.IsSpace across Unicode whitespace runes and counts code points rather than UTF-16 units", () => {
+    const unicodeWhiteSpace = /^\p{White_Space}$/u;
+    for (let cp = 0; cp <= 0xffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        expect(isUnicodeSpaceCodePoint(cp)).toBe(false);
+        continue;
+      }
+      expect(isUnicodeSpaceCodePoint(cp)).toBe(
+        unicodeWhiteSpace.test(String.fromCodePoint(cp)),
+      );
+    }
+    expect(isUnicodeSpaceCodePoint(0x1f680)).toBe(false);
+    expect(isUnicodeSpaceCodePoint(0x20000)).toBe(false);
+
+    // Explicit checks for non-ASCII Go unicode.IsSpace runes (U+3000, U+00A0,
+    // U+0085, U+000B, U+000C, U+2000..U+200A).
+    expect(isBlankRunawayOutput('{"a":' + "\u3000".repeat(2048))).toBe(true);
+    expect(isBlankRunawayOutput('{"a":' + "\u3000".repeat(128))).toBe(true);
+    expect(isBlankRunawayOutput('{"a":' + "\u00a0".repeat(2048))).toBe(true);
+    expect(isBlankRunawayOutput('{"a":' + "\u00a0".repeat(128))).toBe(true);
+    const mixedUnicodeSpaces =
+      "\u000b\u000c\u0085\u00a0\u1680\u2000\u2005\u200a\u2028\u2029\u202f\u205f\u3000";
+    expect(isBlankRunawayOutput('{"a":' + mixedUnicodeSpaces.repeat(10))).toBe(
+      true,
+    );
+
+    // Interior >=2048-rune Unicode whitespace run followed by non-space in the
+    // same streamed chunk matches Daemon's blankStop trigger.
+    expect(isBlankRunawayOutput('{"a":"' + "\u3000".repeat(2048) + '"}')).toBe(
+      true,
+    );
+
+    // Surrogate-pair prefixes (2 UTF-16 code units per code point) must not
+    // inflate whitespace code-point counts.
+    const surrogatePrefix = "\u{1f680}\u{20000}".repeat(20);
+    expect(isBlankRunawayOutput(surrogatePrefix + "\u3000".repeat(127))).toBe(
+      false,
+    );
+    expect(isBlankRunawayOutput(surrogatePrefix + "\u3000".repeat(128))).toBe(
+      true,
+    );
+
+    // Normal long CJK structured JSON never triggers false positives.
+    const normalLongJson = JSON.stringify(
+      {
+        actions: [
+          {
+            tool: "propose",
+            body: `${CJK_PHRASE}\n  ${CJK_PHRASE}`.repeat(1200),
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    expect(normalLongJson.length).toBeGreaterThan(40_000);
+    expect(isBlankRunawayOutput(normalLongJson)).toBe(false);
+  });
+
+  it("normalizes NaN, non-finite, negative, zero, and fractional cap inputs to safe positive integers within bounds", () => {
+    const badNumbers = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0,
+      -1,
+      -50_000,
+    ];
+
+    for (const invalid of badNumbers) {
+      const batchCap = computeBatchOutputCapChars({
+        pages: [{ currentText: "", issueText: "" }],
+        evidenceText: "short",
+        minOutputCapChars: invalid,
+      });
+      expect(Number.isSafeInteger(batchCap)).toBe(true);
+      expect(batchCap).toBe(BASE_BATCH_PAGE_OUTPUT_CAP_CHARS);
+
+      const meetingCap = computeMeetingOutputCapChars("", "", invalid);
+      expect(Number.isSafeInteger(meetingCap)).toBe(true);
+      expect(meetingCap).toBe(BASE_MEETING_OUTPUT_CAP_CHARS);
+
+      const escalatedBadCurrent = escalatedOutputCapChars(
+        invalid,
+        HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS,
+        false,
+      );
+      expect(Number.isSafeInteger(escalatedBadCurrent)).toBe(true);
+      expect(escalatedBadCurrent).toBe(60_000);
+
+      const blankBadCurrent = escalatedOutputCapChars(
+        invalid,
+        HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS,
+        true,
+      );
+      expect(Number.isSafeInteger(blankBadCurrent)).toBe(true);
+      expect(blankBadCurrent).toBe(BASE_BATCH_PAGE_OUTPUT_CAP_CHARS);
+
+      const escalatedBadCeiling = escalatedOutputCapChars(
+        40_000,
+        invalid,
+        false,
+      );
+      expect(Number.isSafeInteger(escalatedBadCeiling)).toBe(true);
+      expect(escalatedBadCeiling).toBe(64_000);
+      expect(escalatedBadCeiling).toBeLessThanOrEqual(
+        HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS,
+      );
+    }
+
+    // Empty pages array still returns the safe floor, never 0.
+    expect(computeBatchOutputCapChars({ pages: [], evidenceText: "" })).toBe(
+      BASE_BATCH_PAGE_OUTPUT_CAP_CHARS,
+    );
+
+    // Fractional positive values round cleanly to safe integers within bounds.
+    const fractionalBatch = computeBatchOutputCapChars({
+      pages: [{ currentText: "", issueText: "" }],
+      evidenceText: "short",
+      minOutputCapChars: 45_123.4,
+    });
+    expect(Number.isSafeInteger(fractionalBatch)).toBe(true);
+    expect(fractionalBatch).toBe(45_124);
+
+    const fractionalMeeting = computeMeetingOutputCapChars("", "", 120_000.2);
+    expect(Number.isSafeInteger(fractionalMeeting)).toBe(true);
+    expect(fractionalMeeting).toBe(120_001);
+    expect(computeMeetingOutputCapChars("", "", 999_999.9)).toBe(
+      HARD_MEETING_OUTPUT_CAP_CHARS,
+    );
+
+    const fractionalEscalated = escalatedOutputCapChars(
+      40_000.3,
+      100_000.9,
+      false,
+    );
+    expect(Number.isSafeInteger(fractionalEscalated)).toBe(true);
+    expect(fractionalEscalated).toBe(64_001);
+
+    // Oversized ceiling is clamped to HARD_BATCH_STEP_OUTPUT_CAP_CHARS.
+    expect(escalatedOutputCapChars(170_000, 9_999_999, false)).toBe(
+      HARD_BATCH_STEP_OUTPUT_CAP_CHARS,
+    );
+  });
 });
 
 describe("AgentWikiBackend long-page output limit and recovery", () => {
@@ -543,25 +693,42 @@ describe("AgentWikiBackend long-page output limit and recovery", () => {
         }),
     });
 
-    const result = await new AgentWikiBackend({
-      modelCall: () => modelCall,
-    }).generate({
-      mode: "update",
-      generator,
-      inputsDirectory,
-      existingOutputDirectory: existingDirectory,
-      outputDirectory,
-      changes: { added: [input], modified: [], removed: [] },
-    });
+    const logs = captureWikiLogs();
+    try {
+      const result = await new AgentWikiBackend({
+        modelCall: () => modelCall,
+      }).generate({
+        mode: "update",
+        generator,
+        inputsDirectory,
+        existingOutputDirectory: existingDirectory,
+        outputDirectory,
+        changes: { added: [input], modified: [], removed: [] },
+      });
 
-    // Exactly 2 attempts (initial + 1 bounded compact recovery), never exceeding hard ceiling.
-    expect(caps).toHaveLength(2);
-    expect(caps[0]!).toBeLessThanOrEqual(MAX_BATCH_PAGE_OUTPUT_CAP_CHARS);
-    expect(caps[1]!).toBeLessThanOrEqual(HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS);
-    expect(caps[1]!).toBeGreaterThan(caps[0]!);
-    // Non-blank output_limited is deferred instead of burning permanent-skip tries.
-    expect(result.unsettled).toEqual([]);
-    expect(result.deferred).toEqual([input.assetKey]);
+      // Exactly 2 attempts (initial + 1 bounded compact recovery), never exceeding hard ceiling.
+      expect(caps).toHaveLength(2);
+      expect(caps[0]!).toBeLessThanOrEqual(MAX_BATCH_PAGE_OUTPUT_CAP_CHARS);
+      expect(caps[1]!).toBeLessThanOrEqual(HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS);
+      expect(caps[1]!).toBeGreaterThan(caps[0]!);
+      // Exhausting dynamic cap + compact recovery up to the 128k hard ceiling
+      // reports bounded unsettled (not unbounded deferred) so an oversize page
+      // cannot burn tokens across nights forever.
+      expect(result.unsettled).toEqual([input.assetKey]);
+      expect(result.deferred).toEqual([]);
+      const skipped = logs.entries.find(
+        (entry) => entry.event === "wiki_batch_skipped",
+      );
+      expect(skipped?.fields).toMatchObject({
+        reason: "output_limited",
+        reason_code: "output_limited_after_recovery",
+        error_kind: "output_limited",
+        disposition: "unsettled",
+        compact_recovery: true,
+      });
+    } finally {
+      logs.restore();
+    }
   });
 
   it("splits a multi-page batch on output_limited and converges via single-page compact recovery without repeating identical requests", async () => {
@@ -850,93 +1017,98 @@ describe("AgentWikiBackend long-page output limit and recovery", () => {
     ).toContain("# Topic Epsilon");
   });
 
-  it("keeps blank/whitespace runaways unsettled without escalating maxOutputChars", async () => {
-    const root = await temporary();
-    const inputsDirectory = join(root, "inputs");
-    const existingDirectory = join(root, "existing");
-    const outputDirectory = join(root, "output");
-    await mkdir(existingDirectory, { recursive: true });
-    await writeFile(join(existingDirectory, "index.md"), "# Files\n");
+  it("keeps Unicode blank/whitespace runaways (U+3000 and U+00A0) unsettled without escalating maxOutputChars", async () => {
+    for (const blankStream of [
+      '{"actions":[' + "\u3000".repeat(2048),
+      '{"actions":[' + "\u00a0".repeat(2048),
+    ]) {
+      const root = await temporary();
+      const inputsDirectory = join(root, "inputs");
+      const existingDirectory = join(root, "existing");
+      const outputDirectory = join(root, "output");
+      await mkdir(existingDirectory, { recursive: true });
+      await writeFile(join(existingDirectory, "index.md"), "# Files\n");
 
-    const { input, ref } = await documentInput(
-      inputsDirectory,
-      "doc_blank",
-      "Blank test",
-      "Topic Gamma notes.",
-    );
-
-    const caps: number[] = [];
-    const call = vi.fn(async (request: ModelChainCallRequest) => {
-      if (request.step.startsWith("route:")) {
-        return {
-          model: "test",
-          output: {
-            actions: [
-              {
-                tool: "add_todo",
-                arguments: {
-                  type: "topic",
-                  page: null,
-                  name: "Topic Gamma",
-                  slug: "topic-gamma",
-                  refs: [ref],
-                  note: "gamma",
-                },
-              },
-              { tool: "finish", summary: "routed" },
-            ],
-          },
-        };
-      }
-      caps.push(request.maxOutputChars ?? 0);
-      throw new ModelCallError("output_limited", "blank runaway", {
-        output: '{"actions":[' + " ".repeat(200),
-      });
-    });
-
-    const modelCall = stubModelCall({
-      chain: (_spec, body) =>
-        body({
-          signal: new AbortController().signal,
-          call,
-          text: () => Promise.reject(new Error("unused")),
-          workspace: () => Promise.reject(new Error("unused")),
-        }),
-    });
-
-    const logs = captureWikiLogs();
-    try {
-      const result = await new AgentWikiBackend({
-        modelCall: () => modelCall,
-      }).generate({
-        mode: "initialize",
-        generator,
+      const { input, ref } = await documentInput(
         inputsDirectory,
-        existingOutputDirectory: existingDirectory,
-        outputDirectory,
-        changes: { added: [input], modified: [], removed: [] },
+        "doc_blank",
+        "Blank test",
+        "Topic Gamma notes.",
+      );
+
+      const caps: number[] = [];
+      const call = vi.fn(async (request: ModelChainCallRequest) => {
+        if (request.step.startsWith("route:")) {
+          return {
+            model: "test",
+            output: {
+              actions: [
+                {
+                  tool: "add_todo",
+                  arguments: {
+                    type: "topic",
+                    page: null,
+                    name: "Topic Gamma",
+                    slug: "topic-gamma",
+                    refs: [ref],
+                    note: "gamma",
+                  },
+                },
+                { tool: "finish", summary: "routed" },
+              ],
+            },
+          };
+        }
+        caps.push(request.maxOutputChars ?? 0);
+        throw new ModelCallError("output_limited", "blank runaway", {
+          output: blankStream,
+        });
       });
 
-      expect(caps).toEqual([36_000, 36_000]);
-      expect(result.unsettled).toEqual([input.assetKey]);
-      expect(result.deferred).toEqual([]);
-      const skipped = logs.entries.find(
-        (entry) => entry.event === "wiki_batch_skipped",
-      );
-      expect(skipped?.fields).toMatchObject({
-        reason: "output_limited",
-        reason_code: "output_limited_blank_runaway",
-        error_kind: "output_limited",
-        disposition: "unsettled",
-        blank_runaway: true,
-        output_cap_chars: 36_000,
+      const modelCall = stubModelCall({
+        chain: (_spec, body) =>
+          body({
+            signal: new AbortController().signal,
+            call,
+            text: () => Promise.reject(new Error("unused")),
+            workspace: () => Promise.reject(new Error("unused")),
+          }),
       });
-    } finally {
-      logs.restore();
+
+      const logs = captureWikiLogs();
+      try {
+        const result = await new AgentWikiBackend({
+          modelCall: () => modelCall,
+        }).generate({
+          mode: "initialize",
+          generator,
+          inputsDirectory,
+          existingOutputDirectory: existingDirectory,
+          outputDirectory,
+          changes: { added: [input], modified: [], removed: [] },
+        });
+
+        expect(caps).toEqual([36_000, 36_000]);
+        expect(result.unsettled).toEqual([input.assetKey]);
+        expect(result.deferred).toEqual([]);
+        const skipped = logs.entries.find(
+          (entry) => entry.event === "wiki_batch_skipped",
+        );
+        expect(skipped?.fields).toMatchObject({
+          reason: "output_limited",
+          reason_code: "output_limited_blank_runaway",
+          error_kind: "output_limited",
+          disposition: "unsettled",
+          blank_runaway: true,
+          output_cap_chars: 36_000,
+        });
+      } finally {
+        logs.restore();
+      }
     }
   });
 
-  it("preserves deferred disposition when candidate recovery follows a fix-pass output_limited", async () => {
+  it("reports bounded unsettled with sanitized diagnostics when candidate recovery follows an exhausted fix-pass output_limited", async () => {
     const root = await temporary();
     const inputsDirectory = join(root, "inputs");
     const existingDirectory = join(root, "existing");
@@ -1035,18 +1207,18 @@ describe("AgentWikiBackend long-page output limit and recovery", () => {
         changes: { added: [input], modified: [], removed: [] },
       });
 
-      // Because fix failed only on non-blank output_limited, recovery keeps
-      // the source deferred rather than burning TeamHub's permanent-skip tries.
-      expect(result.unsettled).toEqual([]);
-      expect(result.deferred).toEqual([input.assetKey]);
+      // Fix exhausted both dynamic cap and compact recovery, so candidate
+      // recovery records bounded unsettled rather than unbounded deferred.
+      expect(result.unsettled).toEqual([input.assetKey]);
+      expect(result.deferred).toEqual([]);
 
       const unsettledLog = logs.entries.find(
         (entry) => entry.event === "wiki_pages_unsettled",
       );
       expect(unsettledLog?.fields).toMatchObject({
         pages: ["projects/lingerx-performance-stability.md"],
-        disposition: "deferred",
-        reason_code: "fix_skipped_output_limited",
+        disposition: "unsettled",
+        reason_code: "recovery_after_fix_skipped",
         error_kind: "output_limited",
         issue_codes: ["placeholder_content"],
         fix_skip_reasons: ["output_limited_after_recovery"],
@@ -1059,6 +1231,267 @@ describe("AgentWikiBackend long-page output limit and recovery", () => {
       const serializedLogs = JSON.stringify(logs.entries);
       expect(serializedLogs).not.toContain(canarySource);
       expect(serializedLogs).not.toContain(canaryExisting);
+    } finally {
+      logs.restore();
+    }
+  });
+
+  it("defers unattempted split pages when refresh budget expires during multi-page output_limited recovery", async () => {
+    const root = await temporary();
+    const inputsDirectory = join(root, "inputs");
+    const existingDirectory = join(root, "existing");
+    const outputDirectory = join(root, "output");
+    await mkdir(existingDirectory, { recursive: true });
+    await writeFile(join(existingDirectory, "index.md"), "# Files\n");
+
+    const sourceA = await documentInput(
+      inputsDirectory,
+      "doc_split_budget_a",
+      "Topic Alpha notes",
+      "Alpha shared decision.",
+    );
+    const sourceB = await documentInput(
+      inputsDirectory,
+      "doc_split_budget_b",
+      "Topic Beta notes",
+      "Beta shared decision.",
+    );
+
+    let fakeNow = 1_000;
+    const budget = new ModelRunBudget(10_000, {
+      wallClockMs: 1_000,
+      now: () => fakeNow,
+    });
+
+    const call = vi.fn(async (request: ModelChainCallRequest) => {
+      if (request.step.startsWith("route:")) {
+        return {
+          model: "test",
+          output: {
+            actions: [
+              {
+                tool: "add_todo",
+                arguments: {
+                  type: "topic",
+                  page: null,
+                  name: "Topic Alpha",
+                  slug: "topic-alpha",
+                  refs: [sourceA.ref],
+                  note: "alpha",
+                },
+              },
+              {
+                tool: "add_todo",
+                arguments: {
+                  type: "topic",
+                  page: null,
+                  name: "Topic Beta",
+                  slug: "topic-beta",
+                  refs: [sourceB.ref],
+                  note: "beta",
+                },
+              },
+              { tool: "finish", summary: "routed" },
+            ],
+          },
+        };
+      }
+      if (request.step === "batch:1:write:0/1") {
+        throw new ModelCallError("output_limited", "combined batch too long", {
+          output: '{"actions":[{"tool":"propose","partial":"json"}',
+        });
+      }
+      if (request.step.startsWith("batch:1a:write:")) {
+        // Completing the first split page exhausts the wall-clock budget
+        // before batch:1b can even start.
+        fakeNow = 5_000;
+        return {
+          model: "test",
+          output: {
+            actions: [
+              {
+                tool: "propose",
+                object: "wiki.topic.new",
+                target: "topics/topic-alpha.md",
+                payload: buildCompactTopicPayload("Topic Alpha", sourceA.ref),
+              },
+              { tool: "finish", summary: "alpha done" },
+            ],
+          },
+        };
+      }
+      throw new Error(
+        `unexpected model call after budget spent: ${request.step}`,
+      );
+    });
+
+    const modelCall = stubModelCall({
+      chain: (_spec, body) =>
+        body({
+          signal: new AbortController().signal,
+          call,
+          text: () => Promise.reject(new Error("unused")),
+          workspace: () => Promise.reject(new Error("unused")),
+        }),
+    });
+
+    const logs = captureWikiLogs();
+    try {
+      const result = await new AgentWikiBackend({
+        modelCall: () => modelCall,
+      }).generate({
+        mode: "initialize",
+        generator,
+        inputsDirectory,
+        existingOutputDirectory: existingDirectory,
+        outputDirectory,
+        budget,
+        changes: {
+          added: [sourceA.input, sourceB.input],
+          modified: [],
+          removed: [],
+        },
+      });
+
+      // Unattempted split sibling stays deferred (0 tries spent) while the
+      // completed sibling publishes cleanly.
+      expect(result.unsettled).toEqual([]);
+      expect(result.deferred).toEqual([sourceB.input.assetKey]);
+      expect(
+        await readFile(join(outputDirectory, "topics/topic-alpha.md"), "utf8"),
+      ).toContain("# Topic Alpha");
+      const skipped = logs.entries.find(
+        (entry) => entry.event === "wiki_batch_skipped",
+      );
+      expect(skipped?.fields).toMatchObject({
+        step: "batch:1b",
+        reason: "budget",
+        reason_code: "budget_exhausted",
+        disposition: "deferred",
+        pages: ["topics/topic-beta.md"],
+        sources: [sourceB.input.assetKey],
+      });
+    } finally {
+      logs.restore();
+    }
+  });
+
+  it("preserves deferred disposition when candidate recovery follows a budget-skipped fix pass", async () => {
+    const root = await temporary();
+    const inputsDirectory = join(root, "inputs");
+    const existingDirectory = join(root, "existing");
+    const outputDirectory = join(root, "output");
+
+    const priorResource = "teamhub://documents/doc_prior/versions/v0";
+    const priorRef = rawSourceReference(priorResource);
+    await mkdir(join(existingDirectory, "projects"), { recursive: true });
+    await writeFile(join(existingDirectory, "index.md"), "# Files\n");
+    await writeFile(
+      join(existingDirectory, "projects/lingerx-performance-stability.md"),
+      buildLongExistingProjectPage(priorRef, priorResource),
+    );
+
+    const { input, ref: newRef } = await documentInput(
+      inputsDirectory,
+      "doc_fix_budget",
+      "Stability update",
+      "Budget-paused fix pass notes.",
+    );
+
+    let fakeNow = 1_000;
+    const budget = new ModelRunBudget(10_000, {
+      wallClockMs: 1_000,
+      now: () => fakeNow,
+    });
+
+    const call = vi.fn(async (request: ModelChainCallRequest) => {
+      if (request.step.startsWith("route:")) {
+        return {
+          model: "test",
+          output: {
+            actions: [
+              {
+                tool: "add_todo",
+                arguments: {
+                  type: "project",
+                  page: "projects/lingerx-performance-stability.md",
+                  name: CJK_PROJECT_TITLE,
+                  slug: null,
+                  refs: [newRef],
+                  note: "Update stability project.",
+                },
+              },
+              { tool: "finish", summary: "routed" },
+            ],
+          },
+        };
+      }
+      if (request.step.startsWith("batch:")) {
+        // Stage a draft with a placeholder issue and exhaust budget right
+        // before #finish() schedules fix:1.
+        fakeNow = 5_000;
+        return {
+          model: "test",
+          output: {
+            actions: [
+              {
+                tool: "propose",
+                object: "wiki.project",
+                target: "projects/lingerx-performance-stability.md",
+                payload: buildLargeProjectUpdatePayload(priorRef, newRef, {
+                  placeholderIssue: true,
+                }),
+              },
+              { tool: "finish", summary: "written" },
+            ],
+          },
+        };
+      }
+      throw new Error(
+        `unexpected fix call after budget spent: ${request.step}`,
+      );
+    });
+
+    const modelCall = stubModelCall({
+      chain: (_spec, body) =>
+        body({
+          signal: new AbortController().signal,
+          call,
+          text: () => Promise.reject(new Error("unused")),
+          workspace: () => Promise.reject(new Error("unused")),
+        }),
+    });
+
+    const logs = captureWikiLogs();
+    try {
+      const result = await new AgentWikiBackend({
+        modelCall: () => modelCall,
+      }).generate({
+        mode: "update",
+        generator,
+        outputLanguage: "zh-CN",
+        inputsDirectory,
+        existingOutputDirectory: existingDirectory,
+        outputDirectory,
+        budget,
+        changes: { added: [input], modified: [], removed: [] },
+      });
+
+      // Because fix:1 could not start due to budget exhaustion, recovery keeps
+      // the source deferred rather than burning a permanent-skip try.
+      expect(result.unsettled).toEqual([]);
+      expect(result.deferred).toEqual([input.assetKey]);
+      const unsettledLog = logs.entries.find(
+        (entry) => entry.event === "wiki_pages_unsettled",
+      );
+      expect(unsettledLog?.fields).toMatchObject({
+        pages: ["projects/lingerx-performance-stability.md"],
+        disposition: "deferred",
+        reason_code: "fix_skipped_budget",
+        issue_codes: ["placeholder_content"],
+        fix_skip_reasons: ["budget_exhausted"],
+        sources: [input.assetKey],
+      });
     } finally {
       logs.restore();
     }

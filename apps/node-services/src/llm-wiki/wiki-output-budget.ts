@@ -28,8 +28,10 @@ export const BASE_MEETING_OUTPUT_CAP_CHARS = 96_000;
 const MAX_MEETING_OUTPUT_CAP_CHARS = 144_000;
 export const HARD_MEETING_OUTPUT_CAP_CHARS = 160_000;
 
-/** Minimum trailing whitespace run indicating a blank-stream runaway rather than real content. */
+/** Minimum trailing Unicode whitespace run (code points) indicating a blank-stream runaway. */
 const BLANK_RUNAWAY_MIN_TRAILING_WHITESPACE = 128;
+/** Consecutive Unicode whitespace run (code points) matching Daemon's modelSessionBlankRun. */
+const BLANK_RUNAWAY_MIN_INTERIOR_WHITESPACE = 2048;
 
 export const COMPACT_RECOVERY_INSTRUCTIONS = `
 
@@ -95,6 +97,34 @@ export function effectiveTextLength(text: string): number {
   );
 }
 
+function normalizeOptionalMinCap(
+  minOutputCapChars: number | undefined,
+  bounded: number,
+  hardCeiling: number,
+): number {
+  if (
+    minOutputCapChars === undefined ||
+    !Number.isFinite(minOutputCapChars) ||
+    minOutputCapChars <= 0
+  ) {
+    return bounded;
+  }
+  return Math.min(hardCeiling, Math.max(bounded, Math.ceil(minOutputCapChars)));
+}
+
+function normalizeHardCeiling(
+  hardCeiling: number,
+  fallback: number = HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS,
+): number {
+  if (!Number.isFinite(hardCeiling) || hardCeiling <= 0) {
+    return fallback;
+  }
+  return Math.max(
+    1,
+    Math.min(HARD_BATCH_STEP_OUTPUT_CAP_CHARS, Math.floor(hardCeiling)),
+  );
+}
+
 /**
  * Computes a dynamic structured-output character cap for a Wiki batch or fix
  * step from existing page sizes, routed evidence, and reported issues, clamped
@@ -124,9 +154,11 @@ export function computeBatchOutputCapChars(input: BatchOutputCapInput): number {
     pageCount === 1
       ? HARD_SINGLE_PAGE_OUTPUT_CAP_CHARS
       : HARD_BATCH_STEP_OUTPUT_CAP_CHARS;
-  const bounded = Math.min(HARD_BATCH_STEP_OUTPUT_CAP_CHARS, total);
-  if (input.minOutputCapChars === undefined) return bounded;
-  return Math.min(hardCeiling, Math.max(bounded, input.minOutputCapChars));
+  const bounded = Math.min(
+    HARD_BATCH_STEP_OUTPUT_CAP_CHARS,
+    Math.max(BASE_BATCH_PAGE_OUTPUT_CAP_CHARS, total),
+  );
+  return normalizeOptionalMinCap(input.minOutputCapChars, bounded, hardCeiling);
 }
 
 export function computeMeetingOutputCapChars(
@@ -144,10 +176,10 @@ export function computeMeetingOutputCapChars(
     MAX_MEETING_OUTPUT_CAP_CHARS,
     Math.max(BASE_MEETING_OUTPUT_CAP_CHARS, estimated),
   );
-  if (minOutputCapChars === undefined) return bounded;
-  return Math.min(
+  return normalizeOptionalMinCap(
+    minOutputCapChars,
+    bounded,
     HARD_MEETING_OUTPUT_CAP_CHARS,
-    Math.max(bounded, minOutputCapChars),
   );
 }
 
@@ -157,30 +189,59 @@ export function escalatedOutputCapChars(
   hardCeiling: number,
   blankRunaway: boolean,
 ): number {
-  if (blankRunaway) return currentCap;
+  const safeCeiling = normalizeHardCeiling(hardCeiling);
+  const fallbackCap = Math.min(BASE_BATCH_PAGE_OUTPUT_CAP_CHARS, safeCeiling);
+  const safeCurrent =
+    Number.isFinite(currentCap) && currentCap > 0
+      ? Math.min(safeCeiling, Math.ceil(currentCap))
+      : fallbackCap;
+  if (blankRunaway) return safeCurrent;
   return Math.min(
-    hardCeiling,
+    safeCeiling,
     Math.max(
-      currentCap + OUTPUT_LIMIT_ESCALATION_STEP_CHARS,
-      Math.ceil(currentCap * 1.5),
+      safeCurrent + OUTPUT_LIMIT_ESCALATION_STEP_CHARS,
+      Math.ceil(safeCurrent * 1.5),
     ),
   );
 }
 
+/**
+ * Exact parity with Go's `unicode.IsSpace` / Unicode `White_Space` (25 BMP code
+ * points): U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000..U+200A,
+ * U+2028, U+2029, U+202F, U+205F, U+3000.
+ */
+export function isUnicodeSpaceCodePoint(codePoint: number): boolean {
+  return (
+    codePoint === 0x0020 ||
+    (codePoint >= 0x0009 && codePoint <= 0x000d) ||
+    codePoint === 0x0085 ||
+    codePoint === 0x00a0 ||
+    codePoint === 0x1680 ||
+    (codePoint >= 0x2000 && codePoint <= 0x200a) ||
+    codePoint === 0x2028 ||
+    codePoint === 0x2029 ||
+    codePoint === 0x202f ||
+    codePoint === 0x205f ||
+    codePoint === 0x3000
+  );
+}
+
 export function isBlankRunawayOutput(output: string | undefined): boolean {
-  if (!output || output.length < BLANK_RUNAWAY_MIN_TRAILING_WHITESPACE)
+  if (!output || output.length < BLANK_RUNAWAY_MIN_TRAILING_WHITESPACE) {
     return false;
-  let trailing = 0;
-  for (let index = output.length - 1; index >= 0; index -= 1) {
-    const code = output.charCodeAt(index);
-    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
-      trailing += 1;
-      if (trailing >= BLANK_RUNAWAY_MIN_TRAILING_WHITESPACE) return true;
+  }
+  let currentRun = 0;
+  for (let index = 0; index < output.length; ) {
+    const codePoint = output.codePointAt(index)!;
+    index += codePoint > 0xffff ? 2 : 1;
+    if (isUnicodeSpaceCodePoint(codePoint)) {
+      currentRun += 1;
+      if (currentRun >= BLANK_RUNAWAY_MIN_INTERIOR_WHITESPACE) return true;
     } else {
-      return false;
+      currentRun = 0;
     }
   }
-  return false;
+  return currentRun >= BLANK_RUNAWAY_MIN_TRAILING_WHITESPACE;
 }
 
 export function summarizeRejections(

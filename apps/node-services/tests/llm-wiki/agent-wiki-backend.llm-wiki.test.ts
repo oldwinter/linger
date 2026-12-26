@@ -469,10 +469,10 @@ describe("AgentWikiBackend", () => {
     expect(requests.map((entry) => [entry.step, entry.maxOutputChars])).toEqual(
       [["route:1/1", 36_000]],
     );
-    // Transient non-blank output_limited runs one bounded compact recovery and
-    // then defers the source so TeamHub keeps it pending without burning tries.
-    expect(result.unsettled).toEqual([]);
-    expect(result.deferred).toEqual([request.changes.added[0]!.assetKey]);
+    // Exhausted output_limited runs one bounded compact recovery and then
+    // marks the source unsettled so TeamHub enforces bounded tries.
+    expect(result.unsettled).toEqual([request.changes.added[0]!.assetKey]);
+    expect(result.deferred).toEqual([]);
     expect(
       runaway.mock.calls.map(([request]) => [
         request.step,

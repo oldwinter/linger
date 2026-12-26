@@ -581,9 +581,11 @@ ${task.instructions}`,
   /**
    * Leaves these sources out of the publication's settled sources: TeamHub
    * keeps them pending, so a later refresh writes what this one skipped. A
-   * deferred skip (budget exhaustion or non-blank output_limited) spends none
-   * of TeamHub's permanent-skip tries while TeamHub suppresses follow-ups when
-   * nothing else progressed.
+   * deferred skip (refresh budget exhaustion on unattempted/paused work)
+   * spends none of TeamHub's tries, whereas exhausted failures (including
+   * output_limited after dynamic cap, split, and compact recovery) count
+   * toward TeamHub's bounded retry ceiling so an oversize page cannot burn
+   * tokens across nights forever.
    */
   #unsettle(
     event: string,
@@ -767,6 +769,21 @@ ${task.instructions}`,
         );
         return;
       }
+      if (outputLimited(error) && !this.signal.aborted && this.#expired()) {
+        this.#unsettle(
+          "wiki_route_skipped",
+          pack,
+          {
+            step,
+            reason: "budget",
+            reason_code: "budget_exhausted",
+            error_kind: "output_limited",
+            output_cap_chars: outputCap,
+          },
+          "deferred",
+        );
+        return;
+      }
       // A step that stalled past its attempts, or a prompt still too large
       // after its halvings, would fail again: its sources wait for a later
       // refresh and the rest of this one still publishes.
@@ -775,10 +792,6 @@ ${task.instructions}`,
       const blankRunaway =
         callError.kind === "output_limited" &&
         isBlankRunawayOutput(callError.output);
-      const disposition: WikiSkipDisposition =
-        callError.kind === "output_limited" && !blankRunaway
-          ? "deferred"
-          : "unsettled";
       this.#unsettle(
         "wiki_route_skipped",
         pack,
@@ -792,7 +805,7 @@ ${task.instructions}`,
           output_cap_chars: outputCap,
           ...(blankRunaway ? { blank_runaway: true } : {}),
         },
-        disposition,
+        "unsettled",
       );
     }
   }
@@ -1171,10 +1184,14 @@ ${transcript}`,
       MIN_EVIDENCE_TOKENS,
       this.loopTokens - this.#batchFixedTokens(batch.pages, issues),
     );
-    if (recovery?.evidenceTokensCap !== undefined) {
+    if (
+      recovery?.evidenceTokensCap !== undefined &&
+      Number.isFinite(recovery.evidenceTokensCap) &&
+      recovery.evidenceTokensCap > 0
+    ) {
       evidenceTokens = Math.max(
         MIN_EVIDENCE_TOKENS,
-        Math.min(evidenceTokens, recovery.evidenceTokensCap),
+        Math.min(evidenceTokens, Math.floor(recovery.evidenceTokensCap)),
       );
     }
     if (this.#expired()) {
@@ -1366,7 +1383,7 @@ ${transcript}`,
               ? "output_limited_blank_runaway"
               : "output_limited_after_recovery",
             errorKind: "output_limited",
-            disposition: blankRunaway ? "unsettled" : "deferred",
+            disposition: "unsettled",
             outputCapChars: outputCap,
             blankRunaway,
             rejections,
@@ -1710,10 +1727,14 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         Math.max(estimateTokens(published ?? ""), limits.output) -
         limits.steps * (limits.output + limits.result),
     );
-    if (recovery?.evidenceTokensCap !== undefined) {
+    if (
+      recovery?.evidenceTokensCap !== undefined &&
+      Number.isFinite(recovery.evidenceTokensCap) &&
+      recovery.evidenceTokensCap > 0
+    ) {
       evidenceTokens = Math.max(
         MIN_EVIDENCE_TOKENS,
-        Math.min(evidenceTokens, recovery.evidenceTokensCap),
+        Math.min(evidenceTokens, Math.floor(recovery.evidenceTokensCap)),
       );
     }
     for (let splits = 0; ; splits += 1) {
@@ -1825,7 +1846,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
               ? "output_limited_blank_runaway"
               : "output_limited_after_recovery",
             errorKind: "output_limited",
-            disposition: blankRunaway ? "unsettled" : "deferred",
+            disposition: "unsettled",
             outputCapChars: lastOutputCap,
             pageChars: lastPageChars,
             blankRunaway,
@@ -1980,9 +2001,9 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         ...(fixSkipReasons.length ? { fix_skip_reasons: fixSkipReasons } : {}),
       });
       // What this run wrote for these pages is gone; their sources wait for
-      // a later refresh. Pages whose correction pass skipped only due to a
-      // deferrable output limit or budget keep their sources deferred instead
-      // of burning permanent-skip tries.
+      // a later refresh. Pages whose correction pass could not run due to
+      // refresh budget exhaustion keep their sources deferred; exhausted
+      // output_limited or validation failures count as bounded unsettled tries.
       const deferredPages = recoveredPages.filter(
         (page) => this.#fixSkipByPage.get(page)?.disposition === "deferred",
       );
