@@ -19,6 +19,10 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
+func isCombiningMark(r rune) bool {
+	return unicode.Is(unicode.Mn, r)
+}
+
 // TokenizeForIndex converts raw Markdown text into a deterministic FTS5 token
 // stream that gives O(log N) exact matching for:
 //   - Latin/ASCII words (lowercased),
@@ -68,7 +72,8 @@ func TokenizeForIndex(text string) string {
 		}
 		if isWordRune(r) {
 			start := i
-			for i < n && isWordRune(runes[i]) {
+			i++
+			for i < n && (isWordRune(runes[i]) || isCombiningMark(runes[i])) {
 				i++
 			}
 			writeTok(strings.ToLower(string(runes[start:i])))
@@ -79,7 +84,21 @@ func TokenizeForIndex(text string) string {
 	return out.String()
 }
 
-const maxFTSTerms = 64
+const (
+	maxFTSTerms   = 64
+	maxQueryRunes = 1024
+)
+
+func truncateQueryRunes(s string, limit int) []rune {
+	runes := make([]rune, 0, min(len(s), limit))
+	for _, r := range s {
+		if len(runes) >= limit {
+			break
+		}
+		runes = append(runes, r)
+	}
+	return runes
+}
 
 // BuildFTSQuery translates a user or Agent query into a safe SQLite FTS5 MATCH
 // expression compatible with TokenizeForIndex. Never allows raw FTS5 syntax
@@ -90,10 +109,11 @@ func BuildFTSQuery(query string) string {
 		return ""
 	}
 	var terms []string
-	runes := []rune(trimmed)
+	runes := truncateQueryRunes(trimmed, maxQueryRunes)
 	n := len(runes)
+	budget := maxFTSTerms
 	i := 0
-	for i < n && len(terms) < maxFTSTerms {
+	for i < n && budget > 0 {
 		r := runes[i]
 		if isCJKScript(r) {
 			start := i
@@ -104,30 +124,45 @@ func BuildFTSQuery(query string) string {
 			switch len(seg) {
 			case 1:
 				terms = append(terms, quoteFTSTerm(string(seg[0])))
+				budget--
 			case 2:
 				terms = append(terms, quoteFTSTerm(string(seg)))
+				budget--
 			default:
-				// Adjacent bigrams as an exact FTS5 phrase match!
-				bigrams := make([]string, 0, len(seg)-1)
-				for j := 0; j < len(seg)-1; j++ {
-					bigrams = append(bigrams, string(seg[j:j+2]))
+				// Adjacent bigrams as an exact FTS5 phrase match, bounded by remaining token budget.
+				maxBigrams := min(len(seg)-1, budget)
+				if maxBigrams == 1 {
+					terms = append(terms, quoteFTSTerm(string(seg[0:2])))
+					budget--
+				} else {
+					bigrams := make([]string, 0, maxBigrams)
+					for j := 0; j < maxBigrams; j++ {
+						bigrams = append(bigrams, string(seg[j:j+2]))
+					}
+					terms = append(terms, quoteFTSTerm(strings.Join(bigrams, " ")))
+					budget -= maxBigrams
 				}
-				terms = append(terms, quoteFTSTerm(strings.Join(bigrams, " ")))
 			}
 			continue
 		}
 		if isWordRune(r) {
 			start := i
-			for i < n && isWordRune(runes[i]) {
+			baseRunes := 1
+			i++
+			for i < n && (isWordRune(runes[i]) || isCombiningMark(runes[i])) {
+				if !isCombiningMark(runes[i]) {
+					baseRunes++
+				}
 				i++
 			}
 			word := strings.ToLower(string(runes[start:i]))
-			if len(word) >= 3 {
-				// Allow prefix matching for Latin words >= 3 chars (e.g. "arch" -> "architecture").
+			if baseRunes >= 3 {
+				// Allow prefix matching for Latin words >= 3 base runes (e.g. "arch" -> "architecture").
 				terms = append(terms, quoteFTSTerm(word)+"*")
 			} else {
 				terms = append(terms, quoteFTSTerm(word))
 			}
+			budget--
 			continue
 		}
 		i++
@@ -146,10 +181,10 @@ func quoteFTSTerm(term string) string {
 // ExtractQueryFragments returns lowercased raw query pieces for snippet windowing.
 func ExtractQueryFragments(query string) []string {
 	var frags []string
-	runes := []rune(strings.TrimSpace(query))
+	runes := truncateQueryRunes(strings.TrimSpace(query), maxQueryRunes)
 	n := len(runes)
 	i := 0
-	for i < n {
+	for i < n && len(frags) < maxFTSTerms {
 		r := runes[i]
 		if isCJKScript(r) {
 			start := i
@@ -161,7 +196,8 @@ func ExtractQueryFragments(query string) []string {
 		}
 		if isWordRune(r) {
 			start := i
-			for i < n && isWordRune(runes[i]) {
+			i++
+			for i < n && (isWordRune(runes[i]) || isCombiningMark(runes[i])) {
 				i++
 			}
 			frags = append(frags, strings.ToLower(string(runes[start:i])))

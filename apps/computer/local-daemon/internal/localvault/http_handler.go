@@ -26,7 +26,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/mount" && r.Method == http.MethodPost:
 			var req MountRequest
 			if err := decodeJSONBody(r, 64<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			st, err := s.Mount(ctx, req)
@@ -42,7 +42,7 @@ func (s *Service) HTTPHandler() http.Handler {
 				Vault string `json:"vault"`
 			}
 			if err := decodeJSONBody(r, 16<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			if err := s.Unmount(req.Vault); err != nil {
@@ -55,7 +55,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/access" && r.Method == http.MethodPost:
 			var req AccessUpdateRequest
 			if err := decodeJSONBody(r, 16<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			st, err := s.UpdateAccess(ctx, req)
@@ -86,7 +86,7 @@ func (s *Service) HTTPHandler() http.Handler {
 				Full  bool   `json:"full"`
 			}
 			if err := decodeJSONBody(r, 16<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			results, err := s.Reindex(ctx, req.Vault, req.Full)
@@ -100,7 +100,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/search" && r.Method == http.MethodPost:
 			var req SearchRequest
 			if err := decodeJSONBody(r, 64<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			res, err := s.Search(ctx, req, nil)
@@ -114,7 +114,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/read" && r.Method == http.MethodPost:
 			var req ReadRequest
 			if err := decodeJSONBody(r, 32<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			res, err := s.Read(ctx, req, nil)
@@ -128,7 +128,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/backlinks" && r.Method == http.MethodPost:
 			var req BacklinksRequest
 			if err := decodeJSONBody(r, 32<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			res, err := s.Backlinks(ctx, req, nil)
@@ -142,7 +142,7 @@ func (s *Service) HTTPHandler() http.Handler {
 		case subpath == "/outline" && r.Method == http.MethodPost:
 			var req OutlineRequest
 			if err := decodeJSONBody(r, 16<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			res, err := s.Outline(ctx, req, nil)
@@ -159,7 +159,7 @@ func (s *Service) HTTPHandler() http.Handler {
 				RelativePath string `json:"relative_path"`
 			}
 			if err := decodeJSONBody(r, 16<<10, &req); err != nil {
-				writeVaultHTTPError(w, newVaultError(ErrCodeInvalidInput, err.Error(), http.StatusBadRequest))
+				writeVaultHTTPError(w, err)
 				return
 			}
 			res, err := s.ResolveFile(ctx, req.Vault, req.RelativePath)
@@ -177,25 +177,29 @@ func (s *Service) HTTPHandler() http.Handler {
 }
 
 func decodeJSONBody(r *http.Request, limit int64, dst any) error {
+	if r == nil || r.Body == nil {
+		return nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		return errors.New("could not read request body")
+		return newVaultError(ErrCodeInvalidInput, "Could not read request body.", http.StatusBadRequest)
 	}
 	if int64(len(raw)) > limit {
-		return errors.New("request body is too large")
+		return newVaultError(ErrCodeInvalidInput, "Request body is too large.", http.StatusRequestEntityTooLarge)
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
 		return nil
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return errors.New("request body must be valid JSON")
+		return newVaultError(ErrCodeInvalidInput, "Request body must be valid JSON.", http.StatusBadRequest)
 	}
 	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -214,7 +218,7 @@ func writeVaultHTTPError(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusInternalServerError, map[string]any{
 		"error": map[string]any{
 			"code":    "INTERNAL_ERROR",
-			"message": err.Error(),
+			"message": "Internal local vault error.",
 		},
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -66,10 +67,10 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 	}
 
 	bodyStart := 0
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+	if len(lines) > 0 && strings.TrimRight(lines[0], " \t") == "---" {
 		endIdx := -1
 		for i := 1; i < len(lines); i++ {
-			t := strings.TrimSpace(lines[i])
+			t := strings.TrimRight(lines[i], " \t")
 			if t == "---" || t == "..." {
 				endIdx = i
 				break
@@ -77,8 +78,9 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		}
 		if endIdx > 0 {
 			fmText := strings.Join(lines[1:endIdx], "\n")
-			parseFrontmatter(fmText, &note)
-			bodyStart = endIdx + 1
+			if parseFrontmatter(fmText, &note) {
+				bodyStart = endIdx + 1
+			}
 		}
 	}
 
@@ -123,16 +125,10 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		line := lines[idx]
 		trimmed := strings.TrimSpace(line)
 
-		if fc, fl, ok := detectFence(trimmed); ok {
-			if !inFence {
-				inFence = true
-				fenceChar = fc
-				fenceLen = fl
-			} else if fc == fenceChar && fl >= fenceLen {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-			}
+		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(trimmed, inFence, fenceChar, fenceLen); isFenceLine {
+			inFence = nextInFence
+			fenceChar = nextChar
+			fenceLen = nextLen
 			if len(chunkBuf) == 0 {
 				chunkStartLine = lineNo
 			}
@@ -210,10 +206,13 @@ func defaultNoteTitle(relPath string) string {
 	return base
 }
 
-func parseFrontmatter(fmText string, note *ParsedNote) {
+func parseFrontmatter(fmText string, note *ParsedNote) bool {
+	if strings.TrimSpace(fmText) == "" {
+		return true
+	}
 	var raw map[string]any
 	if err := yaml.Unmarshal([]byte(fmText), &raw); err != nil || raw == nil {
-		return
+		return false
 	}
 	for k, v := range raw {
 		lk := strings.ToLower(strings.TrimSpace(k))
@@ -232,9 +231,10 @@ func parseFrontmatter(fmText string, note *ParsedNote) {
 		case "tags", "tag":
 			note.Tags = append(note.Tags, extractStringSlice(sanitized)...)
 		case "aliases", "alias":
-			note.Aliases = append(note.Aliases, extractStringSlice(sanitized)...)
+			note.Aliases = append(note.Aliases, extractAliasSlice(sanitized)...)
 		}
 	}
+	return true
 }
 
 func sanitizeFrontmatterValue(v any) any {
@@ -243,10 +243,21 @@ func sanitizeFrontmatterValue(v any) any {
 		return strings.TrimSpace(val)
 	case bool, int, int64, uint64, float64:
 		return val
+	case time.Time:
+		if val.Hour() == 0 && val.Minute() == 0 && val.Second() == 0 && val.Nanosecond() == 0 && val.Location() == time.UTC {
+			return val.Format("2006-01-02")
+		}
+		return val.Format(time.RFC3339)
 	case []any:
 		out := make([]string, 0, len(val))
 		for _, item := range val {
 			if item == nil {
+				continue
+			}
+			if t, ok := item.(time.Time); ok {
+				if s, ok := sanitizeFrontmatterValue(t).(string); ok && s != "" {
+					out = append(out, s)
+				}
 				continue
 			}
 			s := strings.TrimSpace(fmt.Sprint(item))
@@ -284,6 +295,27 @@ func extractStringSlice(v any) []string {
 	}
 }
 
+func extractAliasSlice(v any) []string {
+	switch val := v.(type) {
+	case string:
+		if strings.TrimSpace(val) == "" {
+			return nil
+		}
+		rawParts := strings.Split(val, ",")
+		out := make([]string, 0, len(rawParts))
+		for _, part := range rawParts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []string:
+		return val
+	default:
+		return nil
+	}
+}
+
 func normalizeTag(raw string) string {
 	t := strings.TrimSpace(raw)
 	t = strings.TrimPrefix(t, "#")
@@ -294,22 +326,34 @@ func normalizeTag(raw string) string {
 	return strings.ToLower(t)
 }
 
-func detectFence(trimmed string) (byte, int, bool) {
+func updateFenceState(trimmed string, inFence bool, fenceChar byte, fenceLen int) (nextInFence bool, nextChar byte, nextLen int, isFenceLine bool) {
 	if len(trimmed) < 3 {
-		return 0, 0, false
+		return inFence, fenceChar, fenceLen, false
 	}
 	ch := trimmed[0]
 	if ch != '`' && ch != '~' {
-		return 0, 0, false
+		return inFence, fenceChar, fenceLen, false
 	}
 	count := 0
 	for count < len(trimmed) && trimmed[count] == ch {
 		count++
 	}
 	if count < 3 {
-		return 0, 0, false
+		return inFence, fenceChar, fenceLen, false
 	}
-	return ch, count, true
+	rest := trimmed[count:]
+	if !inFence {
+		// Per CommonMark section 4.5, a backtick opening fence info string must not contain backticks.
+		if ch == '`' && strings.IndexByte(rest, '`') >= 0 {
+			return false, 0, 0, false
+		}
+		return true, ch, count, true
+	}
+	// Per CommonMark section 4.5, a closing fence must have no trailing non-whitespace characters.
+	if ch == fenceChar && count >= fenceLen && strings.TrimSpace(rest) == "" {
+		return false, 0, 0, true
+	}
+	return inFence, fenceChar, fenceLen, false
 }
 
 func stripInlineCode(line string) string {
@@ -318,17 +362,56 @@ func stripInlineCode(line string) string {
 	}
 	var out strings.Builder
 	out.Grow(len(line))
-	inCode := false
-	for i := 0; i < len(line); i++ {
-		if line[i] == '`' {
-			inCode = !inCode
+	n := len(line)
+	for i := 0; i < n; {
+		if line[i] != '`' {
+			out.WriteByte(line[i])
+			i++
 			continue
 		}
-		if !inCode {
-			out.WriteByte(line[i])
+		openEnd := i
+		for openEnd < n && line[openEnd] == '`' {
+			openEnd++
 		}
+		runLen := openEnd - i
+		closePos := -1
+		for j := openEnd; j < n; {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			cEnd := j
+			for cEnd < n && line[cEnd] == '`' {
+				cEnd++
+			}
+			if cEnd-j == runLen {
+				closePos = cEnd
+				break
+			}
+			j = cEnd
+		}
+		if closePos >= 0 {
+			i = closePos
+			continue
+		}
+		out.WriteString(line[i:openEnd])
+		i = openEnd
 	}
 	return out.String()
+}
+
+func isTagBoundaryRune(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	switch r {
+	case '(', '[', ',', ';',
+		'\uff08', '\u3010', '\u300c', '\u300e', '\u300a',
+		'\uff0c', '\u3001', '\uff1b', '\uff1a', '\u3002':
+		return true
+	default:
+		return false
+	}
 }
 
 func extractInlineTags(line string) []string {
@@ -339,10 +422,14 @@ func extractInlineTags(line string) []string {
 		if runes[i] != '#' {
 			continue
 		}
-		// Must be start of line or preceded by whitespace / opening bracket.
+		// Must be start of line or preceded by whitespace / opening bracket / CJK separator,
+		// and never an Obsidian self-heading wikilink [[#Heading]].
 		if i > 0 {
 			prev := runes[i-1]
-			if !unicode.IsSpace(prev) && prev != '(' && prev != '[' && prev != ',' && prev != ';' {
+			if prev == '[' && i >= 2 && runes[i-2] == '[' {
+				continue
+			}
+			if !isTagBoundaryRune(prev) {
 				continue
 			}
 		}
@@ -367,6 +454,30 @@ func isTagRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '/'
 }
 
+func stripWikilinkBrackets(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "![[")
+	trimmed = strings.TrimPrefix(trimmed, "[[")
+	trimmed = strings.TrimSuffix(trimmed, "]]")
+	return strings.TrimSpace(trimmed)
+}
+
+func splitWikilinkInner(inner string) (targetPart, heading, alias string) {
+	targetPart = strings.TrimSpace(inner)
+	if idx := strings.IndexByte(targetPart, '|'); idx >= 0 {
+		left := targetPart[:idx]
+		// Obsidian escapes pipes inside Markdown tables as [[Note\|Alias]].
+		left = strings.TrimSuffix(left, `\`)
+		alias = strings.TrimSpace(targetPart[idx+1:])
+		targetPart = strings.TrimSpace(left)
+	}
+	if idx := strings.IndexByte(targetPart, '#'); idx >= 0 {
+		heading = strings.TrimSpace(targetPart[idx+1:])
+		targetPart = strings.TrimSpace(targetPart[:idx])
+	}
+	return targetPart, heading, alias
+}
+
 func extractWikilinks(line string, lineNo int, contextLine string) []ParsedLink {
 	matches := wikilinkRe.FindAllStringSubmatch(line, -1)
 	if len(matches) == 0 {
@@ -383,17 +494,7 @@ func extractWikilinks(line string, lineNo int, contextLine string) []ParsedLink 
 		if inner == "" {
 			continue
 		}
-		targetPart := inner
-		alias := ""
-		if idx := strings.IndexByte(inner, '|'); idx >= 0 {
-			targetPart = strings.TrimSpace(inner[:idx])
-			alias = strings.TrimSpace(inner[idx+1:])
-		}
-		heading := ""
-		if idx := strings.IndexByte(targetPart, '#'); idx >= 0 {
-			heading = strings.TrimSpace(targetPart[idx+1:])
-			targetPart = strings.TrimSpace(targetPart[:idx])
-		}
+		targetPart, heading, alias := splitWikilinkInner(inner)
 		if targetPart == "" && heading == "" {
 			continue
 		}

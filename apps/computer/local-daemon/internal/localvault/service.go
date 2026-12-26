@@ -521,6 +521,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 		_, _ = mv.store.Sync(ctx, mv.record.VaultID, mv.record.VaultName, mv.record.RootPath, false)
 	}
 
+	effectiveHeading := strings.TrimSpace(req.Heading)
 	var normRel string
 	if strings.TrimSpace(req.Path) != "" {
 		normRel, err = ValidateRelativePath(strings.TrimSpace(req.Path))
@@ -531,6 +532,10 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 		_, normRel, _, err = mv.store.ResolveNoteTarget(ctx, "", req.Wikilink)
 		if err != nil {
 			return ReadResponse{}, err
+		}
+		if effectiveHeading == "" {
+			_, wlHeading, _ := splitWikilinkInner(stripWikilinkBrackets(req.Wikilink))
+			effectiveHeading = wlHeading
 		}
 	} else {
 		return ReadResponse{}, newVaultError(ErrCodeInvalidInput, "vault_read requires path or wikilink.", http.StatusBadRequest)
@@ -550,8 +555,8 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 
 	startLine := req.StartLine
 	endLine := req.EndLine
-	if strings.TrimSpace(req.Heading) != "" {
-		hs, he, found := findHeadingLineRange(lines, req.Heading)
+	if effectiveHeading != "" {
+		hs, he, found := findHeadingLineRange(lines, effectiveHeading)
 		if found {
 			startLine = hs
 			endLine = he
@@ -601,7 +606,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 		IsObsidianVault: mv.record.IsObsidianVault,
 		RelPath:         verifiedRel,
 		Title:           title,
-		Heading:         strings.TrimSpace(req.Heading),
+		Heading:         effectiveHeading,
 		StartLine:       startLine,
 		EndLine:         endLine,
 		TotalLines:      totalLines,
@@ -731,16 +736,18 @@ func (s *Service) IntersectAuthorizedVaults(tenantID, ownerActorID string, reque
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	callerTenant := strings.TrimSpace(tenantID)
+	callerOwner := strings.TrimSpace(ownerActorID)
 	out := make([]VaultRecord, 0, len(allowedSet))
 	for id := range allowedSet {
 		mv, ok := s.vaults[id]
 		if !ok {
 			continue
 		}
-		if mv.record.TenantID != "" && tenantID != "" && mv.record.TenantID != tenantID {
+		if mv.record.TenantID != "" && mv.record.TenantID != callerTenant {
 			continue
 		}
-		if mv.record.OwnerActorID != "" && ownerActorID != "" && mv.record.OwnerActorID != ownerActorID {
+		if mv.record.OwnerActorID != "" && mv.record.OwnerActorID != callerOwner {
 			continue
 		}
 		out = append(out, mv.record)
@@ -937,12 +944,8 @@ func findHeadingLineRange(lines []string, queryHeading string) (startLine, endLi
 	matchLevel := 0
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if fc, fl, ok := detectFence(trimmed); ok {
-			if !inFence {
-				inFence, fenceChar, fenceLen = true, fc, fl
-			} else if fc == fenceChar && fl >= fenceLen {
-				inFence = false
-			}
+		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(trimmed, inFence, fenceChar, fenceLen); isFenceLine {
+			inFence, fenceChar, fenceLen = nextInFence, nextChar, nextLen
 			continue
 		}
 		if inFence {

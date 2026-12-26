@@ -224,7 +224,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
 		s.setLastError(err.Error())
-		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault directory: %v", err), http.StatusBadRequest)
+		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, "Mounted vault directory is missing or inaccessible.", http.StatusBadRequest)
 	}
 	defer root.Close()
 
@@ -311,6 +311,16 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		}
 		data, rerr := readRegularInsideRoot(root, cand.relPath, MaxNoteFileBytes)
 		if rerr != nil {
+			if ctx.Err() != nil {
+				return ReindexResult{}, ctx.Err()
+			}
+			// If a previously indexed note became binary, non-UTF-8, oversized, or unreadable,
+			// evict its stale index rows instead of retaining ghost hits.
+			if !forceFull {
+				if st, ok := existing[cand.relPath]; ok {
+					removedIDs = append(removedIDs, st.noteID)
+				}
+			}
 			continue
 		}
 		sum := sha256.Sum256(data)
@@ -489,7 +499,6 @@ func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath strin
 		return err
 	}
 	s.countsValid = false
-	s.lastSyncedAt = s.now()
 	return nil
 }
 
@@ -543,7 +552,11 @@ func upsertNoteInTx(
 		return err
 	}
 
-	aliasesJSON, _ := json.Marshal(parsed.Aliases)
+	aliases := parsed.Aliases
+	if aliases == nil {
+		aliases = []string{}
+	}
+	aliasesJSON, _ := json.Marshal(aliases)
 	fmJSON, _ := json.Marshal(parsed.Frontmatter)
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO vault_notes (
@@ -616,7 +629,7 @@ func upsertNoteInTx(
 // following Obsidian's resolution precedence: exact path -> path without .md ->
 // unique basename -> title -> alias.
 func resolveAllLinksInTx(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes`)
+	rows, err := tx.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes ORDER BY rel_path ASC`)
 	if err != nil {
 		return err
 	}
@@ -642,11 +655,13 @@ func resolveAllLinksInTx(ctx context.Context, tx *sql.Tx) error {
 		if lt := strings.ToLower(strings.TrimSpace(title)); lt != "" {
 			byTitle[lt] = append(byTitle[lt], id)
 		}
-		var aliases []string
-		if json.Unmarshal([]byte(aliasesRaw), &aliases) == nil {
-			for _, a := range aliases {
-				if la := strings.ToLower(strings.TrimSpace(a)); la != "" {
-					byAlias[la] = append(byAlias[la], id)
+		if aliasesRaw != "" && aliasesRaw != "[]" && aliasesRaw != "null" {
+			var aliases []string
+			if json.Unmarshal([]byte(aliasesRaw), &aliases) == nil {
+				for _, a := range aliases {
+					if la := strings.ToLower(strings.TrimSpace(a)); la != "" {
+						byAlias[la] = append(byAlias[la], id)
+					}
 				}
 			}
 		}
@@ -786,6 +801,9 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 		limit = MaxSearchLimit
 	}
 	ftsQuery := BuildFTSQuery(req.Query)
+	if strings.TrimSpace(req.Query) != "" && ftsQuery == "" {
+		return []SearchHit{}, nil
+	}
 	normTags := make([]string, 0, len(req.Tags))
 	for _, t := range req.Tags {
 		if nt := normalizeTag(t); nt != "" {
@@ -1038,23 +1056,14 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		return noteID, resolvedRel, title, err
 	}
 
-	target := strings.TrimSpace(wikilink)
-	target = strings.TrimPrefix(target, "![[")
-	target = strings.TrimPrefix(target, "[[")
-	target = strings.TrimSuffix(target, "]]")
-	if idx := strings.IndexByte(target, '|'); idx >= 0 {
-		target = strings.TrimSpace(target[:idx])
-	}
-	if idx := strings.IndexByte(target, '#'); idx >= 0 {
-		target = strings.TrimSpace(target[:idx])
-	}
+	target, _, _ := splitWikilinkInner(stripWikilinkBrackets(wikilink))
 	if target == "" {
 		return 0, "", "", newVaultError(ErrCodeInvalidInput, "Either path or wikilink is required.", http.StatusBadRequest)
 	}
 	lt := strings.ToLower(strings.ReplaceAll(target, `\`, "/"))
 	ltNoExt := strings.TrimSuffix(strings.TrimSuffix(lt, ".md"), ".markdown")
 
-	rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes`)
+	rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes ORDER BY rel_path ASC`)
 	if qerr != nil {
 		return 0, "", "", qerr
 	}

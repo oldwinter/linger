@@ -70,14 +70,15 @@ func isSensitiveVaultPath(candidate string) bool {
 	}
 	parts := strings.Split(norm, "/")
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
+		trimmed := strings.TrimSpace(seg)
+		if trimmed == "" || trimmed == "." || trimmed == ".." {
 			continue
 		}
-		if strings.HasPrefix(seg, ".") {
+		if strings.HasPrefix(trimmed, ".") {
 			return true
 		}
 	}
-	base := strings.ToLower(path.Base(norm))
+	base := strings.ToLower(strings.TrimRight(strings.TrimSpace(path.Base(norm)), ". "))
 	if sensitiveVaultExactNames[base] {
 		return true
 	}
@@ -278,6 +279,17 @@ func isFilesystemRoot(cleaned string) bool {
 	return cleaned == "/"
 }
 
+func describeSafeFSError(err error, fallback string) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fallback + " (not found)."
+	case errors.Is(err, os.ErrPermission):
+		return fallback + " (permission denied)."
+	default:
+		return fallback + "."
+	}
+}
+
 // ValidateMountRoot validates a user-chosen local vault directory and returns
 // its canonical realpath. Rejects roots, $HOME, OS system directories, and
 // credential/LingerX internal state directories before and after symlink resolution.
@@ -303,7 +315,7 @@ func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, 
 		if errors.Is(err, os.ErrNotExist) {
 			return "", newVaultError(ErrCodeInvalidPath, "Vault directory does not exist.", http.StatusBadRequest)
 		}
-		return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot resolve vault directory: %v", err), http.StatusBadRequest)
+		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot resolve vault directory"), http.StatusBadRequest)
 	}
 	resolved = filepath.Clean(resolved)
 	if err := checkPolicyPath(resolved, opt); err != nil {
@@ -311,7 +323,7 @@ func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, 
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect vault directory: %v", err), http.StatusBadRequest)
+		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot inspect vault directory"), http.StatusBadRequest)
 	}
 	if !info.IsDir() {
 		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a directory.", http.StatusBadRequest)
@@ -464,10 +476,12 @@ func ValidateRelativePath(raw string) (string, error) {
 	segments := strings.Split(raw, "/")
 	cleanParts := make([]string, 0, len(segments))
 	for _, seg := range segments {
-		if seg == "" || seg == "." || seg == ".." {
+		trimmed := strings.TrimSpace(seg)
+		winTrimmed := strings.TrimRight(trimmed, ". ")
+		if trimmed == "" || trimmed == "." || trimmed == ".." || winTrimmed == "" || winTrimmed == "." || winTrimmed == ".." {
 			return "", newVaultError(ErrCodeInvalidPath, "Path traversal and empty segments are not allowed.", http.StatusBadRequest)
 		}
-		if strings.HasPrefix(seg, ".") || ignoredDirNames[strings.ToLower(seg)] {
+		if strings.HasPrefix(trimmed, ".") || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault paths are not accessible.", http.StatusForbidden)
 		}
 		cleanParts = append(cleanParts, seg)
@@ -499,7 +513,7 @@ func ValidateWritableSubpath(rootReal, rawSubpath string) (string, error) {
 			break
 		}
 		if lerr != nil {
-			return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect writable subpath: %v", lerr), http.StatusBadRequest)
+			return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect writable subpath"), http.StatusBadRequest)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", newVaultError(ErrCodeSymlinkEscape, "Writable inbox subpath must not contain symlinks.", http.StatusForbidden)
@@ -537,6 +551,7 @@ func SafeResolveFile(rootReal, relPath string) (string, string, error) {
 	}
 	// Walk every path component under rootReal using Lstat to block symlink hops.
 	cur := rootReal
+	var lastInfo os.FileInfo
 	for _, seg := range strings.Split(normRel, "/") {
 		cur = filepath.Join(cur, seg)
 		info, lerr := os.Lstat(cur)
@@ -544,11 +559,15 @@ func SafeResolveFile(rootReal, relPath string) (string, string, error) {
 			return "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
 		}
 		if lerr != nil {
-			return "", "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect vault note: %v", lerr), http.StatusBadRequest)
+			return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect vault note"), http.StatusBadRequest)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", "", newVaultError(ErrCodeSymlinkEscape, "Symlinks inside local vaults are blocked.", http.StatusForbidden)
 		}
+		lastInfo = info
+	}
+	if lastInfo == nil || !lastInfo.Mode().IsRegular() {
+		return "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
 	}
 	realTarget, err := filepath.EvalSymlinks(cur)
 	if err != nil {
@@ -576,7 +595,7 @@ func SafeReadFile(rootReal, relPath string, maxBytes int64) ([]byte, string, err
 	}
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
-		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault root: %v", err), http.StatusInternalServerError)
+		return nil, "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
 	}
 	defer root.Close()
 
@@ -585,13 +604,13 @@ func SafeReadFile(rootReal, relPath string, maxBytes int64) ([]byte, string, err
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
 		}
-		return nil, "", newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Refused to open vault note: %v", err), http.StatusForbidden)
+		return nil, "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Refused to open vault note"), http.StatusForbidden)
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot stat vault note: %v", err), http.StatusBadRequest)
+		return nil, "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot stat vault note"), http.StatusBadRequest)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
@@ -601,7 +620,7 @@ func SafeReadFile(rootReal, relPath string, maxBytes int64) ([]byte, string, err
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read vault note: %v", err), http.StatusInternalServerError)
+		return nil, "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Failed to read vault note"), http.StatusInternalServerError)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, "", newVaultError(ErrCodeFileTooLarge, fmt.Sprintf("Vault note exceeds %d bytes.", maxBytes), http.StatusRequestEntityTooLarge)
@@ -662,22 +681,22 @@ func SafeAppendInboxFile(
 
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault root: %v", err), http.StatusInternalServerError)
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
 	}
 	defer root.Close()
 
 	if err := root.MkdirAll(normSub, 0o755); err != nil {
-		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot prepare authorized inbox directory: %v", err), http.StatusForbidden)
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot prepare authorized inbox directory"), http.StatusForbidden)
 	}
 	subRoot, err := root.OpenRoot(normSub)
 	if err != nil {
-		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot open authorized inbox directory: %v", err), http.StatusForbidden)
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot open authorized inbox directory"), http.StatusForbidden)
 	}
 	defer subRoot.Close()
 
 	if dir := path.Dir(normTarget); dir != "." && dir != "" {
 		if err := subRoot.MkdirAll(dir, 0o755); err != nil {
-			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot create subdirectory inside inbox: %v", err), http.StatusForbidden)
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot create subdirectory inside inbox"), http.StatusForbidden)
 		}
 	}
 
@@ -686,7 +705,7 @@ func SafeAppendInboxFile(
 	existingInfo, lerr := subRoot.Lstat(normTarget)
 	exists := lerr == nil
 	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
-		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot inspect target file: %v", lerr), http.StatusForbidden)
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lerr, "Cannot inspect target file"), http.StatusForbidden)
 	}
 	if exists {
 		if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
@@ -712,12 +731,12 @@ func SafeAppendInboxFile(
 			if errors.Is(ferr, os.ErrExist) {
 				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
 			}
-			return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to create inbox note: %v", ferr), http.StatusInternalServerError)
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Failed to create inbox note"), http.StatusInternalServerError)
 		}
 		n, werr := f.WriteString(nextBody)
 		cerr := f.Close()
 		if werr != nil || cerr != nil {
-			return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to write inbox note: %v", errors.Join(werr, cerr)), http.StatusInternalServerError)
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to write inbox note"), http.StatusInternalServerError)
 		}
 		return finalRelPath, n, true, nil
 	}
@@ -725,12 +744,12 @@ func SafeAppendInboxFile(
 	// Existing file append inside subRoot.
 	rf, rerr := subRoot.Open(normTarget)
 	if rerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read existing inbox note: %v", rerr), http.StatusInternalServerError)
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
 	}
 	prevBytes, rerr := io.ReadAll(io.LimitReader(rf, MaxNoteFileBytes))
 	_ = rf.Close()
 	if rerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read existing inbox note: %v", rerr), http.StatusInternalServerError)
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
 	}
 	if int64(len(prevBytes)+len(content)+len(trimmedHeading)+64) > MaxNoteFileBytes {
 		return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
@@ -755,12 +774,12 @@ func SafeAppendInboxFile(
 	chunk := addition.String()
 	wf, werr := subRoot.OpenFile(normTarget, os.O_WRONLY|os.O_APPEND, 0o644)
 	if werr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to open inbox note for append: %v", werr), http.StatusInternalServerError)
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(werr, "Failed to open inbox note for append"), http.StatusInternalServerError)
 	}
 	n, werr := wf.WriteString(chunk)
 	cerr := wf.Close()
 	if werr != nil || cerr != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to append inbox note: %v", errors.Join(werr, cerr)), http.StatusInternalServerError)
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to append inbox note"), http.StatusInternalServerError)
 	}
 	return finalRelPath, n, false, nil
 }
