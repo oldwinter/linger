@@ -42,6 +42,45 @@ function renderChannelsPage(
 }
 
 describe("TelegramChannelCard on ChannelsSettingsPage", () => {
+  it.each(["telegram", "wechat"])(
+    "drops the %s disconnect confirmation when its binding changes",
+    async (provider) => {
+      const data = (id: string) => ({
+        available: true,
+        supported_providers: [provider],
+        bindings: [
+          {
+            id,
+            provider,
+            enabled: true,
+            remote_user_id: id,
+            runtime_status: "connected",
+          },
+        ],
+      });
+      const api = {
+        GET: vi.fn(async () => ({ data: data("initial") })),
+        DELETE: vi.fn(),
+      };
+      const { queryClient } = renderChannelsPage(
+        api,
+        `/settings/channels?open=${provider}`,
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Disconnect" }),
+      );
+      expect(screen.getByRole("dialog")).toBeVisible();
+      const update = (id: string) =>
+        queryClient.setQueryData(["teamhub", "im-channels"], data(id));
+      update("replacement");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      update("initial");
+      await screen.findAllByText("initial");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(api.DELETE).not.toHaveBeenCalled();
+    },
+  );
+
   it("guides setup in 3 steps, tests Bot Token, saves and shows 6-char pairing code with countdown", async () => {
     let savedBinding: Record<string, unknown> | undefined;
     const expiresAt = new Date(Date.now() + 9 * 60_000 + 30_000).toISOString();

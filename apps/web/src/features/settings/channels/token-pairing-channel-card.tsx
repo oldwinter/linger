@@ -37,6 +37,7 @@ import {
   type ChannelSetupStep,
 } from "./channel-setup-guide";
 import { channelBindingStatusMeta } from "./channel-status";
+import { useDisconnectConfirmation } from "./use-disconnect-confirmation";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 type IMChannelProvider = components["schemas"]["IMChannelProvider"];
@@ -210,7 +211,8 @@ export function TokenPairingChannelCard({
   const [copiedTarget, setCopiedTarget] = useState<"code" | "owner" | null>(
     null,
   );
-  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] =
+    useDisconnectConfirmation(binding);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const copyTimer = useRef<number | undefined>(undefined);
@@ -223,12 +225,6 @@ export function TokenPairingChannelCard({
   function credentialPayload(token: string): Record<string, unknown> {
     return { ...(credentials ?? {}), [credentialKey]: token };
   }
-
-  useEffect(() => {
-    if (!binding) {
-      setConfirmDisconnectOpen(false);
-    }
-  }, [binding]);
 
   useEffect(() => {
     mountedRef.current = true;

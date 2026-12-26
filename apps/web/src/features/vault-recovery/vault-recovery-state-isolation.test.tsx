@@ -129,6 +129,43 @@ const entriesA: VaultMirrorTreeEntry[] = [
 ];
 
 describe("Vault Recovery panels cross-tenant and cross-vault state isolation", () => {
+  it.each([m.snapshotRestoreAction, m.snapshotDeleteAction])(
+    "does not reopen a confirmation when the selected snapshot returns (%s)",
+    (action) => {
+      const client = makeFakeVaultClient();
+      const queryClient = createClient();
+      const onAction = vi.fn();
+      const view = (snapshot: RecoverySnapshotSummary) => (
+        <QueryClientProvider client={queryClient}>
+          <RecoveryTimelinePanel
+            client={client}
+            deletePending={false}
+            isExpert={false}
+            isLoading={false}
+            onDeleteSnapshot={onAction}
+            onRestoreSnapshot={onAction}
+            onSelectSnapshot={vi.fn()}
+            onTogglePin={vi.fn()}
+            onTriggerFilterChange={vi.fn()}
+            restorePending={false}
+            selectedSnapshotId={snapA.id}
+            snapshots={[snapshot]}
+            tenantId="tenant-a"
+            triggerFilter=""
+          />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(view(snapA));
+      fireEvent.click(screen.getByRole("button", { name: translate(action) }));
+      expect(screen.getByRole("dialog")).toBeVisible();
+      rerender(view(snapB));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      rerender(view(snapA));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(onAction).not.toHaveBeenCalled();
+    },
+  );
+
   it("RecoveryTimelinePanel closes open restore confirmation dialog on tenant or snapshot switch", async () => {
     const client = makeFakeVaultClient();
     const queryClient = createClient();
