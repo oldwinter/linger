@@ -7,6 +7,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -113,7 +114,6 @@ export function useAccountNotificationPreferences(accountId?: string) {
 
   const mountedRef = useRef(true);
   const activeAccountRef = useRef(accountId);
-  activeAccountRef.current = accountId;
   const requestSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
   const confirmedByAccountRef = useRef<
@@ -122,6 +122,10 @@ export function useAccountNotificationPreferences(accountId?: string) {
   const pendingSyncByAccountRef = useRef<Map<string, PendingPreferenceSync>>(
     new Map(),
   );
+
+  useLayoutEffect(() => {
+    activeAccountRef.current = accountId;
+  }, [accountId]);
 
   useEffect(() => {
     mountedRef.current = true;
