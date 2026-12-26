@@ -684,31 +684,41 @@ def _parse_slice_signature(data, slice_start, slice_end):
     if slice_info is None:
         return None, "invalid thin Mach-O magic"
     header_size, endian = slice_info
+    alignment = 8 if header_size == 32 else 4
     if slice_end - slice_start < header_size:
         return None, "truncated Mach-O header"
     ncmds = _u32(data, slice_start + 16, endian)
-    cursor = slice_start + header_size
+    sizeofcmds = _u32(data, slice_start + 20, endian)
+    if sizeofcmds % alignment != 0:
+        return None, "malformed load commands (unaligned sizeofcmds)"
+    cmds_start = slice_start + header_size
+    cmds_end = cmds_start + sizeofcmds
+    if cmds_end > slice_end:
+        return None, "malformed load commands (sizeofcmds out of bounds)"
+    cursor = cmds_start
     sig_range = None
     for _ in range(ncmds):
-        if cursor + 8 > slice_end:
+        if cursor + 8 > cmds_end:
             return None, "malformed load commands"
         cmd = _u32(data, cursor, endian)
         cmdsize = _u32(data, cursor + 4, endian)
-        if cmdsize < 8 or cursor + cmdsize > slice_end:
+        if cmdsize < 8 or cmdsize % alignment != 0 or cursor + cmdsize > cmds_end:
             return None, "malformed load commands"
         if cmd == LC_CODE_SIGNATURE:
             if sig_range is not None:
                 return None, "malformed CodeSignature (duplicate LC_CODE_SIGNATURE)"
-            if cmdsize < 16:
-                return None, "malformed CodeSignature (truncated LC_CODE_SIGNATURE)"
+            if cmdsize != 16:
+                return None, "malformed CodeSignature (invalid LC_CODE_SIGNATURE cmdsize)"
             dataoff = _u32(data, cursor + 8, endian)
             datasize = _u32(data, cursor + 12, endian)
             sig_start = slice_start + dataoff
             sig_end = sig_start + datasize
-            if datasize < 12 or sig_end > slice_end:
+            if sig_start < cmds_end or datasize < 12 or sig_end > slice_end:
                 return None, "malformed CodeSignature (out-of-bounds LC_CODE_SIGNATURE)"
             sig_range = (sig_start, sig_end)
         cursor += cmdsize
+    if cursor != cmds_end:
+        return None, "malformed load commands (sizeofcmds mismatch)"
     if sig_range is None:
         return None, None
     sig_start, sig_end = sig_range

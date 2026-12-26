@@ -854,6 +854,89 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
                     self.mac.check_no_hardened_runtime(write_app(name, bad))
                 self.assertIn(f"Contents/MacOS/{name}", str(stopped.exception))
 
+        # R7: load-command alignment, exact sizeofcmds bounds, and LC_CODE_SIGNATURE non-overlap/cmdsize.
+        def build_custom_thin(magic, cmds, sizeofcmds=None, payload=b""):
+            is_64 = magic in (self.mac.MH_MAGIC_64, self.mac.MH_CIGAM_64)
+            endian = "little" if magic in (self.mac.MH_MAGIC_64, self.mac.MH_MAGIC_32) else "big"
+            header_size = 32 if is_64 else 28
+            cmd_bytes = b"".join(cmds)
+            declared_size = len(cmd_bytes) if sizeofcmds is None else sizeofcmds
+            header = (
+                magic
+                + b"\0" * 12
+                + _u32(len(cmds), endian)
+                + _u32(declared_size, endian)
+                + b"\0" * (header_size - 24)
+            )
+            return header + cmd_bytes + payload
+
+        sig_blob_rt = runtime_signed[48:]
+        sig_blob_ss = self_signed[48:]
+
+        # 64-bit Mach-O with cmdsize=12 (unaligned to 8): single (sizeofcmds=12) and pair (sizeofcmds=24).
+        cmd12_le = _le32(0x1B) + _le32(12) + b"\0" * 4
+        macho64_unaligned_single = build_custom_thin(self.mac.MH_MAGIC_64, [cmd12_le], sizeofcmds=12)
+        macho64_unaligned_pair = build_custom_thin(
+            self.mac.MH_MAGIC_64,
+            [cmd12_le, cmd12_le, _le32(0x1D) + _le32(16) + _le32(72) + _le32(len(sig_blob_rt))],
+            sizeofcmds=40,
+            payload=sig_blob_rt,
+        )
+
+        # 32-bit Mach-O with cmdsize=10 (unaligned to 4): single (sizeofcmds=10) and pair (sizeofcmds=20).
+        cmd10_le = _le32(0x1B) + _le32(10) + b"\0" * 2
+        macho32_unaligned_single = build_custom_thin(self.mac.MH_MAGIC_32, [cmd10_le], sizeofcmds=10)
+        macho32_unaligned_pair = build_custom_thin(
+            self.mac.MH_MAGIC_32,
+            [cmd10_le, cmd10_le, _le32(0x1D) + _le32(16) + _le32(64) + _le32(len(sig_blob_rt))],
+            sizeofcmds=36,
+            payload=sig_blob_rt,
+        )
+
+        # LC_CODE_SIGNATURE with cmdsize=24 (!= 16), properly aligned to 8.
+        lc_sig_24 = _le32(0x1D) + _le32(24) + _le32(56) + _le32(len(sig_blob_rt)) + b"\0" * 8
+        macho_sig_cmdsize_24 = build_custom_thin(
+            self.mac.MH_MAGIC_64, [lc_sig_24], sizeofcmds=24, payload=sig_blob_rt
+        )
+
+        # LC_CODE_SIGNATURE whose dataoff overlaps Mach-O header/load commands (dataoff < header_size + sizeofcmds).
+        pad_cmd = _le32(0x1B) + _le32(16) + b"\0" * 8
+        overlap_cmd = _le32(0x1D) + _le32(16) + _le32(48) + _le32(len(sig_blob_rt))
+        macho_sig_overlaps_cmds = build_custom_thin(
+            self.mac.MH_MAGIC_64,
+            [overlap_cmd, pad_cmd],
+            sizeofcmds=32,
+            payload=sig_blob_rt,
+        )
+        macho_sig_overlaps_hdr = build_custom_thin(
+            self.mac.MH_MAGIC_64,
+            [_le32(0x1D) + _le32(16) + _le32(0) + _le32(len(sig_blob_ss))],
+            sizeofcmds=16,
+            payload=sig_blob_ss,
+        )
+
+        r7_bad_cases = (
+            ("macho64-cmdsize-12-single", macho64_unaligned_single),
+            ("macho64-cmdsize-12-pair", macho64_unaligned_pair),
+            ("macho32-cmdsize-10-single", macho32_unaligned_single),
+            ("macho32-cmdsize-10-pair", macho32_unaligned_pair),
+            ("sizeofcmds-0-with-16b-cmd", patch_le32(runtime_signed, 20, 0)),
+            ("sizeofcmds-8-with-16b-cmd", patch_le32(runtime_signed, 20, 8)),
+            ("sizeofcmds-32-with-16b-cmd", patch_le32(runtime_signed, 20, 32)),
+            ("sizeofcmds-oob", patch_le32(runtime_signed, 20, 0x100000)),
+            ("ncmds-0-nonzero-sizeofcmds", build_custom_thin(self.mac.MH_MAGIC_64, [], sizeofcmds=16, payload=b"\0" * 16)),
+            ("lc-sig-cmdsize-24", macho_sig_cmdsize_24),
+            ("lc-sig-overlaps-cmds", macho_sig_overlaps_cmds),
+            ("lc-sig-overlaps-header", macho_sig_overlaps_hdr),
+        )
+        for name, bad in r7_bad_cases:
+            with self.subTest(r7_malformed=name):
+                self.assertIsNotNone(self.mac._non_apple_signature_issue(bad))
+                self.assertFalse(self.mac.developer_id_signed(bad))
+                with self.assertRaises(SystemExit) as stopped:
+                    self.mac.check_no_hardened_runtime(write_app(name, bad))
+                self.assertIn(f"Contents/MacOS/{name}", str(stopped.exception))
+
     def test_stream_slice_validation_matches_bytes_on_truncated_streams(self):
         # Thin streams shorter than header or with mismatched explicit total must return [].
         self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_64)), [])

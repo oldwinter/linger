@@ -622,7 +622,10 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
             + be(0) + be(28) + be(0x10000) + be(28 + len(directory)) + directory + blob
         command = (0x1D).to_bytes(4, "little") + (16).to_bytes(4, "little") \
             + (48).to_bytes(4, "little") + len(superblob).to_bytes(4, "little")
-        header = b"\xcf\xfa\xed\xfe" + b"\0" * 12 + (1).to_bytes(4, "little") + b"\0" * 12
+        header = (
+            b"\xcf\xfa\xed\xfe" + b"\0" * 12
+            + (1).to_bytes(4, "little") + len(command).to_bytes(4, "little") + b"\0" * 8
+        )
         return header + command + superblob
 
     def test_developer_id_signature_needs_a_certificate_and_the_hardened_runtime(self):
