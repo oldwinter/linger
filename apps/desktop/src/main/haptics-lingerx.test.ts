@@ -425,6 +425,63 @@ describe("HapticsLingerxModule lifecycle", () => {
     await h.host.stop("quit");
   });
 
+  it.each([
+    "error",
+    "close",
+    "destroyed",
+    "unwritable",
+    "exit first",
+    "during write",
+  ])(
+    "backs off exactly once when the replacement helper loses stdin (%s)",
+    async (failure) => {
+      let now = 10_000;
+      const h = createHarness({ now: () => now });
+      await h.host.start();
+      expect(h.haptics.tick("alignment")).toBe(true);
+      h.emitPowerMonitorSuspend();
+      expect(h.haptics.tick("alignment")).toBe(true);
+      const retired = h.spawned[0]!;
+      const current = h.spawned[1]!;
+      retired.stdin.emit("error", new Error("EPIPE"));
+      retired.stdin.emit("close");
+      expect(h.haptics.isRunning()).toBe(true);
+      expect(
+        h.logs.filter((entry) => entry.event === "haptics.helper_backoff"),
+      ).toHaveLength(0);
+
+      if (failure === "exit first") current.emitExit(1);
+      if (failure === "destroyed" || failure === "error")
+        current.stdin.destroyed = true;
+      if (failure === "unwritable") current.stdin.writable = false;
+      if (failure === "error" || failure === "exit first") {
+        current.stdin.emit("error", new Error("EPIPE"));
+      }
+      if (failure === "close") current.stdin.emit("close");
+      if (failure === "during write") {
+        vi.spyOn(current.stdin, "write").mockImplementationOnce(() => {
+          current.stdin.emit("error", new Error("EPIPE"));
+          return false;
+        });
+      }
+      expect(h.haptics.tick("level")).toBe(false);
+      if (failure !== "exit first") current.emitExit(1);
+      retired.emitExit(0);
+      now += 25;
+      expect(h.haptics.tick("level")).toBe(false);
+      now += 974;
+      expect(h.haptics.tick("level")).toBe(false);
+      expect(h.spawnSpy).toHaveBeenCalledTimes(2);
+      now += 1;
+      expect(h.haptics.tick("level")).toBe(true);
+      expect(h.spawnSpy).toHaveBeenCalledTimes(3);
+      expect(
+        h.logs.filter((entry) => entry.event === "haptics.helper_backoff"),
+      ).toHaveLength(1);
+      await h.host.stop("quit");
+    },
+  );
+
   it("preserves crash backoff after unexpected stdin failures and exit events", async () => {
     let now = 10_000;
     const h = createHarness({

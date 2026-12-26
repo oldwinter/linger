@@ -89,7 +89,7 @@ export interface HapticsChildStdinLike {
   readonly writable?: boolean;
   write(chunk: string): boolean;
   end(): unknown;
-  on?(event: "error", listener: (error: Error) => void): unknown;
+  on?(event: "error" | "close", listener: () => void): unknown;
 }
 
 export interface HapticsChildProcessLike {
@@ -296,7 +296,7 @@ export class HapticsLingerxModule implements Module {
 
     const stdin = handle.child.stdin;
     if (!stdin || stdin.destroyed === true || stdin.writable === false) {
-      this.#teardownHelper(false);
+      this.#recordUnexpectedFailure(handle, "stdin_unavailable");
       return false;
     }
 
@@ -307,6 +307,7 @@ export class HapticsLingerxModule implements Module {
       return false;
     }
 
+    if (this.#active !== handle) return false;
     this.#resetIdleTimer();
     return true;
   }
@@ -353,9 +354,10 @@ export class HapticsLingerxModule implements Module {
     };
     this.#active = handle;
 
-    child.stdin?.on?.("error", () => {
-      // Ignore transient EPIPE when the helper exits concurrently with a write.
-    });
+    const onStdinLost = () =>
+      this.#recordUnexpectedFailure(handle, "stdin_unavailable");
+    child.stdin?.on?.("error", onStdinLost);
+    child.stdin?.on?.("close", onStdinLost);
 
     child.once("error", (error) => {
       this.#handleChildExit(handle, null, null, error.message);
@@ -380,25 +382,23 @@ export class HapticsLingerxModule implements Module {
       clearTimeout(handle.killTimer);
       handle.killTimer = undefined;
     }
-    // A retired child may exit after its replacement has already crashed.
-    if (this.#active !== handle) return;
-    this.#active = undefined;
-    this.#clearIdleTimer();
-
-    const uptimeMs = Math.max(0, this.#now() - handle.spawnedAtMs);
-    if (uptimeMs >= this.#healthyUptimeMs) {
-      this.#consecutiveCrashes = 0;
-    }
-    this.#applyCrashBackoff(
+    this.#recordUnexpectedFailure(
+      handle,
       spawnError ?? `exit code=${String(code)} signal=${String(signal)}`,
     );
   }
 
   #recordUnexpectedFailure(handle: ActiveHelperHandle, reason: string): void {
-    if (this.#active === handle) {
-      this.#active = undefined;
-      this.#clearIdleTimer();
+    // Stream errors, close and exit can arrive in any order. Only the first
+    // failure of the current helper counts, never an intentional teardown.
+    if (this.#active !== handle) return;
+    this.#active = undefined;
+    this.#clearIdleTimer();
+    if (this.#now() - handle.spawnedAtMs >= this.#healthyUptimeMs) {
+      this.#consecutiveCrashes = 0;
     }
+    this.#applyCrashBackoff(reason);
+    if (handle.exited) return;
     try {
       handle.child.stdin?.end();
     } catch {
@@ -411,7 +411,6 @@ export class HapticsLingerxModule implements Module {
     } catch {
       // Best-effort cleanup.
     }
-    this.#applyCrashBackoff(reason);
   }
 
   #applyCrashBackoff(reason: string): void {
