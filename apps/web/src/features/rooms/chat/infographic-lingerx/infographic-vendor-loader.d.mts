@@ -29,16 +29,31 @@ export interface AntvInfographicInstance {
   render(options?: string | Record<string, unknown>): void;
 }
 
+export interface AntvInfographicTemplateOptions {
+  readonly design?: {
+    readonly items?: ReadonlyArray<string | Record<string, unknown>>;
+    readonly structure?: string | Record<string, unknown>;
+    readonly title?: string | Record<string, unknown>;
+  };
+  readonly [key: string]: unknown;
+}
+
 export interface AntvInfographicModule {
   readonly Infographic: new (
     options: Record<string, unknown>,
   ) => AntvInfographicInstance;
   getFonts(): readonly AntvInfographicFont[];
+  getTemplate?(type: string): AntvInfographicTemplateOptions | undefined;
+  getTemplates?(): readonly string[];
   loadSVGResource(data: string): SVGElement | null;
   parseSyntax(input: string): AntvInfographicParseResult;
   registerFont(font: AntvInfographicFont): AntvInfographicFont;
   registerResourceLoader(
     loader: (config: OfflineResourceConfig) => Promise<SVGElement | null>,
+  ): void;
+  registerTemplate?(
+    type: string,
+    template: AntvInfographicTemplateOptions,
   ): void;
   registerTheme(name: string, config: AntvInfographicThemeConfig): void;
   setDefaultFont(font: string): void;
