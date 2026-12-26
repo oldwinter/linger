@@ -478,6 +478,8 @@ export type TeamHubMessageSearchHit = components["schemas"]["MessageSearchHit"];
 export type TeamHubMessageThreadSummary =
   components["schemas"]["MessageThreadSummary"];
 export type TeamHubRoomRunStatus = components["schemas"]["RoomRunStatus"];
+export type TeamHubGoalState = components["schemas"]["GoalState"];
+export type TeamHubGoalStateStatus = components["schemas"]["GoalStateStatus"];
 export type TeamHubRunVisibilityKind =
   components["schemas"]["RoomRunVisibilityKind"];
 export type TeamHubRuntimeExecutionFailure =
@@ -502,6 +504,7 @@ export interface TeamHubRunStatus {
   attempt_count?: number;
   finished_at?: string;
   failure?: TeamHubRuntimeExecutionFailure;
+  goal_state?: TeamHubGoalState;
   visibility_kind?: TeamHubRunVisibilityKind;
   queue_ahead?: number;
   visibility_title?: string;

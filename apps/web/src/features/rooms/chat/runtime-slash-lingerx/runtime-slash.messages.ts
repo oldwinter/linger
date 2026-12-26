@@ -160,4 +160,23 @@ export const runtimeSlashMessages = defineMessages("runtimeSlashLingerx", {
   layer3Help:
     "/{command} is not a chat command here — type / to browse available commands or open Settings › About.",
   layer3OpenSettingsAction: "Open Settings",
+
+  // Active Goal Status Bar and two-tier cancellation copy.
+  goalStatusActive: "Goal in progress",
+  goalStatusWrappingUp: "Wrapping up…",
+  goalStatusCompleted: "Goal completed",
+  goalStatusCancelled: "Goal stopped",
+  goalStopAction: "Stop goal",
+  goalStopAriaLabel: "Stop active goal",
+  goalForceStopAction: "Force stop",
+  goalForceStopAriaLabel: "Force stop active goal",
+  goalDismissAriaLabel: "Dismiss goal status",
+  goalElapsedAriaLabel: "Elapsed time: {duration}",
+  goalSoftCancelInstruction:
+    "Please wrap up and stop the current goal gracefully.",
+  goalSoftCancelFailed:
+    "Could not ask the assistant to stop right now. You can try again or force stop.",
+  goalForceStopFailed:
+    "Could not force stop the active goal right now. Please try again.",
+  goalErrorDismissAriaLabel: "Dismiss goal error",
 });

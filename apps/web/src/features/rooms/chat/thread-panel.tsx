@@ -24,6 +24,7 @@ import { Search01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
 import {
   readRecentSkillKeys,
   recordRecentSkillKey,
@@ -47,6 +48,7 @@ import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { RoomArchivedBanner } from "../room-archived-banner";
 import {
   noopOpenPanelTab,
@@ -138,6 +140,10 @@ import { ThreadTimeline } from "./thread-timeline";
 import { ThreadCopyAction, ThreadLinkCopyAction } from "./thread-copy";
 import { threadReplyLabel, threadSummary } from "./thread-summary";
 import { roomMessageSender } from "./room-message-sender";
+import { ActiveGoalBar } from "./runtime-slash-lingerx/active-goal-bar";
+import { RuntimeSlashNoticeBanner } from "./runtime-slash-lingerx/runtime-slash-notice-banner";
+import { useActiveGoalState } from "./runtime-slash-lingerx/use-active-goal-state";
+import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-runtime-slash-commands";
 import { MediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 
 const emptyAgentStatuses = new Map();
@@ -145,6 +151,7 @@ const emptyActors: TeamHubActorRef[] = [];
 const emptyMessages: TeamHubMessage[] = [];
 const emptyDocuments: never[] = [];
 const ignoreProfile = () => undefined;
+const ignoreJuryDialog = () => undefined;
 
 interface ThreadPanelProps {
   accountId: string;
@@ -183,8 +190,11 @@ function ThreadPanelContent({
   tenantId,
 }: ThreadPanelProps) {
   const t = useT();
+  const mode = useInterfaceMode();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { client } = useTeamHubRuntime();
+  const [modelSwitcherOpenNonce, setModelSwitcherOpenNonce] = useState(0);
   const composition = roomMessageSender(client);
   const parentRoomId = rootMessage.room_id;
   const parentRoom = useQuery(roomQueryOptions(client, tenantId, parentRoomId));
@@ -532,7 +542,86 @@ function ThreadPanelContent({
     composer: composerRef,
     onDismiss: () => undefined,
   });
-  function sendReply(value: MessageComposition) {
+  const agentRegistrations = useMemo(
+    () => new Map(rowContext.agents.map((agent) => [agent.actor.id, agent])),
+    [rowContext.agents],
+  );
+  const threadAgentWorking =
+    conversation.streamingRunStatuses.some(isRunWorking);
+  const activeThreadSteerableRun = useMemo(
+    () =>
+      conversation.streamingRunStatuses.find(
+        (runStatus) => isRunWorking(runStatus) && !runStatus.queued,
+      ) ?? null,
+    [conversation.streamingRunStatuses],
+  );
+  const slashRoom = useMemo<TeamHubRoom>(
+    () =>
+      parentRoom.data ?? {
+        created_at: rootMessage.created_at,
+        created_by: rootMessage.author,
+        id: threadRoomId ?? parentRoomId,
+        kind: "thread",
+        name: threadTitle,
+        parent_room_id: parentRoomId,
+        participation: "joined",
+        tenant_id: tenantId,
+        updated_at: rootMessage.created_at,
+      },
+    [
+      parentRoom.data,
+      parentRoomId,
+      rootMessage.author,
+      rootMessage.created_at,
+      tenantId,
+      threadRoomId,
+      threadTitle,
+    ],
+  );
+  const focusThreadComposerFromSlash = useCallback(() => {
+    composerRef.current?.focus();
+  }, []);
+  const openThreadModelSwitcherFromSlash = useCallback(() => {
+    setModelSwitcherOpenNonce((n) => n + 1);
+  }, []);
+  const runtimeSlash = useRoomRuntimeSlashCommands({
+    activeSteerableAgentId: activeThreadSteerableRun?.agent.id ?? null,
+    agentRegistrations,
+    agentWorking: threadAgentWorking,
+    client,
+    currentActorId,
+    directAgentRegistration,
+    focusComposer: focusThreadComposerFromSlash,
+    localComputers: localComputers.data?.items,
+    localJuryEnabled: false,
+    navigate,
+    openBtwCabin: roomOutletContext.openBtwCabin,
+    openJuryDialog: ignoreJuryDialog,
+    openManageSkills,
+    openModelSwitcher: openThreadModelSwitcherFromSlash,
+    openTeachTaskFromComposer: null,
+    queryClient,
+    room: slashRoom,
+    roomId: threadRoomId ?? parentRoomId,
+    roomMembers: rowContext.members,
+    scopeDiscriminator: rootMessage.id,
+    simpleMode: Boolean(mode?.simple),
+    tenantId,
+  });
+  const activeGoalState = useActiveGoalState({
+    cancelRoomRun: conversation.dock.cancelRoomRun,
+    client,
+    expectedMembership: privacy.audience,
+    roomId: threadRoomId ?? "",
+    roomKind: parentRoom.data?.kind === "direct" ? "direct" : "thread",
+    runStatuses: conversation.streamingRunStatuses,
+    tenantId,
+    threadRootMessageId: rootMessage.id,
+  });
+  const showActiveGoalBar = Boolean(
+    activeGoalState.activeGoal || activeGoalState.errorNotice,
+  );
+  function commitThreadReply(value: MessageComposition) {
     if (!privacy.allowed()) return false;
     if (!threadRoomId || !participating) return;
     const clientId =
@@ -553,6 +642,45 @@ function ThreadPanelContent({
         directPeer,
       ),
     );
+  }
+  function sendReply(value: MessageComposition) {
+    if (!privacy.allowed()) return false;
+    if (!threadRoomId || !participating) return;
+    const hasAttachmentsOrDocs =
+      value.files.length > 0 || (value.documentContexts?.length ?? 0) > 0;
+    const slashDecision = runtimeSlash.resolveSubmission(
+      value.body,
+      value.mentions,
+    );
+    if (slashDecision.kind === "layer2_action" && !hasAttachmentsOrDocs) {
+      runtimeSlash.executeLayer2Action(
+        slashDecision.command,
+        slashDecision.remainder,
+      );
+      return;
+    }
+    if (slashDecision.kind === "layer3_unsupported" && !hasAttachmentsOrDocs) {
+      runtimeSlash.showLayer3Guidance(
+        slashDecision.command,
+        slashDecision.guidanceCategory,
+      );
+      return false;
+    }
+    runtimeSlash.clearNotice();
+    const nextValue: MessageComposition =
+      slashDecision.kind === "layer1_passthrough"
+        ? {
+            ...value,
+            runtimeDirectives: {
+              runtime: slashDecision.runtime,
+              commands: [...slashDecision.commands],
+              ...(slashDecision.promptBody
+                ? { prompt_body: slashDecision.promptBody }
+                : {}),
+            },
+          }
+        : value;
+    return commitThreadReply(nextValue);
   }
 
   const threadRuntimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
@@ -644,8 +772,6 @@ function ThreadPanelContent({
       ),
     [conversation.pendingMessages],
   );
-  const threadAgentWorking =
-    conversation.streamingRunStatuses.some(isRunWorking);
   const queuedMessages = useRoomQueuedMessages({
     client,
     enabled: participating && Boolean(threadRoomId),
@@ -661,7 +787,7 @@ function ThreadPanelContent({
         liveRunControls: {
           client,
           onSendSteer: (value) => {
-            sendReply(value);
+            commitThreadReply(value);
           },
           roomId: threadRoomId,
           roomKind: parentRoom.data?.kind === "direct" ? "direct" : "thread",
@@ -902,6 +1028,15 @@ function ThreadPanelContent({
             composer={composerRef}
           />
           {privacy.banner}
+          {participating &&
+          !parentRoom.data?.archived_at &&
+          runtimeSlash.notice ? (
+            <RuntimeSlashNoticeBanner
+              notice={runtimeSlash.notice}
+              onConfirmFreshChat={runtimeSlash.confirmFreshChat}
+              onDismiss={runtimeSlash.dismissNotice}
+            />
+          ) : null}
           <MessageComposer
             onHasFilesChange={setThreadFiles}
             agentWorking={threadAgentWorking}
@@ -912,6 +1047,22 @@ function ThreadPanelContent({
                 : undefined
             }
             attachmentEnabled={Boolean(threadRoomId)}
+            composerHeaderAddon={
+              showActiveGoalBar ? (
+                <ActiveGoalBar
+                  activeGoal={activeGoalState.activeGoal}
+                  errorNotice={activeGoalState.errorNotice}
+                  forceStopEscalated={activeGoalState.forceStopEscalated}
+                  forceStopPending={activeGoalState.forceStopPending}
+                  onDismissError={activeGoalState.dismissErrorNotice}
+                  onDismissTerminal={activeGoalState.dismissTerminalState}
+                  onForceStop={activeGoalState.requestForceStop}
+                  onSoftCancel={activeGoalState.requestSoftCancel}
+                  showForceStop={activeGoalState.showForceStop}
+                  softCancelPending={activeGoalState.softCancelPending}
+                />
+              ) : undefined
+            }
             directAgent={directAgentPeer}
             disabled={!threadRoomId}
             // Threads skip even Another Me and the root author unless they are
@@ -935,6 +1086,7 @@ function ThreadPanelContent({
                     busy={threadAgentWorking}
                     client={client}
                     currentActorId={currentActorId}
+                    externalOpenNonce={modelSwitcherOpenNonce}
                     registration={directAgentRegistration}
                     roomId={threadRoomId ?? parentRoomId}
                     tenantId={tenantId}
@@ -968,6 +1120,10 @@ function ThreadPanelContent({
             recentSkillKeys={recentSkillKeys}
             ref={composerRef}
             skillOptions={threadSkillOptions}
+            slashCommands={runtimeSlash.slashCommands}
+            slashSectionLabel={t(
+              localJuryEntryMessages.slashSectionRoomActions,
+            )}
           />
         </ThreadReplyDock>
       </aside>

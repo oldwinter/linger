@@ -17,6 +17,7 @@ export function runStatusView(run: TeamHubRoomRunStatus): TeamHubRunStatus {
       : { attempt_count: run.attempt_count }),
     ...(run.finished_at === undefined ? {} : { finished_at: run.finished_at }),
     ...(run.failure === undefined ? {} : { failure: run.failure }),
+    ...(run.goal_state === undefined ? {} : { goal_state: run.goal_state }),
     ...(run.visibility_kind === undefined
       ? {}
       : { visibility_kind: run.visibility_kind }),
