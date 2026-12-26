@@ -1,6 +1,8 @@
 package agentauth
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -106,8 +108,15 @@ func TestEffectiveCapabilitiesDynamicProjection(t *testing.T) {
 	if !slices.Contains(taintedSummary.RestrictedReasons, "external_taint") {
 		t.Fatalf("expected external_taint in restricted_reasons, got %v", taintedSummary.RestrictedReasons)
 	}
-	if !businessCapability(taintedAuth, "whoami_capabilities") {
-		t.Fatal("tainted agent must still be permitted to run whoami_capabilities")
+	if businessCapability(taintedAuth, "whoami_capabilities") {
+		t.Fatal("external non-owner tainted agent must be denied whoami_capabilities")
+	}
+	policy, ok := LookupActionPolicy("whoami_capabilities")
+	if !ok {
+		t.Fatal("missing whoami_capabilities policy")
+	}
+	if err := enforceActionPolicy(context.Background(), taintedAuth, "whoami_capabilities", policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("expected ErrExternalNonOwnerForbidden for tainted whoami_capabilities, got %v", err)
 	}
 
 	docAuth := anotherMeMeta

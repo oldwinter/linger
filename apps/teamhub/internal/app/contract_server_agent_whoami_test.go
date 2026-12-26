@@ -176,36 +176,6 @@ func TestGetAgentWhoamiCapabilitiesPolicyContextsAndZeroSecrets(t *testing.T) {
 				teamhubagentapi.AgentWhoamiRestrictedReasonReadOnlySweep,
 			},
 		},
-		{
-			name:  "th_run external_taint",
-			token: taintedToken,
-			auth: agentauth.Authorization{
-				Principal: &agentcredential.Principal{
-					TenantID:                 "tenant_1",
-					AgentID:                  "agent_1",
-					AgentActorID:             "actor_agent_1",
-					AgentType:                "anotherme",
-					SponsorActorID:           "actor_sponsor_1",
-					UserArtifactOwnerActorID: "actor_sponsor_1",
-				},
-				Target:              agentauth.Target{Kind: "room", ID: "room_1"},
-				RoomID:              "room_1",
-				PolicyMode:          agentcredential.PolicyModeDefault,
-				ExternalAttribution: agentauth.ExternalAttribution{ExternalNonOwner: true},
-			},
-			wantKind:          teamhubagentapi.AgentWhoamiActorKindAnotherme,
-			wantRoomID:        "room_1",
-			wantTaskContext:   false,
-			wantSponsorBound:  true,
-			wantMode:          teamhubagentapi.AgentWhoamiPolicyModeDefault,
-			wantSweep:         false,
-			wantExternalTaint: true,
-			wantHasTierB:      false,
-			wantHasTierC:      false,
-			wantReasons: []teamhubagentapi.AgentWhoamiRestrictedReason{
-				teamhubagentapi.AgentWhoamiRestrictedReasonExternalTaint,
-			},
-		},
 	}
 
 	for _, tc := range testCases {
@@ -313,6 +283,36 @@ func TestGetAgentWhoamiCapabilitiesPolicyContextsAndZeroSecrets(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("th_run external_taint fails closed with 403", func(t *testing.T) {
+		t.Parallel()
+
+		application := &App{
+			signingKey: signingKey,
+			agentAuth:  stubCliFacadeAuthorizer{err: agentauth.ErrExternalNonOwnerForbidden},
+		}
+		router := newAgentAPITargetRouter()
+		router.GET("/api/agent/v1/whoami/capabilities", application.agentAPITarget, application.getAgentWhoamiCapabilities)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/agent/v1/whoami/capabilities", nil)
+		req.Header.Set("Authorization", "Bearer "+taintedToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status=%d want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		var env teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal error envelope: %v", err)
+		}
+		if env.Error.Code != teamhubagentapi.AgentApiErrorCodeOperationForbidden {
+			t.Fatalf("error code=%q want %q", env.Error.Code, teamhubagentapi.AgentApiErrorCodeOperationForbidden)
+		}
+		if strings.Contains(rec.Body.String(), "sandbox_passport") || strings.Contains(rec.Body.String(), "tenant_1") {
+			t.Fatalf("403 response leaked capabilities payload: %s", rec.Body.String())
+		}
+	})
 }
 
 func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {

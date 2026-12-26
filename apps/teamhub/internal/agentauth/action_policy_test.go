@@ -19,7 +19,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	if len(all) != 231 {
 		t.Fatalf("expected 231 actions in policy table, got %d", len(all))
 	}
-	if policy, ok := LookupActionPolicy("whoami_capabilities"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || !policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
+	if policy, ok := LookupActionPolicy("whoami_capabilities"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected whoami_capabilities policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("run_local_ocr"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.Stage1SensitiveWrite {
