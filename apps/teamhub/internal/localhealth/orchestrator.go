@@ -10,6 +10,7 @@ import (
 	"time"
 
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -27,6 +28,7 @@ var (
 
 const (
 	defaultSummaryPerComputerTimeout = 5 * time.Second
+	defaultSummaryFlightTimeout      = 30 * time.Second
 	defaultCompensateTimeout         = 15 * time.Second
 	maxSummaryConcurrency            = 8
 )
@@ -153,12 +155,13 @@ type EventBroadcaster interface {
 // Orchestrator coordinates stateless Two-Phase Saga local health operations
 // between TeamHub stores and Local Computer Daemons with zero Postgres migrations.
 type Orchestrator struct {
-	daemon      DaemonControlClient
-	routes      SystemRouteStore
-	agents      AgentRegistryStore
-	broadcaster EventBroadcaster
-	now         func() time.Time
-	summaryTTL  time.Duration
+	daemon        DaemonControlClient
+	routes        SystemRouteStore
+	agents        AgentRegistryStore
+	broadcaster   EventBroadcaster
+	now           func() time.Time
+	summaryTTL    time.Duration
+	summaryFlight singleflight.Group
 }
 
 // NewOrchestrator constructs a stateless local health orchestrator.
@@ -196,7 +199,49 @@ func (o *Orchestrator) WithSummaryTimeout(d time.Duration) *Orchestrator {
 
 // GetTenantSummary concurrently gathers lightweight health summaries across the
 // viewer's Local Computers without letting offline or legacy Daemons fail the rollup.
+// Concurrent requests for the same viewer coalesce in-flight on a detached
+// bounded context so canceling the first caller does not abort coalesced peers.
 func (o *Orchestrator) GetTenantSummary(
+	ctx context.Context,
+	viewer ViewerContext,
+) (httpapi.TenantLocalHealthSummaryResponse, error) {
+	empty := httpapi.TenantLocalHealthSummaryResponse{
+		HighestSeverity: httpapi.LocalHealthSummarySeverityNone,
+		ActionableCount: 0,
+		RegressedCount:  0,
+		Computers:       []httpapi.LocalHealthComputerSummary{},
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, err
+	}
+	if o.agents == nil {
+		return empty, nil
+	}
+	key := viewer.TenantID + "\x00" + viewer.AccountID + "\x00" + viewer.ActorID
+	ch := o.summaryFlight.DoChan(key, func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.summaryFlightTimeout())
+		defer cancel()
+		return o.loadTenantSummary(flightCtx, viewer)
+	})
+	select {
+	case <-ctx.Done():
+		return empty, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return empty, res.Err
+		}
+		return cloneTenantLocalHealthSummaryResponse(res.Val.(httpapi.TenantLocalHealthSummaryResponse)), nil
+	}
+}
+
+func (o *Orchestrator) summaryFlightTimeout() time.Duration {
+	if o.summaryTTL*2 > defaultSummaryFlightTimeout {
+		return o.summaryTTL * 2
+	}
+	return defaultSummaryFlightTimeout
+}
+
+func (o *Orchestrator) loadTenantSummary(
 	ctx context.Context,
 	viewer ViewerContext,
 ) (httpapi.TenantLocalHealthSummaryResponse, error) {
@@ -295,6 +340,30 @@ func (o *Orchestrator) GetTenantSummary(
 		}
 	}
 	return resp, nil
+}
+
+func cloneTenantLocalHealthSummaryResponse(in httpapi.TenantLocalHealthSummaryResponse) httpapi.TenantLocalHealthSummaryResponse {
+	out := in
+	out.Computers = make([]httpapi.LocalHealthComputerSummary, len(in.Computers))
+	for i, c := range in.Computers {
+		cloned := c
+		cloned.ActiveReportFingerprint = cloneLocalHealthPtr(c.ActiveReportFingerprint)
+		cloned.ActiveReportId = cloneLocalHealthPtr(c.ActiveReportId)
+		cloned.SnoozedUntilMs = cloneLocalHealthPtr(c.SnoozedUntilMs)
+		cloned.TopBottleneckCode = cloneLocalHealthPtr(c.TopBottleneckCode)
+		cloned.TopRuleId = cloneLocalHealthPtr(c.TopRuleId)
+		cloned.VerificationVerdict = cloneLocalHealthPtr(c.VerificationVerdict)
+		out.Computers[i] = cloned
+	}
+	return out
+}
+
+func cloneLocalHealthPtr[T any](in *T) *T {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
 }
 
 // GetOverview returns the complete health overview for one Local Computer,

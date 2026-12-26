@@ -1404,6 +1404,21 @@ func (q *Queries) GetAgentRunStatusForMessage(ctx context.Context, arg GetAgentR
 	return i, err
 }
 
+const getAgentRunStatusRoomID = `-- name: GetAgentRunStatusRoomID :one
+SELECT status_room_id::text AS status_room_id
+FROM agent_local_runs
+WHERE run_id=$1::text AND status_room_id IS NOT NULL
+`
+
+// Resolves a Run's immutable status Room before acquiring the Room lock,
+// avoiding a full GetAgentRunStatus evaluation until after the lock is held.
+func (q *Queries) GetAgentRunStatusRoomID(ctx context.Context, runID string) (string, error) {
+	row := q.db.QueryRow(ctx, getAgentRunStatusRoomID, runID)
+	var status_room_id string
+	err := row.Scan(&status_room_id)
+	return status_room_id, err
+}
+
 const getAgentRunStatusTail = `-- name: GetAgentRunStatusTail :one
 SELECT event_ordinal,segment_id,
        (event_type='presentation.output_created'

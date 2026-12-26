@@ -116,6 +116,8 @@ type App struct {
 	closeDone                       chan struct{}
 	cfg                             config.Config
 	pool                            *pgxpool.Pool
+	riverPool                       *pgxpool.Pool
+	queryTracer                     pgx.QueryTracer
 	queries                         *store.Queries
 	handler                         http.Handler
 	documentPreviewHandler          http.Handler
@@ -261,6 +263,8 @@ type App struct {
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
 	localHealthOrchestrator        *localhealth.Orchestrator
+	localHealthDefaultOnce         sync.Once
+	localHealthDefault             *localhealth.Orchestrator
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                  *mobilegateway.Gateway
@@ -422,7 +426,10 @@ const (
 	ExternalChannelTunnel
 )
 
-const defaultDatabaseMaxConnections int32 = 16
+const (
+	defaultDatabaseMaxConnections      int32 = 16
+	defaultRiverDatabaseMaxConnections int32 = 6
+)
 
 // PostgreSQL releases a backend's catalog cache and plans only when the backend
 // exits, so pooled connections are recycled instead of growing for hours.
@@ -562,6 +569,22 @@ func openDatabasePool(ctx context.Context, cfg config.Config, tracer pgx.QueryTr
 	return pool, nil
 }
 
+func openRiverDatabasePool(ctx context.Context, cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.Pool, error) {
+	poolConfig, err := newRiverDatabasePoolConfig(cfg, tracer)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		return nil, err
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
 func newCoreServices(cfg config.Config, deps Deps, pool *pgxpool.Pool) (coreServices, error) {
 	core := coreServices{runtimeState: agentruntimestate.New(pool)}
 	storageMaxBytes := max(cfg.ArtifactMaxBytes, config.SkillPackageMaxFileBytes, cfg.CaptureMaxBytes)
@@ -679,7 +702,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	workerContext, stopWorkers := context.WithCancel(context.Background())
 	queries := store.New(pool)
 	application := &App{
-		cfg: cfg, pool: pool, queries: queries, logger: slog.Default(),
+		cfg: cfg, pool: pool, queryTracer: deps.QueryTracer, queries: queries, logger: slog.Default(),
 		broker: broker, streamsDone: streamsDone, stopStreams: stopStreams,
 		workerContext: workerContext, stopWorkers: stopWorkers,
 		artifacts: core.artifacts, documentPreviews: document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey, previewLinkTTL(cfg)), signingKey: signingKey, agentManagement: deps.AgentManagement,
@@ -703,6 +726,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	application.registerWikiPersonalCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
 	application.registerBriefingCliActionHandlers()
+	application.localHealthOrchestrator = application.newLocalHealthOrchestrator()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }
@@ -1230,7 +1254,17 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool, push *mobil
 		Workers: riverWorkers, Queues: features.queues, Periodic: features.periodic,
 		PersonalWikiConcurrency: config.PersonalWikiDispatchConcurrency, PollInterval: a.cfg.Jobs.PollInterval, TestOnly: a.cfg.Jobs.RiverTestOnly, Logger: a.logger,
 	}
-	riverClient, err := jobs.NewClient(a.pool, riverOptions)
+	riverPool, err := openRiverDatabasePool(ctx, a.cfg, a.queryTracer)
+	if err != nil {
+		return fmt.Errorf("configure TeamHub jobs pool: %w", err)
+	}
+	closeRiverPool := true
+	defer func() {
+		if closeRiverPool {
+			riverPool.Close()
+		}
+	}()
+	riverClient, err := jobs.NewClient(riverPool, riverOptions)
 	if err != nil {
 		return fmt.Errorf("configure TeamHub jobs: %w", err)
 	}
@@ -1247,10 +1281,12 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool, push *mobil
 	if err := riverClient.Start(context.Background()); err != nil {
 		return fmt.Errorf("start TeamHub jobs: %w", err)
 	}
+	a.riverPool = riverPool
 	a.riverClient = riverClient
+	closeRiverPool = false
 	// River's queues poll rarely, so jobs that fall due later need this
 	// notifier; it is woken on commit and sleeps until the next due time.
-	dueNotifier := jobs.NewDueNotifier(a.pool, riverOptions, nil)
+	dueNotifier := jobs.NewDueNotifier(riverPool, riverOptions, nil)
 	a.broker.SetWorkWake(realtime.WorkRiverDueTopic, dueNotifier.Wake)
 	a.spawnWorker(func(workerCtx context.Context) {
 		dueNotifier.Run(workerCtx)
@@ -1351,6 +1387,30 @@ func newDatabasePoolConfig(cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.
 	return poolConfig, nil
 }
 
+func newRiverDatabasePoolConfig(cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.Config, error) {
+	poolConfig, err := newDatabasePoolConfig(cfg, tracer)
+	if err != nil {
+		return nil, err
+	}
+	// River's control plane (LISTEN, Elector, BatchCompleter, Scheduler,
+	// JobGetAvailable, DueNotifier) runs on its own bounded pool so saturated
+	// HTTP/Runner queries cannot starve leadership heartbeats or completions,
+	// while keeping total Postgres connections safely within embedded limits.
+	poolConfig.MaxConns = defaultRiverDatabaseMaxConnections
+	poolConfig.MinConns = 0
+	return poolConfig, nil
+}
+
+func (a *App) closeRiverPool() {
+	a.workerStartMu.Lock()
+	riverPool := a.riverPool
+	a.riverPool = nil
+	a.workerStartMu.Unlock()
+	if riverPool != nil {
+		riverPool.Close()
+	}
+}
+
 // Handler returns the HTTP handler with the public routes and authentication middleware.
 func (a *App) Handler() http.Handler { return a.handler }
 
@@ -1440,6 +1500,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.crew != nil {
 				a.crew.Close()
 			}
+			a.closeRiverPool()
 			if a.pool != nil {
 				a.pool.Close()
 			}

@@ -111,6 +111,7 @@ type activityFakeDB struct {
 	runningTasks [][]any
 	tasksErr     error
 	queryCount   int
+	onQuery      func(ctx context.Context, sql string, args []any)
 }
 
 func (db *activityFakeDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -121,7 +122,13 @@ func (db *activityFakeDB) QueryRow(context.Context, string, ...any) pgx.Row {
 	return fakeRow{err: errors.New("unexpected QueryRow")}
 }
 
-func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+func (db *activityFakeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	db.mu.Lock()
+	hook := db.onQuery
+	db.mu.Unlock()
+	if hook != nil {
+		hook(ctx, sql, args)
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.queryCount++
@@ -304,6 +311,113 @@ func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
 	svc := &Service{queries: store.New(db)}
 	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err == nil {
 		t.Fatal("expected error from ListTenantRunningTasks")
+	}
+}
+
+func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var firstCalls sync.Mutex
+	callsByAccount := map[string]int{}
+
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}},
+		onQuery: func(ctx context.Context, sql string, args []any) {
+			if !strings.Contains(sql, "-- name: ListRunningRoomIDsForTenantAccount ") {
+				return
+			}
+			accountID := ""
+			if len(args) >= 1 {
+				accountID, _ = args[0].(string)
+			}
+			firstCalls.Lock()
+			callsByAccount[accountID]++
+			firstCalls.Unlock()
+			if accountID == "acc_1" {
+				enteredOnce.Do(func() { close(entered) })
+				<-release
+				if ctx.Err() != nil {
+					t.Errorf("singleflight detached context unexpectedly canceled: %v", ctx.Err())
+				}
+			}
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	defer cancelFirst()
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.TenantRoomActivity(firstCtx, "acc_1", "tenant_1")
+		firstErrCh <- err
+	}()
+	<-entered
+
+	// Launch coalesced peers for acc_1 AND an independent caller for acc_2.
+	const peers = 6
+	peerResults := make(chan httpapi.TenantRoomActivity, peers)
+	peerErrs := make(chan error, peers)
+	for range peers {
+		go func() {
+			got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+			if err != nil {
+				peerErrs <- err
+				return
+			}
+			// Mutate our returned slice to verify defensive cloning prevents data races.
+			if len(got.RunningRoomIds) > 0 {
+				got.RunningRoomIds[0] = "mutated"
+			}
+			peerResults <- got
+		}()
+	}
+
+	otherGot, err := svc.TenantRoomActivity(t.Context(), "acc_2", "tenant_1")
+	if err != nil {
+		t.Fatalf("different account must not block on acc_1 flight: %v", err)
+	}
+	if !slices.Equal(otherGot.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("acc_2 RunningRoomIds = %v, want [room_1]", otherGot.RunningRoomIds)
+	}
+
+	// Cancel the initiating caller while the flight is in progress.
+	cancelFirst()
+	if err := <-firstErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled first caller err = %v, want context.Canceled", err)
+	}
+
+	// Release the in-flight query; every coalesced peer must succeed cleanly.
+	close(release)
+	for range peers {
+		select {
+		case err := <-peerErrs:
+			t.Fatalf("coalesced peer failed after first caller canceled: %v", err)
+		case <-peerResults:
+		}
+	}
+
+	firstCalls.Lock()
+	acc1Count := callsByAccount["acc_1"]
+	acc2Count := callsByAccount["acc_2"]
+	firstCalls.Unlock()
+	if acc1Count != 1 {
+		t.Fatalf("expected acc_1 concurrent burst to coalesce into 1 flight, got %d", acc1Count)
+	}
+	if acc2Count != 1 {
+		t.Fatalf("expected acc_2 isolated call count = 1, got %d", acc2Count)
+	}
+
+	// A subsequent sequential call after flight completion must execute fresh (no stale TTL cache).
+	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err != nil {
+		t.Fatalf("sequential refresh failed: %v", err)
+	}
+	firstCalls.Lock()
+	afterSeqCount := callsByAccount["acc_1"]
+	firstCalls.Unlock()
+	if afterSeqCount != 2 {
+		t.Fatalf("expected fresh read after singleflight completed (no TTL cache), got %d calls", afterSeqCount)
 	}
 }
 
