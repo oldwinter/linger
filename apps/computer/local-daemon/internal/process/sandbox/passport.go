@@ -64,11 +64,12 @@ var SweepWritableScopeLabels = []string{
 
 // BuildPassport constructs a sanitized read-only Passport from host OS sandbox
 // capabilities, optional policy attributes, airgap status, and allowlisted Git
-// gateway repositories (owner/repo). When capabilities are unavailable or the
-// backend is BackendNone, Enforced is unconditionally false (never fake-green).
+// gateway repositories (owner/repo). An offline probe without an applied
+// policy only establishes backend availability, never enforcement.
 func BuildPassport(caps Capabilities, policy *Policy, airgapActive bool, gitGatewayRepos []string) Passport {
 	backend := sanitizeBackendName(caps.Backend)
-	enforced := caps.Available && backend != string(BackendNone)
+	available := caps.Available && backend != string(BackendNone)
+	enforced := available && policy != nil
 
 	readOnlySweep := false
 	allowOutbound := true
@@ -91,8 +92,10 @@ func BuildPassport(caps Capabilities, policy *Policy, airgapActive bool, gitGate
 	}
 
 	degraded := ""
-	if !enforced {
+	if !available {
 		degraded = SanitizeDegradedReason(caps.DegradedReason)
+	} else if !enforced {
+		degraded = "enforcement_unverified"
 	}
 
 	return SanitizePassport(Passport{
@@ -143,6 +146,8 @@ func SanitizePassport(p Passport) Passport {
 func SanitizeDegradedReason(raw string) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	switch {
+	case lower == "enforcement_unverified":
+		return "enforcement_unverified"
 	case lower == "":
 		return "sandbox_unavailable"
 	case lower == "nested_sandbox" || strings.Contains(lower, "nested") || strings.Contains(lower, "operation not permitted"):

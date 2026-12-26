@@ -112,7 +112,7 @@ export type ServiceFeature =
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
   | "runtime_health"
-  | "runtime_commands"
+  | "sandbox_passport"
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
@@ -307,10 +307,6 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   language?: LocalSpeechLanguage;
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
-  /**
-   * True for finals, false for previews. Presence negotiates loop feedback with this Agent.
-   */
-  is_final?: boolean;
   audio_wav_base64: string;
 };
 /**
@@ -996,6 +992,7 @@ export type RuntimeDiagnostics =
  * @maxItems 100
  */
 export type ManagedServices = ManagedService[];
+export type SandboxPassportSymbol = string;
 /**
  * A host feature the Computer has. Every other v2 behavior is part of protocol 2 itself.
  */
@@ -1634,10 +1631,6 @@ export type CapabilityLocalAsrTranscribeSucceeded =
     kind: "local_asr_transcribe";
     outcome: "succeeded";
     text: string;
-    /**
-     * A guarded preview needs a fresh final decode. Only send to Agents that supplied is_final.
-     */
-    loop_detected?: boolean;
     language?: string;
     duration?: number;
     model: string;
@@ -2675,7 +2668,6 @@ export interface ContextRunStartRequest {
   session: OpaqueObject;
   previous_session?: PreviousRuntimeSession;
   input: AgentInput;
-  runtime_directives?: RuntimeDirectives;
   run_context: ContextRunContext;
   cli_run_context?: CliRunContext;
   run_resources: LocalRunResources;
@@ -2707,23 +2699,6 @@ export interface AgentInput {
     request_id: Id;
     payload: OpaqueObject;
   };
-}
-export interface RuntimeDirectives {
-  runtime?: string;
-  /**
-   * @minItems 1
-   * @maxItems 8
-   */
-  commands:
-    | [string]
-    | [string, string]
-    | [string, string, string]
-    | [string, string, string, string]
-    | [string, string, string, string, string]
-    | [string, string, string, string, string, string]
-    | [string, string, string, string, string, string, string]
-    | [string, string, string, string, string, string, string, string];
-  prompt_body?: string;
 }
 export interface ContextRunContext {
   human_interactions?: boolean;
@@ -2902,10 +2877,6 @@ export interface RuntimeDiagnostic {
   };
   managed_services?: ManagedServices;
   health?: RuntimeHealth;
-  /**
-   * @maxItems 128
-   */
-  available_commands?: RuntimeCommand[];
 }
 export interface RuntimeModel {
   id: string;
@@ -2964,6 +2935,7 @@ export interface RuntimeHealth {
   execution: RuntimeHealthObservation;
   files: RuntimeHealthObservation;
   permissions: RuntimeHealthObservation;
+  sandbox_passport?: SandboxPassport;
 }
 export interface RuntimeHealthObservation {
   state: "healthy" | "failed" | "unknown";
@@ -3018,13 +2990,198 @@ export interface RuntimeHealthObservation {
     | "verify_permission_isolation"
     | "refresh_runtime_diagnostics";
 }
-export interface RuntimeCommand {
-  name: string;
-  description?: string;
-  input?: RuntimeCommandInput;
-}
-export interface RuntimeCommandInput {
-  hint?: string;
+/**
+ * Read-only sandbox summary sent only after runner.welcome advertises both runtime_health and sandbox_passport.
+ */
+export interface SandboxPassport {
+  backend: "none" | "seatbelt" | "landlock" | "bubblewrap" | "windows-dacl-job";
+  /**
+   * Backend availability alone does not establish enforcement.
+   */
+  enforced: boolean;
+  read_only_sweep: boolean;
+  network_mode: "outbound_allowed" | "loopback_only" | "airgap_blocked";
+  /**
+   * @maxItems 16
+   */
+  writable_scope_labels:
+    | []
+    | [SandboxPassportSymbol]
+    | [SandboxPassportSymbol, SandboxPassportSymbol]
+    | [SandboxPassportSymbol, SandboxPassportSymbol, SandboxPassportSymbol]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ];
+  /**
+   * @maxItems 32
+   */
+  denied_categories: SandboxPassportSymbol[];
+  /**
+   * Effective host policy allowlist. Inclusion does not imply an active operation lease.
+   *
+   * @maxItems 32
+   */
+  git_gateway_repos: string[];
+  degraded_reason?:
+    | "enforcement_unverified"
+    | "sandbox_unavailable"
+    | "nested_sandbox"
+    | "helper_missing"
+    | "unsupported_kernel"
+    | "unsupported_os";
 }
 export interface WorkspaceGrant {
   grant_id: Id;

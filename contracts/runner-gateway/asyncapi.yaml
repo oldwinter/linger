@@ -211,6 +211,9 @@ info:
     executable_override, and executable_override_source on RuntimeDiagnostic
     and RuntimeExecutionFailure only after runner.welcome names
     runtime_identity_diagnostics.
+    RuntimeDiagnostic.health requires runtime_health in runner.welcome.
+    Its optional sandbox_passport also requires sandbox_passport in that
+    welcome. Neither field is sent in runner.hello.
     Reasoning efforts beyond the legacy 7-value set travel in
     runner.runtime_diagnostics and ModelSourceStatus only after a
     runner.welcome whose service_features names dynamic_reasoning_efforts;

@@ -99,6 +99,8 @@ func (p Policy) Normalized() Policy {
 			out.DeniedRepos = append(out.DeniedRepos, norm)
 		}
 	}
+	// Leases and the read-only Passport must list only effective grants.
+	out.AllowedRepos = slices.DeleteFunc(out.AllowedRepos, out.repoDenied)
 	for _, raw := range append(slices.Clone(DefaultProtectedRefs), p.ProtectedRefs...) {
 		ref := strings.TrimSpace(raw)
 		if ref != "" && !slices.Contains(out.ProtectedRefs, ref) {
@@ -127,10 +129,8 @@ func (p Policy) CheckRepo(rawRepo string) (string, error) {
 	if !ok {
 		return "", &PolicyError{Code: "invalid_repo", Message: "invalid repository identifier"}
 	}
-	for _, denied := range p.DeniedRepos {
-		if matchRepoPattern(denied, canonical) {
-			return "", &PolicyError{Code: "repo_denied", Message: fmt.Sprintf("repository %q is hard-denied by policy", canonical)}
-		}
+	if p.repoDenied(canonical) {
+		return "", &PolicyError{Code: "repo_denied", Message: fmt.Sprintf("repository %q is hard-denied by policy", canonical)}
 	}
 	for _, allowed := range p.AllowedRepos {
 		if strings.EqualFold(allowed, canonical) {
@@ -138,6 +138,12 @@ func (p Policy) CheckRepo(rawRepo string) (string, error) {
 		}
 	}
 	return "", &PolicyError{Code: "repo_not_allowlisted", Message: fmt.Sprintf("repository %q is not in allowlist", canonical)}
+}
+
+func (p Policy) repoDenied(canonical string) bool {
+	return slices.ContainsFunc(p.DeniedRepos, func(pattern string) bool {
+		return matchRepoPattern(pattern, canonical)
+	})
 }
 
 // CheckPushRef validates a single git-receive-pack ref update target.

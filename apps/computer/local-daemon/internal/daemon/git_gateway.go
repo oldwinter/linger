@@ -5,7 +5,9 @@ import (
 	"sync"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/gitgateway"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // GitGatewayServiceOptions configures the host-side scoped Git/GitHub gateway
@@ -50,12 +52,9 @@ func (s *GitGatewayService) UpdatePolicy(policy gitgateway.Policy) {
 	}
 	norm := policy.Normalized()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.policy = norm
-	proxy := s.proxy
-	s.mu.Unlock()
-	if proxy != nil {
-		proxy.UpdatePolicy(norm)
-	}
+	s.proxy.UpdatePolicy(norm)
 }
 
 // AllowedRepos returns the allowlisted canonical "owner/repo" entries when the
@@ -66,10 +65,33 @@ func (s *GitGatewayService) AllowedRepos() []string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.policy.Enabled {
+	if s.closed || !s.policy.Enabled || airgap.Enabled() {
 		return nil
 	}
 	return append([]string(nil), s.policy.AllowedRepos...)
+}
+
+// ProjectRuntimeHealth adds the current host allowlist to an offline snapshot.
+// This is policy scope, never evidence of a live lease or sandbox enforcement.
+func (d *Daemon) ProjectRuntimeHealth(h provider.RuntimeHealth) provider.RuntimeHealth {
+	if h.SandboxPassport == nil {
+		return h
+	}
+	p := *h.SandboxPassport
+	p.GitGatewayRepos = nil
+	if d != nil {
+		p.GitGatewayRepos = d.gitGateway.AllowedRepos()
+	}
+	if p.Enforced {
+		p.Enforced = false
+		p.DegradedReason = "enforcement_unverified"
+	}
+	if airgap.Enabled() {
+		p.NetworkMode = string(sandbox.NetworkModeAirgapBlocked)
+	}
+	p = sandbox.SanitizePassport(p)
+	h.SandboxPassport = &p
+	return h
 }
 
 // BindOperation mints an ephemeral per-Operation GitGatewayBinding when the
@@ -79,7 +101,7 @@ func (s *GitGatewayService) BindOperation(operationID, agentID string, readOnlyS
 		return nil, nil
 	}
 	s.mu.Lock()
-	if s.closed || !s.policy.Enabled {
+	if s.closed || !s.policy.Enabled || len(s.policy.AllowedRepos) == 0 || airgap.Enabled() {
 		s.mu.Unlock()
 		return nil, nil
 	}

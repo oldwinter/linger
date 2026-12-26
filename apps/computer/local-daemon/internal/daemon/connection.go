@@ -790,6 +790,9 @@ func (d *Daemon) updateRuntimeInventory(
 		return nil
 	}
 	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load(), d.dshRuntime.Load(), d.runtimeCommands.Load(), d.sandboxPassport.Load())
+	if d.runtimeHealth.Load() && d.sandboxPassport.Load() {
+		payload = d.projectSandboxPassports(payload)
+	}
 	if len(payload) == 0 {
 		// RuntimeDiagnostics requires minItems: 1 on the wire; when only
 		// unsupported runtimes (such as dsh before dsh_runtime negotiation)
@@ -1370,6 +1373,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		return nil
 	}
 	payloadDiag := postWelcomeDiag
+	if allowRuntimeHealth && allowSandboxPassport {
+		payloadDiag = d.projectSandboxPassports(payloadDiag)
+	}
 	if len(payloadDiag) == 0 {
 		payloadDiag = json.RawMessage("[]")
 	}
@@ -1576,6 +1582,23 @@ func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allo
 		changed = changed || passportChanged
 	}
 	return diagnostics, changed
+}
+
+func (d *Daemon) projectSandboxPassports(raw json.RawMessage) json.RawMessage {
+	var diagnostics []provider.RuntimeDiagnostic
+	if !bytes.Contains(raw, []byte(`"sandbox_passport"`)) || json.Unmarshal(raw, &diagnostics) != nil {
+		return raw
+	}
+	for i := range diagnostics {
+		if health := diagnostics[i].Health; health != nil {
+			*health = d.ProjectRuntimeHealth(*health)
+		}
+	}
+	projected, err := json.Marshal(diagnostics)
+	if err != nil {
+		return nil
+	}
+	return projected
 }
 
 func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, extraGates ...bool) (json.RawMessage, bool) {

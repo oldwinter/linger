@@ -880,6 +880,57 @@ const invalidResultFixtures = resultFixtures.map((result, index) => ({
 }));
 
 describe("Runner Gateway contract", () => {
+  it("accepts optional sandbox passports alongside legacy runtime health", () => {
+    const welcome = {
+      ...agentToDaemonFixtures[0],
+      service_features: ["runtime_health", "sandbox_passport"],
+    };
+    expect(parseAgentToDaemonEnvelope(welcome)).toEqual(welcome);
+    const observation = {
+      state: "unknown",
+      evidence: "status_unreported",
+      failure_reason: "unknown",
+      next: "refresh_runtime_diagnostics",
+    };
+    const frame = (sandbox_passport?: unknown) => ({
+      ...daemonToAgentFixtures.find(
+        (event) => event.type === "runner.runtime_diagnostics",
+      ),
+      runtime_diagnostics: [
+        {
+          ...runtimeDiagnostics[0],
+          health: {
+            overall_state: "unknown",
+            trigger: "startup",
+            model: observation,
+            communication: observation,
+            execution: observation,
+            files: observation,
+            permissions: observation,
+            ...(sandbox_passport ? { sandbox_passport } : {}),
+          },
+        },
+      ],
+    });
+    const passport = {
+      backend: "none",
+      enforced: false,
+      read_only_sweep: false,
+      network_mode: "outbound_allowed",
+      writable_scope_labels: ["operation_temp"],
+      denied_categories: ["host_keychain"],
+      git_gateway_repos: ["fixture/project"],
+      degraded_reason: "sandbox_unavailable",
+    };
+    expect(parseDaemonToAgentEnvelope(frame())).toEqual(frame());
+    expect(parseDaemonToAgentEnvelope(frame(passport))).toEqual(
+      frame(passport),
+    );
+    expect(() =>
+      parseDaemonToAgentEnvelope(frame({ ...passport, enforced: true })),
+    ).toThrow("Invalid Runner Gateway envelope");
+  });
+
   it("requires protocol 2 trusted-host Operations and carries the update target", () => {
     const hello = parseDaemonToAgentEnvelope({
       ...daemonToAgentFixtures[0],

@@ -435,7 +435,7 @@ export const runnerGatewayEnvelopeSchema = {
         "host_memory_pressure",
         "runtime_identity_diagnostics",
         "runtime_health",
-        "runtime_commands",
+        "sandbox_passport",
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
@@ -567,72 +567,6 @@ export const runnerGatewayEnvelopeSchema = {
         health: {
           $ref: "#/$defs/RuntimeHealth",
         },
-        available_commands: {
-          type: "array",
-          maxItems: 128,
-          items: {
-            $ref: "#/$defs/RuntimeCommand",
-          },
-        },
-      },
-    },
-    RuntimeCommandInput: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        hint: {
-          type: "string",
-          minLength: 1,
-          maxLength: 160,
-        },
-      },
-    },
-    RuntimeCommand: {
-      type: "object",
-      additionalProperties: false,
-      required: ["name"],
-      properties: {
-        name: {
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-          pattern: "^[a-z0-9][a-z0-9_-]*$",
-        },
-        description: {
-          type: "string",
-          minLength: 1,
-          maxLength: 240,
-        },
-        input: {
-          $ref: "#/$defs/RuntimeCommandInput",
-        },
-      },
-    },
-    RuntimeDirectives: {
-      type: "object",
-      additionalProperties: false,
-      required: ["commands"],
-      properties: {
-        runtime: {
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-        },
-        commands: {
-          type: "array",
-          minItems: 1,
-          maxItems: 8,
-          items: {
-            type: "string",
-            minLength: 1,
-            maxLength: 64,
-            pattern: "^[a-z0-9][a-z0-9_-]*$",
-          },
-        },
-        prompt_body: {
-          type: "string",
-          maxLength: 50000,
-        },
       },
     },
     RuntimeHealth: {
@@ -676,7 +610,104 @@ export const runnerGatewayEnvelopeSchema = {
         permissions: {
           $ref: "#/$defs/RuntimeHealthObservation",
         },
+        sandbox_passport: {
+          description:
+            "Read-only sandbox summary sent only after runner.welcome advertises both runtime_health and sandbox_passport.",
+          $ref: "#/$defs/SandboxPassport",
+        },
       },
+    },
+    SandboxPassport: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "backend",
+        "enforced",
+        "read_only_sweep",
+        "network_mode",
+        "writable_scope_labels",
+        "denied_categories",
+        "git_gateway_repos",
+      ],
+      properties: {
+        backend: {
+          enum: [
+            "none",
+            "seatbelt",
+            "landlock",
+            "bubblewrap",
+            "windows-dacl-job",
+          ],
+        },
+        enforced: {
+          description:
+            "Backend availability alone does not establish enforcement.",
+          type: "boolean",
+        },
+        read_only_sweep: {
+          type: "boolean",
+        },
+        network_mode: {
+          enum: ["outbound_allowed", "loopback_only", "airgap_blocked"],
+        },
+        writable_scope_labels: {
+          type: "array",
+          maxItems: 16,
+          uniqueItems: true,
+          items: {
+            $ref: "#/$defs/SandboxPassportSymbol",
+          },
+        },
+        denied_categories: {
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            $ref: "#/$defs/SandboxPassportSymbol",
+          },
+        },
+        git_gateway_repos: {
+          description:
+            "Effective host policy allowlist. Inclusion does not imply an active operation lease.",
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            type: "string",
+            maxLength: 128,
+            pattern:
+              "^(?!\\.{1,2}/)[A-Za-z0-9_.-]{1,64}/(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,64}$",
+          },
+        },
+        degraded_reason: {
+          enum: [
+            "enforcement_unverified",
+            "sandbox_unavailable",
+            "nested_sandbox",
+            "helper_missing",
+            "unsupported_kernel",
+            "unsupported_os",
+          ],
+        },
+      },
+      if: {
+        properties: {
+          backend: {
+            const: "none",
+          },
+        },
+      },
+      then: {
+        properties: {
+          enforced: {
+            const: false,
+          },
+        },
+      },
+    },
+    SandboxPassportSymbol: {
+      type: "string",
+      pattern: "^[a-z][a-z0-9_]{0,47}$",
     },
     RuntimeHealthObservation: {
       type: "object",
@@ -7985,11 +8016,6 @@ export const runnerGatewayEnvelopeSchema = {
               minimum: -1,
               maximum: 86400,
             },
-            is_final: {
-              type: "boolean",
-              description:
-                "True for finals, false for previews. Presence negotiates loop feedback with this Agent.",
-            },
             audio_wav_base64: {
               type: "string",
               minLength: 1,
@@ -8031,11 +8057,6 @@ export const runnerGatewayEnvelopeSchema = {
             text: {
               type: "string",
               maxLength: 200000,
-            },
-            loop_detected: {
-              type: "boolean",
-              description:
-                "A guarded preview needs a fresh final decode. Only send to Agents that supplied is_final.",
             },
             language: {
               type: "string",
@@ -10461,9 +10482,6 @@ export const runnerGatewayEnvelopeSchema = {
         },
         input: {
           $ref: "#/$defs/AgentInput",
-        },
-        runtime_directives: {
-          $ref: "#/$defs/RuntimeDirectives",
         },
         run_context: {
           $ref: "#/$defs/ContextRunContext",

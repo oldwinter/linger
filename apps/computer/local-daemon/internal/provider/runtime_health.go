@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // HealthStateHealthy, HealthStateFailed, and HealthStateUnknown are the
@@ -227,7 +228,7 @@ func sanitizedHealthFailureReason(raw string) string {
 // model, opens a TeamHub channel, sends a message, executes a command, or
 // mutates a user workspace.
 func OfflineRuntimeHealth(ctx context.Context, d RuntimeDiagnostic) RuntimeHealth {
-	passport := sandbox.BuildPassport(sandbox.Probe(), nil, false, nil)
+	passport := sandbox.BuildPassport(sandbox.Probe(), nil, airgap.Enabled(), nil)
 	h := RuntimeHealth{
 		Overall: HealthStateUnknown, Trigger: HealthTriggerAutomatic,
 		Model:           modelAvailabilityProbe(d),

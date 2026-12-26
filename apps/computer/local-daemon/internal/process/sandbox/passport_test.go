@@ -7,6 +7,13 @@ import (
 )
 
 func TestBuildPassportEnforcedAndNeverFakeGreen(t *testing.T) {
+	t.Run("available_backend_without_policy_is_unverified", func(t *testing.T) {
+		got := BuildPassport(Capabilities{Available: true, Backend: BackendSeatbelt}, nil, false, nil)
+		if got.Enforced || got.DegradedReason != "enforcement_unverified" {
+			t.Fatalf("probe alone cannot establish sandbox enforcement: %+v", got)
+		}
+	})
+
 	t.Run("seatbelt_available_reports_enforced", func(t *testing.T) {
 		got := BuildPassport(
 			Capabilities{Available: true, Backend: BackendSeatbelt},

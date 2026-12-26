@@ -181,6 +181,9 @@ func TestOfflineRuntimeHealthIncludesSanitizedSandboxPassportAndStrip(t *testing
 	if h.SandboxPassport == nil {
 		t.Fatal("expected OfflineRuntimeHealth to attach SandboxPassport")
 	}
+	if h.SandboxPassport.Enforced || h.SandboxPassport.DegradedReason == "" || len(h.SandboxPassport.GitGatewayRepos) != 0 {
+		t.Fatalf("offline probe claimed enforcement or repository access: %+v", h.SandboxPassport)
+	}
 	raw, err := json.Marshal(h.SandboxPassport)
 	if err != nil {
 		t.Fatal(err)
