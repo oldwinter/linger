@@ -1,12 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { StrictMode } from "react";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
@@ -1496,6 +1504,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
                 verified_checkpoints: 0,
               },
               moments: [],
+              summary_narration: "",
             })
           : makeMomentsEdition(tenantId, {
               focus_priorities: [
@@ -1588,5 +1597,433 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       await screen.findByRole("tab", { name: "Active (1)" }),
     ).toBeVisible();
     expect(screen.getByText("1 / 2")).toBeVisible();
+  });
+
+  it("keeps non-zero KPI ledger and EditionAudioStrip visible under StrictMode when moments/focus are empty but metrics or narration exist", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let mode: "quiet-empty" | "nonzero-metrics" | "narration-only" =
+      "quiet-empty";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (): PersonalMomentsEdition => {
+        if (mode === "quiet-empty") {
+          return makeMomentsEdition(tenantId, {
+            focus_priorities: [],
+            metrics: {
+              active_goals: 0,
+              active_proactive_rules: 0,
+              completed_work_items: 0,
+              fresh_ideas: 0,
+              locked_contracts: 0,
+              verified_checkpoints: 0,
+            },
+            moments: [],
+            summary_narration: "",
+          });
+        }
+        if (mode === "nonzero-metrics") {
+          return makeMomentsEdition(tenantId, {
+            focus_priorities: [],
+            metrics: {
+              active_goals: 2,
+              active_proactive_rules: 0,
+              completed_work_items: 0,
+              fresh_ideas: 0,
+              locked_contracts: 1,
+              verified_checkpoints: 0,
+            },
+            moments: [],
+            summary_narration: "",
+          });
+        }
+        return makeMomentsEdition(tenantId, {
+          focus_priorities: [],
+          locale: "en",
+          metrics: {
+            active_goals: 0,
+            active_proactive_rules: 0,
+            completed_work_items: 0,
+            fresh_ideas: 0,
+            locked_contracts: 0,
+            verified_checkpoints: 0,
+          },
+          moments: [],
+          summary_narration: "Good morning. Deep focus runway is clear today.",
+        });
+      },
+    );
+
+    const renderStrictMoments = () => {
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          mutations: { retry: false },
+          queries: { retry: false },
+        },
+      });
+      return render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+                <Routes>
+                  <Route
+                    element={<MomentsPage />}
+                    path="/t/:tenantId/moments"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+    };
+
+    // 1. All-zero metrics + no summary_narration -> quiet empty edition hides zero ledger & audio strip.
+    const quietView = renderStrictMoments();
+    expect(await screen.findByText("Quiet local edition")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Listen to edition" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Active goals")).not.toBeInTheDocument();
+    quietView.unmount();
+
+    // 2. Non-zero KPI metrics without moments/focus -> keeps ledger & audio strip visible.
+    mode = "nonzero-metrics";
+    const metricsView = renderStrictMoments();
+    expect(await screen.findByText("Active goals")).toBeVisible();
+    expect(screen.getByText("Locked criteria")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Listen to edition" }),
+    ).toBeVisible();
+    metricsView.unmount();
+
+    // 3. All-zero metrics with explicit summary_narration -> keeps EditionAudioStrip visible.
+    mode = "narration-only";
+    const narrationView = renderStrictMoments();
+    expect(
+      await screen.findByText(
+        "Good morning. Deep focus runway is clear today.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Listen to edition" }),
+    ).toBeVisible();
+    expect(screen.getByText("Active goals")).toBeVisible();
+    narrationView.unmount();
+  });
+
+  it("preserves Ideas tab counts across filtered tab switches, mutations, and tenant switches under StrictMode when server omits counts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const storeByTenant: Record<string, PersonalIdea[]> = {
+      "tenant-a": [
+        makeIdea("tenant-a", {
+          id: "idea_a1",
+          status: "fresh",
+          title: "Fresh Alpha 1",
+        }),
+        makeIdea("tenant-a", {
+          id: "idea_a2",
+          status: "fresh",
+          title: "Fresh Alpha 2",
+        }),
+        makeIdea("tenant-a", {
+          id: "idea_a3",
+          status: "incubating",
+          title: "Incubating Alpha",
+        }),
+        makeIdea("tenant-a", {
+          id: "idea_a4",
+          status: "promoted",
+          title: "Promoted Alpha",
+        }),
+      ],
+      "tenant-b": [
+        makeIdea("tenant-b", {
+          id: "idea_b1",
+          status: "fresh",
+          title: "Fresh Beta 1",
+        }),
+      ],
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (request): PersonalIdeaListResponse => {
+        const currentTenant = request.params.tenantId!;
+        const statusParam = request.query.get("status") ?? "all";
+        const allItems = storeByTenant[currentTenant] ?? [];
+        const items =
+          statusParam === "all"
+            ? allItems
+            : allItems.filter((item) => item.status === statusParam);
+        return {
+          counts: { dismissed: 0, fresh: 0, incubating: 0, promoted: 0 },
+          items,
+        };
+      },
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      (request): PersonalIdea => {
+        const currentTenant = request.params.tenantId!;
+        const body = request.body as { status?: PersonalIdea["status"] };
+        const list = storeByTenant[currentTenant] ?? [];
+        const idx = list.findIndex((item) => item.id === request.params.ideaId);
+        const existing = list[idx]!;
+        const updated: PersonalIdea = {
+          ...existing,
+          status: body.status ?? existing.status,
+        };
+        list[idx] = updated;
+        return updated;
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [{ element: <IdeasPage />, path: "/t/:tenantId/ideas" }],
+      { initialEntries: ["/t/tenant-a/ideas"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Switch to All and verify full unfiltered baseline.
+    fireEvent.click(await screen.findByRole("tab", { name: /^All / }));
+    expect(await screen.findByRole("tab", { name: "Fresh (2)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Incubating (1)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Promoted (1)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Dismissed (0)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "All (4)" })).toBeVisible();
+
+    // Switch to Incubating (server returns only 1 incubating item with all-zero counts).
+    fireEvent.click(screen.getByRole("tab", { name: "Incubating (1)" }));
+    expect(await screen.findByText("Incubating Alpha")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Fresh (2)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Incubating (1)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Promoted (1)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "All (4)" })).toBeVisible();
+
+    // Switch to empty Dismissed tab (server returns [] with all-zero counts) — no collapse.
+    fireEvent.click(screen.getByRole("tab", { name: "Dismissed (0)" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Fresh (2)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Incubating (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Promoted (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (4)" })).toBeVisible();
+    });
+
+    // Mutate from Incubating -> Dismissed while on a filtered tab and verify refreshed counts.
+    fireEvent.click(screen.getByRole("tab", { name: "Incubating (1)" }));
+    expect(await screen.findByText("Incubating Alpha")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Dismiss idea: Incubating Alpha/ }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Incubating (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Dismissed (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Fresh (2)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Promoted (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (4)" })).toBeVisible();
+    });
+
+    // Switch tenant and verify tenant-a counts do not leak into tenant-b.
+    await act(async () => {
+      await router.navigate("/t/tenant-b/ideas");
+    });
+    expect(await screen.findByText("Fresh Beta 1")).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Fresh (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Incubating (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Promoted (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Dismissed (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (1)" })).toBeVisible();
+    });
+  });
+
+  it("preserves Goals summary and tab counts across filtered tab switches, mutations, and tenant switches under StrictMode when server omits summary", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const storeByTenant: Record<string, PersonalGoal[]> = {
+      "tenant-a": [
+        makeGoal("tenant-a", {
+          checkpoints: [
+            { id: "cp_a1", kind: "manual", title: "Step 1", verified: true },
+            { id: "cp_a2", kind: "manual", title: "Step 2", verified: false },
+          ],
+          contract_locked: true,
+          id: "goal_a1",
+          status: "active",
+          title: "Active Goal A1",
+        }),
+        makeGoal("tenant-a", {
+          checkpoints: [
+            { id: "cp_a3", kind: "manual", title: "Step 3", verified: false },
+          ],
+          contract_locked: false,
+          id: "goal_a2",
+          status: "active",
+          title: "Active Goal A2",
+        }),
+        makeGoal("tenant-a", {
+          checkpoints: [
+            { id: "cp_a4", kind: "manual", title: "Done 1", verified: true },
+            { id: "cp_a5", kind: "manual", title: "Done 2", verified: true },
+          ],
+          contract_locked: true,
+          id: "goal_a3",
+          status: "achieved",
+          title: "Achieved Goal A3",
+        }),
+      ],
+      "tenant-b": [
+        makeGoal("tenant-b", {
+          checkpoints: [
+            {
+              id: "cp_b1",
+              kind: "manual",
+              title: "Beta step",
+              verified: false,
+            },
+          ],
+          contract_locked: false,
+          id: "goal_b1",
+          status: "active",
+          title: "Active Goal B1",
+        }),
+      ],
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (request): PersonalGoalListResponse => {
+        const currentTenant = request.params.tenantId!;
+        const statusParam = request.query.get("status") ?? "all";
+        const allGoals = storeByTenant[currentTenant] ?? [];
+        const items =
+          statusParam === "all"
+            ? allGoals
+            : allGoals.filter((goal) => goal.status === statusParam);
+        return {
+          items,
+          summary: {
+            achieved: 0,
+            active: 0,
+            locked_contracts: 0,
+            total_checkpoints: 0,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (request): PersonalGoal => {
+        const currentTenant = request.params.tenantId!;
+        const body = request.body as { status?: PersonalGoal["status"] };
+        const list = storeByTenant[currentTenant] ?? [];
+        const idx = list.findIndex((goal) => goal.id === request.params.goalId);
+        const existing = list[idx]!;
+        const updated: PersonalGoal = {
+          ...existing,
+          status: body.status ?? existing.status,
+        };
+        list[idx] = updated;
+        return updated;
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [{ element: <GoalsPage />, path: "/t/:tenantId/goals" }],
+      { initialEntries: ["/t/tenant-a/goals"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Switch to All to establish full baseline.
+    fireEvent.click(await screen.findByRole("tab", { name: "All" }));
+    expect(
+      await screen.findByRole("tab", { name: "Active (2)" }),
+    ).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+    expect(screen.getByText("3 / 5")).toBeVisible();
+
+    // Switch to Achieved (API returns only 1 achieved goal with all-zero summary).
+    fireEvent.click(screen.getByRole("tab", { name: "Achieved (1)" }));
+    expect(
+      (await screen.findAllByRole("heading", { name: "Achieved Goal A3" }))
+        .length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByRole("tab", { name: "Active (2)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+    expect(screen.getByText("3 / 5")).toBeVisible();
+
+    // Switch to empty Paused tab — Active (2), Achieved (1), and 3 / 5 must stay intact.
+    fireEvent.click(screen.getByRole("tab", { name: "Paused" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active (2)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+      expect(screen.getByText("3 / 5")).toBeVisible();
+    });
+
+    // Switch to Active and pause one active goal — baseline updates cleanly.
+    fireEvent.click(screen.getByRole("tab", { name: "Active (2)" }));
+    expect(
+      (await screen.findAllByRole("heading", { name: "Active Goal A1" }))
+        .length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+    });
+
+    // Switch tenant and confirm tenant-a counts do not leak into tenant-b.
+    await act(async () => {
+      await router.navigate("/t/tenant-b/goals");
+    });
+    expect(
+      (await screen.findAllByRole("heading", { name: "Active Goal B1" }))
+        .length,
+    ).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved" })).toBeVisible();
+      expect(screen.getByText("0 / 1")).toBeVisible();
+    });
   });
 });

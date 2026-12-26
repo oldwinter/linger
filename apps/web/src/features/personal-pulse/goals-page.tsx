@@ -61,6 +61,7 @@ import {
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
   type PersonalGoalRecommendation,
+  type PersonalGoalStatus,
 } from "./queries";
 
 const MONOCHROME_TAB_INDICATOR_STYLE = {
@@ -206,6 +207,205 @@ function checkpointKindMessage(
   }
 }
 
+interface GoalStatusBucketStats {
+  readonly count: number;
+  readonly lockedContracts: number;
+  readonly totalCheckpoints: number;
+  readonly verifiedCheckpoints: number;
+}
+
+type GoalBucketsByStatus = Record<PersonalGoalStatus, GoalStatusBucketStats>;
+
+interface GoalSummaryValues {
+  readonly achieved: number;
+  readonly active: number;
+  readonly locked_contracts: number;
+  readonly total_checkpoints: number;
+  readonly verified_checkpoints: number;
+}
+
+interface GoalSummaryBaselineState {
+  readonly buckets: GoalBucketsByStatus;
+  readonly fallbackActive: boolean;
+  readonly tenantId: string;
+}
+
+const EMPTY_GOAL_BUCKET: GoalStatusBucketStats = {
+  count: 0,
+  lockedContracts: 0,
+  totalCheckpoints: 0,
+  verifiedCheckpoints: 0,
+};
+
+function createEmptyGoalBuckets(): GoalBucketsByStatus {
+  return {
+    achieved: EMPTY_GOAL_BUCKET,
+    active: EMPTY_GOAL_BUCKET,
+    archived: EMPTY_GOAL_BUCKET,
+    paused: EMPTY_GOAL_BUCKET,
+  };
+}
+
+function safeNonNegativeCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function normalizeGoalSummary(
+  raw: Partial<GoalSummaryValues> | null | undefined,
+): GoalSummaryValues {
+  return {
+    achieved: safeNonNegativeCount(raw?.achieved),
+    active: safeNonNegativeCount(raw?.active),
+    locked_contracts: safeNonNegativeCount(raw?.locked_contracts),
+    total_checkpoints: safeNonNegativeCount(raw?.total_checkpoints),
+    verified_checkpoints: safeNonNegativeCount(raw?.verified_checkpoints),
+  };
+}
+
+function hasPositiveGoalSummary(summary: GoalSummaryValues): boolean {
+  return (
+    summary.active > 0 ||
+    summary.achieved > 0 ||
+    summary.locked_contracts > 0 ||
+    summary.total_checkpoints > 0 ||
+    summary.verified_checkpoints > 0
+  );
+}
+
+function goalBucketEqual(
+  a: GoalStatusBucketStats,
+  b: GoalStatusBucketStats,
+): boolean {
+  return (
+    a.count === b.count &&
+    a.lockedContracts === b.lockedContracts &&
+    a.totalCheckpoints === b.totalCheckpoints &&
+    a.verifiedCheckpoints === b.verifiedCheckpoints
+  );
+}
+
+function goalBucketsEqual(
+  a: GoalBucketsByStatus,
+  b: GoalBucketsByStatus,
+): boolean {
+  return (
+    goalBucketEqual(a.active, b.active) &&
+    goalBucketEqual(a.achieved, b.achieved) &&
+    goalBucketEqual(a.paused, b.paused) &&
+    goalBucketEqual(a.archived, b.archived)
+  );
+}
+
+function goalStatusKey(
+  status: PersonalGoal["status"] | undefined,
+): PersonalGoalStatus {
+  switch (status) {
+    case "achieved":
+    case "paused":
+    case "archived":
+      return status;
+    case "active":
+    default:
+      return "active";
+  }
+}
+
+function buildGoalBuckets(items: readonly PersonalGoal[]): GoalBucketsByStatus {
+  const mutable: Record<
+    PersonalGoalStatus,
+    {
+      count: number;
+      lockedContracts: number;
+      totalCheckpoints: number;
+      verifiedCheckpoints: number;
+    }
+  > = {
+    achieved: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    active: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    archived: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    paused: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+  };
+  for (const goal of items) {
+    const bucket = mutable[goalStatusKey(goal.status)];
+    bucket.count += 1;
+    if (goal.contract_locked) bucket.lockedContracts += 1;
+    const checkpoints = safeList(goal.checkpoints);
+    bucket.totalCheckpoints += checkpoints.length;
+    bucket.verifiedCheckpoints += checkpoints.filter(
+      (cp) => cp.verified,
+    ).length;
+  }
+  return mutable;
+}
+
+function mergeFilteredGoalBuckets(
+  baseline: GoalBucketsByStatus,
+  statusFilter: GoalStatusFilter,
+  derived: GoalBucketsByStatus,
+): GoalBucketsByStatus {
+  if (statusFilter === "all") {
+    return derived;
+  }
+  const pickBucket = (status: PersonalGoalStatus): GoalStatusBucketStats => {
+    if (statusFilter === status) {
+      return derived[status];
+    }
+    return derived[status].count > baseline[status].count
+      ? derived[status]
+      : baseline[status];
+  };
+  return {
+    achieved: pickBucket("achieved"),
+    active: pickBucket("active"),
+    archived: pickBucket("archived"),
+    paused: pickBucket("paused"),
+  };
+}
+
+function summarizeGoalBuckets(buckets: GoalBucketsByStatus): GoalSummaryValues {
+  return {
+    achieved: buckets.achieved.count,
+    active: buckets.active.count,
+    locked_contracts:
+      buckets.active.lockedContracts +
+      buckets.achieved.lockedContracts +
+      buckets.paused.lockedContracts +
+      buckets.archived.lockedContracts,
+    total_checkpoints:
+      buckets.active.totalCheckpoints +
+      buckets.achieved.totalCheckpoints +
+      buckets.paused.totalCheckpoints +
+      buckets.archived.totalCheckpoints,
+    verified_checkpoints:
+      buckets.active.verifiedCheckpoints +
+      buckets.achieved.verifiedCheckpoints +
+      buckets.paused.verifiedCheckpoints +
+      buckets.archived.verifiedCheckpoints,
+  };
+}
+
 export function GoalsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   return <GoalsPageContent key={tenantId} tenantId={tenantId} />;
@@ -242,6 +442,9 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     onAction?: () => void;
   } | null>(null);
 
+  const [fallbackBaseline, setFallbackBaseline] =
+    useState<GoalSummaryBaselineState | null>(null);
+
   const goalsQuery = usePersonalGoals(tenantId, statusFilter);
   const createGoal = useCreatePersonalGoal(tenantId);
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
@@ -250,6 +453,13 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
   const spawnWorkItem = useSpawnGoalWorkItem(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
+  const activeResponse = goalsQuery.isPlaceholderData
+    ? undefined
+    : goalsQuery.data;
+  const activeGoals = useMemo(
+    () => safeList(activeResponse?.items),
+    [activeResponse?.items],
+  );
   const goals = useMemo(
     () => safeList(goalsQuery.data?.items),
     [goalsQuery.data?.items],
@@ -258,38 +468,137 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     () => safeList(goalsQuery.data?.recommendations),
     [goalsQuery.data?.recommendations],
   );
-  const rawSummary = goalsQuery.data?.summary;
-  const summary = useMemo(() => {
-    let active = 0;
-    let achieved = 0;
-    let lockedContracts = 0;
-    let totalCheckpoints = 0;
-    let verifiedCheckpoints = 0;
-    for (const goal of goals) {
-      if (goal.status === "achieved") achieved += 1;
-      else if (goal.status === "active") active += 1;
-      if (goal.contract_locked) lockedContracts += 1;
-      const checkpoints = safeList(goal.checkpoints);
-      totalCheckpoints += checkpoints.length;
-      verifiedCheckpoints += checkpoints.filter((cp) => cp.verified).length;
+  const serverSummary = useMemo(
+    () => normalizeGoalSummary(activeResponse?.summary),
+    [activeResponse?.summary],
+  );
+  const hasServerSummary =
+    Boolean(activeResponse) && hasPositiveGoalSummary(serverSummary);
+  const scopedFallback =
+    fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
+  const needsSummaryFallback =
+    Boolean(activeResponse) &&
+    !hasServerSummary &&
+    (activeGoals.length > 0 || activeResponse?.summary == null);
+  const shouldFetchAllBaseline =
+    statusFilter !== "all" &&
+    !hasServerSummary &&
+    (needsSummaryFallback || Boolean(scopedFallback?.fallbackActive));
+  const allGoalsFallbackQuery = usePersonalGoals(tenantId, "all", {
+    enabled: shouldFetchAllBaseline,
+  });
+  const allFallbackResponse = allGoalsFallbackQuery.isPlaceholderData
+    ? undefined
+    : allGoalsFallbackQuery.data;
+
+  useEffect(() => {
+    if (!allFallbackResponse) return;
+    const allServerSummary = normalizeGoalSummary(allFallbackResponse.summary);
+    const nextBuckets = buildGoalBuckets(safeList(allFallbackResponse.items));
+    const nextFallbackActive = !hasPositiveGoalSummary(allServerSummary);
+    setFallbackBaseline((prev) => {
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        prev.fallbackActive === nextFallbackActive &&
+        goalBucketsEqual(prev.buckets, nextBuckets)
+      ) {
+        return prev;
+      }
+      return {
+        buckets: nextBuckets,
+        fallbackActive: nextFallbackActive,
+        tenantId,
+      };
+    });
+  }, [allFallbackResponse, tenantId]);
+
+  const activeUpdatedAt = goalsQuery.isPlaceholderData
+    ? 0
+    : goalsQuery.dataUpdatedAt;
+  const allFallbackUpdatedAt = allGoalsFallbackQuery.isPlaceholderData
+    ? 0
+    : allGoalsFallbackQuery.dataUpdatedAt;
+
+  useEffect(() => {
+    if (!activeResponse) return;
+    if (hasServerSummary) {
+      setFallbackBaseline((prev) => {
+        if (!prev || prev.tenantId !== tenantId || !prev.fallbackActive) {
+          return prev;
+        }
+        return {
+          ...prev,
+          fallbackActive: false,
+        };
+      });
+      return;
     }
-    return {
-      achieved: Math.max(rawSummary?.achieved ?? 0, achieved),
-      active: Math.max(rawSummary?.active ?? 0, active),
-      locked_contracts: Math.max(
-        rawSummary?.locked_contracts ?? 0,
-        lockedContracts,
-      ),
-      total_checkpoints: Math.max(
-        rawSummary?.total_checkpoints ?? 0,
-        totalCheckpoints,
-      ),
-      verified_checkpoints: Math.max(
-        rawSummary?.verified_checkpoints ?? 0,
-        verifiedCheckpoints,
-      ),
-    };
-  }, [goals, rawSummary]);
+    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+      return;
+    }
+    const derived = buildGoalBuckets(activeGoals);
+    const activeFallback =
+      activeGoals.length > 0 || activeResponse.summary == null;
+    setFallbackBaseline((prev) => {
+      const base =
+        prev?.tenantId === tenantId ? prev.buckets : createEmptyGoalBuckets();
+      const wasFallbackActive =
+        prev?.tenantId === tenantId ? prev.fallbackActive : false;
+      const nextBuckets = mergeFilteredGoalBuckets(base, statusFilter, derived);
+      const nextFallbackActive = wasFallbackActive || activeFallback;
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        prev.fallbackActive === nextFallbackActive &&
+        goalBucketsEqual(prev.buckets, nextBuckets)
+      ) {
+        return prev;
+      }
+      return {
+        buckets: nextBuckets,
+        fallbackActive: nextFallbackActive,
+        tenantId,
+      };
+    });
+  }, [
+    activeGoals,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    hasServerSummary,
+    statusFilter,
+    tenantId,
+  ]);
+
+  const summary = useMemo(() => {
+    if (hasServerSummary) {
+      return serverSummary;
+    }
+    const base = scopedFallback?.buckets ?? createEmptyGoalBuckets();
+    if (!activeResponse) {
+      return scopedFallback
+        ? summarizeGoalBuckets(base)
+        : normalizeGoalSummary(goalsQuery.data?.summary);
+    }
+    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+      return summarizeGoalBuckets(base);
+    }
+    const derived = buildGoalBuckets(activeGoals);
+    return summarizeGoalBuckets(
+      mergeFilteredGoalBuckets(base, statusFilter, derived),
+    );
+  }, [
+    activeGoals,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    goalsQuery.data?.summary,
+    hasServerSummary,
+    scopedFallback,
+    serverSummary,
+    statusFilter,
+  ]);
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);

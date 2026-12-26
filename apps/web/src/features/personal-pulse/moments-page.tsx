@@ -300,16 +300,22 @@ function localizeFocusStatus(
   }
 }
 
+function safeMetricCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : 0;
+}
+
 function safeEditionMetrics(
   metrics: Partial<PersonalMomentsEdition["metrics"]> | null | undefined,
 ) {
   return {
-    active_goals: metrics?.active_goals ?? 0,
-    active_proactive_rules: metrics?.active_proactive_rules ?? 0,
-    completed_work_items: metrics?.completed_work_items ?? 0,
-    fresh_ideas: metrics?.fresh_ideas ?? 0,
-    locked_contracts: metrics?.locked_contracts ?? 0,
-    verified_checkpoints: metrics?.verified_checkpoints ?? 0,
+    active_goals: safeMetricCount(metrics?.active_goals),
+    active_proactive_rules: safeMetricCount(metrics?.active_proactive_rules),
+    completed_work_items: safeMetricCount(metrics?.completed_work_items),
+    fresh_ideas: safeMetricCount(metrics?.fresh_ideas),
+    locked_contracts: safeMetricCount(metrics?.locked_contracts),
+    verified_checkpoints: safeMetricCount(metrics?.verified_checkpoints),
   };
 }
 
@@ -619,10 +625,22 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   const localEditionSlot = edition
     ? resolveLocalEditionSlot(edition.generated_at, edition.edition_slot)
     : editionSlotForDate(new Date());
+  const hasNonZeroEditionMetrics =
+    editionMetrics.active_goals > 0 ||
+    editionMetrics.locked_contracts > 0 ||
+    editionMetrics.verified_checkpoints > 0 ||
+    editionMetrics.fresh_ideas > 0 ||
+    editionMetrics.completed_work_items > 0 ||
+    editionMetrics.active_proactive_rules > 0;
+  const hasEditionNarration =
+    typeof edition?.summary_narration === "string" &&
+    edition.summary_narration.trim().length > 0;
   const isEditionEmpty =
     Boolean(edition) &&
     momentsList.length === 0 &&
-    focusPriorities.length === 0;
+    focusPriorities.length === 0 &&
+    !hasNonZeroEditionMetrics &&
+    !hasEditionNarration;
   const showEmptyQuietEdition =
     isEditionEmpty && category === "all" && !includeHidden;
 

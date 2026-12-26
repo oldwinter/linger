@@ -240,8 +240,12 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
         "Your private desk is quiet — capture a spark or lock your first Goal.",
       ),
     ).toBeVisible();
-    expect(screen.getByText("Clear runway today")).toBeVisible();
     expect(screen.getByText("Quiet local edition")).toBeVisible();
+    expect(screen.queryByText("Clear runway today")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Listen to edition" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Active goals")).not.toBeInTheDocument();
     expect(container.querySelector("main")).toHaveClass("overflow-x-hidden");
   });
 
@@ -395,6 +399,11 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
+        name: zhCN.personalPulse.dreamingSidebarTitle,
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", {
         name: zhCN.personalPulse.feedbackTellSooner,
       }),
     );
