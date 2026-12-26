@@ -1,6 +1,7 @@
 package htmltext
 
 import (
+	"strings"
 	"testing"
 
 	"golang.org/x/net/html"
@@ -312,5 +313,294 @@ func TestInspectUsesStrictCSSWhitespaceAndASCIICaseFolding(t *testing.T) {
 				t.Fatalf("Inspect(%q) = %+v, want %+v", tc.style, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInspectBlocksSemicolonsInParenthesesURLsAndBlocks(t *testing.T) {
+	tests := []struct {
+		name  string
+		style string
+		want  ElementVisibility
+	}{
+		{
+			name:  "semicolon inside unquoted url data URI does not split declaration",
+			style: "display:none;background:url(data:image/gif;display:block;x)",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside uppercase URL function does not split declaration",
+			style: "display:none;background:URL(data:image/gif;display:block;x)",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside hex-escaped url function does not split declaration",
+			style: `display:none;background:\75 rl(data:image/gif;display:block;x)`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon and closing paren inside quoted url does not split declaration",
+			style: `display:none;background:url("data:image/gif;);display:block;x")`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "escaped closing paren inside unquoted url does not close url",
+			style: `display:none;background:url(data:image/gif;x\);display:block;x)`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "unclosed url fails safe without splitting later text",
+			style: "display:none;background:url(data:image/gif;display:block",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside parenthesized custom property does not split declaration",
+			style: "display:none;--x:(a;display:block;b)",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside bracket block does not split declaration",
+			style: "display:none;--x:[a;display:block;b]",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside brace block does not split declaration",
+			style: "display:none;--x:{a;display:block;b}",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside nested mixed blocks does not split declaration",
+			style: "display:none;--x:((a;[b;{c;display:block;}]))",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "mismatched closing delimiter inside nested block stays inside block",
+			style: "display:none;--x:([a);display:block",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "unclosed parenthesis fails safe without splitting",
+			style: "display:none;--x:(a;display:block",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "closing paren inside comment does not close outer paren block",
+			style: "display:none;--x:(a /* ) */ ;display:block;b)",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "escaped closing paren does not close outer paren block",
+			style: `display:none;--x:(a \) ;display:block;b)`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "malformed display without colon does not swallow next declaration",
+			style: "display;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "malformed display with too many tokens does not swallow next declaration",
+			style: "display:a b c d;display:none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "escaped semicolon does not split declaration",
+			style: `display:none;color:red\;display:block`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "function value does not match display block keyword",
+			style: "display:none;display:block(x)",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "semicolon inside parens does not clear visibility hidden",
+			style: "visibility:hidden;--x:(a;visibility:visible;b)",
+			want:  ElementVisibility{Visibility: VisibilityHidden},
+		},
+		{
+			name:  "valid override after closed url is honored",
+			style: "display:none;background:url(data:image/gif;display:block;x);display:block",
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "valid override after closed paren block is honored",
+			style: "display:none;--x:(a;display:block;b);display:block",
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "bad unquoted url terminates at first closing paren per CSS Syntax 3",
+			style: `display:none;background:url(a"b);display:block`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "deeply nested unclosed parens fail safe in linear time",
+			style: "display:none;--x:" + strings.Repeat("(", 10000) + ";display:block",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Inspect(elementWithStyle(tc.style)); got != tc.want {
+				t.Fatalf("Inspect(%q) = %+v, want %+v", tc.style, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectDecodesCSSEscapes(t *testing.T) {
+	tests := []struct {
+		name  string
+		style string
+		want  ElementVisibility
+	}{
+		{
+			name:  "hex escape in display value",
+			style: `display:\6e one`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "hex escape in display property name",
+			style: `dis\70 lay:none`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "six-digit uppercase hex escape without trailing space",
+			style: `display:\00006Eone`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "six-digit uppercase hex escape consumes single trailing space",
+			style: `display:\00006E one`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "six-digit hex escape leaves second space as token separator",
+			style: `display:\00006E  one`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "adjacent hex escapes decode full keyword",
+			style: `display:\6e\6f\6e\65`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "hex escape consumes CRLF as single trailing whitespace",
+			style: "display:\\6e\r\none",
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "hex escapes in property name value and important priority",
+			style: `\64 isplay:\6e one !\69 mportant; display:block`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "hex-escaped display block override is honored",
+			style: `display:none; display:\62 lock`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "hex escape in visibility hidden",
+			style: `visibility:\68 idden`,
+			want:  ElementVisibility{Visibility: VisibilityHidden},
+		},
+		{
+			name:  "hex escape in visibility collapse",
+			style: `visibility:\63 ollapse`,
+			want:  ElementVisibility{Visibility: VisibilityHidden},
+		},
+		{
+			name:  "hex escape in visibility visible override",
+			style: `vis\69 bility:\68 idden; visibility:\76 isible`,
+			want:  ElementVisibility{Visibility: VisibilityVisible},
+		},
+		{
+			name:  "hex escape in mso-hide all",
+			style: `mso-\68 ide:\61 ll`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "escaped hyphen in property name",
+			style: `mso\-hide:all`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "escaped non-hex characters and hex e in none",
+			style: `display:\n\o\n\65`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "comment before keyword does not break display none",
+			style: `display:/*x*/none`,
+			want:  ElementVisibility{SkipSubtree: true},
+		},
+		{
+			name:  "comment inside keyword splits tokens",
+			style: `display:no/*x*/ne`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "escaped colon is part of ident rather than declaration separator",
+			style: `display\:none`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "escaped exclamation mark does not make declaration important",
+			style: `display:none \!important; display:block`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "zero hex escape decodes to replacement character",
+			style: `display:\0 none`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "out-of-range hex escape decodes to replacement character",
+			style: `display:\110000 none`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "surrogate hex escape decodes to replacement character",
+			style: `display:\d800 none`,
+			want:  ElementVisibility{},
+		},
+		{
+			name:  "trailing backslash at EOF decodes to replacement character",
+			style: `display:none\`,
+			want:  ElementVisibility{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Inspect(elementWithStyle(tc.style)); got != tc.want {
+				t.Fatalf("Inspect(%q) = %+v, want %+v", tc.style, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectMalformedAndInvalidUTF8StylesNeverPanic(t *testing.T) {
+	inputs := []string{
+		"",
+		`\`,
+		`\\`,
+		`/*`,
+		`"`,
+		`'`,
+		`(`,
+		`[`,
+		`{`,
+		`url(`,
+		`url("`,
+		"url(\x00",
+		"display:none;content:\"\xff\xfe;display:block",
+		"display:none;background:url(\xff\xfe;display:block)",
+		"display:\\\xff\xfe;display:none",
+		"display:none;background:url(a\\\n;display:block",
+		"display:none;background:url(a b;display:block",
+	}
+	for _, style := range inputs {
+		_ = Inspect(elementWithStyle(style))
 	}
 }
