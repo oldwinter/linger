@@ -27,6 +27,13 @@ import type { VoiceRisk } from "../chat/voice-mode/voice-ui-bridge";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  ApprovalExpandGuardBar,
+  ApprovalShortcutKbd,
+  useOptionalApprovalUxCard,
+} from "./approval-ux-lingerx/approval-ux-card-context";
+import { approvalUxMessages } from "./approval-ux-lingerx/approval-ux.messages";
+import type { ApprovalShortcutAction } from "./approval-ux-lingerx/approval-ux-store";
 import { cardsMessages } from "./cards.messages";
 import { draftOutboundMessages } from "./draft-outbound-card.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
@@ -262,10 +269,19 @@ export function DraftOutboundEditor({
   targetId?: string;
 }) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
   const subjectId = useId();
   const bodyId = useId();
   const sectionRef = useRef<HTMLElement>(null);
   const fallbackTargetId = useId();
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportDraftEditing(true);
+    return () => {
+      approvalUx.reportDraftEditing(false);
+    };
+  }, [approvalUx]);
   const [capturedBaseline, setCapturedBaseline] = useState<{
     body: string;
     subject: string;
@@ -487,11 +503,19 @@ export function DraftOutboundActions({
   sendDisabled: boolean;
 }) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
   const actionsRef = useRef<HTMLDivElement>(null);
   const linkRef = useRef<OutboundCardLink | null>(null);
   const mountedRef = useRef(false);
   const prevDisabledRef = useRef(disabled);
   const latestPropsRef = useRef({ editing, hasEdits });
+  const approveBlocked = Boolean(approvalUx?.approveBlocked);
+  const effectiveSendDisabled = disabled || sendDisabled || approveBlocked;
+  const approveGuardTitle = approvalUx?.cooldownActive
+    ? t(approvalUxMessages.cooldownGuardedHint)
+    : approvalUx?.requiresExpandBeforeApprove
+      ? t(approvalUxMessages.expandToReviewHint)
+      : undefined;
 
   const activeComposer = useSyncExternalStore(
     subscribeActiveEditComposerContext,
@@ -582,6 +606,7 @@ export function DraftOutboundActions({
   }, []);
 
   const handleSendClick = () => {
+    if (effectiveSendDisabled) return;
     const link = getOrCreateOutboundCardLink(actionsRef.current);
     if (link) {
       link.intentionalAction = "send";
@@ -612,52 +637,120 @@ export function DraftOutboundActions({
     onDiscard();
   };
 
+  const sendLabel = t(
+    hasEdits
+      ? draftOutboundMessages.sendEditedDraft
+      : draftOutboundMessages.sendDraft,
+  );
+  const toggleEditLabel = t(
+    editing
+      ? draftOutboundMessages.previewDraft
+      : draftOutboundMessages.editBody,
+  );
+  const discardLabel = t(draftOutboundMessages.discardDraft);
+  const latestDraftHandlersRef = useRef({
+    handleDiscardClick,
+    handleSendClick,
+    handleToggleEditClick,
+  });
+  useLayoutEffect(() => {
+    latestDraftHandlersRef.current = {
+      handleDiscardClick,
+      handleSendClick,
+      handleToggleEditClick,
+    };
+  });
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    if (editing) {
+      approvalUx.registerActions([]);
+      return;
+    }
+    const actions: ApprovalShortcutAction[] = [
+      {
+        disabled: effectiveSendDisabled,
+        id: "send",
+        invoke: () => latestDraftHandlersRef.current.handleSendClick(),
+        kind: "approve",
+      },
+      {
+        disabled,
+        id: "edit",
+        invoke: () => latestDraftHandlersRef.current.handleToggleEditClick(),
+        kind: "secondary",
+      },
+      {
+        disabled,
+        id: "discard",
+        invoke: () => latestDraftHandlersRef.current.handleDiscardClick(),
+        kind: "deny",
+      },
+    ];
+    approvalUx.registerActions(actions);
+    return () => {
+      approvalUx.registerActions([]);
+    };
+  }, [approvalUx, disabled, editing, effectiveSendDisabled]);
+
   return (
-    <div
-      aria-label={t(cardsMessages.approvalActions)}
-      className="flex flex-wrap items-center gap-2"
-      data-testid="draft-outbound-actions"
-      ref={actionsRef}
-      role="group"
-    >
-      <Button
-        data-voice-risk={approveRisk}
-        disabled={disabled || sendDisabled}
-        onClick={handleSendClick}
-        size="large"
-        tone="primary"
+    <div className="w-full">
+      {!editing ? <ApprovalExpandGuardBar /> : null}
+      <div
+        aria-label={t(cardsMessages.approvalActions)}
+        className="flex flex-wrap items-center gap-2"
+        data-testid="draft-outbound-actions"
+        ref={actionsRef}
+        role="group"
       >
-        {t(
-          hasEdits
-            ? draftOutboundMessages.sendEditedDraft
-            : draftOutboundMessages.sendDraft,
-        )}
-      </Button>
-      <Button
-        aria-pressed={editing}
-        disabled={disabled}
-        onClick={handleToggleEditClick}
-        size="large"
-        tone="secondary"
-      >
-        {editing ? (
-          t(draftOutboundMessages.previewDraft)
-        ) : (
-          <>
-            <Icon className="shrink-0" icon={PencilEdit01Icon} size={14} />
-            {t(draftOutboundMessages.editBody)}
-          </>
-        )}
-      </Button>
-      <Button
-        data-voice-risk={denyRisk}
-        disabled={disabled}
-        onClick={handleDiscardClick}
-        size="large"
-        tone="ghost"
-      >
-        {t(draftOutboundMessages.discardDraft)}
-      </Button>
+        <Button
+          data-approval-cooldown={
+            approvalUx?.cooldownActive ? "active" : undefined
+          }
+          data-approval-expand-guard={
+            approvalUx?.requiresExpandBeforeApprove ? "active" : undefined
+          }
+          data-voice-risk={approveRisk}
+          disabled={effectiveSendDisabled}
+          onClick={handleSendClick}
+          size="large"
+          title={approveGuardTitle}
+          tone="primary"
+        >
+          {sendLabel}
+          <ApprovalShortcutKbd
+            keys={["1", t(approvalUxMessages.keyboardShortcutEnter)]}
+            tone="primary"
+          />
+        </Button>
+        <Button
+          aria-pressed={editing}
+          disabled={disabled}
+          onClick={handleToggleEditClick}
+          size="large"
+          tone="secondary"
+        >
+          {editing ? (
+            toggleEditLabel
+          ) : (
+            <>
+              <Icon className="shrink-0" icon={PencilEdit01Icon} size={14} />
+              {toggleEditLabel}
+              <ApprovalShortcutKbd keys={["2"]} tone="secondary" />
+            </>
+          )}
+        </Button>
+        <Button
+          data-voice-risk={denyRisk}
+          disabled={disabled}
+          onClick={handleDiscardClick}
+          size="large"
+          tone="ghost"
+        >
+          {discardLabel}
+          <ApprovalShortcutKbd keys={["3"]} tone="secondary" />
+        </Button>
+      </div>
     </div>
   );
 }

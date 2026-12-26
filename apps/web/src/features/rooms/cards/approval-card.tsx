@@ -7,7 +7,7 @@ import {
   Tick02Icon,
   ArrowRight01Icon,
 } from "@hugeicons/core-free-icons";
-import type { ComponentProps, ReactNode } from "react";
+import { useEffect, type ComponentProps, type ReactNode } from "react";
 
 import { cn } from "@/lib/cn";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -17,6 +17,7 @@ import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
+import { useOptionalApprovalUxCard } from "./approval-ux-lingerx/approval-ux-card-context";
 import { CardRowDetails, DecisionActions } from "./approval-card-parts";
 import { CardDone, CardError, type ReceiptTone } from "./card-shell";
 import { cardsMessages } from "./cards.messages";
@@ -38,6 +39,14 @@ export function ApprovalDetails({
   preview?: ReactNode;
   children: ReactNode;
 }) {
+  const approvalUx = useOptionalApprovalUxCard();
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportExpanded({
+      open,
+      triggerExpand: () => onOpenChange(true),
+    });
+  }, [approvalUx, onOpenChange, open]);
   return (
     <>
       <button
