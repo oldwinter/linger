@@ -322,11 +322,12 @@ function scanOpeningTag(
 }
 
 /**
- * Quote-aware O(n) skip for the remainder of a non-matching nested tag or
- * malformed closing tag inside a forbidden element (`script`/`style`/`metadata`).
- * Stops at unquoted `>` (consuming it) or unquoted `<` (leaving it for the
- * caller so benign JS comparisons like `a<b && c<d` keep scanning cleanly),
- * and fails closed to `limit` on unterminated quotes.
+ * Quote-aware O(n) skip for the remainder of a nested non-matching tag,
+ * non-boundary tag name, malformed closing tag, or bogus declaration inside a
+ * forbidden element (`script`/`style`/`metadata`). Advances strictly past
+ * quoted strings to the terminating unquoted `>` (matching HTML5 SVG
+ * foreign-content tag tokenization), failing closed to `limit` on EOF or
+ * unterminated quotes.
  */
 function skipForbiddenInnerTagRest(
   xml: string,
@@ -346,9 +347,6 @@ function skipForbiddenInnerTagRest(
     if (code === 0x3e) {
       return pos + 1;
     }
-    if (code === 0x3c) {
-      return pos;
-    }
     pos += 1;
   }
   return limit;
@@ -358,8 +356,8 @@ function skipForbiddenInnerTagRest(
  * Skips the body of an already-opened forbidden element (`script`, `style`, or
  * `metadata`, including prefixed variants) in a single XML-aware O(n) pass.
  * Ignores closing tags inside comments, PIs, CDATA sections, nested tag
- * attributes, malformed closing tags, and nested same-name elements;
- * unterminated constructs fail closed to `limit`.
+ * attributes, malformed closing tags, bogus comments, and nested same-name
+ * elements; unterminated constructs fail closed to `limit`.
  */
 function skipForbiddenElement(
   xml: string,
@@ -395,6 +393,11 @@ function skipForbiddenElement(
       continue;
     }
 
+    if (lt + 1 < limit && xml.charCodeAt(lt + 1) === 0x21) {
+      i = skipForbiddenInnerTagRest(xml, lt + 2, limit);
+      continue;
+    }
+
     if (lt + 1 < limit && xml.charCodeAt(lt + 1) === 0x2f) {
       const nameStart = lt + 2;
       const nameEnd = scanXmlTagNameEnd(xml, nameStart, limit);
@@ -418,7 +421,7 @@ function skipForbiddenElement(
         i = skipForbiddenInnerTagRest(xml, p, limit);
         continue;
       }
-      i = lt + 2;
+      i = skipForbiddenInnerTagRest(xml, lt + 2, limit);
       continue;
     }
 
@@ -426,7 +429,7 @@ function skipForbiddenElement(
     const nameEnd = scanXmlTagNameEnd(xml, nameStart, limit);
     if (nameEnd > nameStart) {
       if (nameEnd < limit && !isTagNameBoundary(xml.charCodeAt(nameEnd))) {
-        i = nameEnd;
+        i = skipForbiddenInnerTagRest(xml, nameEnd, limit);
         continue;
       }
       if (xml.slice(nameStart, nameEnd).toLowerCase() === openLowerTagName) {
@@ -458,7 +461,7 @@ function findTextBlockClose(
   bodyStart: number,
   lowerTagName: string,
   textKind: TextBlockTag,
-  seenCloseNames?: Set<string>,
+  seenClosePositions?: Map<string, number>,
 ): TextBlockClose | null {
   const len = xml.length;
   let i = bodyStart;
@@ -510,8 +513,8 @@ function findTextBlockClose(
       if (closeLower === lowerTagName) {
         return { closeStart: lt, closeEnd: p + 1 };
       }
-      if (seenCloseNames && extractXmlLocalName(closeLower) === textKind) {
-        seenCloseNames.add(closeLower);
+      if (seenClosePositions && extractXmlLocalName(closeLower) === textKind) {
+        seenClosePositions.set(closeLower, lt);
       }
       i = p + 1;
       continue;
@@ -756,7 +759,7 @@ export function extractSvgTextBlocks(xml: string): string[] {
     desc: [],
     text: [],
   };
-  const remainingCloseNames: Record<TextBlockTag, Set<string> | null> = {
+  const lastClosePosByKind: Record<TextBlockTag, Map<string, number> | null> = {
     title: null,
     desc: null,
     text: null,
@@ -843,24 +846,31 @@ export function extractSvgTextBlocks(xml: string): string[] {
     if (textKind !== null) {
       const tag = scanOpeningTag(xml, nameEnd, len);
       if (!tag) break;
-      const knownCloses = remainingCloseNames[textKind];
+      const knownLastClose = lastClosePosByKind[textKind];
       if (
         tag.selfClosing ||
-        (knownCloses !== null && !knownCloses.has(lowerTagName))
+        (knownLastClose !== null &&
+          (knownLastClose.get(lowerTagName) ?? -1) <= tag.tagEnd)
       ) {
         i = tag.tagEnd + 1;
         continue;
       }
-      const seenCloseNames = new Set<string>();
+      const seenClosePositions =
+        knownLastClose === null ? new Map<string, number>() : undefined;
       const close = findTextBlockClose(
         xml,
         tag.tagEnd + 1,
         lowerTagName,
         textKind,
-        seenCloseNames,
+        seenClosePositions,
       );
       if (!close) {
-        remainingCloseNames[textKind] = seenCloseNames;
+        if (knownLastClose === null) {
+          seenClosePositions!.set(lowerTagName, -1);
+          lastClosePosByKind[textKind] = seenClosePositions!;
+        } else {
+          knownLastClose.set(lowerTagName, -1);
+        }
         i = tag.tagEnd + 1;
         continue;
       }

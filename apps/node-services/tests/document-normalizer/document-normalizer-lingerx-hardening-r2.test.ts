@@ -30,13 +30,68 @@ describe("SVG scanner Round 5 hardening (forbidden inner tags, attribute state m
       ["SAFE"],
     ],
     [
+      "nested <foo a=</script> absorbs </script> inside <script>",
+      "<svg><script><foo a=</script><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
+      "nested <foo a=</style> absorbs </style> inside <style>",
+      "<svg><style><foo a=</style><title>LEAK</title></style></svg>",
+      [],
+    ],
+    [
+      "nested <foo a=</metadata> absorbs </metadata> inside <metadata>",
+      "<svg><metadata><foo a=</metadata><desc>LEAK</desc></metadata></svg>",
+      [],
+    ],
+    [
+      'nested <foo a="x"</script> absorbs </script> inside <script>',
+      '<svg><script><foo a="x"</script><text>LEAK</text></script></svg>',
+      [],
+    ],
+    [
+      "malformed closing </foo </script> absorbs </script> inside <script>",
+      "<svg><script></foo </script><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
+      "non-boundary <foo@</script> absorbs </script> inside <script>",
+      "<svg><script><foo@</script><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
+      'non-boundary <foo"</script> fails closed inside <script>',
+      '<svg><script><foo"</script><text>LEAK</text></script></svg>',
+      [],
+    ],
+    [
+      'nested <foo a="<!--<foo/>]]>"</script> absorbs </script> inside <script>',
+      '<svg><script><foo a="<!--<foo/>]]>"</script><text>LEAK</text></script></svg>',
+      [],
+    ],
+    [
+      "bogus end tag </ </script> absorbs </script> inside <script>",
+      "<svg><script></ </script><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
+      "bogus markup decl <!x</script> absorbs </script> inside <script>",
+      "<svg><script><!x</script><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
       "benign JS comparisons and string literals inside <script>",
       '<svg><script>if (a<b && c>d) { const s = "ok"; }</script><text>OK</text></svg>',
       ["OK"],
     ],
     [
-      "benign JS chained < comparisons inside <script>",
-      '<svg><script>if (a<b && c<d) { const s = "ok"; }</script><text>OK</text></svg>',
+      "benign spaced JS < comparisons inside <script>",
+      '<svg><script>if (a < b && c < d) { const s = "ok"; }</script><text>OK</text></svg>',
+      ["OK"],
+    ],
+    [
+      "benign unspaced JS < comparisons wrapped in CDATA inside <script>",
+      '<svg><script><![CDATA[if (a<b && c<d) { const s = "ok"; }]]></script><text>OK</text></svg>',
       ["OK"],
     ],
   ])(
@@ -138,17 +193,28 @@ describe("SVG scanner Round 5 hardening (forbidden inner tags, attribute state m
         '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:a="http://www.w3.org/2000/svg"><a:text>UNCLOSED<svg:text>OK</svg:text></svg:svg>',
       ),
     ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:a="http://www.w3.org/2000/svg"><svg:text>UNCLOSED<a:text>OK</a:text></svg:svg>',
+      ),
+    ).toEqual(["OK"]);
   });
 
-  it("stays linear O(n) on 100 KB nested forbidden inner tags and distinct unclosed prefixed text tags", () => {
+  it("stays linear O(n) on 100 KB nested forbidden inner tags, distinct unclosed prefixed tags, and interleaved stale closes", () => {
     const repeatedInnerTag = `<svg><script>${'<foo a="</script>">'.repeat(5_500)}<text>LEAK</text></script></svg>`;
     const repeatedMalformedClose = `<svg><script>${'</script foo="</script>">'.repeat(4_200)}<text>LEAK</text></script></svg>`;
     const distinctUnclosedPrefixed = `<svg>${Array.from({ length: 8_000 }, (_, k) => `<p${k}:text>`).join("")}</svg>`;
+    const interleavedText = `<svg>${Array.from({ length: 4_000 }, (_, k) => `<p${k}:text></p${k + 1}:text>`).join("")}</svg>`;
+    const interleavedTitle = `<svg>${Array.from({ length: 4_000 }, (_, k) => `<p${k}:title></p${k + 1}:title>`).join("")}</svg>`;
+    const interleavedDesc = `<svg>${Array.from({ length: 4_000 }, (_, k) => `<p${k}:desc></p${k + 1}:desc>`).join("")}</svg>`;
 
     const t0 = performance.now();
     expect(extractSvgTextBlocks(repeatedInnerTag)).toEqual([]);
     expect(extractSvgTextBlocks(repeatedMalformedClose)).toEqual([]);
     expect(extractSvgTextBlocks(distinctUnclosedPrefixed)).toEqual([]);
+    expect(extractSvgTextBlocks(interleavedText)).toEqual([]);
+    expect(extractSvgTextBlocks(interleavedTitle)).toEqual([]);
+    expect(extractSvgTextBlocks(interleavedDesc)).toEqual([]);
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(500);
   });
