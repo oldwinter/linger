@@ -70,7 +70,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
 
     const dialog = await screen.findByRole("dialog", {
@@ -123,7 +123,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -160,7 +160,7 @@ describe("Work Item peek", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     expect(
-      within(inProgress).getByRole("link", { name: /Fix login failure/ }),
+      within(inProgress).getByRole("link", { name: "Fix login failure" }),
     ).toHaveFocus();
   });
 
@@ -170,7 +170,7 @@ describe("Work Item peek", () => {
     seedWorkItems(runtime, [workItem(human, { title: "Fix login failure" })]);
 
     renderPage(runtime);
-    const card = await screen.findByRole("link", { name: /Fix login failure/ });
+    const card = await screen.findByRole("link", { name: "Fix login failure" });
     card.focus();
     fireEvent.click(card);
     const dialog = await screen.findByRole("dialog", {
@@ -267,7 +267,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?room=room-all");
     fireEvent.click(
-      await screen.findByRole("link", { name: /Human-owned work/ }),
+      await screen.findByRole("link", { name: "Human-owned work" }),
     );
 
     const dialog = await screen.findByRole("dialog", {
@@ -356,7 +356,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -404,7 +404,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -474,7 +474,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -550,7 +550,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -617,7 +617,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -679,7 +679,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -727,7 +727,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -760,7 +760,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -793,7 +793,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -834,7 +834,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -890,7 +890,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -931,7 +931,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -979,7 +979,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1027,7 +1027,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1078,7 +1078,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1113,7 +1113,7 @@ describe("Work Item peek", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     expect(
-      screen.queryByRole("link", { name: /Fix login failure/ }),
+      screen.queryByRole("link", { name: "Fix login failure" }),
     ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /^More/ }));
@@ -1122,7 +1122,7 @@ describe("Work Item peek", () => {
     );
 
     expect(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     ).toBeVisible();
   });
 
@@ -1144,7 +1144,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?archived=true");
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1180,7 +1180,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?archived=true");
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1208,7 +1208,7 @@ describe("Work Item peek", () => {
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     expect(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     ).toBeVisible();
   });
 
@@ -1238,7 +1238,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1267,7 +1267,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1315,7 +1315,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1373,7 +1373,7 @@ describe("Work Item peek", () => {
       ).toBeGreaterThan(1),
     );
     expect(
-      await screen.findByRole("link", { name: /Fix login redirect/ }),
+      await screen.findByRole("link", { name: "Fix login redirect" }),
     ).toBeVisible();
   });
 
@@ -1399,7 +1399,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1435,7 +1435,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1475,7 +1475,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1559,7 +1559,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1593,7 +1593,7 @@ describe("Work Item peek", () => {
       "Fix login failure",
     );
     expect(
-      screen.getByRole("link", { name: /Fix login failure/ }),
+      screen.getByRole("link", { name: "Fix login failure" }),
     ).toBeVisible();
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     const confirmation = await screen.findByRole("dialog", {
@@ -1702,7 +1702,7 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -1753,7 +1753,7 @@ describe("Work Item peek", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const reopened = await screen.findByRole("dialog", {
       name: "Fix login failure",
@@ -2227,7 +2227,7 @@ async function openAssigneePicker(peek: HTMLElement) {
 }
 
 async function openPeek(title: string) {
-  fireEvent.click(await screen.findByRole("link", { name: new RegExp(title) }));
+  fireEvent.click(await screen.findByRole("link", { name: title }));
   return screen.findByRole("dialog", { name: title });
 }
 

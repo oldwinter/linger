@@ -1076,3 +1076,131 @@ func TestNewRejectsForeignBaseURLs(t *testing.T) {
 		t.Fatalf("New refused a valid prefixed origin: %v", err)
 	}
 }
+
+func TestComposioHTTPErrorsPreserveRateLimitMetadata(t *testing.T) {
+	resetUnix := time.Now().Add(42 * time.Second).Unix()
+	cases := []struct {
+		name            string
+		status          int
+		headers         map[string]string
+		wantRateLimited bool
+		wantRetryMin    time.Duration
+		wantRetryExact  time.Duration
+	}{
+		{
+			name:            "github primary rate limit 403 with remaining 0 and reset",
+			status:          http.StatusForbidden,
+			headers:         map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprintf("%d", resetUnix)},
+			wantRateLimited: true,
+			wantRetryMin:    30 * time.Second,
+		},
+		{
+			name:            "github secondary rate limit 403 with retry-after",
+			status:          http.StatusForbidden,
+			headers:         map[string]string{"Retry-After": "45"},
+			wantRateLimited: true,
+			wantRetryExact:  45 * time.Second,
+		},
+		{
+			name:            "github primary rate limit 403 remaining 0 without reset",
+			status:          http.StatusForbidden,
+			headers:         map[string]string{"X-RateLimit-Remaining": "0"},
+			wantRateLimited: true,
+		},
+		{
+			name:            "plain permission 403 with positive remaining is not rate limited",
+			status:          http.StatusForbidden,
+			headers:         map[string]string{"X-RateLimit-Remaining": "4999", "X-RateLimit-Reset": fmt.Sprintf("%d", resetUnix)},
+			wantRateLimited: false,
+		},
+		{
+			name:            "upstream 503 preserves retry-after without marking rate limited",
+			status:          http.StatusServiceUnavailable,
+			headers:         map[string]string{"Retry-After": "25"},
+			wantRateLimited: false,
+			wantRetryExact:  25 * time.Second,
+		},
+	}
+
+	type httpStatusCarrier interface{ HTTPStatusCode() int }
+	type retryAfterCarrier interface{ RetryAfterDuration() time.Duration }
+	type rateLimitCarrier interface{ IsRateLimited() bool }
+
+	for _, tc := range cases {
+		t.Run("requestJSONOnce/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			client, err := newTestClient(Config{BaseURL: srv.URL, APIKey: "key", HTTPClient: srv.Client(), RetryLimit: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.ExecuteTool(context.Background(), "ca_1", "binding-user", "GITHUB_GET_AN_ISSUE", "20260817_01", map[string]any{})
+			if err == nil {
+				t.Fatal("expected HTTP error")
+			}
+			status, ok := ErrorStatus(err)
+			if !ok || status != tc.status {
+				t.Fatalf("ErrorStatus = (%d, %v), want (%d, true)", status, ok, tc.status)
+			}
+			retryAfter, rateLimited := ErrorRateLimit(err)
+			if rateLimited != tc.wantRateLimited {
+				t.Fatalf("ErrorRateLimit rateLimited=%v want %v (retryAfter=%v)", rateLimited, tc.wantRateLimited, retryAfter)
+			}
+			if tc.wantRetryExact > 0 && retryAfter != tc.wantRetryExact {
+				t.Fatalf("retryAfter=%v want %v", retryAfter, tc.wantRetryExact)
+			}
+			if tc.wantRetryMin > 0 && retryAfter < tc.wantRetryMin {
+				t.Fatalf("retryAfter=%v want >= %v", retryAfter, tc.wantRetryMin)
+			}
+			var sc httpStatusCarrier
+			var rc retryAfterCarrier
+			var lc rateLimitCarrier
+			if !errors.As(err, &sc) || sc.HTTPStatusCode() != tc.status {
+				t.Fatalf("expected HTTPStatusCode()=%d on %T", tc.status, err)
+			}
+			if !errors.As(err, &rc) || rc.RetryAfterDuration() != retryAfter {
+				t.Fatalf("expected RetryAfterDuration()=%v on %T", retryAfter, err)
+			}
+			if !errors.As(err, &lc) || lc.IsRateLimited() != tc.wantRateLimited {
+				t.Fatalf("expected IsRateLimited()=%v on %T", tc.wantRateLimited, err)
+			}
+		})
+
+		t.Run("proxy/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(proxyResponse{
+					Status:  tc.status,
+					Headers: tc.headers,
+					Data:    json.RawMessage(`{"message":"upstream"}`),
+				})
+			}))
+			defer srv.Close()
+
+			client, err := newTestClient(Config{BaseURL: srv.URL, APIKey: "key", HTTPClient: srv.Client(), RetryLimit: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, _ := WithProviderAttemptBudget(context.Background(), 1)
+			_, err = client.IdentifyGitHub(ctx, "ca_1")
+			if err == nil {
+				t.Fatal("expected proxy HTTP error")
+			}
+			retryAfter, rateLimited := ErrorRateLimit(err)
+			if rateLimited != tc.wantRateLimited {
+				t.Fatalf("proxy ErrorRateLimit rateLimited=%v want %v (retryAfter=%v)", rateLimited, tc.wantRateLimited, retryAfter)
+			}
+			if tc.wantRetryExact > 0 && retryAfter != tc.wantRetryExact {
+				t.Fatalf("proxy retryAfter=%v want %v", retryAfter, tc.wantRetryExact)
+			}
+			if tc.wantRetryMin > 0 && retryAfter < tc.wantRetryMin {
+				t.Fatalf("proxy retryAfter=%v want >= %v", retryAfter, tc.wantRetryMin)
+			}
+		})
+	}
+}

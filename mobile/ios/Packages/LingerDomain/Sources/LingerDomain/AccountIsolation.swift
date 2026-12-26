@@ -10,6 +10,7 @@ public struct WorkIdentityScopeKey: Equatable, Hashable, Sendable {
     public let accountId: String?
     public let tenantId: String?
     public let actorId: String?
+    public let workspaceScope: String?
     public let demoMode: Bool
     public let nativeCoreActive: Bool
 
@@ -19,12 +20,14 @@ public struct WorkIdentityScopeKey: Equatable, Hashable, Sendable {
         tenantId: String?,
         actorId: String?,
         demoMode: Bool,
-        nativeCoreActive: Bool
+        nativeCoreActive: Bool,
+        workspaceScope: String? = nil
     ) {
         self.hostId = hostId
         self.accountId = accountId
         self.tenantId = tenantId
         self.actorId = actorId
+        self.workspaceScope = workspaceScope
         self.demoMode = demoMode
         self.nativeCoreActive = nativeCoreActive
     }
@@ -33,7 +36,9 @@ public struct WorkIdentityScopeKey: Equatable, Hashable, Sendable {
     /// on the same computer & account, while changing whenever host, account, tenant, or demo mode changes.
     public var boundaryKey: String {
         let modeTag = demoMode ? "demo" : "live"
-        return "\(modeTag)|\(hostId ?? "")|\(accountId ?? "")|\(tenantId ?? "")"
+        let legacy = "\(modeTag)|\(hostId ?? "")|\(accountId ?? "")|\(tenantId ?? "")"
+        guard let workspaceScope else { return legacy }
+        return localKey("workspace", workspaceScope, legacy)
     }
 }
 
@@ -53,7 +58,8 @@ public extension CoreScopeDTO {
             tenantId: tid,
             actorId: actor.isEmpty ? nil : actor,
             demoMode: demoMode,
-            nativeCoreActive: nativeCoreActive
+            nativeCoreActive: nativeCoreActive,
+            workspaceScope: demoMode ? nil : workspaceScope
         )
     }
 }
@@ -388,7 +394,8 @@ public final class ScopedDraftsStore {
         let sentRev = editor.revision
         editor.saveTask?.cancel()
         editor.saveTask = nil
-        editor.pendingText = nil
+        // A switch or eviction can retire the editor before the receipt.
+        // Keep its debounced text available to flush until delivery succeeds.
         editor.text = ""
 
         return { [weak self, weak editor] succeeded in

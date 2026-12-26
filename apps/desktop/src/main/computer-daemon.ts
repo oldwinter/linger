@@ -359,6 +359,11 @@ const HEALTHY_AFTER_MS = 60_000;
 // After this many consecutive attempts without a status line, setup stops
 // waiting for the daemon and shows the reason.
 export const FAILED_AFTER_EXITS = 3;
+// After stdin closes the daemon drains tasks and stops parked residents (each
+// Pi stopTree can take up to ~7.1 s on Windows), so give graceful shutdown 8 s
+// before escalating to a process-tree force kill, and bound ModuleHost above it.
+export const DAEMON_STOP_GRACE_MS = 8_000;
+export const DAEMON_STOP_TIMEOUT_MS = 12_000;
 // Hard fallback bound after SIGKILL / taskkill so a stuck process or inherited
 // stdio descriptor can never deadlock #terminate() or #restart().
 export const KILL_FALLBACK_MS = 2_000;
@@ -840,6 +845,7 @@ export const daemonConfig = (
 export class ComputerDaemonModule implements Module {
   readonly name = "ComputerDaemon";
   readonly dependsOn = ["Config", "WorkspaceGrants"];
+  readonly stopTimeoutMs = DAEMON_STOP_TIMEOUT_MS;
   readonly #options: ComputerDaemonOptions;
   #spawnOverride: SpawnDaemon | undefined;
   #teamhubCliOverride: string | undefined;
@@ -1679,7 +1685,7 @@ export class ComputerDaemonModule implements Module {
     this.#setState("stopped");
   }
 
-  async stop(reason?: StopReason): Promise<void> {
+  async stop(reason: StopReason = "quit"): Promise<void> {
     if (
       reason === "update" &&
       !this.#pendingShutdownReason &&
@@ -1706,7 +1712,10 @@ export class ComputerDaemonModule implements Module {
       (reason === "update" ? DAEMON_HOST_RESTART_SHUTDOWN_REASON : undefined);
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
-    await this.#terminate(shutdownReason);
+    await this.#terminate({
+      ...(shutdownReason ? { shutdownReason } : {}),
+      stopManagedServices: reason === "quit",
+    });
     this.#setState("stopped");
   }
 
@@ -1852,7 +1861,7 @@ export class ComputerDaemonModule implements Module {
     }
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
-    await this.#terminate(reason);
+    await this.#terminate({ shutdownReason: reason });
     this.#setState("stopped");
   }
 
@@ -2147,7 +2156,9 @@ export class ComputerDaemonModule implements Module {
         daemon_computer_id: reportedComputerId,
         expected_computer_id: computerId,
       });
-      await this.#terminateHandle(attached, "computer_changed");
+      await this.#terminateHandle(attached, {
+        shutdownReason: "computer_changed",
+      });
       if (this.#stopping || generation !== this.#launchGeneration) {
         return { outcome: "aborted" };
       }
@@ -2826,10 +2837,15 @@ export class ComputerDaemonModule implements Module {
 
   async #terminateHandle(
     child: DaemonChild,
-    shutdownReason?: string,
+    options?: {
+      readonly shutdownReason?: string;
+      readonly stopManagedServices?: boolean;
+    },
   ): Promise<void> {
-    const stopGraceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
+    const stopGraceMs = this.#options.stopGraceMs ?? DAEMON_STOP_GRACE_MS;
     const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
+    const shutdownReason = options?.shutdownReason;
+    const stopManagedServices = options?.stopManagedServices === true;
     await new Promise<void>((resolve) => {
       let settled = false;
       let graceTimer: NodeJS.Timeout | undefined;
@@ -2863,16 +2879,29 @@ export class ComputerDaemonModule implements Module {
       }, stopGraceMs);
       graceTimer.unref?.();
       child.onExit(finish);
-      if (shutdownReason) {
-        this.#send(child, { type: "shutdown", reason: shutdownReason });
-      } else if (child.mode === "socket") {
-        this.#send(child, { type: "shutdown" });
+      if (shutdownReason || stopManagedServices || child.mode === "socket") {
+        this.#send(child, {
+          type: "shutdown",
+          ...(shutdownReason ? { reason: shutdownReason } : {}),
+          ...(stopManagedServices ? { stop_managed_services: true } : {}),
+        });
       }
       child.stop();
     });
   }
 
-  async #terminate(shutdownReason?: string): Promise<void> {
+  async #terminate(
+    reasonOrOptions?:
+      | string
+      | {
+          readonly shutdownReason?: string;
+          readonly stopManagedServices?: boolean;
+        },
+  ): Promise<void> {
+    const options =
+      typeof reasonOrOptions === "string"
+        ? { shutdownReason: reasonOrOptions }
+        : reasonOrOptions;
     this.#launchGeneration += 1;
     this.#failPendingLocalmodelsApplies(
       "daemon_restarting",
@@ -2886,7 +2915,7 @@ export class ComputerDaemonModule implements Module {
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
-    await this.#terminateHandle(child, shutdownReason);
+    await this.#terminateHandle(child, options);
     await this.#waitDriver(closingDriver);
   }
 
@@ -3606,65 +3635,87 @@ export const spawnDaemon =
         return true;
       },
       stop: () => child.stdin.end(),
-      // Its whole process group / Windows process tree, for a daemon that hangs.
-      kill: () => {
-        if (platform === "win32") {
-          let fallbackSent = false;
-          const fallbackKill = (): void => {
-            if (exiting || fallbackSent) return;
-            fallbackSent = true;
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Already exited.
-            }
-          };
-          try {
-            const termination = windowsTreeTermination(
-              child,
-              windowsSystemRoot(env),
-            );
-            if (termination) {
-              const killer = spawnProcess(
-                termination.command,
-                termination.args,
-                {
-                  stdio: "ignore",
-                  windowsHide: true,
-                  shell: false,
-                },
-              );
-              killer.unref?.();
-              killer.once("error", fallbackKill);
-              killer.once("close", (code) => {
-                if (!exiting && code !== 0) fallbackKill();
-              });
-              return;
-            }
-          } catch {
-            // Fall back to direct termination if taskkill cannot be spawned.
-          }
-          if (child.exitCode === null && child.signalCode === null) {
-            fallbackKill();
-          }
-          return;
-        }
-        try {
-          if (isSafeKillableChildPid(child.pid)) {
-            process.kill(-child.pid, "SIGKILL");
-          } else {
-            child.kill("SIGKILL");
-          }
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }
-      },
+      // Its whole process tree (Windows) or process group (POSIX), for a daemon
+      // that hangs past graceful shutdown.
+      kill: () =>
+        terminateDaemonChild(child, {
+          platform,
+          systemRoot: windowsSystemRoot(env),
+          spawnFn: spawnProcess,
+          isExiting: () => exiting,
+        }),
     };
   };
+
+export interface KillableDaemonProcess {
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export function terminateDaemonChild(
+  child: KillableDaemonProcess,
+  deps: {
+    readonly platform?: NodeJS.Platform;
+    readonly systemRoot?: string;
+    readonly spawnFn?: typeof spawn;
+    readonly processKill?: (pid: number, signal?: NodeJS.Signals) => void;
+    readonly isExiting?: () => boolean;
+  } = {},
+): void {
+  const platform = deps.platform ?? process.platform;
+  const spawnFn = deps.spawnFn ?? spawn;
+  const processKill =
+    deps.processKill ??
+    ((pid: number, signal?: NodeJS.Signals) => {
+      process.kill(pid, signal);
+    });
+  const isExiting = deps.isExiting ?? (() => false);
+  try {
+    if (platform === "win32") {
+      let fallbackSent = false;
+      const fallbackKill = (): void => {
+        if (isExiting() || fallbackSent) return;
+        fallbackSent = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      };
+      const invocation = windowsTreeTermination(child, deps.systemRoot);
+      if (invocation) {
+        const cleanup = spawnFn(invocation.command, invocation.args, {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        cleanup.unref?.();
+        cleanup.once("error", fallbackKill);
+        cleanup.once?.("close", (code: number | null) => {
+          if (!isExiting() && code !== 0) fallbackKill();
+        });
+        return;
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        fallbackKill();
+      }
+      return;
+    }
+    if (isSafeKillableChildPid(child.pid)) {
+      processKill(-child.pid, "SIGKILL");
+    } else {
+      child.kill("SIGKILL");
+    }
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+}
 
 // Runs the daemon's Windows platform helper, which applies an owner-only ACL
 // to each directory and the files directly in it.

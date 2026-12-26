@@ -470,7 +470,13 @@ func (s *Service) CreateForTargetAgent(
 	}); err != nil {
 		return Result{}, err
 	}
-	return result, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	if result.settledRunStatus != "" {
+		s.notifyRoutineRunSettled(ctx, result.settledTenantID, result.settledRoutineID, result.settledRunStatus)
+	}
+	return result, nil
 }
 
 // ListForTargetAgent lists Routines living in the target specialist Agent's
@@ -684,7 +690,13 @@ func (s *Service) UpsertWatchPRForTargetAgent(
 	}); err != nil {
 		return Result{}, err
 	}
-	return result, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	if result.settledRunStatus != "" {
+		s.notifyRoutineRunSettled(ctx, result.settledTenantID, result.settledRoutineID, result.settledRunStatus)
+	}
+	return result, nil
 }
 
 // StopWatchPRForTargetAgent cancels active composite watch-pr Routines in the
@@ -980,5 +992,11 @@ func (s *Service) writeForTargetAgentRoutine(
 	}); err != nil {
 		return Result{}, err
 	}
-	return result, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	if result.settledRunStatus != "" {
+		s.notifyRoutineRunSettled(ctx, result.settledTenantID, result.settledRoutineID, result.settledRunStatus)
+	}
+	return result, nil
 }
