@@ -697,83 +697,182 @@ describe("Alma herdr-core UX trio & #2164 / #2168 / #2170 regressions", () => {
   });
 
   it("groups sidebar terminals by Status (Needs you pinned on top) and by relative Time buckets", () => {
-    const nowDate = new Date();
-    const startOfToday = new Date(
-      nowDate.getFullYear(),
-      nowDate.getMonth(),
-      nowDate.getDate(),
-    ).getTime();
-    const dayMs = 86_400_000;
-    const blocked = sampleTerminal({
-      address: "t-blocked",
-      name: "needs-approval",
-      status: { state: "blocked", msg: "Confirm?" },
-      created_ms: startOfToday - 3 * dayMs + 3_600_000,
-    });
-    const working = sampleTerminal({
-      address: "t-working",
-      name: "building",
-      status: { state: "working", msg: "Running" },
-      created_ms: startOfToday + 1_000,
-    });
-    const done = sampleTerminal({
-      address: "t-done",
-      name: "completed",
-      state: "finished",
-      created_ms: startOfToday - 10 * dayMs,
-    });
-    const yesterday = sampleTerminal({
-      address: "t-yest",
-      name: "yesterday-run",
-      status: { state: "idle" },
-      created_ms: startOfToday - 3_600_000,
-    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // Freeze the local clock at midday so relative day offsets stay deterministic
+      // across every timezone and never drift across a midnight rollover.
+      vi.setSystemTime(new Date(2026, 11, 26, 12, 0, 0));
+      const now = Date.now();
+      const dayMs = 86_400_000;
+      const blocked = sampleTerminal({
+        address: "t-blocked",
+        name: "needs-approval",
+        status: { state: "blocked", msg: "Confirm?" },
+        created_ms: now - 3 * dayMs,
+      });
+      const working = sampleTerminal({
+        address: "t-working",
+        name: "building",
+        status: { state: "working", msg: "Running" },
+        created_ms: now - 60_000,
+      });
+      const done = sampleTerminal({
+        address: "t-done",
+        name: "completed",
+        state: "finished",
+        created_ms: now - 10 * dayMs,
+      });
+      const yesterday = sampleTerminal({
+        address: "t-yest",
+        name: "yesterday-run",
+        status: { state: "idle" },
+        created_ms: now - dayMs - 3_600_000,
+      });
 
-    render(
-      <TerminalSidebarList
-        filters={{
-          machine: "all",
-          roomOnly: false,
-          workItemId: "",
-          status: "all",
-          search: "",
-          showFinished: true,
-        }}
-        groupBySpace={false}
-        herdrAppDoc={parseHerdrAppDoc(null)}
-        machines={[]}
-        onFiltersChange={vi.fn()}
-        onGroupBySpaceChange={vi.fn()}
-        onSelect={vi.fn()}
-        onSyncToSpace={vi.fn()}
-        selectedAddress={null}
-        terminals={[done, working, yesterday, blocked]}
-      />,
-    );
+      render(
+        <TerminalSidebarList
+          filters={{
+            machine: "all",
+            roomOnly: false,
+            workItemId: "",
+            status: "all",
+            search: "",
+            showFinished: true,
+          }}
+          groupBySpace={false}
+          herdrAppDoc={parseHerdrAppDoc(null)}
+          machines={[]}
+          onFiltersChange={vi.fn()}
+          onGroupBySpaceChange={vi.fn()}
+          onSelect={vi.fn()}
+          onSyncToSpace={vi.fn()}
+          selectedAddress={null}
+          terminals={[done, working, yesterday, blocked]}
+        />,
+      );
 
-    // Switch to Status grouping -> Needs you strictly first, then Working, then Done.
-    const statusBtn = screen.getByTestId("herdr-sidebar-group-status");
-    expect(statusBtn).not.toHaveAttribute("data-voice-risk");
-    fireEvent.click(statusBtn);
+      // Switch to Status grouping -> Needs you strictly first, then Working, then Done.
+      const statusBtn = screen.getByTestId("herdr-sidebar-group-status");
+      expect(statusBtn).not.toHaveAttribute("data-voice-risk");
+      fireEvent.click(statusBtn);
 
-    const statusContainer = screen.getByTestId("herdr-sidebar-status-groups");
-    const statusSections = Array.from(
-      statusContainer.querySelectorAll("section[data-group-bucket]"),
-    ).map((el) => el.getAttribute("data-group-bucket"));
-    expect(statusSections).toEqual(["needs_you", "working", "done"]);
+      const statusContainer = screen.getByTestId("herdr-sidebar-status-groups");
+      const statusSections = Array.from(
+        statusContainer.querySelectorAll("section[data-group-bucket]"),
+      ).map((el) => el.getAttribute("data-group-bucket"));
+      expect(statusSections).toEqual(["needs_you", "working", "done"]);
 
-    // Switch to Time grouping -> Today / Yesterday / Previous 7 Days / Earlier.
-    fireEvent.click(screen.getByTestId("herdr-sidebar-group-time"));
-    const timeContainer = screen.getByTestId("herdr-sidebar-time-groups");
-    const timeSections = Array.from(
-      timeContainer.querySelectorAll("section[data-group-bucket]"),
-    ).map((el) => el.getAttribute("data-group-bucket"));
-    expect(timeSections).toEqual([
-      "today",
-      "yesterday",
-      "previous_7_days",
-      "earlier",
-    ]);
+      // Switch to Time grouping -> Today / Yesterday / Previous 7 Days / Earlier.
+      fireEvent.click(screen.getByTestId("herdr-sidebar-group-time"));
+      const timeContainer = screen.getByTestId("herdr-sidebar-time-groups");
+      const timeSections = Array.from(
+        timeContainer.querySelectorAll("section[data-group-bucket]"),
+      ).map((el) => el.getAttribute("data-group-bucket"));
+      expect(timeSections).toEqual([
+        "today",
+        "yesterday",
+        "previous_7_days",
+        "earlier",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies sidebar relative Time buckets accurately during the first hour after midnight (00:15 boundary)", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // 00:15 local time (2026-12-26T00:15:00.000Z under TZ=UTC), matching the
+      // 00:00-00:59 calendar-day rollover window where `now - 25h` falls two days back.
+      const fixedNow = new Date(2026, 11, 26, 0, 15, 0);
+      vi.setSystemTime(fixedNow);
+      const dayMs = 86_400_000;
+
+      const todayJustAfterMidnight = sampleTerminal({
+        address: "t-today-0005",
+        name: "today-0005",
+        status: { state: "working", msg: "Running" },
+        created_ms: new Date(2026, 11, 26, 0, 5, 0).getTime(),
+      });
+      const yesterdayLateNight = sampleTerminal({
+        address: "t-yest-2330",
+        name: "yesterday-2330",
+        status: { state: "idle" },
+        created_ms: new Date(2026, 11, 25, 23, 30, 0).getTime(),
+      });
+      const yesterdayEarlyMorning = sampleTerminal({
+        address: "t-yest-0010",
+        name: "yesterday-0010",
+        status: { state: "idle" },
+        created_ms: new Date(2026, 11, 25, 0, 10, 0).getTime(),
+      });
+      const twoDaysAgo25hMs = new Date(2026, 11, 24, 23, 15, 0).getTime();
+      expect(twoDaysAgo25hMs).toBe(fixedNow.getTime() - dayMs - 3_600_000);
+      const twoDaysAgo25h = sampleTerminal({
+        address: "t-prev7-2315",
+        name: "two-days-ago-25h",
+        status: { state: "blocked", msg: "Confirm?" },
+        created_ms: twoDaysAgo25hMs,
+      });
+      const tenDaysAgo = sampleTerminal({
+        address: "t-earlier-10d",
+        name: "ten-days-ago",
+        state: "finished",
+        created_ms: fixedNow.getTime() - 10 * dayMs,
+      });
+
+      render(
+        <TerminalSidebarList
+          filters={{
+            machine: "all",
+            roomOnly: false,
+            workItemId: "",
+            status: "all",
+            search: "",
+            showFinished: true,
+          }}
+          groupBySpace={false}
+          herdrAppDoc={parseHerdrAppDoc(null)}
+          machines={[]}
+          onFiltersChange={vi.fn()}
+          onGroupBySpaceChange={vi.fn()}
+          onSelect={vi.fn()}
+          onSyncToSpace={vi.fn()}
+          selectedAddress={null}
+          terminals={[
+            tenDaysAgo,
+            yesterdayEarlyMorning,
+            twoDaysAgo25h,
+            todayJustAfterMidnight,
+            yesterdayLateNight,
+          ]}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId("herdr-sidebar-group-time"));
+      const timeContainer = screen.getByTestId("herdr-sidebar-time-groups");
+      const sections = Array.from(
+        timeContainer.querySelectorAll("section[data-group-bucket]"),
+      );
+      expect(
+        sections.map((el) => el.getAttribute("data-group-bucket")),
+      ).toEqual(["today", "yesterday", "previous_7_days", "earlier"]);
+
+      const bucketText = (bucketId: string) =>
+        timeContainer.querySelector(`section[data-group-bucket="${bucketId}"]`)
+          ?.textContent ?? "";
+
+      expect(bucketText("today")).toContain("today-0005");
+      expect(bucketText("yesterday")).toContain("yesterday-2330");
+      expect(bucketText("yesterday")).toContain("yesterday-0010");
+      expect(bucketText("yesterday").indexOf("yesterday-2330")).toBeLessThan(
+        bucketText("yesterday").indexOf("yesterday-0010"),
+      );
+      expect(bucketText("previous_7_days")).toContain("two-days-ago-25h");
+      expect(bucketText("earlier")).toContain("ten-days-ago");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("scrubs technical jargon in Simple mode and adds target-specific accessible names (#2168)", async () => {
