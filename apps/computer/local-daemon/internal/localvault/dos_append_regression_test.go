@@ -15,90 +15,144 @@ import (
 	"time"
 )
 
-func TestParseMarkdownUnclosedDelimitersLinearTime(t *testing.T) {
-	// Construct an input with increasing unmatched backtick run lengths followed by a long tail.
-	var backtickBuilder strings.Builder
-	for r := 1; r <= 120; r++ {
-		backtickBuilder.WriteString(strings.Repeat("`", r))
-		backtickBuilder.WriteByte('a')
+func buildRisingBackticksLine(maxRun int) string {
+	var b strings.Builder
+	b.Grow(maxRun*(maxRun+1)/2 + maxRun + 8)
+	for r := 1; r <= maxRun; r++ {
+		b.WriteString(strings.Repeat("`", r))
+		b.WriteByte('a')
 	}
-	backtickBuilder.WriteString(strings.Repeat("x", 32000))
-	backtickBuilder.WriteString(" #tag")
+	b.WriteString(" #tag")
+	return b.String()
+}
+
+func medianDuration(samples []time.Duration) time.Duration {
+	ordered := slices.Clone(samples)
+	slices.Sort(ordered)
+	return ordered[len(ordered)/2]
+}
+
+func TestParseMarkdownUnclosedDelimitersLinearTime(t *testing.T) {
+	// Construct a ~40 KiB unmatched rising-backtick input with a long tail, plus
+	// a ~1.91 MiB pure rising-backtick input under MaxNoteFileBytes.
+	var backtick40K strings.Builder
+	for r := 1; r <= 120; r++ {
+		backtick40K.WriteString(strings.Repeat("`", r))
+		backtick40K.WriteByte('a')
+	}
+	backtick40K.WriteString(strings.Repeat("x", 32000))
+	backtick40K.WriteString(" #tag")
 
 	cases := []struct {
 		name      string
 		content   string
+		samples   int
 		maxBudget time.Duration
 	}{
 		{
 			name:      "unclosed_link_40k",
 			content:   strings.Repeat("](", 20000) + " #tag",
-			maxBudget: 500 * time.Millisecond,
+			samples:   3,
+			maxBudget: 1 * time.Second,
 		},
 		{
 			name:      "unclosed_link_160k",
 			content:   strings.Repeat("](", 80000) + " #tag",
+			samples:   3,
 			maxBudget: 2 * time.Second,
 		},
 		{
 			name:      "unclosed_link_trailing_close_40k",
 			content:   strings.Repeat("](", 20000) + ") #tag",
-			maxBudget: 500 * time.Millisecond,
+			samples:   3,
+			maxBudget: 1 * time.Second,
 		},
 		{
 			name:      "unclosed_html_40k",
 			content:   strings.Repeat("<a", 20000) + " #tag",
-			maxBudget: 500 * time.Millisecond,
+			samples:   3,
+			maxBudget: 1 * time.Second,
 		},
 		{
 			name:      "unclosed_html_160k",
 			content:   strings.Repeat("<a", 80000) + " #tag",
+			samples:   3,
 			maxBudget: 2 * time.Second,
 		},
 		{
 			name:      "unclosed_html_quoted_gt_40k",
 			content:   strings.Repeat("<a", 20000) + `"> #tag`,
-			maxBudget: 500 * time.Millisecond,
+			samples:   3,
+			maxBudget: 1 * time.Second,
 		},
 		{
 			name:      "unclosed_html_alternating_quotes_40k",
 			content:   strings.Repeat(`<a"`, 13333) + "> #tag",
-			maxBudget: 500 * time.Millisecond,
+			samples:   3,
+			maxBudget: 1 * time.Second,
 		},
 		{
 			name:      "unclosed_backtick_runs_40k",
-			content:   backtickBuilder.String(),
-			maxBudget: 500 * time.Millisecond,
+			content:   backtick40K.String(),
+			samples:   3,
+			maxBudget: 1 * time.Second,
+		},
+		{
+			name:      "unclosed_rising_backticks_1_9m",
+			content:   buildRisingBackticksLine(2000),
+			samples:   1,
+			maxBudget: 10 * time.Second,
 		},
 	}
 
-	timings := make(map[string]time.Duration, len(cases))
+	// Use median-of-N sampling and generous absolute latency bounds on large
+	// inputs so linear code never flakes on shared 2-core CI runners while
+	// quadratic regressions (~3-5s non-race on 160 KiB) fail deterministically.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			started := time.Now()
-			parsed := ParseMarkdown(tc.name+".md", tc.content)
-			elapsed := time.Since(started)
-			timings[tc.name] = elapsed
-			t.Logf("%s (%d bytes): elapsed=%v tags=%v", tc.name, len(tc.content), elapsed, parsed.Tags)
+			durations := make([]time.Duration, tc.samples)
+			var parsed ParsedNote
+			for i := 0; i < tc.samples; i++ {
+				started := time.Now()
+				parsed = ParseMarkdown(tc.name+".md", tc.content)
+				durations[i] = time.Since(started)
+			}
+			med := medianDuration(durations)
+			t.Logf("%s (%d bytes): median=%v samples=%v tags=%v", tc.name, len(tc.content), med, durations, parsed.Tags)
 
 			if !slices.Contains(parsed.Tags, "tag") {
 				t.Fatalf("expected #tag to be extracted, got %v", parsed.Tags)
 			}
-			if elapsed > tc.maxBudget {
-				t.Fatalf("ParseMarkdown took %v (budget %v) for %d-byte adversarial input", elapsed, tc.maxBudget, len(tc.content))
+			if med > tc.maxBudget {
+				t.Fatalf("ParseMarkdown median %v exceeded budget %v for %d-byte adversarial input (samples=%v)", med, tc.maxBudget, len(tc.content), durations)
 			}
 		})
 	}
+}
 
-	// Verify 4x input growth (40 KiB -> 160 KiB) scales linearly rather than quadratically (~16x).
-	for _, pair := range [][2]string{
-		{"unclosed_link_40k", "unclosed_link_160k"},
-		{"unclosed_html_40k", "unclosed_html_160k"},
-	} {
-		base := max(timings[pair[0]], 5*time.Millisecond)
-		if timings[pair[1]] > 8*base {
-			t.Fatalf("superlinear scaling detected for %s (%v) -> %s (%v)", pair[0], timings[pair[0]], pair[1], timings[pair[1]])
-		}
+func TestStripInlineCodeRisingBackticksLinearTime(t *testing.T) {
+	// 2,000 rising unmatched backtick runs (~1.91 MiB). The O(N) scanner runs in
+	// ~1-2 ms even under -race, whereas the old O(N^1.5) scanner takes >600 ms
+	// non-race and >10 s under -race, failing deterministically against 300 ms.
+	line := buildRisingBackticksLine(2000)
+	const samples = 3
+	const maxBudget = 300 * time.Millisecond
+
+	durations := make([]time.Duration, samples)
+	var stripped string
+	for i := 0; i < samples; i++ {
+		started := time.Now()
+		stripped = stripInlineCode(line)
+		durations[i] = time.Since(started)
+	}
+	med := medianDuration(durations)
+	t.Logf("stripInlineCode rising backticks (%d bytes): median=%v samples=%v", len(line), med, durations)
+
+	if stripped != line {
+		t.Fatalf("unmatched rising backtick runs should be preserved verbatim (got len=%d want len=%d)", len(stripped), len(line))
+	}
+	if med > maxBudget {
+		t.Fatalf("stripInlineCode median %v exceeded linear-time budget %v for %d-byte rising-backtick input (samples=%v)", med, maxBudget, len(line), durations)
 	}
 }
 

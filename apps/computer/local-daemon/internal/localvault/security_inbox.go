@@ -1,0 +1,449 @@
+package localvault
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+const (
+	maxAppendHeadingRunes = 200
+	maxAppendInboxRetries = 4
+)
+
+type pathLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type pathLockTable struct {
+	mu    sync.Mutex
+	locks map[string]*pathLockEntry
+}
+
+func (t *pathLockTable) lock(key string) func() {
+	t.mu.Lock()
+	if t.locks == nil {
+		t.locks = make(map[string]*pathLockEntry)
+	}
+	entry, ok := t.locks[key]
+	if !ok {
+		entry = &pathLockEntry{}
+		t.locks[key] = entry
+	}
+	entry.refs++
+	t.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		t.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(t.locks, key)
+		}
+		t.mu.Unlock()
+	}
+}
+
+var inboxWriteLocks pathLockTable
+
+func resolveCanonicalVaultRoot(rootReal string) (string, error) {
+	cleaned := filepath.Clean(rootReal)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot resolve vault root"), http.StatusInternalServerError)
+	}
+	return filepath.Clean(resolved), nil
+}
+
+// verifyInboxPathPrefixesAndResolveLockKey verifies every existing intermediate
+// directory prefix (including the writable inbox root itself) and existing leaf
+// target under canonicalRoot via Lstat and EvalSymlinks, rejecting symlinks,
+// non-directory prefixes, hidden/ignored directories, and alias redirects.
+// It returns a canonical realpath mutex key so no two path spellings can alias
+// the same underlying file under different lock keys.
+func verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath string) (string, error) {
+	cleanFinal := path.Clean(finalRelPath)
+	segs := strings.Split(cleanFinal, "/")
+	if len(segs) < 2 {
+		return "", newVaultError(ErrCodeInvalidPath, "Inbox target path is invalid.", http.StatusBadRequest)
+	}
+	for i, seg := range segs {
+		isDirSeg := i < len(segs)-1
+		if seg == "" || seg == "." || seg == ".." {
+			return "", newVaultError(ErrCodeInvalidPath, "Path traversal and empty segments are not allowed.", http.StatusBadRequest)
+		}
+		if (isDirSeg && IsIgnoredDirName(seg)) || isSensitiveVaultPath(seg) {
+			return "", newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault paths are not writable.", http.StatusForbidden)
+		}
+	}
+
+	cur := canonicalRoot
+	deepestExisting := canonicalRoot
+	deepestIdx := -1
+	for i, seg := range segs {
+		isDirSeg := i < len(segs)-1
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot inspect inbox path"), http.StatusForbidden)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if isDirSeg {
+				return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink directory inside inbox.", http.StatusForbidden)
+			}
+			return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		if isDirSeg {
+			if !info.IsDir() {
+				return "", newVaultError(ErrCodeInvalidPath, "Inbox path prefix must be a directory.", http.StatusBadRequest)
+			}
+		} else if !info.Mode().IsRegular() {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		deepestExisting = cur
+		deepestIdx = i
+	}
+
+	resolvedDeepest, err := filepath.EvalSymlinks(deepestExisting)
+	if err != nil {
+		return "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot verify canonical inbox path"), http.StatusForbidden)
+	}
+	resolvedDeepest = filepath.Clean(resolvedDeepest)
+	if deepestIdx >= 0 {
+		canonRel, ok := relativePathWithinRootFold(canonicalRoot, resolvedDeepest, isCaseInsensitiveHostOS())
+		if !ok {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes mounted vault root.", http.StatusForbidden)
+		}
+		canonSegs := strings.Split(canonRel, "/")
+		for i, seg := range canonSegs {
+			isCanonDirSeg := i < len(canonSegs)-1 || deepestIdx < len(segs)-1
+			if (isCanonDirSeg && IsIgnoredDirName(seg)) || isSensitiveVaultPath(seg) {
+				return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path traverses a hidden or sensitive directory.", http.StatusForbidden)
+			}
+		}
+		expectedRel := strings.Join(segs[:deepestIdx+1], "/")
+		sameRel := canonRel == expectedRel
+		if isCaseInsensitiveHostOS() {
+			sameRel = strings.EqualFold(canonRel, expectedRel)
+		}
+		if !sameRel {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path traverses a symlink or directory alias.", http.StatusForbidden)
+		}
+		if normSub != "" {
+			subPrefix := normSub + "/"
+			inSub := canonRel == normSub || strings.HasPrefix(canonRel, subPrefix)
+			if isCaseInsensitiveHostOS() {
+				inSub = strings.EqualFold(canonRel, normSub) || strings.HasPrefix(strings.ToLower(canonRel), strings.ToLower(subPrefix))
+			}
+			if !inSub {
+				return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes authorized writable inbox subpath.", http.StatusForbidden)
+			}
+		}
+	} else if !sameHostPath(resolvedDeepest, canonicalRoot) {
+		return "", newVaultError(ErrCodeSymlinkEscape, "Resolved vault root mismatch.", http.StatusForbidden)
+	}
+
+	canonicalTarget := resolvedDeepest
+	for _, seg := range segs[deepestIdx+1:] {
+		canonicalTarget = filepath.Join(canonicalTarget, seg)
+	}
+	canonicalTarget = filepath.Clean(canonicalTarget)
+	if isCaseInsensitiveHostOS() {
+		canonicalTarget = strings.ToLower(canonicalTarget)
+	}
+	return canonicalTarget, nil
+}
+
+// openRealDirStepByStep walks each component of relDir under base, creating
+// missing real directories one component at a time and rejecting any symlink,
+// non-directory, or hidden/ignored component before opening a child os.Root.
+func openRealDirStepByStep(base *os.Root, relDir string) (*os.Root, error) {
+	cleanDir := path.Clean(relDir)
+	if cleanDir == "." || cleanDir == "" {
+		return nil, newVaultError(ErrCodeInvalidPath, "Inbox target directory is empty.", http.StatusBadRequest)
+	}
+	cur := base
+	owned := false
+	closeCur := func() {
+		if owned && cur != nil {
+			_ = cur.Close()
+		}
+	}
+	for _, seg := range strings.Split(cleanDir, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." || IsIgnoredDirName(seg) || isSensitiveVaultPath(seg) {
+			closeCur()
+			return nil, newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault directory is not writable.", http.StatusForbidden)
+		}
+		info, err := cur.Lstat(seg)
+		if errors.Is(err, os.ErrNotExist) {
+			if mkErr := cur.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				closeCur()
+				return nil, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(mkErr, "Cannot create directory inside inbox"), http.StatusForbidden)
+			}
+			info, err = cur.Lstat(seg)
+		}
+		if err != nil {
+			closeCur()
+			return nil, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot inspect directory inside inbox"), http.StatusForbidden)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			closeCur()
+			return nil, newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink directory inside inbox.", http.StatusForbidden)
+		}
+		if !info.IsDir() {
+			closeCur()
+			return nil, newVaultError(ErrCodeInvalidPath, "Inbox path prefix must be a directory.", http.StatusBadRequest)
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			closeCur()
+			return nil, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot open directory inside inbox"), http.StatusForbidden)
+		}
+		closeCur()
+		cur = next
+		owned = true
+	}
+	if !owned {
+		return nil, newVaultError(ErrCodeInvalidPath, "Inbox target directory is empty.", http.StatusBadRequest)
+	}
+	return cur, nil
+}
+
+// SafeAppendInboxFile writes or appends Markdown content strictly inside
+// <rootReal>/<writableSubpath>/ using kernel-confined os.OpenRoot.
+func SafeAppendInboxFile(
+	rootReal, writableSubpath, rawRelPath, content, mode, heading string,
+) (finalRelPath string, bytesWritten int, created bool, err error) {
+	if writableSubpath == "" {
+		return "", 0, false, newVaultError(ErrCodeReadOnly, "This vault does not have an authorized writable inbox directory.", http.StatusForbidden)
+	}
+	if mode == "" {
+		mode = "append"
+	}
+	if mode != "append" && mode != "create_only" {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "mode must be append or create_only.", http.StatusBadRequest)
+	}
+	if len(content) == 0 {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "content must not be empty.", http.StatusBadRequest)
+	}
+	if len(content) > MaxAppendBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "content must be valid UTF-8 within 256 KiB.", http.StatusBadRequest)
+	}
+	trimmedHeading := strings.TrimSpace(heading)
+	if trimmedHeading != "" {
+		if len([]rune(trimmedHeading)) > maxAppendHeadingRunes || hasControlChars(trimmedHeading) || !utf8.ValidString(trimmedHeading) {
+			return "", 0, false, newVaultError(ErrCodeInvalidInput, "heading must be single-line UTF-8 within 200 characters.", http.StatusBadRequest)
+		}
+	}
+
+	canonicalRoot, err := resolveCanonicalVaultRoot(rootReal)
+	if err != nil {
+		return "", 0, false, err
+	}
+	normSub, err := ValidateWritableSubpath(canonicalRoot, writableSubpath)
+	if err != nil {
+		return "", 0, false, err
+	}
+	trimmedRel := strings.TrimSpace(rawRelPath)
+	// Strip a redundant leading "<writableSubpath>/" prefix if caller included it.
+	if strings.HasPrefix(trimmedRel, normSub+"/") {
+		trimmedRel = strings.TrimPrefix(trimmedRel, normSub+"/")
+	}
+	normTarget, err := ValidateRelativePath(trimmedRel)
+	if err != nil {
+		var ve *VaultError
+		if errors.As(err, &ve) && ve.Code == ErrCodeInvalidPath {
+			return "", 0, false, newVaultError(ErrCodeWriteOutsideInbox, "Target path must stay strictly inside the authorized writable inbox subpath.", http.StatusForbidden)
+		}
+		return "", 0, false, err
+	}
+	if !IsMarkdownFile(path.Base(normTarget)) {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, "Inbox writes only support .md or .markdown files.", http.StatusBadRequest)
+	}
+
+	finalRelPath = path.Join(normSub, normTarget)
+	lockKey, err := verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath)
+	if err != nil {
+		return "", 0, false, err
+	}
+	unlock := inboxWriteLocks.lock(lockKey)
+	defer unlock()
+
+	return safeAppendInboxUnlocked(canonicalRoot, normSub, normTarget, finalRelPath, content, mode, trimmedHeading)
+}
+
+func safeAppendInboxUnlocked(
+	rootReal, normSub, normTarget, finalRelPath, content, mode, trimmedHeading string,
+) (string, int, bool, error) {
+	canonicalRoot, err := resolveCanonicalVaultRoot(rootReal)
+	if err != nil {
+		return "", 0, false, err
+	}
+	// Re-verify all intermediate directory prefixes and existing leaf target after acquiring the lock.
+	if _, err := verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath); err != nil {
+		return "", 0, false, err
+	}
+
+	root, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
+	}
+	defer root.Close()
+
+	targetDirRoot, err := openRealDirStepByStep(root, path.Dir(finalRelPath))
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer targetDirRoot.Close()
+
+	// Re-verify canonical path after creating any missing real subdirectories.
+	if _, err := verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath); err != nil {
+		return "", 0, false, err
+	}
+
+	targetBase := path.Base(normTarget)
+	for attempt := 0; attempt < maxAppendInboxRetries; attempt++ {
+		// Verify target is not an existing symlink or non-regular file.
+		existingInfo, lerr := targetDirRoot.Lstat(targetBase)
+		exists := lerr == nil
+		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lerr, "Cannot inspect target file"), http.StatusForbidden)
+		}
+		if exists {
+			if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			}
+			if mode == "create_only" {
+				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
+			}
+		}
+
+		if !exists {
+			var nextBody string
+			if trimmedHeading != "" {
+				nextBody = fmt.Sprintf("## %s\n\n%s", trimmedHeading, content)
+			} else {
+				nextBody = content
+			}
+			if !strings.HasSuffix(nextBody, "\n") {
+				nextBody += "\n"
+			}
+			f, ferr := targetDirRoot.OpenFile(targetBase, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o644)
+			if ferr != nil {
+				if errors.Is(ferr, os.ErrExist) {
+					if mode == "create_only" {
+						return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
+					}
+					// Target was created concurrently (e.g., by an external process);
+					// re-verify it is a regular non-symlink file and fall back to append.
+					continue
+				}
+				return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Failed to create inbox note"), http.StatusInternalServerError)
+			}
+			n, werr := f.WriteString(nextBody)
+			cerr := f.Close()
+			if werr != nil || cerr != nil {
+				return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to write inbox note"), http.StatusInternalServerError)
+			}
+			return finalRelPath, n, true, nil
+		}
+
+		// Existing file append inside targetDirRoot.
+		rf, rerr := targetDirRoot.Open(targetBase)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			if linfo, lchk := targetDirRoot.Lstat(targetBase); lchk == nil && (linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular()) {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			}
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
+		}
+		rinfo, serr := rf.Stat()
+		if serr != nil || !rinfo.Mode().IsRegular() {
+			_ = rf.Close()
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		if rinfo.Size() > MaxNoteFileBytes {
+			_ = rf.Close()
+			return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+		}
+		prevBytes, rerr := io.ReadAll(io.LimitReader(rf, MaxNoteFileBytes))
+		_ = rf.Close()
+		if rerr != nil {
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
+		}
+		if int64(len(prevBytes)+len(content)+len(trimmedHeading)+64) > MaxNoteFileBytes {
+			return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+		}
+		prev := string(prevBytes)
+		var addition strings.Builder
+		if prev != "" && !strings.HasSuffix(prev, "\n") {
+			addition.WriteString("\n")
+		}
+		if prev != "" {
+			addition.WriteString("\n")
+		}
+		if trimmedHeading != "" {
+			addition.WriteString("## ")
+			addition.WriteString(trimmedHeading)
+			addition.WriteString("\n\n")
+		}
+		addition.WriteString(content)
+		if !strings.HasSuffix(content, "\n") {
+			addition.WriteString("\n")
+		}
+		chunk := addition.String()
+
+		linfo, lchk := targetDirRoot.Lstat(targetBase)
+		if lchk != nil {
+			if errors.Is(lchk, os.ErrNotExist) {
+				continue
+			}
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lchk, "Cannot inspect target file"), http.StatusForbidden)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+
+		wf, werr := targetDirRoot.OpenFile(targetBase, os.O_WRONLY|os.O_APPEND, 0o644)
+		if werr != nil {
+			if errors.Is(werr, os.ErrNotExist) {
+				continue
+			}
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(werr, "Failed to open inbox note for append"), http.StatusInternalServerError)
+		}
+		winfo, wserr := wf.Stat()
+		if wserr != nil || !winfo.Mode().IsRegular() {
+			_ = wf.Close()
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		if winfo.Size()+int64(len(chunk)) > MaxNoteFileBytes {
+			_ = wf.Close()
+			return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+		}
+		n, werr := wf.WriteString(chunk)
+		cerr := wf.Close()
+		if werr != nil || cerr != nil {
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(errors.Join(werr, cerr), "Failed to append inbox note"), http.StatusInternalServerError)
+		}
+		return finalRelPath, n, false, nil
+	}
+
+	return "", 0, false, newVaultError(ErrCodeInternal, "Inbox note changed concurrently while appending; please retry.", http.StatusInternalServerError)
+}
