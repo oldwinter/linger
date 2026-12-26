@@ -1,6 +1,7 @@
 package agentregistry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,7 +74,7 @@ type storedRuntimeHealth struct {
 	Execution       storedRuntimeHealthObservation `json:"execution"`
 	Files           storedRuntimeHealthObservation `json:"files"`
 	Permissions     storedRuntimeHealthObservation `json:"permissions"`
-	SandboxPassport *storedSandboxPassport         `json:"sandbox_passport,omitempty"`
+	SandboxPassport json.RawMessage                `json:"sandbox_passport,omitempty"`
 }
 
 type storedSandboxPassport struct {
@@ -334,8 +335,13 @@ const (
 	maxStoredPassportGitGatewayRepos     = 32
 )
 
-func projectStoredSandboxPassport(value *storedSandboxPassport) *httpapi.LocalSandboxPassport {
-	if value == nil {
+func projectStoredSandboxPassport(raw json.RawMessage) *httpapi.LocalSandboxPassport {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil
+	}
+	var value storedSandboxPassport
+	if err := json.Unmarshal(trimmed, &value); err != nil {
 		return nil
 	}
 	backend := httpapi.LocalSandboxPassportBackend(strings.TrimSpace(value.Backend))

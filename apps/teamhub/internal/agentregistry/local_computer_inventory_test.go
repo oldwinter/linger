@@ -1,6 +1,7 @@
 package agentregistry
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -153,11 +154,77 @@ func TestProjectStoredLocalComputerProjectsAndSanitizesSandboxPassport(t *testin
 	}
 
 	// backend=none with enforced=true MUST fail closed to enforced=false.
-	nonePassport := projectStoredSandboxPassport(&storedSandboxPassport{
-		Backend: "none", Enforced: true, NetworkMode: "outbound_allowed", DegradedReason: "unsupported_os",
-	})
+	nonePassport := projectStoredSandboxPassport(json.RawMessage(`{"backend":"none","enforced":true,"network_mode":"outbound_allowed","degraded_reason":"unsupported_os"}`))
 	if nonePassport == nil || nonePassport.Enforced || nonePassport.DegradedReason == nil || *nonePassport.DegradedReason != httpapi.UnsupportedOs {
 		t.Fatalf("backend=none must never project enforced=true: %+v", nonePassport)
+	}
+}
+
+func TestProjectStoredLocalComputerToleratesMalformedSandboxPassport(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	validHealthPrefix := `"overall_state":"healthy","trigger":"startup",` +
+		`"model":{"state":"healthy","evidence":"catalog_available","failure_reason":"none","next":"none"},` +
+		`"communication":{"state":"healthy","evidence":"isolated_channel_only","failure_reason":"none","next":"none"},` +
+		`"execution":{"state":"healthy","evidence":"terminal_evidence","failure_reason":"none","next":"none"},` +
+		`"files":{"state":"healthy","evidence":"scratch_round_trip","failure_reason":"none","next":"none"},` +
+		`"permissions":{"state":"healthy","evidence":"read_only_denial","failure_reason":"none","next":"none"}`
+
+	cases := []struct {
+		name            string
+		sandboxPassport string
+	}{
+		{name: "scalar string", sandboxPassport: `"seatbelt"`},
+		{name: "wrong enforced field type", sandboxPassport: `{"backend":"seatbelt","enforced":"true","network_mode":"loopback_only"}`},
+		{name: "scalar writable_scope_labels", sandboxPassport: `{"backend":"seatbelt","enforced":true,"network_mode":"loopback_only","writable_scope_labels":"/workspace"}`},
+		{name: "array value", sandboxPassport: `[1, 2, 3]`},
+		{name: "explicit null", sandboxPassport: `null`},
+		{name: "number value", sandboxPassport: `42`},
+		{name: "boolean value", sandboxPassport: `true`},
+		{name: "wrong degraded_reason type", sandboxPassport: `{"backend":"seatbelt","enforced":true,"network_mode":"loopback_only","degraded_reason":123}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := storedLocalComputer("online", now)
+			row.RuntimeDiagnostics = []byte(fmt.Sprintf(`[
+				{
+					"type":"claude","status":"ready","protocol":"stream-json","checked_at":"2026-12-26T12:00:00Z",
+					"health":{%s,"sandbox_passport":%s}
+				},
+				{
+					"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-26T12:00:00Z",
+					"health":{%s,"sandbox_passport":{"backend":"seatbelt","enforced":true,"read_only_sweep":false,"network_mode":"loopback_only","writable_scope_labels":["workspace"],"denied_categories":["ssh_keys"],"git_gateway_repos":["oldwinter/linger"]}}
+				}
+			]`, validHealthPrefix, tc.sandboxPassport, validHealthPrefix))
+
+			item, listed, err := projectStoredLocalComputer(row, "tenant_1", now)
+			if err != nil || !listed {
+				t.Fatalf("malformed sandbox_passport %s failed projection: listed=%v err=%v", tc.name, listed, err)
+			}
+			byType := map[httpapi.LocalRuntimeType]httpapi.LocalComputerRuntime{}
+			for _, rt := range item.Runtimes {
+				byType[rt.Type] = rt
+			}
+
+			claudeHealth := byType[httpapi.LocalRuntimeTypeClaude].Health
+			if claudeHealth == nil {
+				t.Fatal("expected claude runtime health to remain projected")
+			}
+			if claudeHealth.OverallState != httpapi.LocalRuntimeHealthStateHealthy ||
+				claudeHealth.Trigger != httpapi.LocalRuntimeHealthTriggerStartup ||
+				claudeHealth.Model.State != httpapi.LocalRuntimeHealthStateHealthy ||
+				claudeHealth.Permissions.Evidence != httpapi.ReadOnlyDenial {
+				t.Fatalf("claude runtime health fields corrupted: %+v", claudeHealth)
+			}
+			if claudeHealth.SandboxPassport != nil {
+				t.Fatalf("expected malformed sandbox_passport (%s) to yield nil, got %+v", tc.name, claudeHealth.SandboxPassport)
+			}
+
+			codexPassport := byType[httpapi.LocalRuntimeTypeCodex].Health.SandboxPassport
+			if codexPassport == nil || codexPassport.Backend != httpapi.LocalSandboxPassportBackendSeatbelt || !codexPassport.Enforced {
+				t.Fatalf("sibling valid sandbox_passport failed to project alongside malformed entry: %+v", codexPassport)
+			}
+		})
 	}
 }
 
