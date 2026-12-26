@@ -1,14 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import path from "node:path";
-import { parseEnv } from "node:util";
 
 import {
-  atomicPrivate,
-  loadInstance,
-  readPrivate,
-  type Instance,
-} from "./instance.js";
+  documentPreviewSettingsFile as settingsFile,
+  parseDocumentPreviewSettings as parseSettings,
+  readDocumentPreviewSettings,
+  type DocumentPreviewSettings,
+} from "./document-preview-settings.js";
+import { loadInstance, type Instance } from "./instance.js";
 import { parseLiveKitSettings } from "./native-livekit.js";
 import {
   inspectNativeProcess,
@@ -16,40 +16,15 @@ import {
 } from "./native-process.js";
 import { parseRustXNGSettings } from "./native-rustxng.js";
 import { freePort, portFree } from "./ports.js";
+import { atomicPrivate, readPrivate } from "./private-files.js";
 
-// The dedicated read-only HTTP port TeamHub binds for isolated Document
-// previews. Persisted in owner-only `document-preview.env` beside
-// `instance.json` (following the LiveKit / RustXNG pattern) so `instance.json`
-// keeps its original 5-port schema and older Desktop/installer releases can
-// still load the instance without failing schema validation.
-export interface DocumentPreviewSettings {
-  httpPort: number;
-}
-
-const settingsFile = (root: string) => path.join(root, "document-preview.env");
+export { readDocumentPreviewSettings, type DocumentPreviewSettings };
 
 const DEDICATED_PREVIEW_ENV_MARKER = Buffer.from(
   "TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS",
   "utf8",
 );
 const BINARY_SCAN_CHUNK_BYTES = 256 * 1024;
-
-function parseSettings(text: string): DocumentPreviewSettings | undefined {
-  const values = parseEnv(text);
-  const httpPort = Number(values.TEAMHUB_DOCUMENT_PREVIEW_PORT);
-  if (!Number.isSafeInteger(httpPort) || httpPort < 1024 || httpPort > 65535) {
-    return undefined;
-  }
-  return { httpPort };
-}
-
-/** The instance's dedicated document preview port, when configured. */
-export async function readDocumentPreviewSettings(
-  root: string,
-): Promise<DocumentPreviewSettings | undefined> {
-  const text = await readPrivate(settingsFile(root));
-  return text === undefined ? undefined : parseSettings(text);
-}
 
 export interface ReservedInstancePortsResult {
   readonly ports: Set<number>;

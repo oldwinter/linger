@@ -85,7 +85,7 @@ type Config struct {
 	// optional read-only HTTP listen address (such as 127.0.0.1:<port>) that
 	// serves only /healthz and /v0/document-previews/:token/* so local preview
 	// documents are physically isolated from the main app's host and cookies.
-	DocumentPreviewHTTPAddress string
+	DocumentPreviewHTTPAddress  string
 	DocumentPreviewPublicOrigin string
 	// SigningKey signs the short-lived capabilities TeamHub hands to browsers:
 	// Document preview URLs and message attachment upload credentials.

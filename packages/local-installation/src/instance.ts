@@ -10,7 +10,7 @@ import {
 } from "./private-files.js";
 import { LEGACY_PROJECT_PREFIX, lingerHome } from "./home.js";
 import { freePort, portFree } from "./ports.js";
-import { readDocumentPreviewSettings } from "./native-document-preview.js";
+import { readDocumentPreviewSettings } from "./document-preview-settings.js";
 import { readLiveKitSettings } from "./native-livekit.js";
 import { readRustXNGSettings } from "./native-rustxng.js";
 import path from "node:path";
