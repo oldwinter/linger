@@ -57,8 +57,9 @@ func attachTrustNetworkToHarness(t *testing.T, h *enterpriseTestHarness, airGapp
 				AirGapped:   false,
 			}
 		},
-		Ledger: &h.app.activity.ledger,
-		Logger: h.app.logger,
+		Ledger:                       &h.app.activity.ledger,
+		Logger:                       h.app.logger,
+		AllowPrivateEndpointsForTest: true,
 	})
 	return &outboundCount
 }
