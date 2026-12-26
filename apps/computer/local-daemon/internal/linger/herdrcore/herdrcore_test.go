@@ -1108,16 +1108,32 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 		t.Fatal("expected regular file to be rejected as socket")
 	}
 
-	// Group- and world-writable Unix sockets must be rejected even under a 0700 directory.
-	for _, perm := range []os.FileMode{0o666, 0o660, 0o777, 0o775} {
+	// World-writable Unix sockets must always be rejected even under a 0700 directory.
+	for _, perm := range []os.FileMode{0o666, 0o777, 0o757, 0o602} {
 		if err := os.Chmod(srv.socket, perm); err != nil {
 			t.Fatal(err)
 		}
 		if err := validateUnixSocket(srv.socket); err == nil {
-			t.Fatalf("expected socket with perm %04o to be rejected", perm)
+			t.Fatalf("expected world-writable socket with perm %04o to be rejected", perm)
 		}
 		if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
-			t.Fatalf("socket with perm %04o must not report Running()", perm)
+			t.Fatalf("world-writable socket with perm %04o must not report Running()", perm)
+		}
+	}
+
+	// Group-writable-only Unix sockets (such as 0775 created by Linux bind(2)
+	// under default UPG umask 0002) are accepted only on Linux single-user UPG
+	// hosts whose socket GID matches the current effective primary GID.
+	wantUPGAllowed := hostAllowsUPGSocketGroupWrite(srv.socket)
+	for _, perm := range []os.FileMode{0o660, 0o775} {
+		if err := os.Chmod(srv.socket, perm); err != nil {
+			t.Fatal(err)
+		}
+		if gotOK := validateUnixSocket(srv.socket) == nil; gotOK != wantUPGAllowed {
+			t.Fatalf("validateUnixSocket(%04o) ok=%v, want %v", perm, gotOK, wantUPGAllowed)
+		}
+		if gotRunning := (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running(); gotRunning != wantUPGAllowed {
+			t.Fatalf("Installation.Running(%04o)=%v, want %v", perm, gotRunning, wantUPGAllowed)
 		}
 	}
 

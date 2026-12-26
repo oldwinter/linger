@@ -87,6 +87,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 		sockPath := filepath.Join(parentPath, "s")
 		realSockInRealDir := filepath.Join(realDir, "s")
 
+		var allowGroupWrite bool
 		if parentKind == "dir" || parentKind == "symlink_to_dir" {
 			switch targetKind {
 			case "socket":
@@ -98,6 +99,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 				if err := os.Chmod(realSockInRealDir, sockPerm); err != nil {
 					t.Fatalf("Chmod socket: %v", err)
 				}
+				allowGroupWrite = hostAllowsUPGSocketGroupWrite(realSockInRealDir)
 			case "symlink_to_socket":
 				auxSock := filepath.Join(base, "a")
 				ln, err := net.Listen("unix", auxSock)
@@ -139,23 +141,25 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 		err = validateUnixSocket(sockPath)
 		// Non-root users require owner search bit (0o100) on parent directory to Lstat the socket inside it.
 		canTraverse := os.Geteuid() == 0 || dirPerm&0o100 != 0
+		sockModeOK := sockPerm&0o002 == 0 && (sockPerm&0o020 == 0 || allowGroupWrite)
 		wantOK := parentKind == "dir" &&
 			dirPerm&0o077 == 0 &&
 			canTraverse &&
 			targetKind == "socket" &&
-			sockPerm&0o022 == 0
+			sockModeOK
 
 		if (err == nil) != wantOK {
-			t.Fatalf("validateUnixSocket(parent=%s %04o, target=%s %04o) err=%v, wantOK=%v",
-				parentKind, dirPerm, targetKind, sockPerm, err, wantOK)
+			t.Fatalf("validateUnixSocket(parent=%s %04o, target=%s %04o, allowGroupWrite=%v) err=%v, wantOK=%v",
+				parentKind, dirPerm, targetKind, sockPerm, allowGroupWrite, err, wantOK)
 		}
 	})
 
-	// Explicit regression guard for 9eac26c7e: 0755 and 0600 sockets inside 0700 dir accepted;
-	// 0660, 0666, 0777 rejected.
+	// Explicit regression guard: 0755 and 0600 sockets inside 0700 dir accepted;
+	// world-writable 0666/0777 always rejected; group-writable-only 0660/0775
+	// accepted only on Linux single-user UPG hosts.
 	t.Run("explicit_umask022_and_writable_modes", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
-			sockMode := rapid.SampledFrom([]os.FileMode{0o600, 0o755, 0o644, 0o660, 0o666, 0o777}).Draw(t, "mode")
+			sockMode := rapid.SampledFrom([]os.FileMode{0o600, 0o755, 0o644, 0o660, 0o775, 0o666, 0o777}).Draw(t, "mode")
 			base, err := os.MkdirTemp("/tmp", "hc-*")
 			if err != nil {
 				t.Fatal(err)
@@ -176,10 +180,11 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 			if err := os.Chmod(sockPath, sockMode); err != nil {
 				t.Fatal(err)
 			}
+			allowGroupWrite := hostAllowsUPGSocketGroupWrite(sockPath)
 			gotErr := validateUnixSocket(sockPath)
-			wantOK := sockMode&0o022 == 0
+			wantOK := sockMode&0o002 == 0 && (sockMode&0o020 == 0 || allowGroupWrite)
 			if (gotErr == nil) != wantOK {
-				t.Fatalf("0700 dir + %04o socket: err=%v, wantOK=%v", sockMode, gotErr, wantOK)
+				t.Fatalf("0700 dir + %04o socket (allowGroupWrite=%v): err=%v, wantOK=%v", sockMode, allowGroupWrite, gotErr, wantOK)
 			}
 		})
 	})

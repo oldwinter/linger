@@ -475,7 +475,7 @@ func TestWriteFileFailClosedRejectsWorldWritableSpecialBitNonUPGAndSymlinkParent
 	// /etc/passwd, a 0775 directory with no enclosing 0700 owner-only ancestor
 	// (e.g. directly under /tmp) must fail closed without modification.
 	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
-	if _, named := isPrimaryGroupNamedForUser(uid, gid); named && !isUserPrivateGroup(uid, gid) {
+	if _, named := isPrimaryGroupNamedForUser(uid, gid); named && !IsUserPrivateGroup(uid, gid) {
 		exposedDir, mkErr := os.MkdirTemp("/tmp", "pfs-shared-upg-*")
 		if mkErr != nil {
 			t.Fatal(mkErr)

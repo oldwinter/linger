@@ -99,7 +99,7 @@ func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
 	return "", gid == uid
 }
 
-// isUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
+// IsUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
 // User Private Group:
 //   - The group name matches the user's username (or gid == uid in minimal
 //     containers without /etc/passwd and /etc/group).
@@ -107,8 +107,8 @@ func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
 //     appear as supplementary members of gid or share gid as their primary GID.
 //
 // Failing closed when another user belongs to the group prevents trusting or
-// mutating a group-writable directory that another local account could write to.
-func isUserPrivateGroup(uid, gid uint32) bool {
+// mutating a group-writable path that another local account could write to.
+func IsUserPrivateGroup(uid, gid uint32) bool {
 	username, ok := isPrimaryGroupNamedForUser(uid, gid)
 	if !ok {
 		return false
@@ -244,7 +244,7 @@ func isCurrentUserHomeDir(parent string, dirInfo os.FileInfo) bool {
 }
 
 func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, currentUID, currentGID uint32) bool {
-	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, isUserPrivateGroup) {
+	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, IsUserPrivateGroup) {
 		return true
 	}
 	// If the directory uses the user's own named primary group but another user
