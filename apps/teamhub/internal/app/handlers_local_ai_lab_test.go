@@ -1724,6 +1724,21 @@ func TestPrivacyRouterPurgeVaultAndSubmitDecisionErrorPropagation(t *testing.T) 
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if body.Action == "submit_decision" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"decision_id":         body.Payload["decision_id"],
+					"choice":              body.Payload["choice"],
+					"resolved":            true,
+					"in_flight":           false,
+					"resumed_in_flight":   false,
+					"origin_verified":     false,
+					"auto_resume_allowed": false,
+					"auto_resume_reason":  "denied_or_aborted",
+				},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"result": map[string]any{"ok": true},
 		})
