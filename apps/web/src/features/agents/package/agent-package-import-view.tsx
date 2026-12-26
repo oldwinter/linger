@@ -37,6 +37,11 @@ import {
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
 import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
+import {
   AgentPackageImportAgentCard,
   type PerAgentImportDraft,
 } from "./agent-package-import-agent-card";
@@ -63,26 +68,25 @@ import {
 function normalizePreviewAgents(
   response: AgentPackageImportResponse | null | undefined,
 ): AgentPackageImportAgentItem[] {
-  if (!response || typeof response !== "object") {
+  if (!isPlainRecord(response)) {
     return [];
   }
   if (Array.isArray(response.agents)) {
     const validAgents = response.agents
       .filter((item): item is AgentPackageImportAgentItem =>
-        Boolean(item && typeof item === "object"),
+        isPlainRecord(item),
       )
       .map((item, idx) => {
-        const manifestName =
-          item.manifest && typeof item.manifest.name === "string"
-            ? item.manifest.name
-            : "";
+        const itemManifest = isPlainRecord(item.manifest)
+          ? item.manifest
+          : undefined;
+        const manifestName = safeString(itemManifest?.name);
         const slug =
-          typeof item.slug === "string" && item.slug.trim()
-            ? item.slug
-            : manifestName.toLowerCase().replace(/[^a-z0-9]+/gu, "-") ||
-              `agent-${idx + 1}`;
+          trimmedString(item.slug) ||
+          manifestName.toLowerCase().replace(/[^a-z0-9]+/gu, "-") ||
+          `agent-${idx + 1}`;
         const agentType =
-          item.agent_type ?? item.manifest?.agent_type ?? "general";
+          item.agent_type ?? itemManifest?.agent_type ?? "general";
         return {
           ...item,
           slug,
@@ -99,11 +103,10 @@ function normalizePreviewAgents(
       return validAgents;
     }
   }
-  if (!response.manifest || typeof response.manifest !== "object") {
+  if (!isPlainRecord(response.manifest)) {
     return [];
   }
-  const manifestName =
-    typeof response.manifest.name === "string" ? response.manifest.name : "";
+  const manifestName = safeString(response.manifest.name);
   return [
     {
       slug: manifestName.toLowerCase().replace(/[^a-z0-9]+/gu, "-") || "agent",
@@ -128,7 +131,7 @@ function normalizePreviewAgents(
 function hasWorkspacePreviewContent(
   preview: AgentPackageWorkspacePreview | null | undefined,
 ): boolean {
-  if (!preview || typeof preview !== "object") return false;
+  if (!isPlainRecord(preview)) return false;
   return Boolean(
     preview.has_personal_profile ||
     preview.has_user_memory ||
@@ -244,7 +247,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       Array.isArray(preview?.available_computers)
         ? preview.available_computers.filter(
             (computer): computer is AgentPackageTargetComputer =>
-              Boolean(computer && typeof computer === "object"),
+              isPlainRecord(computer),
           )
         : [],
     [preview?.available_computers],
@@ -255,30 +258,30 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     [preview],
   );
 
+  const previewManifest = isPlainRecord(preview?.manifest)
+    ? preview.manifest
+    : undefined;
+  const previewPlan = isPlainRecord(preview?.plan) ? preview.plan : undefined;
+  const previewWorkspace = isPlainRecord(preview?.workspace_preview)
+    ? preview.workspace_preview
+    : undefined;
   const isMultiAgentBundle =
     preview?.package_kind === "linger-agent-bundle" || previewAgents.length > 1;
-  const hasWorkspaceModule = hasWorkspacePreviewContent(
-    preview?.workspace_preview,
-  );
+  const hasWorkspaceModule = hasWorkspacePreviewContent(previewWorkspace);
   const previewSchemaVersion =
-    (typeof preview?.schema_version === "string" &&
-      preview.schema_version.trim()) ||
-    (typeof preview?.manifest?.schema_version === "string" &&
-      preview.manifest.schema_version.trim()) ||
-    "";
-  const previewDemoPrompts = Array.isArray(preview?.manifest?.demo_prompts)
-    ? preview.manifest.demo_prompts.filter(
+    trimmedString(preview?.schema_version) ||
+    trimmedString(previewManifest?.schema_version);
+  const previewDemoPrompts = Array.isArray(previewManifest?.demo_prompts)
+    ? previewManifest.demo_prompts.filter(
         (prompt): prompt is string =>
           typeof prompt === "string" && prompt.trim().length > 0,
       )
     : [];
-  const planStripped = Array.isArray(preview?.plan?.stripped)
-    ? preview.plan.stripped.filter((item) =>
-        Boolean(item && typeof item === "object"),
-      )
+  const planStripped = Array.isArray(previewPlan?.stripped)
+    ? previewPlan.stripped.filter((item) => isPlainRecord(item))
     : [];
-  const planWarnings = Array.isArray(preview?.plan?.warnings)
-    ? preview.plan.warnings.filter(
+  const planWarnings = Array.isArray(previewPlan?.warnings)
+    ? previewPlan.warnings.filter(
         (warning): warning is string =>
           typeof warning === "string" && warning.trim().length > 0,
       )
@@ -398,7 +401,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         return;
       }
 
-      if (!outcome.response || typeof outcome.response !== "object") {
+      if (!isPlainRecord(outcome.response)) {
         setPreview(null);
         setPassphrasePrompt(null);
         setErrorMessage(t(m.genericError));
@@ -476,12 +479,15 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     if (useGlobalRuntimeOverride) {
       return !isCompleteRuntimeDraft(globalRuntimeOverride);
     }
+    const draftName = trimmedString(draft?.name);
+    const existingName =
+      trimmedString(item.existing_agent_name) ||
+      trimmedString(
+        isPlainRecord(item.manifest) ? item.manifest.name : undefined,
+      );
     const renamedAwayFromExisting =
-      Boolean(draft?.name.trim()) &&
-      draft!.name.trim().toLowerCase() !==
-        (item.existing_agent_name || item.manifest?.name || "")
-          .trim()
-          .toLowerCase();
+      Boolean(draftName) &&
+      draftName.toLowerCase() !== existingName.toLowerCase();
     if (
       item.conflict_detected &&
       !renamedAwayFromExisting &&
@@ -490,24 +496,27 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     ) {
       return false;
     }
-    return item.runtime_resolution?.status !== "resolved";
+    const resolution = isPlainRecord(item.runtime_resolution)
+      ? item.runtime_resolution
+      : undefined;
+    return resolution?.status !== "resolved";
   });
 
   const anyWorkspaceSelected =
     hasWorkspaceModule &&
     Boolean(
-      ((preview?.workspace_preview?.has_personal_profile ||
-        preview?.workspace_preview?.has_user_memory) &&
+      ((previewWorkspace?.has_personal_profile ||
+        previewWorkspace?.has_user_memory) &&
         importPersonalProfile) ||
-      ((preview?.workspace_preview?.has_my_rules ||
-        (preview?.workspace_preview?.my_rules_count ?? 0) > 0) &&
+      ((previewWorkspace?.has_my_rules ||
+        (previewWorkspace?.my_rules_count ?? 0) > 0) &&
         importMyRules) ||
-      ((preview?.workspace_preview?.has_account_profile ||
-        preview?.workspace_preview?.has_voice_settings ||
-        (preview?.workspace_preview?.system_model_routes_count ?? 0) > 0 ||
-        preview?.workspace_preview?.has_privacy_router ||
-        preview?.workspace_preview?.has_client_preferences ||
-        (preview?.workspace_preview?.shared_mcps_count ?? 0) > 0) &&
+      ((previewWorkspace?.has_account_profile ||
+        previewWorkspace?.has_voice_settings ||
+        (previewWorkspace?.system_model_routes_count ?? 0) > 0 ||
+        previewWorkspace?.has_privacy_router ||
+        previewWorkspace?.has_client_preferences ||
+        (previewWorkspace?.shared_mcps_count ?? 0) > 0) &&
         importAccountSettings),
     );
 
@@ -530,7 +539,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const canTrySandbox =
     Boolean(file) &&
     Boolean(preview) &&
-    Boolean(preview?.manifest && typeof preview.manifest === "object") &&
+    Boolean(previewManifest) &&
     !preview?.encrypted &&
     preview?.package_kind !== "linger-agent-bundle" &&
     previewAgents.length === 1;
@@ -623,7 +632,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         return;
       }
 
-      if (!outcome.response || typeof outcome.response !== "object") {
+      if (!isPlainRecord(outcome.response)) {
         setErrorMessage(t(m.genericError));
         return;
       }
@@ -1334,17 +1343,22 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     {t(m.planStrippedHeading)}
                   </p>
                   <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
-                    {planStripped.map((item, idx) => (
-                      <li
-                        className="[overflow-wrap:anywhere]"
-                        key={`${item.kind}-${item.name}-${idx}`}
-                      >
-                        <span className="font-medium text-foreground">
-                          {item.name}
-                        </span>
-                        {` — ${item.reason}`}
-                      </li>
-                    ))}
+                    {planStripped.map((item, idx) => {
+                      const kind = safeString(item.kind);
+                      const name = safeString(item.name);
+                      const reason = safeString(item.reason);
+                      return (
+                        <li
+                          className="[overflow-wrap:anywhere]"
+                          key={`${kind}-${name}-${idx}`}
+                        >
+                          <span className="font-medium text-foreground">
+                            {name}
+                          </span>
+                          {reason ? ` — ${reason}` : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ) : null}
@@ -1405,7 +1419,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         <AgentPackageTrialModal
           canImport={canConfirmImport}
           file={file}
-          initialManifest={preview?.manifest ?? null}
+          initialManifest={previewManifest ?? null}
           initialPrompt={trialInitialPrompt}
           onClose={() => {
             setTrialOpen(false);

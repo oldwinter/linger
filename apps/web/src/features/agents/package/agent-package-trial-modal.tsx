@@ -27,6 +27,7 @@ import {
   type AgentPackageSandboxGuarantee,
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import { isPlainRecord, trimmedString } from "./agent-package-guards";
 import { agentPackageMessages as m } from "./agent-package.messages";
 
 const DEFAULT_GUARANTEES: readonly AgentPackageSandboxGuarantee[] = [
@@ -73,7 +74,7 @@ export function AgentPackageTrialModal({
   const { client } = useTeamHubRuntime();
 
   const [manifest, setManifest] = useState<AgentPackageManifestSummary | null>(
-    initialManifest,
+    isPlainRecord(initialManifest) ? initialManifest : null,
   );
   const [messages, setMessages] = useState<AgentPackagePreviewMessage[]>([]);
   const [draft, setDraft] = useState("");
@@ -137,8 +138,11 @@ export function AgentPackageTrialModal({
 
   const remainingTurns = Math.max(0, maxTurns - turnsUsed);
   const trialComplete = turnsUsed >= maxTurns;
-  const displayName =
-    (typeof manifest?.name === "string" && manifest.name.trim()) || file.name;
+  const manifestName = trimmedString(manifest?.name);
+  const manifestSubtitle =
+    trimmedString(manifest?.tagline) || trimmedString(manifest?.description);
+  const manifestSchemaVersion = trimmedString(manifest?.schema_version);
+  const displayName = manifestName || file.name;
 
   function resolvePreviewError(error: unknown): {
     text: string;
@@ -246,8 +250,7 @@ export function AgentPackageTrialModal({
 
       const { response } = outcome;
       setManifest(
-        response?.manifest_summary &&
-          typeof response.manifest_summary === "object"
+        isPlainRecord(response?.manifest_summary)
           ? response.manifest_summary
           : null,
       );
@@ -383,8 +386,8 @@ export function AgentPackageTrialModal({
       onClose={onClose}
       size="lg"
       title={
-        manifest?.name
-          ? t(m.trialDialogTitle, { name: manifest.name })
+        manifestName
+          ? t(m.trialDialogTitle, { name: manifestName })
           : t(m.trialDialogTitleFallback)
       }
     >
@@ -403,16 +406,16 @@ export function AgentPackageTrialModal({
                 <p className="truncate font-semibold text-foreground">
                   {displayName}
                 </p>
-                {manifest?.tagline || manifest?.description ? (
+                {manifestSubtitle ? (
                   <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                    {manifest.tagline || manifest.description}
+                    {manifestSubtitle}
                   </p>
                 ) : null}
               </div>
             </div>
-            {manifest?.schema_version ? (
+            {manifestSchemaVersion ? (
               <span className="shrink-0 rounded-md border border-border bg-app-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                v{manifest.schema_version}
+                v{manifestSchemaVersion}
               </span>
             ) : null}
           </div>

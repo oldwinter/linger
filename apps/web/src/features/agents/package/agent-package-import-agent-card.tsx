@@ -11,6 +11,11 @@ import type {
   AgentPackageTargetComputer,
 } from "./agent-package-api";
 import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
+import {
   effortDisplayLabel,
   formatRuntimeSummary,
   InlineRuntimeSelector,
@@ -55,18 +60,25 @@ export function AgentPackageImportAgentCard({
   useGlobalRuntimeOverride: boolean;
 }) {
   const t = useT();
-  const manifest =
-    item.manifest && typeof item.manifest === "object"
-      ? item.manifest
-      : undefined;
+  const manifest = isPlainRecord(item.manifest) ? item.manifest : undefined;
   const displayName =
-    (typeof manifest?.name === "string" && manifest.name.trim()) ||
-    item.slug ||
-    "Agent";
-  const resolution =
-    item.runtime_resolution && typeof item.runtime_resolution === "object"
-      ? item.runtime_resolution
-      : undefined;
+    trimmedString(manifest?.name) || trimmedString(item.slug) || "Agent";
+  const subtitle =
+    trimmedString(manifest?.tagline) || trimmedString(manifest?.description);
+  const avatarKey = safeString(manifest?.avatar_key) || undefined;
+  const schedulesCount =
+    typeof manifest?.schedules_count === "number"
+      ? manifest.schedules_count
+      : 0;
+  const mcpServersCount =
+    typeof manifest?.mcp_servers_count === "number"
+      ? manifest.mcp_servers_count
+      : 0;
+  const resolution = isPlainRecord(item.runtime_resolution)
+    ? item.runtime_resolution
+    : undefined;
+  const resolutionReason = trimmedString(resolution?.reason);
+  const existingAgentName = trimmedString(item.existing_agent_name);
   const activeRuntimeSummary = draft.useCustomRuntime
     ? formatRuntimeSummary({
         computerName: availableComputers.find(
@@ -91,14 +103,13 @@ export function AgentPackageImportAgentCard({
           model: resolution?.model,
           effort: effortDisplayLabel(resolution?.reasoning_effort, t),
         });
-  const suggestedSummary =
-    resolution?.suggested && typeof resolution.suggested === "object"
-      ? formatRuntimeSummary({
-          runtimeType: resolution.suggested.runtime_type,
-          model: resolution.suggested.model,
-          effort: effortDisplayLabel(resolution.suggested.reasoning_effort, t),
-        })
-      : "";
+  const suggestedSummary = isPlainRecord(resolution?.suggested)
+    ? formatRuntimeSummary({
+        runtimeType: resolution.suggested.runtime_type,
+        model: resolution.suggested.model,
+        effort: effortDisplayLabel(resolution.suggested.reasoning_effort, t),
+      })
+    : "";
   const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
     draft.useCustomRuntime || useGlobalRuntimeOverride
       ? "explicit"
@@ -150,7 +161,7 @@ export function AgentPackageImportAgentCard({
           ) : null}
           <ActorAvatar
             actorId={`import:${item.slug}`}
-            avatarKey={manifest?.avatar_key}
+            avatarKey={avatarKey}
             kind="agent"
             name={displayName}
             showTitle={false}
@@ -175,9 +186,9 @@ export function AgentPackageImportAgentCard({
                 </span>
               ) : null}
             </div>
-            {manifest?.tagline || manifest?.description ? (
+            {subtitle ? (
               <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                {manifest.tagline || manifest.description}
+                {subtitle}
               </p>
             ) : null}
             <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
@@ -202,10 +213,10 @@ export function AgentPackageImportAgentCard({
                   })}
                 </span>
               ) : null}
-              {(manifest?.schedules_count ?? 0) > 0 ? (
+              {schedulesCount > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.routinesCountBadge, {
-                    count: manifest?.schedules_count ?? 0,
+                    count: schedulesCount,
                   })}
                 </span>
               ) : null}
@@ -214,10 +225,10 @@ export function AgentPackageImportAgentCard({
                   {t(m.agentSummaryLookAround)}
                 </span>
               ) : null}
-              {(manifest?.mcp_servers_count ?? 0) > 0 ? (
+              {mcpServersCount > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.agentSummaryMcps, {
-                    count: manifest?.mcp_servers_count ?? 0,
+                    count: mcpServersCount,
                   })}
                 </span>
               ) : null}
@@ -245,9 +256,9 @@ export function AgentPackageImportAgentCard({
         ) : null}
         {!draft.useCustomRuntime &&
         !useGlobalRuntimeOverride &&
-        resolution?.reason ? (
+        resolutionReason ? (
           <p className="text-muted-foreground [overflow-wrap:anywhere]">
-            {resolution.reason}
+            {resolutionReason}
           </p>
         ) : null}
       </div>
@@ -258,11 +269,11 @@ export function AgentPackageImportAgentCard({
           <div className="space-y-1 text-xs">
             <span className="block font-medium text-foreground">
               {t(m.conflictPolicyLabel)}
-              {item.existing_agent_name ? (
+              {existingAgentName ? (
                 <span className="ml-1.5 font-normal text-muted-foreground">
                   (
                   {t(m.conflictExistingHint, {
-                    name: item.existing_agent_name,
+                    name: existingAgentName,
                   })}
                   )
                 </span>
