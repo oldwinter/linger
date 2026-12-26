@@ -20,6 +20,15 @@ import {
   type BackToDraftSnapshot,
 } from "./question-sticky-context";
 
+const PROGRAMMATIC_SCROLL_TOP_TIMEOUT_MS = 800;
+const PROGRAMMATIC_SCROLL_TOP_EPSILON_PX = 2;
+
+interface ProgrammaticScrollTopGuard {
+  active: boolean;
+  lastScrollTop: number;
+  timerId: ReturnType<typeof setTimeout> | null;
+}
+
 interface StickyContextState {
   readonly backToDraft: BackToDraftSnapshot | null;
   readonly expanded: boolean;
@@ -108,9 +117,77 @@ export function useQuestionStickyContext({
     activeState.scopeKey,
   ]);
 
+  const programmaticScrollTopRef = useRef<ProgrammaticScrollTopGuard | null>(
+    null,
+  );
+
+  const clearProgrammaticScrollTopGuard = useCallback(() => {
+    const guard = programmaticScrollTopRef.current;
+    if (guard?.timerId !== null && guard?.timerId !== undefined) {
+      clearTimeout(guard.timerId);
+    }
+    programmaticScrollTopRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    clearProgrammaticScrollTopGuard();
+    return clearProgrammaticScrollTopGuard;
+  }, [clearProgrammaticScrollTopGuard, enabled, scopeKey]);
+
+  useEffect(() => {
+    if (!enabled || activeState.backToDraft === null) return;
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl) return;
+
+    const handleUserScrollInterrupt = () => {
+      clearProgrammaticScrollTopGuard();
+    };
+
+    scrollEl.addEventListener("wheel", handleUserScrollInterrupt, {
+      passive: true,
+    });
+    scrollEl.addEventListener("touchstart", handleUserScrollInterrupt, {
+      passive: true,
+    });
+    scrollEl.addEventListener("pointerdown", handleUserScrollInterrupt, {
+      passive: true,
+    });
+    return () => {
+      scrollEl.removeEventListener("wheel", handleUserScrollInterrupt);
+      scrollEl.removeEventListener("touchstart", handleUserScrollInterrupt);
+      scrollEl.removeEventListener("pointerdown", handleUserScrollInterrupt);
+    };
+  }, [
+    activeState.backToDraft,
+    clearProgrammaticScrollTopGuard,
+    enabled,
+    scrollContainerRef,
+  ]);
+
   const handleScroll = useCallback(() => {
     if (!enabled) return;
     const scrollEl = scrollContainerRef.current;
+    const guard = programmaticScrollTopRef.current;
+    if (guard?.active) {
+      const currentScrollTop = scrollEl?.scrollTop ?? 0;
+      if (currentScrollTop <= PROGRAMMATIC_SCROLL_TOP_EPSILON_PX) {
+        clearProgrammaticScrollTopGuard();
+        return;
+      }
+      if (currentScrollTop <= guard.lastScrollTop) {
+        guard.lastScrollTop = currentScrollTop;
+        return;
+      }
+      if (
+        currentScrollTop >
+        guard.lastScrollTop + PROGRAMMATIC_SCROLL_TOP_EPSILON_PX
+      ) {
+        clearProgrammaticScrollTopGuard();
+      } else {
+        return;
+      }
+    }
+
     const stemEl = stemRef.current;
     const past = isScrolledPastQuestionStem(scrollEl, stemEl);
     const prev = committedRef.current;
@@ -151,7 +228,13 @@ export function useQuestionStickyContext({
         scopeKey,
       };
     });
-  }, [enabled, scopeKey, scrollContainerRef, stemRef]);
+  }, [
+    clearProgrammaticScrollTopGuard,
+    enabled,
+    scopeKey,
+    scrollContainerRef,
+    stemRef,
+  ]);
 
   const collapsePreview = useCallback(() => {
     const selection = captureTextareaSelection(textareaRef.current);
@@ -165,6 +248,7 @@ export function useQuestionStickyContext({
   }, [scopeKey, textareaRef]);
 
   const handleBackToDraft = useCallback(() => {
+    clearProgrammaticScrollTopGuard();
     const snapshot = committedRef.current.backToDraft;
     if (!snapshot) return;
     const scrollEl = scrollContainerRef.current;
@@ -192,7 +276,13 @@ export function useQuestionStickyContext({
     restoreTextareaSelection(textareaRef.current, snapshot.selection, {
       forceFocus: true,
     });
-  }, [scopeKey, scrollContainerRef, stemRef, textareaRef]);
+  }, [
+    clearProgrammaticScrollTopGuard,
+    scopeKey,
+    scrollContainerRef,
+    stemRef,
+    textareaRef,
+  ]);
 
   const handleStripClick = useCallback(() => {
     if (!enabled) return;
@@ -210,10 +300,22 @@ export function useQuestionStickyContext({
     const previewHeight = computeQuestionPreviewHeightPx(measuredHeight);
 
     if (previewHeight === null) {
+      const currentScrollTop = scrollEl?.scrollTop ?? 0;
       const snapshot: BackToDraftSnapshot = {
-        scrollTop: scrollEl?.scrollTop ?? 0,
+        scrollTop: currentScrollTop,
         selection,
       };
+      clearProgrammaticScrollTopGuard();
+      if (scrollEl && currentScrollTop > PROGRAMMATIC_SCROLL_TOP_EPSILON_PX) {
+        const timerId = setTimeout(() => {
+          programmaticScrollTopRef.current = null;
+        }, PROGRAMMATIC_SCROLL_TOP_TIMEOUT_MS);
+        programmaticScrollTopRef.current = {
+          active: true,
+          lastScrollTop: currentScrollTop,
+          timerId,
+        };
+      }
       committedRef.current = {
         backToDraft: snapshot,
         expanded: false,
@@ -232,9 +334,16 @@ export function useQuestionStickyContext({
         };
       });
       scrollContainerToTop(scrollEl, true);
+      if (
+        scrollEl &&
+        scrollEl.scrollTop <= PROGRAMMATIC_SCROLL_TOP_EPSILON_PX
+      ) {
+        clearProgrammaticScrollTopGuard();
+      }
       return;
     }
 
+    clearProgrammaticScrollTopGuard();
     const prev = committedRef.current;
     const nextExpanded = prev.scopeKey === scopeKey ? !prev.expanded : true;
     committedRef.current = {
@@ -255,7 +364,13 @@ export function useQuestionStickyContext({
       };
     });
     restoreTextareaSelection(textareaRef.current, selection);
-  }, [enabled, scopeKey, scrollContainerRef, textareaRef]);
+  }, [
+    clearProgrammaticScrollTopGuard,
+    enabled,
+    scopeKey,
+    scrollContainerRef,
+    textareaRef,
+  ]);
 
   // Escape collapses an expanded in-place preview (yielding to IME and any
   // stacked modal above), and Enter/Escape restores the saved draft position

@@ -737,4 +737,134 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
     scrollContainerToTop(container, true);
     expect(container.scrollTop).toBe(0);
   });
+
+  it("keeps Back to draft visible across real-browser asynchronous smooth-scroll intermediate frames and still restores exact scrollTop, focus, and selection", () => {
+    render(
+      <QuestionDecision
+        card={makeQuestionCard()}
+        currentActorId={OWNER.id}
+        messageId="msg-smooth-frames"
+        onDecision={vi.fn()}
+        roomId="room-1"
+        tenantId="tenant-a"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Other…" }));
+    const textarea = screen.getByTestId<HTMLTextAreaElement>(
+      "question-other-textarea",
+    );
+    fireEvent.change(textarea, {
+      target: { value: "Smooth scroll draft selection text" },
+    });
+    textarea.focus();
+    textarea.setSelectionRange(7, 19);
+
+    const scrollBody = screen.getByTestId("question-card-scroll-body");
+    setScrollContainerHeight(scrollBody, 132);
+    const smoothScrollTo = vi.fn();
+    scrollBody.scrollTo = smoothScrollTo;
+
+    scrollBody.scrollTop = 148;
+    fireEvent.scroll(scrollBody);
+
+    // Clicking the sticky strip starts asynchronous smooth scroll (scrollTop remains 148 initially).
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    expect(smoothScrollTo).toHaveBeenCalledWith({ behavior: "smooth", top: 0 });
+    expect(scrollBody.scrollTop).toBe(148);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    // Intermediate upward smooth-scroll frames must NOT dismiss Back to draft.
+    scrollBody.scrollTop = 122;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    scrollBody.scrollTop = 60;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    scrollBody.scrollTop = 0;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    // Clicking Back to draft restores exact saved scrollTop, focus, and selection.
+    textarea.blur();
+    fireEvent.click(screen.getByTestId("question-back-to-draft-button"));
+    expect(scrollBody.scrollTop).toBe(148);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(7);
+    expect(textarea.selectionEnd).toBe(19);
+    expect(
+      screen.queryByTestId("question-back-to-draft-button"),
+    ).not.toBeInTheDocument();
+
+    // Repeat and verify Escape restores exact state after intermediate smooth frames.
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    scrollBody.scrollTop = 122;
+    fireEvent.scroll(scrollBody);
+    scrollBody.scrollTop = 60;
+    fireEvent.scroll(scrollBody);
+    scrollBody.scrollTop = 0;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    textarea.blur();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(scrollBody.scrollTop).toBe(148);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(7);
+    expect(textarea.selectionEnd).toBe(19);
+  });
+
+  it("clears the smooth-scroll guard immediately on user wheel interruption or downward reverse scroll so manual scrolling dismisses Back to draft", () => {
+    render(
+      <QuestionDecision
+        card={makeQuestionCard()}
+        currentActorId={OWNER.id}
+        messageId="msg-smooth-interrupt"
+        onDecision={vi.fn()}
+        roomId="room-1"
+        tenantId="tenant-a"
+      />,
+    );
+
+    const scrollBody = screen.getByTestId("question-card-scroll-body");
+    setScrollContainerHeight(scrollBody, 132);
+    scrollBody.scrollTo = vi.fn();
+
+    // Case 1: User wheel interruption immediately clears the guard.
+    scrollBody.scrollTop = 148;
+    fireEvent.scroll(scrollBody);
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    scrollBody.scrollTop = 110;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    fireEvent.wheel(scrollBody);
+    scrollBody.scrollTop = 104;
+    fireEvent.scroll(scrollBody);
+    expect(
+      screen.queryByTestId("question-back-to-draft-button"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("question-sticky-context-strip")).toBeVisible();
+
+    // Case 2: Downward reverse scroll (scrollTop > lastScrollTop + 2) clears the guard.
+    scrollBody.scrollTop = 148;
+    fireEvent.scroll(scrollBody);
+    fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    scrollBody.scrollTop = 96;
+    fireEvent.scroll(scrollBody);
+    expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
+
+    scrollBody.scrollTop = 104;
+    fireEvent.scroll(scrollBody);
+    expect(
+      screen.queryByTestId("question-back-to-draft-button"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("question-sticky-context-strip")).toBeVisible();
+  });
 });
