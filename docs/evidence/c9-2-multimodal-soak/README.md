@@ -17,17 +17,17 @@ Every gate emits a strict tri-state status: `"pass" | "fail" | "unmeasured"`.
 
 ## Scope & Hard Metric Gates
 
-| Gate | Threshold | Purpose |
-| --- | --- | --- |
-| Warm Chat TTFT (P50) | `<= 1000 ms` | Keep multi-turn local chat responsive under mixed load |
-| Chat Decode Throughput | `>= 1.0 tok/s` | Detect stalled or thrashing decode loops |
-| Chat Mid-Stream Cancel | `0` leaked slots | Ensure client disconnects release gateway concurrency gates cleanly |
-| Embeddings / TTS Error Rate | `<= 2%` | Exclude intentional crash-window probes |
-| Local OCR Quality (CER) | `<= 0.10` (`>= 90%` accuracy) | Matches `#43` local annotation studio OCR bar (`--corpus-dir` required in live mode) |
-| Local ASR Quality (WER) | `<= 0.15` (CJK-aware) | Matches `#43` local video subtitle seek bar (`--corpus-dir` required in live mode) |
-| Peak RSS & OOM Events | `<= 15.5 GiB` & `0` OOM | Matches `multimodal.Default24GBSafeBudgetBytes` on 24 GiB Macs (`--target-pid` required in live mode) |
-| `SIGKILL` Crash Self-Heal | `<= 3` attempts + epoch fencing | Verifies `#2011` bounded exponential backoff and stale-epoch rejection (`--mode mock` only) |
-| Post-Exit Orphan Processes | `=== 0` | Verifies clean process-group teardown on exit (`--mode mock`; live mode detects defunct children under `--target-pid`) |
+| Gate                        | Threshold                       | Purpose                                                                                                                |
+| --------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Warm Chat TTFT (P50)        | `<= 1000 ms`                    | Keep multi-turn local chat responsive under mixed load                                                                 |
+| Chat Decode Throughput      | `>= 1.0 tok/s`                  | Detect stalled or thrashing decode loops                                                                               |
+| Chat Mid-Stream Cancel      | `0` leaked slots                | Ensure client disconnects release gateway concurrency gates cleanly                                                    |
+| Embeddings / TTS Error Rate | `<= 2%`                         | Exclude intentional crash-window probes                                                                                |
+| Local OCR Quality (CER)     | `<= 0.10` (`>= 90%` accuracy)   | Matches `#43` local annotation studio OCR bar (`--corpus-dir` required in live mode)                                   |
+| Local ASR Quality (WER)     | `<= 0.15` (CJK-aware)           | Matches `#43` local video subtitle seek bar (`--corpus-dir` required in live mode)                                     |
+| Peak RSS & OOM Events       | `<= 15.5 GiB` & `0` OOM         | Matches `multimodal.Default24GBSafeBudgetBytes` on 24 GiB Macs (`--target-pid` required in live mode)                  |
+| `SIGKILL` Crash Self-Heal   | `<= 3` attempts + epoch fencing | Verifies `#2011` bounded exponential backoff and stale-epoch rejection (`--mode mock` only)                            |
+| Post-Exit Orphan Processes  | `=== 0`                         | Verifies clean process-group teardown on exit (`--mode mock`; live mode detects defunct children under `--target-pid`) |
 
 ## `#1995` Hardware Fit Stop-Loss Calibration (`<= 24 GiB` Hosts)
 

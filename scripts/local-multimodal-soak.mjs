@@ -140,10 +140,7 @@ export function computeCER(reference, hypothesis) {
 }
 
 function tokenizeWordsCjkAware(text) {
-  const normalized = normalizeEvalText(text).replace(
-    /[^\p{L}\p{N}\s]+/gu,
-    " ",
-  );
+  const normalized = normalizeEvalText(text).replace(/[^\p{L}\p{N}\s]+/gu, " ");
   const tokens = [];
   for (const part of normalized.split(/\s+/u)) {
     if (!part) continue;
@@ -190,7 +187,12 @@ export function detectImageMimeType(buf) {
   ) {
     return "image/png";
   }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+  if (
+    buf.length >= 3 &&
+    buf[0] === 0xff &&
+    buf[1] === 0xd8 &&
+    buf[2] === 0xff
+  ) {
     return "image/jpeg";
   }
   if (
@@ -205,8 +207,14 @@ export function detectImageMimeType(buf) {
   }
   if (
     buf.length >= 4 &&
-    ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
-      (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))
+    ((buf[0] === 0x49 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x2a &&
+      buf[3] === 0x00) ||
+      (buf[0] === 0x4d &&
+        buf[1] === 0x4d &&
+        buf[2] === 0x00 &&
+        buf[3] === 0x2a))
   ) {
     return "image/tiff";
   }
@@ -546,6 +554,7 @@ function sampleProcessTreeMetrics(rootPids) {
     const raw = execFileSync("ps", ["-Ao", "pid=,ppid=,rss=,stat="], {
       encoding: "utf8",
       timeout: 3000,
+      windowsHide: true,
     });
     return computeProcessTreeMetrics(raw, rootPids);
   } catch {
@@ -564,9 +573,13 @@ async function readContainedCorpusFile(rootReal, relPath, maxBytes) {
   }
   const candidate = path.resolve(rootReal, trimmed);
   const resolved = await realpath(candidate);
-  const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  const prefix = rootReal.endsWith(path.sep)
+    ? rootReal
+    : `${rootReal}${path.sep}`;
   if (!resolved.startsWith(prefix)) {
-    throw new Error(`Corpus file escapes corpus root via symlink: "${trimmed}"`);
+    throw new Error(
+      `Corpus file escapes corpus root via symlink: "${trimmed}"`,
+    );
   }
   const info = await stat(resolved);
   if (!info.isFile()) {
@@ -598,6 +611,7 @@ export async function loadLabeledCorpus(corpusDir) {
   } catch (err) {
     throw new Error(
       `Invalid JSON in corpus manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
     );
   }
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
@@ -680,7 +694,8 @@ export function evaluateHardwareFitFeedback({
   for (const [modality, stats] of Object.entries(modalityStats)) {
     const coldStartMs = Number(stats?.coldStartMs ?? 0);
     const hasColdStart =
-      typeof stats?.coldStartMs === "number" && Number.isFinite(stats.coldStartMs);
+      typeof stats?.coldStartMs === "number" &&
+      Number.isFinite(stats.coldStartMs);
     const breachesColdStart =
       constrained24GB &&
       hasColdStart &&
@@ -738,6 +753,7 @@ function sampleVmStatDarwin() {
     const raw = execFileSync("vm_stat", [], {
       encoding: "utf8",
       timeout: 3000,
+      windowsHide: true,
     });
     const readCount = (label) => {
       const re = new RegExp(`${label}:\\s+(\\d+)\\.`, "iu");
@@ -959,6 +975,7 @@ export async function startSupervisedMockGateway() {
     const child = spawn(process.execPath, ["-e", workerCode], {
       env: { ...process.env, SOAK_EPOCH: String(epoch) },
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     spawnedPids.push(child.pid);
 
@@ -984,7 +1001,9 @@ export async function startSupervisedMockGateway() {
       child.once("exit", (code, sig) => {
         clearTimeout(timer);
         reject(
-          new Error(`Mock worker exited before ready (code=${code}, sig=${sig})`),
+          new Error(
+            `Mock worker exited before ready (code=${code}, sig=${sig})`,
+          ),
         );
       });
     });
@@ -1076,16 +1095,13 @@ export async function startSupervisedMockGateway() {
     });
 
     try {
-      const upstream = await fetch(
-        `http://127.0.0.1:${workerPort}${req.url}`,
-        {
-          method: req.method,
-          headers,
-          body:
-            req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
-          signal: controller.signal,
-        },
-      );
+      const upstream = await fetch(`http://127.0.0.1:${workerPort}${req.url}`, {
+        method: req.method,
+        headers,
+        body:
+          req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
+        signal: controller.signal,
+      });
       const respEpoch = Number(
         upstream.headers.get("x-linger-worker-epoch") || "0",
       );
@@ -1225,10 +1241,7 @@ export async function startSupervisedMockGateway() {
       if (typeof proxyServer.closeAllConnections === "function") {
         proxyServer.closeAllConnections();
       }
-      await Promise.race([
-        closeDone,
-        new Promise((r) => setTimeout(r, 1000)),
-      ]);
+      await Promise.race([closeDone, new Promise((r) => setTimeout(r, 1000))]);
       for (const pid of spawnedPids) {
         if (exitedPids.has(pid)) continue;
         try {
@@ -1408,7 +1421,8 @@ async function runEmbeddingProbe(baseUrl, apiKey, model) {
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
     body: JSON.stringify({
       model,
-      input: "24 GiB Apple Silicon unified memory multimodal gateway soak check",
+      input:
+        "24 GiB Apple Silicon unified memory multimodal gateway soak check",
     }),
   });
   const latencyMs = performance.now() - started;
@@ -1456,7 +1470,8 @@ async function runAsrProbe(
   const text = hasTextField ? doc.text : "";
   const hasSegments = Array.isArray(doc?.segments);
   const requireNonEmptyText = Boolean(expectedText);
-  const ok = hasTextField && hasSegments && (!requireNonEmptyText || text.length > 0);
+  const ok =
+    hasTextField && hasSegments && (!requireNonEmptyText || text.length > 0);
   const wer = expectedText ? computeWER(expectedText, text) : null;
   return { ok, latencyMs, wer };
 }
@@ -1542,7 +1557,8 @@ async function runOcrProbe(
   const hasTextField = typeof doc?.text === "string";
   const text = hasTextField ? doc.text : "";
   const requireNonEmptyText = Boolean(expectedText);
-  const ok = hasLines && hasTextField && (!requireNonEmptyText || text.length > 0);
+  const ok =
+    hasLines && hasTextField && (!requireNonEmptyText || text.length > 0);
   const cer = expectedText ? computeCER(expectedText, text) : null;
   return { ok, latencyMs, cer };
 }
@@ -1780,7 +1796,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
           expectedText = item.expectedText;
         } else {
           wavBuf = syntheticWavFixtures[asrIdx];
-          expectedText = isMock ? ASR_QUALITY_CORPUS[asrIdx].expectedText : null;
+          expectedText = isMock
+            ? ASR_QUALITY_CORPUS[asrIdx].expectedText
+            : null;
         }
         const asrRes = await runAsrProbe(
           baseUrl,
@@ -1825,7 +1843,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
           expectedText = item.expectedText;
         } else {
           imgBuf = syntheticPngFixtures[ocrIdx];
-          expectedText = isMock ? OCR_QUALITY_CORPUS[ocrIdx].expectedText : null;
+          expectedText = isMock
+            ? OCR_QUALITY_CORPUS[ocrIdx].expectedText
+            : null;
         }
         const ocrRes = await runOcrProbe(
           baseUrl,
@@ -1935,9 +1955,13 @@ export async function runMultimodalSoak(opts, deps = {}) {
     const meanAsrWer = asrWers.length > 0 ? roundNum(mean(asrWers), 4) : null;
 
     const peakRssGiB =
-      measuredPeakRssBytes !== null ? roundNum(measuredPeakRssBytes / GIB, 3) : null;
+      measuredPeakRssBytes !== null
+        ? roundNum(measuredPeakRssBytes / GIB, 3)
+        : null;
     const peakRssMiB =
-      measuredPeakRssBytes !== null ? roundNum(measuredPeakRssBytes / MIB, 1) : null;
+      measuredPeakRssBytes !== null
+        ? roundNum(measuredPeakRssBytes / MIB, 1)
+        : null;
 
     const llmEvictionRate =
       chatStateObservations >= 2
@@ -1946,7 +1970,13 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
     const injectedCount = isMock ? sigkillEvents.length : 0;
     const recoveredCount = isMock ? recoverySummary.recoveryHistory.length : 0;
-    const oomEvents = isMock ? 0 : hasLiveTargetPidSampling ? (targetRootDisappeared ? 1 : 0) : null;
+    const oomEvents = isMock
+      ? 0
+      : hasLiveTargetPidSampling
+        ? targetRootDisappeared
+          ? 1
+          : 0
+        : null;
 
     // Tri-state gate evaluation: "pass" | "fail" | "unmeasured" (zero false greens).
     const chatStatus =
@@ -2008,7 +2038,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
         ? "unmeasured"
         : peakRssGiB <= C9_2_SOAK_THRESHOLDS.maxPeakRssGiB &&
             !targetRootDisappeared &&
-            (oomEvents === null || oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents)
+            (oomEvents === null ||
+              oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents)
           ? "pass"
           : "fail";
 
@@ -2099,8 +2130,12 @@ export async function runMultimodalSoak(opts, deps = {}) {
         embeddings: {
           total: embedTotal,
           ok: embedOk,
-          p50Ms: embedLat.length ? roundNum(percentile(embedLat, 0.5), 1) : null,
-          p95Ms: embedLat.length ? roundNum(percentile(embedLat, 0.95), 1) : null,
+          p50Ms: embedLat.length
+            ? roundNum(percentile(embedLat, 0.5), 1)
+            : null,
+          p95Ms: embedLat.length
+            ? roundNum(percentile(embedLat, 0.95), 1)
+            : null,
         },
         asr: {
           total: asrTotal,
@@ -2235,7 +2270,8 @@ Exit codes:
 
 const isMain =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) ===
+    path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
   try {
