@@ -307,12 +307,20 @@ fun MoreScreen(
                             TownHairline(startInset = 37.dp)
                             WorkspaceRow(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings), { page = MorePage.SETTINGS })
                         }
-                        if (modes?.session?.policy?.showTerminals != false) {
+                        val showWorkspace = modes?.session?.policy?.showWorkspaceBrowser != false
+                        val showTerminals = modes?.session?.policy?.showTerminals != false
+                        if (showWorkspace || showTerminals) {
                             SectionEyebrow(stringResource(R.string.workspace_more_section))
                             Column {
-                                WorkspaceRow(R.drawable.ic_town_folder, stringResource(R.string.graphite_device_files), onOpenWorkspace)
-                                TownHairline(startInset = 37.dp)
-                                WorkspaceRow(R.drawable.ic_town_terminal, stringResource(R.string.terminals_title), onOpenTerminals)
+                                if (showWorkspace) {
+                                    WorkspaceRow(R.drawable.ic_town_folder, stringResource(R.string.graphite_device_files), onOpenWorkspace)
+                                }
+                                if (showWorkspace && showTerminals) {
+                                    TownHairline(startInset = 37.dp)
+                                }
+                                if (showTerminals) {
+                                    WorkspaceRow(R.drawable.ic_town_terminal, stringResource(R.string.terminals_title), onOpenTerminals)
+                                }
                             }
                         }
 

@@ -496,16 +496,13 @@ private fun RuntimePermissionBody(
 ) {
     val colors = TownTheme.colors
     val simplify = LocalModes.current?.session?.policy?.simplifyApprovalCards == true
+    val everyday = payload.everydayDetails
     var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     var lightboxPreview by remember(card.decisionId) { mutableStateOf<ImageBitmap?>(null) }
     var showLightbox by remember(card.decisionId) { mutableStateOf(false) }
 
     val appLabel = payload.computerApp?.let { it.appName.ifBlank { it.bundleId } }.orEmpty()
     val everydayAppLabel = payload.computerApp?.appName?.trim().orEmpty()
-    val hasTechnicalDetails = payload.hasExpandableDetails ||
-        payload.input.isNotBlank() ||
-        !payload.cwd.isNullOrBlank() ||
-        payload.tool.isNotBlank()
 
     if (simplify) {
         if (everydayAppLabel.isNotEmpty()) {
@@ -555,7 +552,7 @@ private fun RuntimePermissionBody(
     }
 
     if (simplify) {
-        val summaryRes = if (!payload.patch.isNullOrBlank()) {
+        val summaryRes = if (everyday.isFileChangeSummary) {
             R.string.mode_approval_file_change_summary
         } else {
             R.string.mode_approval_run_action_summary
@@ -599,7 +596,7 @@ private fun RuntimePermissionBody(
         }
     }
 
-    if (if (simplify) hasTechnicalDetails else payload.hasExpandableDetails) {
+    if (if (simplify) everyday.hasTechnicalDetails else payload.hasExpandableDetails) {
         DecisionDetailsToggleRow(
             label = stringResource(
                 if (simplify) {
@@ -614,10 +611,15 @@ private fun RuntimePermissionBody(
 
         AnimatedVisibility(visible = expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (simplify && payload.tool.isNotBlank()) {
-                    TownBadge(label = stringResource(R.string.decisions_tool_label, payload.tool))
+                if (simplify && everyday.tool.isNotEmpty()) {
+                    TownBadge(label = stringResource(R.string.decisions_tool_label, everyday.tool))
                 }
-                if (payload.input.isNotBlank() && (simplify || payload.input.contains('\n') || payload.input.length > 48)) {
+                val showCommandOrCwd = if (simplify) {
+                    everyday.hasCommandOrCwdBox
+                } else {
+                    everyday.input.isNotEmpty() && (everyday.input.contains('\n') || everyday.input.length > 48)
+                }
+                if (showCommandOrCwd) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -626,31 +628,33 @@ private fun RuntimePermissionBody(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = payload.input,
-                            style = TownTheme.typography.code,
-                            color = colors.ink,
-                        )
-                        if (simplify && !payload.cwd.isNullOrBlank()) {
+                        if (everyday.input.isNotEmpty()) {
                             Text(
-                                text = payload.cwd,
+                                text = everyday.input,
+                                style = TownTheme.typography.code,
+                                color = colors.ink,
+                            )
+                        }
+                        if (simplify && everyday.cwd.isNotEmpty()) {
+                            Text(
+                                text = everyday.cwd,
                                 style = TownTheme.typography.code.copy(fontSize = 10.5.sp),
                                 color = colors.inkMuted,
                             )
                         }
                     }
                 }
-                if (!payload.patch.isNullOrBlank()) {
-                    DecisionDiffPlate(diff = payload.patch)
+                if (everyday.patch.isNotEmpty()) {
+                    DecisionDiffPlate(diff = everyday.patch)
                 }
-                if (payload.script != null) {
+                if (payload.script != null && everyday.hasScript) {
                     DecisionScriptPlate(
                         path = payload.script.path,
                         sha256 = payload.script.sha256,
                         body = payload.script.body,
                     )
                 }
-                if (payload.rationale.isNotBlank()) {
+                if (everyday.rationale.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = stringResource(R.string.decisions_rationale_label),
@@ -658,7 +662,7 @@ private fun RuntimePermissionBody(
                             color = colors.inkMuted,
                         )
                         Text(
-                            text = payload.rationale,
+                            text = everyday.rationale,
                             style = TownTheme.typography.meta,
                             color = colors.ink,
                         )

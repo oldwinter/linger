@@ -244,6 +244,7 @@ public struct DecisionCardView: View {
                 fetchScreenshot: fetchScreenshot,
                 onDispatch: dispatchSubmission
             )
+            .id(card.decisionId)
 
         case .connectorWrite(let payload):
             ConnectorWriteReviewView(
@@ -414,6 +415,7 @@ public struct DecisionCardView: View {
                 },
                 onDispatch: dispatchSubmission
             )
+            .id(card.decisionId)
 
         case .unknown(let unknownPayload):
             // Fail-closed fallback: never renders an Approve CTA; clear summary + safe Deny when pending.
@@ -509,12 +511,9 @@ private struct RuntimePermissionBody: View {
 
     var body: some View {
         let simplify = layoutPolicy.simplifyApprovalCards
+        let everyday = payload.everydayDetails
         let appLabel = payload.computerApp.map { $0.appName.isEmpty ? $0.bundleId : $0.appName } ?? ""
         let everydayAppLabel = payload.computerApp?.appName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasTechnicalDetails = payload.hasExpandableDetails
-            || !payload.input.isEmpty
-            || (payload.cwd?.isEmpty == false)
-            || !payload.tool.isEmpty
         VStack(alignment: .leading, spacing: 8) {
             if simplify {
                 if !everydayAppLabel.isEmpty {
@@ -551,7 +550,7 @@ private struct RuntimePermissionBody: View {
             }
 
             if simplify {
-                let summaryKey = (payload.patch?.isEmpty == false)
+                let summaryKey = everyday.isFileChangeSummary
                     ? "mode_approval_file_change_summary"
                     : "mode_approval_run_action_summary"
                 Text(TownL10n.string(summaryKey, language: language))
@@ -580,7 +579,7 @@ private struct RuntimePermissionBody: View {
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
             }
 
-            if simplify ? hasTechnicalDetails : payload.hasExpandableDetails {
+            if simplify ? everyday.hasTechnicalDetails : payload.hasExpandableDetails {
                 DecisionDetailsToggleRow(
                     label: simplify
                         ? TownL10n.string(expanded ? "mode_approval_hide_details" : "mode_approval_view_details", language: language)
@@ -592,16 +591,18 @@ private struct RuntimePermissionBody: View {
 
                 if expanded {
                     VStack(alignment: .leading, spacing: 8) {
-                        if simplify && !payload.tool.isEmpty {
-                            TownBadge(label: TownL10n.format("decisions_tool_label", language: language, payload.tool))
+                        if simplify && !everyday.tool.isEmpty {
+                            TownBadge(label: TownL10n.format("decisions_tool_label", language: language, everyday.tool))
                         }
-                        if !payload.input.isEmpty && (simplify || payload.input.contains("\n") || payload.input.count > 48) {
+                        if simplify ? everyday.hasCommandOrCwdBox : (!everyday.input.isEmpty && (everyday.input.contains("\n") || everyday.input.count > 48)) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(payload.input)
-                                    .font(TownTypography.code)
-                                    .foregroundStyle(colors.ink)
-                                if simplify, let cwd = payload.cwd, !cwd.isEmpty {
-                                    Text(cwd)
+                                if !everyday.input.isEmpty {
+                                    Text(everyday.input)
+                                        .font(TownTypography.code)
+                                        .foregroundStyle(colors.ink)
+                                }
+                                if simplify && !everyday.cwd.isEmpty {
+                                    Text(everyday.cwd)
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(colors.inkMuted)
                                 }
@@ -610,18 +611,18 @@ private struct RuntimePermissionBody: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
                         }
-                        if let patch = payload.patch, !patch.isEmpty {
-                            DecisionDiffPlate(diff: patch)
+                        if !everyday.patch.isEmpty {
+                            DecisionDiffPlate(diff: everyday.patch)
                         }
-                        if let script = payload.script {
+                        if let script = payload.script, everyday.hasScript {
                             DecisionScriptPlate(path: script.path, sha256: script.sha256, body: script.body)
                         }
-                        if !payload.rationale.isEmpty {
+                        if !everyday.rationale.isEmpty {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(TownL10n.string("decisions_rationale_label", language: language))
                                     .font(TownTypography.badge)
                                     .foregroundStyle(colors.inkMuted)
-                                Text(payload.rationale)
+                                Text(everyday.rationale)
                                     .font(TownTypography.meta)
                                     .foregroundStyle(colors.ink)
                                     .fixedSize(horizontal: false, vertical: true)

@@ -242,4 +242,88 @@ class InterfaceModeTest {
         }
         assertEquals(AppRoute.Main(RootTab.FEED), LingerUiState().route)
     }
+
+    @Test
+    fun everydayModeExcludesBlockedTerminalsFromOverviewAndPendingCount() {
+        val term = BlockedTerminalDto(
+            id = "term_1",
+            address = "herdr://term_1",
+            computerId = "comp_1",
+            computerName = "Studio Mac",
+            name = "Gradle build",
+            snoozed = false,
+        )
+        val liveOnlyTerminal = LiveScopeDto(
+            blockedTerminals = listOf(term),
+            needsYouAvailable = true,
+            needsYouCounts = NeedsYouInboxCountsDto(needsYou = 1),
+        )
+        val everydayProjection = dev.oldwinter.lingerx.ui.screens.projectLiveOverview(
+            scope = liveOnlyTerminal,
+            includeTerminals = false,
+        )
+        assertTrue(everydayProjection.terminals.isEmpty())
+        assertEquals(0, everydayProjection.needs)
+        assertTrue(everydayProjection.isEmpty)
+
+        val engineeringProjection = dev.oldwinter.lingerx.ui.screens.projectLiveOverview(
+            scope = liveOnlyTerminal,
+            includeTerminals = true,
+        )
+        assertEquals(1, engineeringProjection.terminals.size)
+        assertEquals(1, engineeringProjection.needs)
+        assertFalse(engineeringProjection.isEmpty)
+
+        val stateWithTerminalAndDecision = LingerUiState(
+            core = paired.copy(
+                pendingDecisionCount = 1,
+                blockedTerminalCount = 2,
+                needsYouAvailable = true,
+                needsYouCounts = NeedsYouInboxCountsDto(needsYou = 3),
+            ),
+            liveScope = liveOnlyTerminal.copy(
+                pendingDecisions = listOf(PendingDecisionDto(roomId = "room_1")),
+                needsYouCounts = NeedsYouInboxCountsDto(needsYou = 3),
+            ),
+        )
+        assertEquals(1, stateWithTerminalAndDecision.pendingCount(includeTerminals = false))
+        assertEquals(3, stateWithTerminalAndDecision.pendingCount(includeTerminals = true))
+    }
+
+    @Test
+    fun everydayRuntimePermissionDetailsTrimWhitespaceAndRenderCwdIndependently() {
+        // (a) Empty/whitespace input + non-empty cwd renders cwd independently.
+        val cwdOnly = DecisionCardPayload.RuntimePermission(
+            kind = "shell",
+            tool = "  ",
+            title = "Run check",
+            rationale = "",
+            input = "   \n  ",
+            cwd = "  /workspace/mobile  ",
+            patch = null,
+        )
+        val cwdDetails = cwdOnly.everydayDetails
+        assertTrue(cwdDetails.hasTechnicalDetails)
+        assertTrue(cwdDetails.hasCommandOrCwdBox)
+        assertEquals("", cwdDetails.input)
+        assertEquals("/workspace/mobile", cwdDetails.cwd)
+        assertEquals("", cwdDetails.tool)
+        assertFalse(cwdDetails.isFileChangeSummary)
+
+        // (b) Whitespace-only tool/input/cwd/patch/rationale hides View details cleanly.
+        val whitespaceOnly = DecisionCardPayload.RuntimePermission(
+            kind = "shell",
+            tool = " \t\n ",
+            title = "Run check",
+            rationale = "  \n ",
+            input = "   \n\t  ",
+            cwd = " \t ",
+            patch = "   \n ",
+        )
+        val emptyDetails = whitespaceOnly.everydayDetails
+        assertFalse(emptyDetails.hasTechnicalDetails)
+        assertFalse(emptyDetails.hasCommandOrCwdBox)
+        assertFalse(emptyDetails.isFileChangeSummary)
+        assertFalse(whitespaceOnly.hasExpandableDetails)
+    }
 }

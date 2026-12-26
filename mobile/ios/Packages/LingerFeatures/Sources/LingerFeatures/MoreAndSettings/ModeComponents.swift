@@ -98,7 +98,7 @@ public struct InterfaceLayoutSwitcherCard: View {
                 Text(summary)
                     .font(.system(size: 11.5))
                     .foregroundStyle(colors.inkMuted)
-                    .lineLimit(4)
+                    .lineLimit(nil)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
 

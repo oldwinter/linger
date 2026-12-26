@@ -257,4 +257,88 @@ final class Wave2InterfaceModeTests: XCTestCase {
             }
         }
     }
+
+    func testEverydayLiveOverviewAndNeedsYouCountExcludeBlockedTerminals() {
+        let terminal = BlockedTerminalDTO(
+            id: "term_1",
+            computerId: "comp_1",
+            computerName: "Studio Mac",
+            address: "herdr://term_1",
+            name: "Cargo build",
+            roomId: "room_term_only",
+            roomName: "Build Terminal",
+            snoozed: false
+        )
+        let scope = LiveScopeDTO(blockedTerminals: [terminal])
+
+        // Everyday Mode: only blocked terminals exist -> snapshot must be empty, count 0, room facet excluded.
+        let everydaySnapshot = LiveOverviewEngine.project(
+            scope: scope,
+            filters: LiveOpsFilterState(),
+            includeTerminals: false
+        )
+        XCTAssertTrue(everydaySnapshot.blockedTerminals.isEmpty)
+        XCTAssertEqual(everydaySnapshot.needsConfirmationCount, 0)
+        XCTAssertEqual(everydaySnapshot.totalVisibleCount, 0)
+        XCTAssertTrue(everydaySnapshot.isEmpty)
+        XCTAssertTrue(LiveOverviewEngine.availableRooms(scope: scope, roomNames: [:], includeTerminals: false).isEmpty)
+        XCTAssertEqual(LiveRunsOrdering.needsYouCount(scope, blockedTerminalCount: 1, includeTerminals: false), 0)
+
+        // Engineering Mode: blocked terminals are preserved in counts, rows, and facets.
+        let engineeringSnapshot = LiveOverviewEngine.project(
+            scope: scope,
+            filters: LiveOpsFilterState(),
+            includeTerminals: true
+        )
+        XCTAssertEqual(engineeringSnapshot.blockedTerminals.count, 1)
+        XCTAssertEqual(engineeringSnapshot.needsConfirmationCount, 1)
+        XCTAssertEqual(engineeringSnapshot.totalVisibleCount, 1)
+        XCTAssertFalse(engineeringSnapshot.isEmpty)
+        XCTAssertEqual(LiveOverviewEngine.availableRooms(scope: scope, roomNames: [:], includeTerminals: true).count, 1)
+        XCTAssertEqual(LiveRunsOrdering.needsYouCount(scope, blockedTerminalCount: 1, includeTerminals: true), 1)
+    }
+
+    func testEverydayRuntimePermissionDetailsTrimWhitespaceAndRenderCwdIndependently() {
+        // (a) Empty input + non-empty cwd: details box must show cwd independently.
+        let cwdOnly = RuntimePermissionPayload(
+            kind: "shell",
+            tool: "  ",
+            title: "Run check",
+            rationale: "",
+            input: "   \n  ",
+            cwd: "  /workspace/mobile  ",
+            patch: nil,
+            page: nil,
+            screenshot: nil,
+            script: nil,
+            computerApp: nil
+        )
+        let cwdDetails = cwdOnly.everydayDetails
+        XCTAssertTrue(cwdDetails.hasTechnicalDetails)
+        XCTAssertTrue(cwdDetails.hasCommandOrCwdBox)
+        XCTAssertEqual(cwdDetails.input, "")
+        XCTAssertEqual(cwdDetails.cwd, "/workspace/mobile")
+        XCTAssertEqual(cwdDetails.tool, "")
+        XCTAssertFalse(cwdDetails.isFileChangeSummary)
+
+        // (b) Whitespace-only tool/input/cwd/patch/rationale: no empty View details section.
+        let whitespaceOnly = RuntimePermissionPayload(
+            kind: "shell",
+            tool: " \t\n ",
+            title: "Run check",
+            rationale: "  \n ",
+            input: "   \n\t  ",
+            cwd: " \t ",
+            patch: "   \n ",
+            page: nil,
+            screenshot: nil,
+            script: nil,
+            computerApp: nil
+        )
+        let emptyDetails = whitespaceOnly.everydayDetails
+        XCTAssertFalse(emptyDetails.hasTechnicalDetails)
+        XCTAssertFalse(emptyDetails.hasCommandOrCwdBox)
+        XCTAssertFalse(emptyDetails.isFileChangeSummary)
+        XCTAssertFalse(whitespaceOnly.hasExpandableDetails)
+    }
 }

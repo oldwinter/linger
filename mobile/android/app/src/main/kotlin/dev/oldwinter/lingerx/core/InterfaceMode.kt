@@ -282,13 +282,19 @@ internal fun ActionResponseDto.confirmsTerminalAction(type: String): Boolean {
 
 internal val rootDestinations = listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.MORE)
 
-internal fun LingerUiState.pendingCount(): Int =
-    maxOf(
-        maxOf(core.pendingDecisionCount, liveScope.pendingDecisions.size, roomsScope.pendingDecisions.size) +
-            maxOf(core.blockedTerminalCount, liveScope.blockedTerminals.size),
+internal fun LingerUiState.pendingCount(includeTerminals: Boolean = true): Int {
+    val decisionCount = maxOf(
+        core.pendingDecisionCount,
+        liveScope.pendingDecisions.size,
+        roomsScope.pendingDecisions.size,
+    )
+    if (!includeTerminals) return decisionCount
+    return maxOf(
+        decisionCount + maxOf(core.blockedTerminalCount, liveScope.blockedTerminals.size),
         if (core.needsYouAvailable) core.needsYouCounts.needsYou else 0,
         if (liveScope.needsYouAvailable) liveScope.needsYouCounts.needsYou else 0,
     )
+}
 
 internal fun LingerUiState.canInvite(): Boolean =
     route == AppRoute.Main(RootTab.FEED) && core.isConnected && core.online &&

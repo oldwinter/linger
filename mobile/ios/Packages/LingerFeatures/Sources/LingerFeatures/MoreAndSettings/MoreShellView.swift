@@ -33,7 +33,6 @@ public struct MoreShellView: View {
     @Bindable public var store: LingerAppStore
 
     @State private var workspaceToolsExpanded = false
-    @State private var desktopToolsExpanded = false
     @State private var connectionOpenedFromSettings = false
     @State private var selectedHostDetail: HostProfileDTO?
     @State private var activeConfirm: MoreConfirmSheet?
@@ -425,26 +424,34 @@ public struct MoreShellView: View {
             }
         }
 
-        // Desktop tools (Engineering Mode only; hidden in Everyday Mode for zero geek noise)
-        if store.layoutPolicy.showTerminals {
+        // Desktop tools (Engineering Mode only; gated independently by policy flags)
+        let showWorkspace = store.layoutPolicy.showWorkspaceBrowser
+        let showTerminals = store.layoutPolicy.showTerminals
+        if showWorkspace || showTerminals {
             sectionEyebrow(TownL10n.string("workspace_more_section", language: language))
 
             VStack(spacing: 0) {
-                workspaceRow(
-                    icon: .townFolder,
-                    title: TownL10n.string("graphite_device_files", language: language)
-                ) {
-                    store.openWorkspaceBrowser()
+                if showWorkspace {
+                    workspaceRow(
+                        icon: .townFolder,
+                        title: TownL10n.string("graphite_device_files", language: language)
+                    ) {
+                        store.openWorkspaceBrowser()
+                    }
                 }
-                TownHairline(startInset: 38)
-                workspaceRow(
-                    icon: .townTerminal,
-                    title: TownL10n.string("terminals_title", language: language),
-                    detail: store.core.blockedTerminalCount > 0
-                        ? "\(store.core.blockedTerminalCount)"
-                        : nil
-                ) {
-                    store.openTerminals()
+                if showWorkspace && showTerminals {
+                    TownHairline(startInset: 38)
+                }
+                if showTerminals {
+                    workspaceRow(
+                        icon: .townTerminal,
+                        title: TownL10n.string("terminals_title", language: language),
+                        detail: store.core.blockedTerminalCount > 0
+                            ? "\(store.core.blockedTerminalCount)"
+                            : nil
+                    ) {
+                        store.openTerminals()
+                    }
                 }
             }
         }

@@ -38,9 +38,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,7 +91,7 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
         val controls = ModeControls(
             session = session,
             core = core,
-            pending = state.pendingCount(),
+            pending = state.pendingCount(includeTerminals = session.policy.showTerminals),
             canInvite = false,
             open = { picking = true },
             tool = viewModel::openTool,
@@ -172,6 +174,7 @@ internal fun InterfaceLayoutSwitcherCard(
                 val borderWidth = if (isSelected) 1.5.dp else 0.75.dp
                 val bgColor = if (isSelected) colors.surface else colors.muted.copy(alpha = 0.65f)
 
+                val currentBadgeLabel = stringResource(R.string.mode_current)
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -179,8 +182,12 @@ internal fun InterfaceLayoutSwitcherCard(
                         .clip(shape)
                         .background(bgColor)
                         .border(borderWidth, borderColor, shape)
-                        .semantics {
+                        .clearAndSetSemantics {
+                            role = Role.RadioButton
                             selected = isSelected
+                            if (isSelected) {
+                                stateDescription = currentBadgeLabel
+                            }
                             contentDescription = "$title. $summary"
                         }
                         .clickable(role = Role.RadioButton) {
@@ -360,7 +367,11 @@ internal fun InterfaceLayoutModePill(
     Box(
         modifier = modifier
             .heightIn(min = TownTheme.spacing.touchTarget)
-            .semantics { contentDescription = "$switchA11y ($shortLabel)" }
+            .clearAndSetSemantics {
+                role = Role.Button
+                stateDescription = shortLabel
+                contentDescription = switchA11y
+            }
             .clickable(role = Role.Button) {
                 haptics?.tick()
                 controls.session.toggleMode()
