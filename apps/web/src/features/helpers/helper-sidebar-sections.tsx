@@ -133,13 +133,16 @@ export function SidebarHelperDialogsHost({
     archiveHelperTarget,
     archivePreviewQuery,
     archivedHelpersOpen,
+    cancelArchiveHelper,
+    cancelRestoreHelper,
+    confirmArchiveHelper,
+    confirmRestoreHelper,
     editEnabledRoutines,
     helperByActorId,
     helperDialogIntent,
     helperDirectory,
     restoreHelperMutation,
     restoreHelperTarget,
-    setArchiveHelperTarget,
     setArchivedHelpersOpen,
     setHelperDialogIntent,
     setRestoreHelperTarget,
@@ -259,12 +262,9 @@ export function SidebarHelperDialogsHost({
                 }
                 helperName={archiveHelperTarget.agent.actor.display_name}
                 isPending={archiveHelperMutation.isPending}
-                onClose={() => {
-                  archiveHelperMutation.reset();
-                  setArchiveHelperTarget(null);
-                }}
+                onClose={cancelArchiveHelper}
                 onConfirmArchive={() => {
-                  archiveHelperMutation.mutate({
+                  confirmArchiveHelper({
                     agent: archiveHelperTarget.agent,
                     room: archiveHelperTarget.room,
                   });
@@ -292,12 +292,9 @@ export function SidebarHelperDialogsHost({
                 }
                 helperName={restoreHelperTarget.name}
                 isPending={restoreHelperMutation.isPending}
-                onClose={() => {
-                  restoreHelperMutation.reset();
-                  setRestoreHelperTarget(null);
-                }}
+                onClose={cancelRestoreHelper}
                 onConfirmRestore={() => {
-                  restoreHelperMutation.mutate(restoreHelperTarget);
+                  confirmRestoreHelper(restoreHelperTarget);
                 }}
               />
             </Suspense>,

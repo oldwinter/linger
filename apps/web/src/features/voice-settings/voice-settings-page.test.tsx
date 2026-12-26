@@ -1895,4 +1895,105 @@ describe("VoiceSettingsPage", () => {
       cloudFixture.runtime.server.requestsTo("PUT", downloadSourcePath),
     ).toHaveLength(0);
   });
+
+  it("blocks same-tick double clicks on Switch to Cloud and unlocks after failure", async () => {
+    const fixture = setupFixture({
+      policy: { xai_key: { can_save: true, source: "stored" } },
+      settings: { speech_provider: "local" },
+    });
+    let resolveFirstUpdate!: (value: unknown) => void;
+    let updateCalls = 0;
+    fixture.runtime.server.on("PUT", voiceSettingsPath, ({ body }) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstUpdate = resolve;
+        });
+      }
+      fixture.settings = {
+        ...fixture.settings,
+        ...(body as Partial<TeamHubVoiceSettings>),
+      };
+      return fixture.settings;
+    });
+
+    renderVoicePage(fixture);
+    await findListening();
+
+    fireEvent.click(sourceTab("cloud"));
+    const cloudPanel = await waitFor(() => {
+      const panel = sourcePanel("cloud");
+      expect(panel).not.toBeNull();
+      return panel!;
+    });
+    const switchBtn = within(cloudPanel).getByRole("button", {
+      name: "Switch to Cloud",
+    });
+
+    fireEvent.click(switchBtn);
+    fireEvent.click(switchBtn);
+    await waitFor(() => expect(updateCalls).toBe(1));
+
+    // Reject first attempt and verify the ref lock releases so retry works.
+    resolveFirstUpdate(
+      teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Settings save failed"),
+    );
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    const retryBtn = within(cloudPanel).getByRole("button", {
+      name: "Switch to Cloud",
+    });
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(updateCalls).toBe(2));
+    await waitFor(() =>
+      expect(
+        within(cloudPanel).queryByRole("button", { name: "Switch to Cloud" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("blocks same-tick double submits when saving a cloud voice provider key", async () => {
+    const fixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        xai_key: { can_save: true, source: "none" },
+      },
+      settings: { speech_provider: "cloud" },
+    });
+    let resolvePut!: (value: unknown) => void;
+    let putCalls = 0;
+    fixture.runtime.server.on(
+      "PUT",
+      "/v0/voice-provider-keys/{provider}",
+      () => {
+        putCalls += 1;
+        return new Promise((resolve) => {
+          resolvePut = resolve;
+        });
+      },
+    );
+
+    renderVoicePage(fixture);
+    const liveSection = await screen.findByRole("region", {
+      name: "Live voice calls",
+    });
+    const xaiRow = providerKeyRow(liveSection, "xai");
+    fireEvent.click(
+      within(xaiRow).getByRole("button", { name: "Add key for xAI" }),
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("xAI API key"), {
+      target: { value: "xai-demo-key-123" },
+    });
+    const saveBtn = within(dialog).getByRole("button", { name: "Save key" });
+
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(putCalls).toBe(1));
+    resolvePut({ provider: "xai", source: "stored" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
 });
