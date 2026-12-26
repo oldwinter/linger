@@ -1,11 +1,5 @@
 import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
 import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
-import {
-  BubbleChatLockIcon,
-  JudgeIcon,
-  Layers01Icon,
-  MagicWand01Icon,
-} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -54,7 +48,6 @@ import { BrandMark } from "@/components/ui/brand-mark";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
-import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
@@ -89,8 +82,6 @@ import {
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
 import { useRoomComposeWarmup } from "../use-room-presence";
 import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
-import { btwCabinShortcutLabel } from "../side-chat/btw-side-cabin-shortcut";
-import { btwSideCabinMessages } from "../side-chat/btw-side-cabin.messages";
 import {
   appendRecoveredDraftText,
   dismissRecoveredEditDraft,
@@ -108,12 +99,12 @@ import {
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
-  parseSlashCommandSubmission,
   skillOptionRecentKey,
-  type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
 } from "./message-composer-references";
+import { RuntimeSlashNoticeBanner } from "./runtime-slash-lingerx/runtime-slash-notice-banner";
+import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-runtime-slash-commands";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
@@ -552,8 +543,15 @@ export function RoomChatComposerSection({
   // Room needs the "nobody will run" reminder. Another Me wakes on every
   // unmentioned message in a Room, and an Agent that is offline or missing
   // from the directory is not offered by @, so neither gets the warning.
-  const agentRegistrations = new Map(
-    (agentDirectory.data?.items ?? []).map((agent) => [agent.actor.id, agent]),
+  const agentRegistrations = useMemo(
+    () =>
+      new Map(
+        (agentDirectory.data?.items ?? []).map((agent) => [
+          agent.actor.id,
+          agent,
+        ]),
+      ),
+    [agentDirectory.data?.items],
   );
   const localComputers = useQuery({
     ...localComputersQueryOptions(client, tenantId),
@@ -942,97 +940,36 @@ export function RoomChatComposerSection({
     [localSkillOptions, skillOptions],
   );
 
-  const btwShortcut = btwCabinShortcutLabel();
-  const slashCommands = useMemo<readonly ComposerSlashCommand[]>(
-    () => [
-      ...(openBtwCabin
-        ? [
-            {
-              id: "btw",
-              command: t(btwSideCabinMessages.slashCommand),
-              title: t(btwSideCabinMessages.slashTitle),
-              description: t(btwSideCabinMessages.slashDescription),
-              hint: t(btwSideCabinMessages.slashHint, {
-                shortcut: btwShortcut,
-              }),
-              icon: BubbleChatLockIcon,
-              shortcut: btwShortcut,
-              keywords: [
-                "btw",
-                "side",
-                "cabin",
-                "private",
-                "stealth",
-                "whisper",
-              ],
-              onSelect: (remainder: string) =>
-                openBtwCabin({
-                  ...(remainder ? { initialPrompt: remainder } : {}),
-                  ...(activeSteerableAgentId
-                    ? { targetAgentActorId: activeSteerableAgentId }
-                    : {}),
-                }),
-            },
-          ]
-        : []),
-      ...(localJuryEnabled
-        ? [
-            {
-              id: "jury",
-              command: t(localJuryEntryMessages.slashJuryCommand),
-              title: t(localJuryEntryMessages.slashJuryTitle),
-              description: t(localJuryEntryMessages.slashJuryDescription),
-              hint: t(localJuryEntryMessages.slashJuryHint),
-              icon: JudgeIcon,
-              keywords: ["jury", "debate", "vote", "verdict", "arena"],
-              onSelect: (remainder: string) => openJuryDialog(remainder),
-            },
-          ]
-        : []),
-      ...(openTeachTaskFromComposer
-        ? [
-            {
-              id: "teach",
-              command: t(teachTaskEntryMessages.slashCommand),
-              title: t(teachTaskEntryMessages.slashTitle),
-              description: t(teachTaskEntryMessages.slashDescription),
-              hint: t(teachTaskEntryMessages.slashHint),
-              icon: MagicWand01Icon,
-              keywords: [
-                "teach",
-                "record",
-                "demo",
-                "show",
-                "skill",
-                "automation",
-                "workflow",
-              ],
-              onSelect: () => openTeachTaskFromComposer("composer_slash"),
-            },
-          ]
-        : []),
-      {
-        id: "skills",
-        command: t(composerMessages.slashSkillsCommand),
-        title: t(composerMessages.slashSkillsTitle),
-        description: t(composerMessages.slashSkillsDescription),
-        hint: t(composerMessages.slashSkillsHint),
-        icon: Layers01Icon,
-        keywords: ["skills", "skill", "manage", "upload", "library", "install"],
-        onSelect: () => openManageSkills(),
-      },
-    ],
-    [
-      activeSteerableAgentId,
-      btwShortcut,
-      localJuryEnabled,
-      openBtwCabin,
-      openJuryDialog,
-      openManageSkills,
-      openTeachTaskFromComposer,
-      t,
-    ],
-  );
+  const focusComposerFromSlash = useCallback(() => {
+    interactions.composerRef.current?.focus();
+  }, [interactions.composerRef]);
+  const openModelSwitcherFromSlash = useCallback(() => {
+    setModelSwitcherOpenNonce((n) => n + 1);
+  }, []);
+  const runtimeSlash = useRoomRuntimeSlashCommands({
+    activeSteerableAgentId,
+    agentRegistrations,
+    agentWorking,
+    client,
+    currentActorId,
+    directAgentRegistration,
+    focusComposer: focusComposerFromSlash,
+    localComputers: localComputers.data?.items,
+    localJuryEnabled,
+    navigate,
+    openBtwCabin,
+    openJuryDialog,
+    openManageSkills,
+    openModelSwitcher: openModelSwitcherFromSlash,
+    openTeachTaskFromComposer,
+    queryClient,
+    room,
+    roomId,
+    roomMembers: members.items,
+    simpleMode: Boolean(mode?.simple),
+    tenantId,
+  });
+  const slashCommands = runtimeSlash.slashCommands;
 
   const [hasDocuments, setHasDocuments] = useState(
     Boolean(initialDraft.documentContexts?.length),
@@ -1246,21 +1183,48 @@ export function RoomChatComposerSection({
   const handleSend = useCallback(
     (composition: MessageComposition) => {
       if (!privacy.allowed()) return false;
-      const matched = parseSlashCommandSubmission(
+      const hasAttachmentsOrDocs =
+        composition.files.length > 0 ||
+        (composition.documentContexts?.length ?? 0) > 0;
+      const slashDecision = runtimeSlash.resolveSubmission(
         composition.body,
-        slashCommands,
+        composition.mentions,
       );
-      if (
-        matched &&
-        composition.files.length === 0 &&
-        !(composition.documentContexts?.length ?? 0)
-      ) {
+      if (slashDecision.kind === "layer2_action" && !hasAttachmentsOrDocs) {
         setLiveDraftBody("");
         setPendingHighRiskSend(null);
-        matched.command.onSelect(matched.remainder);
+        runtimeSlash.executeLayer2Action(
+          slashDecision.command,
+          slashDecision.remainder,
+        );
         return;
       }
-      const outcome = sendGuardedMessage(composition, {
+      if (
+        slashDecision.kind === "layer3_unsupported" &&
+        !hasAttachmentsOrDocs
+      ) {
+        setPendingHighRiskSend(null);
+        runtimeSlash.showLayer3Guidance(
+          slashDecision.command,
+          slashDecision.guidanceCategory,
+        );
+        return false;
+      }
+      runtimeSlash.clearNotice();
+      const nextComposition: MessageComposition =
+        slashDecision.kind === "layer1_passthrough"
+          ? {
+              ...composition,
+              runtimeDirectives: {
+                runtime: slashDecision.runtime,
+                commands: [...slashDecision.commands],
+                ...(slashDecision.promptBody
+                  ? { prompt_body: slashDecision.promptBody }
+                  : {}),
+              },
+            }
+          : composition;
+      const outcome = sendGuardedMessage(nextComposition, {
         clearComposerDraft: true,
         confirmStillValid: interactions.composerRef.current?.confirmBlockQuote
           ? () =>
@@ -1269,7 +1233,7 @@ export function RoomChatComposerSection({
       });
       return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [interactions.composerRef, privacy, sendGuardedMessage, slashCommands],
+    [interactions.composerRef, privacy, runtimeSlash, sendGuardedMessage],
   );
 
   const currentRoomIdRef = useRef(roomId);
@@ -1766,6 +1730,13 @@ export function RoomChatComposerSection({
         />
         {privacy.banner}
         {canComposeInRoom ? recoveredEditBanner : null}
+        {canComposeInRoom && runtimeSlash.notice ? (
+          <RuntimeSlashNoticeBanner
+            notice={runtimeSlash.notice}
+            onConfirmFreshChat={runtimeSlash.confirmFreshChat}
+            onDismiss={runtimeSlash.dismissNotice}
+          />
+        ) : null}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}
