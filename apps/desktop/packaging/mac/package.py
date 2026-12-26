@@ -16,8 +16,13 @@ Without --developer-id or --self-signed-cert the app gets an ad-hoc signature
 and macOS asks the user to confirm the first launch and resets TCC permissions
 on every build. --self-signed-cert signs the app and its helpers with a
 persistent self-signed Code Signing certificate (without hardened runtime so
-non-Apple Team ID library validation does not reject bundled frameworks) so
-macOS TCC preserves permissions across updates on machines that use the fork.
+non-Apple Team ID library validation does not reject bundled frameworks or
+native tools) so macOS TCC preserves permissions across updates on machines
+that use the fork. In both non-Developer-ID modes, sign_app() strips any
+inherited CS_RUNTIME / CS_REQUIRE_LV flags from pre-signed Mach-O binaries
+(such as flattened native/postgres and native/voice-tools) before invoking
+rcodesign so rcodesign does not carry hardened runtime forward after dropping
+their upstream Apple Team ID.
 --developer-id signs the app, its helpers and the DMG with that Developer ID
 Application certificate, with the hardened runtime and entitlements.plist.
 --notary-key, the App Store Connect
@@ -375,7 +380,18 @@ def bundled_node(path):
 
 
 FAT_MAGIC = b"\xca\xfe\xba\xbe"
-MACHO_MAGIC = {b"\xcf\xfa\xed\xfe", FAT_MAGIC}
+FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"
+MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
+MH_MAGIC_32 = b"\xce\xfa\xed\xfe"
+MACHO_MAGIC = {MH_MAGIC_64, FAT_MAGIC}
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CS_REQUIRE_LV = 0x2000
+CS_RUNTIME = 0x10000
+CS_NON_APPLE_STRIP_FLAGS = CS_RUNTIME | CS_REQUIRE_LV
+CD_VERSION_EXECSEG = 0x20400
+CD_VERSION_RUNTIME = 0x20500
 
 
 def macho_files(app):
@@ -398,6 +414,188 @@ def _be32(data, at):
 
 def _le32(data, at):
     return int.from_bytes(data[at:at + 4], "little")
+
+
+def _is_excluded_from_signing(path):
+    return path == CUA_APP or path.startswith(CUA_APP + "/")
+
+
+def _macho_slices(data):
+    """Yields (start, end) byte ranges of thin Mach-O slices in data."""
+    total = len(data)
+    if total < 28:
+        return
+    magic = data[:4]
+    if magic == FAT_MAGIC:
+        nfat = _be32(data, 4)
+        header_end = 8 + 20 * nfat
+        # Guard against non-Mach-O files that share 0xCAFEBABE (e.g. Java class files).
+        if nfat == 0 or nfat > 32 or header_end > total:
+            return
+        for index in range(nfat):
+            at = 8 + 20 * index
+            start = _be32(data, at + 8)
+            size = _be32(data, at + 12)
+            end = start + size
+            if start >= header_end and size >= 28 and end <= total:
+                yield start, end
+    elif magic == FAT_MAGIC_64:
+        nfat = _be32(data, 4)
+        header_end = 8 + 32 * nfat
+        if nfat == 0 or nfat > 32 or header_end > total:
+            return
+        for index in range(nfat):
+            at = 8 + 32 * index
+            start = int.from_bytes(data[at + 8:at + 16], "big")
+            size = int.from_bytes(data[at + 16:at + 24], "big")
+            end = start + size
+            if start >= header_end and size >= 28 and end <= total:
+                yield start, end
+    elif magic in (MH_MAGIC_64, MH_MAGIC_32):
+        yield 0, total
+
+
+def _iter_code_directory_ranges(data):
+    """Yields (start, end) byte ranges of every CodeDirectory blob in data."""
+    for slice_start, slice_end in _macho_slices(data):
+        magic = data[slice_start:slice_start + 4]
+        if magic == MH_MAGIC_64:
+            header_size = 32
+        elif magic == MH_MAGIC_32:
+            header_size = 28
+        else:
+            continue
+        if slice_end - slice_start < header_size:
+            continue
+        ncmds = _le32(data, slice_start + 16)
+        cursor = slice_start + header_size
+        for _ in range(ncmds):
+            if cursor + 8 > slice_end:
+                break
+            cmd = _le32(data, cursor)
+            cmdsize = _le32(data, cursor + 4)
+            if cmdsize < 8 or cursor + cmdsize > slice_end:
+                break
+            if cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
+                dataoff = _le32(data, cursor + 8)
+                datasize = _le32(data, cursor + 12)
+                sig_start = slice_start + dataoff
+                sig_end = sig_start + datasize
+                if (
+                    datasize >= 12
+                    and sig_end <= slice_end
+                    and _be32(data, sig_start) == CSMAGIC_EMBEDDED_SIGNATURE
+                ):
+                    super_len = _be32(data, sig_start + 4)
+                    blob_count = _be32(data, sig_start + 8)
+                    super_end = min(sig_start + super_len, sig_end) if super_len >= 12 else sig_end
+                    if 12 + 8 * blob_count <= super_end - sig_start:
+                        for index in range(blob_count):
+                            blob_rel = _be32(data, sig_start + 16 + 8 * index)
+                            cd_off = sig_start + blob_rel
+                            if cd_off + 16 > super_end:
+                                continue
+                            if _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
+                                continue
+                            cd_len = _be32(data, cd_off + 4)
+                            cd_end = min(cd_off + cd_len, super_end)
+                            if cd_len >= 16 and cd_end >= cd_off + 16:
+                                yield cd_off, cd_end
+            cursor += cmdsize
+
+
+def has_runtime_or_lv_flags(data):
+    """Whether any Mach-O slice in data carries CS_RUNTIME or CS_REQUIRE_LV."""
+    for cd_off, _ in _iter_code_directory_ranges(data):
+        if _be32(data, cd_off + 12) & CS_NON_APPLE_STRIP_FLAGS:
+            return True
+    return False
+
+
+def strip_macho_runtime_flags(data):
+    """Clears CS_RUNTIME, CS_REQUIRE_LV, and hardened-runtime version metadata
+    from embedded CodeDirectory blobs in data.
+
+    rcodesign preserves existing CodeDirectory flags and runtime version when
+    resigning without --code-signature-flags, even after dropping an upstream
+    Apple Team ID for self-signed or ad-hoc signatures. That leaves Mach-O
+    binaries with flags=0x10000(runtime) and TeamIdentifier=not set, causing
+    macOS dyld to abort with Library Validation / Team ID mismatch.
+    """
+    patches = []
+    for cd_off, cd_end in _iter_code_directory_ranges(data):
+        version = _be32(data, cd_off + 8)
+        flags = _be32(data, cd_off + 12)
+        new_flags = flags & ~CS_NON_APPLE_STRIP_FLAGS
+        if new_flags != flags:
+            patches.append((cd_off + 12, new_flags.to_bytes(4, "big")))
+        if version >= CD_VERSION_RUNTIME and cd_end >= cd_off + 92:
+            if _be32(data, cd_off + 88) != 0:
+                patches.append((cd_off + 88, b"\x00\x00\x00\x00"))
+            if version == CD_VERSION_RUNTIME and cd_end >= cd_off + 96 and _be32(data, cd_off + 92) == 0:
+                patches.append((cd_off + 8, CD_VERSION_EXECSEG.to_bytes(4, "big")))
+    if not patches:
+        return data, False
+    buf = bytearray(data)
+    for offset, value in patches:
+        buf[offset:offset + len(value)] = value
+    return bytes(buf), True
+
+
+def _write_file_atomic(path, data):
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".linger-strip-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def strip_app_runtime_flags(app):
+    """Clears inherited CS_RUNTIME / CS_REQUIRE_LV flags from every signable
+    Mach-O in app before non-Developer-ID signing (self-signed or ad-hoc).
+
+    Skips CUA_APP, which rcodesign excludes so it keeps its vendor signature.
+    Returns the list of bundle-relative paths whose Mach-O bytes were updated.
+    """
+    stripped = []
+    for rel in macho_files(app):
+        if _is_excluded_from_signing(rel):
+            continue
+        full = os.path.join(app, *rel.split("/"))
+        with open(full, "rb") as source:
+            original = source.read()
+        updated, changed = strip_macho_runtime_flags(original)
+        if changed:
+            _write_file_atomic(full, updated)
+            stripped.append(rel)
+    return stripped
+
+
+def check_no_hardened_runtime(app, excluded_paths=()):
+    """Exits if any non-excluded Mach-O in app retains CS_RUNTIME or
+    CS_REQUIRE_LV after non-Developer-ID signing."""
+    excluded = set(excluded_paths)
+    offending = []
+    for rel in macho_files(app):
+        if _is_excluded_from_signing(rel) or rel in excluded:
+            continue
+        full = os.path.join(app, *rel.split("/"))
+        with open(full, "rb") as source:
+            data = source.read()
+        if has_runtime_or_lv_flags(data):
+            offending.append(rel)
+    if offending:
+        sys.exit(
+            f"non-Developer-ID signed bundle retains hardened runtime or library "
+            f"validation flags on {len(offending)} Mach-O files (first: {offending[0]})"
+        )
 
 
 def developer_id_signed(data):
@@ -548,12 +746,15 @@ class Signing:
 
     def app_args(self, app, shallow=False):
         # rcodesign applies these per path. The bundled Node.js gets the
-        # entitlements its JIT and native modules need; rcodesign keeps the
-        # hardened runtime flag of its release signature even when ad-hoc.
-        # With a Developer ID every Mach-O also gets the hardened runtime Apple
-        # requires, and the app and its helpers, which run JavaScript too, the
-        # entitlements. --for-notarization refuses a certificate Apple would
-        # reject before the upload.
+        # entitlements its JIT and native modules need under the hardened
+        # runtime. With a Developer ID every Mach-O also gets the hardened
+        # runtime Apple requires, and the app and its helpers, which run
+        # JavaScript too, the entitlements. Without a Developer ID (self-signed
+        # or ad-hoc), sign_app() clears inherited CS_RUNTIME / CS_REQUIRE_LV
+        # flags from pre-signed Mach-O files before running rcodesign so macOS
+        # does not enforce Apple Team ID library validation on binaries whose
+        # TeamIdentifier is unset. --for-notarization refuses a certificate
+        # Apple would reject before the upload.
         entitlements = os.path.join(HERE, "entitlements.plist")
         node_entitlements = os.path.join(HERE, "node-entitlements.plist")
         scoped = []
@@ -577,6 +778,8 @@ class Signing:
         return [self.rcodesign, "sign", *self._identity(), dmg]
 
     def sign_app(self, app, target):
+        if not self.developer_id:
+            strip_app_runtime_flags(app)
         run(*self.app_args(app))
         # Signing rewrote the bundled Mach-O files; their manifests are
         # resources, which a shallow signature seals again. It signs no
@@ -595,6 +798,12 @@ class Signing:
                 kept.append(relative)
         computer_tools.refresh_signed(resources, kept=kept)
         run(*self.app_args(app, shallow=True))
+        if not self.developer_id:
+            vendor_kept = {
+                os.path.join(RESOURCES, computer_tools.TOOLS, *relative.split("/")).replace(os.sep, "/")
+                for relative in kept
+            }
+            check_no_hardened_runtime(app, excluded_paths=vendor_kept)
         computer_tools.check(resources, target)
 
     def sign_dmg(self, dmg):
