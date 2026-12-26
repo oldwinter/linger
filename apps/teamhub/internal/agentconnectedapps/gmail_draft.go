@@ -245,6 +245,8 @@ func canDirectlySaveMailDraft(connection externalsource.AgentToolConnection, att
 	return nil
 }
 
+type draftAuthorizationFn func(context.Context) (externalsource.AgentToolConnection, ExternalAttribution, string, error)
+
 func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connectionID, target, draftID string, save func(context.Context, string, string) (composio.GmailDraft, error)) (draft composio.GmailDraft, err error) {
 	connectionID = strings.TrimSpace(connectionID)
 	if !connectionIDPattern.MatchString(connectionID) || len(draftID) > 256 {
@@ -253,17 +255,28 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	if save == nil {
+	return s.saveProviderCanvasDraftWithAuth(ctx, target, draftID, func(callCtx context.Context) (externalsource.AgentToolConnection, ExternalAttribution, string, error) {
+		return s.authorizeExecutionWithDetails(callCtx, token, connectionID)
+	}, save)
+}
+
+func (s *Service) saveProviderCanvasDraftWithAuth(
+	ctx context.Context,
+	target, draftID string,
+	authorize draftAuthorizationFn,
+	save func(context.Context, string, string) (composio.GmailDraft, error),
+) (draft composio.GmailDraft, err error) {
+	if s == nil || authorize == nil || save == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, attribution, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	connection, attribution, tenantID, err := authorize(ctx)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if connection.AppKey != target || connection.ToolkitSlug != target {
 		return composio.GmailDraft{}, ErrInvalid
 	}
-	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
+	if err = canDirectlySaveMailDraft(connection, attribution); err != nil {
 		return composio.GmailDraft{}, err
 	}
 	ctx = withRouteWritePolicy(withRouteTenantID(ctx, tenantID), connection.WritePolicy)
@@ -272,26 +285,42 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err), "provider_error", providerError)
 	}()
 	guardTarget := outboundguard.ConnectorTarget(connection.AppKey, outboundguard.OperationWrite)
+	var guardCheck outboundguard.CheckResult
+	guardSettled := false
+	defer func() {
+		if !guardSettled && s.outboundGuard != nil && guardTarget != "" && guardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(tenantID, guardTarget, guardCheck.Epoch)
+		}
+	}()
 	if s.outboundGuard != nil && guardTarget != "" {
-		if check := s.outboundGuard.Peek(tenantID, guardTarget); !check.Allowed {
-			err = outboundCircuitOpenError(check)
+		guardCheck = s.outboundGuard.CheckAndConsume(tenantID, guardTarget)
+		if !guardCheck.Allowed {
+			err = outboundCircuitOpenError(guardCheck)
 			return composio.GmailDraft{}, err
 		}
 	}
 	if err = s.checkConnectionActive(ctx, connection); err != nil {
+		if s.recordConnectorPreFlightFailure(tenantID, guardTarget, guardCheck, err) {
+			guardSettled = true
+		}
 		return composio.GmailDraft{}, err
 	}
-	current, currentAttr, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	current, currentAttr, _, err := authorize(ctx)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if current != connection {
-		return composio.GmailDraft{}, mapToolError(externalsource.ErrNotActive, "execute")
+		err = mapToolError(externalsource.ErrNotActive, "execute")
+		return composio.GmailDraft{}, err
 	}
-	if err := canDirectlySaveMailDraft(current, currentAttr); err != nil {
+	if err = canDirectlySaveMailDraft(current, currentAttr); err != nil {
 		return composio.GmailDraft{}, err
 	}
 	draft, err = save(ctx, connection.UpstreamConnectionID, draftID)
+	if s.outboundGuard != nil && guardTarget != "" {
+		s.recordConnectorOutboundStatus(tenantID, guardTarget, guardCheck, composio.ToolExecution{Successful: err == nil}, err)
+		guardSettled = true
+	}
 	if err != nil {
 		providerError = err.Error()
 		return composio.GmailDraft{}, uncertainExecutionError(err)
@@ -304,23 +333,28 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 // enforces WritePolicyAlwaysAsk and non-Owner external attribution before any
 // canvas export or draft lease begins.
 func (s *Service) MailCanvasTargetOf(ctx context.Context, token, connectionID string) (string, error) {
+	target, _, err := s.mailCanvasTargetWithTenant(ctx, token, connectionID)
+	return target, err
+}
+
+func (s *Service) mailCanvasTargetWithTenant(ctx context.Context, token, connectionID string) (string, string, error) {
 	if !connectionIDPattern.MatchString(strings.TrimSpace(connectionID)) {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil {
-		return "", unavailableError(nil)
+		return "", "", unavailableError(nil)
 	}
-	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, strings.TrimSpace(connectionID))
+	connection, attribution, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, strings.TrimSpace(connectionID))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !IsMailCanvasTarget(connection.AppKey) {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return connection.AppKey, nil
+	return connection.AppKey, tenantID, nil
 }
 
 // saveFeishuDraft saves a whole message as a draft on a Feishu Mail
@@ -337,34 +371,75 @@ func (s *Service) saveFeishuDraft(ctx context.Context, token, connectionID, draf
 	if !ok {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, attribution, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	return s.saveFeishuDraftWithAuth(ctx, draftID, raw, func(callCtx context.Context) (externalsource.AgentToolConnection, ExternalAttribution, string, error) {
+		return s.authorizeExecutionWithDetails(callCtx, token, connectionID)
+	}, saver)
+}
+
+func (s *Service) saveFeishuDraftWithAuth(
+	ctx context.Context,
+	draftID string,
+	raw []byte,
+	authorize draftAuthorizationFn,
+	saver nativeDraftSaver,
+) (draft composio.GmailDraft, err error) {
+	if len(raw) == 0 || len(draftID) > 256 {
+		return composio.GmailDraft{}, ErrInvalid
+	}
+	if s == nil || authorize == nil || saver == nil {
+		return composio.GmailDraft{}, unavailableError(nil)
+	}
+	connection, attribution, tenantID, err := authorize(ctx)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if connection.AppKey != MailCanvasFeishu {
 		return composio.GmailDraft{}, ErrInvalid
 	}
-	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
+	if err = canDirectlySaveMailDraft(connection, attribution); err != nil {
 		return composio.GmailDraft{}, err
 	}
 	ctx = withRouteWritePolicy(withRouteTenantID(ctx, tenantID), connection.WritePolicy)
 	defer func() {
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err))
 	}()
+	guardTarget := outboundguard.ConnectorTarget(connection.AppKey, outboundguard.OperationWrite)
+	var guardCheck outboundguard.CheckResult
+	guardSettled := false
+	defer func() {
+		if !guardSettled && s.outboundGuard != nil && guardTarget != "" && guardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(tenantID, guardTarget, guardCheck.Epoch)
+		}
+	}()
+	if s.outboundGuard != nil && guardTarget != "" {
+		guardCheck = s.outboundGuard.CheckAndConsume(tenantID, guardTarget)
+		if !guardCheck.Allowed {
+			err = outboundCircuitOpenError(guardCheck)
+			return composio.GmailDraft{}, err
+		}
+	}
 	if err = s.checkConnectionActive(ctx, connection); err != nil {
+		if s.recordConnectorPreFlightFailure(tenantID, guardTarget, guardCheck, err) {
+			guardSettled = true
+		}
 		return composio.GmailDraft{}, err
 	}
-	current, currentAttr, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	current, currentAttr, _, err := authorize(ctx)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if current != connection {
-		return composio.GmailDraft{}, mapToolError(externalsource.ErrNotActive, "execute")
+		err = mapToolError(externalsource.ErrNotActive, "execute")
+		return composio.GmailDraft{}, err
 	}
-	if err := canDirectlySaveMailDraft(current, currentAttr); err != nil {
+	if err = canDirectlySaveMailDraft(current, currentAttr); err != nil {
 		return composio.GmailDraft{}, err
 	}
 	saved, err := saver.SaveDraftRaw(ctx, connection.UpstreamConnectionID, draftID, raw)
+	if s.outboundGuard != nil && guardTarget != "" {
+		s.recordConnectorOutboundStatus(tenantID, guardTarget, guardCheck, composio.ToolExecution{Successful: err == nil}, err)
+		guardSettled = true
+	}
 	if errors.Is(err, externalsource.ErrNotActive) {
 		return composio.GmailDraft{}, mapToolError(err, "execute")
 	}

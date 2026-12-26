@@ -831,17 +831,32 @@ func (s *Service) executeWithAttribution(
 	if err != nil {
 		return Result{}, mapToolError(err, "execute")
 	}
-	preGuardTarget := connectorGuardTarget(connection.AppKey, input.ToolSlug, input.Arguments)
-	if s.outboundGuard != nil && preGuardTarget != "" {
-		if check := s.outboundGuard.Peek(routeTenantID(ctx), preGuardTarget); !check.Allowed {
-			return Result{}, outboundCircuitOpenError(check)
+	guardTenant := routeTenantID(ctx)
+	activeGuardTarget := s.connectorGuardTargetPreCheck(connection, selection, input.ToolSlug, input.ToolVersion, input.Arguments)
+	var activeGuardCheck outboundguard.CheckResult
+	guardSettled := false
+	defer func() {
+		if !guardSettled && s.outboundGuard != nil && activeGuardTarget != "" && activeGuardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(guardTenant, activeGuardTarget, activeGuardCheck.Epoch)
+		}
+	}()
+	if s.outboundGuard != nil && activeGuardTarget != "" {
+		activeGuardCheck = s.outboundGuard.CheckAndConsume(guardTenant, activeGuardTarget)
+		if !activeGuardCheck.Allowed {
+			return Result{}, outboundCircuitOpenError(activeGuardCheck)
 		}
 	}
 	if err := s.checkConnectionActive(ctx, connection); err != nil {
+		if s.recordConnectorPreFlightFailure(guardTenant, activeGuardTarget, activeGuardCheck, err) {
+			guardSettled = true
+		}
 		return Result{}, err
 	}
 	tool, err := s.pinnedTool(ctx, connection, input.ToolSlug, input.ToolVersion, "execute")
 	if err != nil {
+		if s.recordConnectorPreFlightFailure(guardTenant, activeGuardTarget, activeGuardCheck, err) {
+			guardSettled = true
+		}
 		return Result{}, err
 	}
 	tier := classifyTool(tool, input.Arguments)
@@ -930,13 +945,19 @@ func (s *Service) executeWithAttribution(
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	guardTarget := connectorGuardTargetForTier(connection.AppKey, input.ToolSlug, tier)
-	var guardCheck outboundguard.CheckResult
-	if s.outboundGuard != nil && guardTarget != "" {
-		guardCheck = s.outboundGuard.CheckAndConsume(routeTenantID(ctx), guardTarget)
+	guardTarget := connectorGuardTargetForTier(connection.AppKey, connection.ToolkitSlug, input.ToolSlug, tier)
+	if s.outboundGuard != nil && guardTarget != "" && guardTarget != activeGuardTarget {
+		if activeGuardTarget != "" && activeGuardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(guardTenant, activeGuardTarget, activeGuardCheck.Epoch)
+		}
+		activeGuardTarget = ""
+		activeGuardCheck = outboundguard.CheckResult{}
+		guardCheck := s.outboundGuard.CheckAndConsume(guardTenant, guardTarget)
 		if !guardCheck.Allowed {
 			return Result{}, outboundCircuitOpenError(guardCheck)
 		}
+		activeGuardTarget = guardTarget
+		activeGuardCheck = guardCheck
 	}
 	var execution composio.ToolExecution
 	if selection != nil {
@@ -946,9 +967,6 @@ func (s *Service) executeWithAttribution(
 		)
 	} else {
 		if s.provider == nil {
-			if s.outboundGuard != nil && guardCheck.HalfOpenProbe {
-				s.outboundGuard.ReleaseProbe(routeTenantID(ctx), guardTarget, guardCheck.Epoch)
-			}
 			return Result{}, unavailableError(nil)
 		}
 		execution, err = s.provider.ExecuteTool(
@@ -956,8 +974,9 @@ func (s *Service) executeWithAttribution(
 			input.ToolSlug, input.ToolVersion, input.Arguments,
 		)
 	}
-	if s.outboundGuard != nil && guardTarget != "" {
-		s.recordConnectorOutboundStatus(routeTenantID(ctx), guardTarget, guardCheck, execution, err)
+	if s.outboundGuard != nil && activeGuardTarget != "" {
+		s.recordConnectorOutboundStatus(guardTenant, activeGuardTarget, activeGuardCheck, execution, err)
+		guardSettled = true
 	}
 	// A native tool refuses malformed arguments, or a connection whose
 	// authorization no longer works, before it calls its provider.
@@ -1280,6 +1299,15 @@ func mapToolError(err error, operation string) *Error {
 		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
 	}
 	if status, ok := composio.ErrorStatus(err); ok {
+		if retryAfter, rateLimited := structuredRateLimitDetails(err, status); rateLimited {
+			return &Error{
+				Code:       "provider_rate_limited",
+				Message:    "The connected app provider rate limited this request",
+				Retryable:  true,
+				RetryAfter: retryAfter,
+				cause:      err,
+			}
+		}
 		switch {
 		case providerErr != nil && providerErr.phase == "connection_status" &&
 			(status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusGone):

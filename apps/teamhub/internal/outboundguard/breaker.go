@@ -175,8 +175,13 @@ type bucket struct {
 
 type tenantState struct {
 	cfg       Config
-	customCfg bool
+	nextEpoch uint64
 	buckets   map[string]*bucket
+}
+
+func (st *tenantState) allocateEpoch() uint64 {
+	st.nextEpoch++
+	return st.nextEpoch
 }
 
 type logEvent struct {
@@ -356,13 +361,14 @@ func (s *Service) ensureTenantLocked(tenantID string) *tenantState {
 
 func (s *Service) effectiveConfigLocked(st *tenantState, target string) Config {
 	var cfg Config
-	switch {
-	case st.customCfg:
-		cfg = normalizeConfig(st.cfg)
-	case isConnectorTarget(target):
+	if isConnectorTarget(target) {
+		// Tenant-level circuit_breaker settings govern unauthenticated web/search
+		// anti-scrape caps and the global Enabled kill switch; authenticated
+		// connector buckets retain their higher defaults unless explicitly
+		// overridden via SetBucketPolicy.
 		cfg = DefaultConnectorConfig(connectorOperation(target))
-	default:
-		cfg = DefaultConfig()
+	} else {
+		cfg = normalizeConfig(st.cfg)
 	}
 	if len(s.bucketPolicies) > 0 {
 		if exact, ok := s.bucketPolicies[target]; ok {
@@ -435,7 +441,6 @@ func (s *Service) UpdateTenantConfig(tenantID string, cfg Config) Config {
 	defer s.mu.Unlock()
 	st := s.ensureTenantLocked(tenantID)
 	st.cfg = normalizeConfig(cfg)
-	st.customCfg = true
 	return st.cfg
 }
 
@@ -558,7 +563,7 @@ func (s *Service) checkAndConsumeLocked(tenantID, target string, events *[]logEv
 
 	reqMin, reqHour := countRequests(b.timestamps, now)
 	if reqMin >= cfg.MaxRequestsPerMinute {
-		cooldown := tripBucket(b, cfg, TripReasonMinuteQuota, now, 0)
+		cooldown := tripBucket(st, b, cfg, TripReasonMinuteQuota, now, 0)
 		*events = append(*events, transitionLogEvent(
 			slog.LevelWarn, b.target, stateClosed, stateOpen, string(TripReasonMinuteQuota),
 			b.tripCount, cooldownSeconds(cooldown), b.lastStatusCode, b.consecutiveErrors,
@@ -568,7 +573,7 @@ func (s *Service) checkAndConsumeLocked(tenantID, target string, events *[]logEv
 		return blockedResult(target, TripReasonMinuteQuota, b.cooldownUntil, now, b.epoch)
 	}
 	if reqHour >= cfg.MaxRequestsPerHour {
-		cooldown := tripBucket(b, cfg, TripReasonHourQuota, now, 0)
+		cooldown := tripBucket(st, b, cfg, TripReasonHourQuota, now, 0)
 		*events = append(*events, transitionLogEvent(
 			slog.LevelWarn, b.target, stateClosed, stateOpen, string(TripReasonHourQuota),
 			b.tripCount, cooldownSeconds(cooldown), b.lastStatusCode, b.consecutiveErrors,
@@ -660,9 +665,10 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 	state := bucketState(b)
 	class := classifyOutcome(target, outcome)
 
-	// Stale in-flight outcomes from an earlier epoch never amplify trips or corrupt
-	// a newly opened/closed circuit.
-	if outcome.HasEpoch && outcome.Epoch < b.epoch {
+	// Stale or mismatched-epoch outcomes (including in-flight responses from a
+	// bucket evicted and later recreated) never amplify trips or corrupt the
+	// current circuit instance.
+	if outcome.HasEpoch && outcome.Epoch != b.epoch {
 		if class == outcomeRateLimit || class == outcomeUpstreamFault {
 			*events = append(*events, upstreamFailureLogEvent(
 				b.target, state, "stale_epoch", outcome.StatusCode,
@@ -677,14 +683,16 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 
 	switch class {
 	case outcomeRateLimit, outcomeUpstreamFault:
-		return s.recordFailureLocked(b, cfg, state, class, outcome, now, events)
+		return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
 	case outcomeHealthy:
 		s.recordHealthyLocked(b, cfg, state, outcome.StatusCode, now, events)
 		return nil
 	default:
-		// Ordinary 4xx business errors (400/401/404/422/non-rate-limit 403) must
-		// never trip the circuit breaker.
-		if strings.HasPrefix(target, WebSearchTargetPrefix) {
+		// Ordinary 4xx business errors (400/401/404/422/non-rate-limit 403) prove
+		// the upstream is reachable and not rate-limiting: never trip the circuit
+		// breaker, reset any transient/rate-limit error streak, and do not
+		// advance healthySuccesses.
+		if strings.HasPrefix(target, WebSearchTargetPrefix) || isConnectorTarget(target) {
 			b.consecutiveErrors = 0
 		}
 		if state == stateHalfOpen {
@@ -707,6 +715,7 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 }
 
 func (s *Service) recordFailureLocked(
+	st *tenantState,
 	b *bucket,
 	cfg Config,
 	state circuitState,
@@ -735,7 +744,7 @@ func (s *Service) recordFailureLocked(
 	if state == stateHalfOpen {
 		b.consecutiveErrors++
 		reason := failureTripReason(b.target, class, outcome, true)
-		cooldown := tripBucket(b, cfg, reason, now, outcome.RetryAfter)
+		cooldown := tripBucket(st, b, cfg, reason, now, outcome.RetryAfter)
 		*events = append(*events, transitionLogEvent(
 			slog.LevelWarn, b.target, stateHalfOpen, stateOpen, string(reason),
 			b.tripCount, cooldownSeconds(cooldown), outcome.StatusCode, b.consecutiveErrors,
@@ -765,7 +774,7 @@ func (s *Service) recordFailureLocked(
 	}
 
 	reason := failureTripReason(b.target, class, outcome, immediateRateLimit)
-	cooldown := tripBucket(b, cfg, reason, now, outcome.RetryAfter)
+	cooldown := tripBucket(st, b, cfg, reason, now, outcome.RetryAfter)
 	*events = append(*events, transitionLogEvent(
 		slog.LevelWarn, b.target, state, stateOpen, string(reason),
 		b.tripCount, cooldownSeconds(cooldown), outcome.StatusCode, b.consecutiveErrors,
@@ -904,7 +913,7 @@ func (s *Service) Reset(tenantID, rawTarget string) int {
 					))
 				}
 			}
-			resetBucket(b)
+			resetBucket(st, b)
 		}
 		s.mu.Unlock()
 		s.emitLogs(logger, events)
@@ -925,7 +934,7 @@ func (s *Service) Reset(tenantID, rawTarget string) int {
 				slog.LevelInfo, b.target, state, stateClosed, "manual_reset", 0, 0, b.lastStatusCode, 0,
 			))
 		}
-		resetBucket(b)
+		resetBucket(st, b)
 		cleared++
 	}
 	s.mu.Unlock()
@@ -1080,7 +1089,7 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 			break
 		}
 	}
-	b := &bucket{target: target, state: stateClosed}
+	b := &bucket{target: target, state: stateClosed, epoch: st.allocateEpoch()}
 	st.buckets[target] = b
 	return b
 }
@@ -1138,14 +1147,14 @@ func applyQuietDecayLocked(b *bucket, cfg Config, now time.Time, events *[]logEv
 	*events = append(*events, decayLogEvent(b.target, "stability_window", prev, b.tripCount))
 }
 
-func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAfter time.Duration) time.Duration {
+func tripBucket(st *tenantState, b *bucket, cfg Config, reason TripReason, now time.Time, retryAfter time.Duration) time.Duration {
 	cfg = normalizeConfig(cfg)
 	b.state = stateOpen
 	b.halfOpenProbeActive = false
 	b.halfOpenProbeSince = time.Time{}
 	b.healthySuccesses = 0
 	b.tripCount++
-	b.epoch++
+	b.epoch = st.allocateEpoch()
 	b.tripReason = reason
 	b.trippedAt = now
 	b.lastDecayAt = time.Time{}
@@ -1166,7 +1175,7 @@ func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAf
 	return cooldown
 }
 
-func resetBucket(b *bucket) {
+func resetBucket(st *tenantState, b *bucket) {
 	b.state = stateClosed
 	b.halfOpenProbeActive = false
 	b.halfOpenProbeSince = time.Time{}
@@ -1177,7 +1186,7 @@ func resetBucket(b *bucket) {
 	b.tripReason = ""
 	b.consecutiveErrors = 0
 	b.tripCount = 0
-	b.epoch++
+	b.epoch = st.allocateEpoch()
 	b.timestamps = nil
 }
 

@@ -15,14 +15,18 @@ import (
 func TestOutboundGuardWindowAndConsecutive429TripAndReset(t *testing.T) {
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 	svc := New(func() time.Time { return now })
-	svc.UpdateTenantConfig("t1", Config{
+	tightCfg := Config{
 		Enabled:                   true,
 		MaxRequestsPerMinute:      2,
 		MaxRequestsPerHour:        10,
 		ConsecutiveErrorThreshold: 3,
 		BaseCooldownSeconds:       600,
 		MaxCooldownSeconds:        3600,
-	})
+	}
+	svc.UpdateTenantConfig("t1", tightCfg)
+	// Authenticated connector buckets ignore tenant-level web anti-scrape quotas
+	// unless explicitly customized via SetBucketPolicy.
+	svc.SetBucketPolicy("connector:gmail", tightCfg)
 
 	if res := svc.CheckAndConsume("t1", "connector:gmail"); !res.Allowed {
 		t.Fatalf("first call should be allowed: %+v", res)
@@ -641,5 +645,165 @@ func TestSanitizedStructuredTransitionLogsNeverLeakSecrets(t *testing.T) {
 	if !sawOpen || !sawHalfOpen || !sawClosed || !sawSuppressed {
 		t.Fatalf("missing expected transition logs: open=%v half_open=%v closed=%v suppressed=%v (records=%+v)",
 			sawOpen, sawHalfOpen, sawClosed, sawSuppressed, records)
+	}
+}
+
+func TestUpdateTenantConfigDoesNotClobberConnectorQuotas(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	svc := New(func() time.Time { return now })
+	svc.SetLogger(slog.New(slog.DiscardHandler))
+
+	// Simulates saving a partial circuit_breaker PATCH (for example toggling
+	// enabled) which writes GetTenantConfig(tenant) back via UpdateTenantConfig.
+	cfg := svc.GetTenantConfig("tenant_patch")
+	svc.UpdateTenantConfig("tenant_patch", cfg)
+
+	// 1. Authenticated connector:github:read keeps 120/min quota (20 calls pass).
+	for i := range 20 {
+		if res := svc.CheckAndConsume("tenant_patch", "connector:github:read"); !res.Allowed {
+			t.Fatalf("connector:github:read call %d unexpectedly blocked after UpdateTenantConfig: %+v", i+1, res)
+		}
+	}
+
+	// 2. Unauthenticated web host strictly keeps 15/min anti-scrape quota.
+	for i := range 15 {
+		if res := svc.CheckAndConsume("tenant_patch", "https://scrape.example.net/item"); !res.Allowed {
+			t.Fatalf("web call %d unexpectedly blocked: %+v", i+1, res)
+		}
+	}
+	if blocked := svc.CheckAndConsume("tenant_patch", "https://scrape.example.net/item"); blocked.Allowed || blocked.Reason != TripReasonMinuteQuota {
+		t.Fatalf("expected 16th web call to trip 15/min quota, got %+v", blocked)
+	}
+
+	// 3. Explicit SetBucketPolicy precisely overrides the target connector bucket
+	// without affecting sibling connector buckets.
+	svc.SetBucketPolicy("connector:github:search", Config{
+		Enabled:                   true,
+		MaxRequestsPerMinute:      3,
+		MaxRequestsPerHour:        30,
+		ConsecutiveErrorThreshold: 3,
+		BaseCooldownSeconds:       45,
+		MaxCooldownSeconds:        300,
+	})
+	for i := range 3 {
+		if res := svc.CheckAndConsume("tenant_patch", "connector:github:search"); !res.Allowed {
+			t.Fatalf("search call %d blocked before explicit policy cap: %+v", i+1, res)
+		}
+	}
+	if blocked := svc.CheckAndConsume("tenant_patch", "connector:github:search"); blocked.Allowed || blocked.RetryAfter != 45*time.Second {
+		t.Fatalf("expected explicit SetBucketPolicy to trip on 4th call with 45s cooldown, got %+v", blocked)
+	}
+	if res := svc.CheckAndConsume("tenant_patch", "connector:github:write"); !res.Allowed {
+		t.Fatalf("sibling connector:github:write should remain unaffected: %+v", res)
+	}
+
+	// 4. Tenant-wide Enabled=false kill switch still disables connector buckets.
+	disabledCfg := svc.GetTenantConfig("tenant_patch")
+	disabledCfg.Enabled = false
+	svc.UpdateTenantConfig("tenant_patch", disabledCfg)
+	if res := svc.CheckAndConsume("tenant_patch", "connector:github:search"); !res.Allowed {
+		t.Fatalf("tenant kill switch Enabled=false must bypass open connector circuit: %+v", res)
+	}
+}
+
+func TestConnectorBusiness4xxResetsConsecutiveErrorsWithoutDecayingTripCount(t *testing.T) {
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	svc := New(func() time.Time { return now })
+	svc.SetLogger(slog.New(slog.DiscardHandler))
+	target := ConnectorTarget("github", OperationRead)
+
+	// Open once (tripCount=1), then recover via a healthy probe.
+	_ = svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusTooManyRequests, RetryAfter: 30 * time.Second, RateLimited: true})
+	now = now.Add(30 * time.Second)
+	probe := svc.CheckAndConsume("tenant_4xx_reset", target)
+	svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusOK, Epoch: probe.Epoch, HasEpoch: true})
+
+	// Two consecutive 503s build consecutiveErrors=2 without tripping.
+	for range 2 {
+		if alert := svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusServiceUnavailable}); alert != nil {
+			t.Fatalf("unexpected trip before 3 consecutive errors: %+v", alert)
+		}
+	}
+
+	// Business 404 proves upstream is reachable: resets consecutiveErrors to 0
+	// without advancing healthySuccesses toward tripCount decay.
+	if alert := svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusNotFound}); alert != nil {
+		t.Fatalf("business 404 must not trip: %+v", alert)
+	}
+	states := svc.TargetStates("tenant_4xx_reset")
+	if len(states) != 1 || states[0].ConsecutiveErrors != 0 {
+		t.Fatalf("expected consecutiveErrors=0 after business 404, got %+v", states)
+	}
+
+	// One subsequent 503 must NOT trip (streak restarted at 1).
+	if alert := svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusServiceUnavailable}); alert != nil {
+		t.Fatalf("single 503 after business 404 reset must not trip: %+v", alert)
+	}
+
+	// Repeated business 4xx responses must NEVER increment healthySuccesses to
+	// decay tripCount (still tripCount=1).
+	for range 10 {
+		svc.Record("tenant_4xx_reset", target, Outcome{StatusCode: http.StatusUnprocessableEntity})
+	}
+	states = svc.TargetStates("tenant_4xx_reset")
+	if len(states) != 1 || states[0].TripCount != 1 || states[0].ConsecutiveErrors != 0 {
+		t.Fatalf("expected tripCount=1 (not decayed by 4xx) and consecutiveErrors=0, got %+v", states)
+	}
+}
+
+func TestStrictEpochRejectsStaleAndOutOfRangeEpochsAfterBucketEviction(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	svc := New(func() time.Time { return now })
+	svc.SetLogger(slog.New(slog.DiscardHandler))
+	target := ConnectorTarget("github", OperationRead)
+
+	// Bump the target's epoch via several trip/reset cycles, then capture a
+	// check token that will stay "in flight" across bucket eviction.
+	for range 3 {
+		_ = svc.Record("tenant_evict", target, Outcome{StatusCode: http.StatusTooManyRequests, RetryAfter: 30 * time.Second, RateLimited: true})
+		svc.Reset("tenant_evict", target)
+	}
+	inFlightBeforeEvict := svc.CheckAndConsume("tenant_evict", target)
+	if !inFlightBeforeEvict.Allowed || inFlightBeforeEvict.Epoch == 0 {
+		t.Fatalf("expected allowed check with non-zero epoch, got %+v", inFlightBeforeEvict)
+	}
+
+	// Flood >maxTargetsPerTenant distinct targets at a later timestamp so the
+	// idle connector:github:read bucket is evicted.
+	now = now.Add(time.Minute)
+	for i := range maxTargetsPerTenant + 8 {
+		_ = svc.CheckAndConsume("tenant_evict", fmt.Sprintf("connector:fill-%03d:read", i))
+	}
+
+	// Recreate connector:github:read: its epoch must be strictly greater than
+	// the evicted bucket's epoch.
+	now = now.Add(time.Second)
+	fresh := svc.CheckAndConsume("tenant_evict", target)
+	if !fresh.Allowed || fresh.Epoch <= inFlightBeforeEvict.Epoch {
+		t.Fatalf("expected fresh epoch > %d after eviction, got %+v", inFlightBeforeEvict.Epoch, fresh)
+	}
+
+	// Both the stale pre-eviction epoch AND a bogus higher future epoch must be
+	// rejected without opening or polluting the freshly recreated bucket.
+	if alert := svc.Record("tenant_evict", target, Outcome{
+		StatusCode:  http.StatusTooManyRequests,
+		RetryAfter:  60 * time.Second,
+		RateLimited: true,
+		Epoch:       inFlightBeforeEvict.Epoch,
+		HasEpoch:    true,
+	}); alert != nil {
+		t.Fatalf("stale pre-eviction epoch must not trip recreated bucket: %+v", alert)
+	}
+	if alert := svc.Record("tenant_evict", target, Outcome{
+		StatusCode:  http.StatusTooManyRequests,
+		RetryAfter:  60 * time.Second,
+		RateLimited: true,
+		Epoch:       fresh.Epoch + 42,
+		HasEpoch:    true,
+	}); alert != nil {
+		t.Fatalf("future mismatched epoch must not trip recreated bucket: %+v", alert)
+	}
+	if alerts := svc.ActiveAlerts("tenant_evict"); len(alerts) != 0 {
+		t.Fatalf("expected 0 active alerts after mismatched-epoch outcomes, got %+v", alerts)
 	}
 }
