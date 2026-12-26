@@ -1,5 +1,13 @@
 package dev.oldwinter.lingerx.core
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsModifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import dev.oldwinter.lingerx.ui.components.interfaceLayoutCardSemantics
+import dev.oldwinter.lingerx.ui.components.interfaceLayoutPillSemantics
+import dev.oldwinter.lingerx.ui.screens.resolveLiveApprovalsEmptyActions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -325,5 +333,120 @@ class InterfaceModeTest {
         assertFalse(emptyDetails.hasCommandOrCwdBox)
         assertFalse(emptyDetails.isFileChangeSummary)
         assertFalse(whitespaceOnly.hasExpandableDetails)
+    }
+
+    @Test
+    fun interfaceLayoutSemanticsPlacesClickableOutsideClearAndSetSemantics() {
+        var cardClicks = 0
+        val selectedCardModifier = Modifier.interfaceLayoutCardSemantics(
+            title = "Everyday Mode",
+            summary = "Calm workspace",
+            isSelected = true,
+            currentBadgeLabel = "Current",
+            onClick = { cardClicks++ },
+        )
+        val cardElements = selectedCardModifier.foldIn(mutableListOf<Modifier.Element>()) { acc, el ->
+            acc.apply { add(el) }
+        }
+        val cardClickableIdx = cardElements.indexOfFirst { it::class.simpleName?.contains("Clickable") == true }
+        val cardClearIdx = cardElements.indexOfFirst { it is SemanticsModifier }
+        assertTrue("Expected Clickable modifier element in card chain: $cardElements", cardClickableIdx >= 0)
+        assertTrue("Expected ClearAndSetSemantics modifier element in card chain: $cardElements", cardClearIdx >= 0)
+        assertTrue(
+            "Clickable ($cardClickableIdx) must precede ClearAndSetSemantics ($cardClearIdx) so OnClick/RequestFocus stay exposed",
+            cardClickableIdx < cardClearIdx,
+        )
+        val selectedCardConfig = (cardElements[cardClearIdx] as SemanticsModifier).semanticsConfiguration
+        assertTrue(selectedCardConfig.isClearingSemantics)
+        assertEquals(Role.RadioButton, selectedCardConfig.getOrNull(SemanticsProperties.Role))
+        assertEquals(true, selectedCardConfig.getOrNull(SemanticsProperties.Selected))
+        assertEquals("Current", selectedCardConfig.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals(listOf("Everyday Mode. Calm workspace"), selectedCardConfig.getOrNull(SemanticsProperties.ContentDescription))
+
+        val unselectedCardModifier = Modifier.interfaceLayoutCardSemantics(
+            title = "Engineering Mode",
+            summary = "Full workspace",
+            isSelected = false,
+            currentBadgeLabel = "Current",
+            onClick = {},
+        )
+        val unselectedCardConfig = unselectedCardModifier
+            .foldIn(mutableListOf<Modifier.Element>()) { acc, el -> acc.apply { add(el) } }
+            .filterIsInstance<SemanticsModifier>()
+            .single()
+            .semanticsConfiguration
+        assertTrue(unselectedCardConfig.isClearingSemantics)
+        assertEquals(false, unselectedCardConfig.getOrNull(SemanticsProperties.Selected))
+        assertNull(unselectedCardConfig.getOrNull(SemanticsProperties.StateDescription))
+
+        var pillClicks = 0
+        val pillModifier = Modifier.interfaceLayoutPillSemantics(
+            shortLabel = "Everyday",
+            switchA11y = "Switch to Engineering Mode",
+            onClick = { pillClicks++ },
+        )
+        val pillElements = pillModifier.foldIn(mutableListOf<Modifier.Element>()) { acc, el ->
+            acc.apply { add(el) }
+        }
+        val pillClickableIdx = pillElements.indexOfFirst { it::class.simpleName?.contains("Clickable") == true }
+        val pillClearIdx = pillElements.indexOfFirst { it is SemanticsModifier }
+        assertTrue("Expected Clickable modifier element in pill chain: $pillElements", pillClickableIdx >= 0)
+        assertTrue("Expected ClearAndSetSemantics modifier element in pill chain: $pillElements", pillClearIdx >= 0)
+        assertTrue(
+            "Clickable ($pillClickableIdx) must precede ClearAndSetSemantics ($pillClearIdx) so OnClick/RequestFocus stay exposed",
+            pillClickableIdx < pillClearIdx,
+        )
+        val pillConfig = (pillElements[pillClearIdx] as SemanticsModifier).semanticsConfiguration
+        assertTrue(pillConfig.isClearingSemantics)
+        assertEquals(Role.Button, pillConfig.getOrNull(SemanticsProperties.Role))
+        assertEquals("Everyday", pillConfig.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals(listOf("Switch to Engineering Mode"), pillConfig.getOrNull(SemanticsProperties.ContentDescription))
+        assertEquals(0, cardClicks)
+        assertEquals(0, pillClicks)
+    }
+
+    @Test
+    fun liveApprovalsEmptyAndSnoozedClearHideOpenAllTerminalsInEverydayMode() {
+        // Empty inbox state: Everyday Mode hides "Open all terminals", Engineering Mode shows it.
+        val everydayEmpty = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE).showTerminals,
+            isEmpty = true,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 0,
+        )
+        assertFalse(everydayEmpty.showEmptyOpenAllTerminalsAction)
+        assertFalse(everydayEmpty.showSnoozedClearOpenAllTerminalsAction)
+
+        val engineeringEmpty = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT).showTerminals,
+            isEmpty = true,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 0,
+        )
+        assertTrue(engineeringEmpty.showEmptyOpenAllTerminalsAction)
+        assertFalse(engineeringEmpty.showSnoozedClearOpenAllTerminalsAction)
+
+        // Snoozed-only state ("live_clear"): Everyday Mode hides CTA, Engineering Mode preserves it.
+        val everydaySnoozed = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE).showTerminals,
+            isEmpty = false,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 1,
+        )
+        assertFalse(everydaySnoozed.showEmptyOpenAllTerminalsAction)
+        assertFalse(everydaySnoozed.showSnoozedClearOpenAllTerminalsAction)
+
+        val engineeringSnoozed = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT).showTerminals,
+            isEmpty = false,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 1,
+        )
+        assertFalse(engineeringSnoozed.showEmptyOpenAllTerminalsAction)
+        assertTrue(engineeringSnoozed.showSnoozedClearOpenAllTerminalsAction)
     }
 }

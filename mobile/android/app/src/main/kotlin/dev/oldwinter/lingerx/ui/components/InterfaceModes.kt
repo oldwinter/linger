@@ -182,15 +182,12 @@ internal fun InterfaceLayoutSwitcherCard(
                         .clip(shape)
                         .background(bgColor)
                         .border(borderWidth, borderColor, shape)
-                        .clearAndSetSemantics {
-                            role = Role.RadioButton
-                            selected = isSelected
-                            if (isSelected) {
-                                stateDescription = currentBadgeLabel
-                            }
-                            contentDescription = "$title. $summary"
-                        }
-                        .clickable(role = Role.RadioButton) {
+                        .interfaceLayoutCardSemantics(
+                            title = title,
+                            summary = summary,
+                            isSelected = isSelected,
+                            currentBadgeLabel = currentBadgeLabel,
+                        ) {
                             if (activeMode != mode) {
                                 haptics?.tick()
                                 onSelect(mode)
@@ -351,6 +348,35 @@ private fun LayoutWireframePreview(
 }
 
 /** Compact top-bar pill for symmetric one-tap Everyday <-> Engineering hot-switching. */
+internal fun Modifier.interfaceLayoutCardSemantics(
+    title: String,
+    summary: String,
+    isSelected: Boolean,
+    currentBadgeLabel: String,
+    onClick: () -> Unit,
+): Modifier = this
+    .clickable(role = Role.RadioButton, onClick = onClick)
+    .clearAndSetSemantics {
+        role = Role.RadioButton
+        selected = isSelected
+        if (isSelected) {
+            stateDescription = currentBadgeLabel
+        }
+        contentDescription = "$title. $summary"
+    }
+
+internal fun Modifier.interfaceLayoutPillSemantics(
+    shortLabel: String,
+    switchA11y: String,
+    onClick: () -> Unit,
+): Modifier = this
+    .clickable(role = Role.Button, onClick = onClick)
+    .clearAndSetSemantics {
+        role = Role.Button
+        stateDescription = shortLabel
+        contentDescription = switchA11y
+    }
+
 @Composable
 internal fun InterfaceLayoutModePill(
     modifier: Modifier = Modifier,
@@ -367,12 +393,10 @@ internal fun InterfaceLayoutModePill(
     Box(
         modifier = modifier
             .heightIn(min = TownTheme.spacing.touchTarget)
-            .clearAndSetSemantics {
-                role = Role.Button
-                stateDescription = shortLabel
-                contentDescription = switchA11y
-            }
-            .clickable(role = Role.Button) {
+            .interfaceLayoutPillSemantics(
+                shortLabel = shortLabel,
+                switchA11y = switchA11y,
+            ) {
                 haptics?.tick()
                 controls.session.toggleMode()
             }

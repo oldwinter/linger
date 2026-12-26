@@ -125,6 +125,23 @@ internal fun resolveApprovalHeaderLabels(
  * pull-to-refresh, neutral TownBadge counters, collapsed-by-default decision diffs,
  * and warm obsidian terminal plates with tactile quick keycaps.
  */
+internal data class LiveApprovalsEmptyActions(
+    val showEmptyOpenAllTerminalsAction: Boolean,
+    val showSnoozedClearOpenAllTerminalsAction: Boolean,
+)
+
+internal fun resolveLiveApprovalsEmptyActions(
+    showTerminals: Boolean,
+    isEmpty: Boolean,
+    visibleDecisionsCount: Int,
+    visibleTerminalsCount: Int,
+    snoozedCount: Int,
+): LiveApprovalsEmptyActions = LiveApprovalsEmptyActions(
+    showEmptyOpenAllTerminalsAction = showTerminals && isEmpty,
+    showSnoozedClearOpenAllTerminalsAction =
+        showTerminals && !isEmpty && visibleDecisionsCount == 0 && visibleTerminalsCount == 0 && snoozedCount > 0,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LiveApprovalsScreen(
@@ -219,6 +236,13 @@ fun LiveApprovalsScreen(
     val totalPending = visibleDecisions.size + visibleTerminals.size
     val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
+    val emptyActions = resolveLiveApprovalsEmptyActions(
+        showTerminals = showTerminals,
+        isEmpty = isEmpty,
+        visibleDecisionsCount = visibleDecisions.size,
+        visibleTerminalsCount = visibleTerminals.size,
+        snoozedCount = snoozedDecisions.size + snoozedTerminals.size,
+    )
 
     val justNowLabel = stringResource(R.string.common_just_now)
     val draftUnavailable = stringResource(R.string.graphite_draft_stale)
@@ -428,8 +452,16 @@ fun LiveApprovalsScreen(
                                     iconRes = R.drawable.ic_town_check,
                                     title = stringResource(R.string.live_empty_title),
                                     subtitle = stringResource(R.string.live_empty_body),
-                                    actionLabel = stringResource(R.string.ops_live_open_all_terminals),
-                                    onAction = onOpenTerminals,
+                                    actionLabel = if (emptyActions.showEmptyOpenAllTerminalsAction) {
+                                        stringResource(R.string.ops_live_open_all_terminals)
+                                    } else {
+                                        null
+                                    },
+                                    onAction = if (emptyActions.showEmptyOpenAllTerminalsAction) {
+                                        onOpenTerminals
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -456,10 +488,12 @@ fun LiveApprovalsScreen(
                                     color = colors.inkMuted,
                                     modifier = Modifier.weight(1f),
                                 )
-                                LiveTextAction(
-                                    label = stringResource(R.string.ops_live_open_all_terminals),
-                                    onClick = onOpenTerminals,
-                                )
+                                if (emptyActions.showSnoozedClearOpenAllTerminalsAction) {
+                                    LiveTextAction(
+                                        label = stringResource(R.string.ops_live_open_all_terminals),
+                                        onClick = onOpenTerminals,
+                                    )
+                                }
                             }
                         }
                     }
