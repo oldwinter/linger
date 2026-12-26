@@ -11,6 +11,7 @@ type batch struct {
 	RootID        string `json:"rootId"`
 	Creating      string `json:"creating,omitempty"`
 	CreatingToken string `json:"creatingToken,omitempty"`
+	CleanupToken  string `json:"cleanupToken,omitempty"`
 	Stale         bool   `json:"stale,omitempty"`
 	Undoing       bool   `json:"undoing"`
 	Items         []item `json:"items"`
@@ -139,13 +140,16 @@ func (b *batch) bindDirectory(folder, id string) {
 			b.Items[i].DirID = id
 		}
 	}
+	if b.CreatingToken != "" {
+		b.CleanupToken = b.CreatingToken
+	}
 	b.Creating = ""
 	b.CreatingToken = ""
 }
 
 // An interrupted mkdir can leave a directory with no recorded identity.
 // Accept only a real child carrying this batch's sole ownership marker.
-func (b *batch) recoverDirectory(root *os.Root) (string, error) {
+func (b *batch) recoverDirectory(root *os.Root) error {
 	return b.recoverOwnedDirectory(root)
 }
 
@@ -159,11 +163,8 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 	for i := range b.Items {
 		reconcile(root, &b.Items[i])
 	}
-	var settledMarker string
 	if !undo {
-		var err error
-		settledMarker, err = b.recoverDirectory(root)
-		if err != nil {
+		if err := b.recoverDirectory(root); err != nil {
 			return err
 		}
 		// No partial forward progress when a later item is already stale.
@@ -180,16 +181,13 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 			}
 		}
 	} else {
-		settledMarker = b.retireCreating()
+		b.retireCreating()
 	}
 	b.Undoing = undo
 	if err := save(); err != nil {
 		return err
 	}
-	if err := cleanupCreatingMarker(root, settledMarker); err != nil {
-		return err
-	}
-	if err := sweepOrphanedCreatingMarkers(root, ""); err != nil {
+	if err := b.cleanupBatchMarker(root); err != nil {
 		return err
 	}
 	for _, i := range batchIndices(len(b.Items), undo) {
@@ -197,11 +195,8 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 		if undo && it.State != "moved" || !undo && it.State != "pending" {
 			continue
 		}
-		var createdMarker string
 		if !undo && it.DirID == "" {
-			var err error
-			createdMarker, err = b.createOwnedDirectory(root, it, save)
-			if err != nil {
+			if err := b.createOwnedDirectory(root, it, save); err != nil {
 				return err
 			}
 		}
@@ -214,7 +209,7 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 		if err := save(); err != nil {
 			return err
 		}
-		if err := cleanupCreatingMarker(root, createdMarker); err != nil {
+		if err := b.cleanupBatchMarker(root); err != nil {
 			return err
 		}
 		err := move(root, *it, undo)

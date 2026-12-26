@@ -506,7 +506,7 @@ func TestHardeningCrashRecoveryRefusesForeignEmptyDirectory(t *testing.T) {
 		if err := b.apply(root, false, func() error { return nil }); !errors.Is(err, errInvalid) {
 			t.Fatalf("expected errInvalid for Creating without ownership token, got %v", err)
 		}
-		if _, err := b.recoverOwnedDirectory(root); !errors.Is(err, errChanged) {
+		if err := b.recoverOwnedDirectory(root); !errors.Is(err, errChanged) {
 			t.Fatalf("expected defense-in-depth errChanged in recoverOwnedDirectory, got %v", err)
 		}
 		contents(t, filepath.Join(r.Root, "a.txt"), "a.txt")
@@ -699,28 +699,128 @@ func TestHardeningRecoveryKeepsProofMarkerIfSaveFails(t *testing.T) {
 	}
 }
 
-func TestHardeningOrphanedProofMarkerIgnoredByPreviewAndSweptOnApply(t *testing.T) {
-	r := fixture(t, "a.txt")
-	orphan := creatingMarkerName("abcdef0123456789abcdef0123456789")
-	orphanPath := filepath.Join(r.Root, orphan)
-	must(t, os.WriteFile(orphanPath, []byte("1:2"), 0o600))
+func TestHardeningOrphanedProofMarkerIsolatedPerBatchAndProtectsUserFiles(t *testing.T) {
+	t.Run("batch_b_does_not_delete_interrupted_batch_a_marker", func(t *testing.T) {
+		rA := fixture(t, "a.txt", "b.jpg")
+		root, err := os.OpenRoot(rA.Root)
+		must(t, err)
+		defer root.Close()
 
-	r.Action = "pick"
-	got := call(t, r)
-	if len(got.Plan.Items) != 1 || got.Plan.Items[0].Source != "a.txt" {
-		t.Fatalf("expected only a.txt in preview, got %+v", got.Plan.Items)
-	}
-	if got.Plan.Skipped != 0 {
-		t.Fatalf("internal proof marker must be ignored without incrementing Skipped, got Skipped=%d", got.Plan.Skipped)
-	}
+		// Start Batch A for a.txt only and interrupt at save #3 (after Documents Mkdir + proof marker).
+		var itemA item
+		for _, it := range rA.Plan.Items {
+			if it.Source == "a.txt" {
+				itemA = it
+				break
+			}
+		}
+		batchA := batch{RootID: rA.RootID, Items: []item{itemA}}
+		var snapA []byte
+		count := 0
+		interrupted := errors.New("batch A crash at save 3")
+		err = batchA.apply(root, false, func() error {
+			count++
+			if count == 3 {
+				return interrupted
+			}
+			var mErr error
+			snapA, mErr = json.Marshal(batchA)
+			return mErr
+		})
+		if !errors.Is(err, interrupted) {
+			t.Fatalf("expected interrupted for batch A, got %v", err)
+		}
+		var restoredA batch
+		must(t, json.Unmarshal(snapA, &restoredA))
+		markerA := creatingMarkerName(restoredA.CreatingToken)
+		if _, err := os.Lstat(filepath.Join(rA.Root, markerA)); err != nil {
+			t.Fatalf("expected batch A marker on disk: %v", err)
+		}
 
-	r.Action = "run"
-	r.Plan = got.Plan
-	_ = call(t, r)
-	contents(t, filepath.Join(r.Root, "Documents", "a.txt"), "a.txt")
-	if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("orphaned proof marker was not swept during apply: %v", err)
-	}
+		// Now run an unrelated Batch B moving b.jpg -> Images/b.jpg on the same Root.
+		rB := request{Action: "pick", Root: rA.Root, Storage: t.TempDir()}
+		planB := call(t, rB).Plan
+		for i := range planB.Items {
+			if planB.Items[i].Source != "b.jpg" {
+				planB.Items[i].State = "excluded"
+			}
+		}
+		rB.Action, rB.RootID, rB.Plan = "run", planB.RootID, planB
+		_ = call(t, rB)
+		contents(t, filepath.Join(rA.Root, "Images", "b.jpg"), "b.jpg")
+
+		// Batch A's proof marker MUST still exist intact after Batch B finishes!
+		if _, err := os.Lstat(filepath.Join(rA.Root, markerA)); err != nil {
+			t.Fatalf("Batch B deleted interrupted Batch A's proof marker: %v", err)
+		}
+
+		// Batch A must still resume cleanly and then clean up its own marker.
+		must(t, restoredA.apply(root, false, func() error { return nil }))
+		contents(t, filepath.Join(rA.Root, "Documents", "a.txt"), "a.txt")
+		if _, err := os.Lstat(filepath.Join(rA.Root, markerA)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Batch A failed to clean up its own marker after recovery: %v", err)
+		}
+	})
+
+	t.Run("user_file_matching_marker_prefix_never_deleted", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		userDotfile := creatingMarkerName("abcdef0123456789abcdef0123456789")
+		userPath := filepath.Join(r.Root, userDotfile)
+		must(t, os.WriteFile(userPath, []byte("user private data"), 0o600))
+
+		r.Action = "pick"
+		got := call(t, r)
+		if len(got.Plan.Items) != 1 || got.Plan.Items[0].Source != "a.txt" {
+			t.Fatalf("expected only a.txt in preview, got %+v", got.Plan.Items)
+		}
+
+		r.Action = "run"
+		r.Plan = got.Plan
+		_ = call(t, r)
+		contents(t, filepath.Join(r.Root, "Documents", "a.txt"), "a.txt")
+		// User file matching the marker prefix must NEVER be deleted.
+		contents(t, userPath, "user private data")
+	})
+
+	t.Run("own_orphaned_marker_cleaned_on_this_batch_resume", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		root, err := os.OpenRoot(r.Root)
+		must(t, err)
+		defer root.Close()
+
+		// Simulate crash immediately after save() #3 committed CleanupToken,
+		// leaving this batch's own proof marker on disk.
+		b := batch{RootID: r.RootID, Items: r.Plan.Items}
+		var snapAfterSave3 []byte
+		count := 0
+		must(t, b.apply(root, false, func() error {
+			count++
+			if count == 3 {
+				var mErr error
+				snapAfterSave3, mErr = json.Marshal(b)
+				return mErr
+			}
+			return nil
+		}))
+		var crashed batch
+		must(t, json.Unmarshal(snapAfterSave3, &crashed))
+		if !validCreatingToken(crashed.CleanupToken) {
+			t.Fatalf("expected durable CleanupToken in save #3 snapshot, got %q", crashed.CleanupToken)
+		}
+		// Re-create the exact proof marker as if the process died before cleanupBatchMarker ran.
+		orphan := creatingMarkerName(crashed.CleanupToken)
+		orphanPath := filepath.Join(r.Root, orphan)
+		must(t, os.WriteFile(orphanPath, []byte(proofMarkerPayload(crashed.ID, crashed.Items[0].DirID)), 0o600))
+
+		// Resuming THIS batch cleans up its own orphaned proof marker cleanly.
+		must(t, crashed.apply(root, false, func() error { return nil }))
+		if crashed.CleanupToken != "" {
+			t.Fatalf("expected CleanupToken cleared after cleanup, got %q", crashed.CleanupToken)
+		}
+		if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("batch failed to clean up its own orphaned marker: %v", err)
+		}
+	})
 }
 
 func TestHardeningFilesystemAwareNameFoldingPolicy(t *testing.T) {
@@ -824,7 +924,7 @@ func TestHardeningFilesystemAwareNameFoldingPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("no_probeable_names_fails_safe_in_preview_and_temp_probes_cleanly", func(t *testing.T) {
+	t.Run("no_probeable_names_uses_os_default_in_preview_and_temp_probes_in_apply", func(t *testing.T) {
 		r := fixture(t, "123", "456")
 		root, err := os.OpenRoot(r.Root)
 		must(t, err)
@@ -834,14 +934,37 @@ func TestHardeningFilesystemAwareNameFoldingPolicy(t *testing.T) {
 		if ro.caseProbed {
 			t.Fatalf("expected caseProbed=false for digits-only directory, got %+v", ro)
 		}
-		// Read-only detectNamePolicy fails safe to case-insensitive without writing files.
-		if !detectNamePolicy(root).caseInsensitive {
-			t.Fatal("expected conservative caseInsensitive=true when no alphabetic entry exists")
+		// Read-only detectNamePolicy falls back cleanly to OS native default without writing files.
+		if got, want := detectNamePolicy(root), defaultNamePolicy(); got != want {
+			t.Fatalf("expected OS native default policy %+v when no alphabetic entry exists, got %+v", want, got)
+		}
+		// Verify linux-style sensitive default allows distinct Media/media in read-only preview.
+		rules := defaults()
+		rules[4].Folder = "Media"
+		pSens, err := previewWithPolicy(root, r.RootID, rules, nil, namePolicy{caseInsensitive: false, normInsensitive: false})
+		must(t, err)
+		if len(pSens.Items) != 2 || pSens.Items[0].Issue != "" || pSens.Items[1].Issue != "" {
+			t.Fatalf("case-sensitive preview on digits-only root had unexpected issues: %+v", pSens.Items)
 		}
 		entries, err := os.ReadDir(r.Root)
 		must(t, err)
 		if len(entries) != 2 {
 			t.Fatalf("read-only probe mutated root: %v", entries)
+		}
+
+		// Mutating apply on digits-only root with a folded collision candidate runs temp probe
+		// and blocks colliding targets on case-insensitive mounts before moving any file.
+		items := append([]item(nil), pSens.Items...)
+		items[0].Folder, items[0].Name = "Media", "123"
+		items[1].Folder, items[1].Name = "media", "456"
+		b := batch{RootID: r.RootID, Items: items}
+		resolved := resolveBatchNamePolicy(root, &b)
+		if resolved.caseInsensitive {
+			if err := b.apply(root, false, func() error { return nil }); !errors.Is(err, errInvalid) {
+				t.Fatalf("expected apply to block case-colliding folders after temp probe, got %v", err)
+			}
+			contents(t, filepath.Join(r.Root, "123"), "123")
+			contents(t, filepath.Join(r.Root, "456"), "456")
 		}
 
 		// Temp probe on an empty root deterministically probes both dimensions

@@ -25,6 +25,7 @@ import (
 const (
 	maxRequestBytes      = 2 << 20
 	creatingMarkerPrefix = ".linger-org-creating-"
+	proofMarkerHeader    = "linger-org-proof\n"
 	probeMarkerPrefix    = ".linger-org-probe-"
 	minBatchCreatedMilli = int64(946684800000)  // 2000-01-01T00:00:00Z
 	maxBatchCreatedMilli = int64(4102444800000) // 2100-01-01T00:00:00Z
@@ -201,15 +202,11 @@ func probeNamePolicyReadOnly(root *os.Root) probedNamePolicy {
 	return res
 }
 
-// detectNamePolicy returns a conservative read-only policy for preview and
-// readBatch: when no alphabetic entry exists in root to probe case behavior,
-// it fails safe to case-insensitive folding without writing to root.
+// detectNamePolicy returns the read-only filesystem policy for preview and
+// readBatch, falling back cleanly to the OS native default when no probeable
+// entry exists in root so case-sensitive filesystems are never falsely rejected.
 func detectNamePolicy(root *os.Root) namePolicy {
-	res := probeNamePolicyReadOnly(root)
-	if !res.caseProbed {
-		res.caseInsensitive = true
-	}
-	return res.namePolicy
+	return probeNamePolicyReadOnly(root).namePolicy
 }
 
 // batchHasFoldedCollisionCandidates reports whether any two items in b have
@@ -476,52 +473,9 @@ func ensurePinnedStorageDir(storage string) (*os.Root, string, error) {
 	return curRoot, canonicalBase, nil
 }
 
-func tightenPinnedDir(dirRoot *os.Root, canonicalPath string) error {
-	dirFile, err := dirRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	if err := statefs.CheckFile(dirFile, "directory", true); err == nil {
-		_ = dirFile.Close()
-		return nil
-	}
-	if runtime.GOOS != "windows" {
-		if err := statefs.CheckFile(dirFile, "directory", false); err != nil {
-			_ = dirFile.Close()
-			return err
-		}
-		if err := dirFile.Chmod(0o700); err != nil {
-			_ = dirFile.Close()
-			return err
-		}
-		checkErr := statefs.CheckFile(dirFile, "directory", true)
-		_ = dirFile.Close()
-		return checkErr
-	}
-	opened, statErr := dirFile.Stat()
-	_ = dirFile.Close()
-	if statErr != nil {
-		return statErr
-	}
-	if err := statefs.EnsureDir(canonicalPath); err != nil {
-		return err
-	}
-	after, err := os.Lstat(canonicalPath)
-	if err != nil || !os.SameFile(opened, after) {
-		return errChanged
-	}
-	verifyFile, err := dirRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	checkErr := statefs.CheckFile(verifyFile, "directory", true)
-	_ = verifyFile.Close()
-	return checkErr
-}
-
 // openPinnedStorage validates, pins, and creates missing storage directories
 // component-by-component through kernel-confined *os.Root handles so neither
-// pre-creation MkdirAll nor post-validation symlink swaps can escape.
+// pre-creation MkdirAll nor post-validation symlink/junction swaps can escape.
 func openPinnedStorage(canonicalRoot, rootID, storage string) (*os.Root, *os.Root, error) {
 	if err := validateStoragePath(canonicalRoot, storage); err != nil {
 		return nil, nil, err
@@ -534,13 +488,13 @@ func openPinnedStorage(canonicalRoot, rootID, storage string) (*os.Root, *os.Roo
 		_ = storageRoot.Close()
 		return nil, nil, errInvalid
 	}
-	if err := tightenPinnedDir(storageRoot, canonicalStorage); err != nil {
+	if err := tightenPinnedDirOS(storageRoot); err != nil {
 		_ = storageRoot.Close()
 		return nil, nil, err
 	}
 
 	subName := fmt.Sprintf("%x", sha256.Sum256([]byte(canonicalRoot+"\x00"+rootID)))
-	stateRoot, err := openStateSubRoot(storageRoot, subName, filepath.Join(canonicalStorage, subName))
+	stateRoot, err := openStateSubRoot(storageRoot, subName)
 	if err != nil {
 		_ = storageRoot.Close()
 		return nil, nil, err
@@ -548,7 +502,7 @@ func openPinnedStorage(canonicalRoot, rootID, storage string) (*os.Root, *os.Roo
 	return storageRoot, stateRoot, nil
 }
 
-func openStateSubRoot(storageRoot *os.Root, subName, canonicalSub string) (*os.Root, error) {
+func openStateSubRoot(storageRoot *os.Root, subName string) (*os.Root, error) {
 	if err := storageRoot.Mkdir(subName, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
@@ -568,7 +522,7 @@ func openStateSubRoot(storageRoot *os.Root, subName, canonicalSub string) (*os.R
 		_ = subRoot.Close()
 		return nil, errChanged
 	}
-	if err := tightenPinnedDir(subRoot, canonicalSub); err != nil {
+	if err := tightenPinnedDirOS(subRoot); err != nil {
 		_ = subRoot.Close()
 		return nil, err
 	}
@@ -750,102 +704,118 @@ func isInternalArtifactName(name string) bool {
 	return strings.HasPrefix(name, probeMarkerPrefix) && len(name) >= len(probeMarkerPrefix)+32 && validCreatingToken(name[len(probeMarkerPrefix):len(probeMarkerPrefix)+32])
 }
 
-func cleanupCreatingMarker(root *os.Root, marker string) error {
-	if marker == "" {
+func proofMarkerPrefix(batchID string) string {
+	return proofMarkerHeader + batchID + "\n"
+}
+
+func proofMarkerPayload(batchID, dirID string) string {
+	return proofMarkerPrefix(batchID) + dirID
+}
+
+// cleanupBatchMarker removes ONLY this batch's own verified proof marker after
+// a durable journal commit. It never sweeps unrelated files or other batches'
+// active proof markers, and refuses to delete a file whose content does not
+// carry this batch's proof header.
+func (b *batch) cleanupBatchMarker(root *os.Root) error {
+	tok := b.CleanupToken
+	if tok == "" {
+		return nil
+	}
+	if !validCreatingToken(tok) {
+		b.CleanupToken = ""
+		return nil
+	}
+	marker := creatingMarkerName(tok)
+	info, err := root.Lstat(marker)
+	if errors.Is(err, os.ErrNotExist) {
+		b.CleanupToken = ""
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 512 {
+		b.CleanupToken = ""
+		return nil
+	}
+	mf, err := root.OpenFile(marker, readFlags, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		b.CleanupToken = ""
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	opened, statErr := mf.Stat()
+	_, idErr := identity(mf)
+	data, readErr := io.ReadAll(io.LimitReader(mf, 513))
+	_ = mf.Close()
+	if statErr != nil || idErr != nil || readErr != nil || !os.SameFile(info, opened) {
+		return nil
+	}
+	if !strings.HasPrefix(string(data), proofMarkerPrefix(b.ID)) {
+		b.CleanupToken = ""
 		return nil
 	}
 	if err := root.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
-}
-
-// sweepOrphanedCreatingMarkers removes any stale internal proof-marker files
-// left in root by an earlier crash after a durable journal commit.
-func sweepOrphanedCreatingMarkers(root *os.Root, keepMarker string) error {
-	d, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	names, err := d.Readdirnames(-1)
-	_ = d.Close()
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		if name == keepMarker || !isCreatingMarkerName(name) {
-			continue
-		}
-		info, lerr := root.Lstat(name)
-		if errors.Is(lerr, os.ErrNotExist) {
-			continue
-		}
-		if lerr != nil {
-			return lerr
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		if err := cleanupCreatingMarker(root, name); err != nil {
-			return err
-		}
-	}
+	b.CleanupToken = ""
 	return nil
 }
 
 // createOwnedDirectory creates a new target subfolder and writes a private
-// sibling proof file in root binding the batch's random token to the new
-// directory's exact filesystem identity until the caller durably records DirID.
-// The new directory itself stays empty, and crash recovery binds b.Creating
-// only if the directory is empty and matches the recorded proof identity.
-func (b *batch) createOwnedDirectory(root *os.Root, it *item, save func() error) (string, error) {
+// sibling proof file in root binding this batch's ID and random token to the
+// new directory's exact filesystem identity until the caller durably records
+// DirID. The new directory itself stays empty.
+func (b *batch) createOwnedDirectory(root *os.Root, it *item, save func() error) error {
 	tok, err := newCreatingToken()
 	if err != nil {
-		return "", err
+		return err
 	}
 	b.Creating = it.Folder
 	b.CreatingToken = tok
 	if err := save(); err != nil {
-		return "", err
+		return err
 	}
 	if err := root.Mkdir(it.Folder, 0o700); err != nil {
-		return "", b.failDirectoryCreate(it, err, save)
+		return b.failDirectoryCreate(it, err, save)
 	}
 	sub, id, err := child(root, it.Folder)
 	if err != nil {
-		return "", b.failDirectoryCreate(it, err, save)
+		return b.failDirectoryCreate(it, err, save)
 	}
 	_ = sub.Close()
 	marker := creatingMarkerName(tok)
 	mf, err := root.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return "", b.failDirectoryCreate(it, err, save)
+		return b.failDirectoryCreate(it, err, save)
 	}
-	_, writeErr := mf.WriteString(id)
+	_, writeErr := mf.WriteString(proofMarkerPayload(b.ID, id))
 	syncErr := mf.Sync()
 	closeErr := mf.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
 		_ = root.Remove(marker)
 		if writeErr != nil {
-			return "", b.failDirectoryCreate(it, writeErr, save)
+			return b.failDirectoryCreate(it, writeErr, save)
 		}
 		if syncErr != nil {
-			return "", b.failDirectoryCreate(it, syncErr, save)
+			return b.failDirectoryCreate(it, syncErr, save)
 		}
-		return "", b.failDirectoryCreate(it, closeErr, save)
+		return b.failDirectoryCreate(it, closeErr, save)
 	}
 	b.bindDirectory(it.Folder, id)
-	return marker, nil
+	return nil
 }
 
 // recoverOwnedDirectory refuses to adopt a pre-existing unrelated empty
 // directory; it binds b.Creating only when the directory is empty and a
-// single-link proof file for b.CreatingToken in root matches its exact DirID.
-// The proof file is returned to the caller and removed ONLY after the updated
-// journal has been durably saved.
-func (b *batch) recoverOwnedDirectory(root *os.Root) (string, error) {
+// single-link proof file for b.CreatingToken in root matches this batch's ID
+// and the directory's exact DirID. Removal is deferred via b.CleanupToken
+// until AFTER the updated journal is durably saved.
+func (b *batch) recoverOwnedDirectory(root *os.Root) error {
 	if b.Creating == "" {
-		return "", nil
+		return nil
 	}
 	var marker string
 	if validCreatingToken(b.CreatingToken) {
@@ -853,53 +823,54 @@ func (b *batch) recoverOwnedDirectory(root *os.Root) (string, error) {
 	}
 	sub, id, err := child(root, b.Creating)
 	if errors.Is(err, os.ErrNotExist) {
+		if b.CreatingToken != "" {
+			b.CleanupToken = b.CreatingToken
+		}
 		b.Creating = ""
 		b.CreatingToken = ""
-		return marker, nil
+		return nil
 	}
 	if err != nil {
-		return "", errChanged
+		return errChanged
 	}
 	defer sub.Close()
 	if marker == "" {
-		return "", errChanged
+		return errChanged
 	}
 	f, err := sub.Open(".")
 	if err != nil {
-		return "", err
+		return err
 	}
 	_, readErr := f.Readdirnames(1)
 	_ = f.Close()
 	if !errors.Is(readErr, io.EOF) {
-		return "", errChanged
+		return errChanged
 	}
 	info, err := root.Lstat(marker)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
-		return "", errChanged
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 512 {
+		return errChanged
 	}
 	mf, err := root.OpenFile(marker, readFlags, 0)
 	if err != nil {
-		return "", errChanged
+		return errChanged
 	}
 	opened, statErr := mf.Stat()
 	_, idErr := identity(mf)
-	proof, proofErr := io.ReadAll(io.LimitReader(mf, 257))
+	proof, proofErr := io.ReadAll(io.LimitReader(mf, 513))
 	_ = mf.Close()
-	if statErr != nil || idErr != nil || proofErr != nil || !os.SameFile(info, opened) || string(proof) != id {
-		return "", errChanged
+	if statErr != nil || idErr != nil || proofErr != nil || !os.SameFile(info, opened) || string(proof) != proofMarkerPayload(b.ID, id) {
+		return errChanged
 	}
 	b.bindDirectory(b.Creating, id)
-	return marker, nil
+	return nil
 }
 
-func (b *batch) retireCreating() string {
-	var marker string
+func (b *batch) retireCreating() {
 	if b.Creating != "" && validCreatingToken(b.CreatingToken) {
-		marker = creatingMarkerName(b.CreatingToken)
+		b.CleanupToken = b.CreatingToken
 	}
 	b.Creating = ""
 	b.CreatingToken = ""
-	return marker
 }
 
 func validBatchItemState(state string) bool {
@@ -996,6 +967,9 @@ func validateBatchWithPolicy(b *batch, persisted bool, policy namePolicy) error 
 		if !leaf(b.Creating) || b.Undoing || b.Stale || !validCreatingToken(b.CreatingToken) {
 			return errInvalid
 		}
+	}
+	if b.CleanupToken != "" && (!validCreatingToken(b.CleanupToken) || b.CleanupToken == b.CreatingToken) {
+		return errInvalid
 	}
 
 	seenSources := make(map[string]struct{}, len(b.Items))
