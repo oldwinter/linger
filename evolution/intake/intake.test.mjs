@@ -7,6 +7,11 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_REPRO_COMMAND_LENGTH,
+  MAX_SUMMARY_LENGTH,
+  MAX_TITLE_LENGTH,
+} from "../formal-report-parser.mjs";
+import {
   buildDispatchPlan,
   computePriorityScore,
   normalizeIntakeItem,
@@ -786,9 +791,273 @@ describe("ingest-findings", () => {
             item.autonomy_tier === "green",
         ),
       );
+
+      // P3-1 CLI compatibility: model_drift single items skip cleanly (exit 0) without aborting the batch.
+      const driftPath = path.join(tmpDir, "drift.json");
+      writeFileSync(
+        driftPath,
+        JSON.stringify([
+          { id: "m", status: "model_drift" },
+          { target: "apps/web/src/x.tear.ts", status: "model_drift" },
+        ]),
+        "utf8",
+      );
+      const driftStdout = execFileSync(
+        process.execPath,
+        [
+          INGEST_CLI,
+          "--from-formal-result",
+          driftPath,
+          "--existing-issues",
+          existingIssuesPath,
+          "--dry-run",
+          "--json",
+          "--now",
+          "2026-12-27T00:00:00.000Z",
+        ],
+        { encoding: "utf8" },
+      );
+      const driftReport = JSON.parse(driftStdout);
+      assert.equal(driftReport.counts.total, 0);
+      assert.equal(driftReport.counts.skipped_non_bug, 2);
+      assert.equal(driftReport.counts.invalid, 0);
+
+      // P3-2 CLI fail-closed: malformed mutationChecks exits 1 instead of silently skipping.
+      const badMutationPath = path.join(tmpDir, "bad-mutation.json");
+      writeFileSync(
+        badMutationPath,
+        JSON.stringify({
+          models: [
+            {
+              id: "document-durability",
+              coverage: "complete",
+              errors: [],
+              exitCode: 0,
+            },
+          ],
+          tlaTsModels: [],
+          mutationChecks: [{}],
+        }),
+        "utf8",
+      );
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [
+              INGEST_CLI,
+              "--from-formal-result",
+              badMutationPath,
+              "--existing-issues",
+              existingIssuesPath,
+              "--dry-run",
+              "--json",
+            ],
+            { encoding: "utf8", stdio: "pipe" },
+          ),
+        (err) => err.status === 1,
+      );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("prevents fingerprint collisions for missing failure_name or unnamed models (P3-3) while staying deterministic", () => {
+    const now = "2026-12-27T07:00:00.000Z";
+    const tearSameModelDiffMsg = adaptFormalVerificationBatch(
+      {
+        results: [
+          {
+            id: "model-queue",
+            target:
+              "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+            status: "violated",
+            passed: false,
+            failed_runs: 1,
+            failure_message:
+              "expected leases >= 0 at 2026-12-27T07:00:01Z token tpbt1_abc123 in /Users/alice/secret/debug.log",
+          },
+          {
+            id: "model-queue",
+            target:
+              "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+            status: "violated",
+            passed: false,
+            failed_runs: 1,
+            failure_message:
+              "deadlock on waiter drain at 2026-12-27T07:00:02Z token tpbt1_xyz789",
+          },
+        ],
+      },
+      { now },
+    );
+    assert.deepEqual(tearSameModelDiffMsg.errors, []);
+    assert.equal(tearSameModelDiffMsg.findings.length, 2);
+    assert.notEqual(
+      tearSameModelDiffMsg.findings[0].id,
+      tearSameModelDiffMsg.findings[1].id,
+      "distinct failure_message violations without failure_name must not collide",
+    );
+
+    // Re-running the first failure with a new timestamp, replay token, and host path yields the exact same ID.
+    const rerunFirst = adaptFormalVerificationBatch(
+      {
+        id: "model-queue",
+        target:
+          "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+        status: "violated",
+        passed: false,
+        failed_runs: 3,
+        failure_message:
+          "expected leases >= 0 at 2026-12-28T11:22:33Z token tpbt1_different99 in /Users/bob/other/debug.log",
+      },
+      { now: "2026-12-28T11:22:33.000Z" },
+    );
+    assert.deepEqual(rerunFirst.errors, []);
+    assert.equal(rerunFirst.findings.length, 1);
+    assert.equal(
+      rerunFirst.findings[0].id,
+      tearSameModelDiffMsg.findings[0].id,
+    );
+
+    // Two unnamed formal-gate models must not collapse to the same finding ID.
+    const unnamedGate = {
+      models: [
+        { exitCode: 1, coverage: "incomplete", errors: ["invariant A broke"] },
+        { exitCode: 1, coverage: "incomplete", errors: ["invariant B broke"] },
+      ],
+      tlaTsModels: [],
+    };
+    const unnamedRun1 = adaptFormalVerificationBatch(unnamedGate, { now });
+    const unnamedRun2 = adaptFormalVerificationBatch(unnamedGate, { now });
+    assert.deepEqual(unnamedRun1.errors, []);
+    assert.equal(unnamedRun1.findings.length, 2);
+    assert.notEqual(unnamedRun1.findings[0].id, unnamedRun1.findings[1].id);
+    assert.equal(unnamedRun1.findings[0].id, unnamedRun2.findings[0].id);
+    assert.equal(unnamedRun1.findings[1].id, unnamedRun2.findings[1].id);
+  });
+
+  it("strips host absolute paths and enforces deterministic length caps on oversized inputs (P3-4)", () => {
+    const now = "2026-12-27T07:00:00.000Z";
+    const hugeTailA = `${"x".repeat(200_000)}-tail-alpha`;
+    const hugeTailB = `${"x".repeat(200_000)}-tail-beta`;
+
+    const hostileBatch = adaptFormalVerificationBatch(
+      [
+        {
+          schemaVersion: 1,
+          models: [
+            {
+              id: "/Users/alice/secret/custom-model",
+              skill: "/Users/alice/linger/.agents/skills/document-durability",
+              script: "/abs/host/run-check.mjs",
+              repro_command: "/opt/homebrew/bin/node /abs/host/run-check.mjs",
+              patch_path: "/Users/alice/secret/counterexample.patch",
+              evidence_paths: [
+                "C:\\Users\\bob\\secret\\dump.log",
+                "/Users/alice/linger/apps/web/src/room.tsx",
+                "\\\\fileserver\\share\\private.key",
+              ],
+              coverage: "incomplete",
+              exitCode: 1,
+              errors: [
+                "boom at /Users/alice/secret/trace.log and C:\\Users\\bob\\secret\\stack.txt",
+                hugeTailA,
+              ],
+            },
+          ],
+          tlaTsModels: [],
+        },
+        {
+          id: "tear-oversized",
+          target: "/abs/private/dir/leak.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          repro_command: `node /Users/alice/secret/runner.mjs ${"a".repeat(2000)}`,
+          failure_message: hugeTailA,
+          evidence_paths: [
+            "/Users/alice/secret/tear.log",
+            "C:\\Windows\\System32\\cmd.exe",
+          ],
+        },
+        {
+          id: "tear-oversized",
+          target: "/abs/private/dir/leak.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          failure_message: hugeTailB,
+        },
+      ],
+      { now },
+    );
+
+    assert.deepEqual(hostileBatch.errors, []);
+    assert.equal(hostileBatch.findings.length, 3);
+
+    const forbiddenPatterns = [
+      "/Users/",
+      "/abs/",
+      "/opt/homebrew",
+      "C:\\",
+      "\\\\fileserver",
+    ];
+    for (const finding of hostileBatch.findings) {
+      assert.equal(validateFinding(finding, { now }).valid, true);
+      assert.ok(
+        finding.title.length <= MAX_TITLE_LENGTH,
+        `title length ${finding.title.length} exceeds ${MAX_TITLE_LENGTH}`,
+      );
+      assert.ok(
+        finding.summary.length <= MAX_SUMMARY_LENGTH,
+        `summary length ${finding.summary.length} exceeds ${MAX_SUMMARY_LENGTH}`,
+      );
+      assert.ok(
+        finding.repro_command.length <= MAX_REPRO_COMMAND_LENGTH,
+        `repro_command length ${finding.repro_command.length} exceeds ${MAX_REPRO_COMMAND_LENGTH}`,
+      );
+      const rendered = renderFindingIssueBody(finding);
+      for (const pattern of forbiddenPatterns) {
+        assert.equal(
+          finding.title.includes(pattern),
+          false,
+          `title leaked host path ${pattern}: ${finding.title}`,
+        );
+        assert.equal(
+          finding.summary.includes(pattern),
+          false,
+          `summary leaked host path ${pattern}: ${finding.summary}`,
+        );
+        assert.equal(
+          finding.repro_command.includes(pattern),
+          false,
+          `repro_command leaked host path ${pattern}: ${finding.repro_command}`,
+        );
+        assert.equal(
+          finding.evidence_paths.some((p) => p.includes(pattern)),
+          false,
+          `evidence_paths leaked host path ${pattern}: ${JSON.stringify(finding.evidence_paths)}`,
+        );
+        assert.equal(
+          rendered.includes(pattern),
+          false,
+          `rendered issue body leaked host path ${pattern}`,
+        );
+      }
+    }
+
+    // Repo-scoped absolute path inside evidence_paths and skill normalized cleanly to repo-relative form.
+    assert.ok(
+      hostileBatch.findings[0].evidence_paths.includes("apps/web/src/room.tsx"),
+    );
+    assert.ok(
+      hostileBatch.findings[0].evidence_paths.includes(
+        ".agents/skills/document-durability/scripts/check.mjs",
+      ),
+    );
+    // Two 200k-char failure messages differing only at the tail still produce distinct fingerprints.
+    assert.notEqual(hostileBatch.findings[1].id, hostileBatch.findings[2].id);
   });
 
   it("ignores closed issues when deduplicating, supports Markdown-only bodies, and queries gh issue list when offline issues are omitted", () => {

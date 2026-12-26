@@ -13,6 +13,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 
+import { parseFormalReport } from "./formal-report-parser.mjs";
 import {
   DEFAULT_POLICY_PATH,
   computeScorecard,
@@ -487,358 +488,24 @@ function extractVerifyMetrics(data) {
   return out;
 }
 
-function isPlainObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasOwn(obj, key) {
-  return Object.prototype.hasOwnProperty.call(obj, key);
-}
-
-function countMutationCheckViolations(mutationChecks) {
-  if (mutationChecks === undefined || mutationChecks === null) {
-    return { valid: true, violations: 0 };
+export function extractFormalMetrics(data, options = {}) {
+  const parsed = parseFormalReport(data, options);
+  if (parsed.totalViolationCount > 0) {
+    return { tla_violations: parsed.totalViolationCount };
   }
-  if (Array.isArray(mutationChecks)) {
-    let violations = 0;
-    for (const item of mutationChecks) {
-      if (!isPlainObject(item)) {
-        return { valid: false, violations };
-      }
-      const failedCount = finiteNumber(item.failed);
-      const hasBadFailedType =
-        item.failed !== undefined &&
-        item.failed !== null &&
-        (failedCount === null || failedCount < 0);
-      const expected = finiteNumber(item.expectedMutations);
-      const killed = finiteNumber(item.killedMutations);
-      const itemFailed =
-        item.ok === false ||
-        item.passed === false ||
-        (typeof item.verdict === "string" && item.verdict !== "PASS") ||
-        (item.exitCode !== undefined && item.exitCode !== 0) ||
-        (Array.isArray(item.errors) && item.errors.length > 0) ||
-        (item.errors !== undefined && !Array.isArray(item.errors)) ||
-        (failedCount !== null && failedCount > 0) ||
-        (expected !== null && killed !== null && killed < expected);
-      if (itemFailed) {
-        violations += failedCount !== null && failedCount > 0 ? failedCount : 1;
-      } else if (hasBadFailedType) {
-        return { valid: false, violations };
-      }
-    }
-    return { valid: true, violations };
-  }
-  if (isPlainObject(mutationChecks)) {
-    const failedCount = finiteNumber(mutationChecks.failed);
-    const hasBadFailedType =
-      mutationChecks.failed !== undefined &&
-      mutationChecks.failed !== null &&
-      (failedCount === null || failedCount < 0);
-    const failed =
-      mutationChecks.ok === false ||
-      mutationChecks.passed === false ||
-      (failedCount !== null && failedCount > 0) ||
-      (typeof mutationChecks.verdict === "string" &&
-        mutationChecks.verdict !== "PASS") ||
-      (Array.isArray(mutationChecks.errors) &&
-        mutationChecks.errors.length > 0) ||
-      (mutationChecks.errors !== undefined &&
-        !Array.isArray(mutationChecks.errors));
-    if (failed) {
-      return {
-        valid: true,
-        violations: failedCount !== null && failedCount > 0 ? failedCount : 1,
-      };
-    }
-    if (hasBadFailedType) {
-      return { valid: false, violations: 0 };
-    }
-    return { valid: true, violations: 0 };
-  }
-  return { valid: false, violations: 0 };
-}
-
-function evaluateFormalGateEntry(entry) {
-  if (!isPlainObject(entry)) {
-    return { valid: false, violated: false };
-  }
-  const hasBadLeftOnQueue =
-    entry.leftOnQueue !== undefined &&
-    entry.leftOnQueue !== null &&
-    (typeof entry.leftOnQueue !== "number" ||
-      !Number.isFinite(entry.leftOnQueue) ||
-      entry.leftOnQueue < 0);
-  const hasBadStatesLeft =
-    entry.states?.left !== undefined &&
-    entry.states?.left !== null &&
-    (typeof entry.states.left !== "number" ||
-      !Number.isFinite(entry.states.left) ||
-      entry.states.left < 0);
-  const mutationResult = countMutationCheckViolations(entry.mutationChecks);
-
-  const violated =
-    entry.exitCode !== 0 ||
-    entry.coverage !== "complete" ||
-    (Array.isArray(entry.errors) && entry.errors.length > 0) ||
-    (entry.errors !== undefined && !Array.isArray(entry.errors)) ||
-    (typeof entry.verdict === "string" && entry.verdict !== "PASS") ||
-    (typeof entry.leftOnQueue === "number" &&
-      (!Number.isFinite(entry.leftOnQueue) || entry.leftOnQueue > 0)) ||
-    (typeof entry.states?.left === "number" &&
-      (!Number.isFinite(entry.states.left) || entry.states.left > 0)) ||
-    entry.ok === false ||
-    entry.passed === false ||
-    mutationResult.violations > 0;
-
-  if (violated) {
-    return { valid: true, violated: true };
-  }
-  if (hasBadLeftOnQueue || hasBadStatesLeft || !mutationResult.valid) {
-    return { valid: false, violated: false };
-  }
-  return { valid: true, violated: false };
-}
-
-function isTearOrLegacyEntryViolated(entry) {
-  if (!isPlainObject(entry)) return null;
-  const failedRuns = finiteNumber(entry.failed_runs ?? entry.failedRuns);
-  if (
-    entry.passed === false ||
-    entry.ok === false ||
-    entry.status === "violated" ||
-    entry.status === "updated_bug" ||
-    entry.status === "fail" ||
-    entry.status === "failed" ||
-    entry.status === "error" ||
-    (failedRuns !== null && failedRuns > 0) ||
-    (typeof entry.verdict === "string" &&
-      entry.verdict !== "PASS" &&
-      entry.verdict !== "pass") ||
-    (Array.isArray(entry.errors) && entry.errors.length > 0) ||
-    (typeof entry.failure_name === "string" &&
-      entry.failure_name.trim().length > 0) ||
-    (typeof entry.failure_message === "string" &&
-      entry.failure_message.trim().length > 0) ||
-    isPlainObject(entry.failure) ||
-    (Array.isArray(entry.failures) && entry.failures.length > 0)
-  ) {
-    return true;
-  }
-  if (isPlainObject(entry.report)) {
-    const inner = isTearOrLegacyEntryViolated(entry.report);
-    if (inner === true) return true;
-    if (inner === false) {
-      return entry.status === "pass" ||
-        entry.status === "passed" ||
-        entry.status === "ok" ||
-        entry.status === undefined
-        ? false
-        : true;
-    }
-    return null;
-  }
-  if (
-    entry.passed === true ||
-    entry.status === "pass" ||
-    entry.status === "passed" ||
-    entry.status === "ok" ||
-    entry.status === "model_drift"
-  ) {
-    return false;
-  }
-  return null;
-}
-
-export function extractFormalMetrics(data) {
-  if (Array.isArray(data)) {
-    if (data.length === 0) return {};
-    let totalViolations = 0;
-    let unknownCount = 0;
-    for (const item of data) {
-      const isCompositeReport =
-        isPlainObject(item) &&
-        (hasOwn(item, "models") ||
-          hasOwn(item, "tlaTsModels") ||
-          hasOwn(item, "mutationChecks") ||
-          hasOwn(item, "results") ||
-          hasOwn(item, "suites") ||
-          hasOwn(item, "tests"));
-      if (isCompositeReport) {
-        const nested = extractFormalMetrics(item);
-        const nestedCount = finiteNumber(nested.tla_violations);
-        if (nestedCount === null) {
-          unknownCount += 1;
-        } else {
-          totalViolations += nestedCount;
-        }
-        continue;
-      }
-      const violated = isTearOrLegacyEntryViolated(item);
-      if (violated === true) {
-        totalViolations += 1;
-      } else if (violated === null) {
-        const nested = extractFormalMetrics(item);
-        const nestedCount = finiteNumber(nested.tla_violations);
-        if (nestedCount === null) {
-          unknownCount += 1;
-        } else {
-          totalViolations += nestedCount;
-        }
-      }
-    }
-    if (totalViolations > 0) return { tla_violations: totalViolations };
-    if (unknownCount > 0) return {};
-    return { tla_violations: 0 };
-  }
-
-  if (!isPlainObject(data)) {
+  if (parsed.errors.length > 0 || parsed.passedCount === 0) {
     return {};
   }
-
-  // 1. scripts/formal/formal-gate.mjs --report format (TLC + TLA-ts + optional PR #2631 mutationChecks)
-  if (
-    hasOwn(data, "models") ||
-    hasOwn(data, "tlaTsModels") ||
-    hasOwn(data, "mutationChecks")
-  ) {
-    let schemaValid = true;
-    let violations = 0;
-    let modelCount = 0;
-
-    for (const key of ["models", "tlaTsModels"]) {
-      if (hasOwn(data, key) && data[key] !== undefined) {
-        if (!Array.isArray(data[key])) {
-          schemaValid = false;
-        } else {
-          for (const entry of data[key]) {
-            modelCount += 1;
-            const evaluated = evaluateFormalGateEntry(entry);
-            if (evaluated.violated) {
-              violations += 1;
-            } else if (!evaluated.valid) {
-              schemaValid = false;
-            }
-          }
-        }
-      }
-    }
-
-    const topMutations = countMutationCheckViolations(data.mutationChecks);
-    if (!topMutations.valid) {
-      schemaValid = false;
-    }
-    violations += topMutations.violations;
-
-    if (data.ok === false && violations === 0) {
-      violations = 1;
-    }
-
-    if (violations > 0) {
-      return { tla_violations: violations };
-    }
-    if (!schemaValid || modelCount === 0) {
-      return {};
-    }
-    return { tla_violations: 0 };
-  }
-
-  // 2. Tear suite --formal-out, raw `tear test --json`, legacy results/suites, or direct scalar summary
-  const hasDirectField =
-    hasOwn(data, "tla_violations") || hasOwn(data, "violations");
-  const rawDirect = hasOwn(data, "tla_violations")
-    ? data.tla_violations
-    : data.violations;
-  const directViolations = finiteNumber(rawDirect);
-  const directInvalid =
-    hasDirectField && (directViolations === null || directViolations < 0);
-
-  const failedModels = finiteNumber(data.failed_models);
-  const discoveredModels = finiteNumber(data.discovered_models);
-  const executedModels = finiteNumber(data.executed_models);
-  const incompleteGap =
-    discoveredModels !== null &&
-    executedModels !== null &&
-    executedModels < discoveredModels
-      ? discoveredModels - executedModels
-      : 0;
-
-  const entriesKey = hasOwn(data, "results")
-    ? "results"
-    : hasOwn(data, "suites")
-      ? "suites"
-      : hasOwn(data, "tests")
-        ? "tests"
-        : null;
-
-  let entriesValid = true;
-  let entryCount = 0;
-  let entryViolations = 0;
-  if (entriesKey !== null) {
-    const entries = data[entriesKey];
-    if (!Array.isArray(entries)) {
-      entriesValid = false;
-    } else {
-      entryCount = entries.length;
-      for (const entry of entries) {
-        const violated = isTearOrLegacyEntryViolated(entry);
-        if (violated === true) {
-          entryViolations += 1;
-        } else if (violated === null) {
-          entriesValid = false;
-        }
-      }
-    }
-  }
-
-  const singleViolated =
-    entriesKey === null && !hasDirectField
-      ? isTearOrLegacyEntryViolated(data)
-      : null;
-
-  let violations = Math.max(
-    directViolations !== null && directViolations >= 0 ? directViolations : 0,
-    failedModels !== null && failedModels >= 0 ? failedModels : 0,
-    entryViolations,
-    incompleteGap,
-    singleViolated === true ? 1 : 0,
-  );
-
-  if (data.ok === false && violations === 0) {
-    violations = 1;
-  }
-
-  if (violations > 0) {
-    return { tla_violations: violations };
-  }
-  if (directInvalid) {
-    return {};
-  }
-  if (entriesKey !== null) {
-    if (!entriesValid || entryCount === 0) {
-      return {};
-    }
-    return { tla_violations: 0 };
-  }
-  if (executedModels !== null && executedModels <= 0) {
-    return {};
-  }
-  if (directViolations !== null) {
-    return { tla_violations: directViolations };
-  }
-  if (singleViolated === false) {
-    return { tla_violations: 0 };
-  }
-  return {};
+  return { tla_violations: 0 };
 }
 
-export function aggregateFormalReports(reports) {
+export function aggregateFormalReports(reports, options = {}) {
   let totalViolations = 0;
   let validCount = 0;
   let unknownCount = 0;
 
   for (const report of reports) {
-    const metrics = extractFormalMetrics(report);
+    const metrics = extractFormalMetrics(report, options);
     const count = finiteNumber(metrics.tla_violations);
     if (count === null) {
       unknownCount += 1;
@@ -1066,7 +733,7 @@ export function collectScorecard(options = {}) {
     const formalReports = formalPaths.map((formalPath) =>
       readJsonFile(path.resolve(formalPath)),
     );
-    const formalMetrics = aggregateFormalReports(formalReports);
+    const formalMetrics = aggregateFormalReports(formalReports, { repoRoot });
     if (finiteNumber(formalMetrics.tla_violations) === null) {
       warnings.push(
         "Formal verification: one or more reports contained no measurable model results (tla_violations left unknown).",
