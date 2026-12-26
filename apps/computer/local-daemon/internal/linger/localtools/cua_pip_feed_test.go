@@ -412,3 +412,260 @@ func TestCuaPipFrameSizeHardCapBoundaryAndDownscale(t *testing.T) {
 		t.Fatalf("re-encoded frame must satisfy sanitizeCuaPipFrameDataURL, len=%d", len(gotBounded.DataURL))
 	}
 }
+
+func TestCuaPipInFlightCaptureDroppedAcrossQuickSuppressionCycles(t *testing.T) {
+	const (
+		preToggleFrame  = "data:image/jpeg;base64,PRELOCKAAAAAAAAAAAAAAAAA=="
+		postToggleFrame = "data:image/jpeg;base64,POSTUNLOCKBBBBBBBBBBBBBB=="
+	)
+
+	t.Run("lock_then_quick_unlock_drops_in_flight_capture_and_keeps_seq", func(t *testing.T) {
+		m, clockMu, now := newCrossPlatformTestManager(t)
+		// Keep background watchLoop inert while we drive deterministic in-flight captures.
+		m.cuaPip.captureFrameFn = func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+			return nil, context.DeadlineExceeded
+		}
+
+		op := &operation{manager: m, label: "cua-race-lock"}
+		m.recordComputerUseWindow(op, 811, "com.example.App", "App", 9101)
+		sessionID := cuaPipSessionIDForOp(op)
+		if !m.cuaPip.PublishOpportunisticFrame(op, testCuaPipFrame, 1280, 800) {
+			t.Fatal("initial opportunistic frame should succeed")
+		}
+		if _, err := m.openKitchen.SetWatching(sessionID, true); err != nil {
+			t.Fatalf("SetWatching(true): %v", err)
+		}
+		defer func() { _, _ = m.openKitchen.SetWatching(sessionID, false) }()
+
+		clockMu.Lock()
+		*now = now.Add(400 * time.Millisecond)
+		clockMu.Unlock()
+
+		captureStarted := make(chan struct{})
+		releaseCapture := make(chan struct{})
+		captureDone := make(chan struct{})
+		go func() {
+			defer close(captureDone)
+			m.cuaPip.captureAndPublish(context.Background(), sessionID, op, 811, 9101, func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+				close(captureStarted)
+				<-releaseCapture
+				return &openKitchenCapturedFrame{
+					DataURL: preToggleFrame,
+					Width:   1280,
+					Height:  800,
+				}, nil
+			})
+		}()
+
+		<-captureStarted
+		locked := true
+		unlocked := false
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &locked})
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &unlocked})
+		close(releaseCapture)
+		<-captureDone
+
+		snap := m.openKitchen.Snapshot(true, 0)
+		if len(snap.Sessions) != 1 {
+			t.Fatalf("expected 1 session, got %d", len(snap.Sessions))
+		}
+		if snap.Sessions[0].FrameDataURL != "" || snap.Sessions[0].FrameSeq != 1 {
+			t.Fatalf("in-flight pre-lock frame must be dropped without advancing frameSeq, got seq=%d url=%q",
+				snap.Sessions[0].FrameSeq, snap.Sessions[0].FrameDataURL)
+		}
+
+		// A fresh capture started AFTER unlock must be accepted normally.
+		clockMu.Lock()
+		*now = now.Add(400 * time.Millisecond)
+		clockMu.Unlock()
+		m.cuaPip.captureAndPublish(context.Background(), sessionID, op, 811, 9101, func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+			return &openKitchenCapturedFrame{
+				DataURL: postToggleFrame,
+				Width:   1280,
+				Height:  800,
+			}, nil
+		})
+		snapAfter := m.openKitchen.Snapshot(true, 0)
+		if snapAfter.Sessions[0].FrameSeq != 2 || snapAfter.Sessions[0].FrameDataURL != postToggleFrame {
+			t.Fatalf("expected fresh post-unlock frame to succeed, got seq=%d url=%q",
+				snapAfter.Sessions[0].FrameSeq, snapAfter.Sessions[0].FrameDataURL)
+		}
+	})
+
+	t.Run("watch_loop_in_flight_capture_dropped_on_quick_lock_unlock", func(t *testing.T) {
+		m, clockMu, now := newCrossPlatformTestManager(t)
+
+		captureStarted := make(chan struct{})
+		releaseCapture := make(chan struct{})
+		allowNextCapture := make(chan struct{})
+		var calls atomic.Int32
+		m.cuaPip.captureFrameFn = func(ctx context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+			if calls.Add(1) == 1 {
+				close(captureStarted)
+				<-releaseCapture
+				return &openKitchenCapturedFrame{
+					DataURL: preToggleFrame,
+					Width:   1280,
+					Height:  800,
+				}, nil
+			}
+			select {
+			case <-allowNextCapture:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &openKitchenCapturedFrame{
+				DataURL: postToggleFrame,
+				Width:   1280,
+				Height:  800,
+			}, nil
+		}
+
+		op := &operation{manager: m, label: "cua-race-watchloop"}
+		m.recordComputerUseWindow(op, 812, "com.example.App", "App", 9102)
+		sessionID := cuaPipSessionIDForOp(op)
+		if _, err := m.openKitchen.SetWatching(sessionID, true); err != nil {
+			t.Fatalf("SetWatching(true): %v", err)
+		}
+		defer func() {
+			close(allowNextCapture)
+			_, _ = m.openKitchen.SetWatching(sessionID, false)
+		}()
+
+		select {
+		case <-captureStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for watchLoop capture to start")
+		}
+
+		locked := true
+		unlocked := false
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &locked})
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &unlocked})
+		close(releaseCapture)
+
+		// Wait until watchLoop advances to the next tick and enters call 2,
+		// proving call 1 has completely finished its commit attempt.
+		clockMu.Lock()
+		*now = now.Add(400 * time.Millisecond)
+		clockMu.Unlock()
+		deadline := time.Now().Add(2 * time.Second)
+		for calls.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if calls.Load() < 2 {
+			t.Fatal("timed out waiting for watchLoop to move past discarded capture")
+		}
+
+		snap := m.openKitchen.Snapshot(true, 0)
+		if snap.Sessions[0].FrameDataURL != "" || snap.Sessions[0].FrameSeq != 0 {
+			t.Fatalf("watchLoop pre-lock capture must be discarded, got seq=%d url=%q",
+				snap.Sessions[0].FrameSeq, snap.Sessions[0].FrameDataURL)
+		}
+	})
+
+	t.Run("airgap_vault_and_opportunistic_quick_toggle_drop_stale_captures", func(t *testing.T) {
+		m, clockMu, now := newCrossPlatformTestManager(t)
+		m.cuaPip.captureFrameFn = func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+			return nil, context.DeadlineExceeded
+		}
+
+		op := &operation{manager: m, label: "cua-race-airgap"}
+		m.recordComputerUseWindow(op, 813, "com.example.App", "App", 9103)
+		sessionID := cuaPipSessionIDForOp(op)
+		if _, err := m.openKitchen.SetWatching(sessionID, true); err != nil {
+			t.Fatalf("SetWatching(true): %v", err)
+		}
+		defer func() { _, _ = m.openKitchen.SetWatching(sessionID, false) }()
+
+		// 1. Airgap on -> off while captureAndPublish is in flight.
+		airgapStarted := make(chan struct{})
+		airgapRelease := make(chan struct{})
+		airgapDone := make(chan struct{})
+		go func() {
+			defer close(airgapDone)
+			m.cuaPip.captureAndPublish(context.Background(), sessionID, op, 813, 9103, func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+				close(airgapStarted)
+				<-airgapRelease
+				return &openKitchenCapturedFrame{DataURL: preToggleFrame, Width: 1280, Height: 800}, nil
+			})
+		}()
+		<-airgapStarted
+		m.cuaPip.SetDaemonAirgapPaused(true)
+		m.cuaPip.SetDaemonAirgapPaused(false)
+		close(airgapRelease)
+		<-airgapDone
+
+		snapAirgap := m.openKitchen.Snapshot(true, 0)
+		if snapAirgap.Sessions[0].FrameDataURL != "" || snapAirgap.Sessions[0].FrameSeq != 0 {
+			t.Fatalf("in-flight pre-airgap capture must be dropped, got seq=%d url=%q",
+				snapAirgap.Sessions[0].FrameSeq, snapAirgap.Sessions[0].FrameDataURL)
+		}
+
+		// 2. Vault fill on -> off while captureAndPublish is in flight.
+		vaultStarted := make(chan struct{})
+		vaultRelease := make(chan struct{})
+		vaultDone := make(chan struct{})
+		go func() {
+			defer close(vaultDone)
+			m.cuaPip.captureAndPublish(context.Background(), sessionID, op, 813, 9103, func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+				close(vaultStarted)
+				<-vaultRelease
+				return &openKitchenCapturedFrame{DataURL: preToggleFrame, Width: 1280, Height: 800}, nil
+			})
+		}()
+		<-vaultStarted
+		m.cuaPip.SetDaemonVaultFillActive(true)
+		m.cuaPip.SetDaemonVaultFillActive(false)
+		close(vaultRelease)
+		<-vaultDone
+
+		snapVault := m.openKitchen.Snapshot(true, 0)
+		if snapVault.Sessions[0].FrameDataURL != "" || snapVault.Sessions[0].FrameSeq != 0 {
+			t.Fatalf("in-flight pre-vault capture must be dropped, got seq=%d url=%q",
+				snapVault.Sessions[0].FrameSeq, snapVault.Sessions[0].FrameDataURL)
+		}
+
+		// 3. Opportunistic capture token invalidated by quick lock -> unlock and airgap on -> off.
+		tokLock, ok := m.cuaPip.BeginOpportunisticCapture(op)
+		if !ok {
+			t.Fatal("BeginOpportunisticCapture should succeed while unsuppressed")
+		}
+		locked := true
+		unlocked := false
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &locked})
+		m.cuaPip.ApplyPolicyPatch(WatchPipPolicyPatch{Locked: &unlocked})
+		if m.cuaPip.PublishOpportunisticFrameWithToken(tokLock, preToggleFrame, 1280, 800) {
+			t.Fatal("stale opportunistic token must be rejected after lock/unlock cycle")
+		}
+
+		tokAirgap, ok := m.cuaPip.BeginOpportunisticCapture(op)
+		if !ok {
+			t.Fatal("BeginOpportunisticCapture should succeed after unlock")
+		}
+		m.cuaPip.SetDaemonAirgapPaused(true)
+		m.cuaPip.SetDaemonAirgapPaused(false)
+		if m.cuaPip.PublishOpportunisticFrameWithToken(tokAirgap, preToggleFrame, 1280, 800) {
+			t.Fatal("stale opportunistic token must be rejected after airgap cycle")
+		}
+		snapStale := m.openKitchen.Snapshot(true, 0)
+		if snapStale.Sessions[0].FrameDataURL != "" || snapStale.Sessions[0].FrameSeq != 0 {
+			t.Fatalf("stale opportunistic publishes must not mutate session, got seq=%d url=%q",
+				snapStale.Sessions[0].FrameSeq, snapStale.Sessions[0].FrameDataURL)
+		}
+
+		// Fresh post-toggle opportunistic token commits cleanly.
+		clockMu.Lock()
+		*now = now.Add(400 * time.Millisecond)
+		clockMu.Unlock()
+		tokFresh, ok := m.cuaPip.BeginOpportunisticCapture(op)
+		if !ok || !m.cuaPip.PublishOpportunisticFrameWithToken(tokFresh, postToggleFrame, 1280, 800) {
+			t.Fatal("fresh opportunistic capture token after suppression clears must succeed")
+		}
+		snapFresh := m.openKitchen.Snapshot(true, 0)
+		if snapFresh.Sessions[0].FrameSeq != 1 || snapFresh.Sessions[0].FrameDataURL != postToggleFrame {
+			t.Fatalf("expected fresh opportunistic frame seq=1, got seq=%d url=%q",
+				snapFresh.Sessions[0].FrameSeq, snapFresh.Sessions[0].FrameDataURL)
+		}
+	})
+}

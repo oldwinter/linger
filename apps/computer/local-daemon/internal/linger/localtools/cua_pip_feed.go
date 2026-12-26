@@ -124,31 +124,40 @@ type NativeCuaPipState struct {
 }
 
 type cuaPipSessionRecord struct {
-	sessionID       string
-	taskID          string
-	op              *operation
-	agentID         string
-	roomID          string
-	runRef          string
-	pid             int
-	windowID        uint32
-	appName         string
-	bundleID        string
-	state           OpenKitchenState
-	stepKind        string
-	stepSummary     string
-	frameSeq        uint64
-	frameDataURL    string
-	frameWidth      int
-	frameHeight     int
-	lastFrameAt     time.Time
-	watchStartedAt  time.Time
-	watching        bool
-	watchUntil      time.Time
-	inputYieldUntil time.Time
-	feedStatus      string
-	feedDegraded    bool
-	updatedAt       time.Time
+	sessionID         string
+	taskID            string
+	op                *operation
+	agentID           string
+	roomID            string
+	runRef            string
+	pid               int
+	windowID          uint32
+	appName           string
+	bundleID          string
+	state             OpenKitchenState
+	stepKind          string
+	stepSummary       string
+	captureGeneration uint64
+	frameSeq          uint64
+	frameDataURL      string
+	frameWidth        int
+	frameHeight       int
+	lastFrameAt       time.Time
+	watchStartedAt    time.Time
+	watching          bool
+	watchUntil        time.Time
+	inputYieldUntil   time.Time
+	feedStatus        string
+	feedDegraded      bool
+	updatedAt         time.Time
+}
+
+type cuaPipCaptureToken struct {
+	sessionID  string
+	op         *operation
+	windowID   uint32
+	privacyGen uint64
+	sessionGen uint64
 }
 
 type cuaPipController struct {
@@ -156,6 +165,7 @@ type cuaPipController struct {
 
 	mu                       sync.Mutex
 	closed                   bool
+	privacyGeneration        uint64
 	desktopPolicy            WatchPipPolicy
 	nativePipCapableOverride *bool
 	daemonAirgapPaused       bool
@@ -196,6 +206,14 @@ func (c *cuaPipController) now() time.Time {
 	return time.Now()
 }
 
+func (c *cuaPipController) advancePrivacyGenerationLocked() {
+	c.privacyGeneration++
+	for _, rec := range c.sessions {
+		rec.captureGeneration++
+		rec.frameDataURL = ""
+	}
+}
+
 func (c *cuaPipController) Close() {
 	if c == nil {
 		return
@@ -209,9 +227,7 @@ func (c *cuaPipController) Close() {
 	cancelWatch := c.cancelWatch
 	close(c.stopWatch)
 	watchDone := c.watchDone
-	for _, rec := range c.sessions {
-		rec.frameDataURL = ""
-	}
+	c.advancePrivacyGenerationLocked()
 	clear(c.sessions)
 	c.mu.Unlock()
 	if cancelWatch != nil {
@@ -300,6 +316,7 @@ func (c *cuaPipController) ApplyPolicyPatch(patch WatchPipPolicyPatch) WatchPipP
 		return DefaultWatchPipPolicy()
 	}
 	c.mu.Lock()
+	prevEffective := c.effectivePolicyLocked()
 	if patch.AutoShow != nil {
 		c.desktopPolicy.AutoShow = *patch.AutoShow
 	}
@@ -334,10 +351,13 @@ func (c *cuaPipController) ApplyPolicyPatch(patch WatchPipPolicyPatch) WatchPipP
 		c.nativePipCapableOverride = &val
 	}
 	effective := c.effectivePolicyLocked()
-	if effective.Locked || effective.AirgapPaused || effective.PrivacyVeil {
-		for _, rec := range c.sessions {
-			rec.frameDataURL = ""
-		}
+	wasSuppressed := prevEffective.Locked || prevEffective.AirgapPaused || prevEffective.PrivacyVeil
+	nowSuppressed := effective.Locked || effective.AirgapPaused || effective.PrivacyVeil
+	// Advance capture generation when entering, updating, or exiting any
+	// suppressed state so in-flight captures from before or during lock,
+	// airgap, or privacy veil cannot publish after a quick unlock/clear.
+	if nowSuppressed || wasSuppressed {
+		c.advancePrivacyGenerationLocked()
 	}
 	hasSessions := len(c.sessions) > 0
 	c.mu.Unlock()
@@ -360,12 +380,11 @@ func (c *cuaPipController) SetDaemonAirgapPaused(paused bool) {
 		return
 	}
 	c.mu.Lock()
+	prevEffective := c.effectivePolicyLocked()
 	c.daemonAirgapPaused = paused
 	effective := c.effectivePolicyLocked()
-	if paused {
-		for _, rec := range c.sessions {
-			rec.frameDataURL = ""
-		}
+	if paused || prevEffective.AirgapPaused || effective.AirgapPaused {
+		c.advancePrivacyGenerationLocked()
 	}
 	c.mu.Unlock()
 
@@ -386,16 +405,15 @@ func (c *cuaPipController) SetDaemonVaultFillActive(active bool) {
 		return
 	}
 	c.mu.Lock()
+	prevEffective := c.effectivePolicyLocked()
 	if active {
 		c.daemonVaultFillCount++
 	} else if c.daemonVaultFillCount > 0 {
 		c.daemonVaultFillCount--
 	}
 	effective := c.effectivePolicyLocked()
-	if effective.PrivacyVeil {
-		for _, rec := range c.sessions {
-			rec.frameDataURL = ""
-		}
+	if effective.PrivacyVeil || prevEffective.PrivacyVeil {
+		c.advancePrivacyGenerationLocked()
 	}
 	c.mu.Unlock()
 
@@ -485,18 +503,23 @@ func (c *cuaPipController) RecordWindow(op *operation, pid int, bundleID, appNam
 	rec := c.sessions[sessionID]
 	if rec == nil {
 		rec = &cuaPipSessionRecord{
-			sessionID:   sessionID,
-			taskID:      strings.TrimSpace(op.label),
-			op:          op,
-			agentID:     op.spec.AgentID,
-			roomID:      op.spec.ScopeID,
-			runRef:      op.spec.ExecutionRunRef,
-			state:       OpenKitchenStateBrowsing,
-			feedStatus:  "live",
-			stepKind:    "cua_control",
-			stepSummary: describeCuaStep("cua_control", appName),
+			sessionID:         sessionID,
+			taskID:            strings.TrimSpace(op.label),
+			op:                op,
+			agentID:           op.spec.AgentID,
+			roomID:            op.spec.ScopeID,
+			runRef:            op.spec.ExecutionRunRef,
+			state:             OpenKitchenStateBrowsing,
+			captureGeneration: c.privacyGeneration,
+			feedStatus:        "live",
+			stepKind:          "cua_control",
+			stepSummary:       describeCuaStep("cua_control", appName),
 		}
 		c.sessions[sessionID] = rec
+	}
+	if rec.windowID != 0 && rec.windowID != windowID {
+		rec.captureGeneration++
+		rec.frameDataURL = ""
 	}
 	rec.op = op
 	if pid > 0 {
@@ -530,6 +553,7 @@ func (c *cuaPipController) ClearOperation(op *operation) {
 	removed := false
 	for id, rec := range c.sessions {
 		if rec.op == op {
+			rec.captureGeneration++
 			rec.frameDataURL = ""
 			delete(c.sessions, id)
 			removed = true
@@ -548,9 +572,7 @@ func (c *cuaPipController) ClearAll() {
 	}
 	c.mu.Lock()
 	had := len(c.sessions) > 0
-	for _, rec := range c.sessions {
-		rec.frameDataURL = ""
-	}
+	c.advancePrivacyGenerationLocked()
 	clear(c.sessions)
 	c.mu.Unlock()
 	if had && c.manager != nil && c.manager.openKitchen != nil {
@@ -587,36 +609,66 @@ func (c *cuaPipController) NoteInputActivity(op *operation, kind string) {
 	}
 }
 
-// PublishOpportunisticFrame updates a cross-platform CUA session with an image
-// already captured by a CUA tool call, honoring the 3 fps ceiling, the 192 KiB
-// frame size hard cap, and all privacy/lock/airgap suppression rules.
-func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL string, width, height int) bool {
-	if c == nil || op == nil {
-		return false
+func (c *cuaPipController) beginCaptureLocked(sessionID string, op *operation, requireWatching bool) (cuaPipCaptureToken, bool) {
+	if c.closed || op == nil {
+		return cuaPipCaptureToken{}, false
 	}
-	boundedURL, ok := sanitizeCuaPipFrameDataURL(dataURL)
-	if !ok {
-		return false
-	}
-	if op.isVaultScreenshotSuppressed() {
-		return false
-	}
-	sessionID := cuaPipSessionIDForOp(op)
-	now := c.now()
-	c.mu.Lock()
 	rec := c.sessions[sessionID]
-	if rec == nil || c.closed {
-		c.mu.Unlock()
+	if rec == nil || rec.op != op || (requireWatching && !rec.watching) {
+		return cuaPipCaptureToken{}, false
+	}
+	policy := c.effectivePolicyLocked()
+	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || op.isVaultScreenshotSuppressed() {
+		rec.frameDataURL = ""
+		return cuaPipCaptureToken{}, false
+	}
+	return cuaPipCaptureToken{
+		sessionID:  sessionID,
+		op:         op,
+		windowID:   rec.windowID,
+		privacyGen: c.privacyGeneration,
+		sessionGen: rec.captureGeneration,
+	}, true
+}
+
+func (c *cuaPipController) beginCapture(sessionID string, op *operation, requireWatching bool) (cuaPipCaptureToken, bool) {
+	if c == nil || op == nil || sessionID == "" {
+		return cuaPipCaptureToken{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.beginCaptureLocked(sessionID, op, requireWatching)
+}
+
+func (c *cuaPipController) commitCapturedFrameLocked(
+	token cuaPipCaptureToken,
+	boundedURL string,
+	width, height int,
+	now time.Time,
+	requireWatching bool,
+	respectInputYield bool,
+) bool {
+	if c.closed || token.op == nil {
+		return false
+	}
+	rec := c.sessions[token.sessionID]
+	if rec == nil || rec.op != token.op || (requireWatching && !rec.watching) {
 		return false
 	}
 	policy := c.effectivePolicyLocked()
-	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil {
+	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || token.op.isVaultScreenshotSuppressed() {
 		rec.frameDataURL = ""
-		c.mu.Unlock()
+		return false
+	}
+	if c.privacyGeneration != token.privacyGen ||
+		rec.captureGeneration != token.sessionGen ||
+		rec.windowID != token.windowID {
+		return false
+	}
+	if respectInputYield && now.Before(rec.inputYieldUntil) {
 		return false
 	}
 	if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
-		c.mu.Unlock()
 		return false
 	}
 	rec.frameSeq++
@@ -631,13 +683,54 @@ func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL stri
 		rec.feedStatus = "live"
 	}
 	rec.updatedAt = now
+	return true
+}
+
+// BeginOpportunisticCapture snapshots the session's monotonic privacy and
+// capture generations before an asynchronous CUA screenshot capture starts so
+// any intervening lock, Flight Mode, or vault suppression invalidates the frame.
+func (c *cuaPipController) BeginOpportunisticCapture(op *operation) (cuaPipCaptureToken, bool) {
+	if c == nil || op == nil {
+		return cuaPipCaptureToken{}, false
+	}
+	return c.beginCapture(cuaPipSessionIDForOp(op), op, false)
+}
+
+// PublishOpportunisticFrameWithToken commits a previously captured CUA image
+// only when the session's privacy and capture generations still match `token`.
+func (c *cuaPipController) PublishOpportunisticFrameWithToken(token cuaPipCaptureToken, dataURL string, width, height int) bool {
+	if c == nil || token.op == nil {
+		return false
+	}
+	boundedURL, ok := sanitizeCuaPipFrameDataURL(dataURL)
+	if !ok {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	committed := c.commitCapturedFrameLocked(token, boundedURL, width, height, now, false, false)
 	nativeSupported := c.nativePipSupportedLocked()
 	c.mu.Unlock()
 
+	if !committed {
+		return false
+	}
 	if !nativeSupported && c.manager != nil && c.manager.openKitchen != nil {
 		c.manager.openKitchen.NotifyCuaPipChanged()
 	}
 	return true
+}
+
+// PublishOpportunisticFrame updates a cross-platform CUA session with an image
+// already captured by a CUA tool call, honoring the 3 fps ceiling, the 192 KiB
+// frame size hard cap, capture generation barriers, and all privacy/lock/airgap
+// suppression rules.
+func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL string, width, height int) bool {
+	token, ok := c.BeginOpportunisticCapture(op)
+	if !ok {
+		return false
+	}
+	return c.PublishOpportunisticFrameWithToken(token, dataURL, width, height)
 }
 
 // SetWatching acquires or releases the zero-idle watch lease for a
@@ -661,6 +754,7 @@ func (c *cuaPipController) SetWatching(sessionID string, watching bool) bool {
 		}
 		c.ensureWatcherLocked()
 	} else {
+		rec.captureGeneration++
 		rec.watchUntil = time.Time{}
 		rec.watchStartedAt = time.Time{}
 	}
@@ -749,6 +843,7 @@ func (c *cuaPipController) StopSession(sessionID string) bool {
 	}
 	op := rec.op
 	taskID := rec.taskID
+	rec.captureGeneration++
 	rec.frameDataURL = ""
 	rec.watching = false
 	rec.watchUntil = time.Time{}
@@ -880,10 +975,9 @@ func (c *cuaPipController) watchLoop(done chan struct{}) {
 		case <-ticker.C:
 		}
 		type captureTarget struct {
-			sessionID string
-			op        *operation
-			pid       int
-			windowID  uint32
+			token    cuaPipCaptureToken
+			pid      int
+			windowID uint32
 		}
 		var targets []captureTarget
 		var watchdogChanged bool
@@ -893,6 +987,7 @@ func (c *cuaPipController) watchLoop(done chan struct{}) {
 		anyWatching := false
 		for _, rec := range c.sessions {
 			if rec.watching && now.After(rec.watchUntil) {
+				rec.captureGeneration++
 				rec.watching = false
 				rec.watchStartedAt = time.Time{}
 			}
@@ -901,6 +996,7 @@ func (c *cuaPipController) watchLoop(done chan struct{}) {
 			}
 			anyWatching = true
 			if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || (rec.op != nil && rec.op.isVaultScreenshotSuppressed()) {
+				rec.captureGeneration++
 				rec.frameDataURL = ""
 				continue
 			}
@@ -930,11 +1026,14 @@ func (c *cuaPipController) watchLoop(done chan struct{}) {
 			if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
 				continue
 			}
+			token, ok := c.beginCaptureLocked(rec.sessionID, rec.op, true)
+			if !ok {
+				continue
+			}
 			targets = append(targets, captureTarget{
-				sessionID: rec.sessionID,
-				op:        rec.op,
-				pid:       rec.pid,
-				windowID:  rec.windowID,
+				token:    token,
+				pid:      rec.pid,
+				windowID: rec.windowID,
 			})
 		}
 		if !anyWatching || c.closed {
@@ -953,7 +1052,7 @@ func (c *cuaPipController) watchLoop(done chan struct{}) {
 			if c.watchCtx.Err() != nil {
 				return
 			}
-			c.captureAndPublish(c.watchCtx, target.sessionID, target.op, target.pid, target.windowID, captureFn)
+			c.captureAndPublishWithToken(c.watchCtx, target.token, target.pid, target.windowID, captureFn)
 		}
 	}
 }
@@ -966,7 +1065,21 @@ func (c *cuaPipController) captureAndPublish(
 	windowID uint32,
 	captureFn func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error),
 ) {
-	if op == nil || op.isVaultScreenshotSuppressed() {
+	token, ok := c.beginCapture(sessionID, op, true)
+	if !ok {
+		return
+	}
+	c.captureAndPublishWithToken(ctx, token, pid, windowID, captureFn)
+}
+
+func (c *cuaPipController) captureAndPublishWithToken(
+	ctx context.Context,
+	token cuaPipCaptureToken,
+	pid int,
+	windowID uint32,
+	captureFn func(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error),
+) {
+	if token.op == nil || token.op.isVaultScreenshotSuppressed() {
 		return
 	}
 	captureCtx, cancel := context.WithTimeout(ctx, cuaPipCaptureTimeout)
@@ -974,7 +1087,7 @@ func (c *cuaPipController) captureAndPublish(
 	if captureFn == nil {
 		captureFn = captureCuaWindowFrame
 	}
-	frame, err := captureFn(captureCtx, op, pid, windowID)
+	frame, err := captureFn(captureCtx, token.op, pid, windowID)
 	if err != nil || frame == nil {
 		return
 	}
@@ -984,36 +1097,10 @@ func (c *cuaPipController) captureAndPublish(
 	}
 	now := c.now()
 	c.mu.Lock()
-	rec := c.sessions[sessionID]
-	if rec == nil || c.closed || rec.op != op || !rec.watching {
-		c.mu.Unlock()
-		return
-	}
-	policy := c.effectivePolicyLocked()
-	if policy.Locked || policy.AirgapPaused || policy.PrivacyVeil || op.isVaultScreenshotSuppressed() {
-		rec.frameDataURL = ""
-		c.mu.Unlock()
-		return
-	}
-	if now.Before(rec.inputYieldUntil) {
-		c.mu.Unlock()
-		return
-	}
-	if !rec.lastFrameAt.IsZero() && now.Sub(rec.lastFrameAt) < cuaPipMinFrameInterval {
-		c.mu.Unlock()
-		return
-	}
-	rec.frameSeq++
-	rec.frameDataURL = boundedURL
-	rec.frameWidth = frame.Width
-	rec.frameHeight = frame.Height
-	rec.lastFrameAt = now
-	rec.feedDegraded = false
-	rec.feedStatus = "live"
-	rec.updatedAt = now
+	committed := c.commitCapturedFrameLocked(token, boundedURL, frame.Width, frame.Height, now, true, true)
 	c.mu.Unlock()
 
-	if c.manager != nil && c.manager.openKitchen != nil {
+	if committed && c.manager != nil && c.manager.openKitchen != nil {
 		c.manager.openKitchen.NotifyCuaPipChanged()
 	}
 }
