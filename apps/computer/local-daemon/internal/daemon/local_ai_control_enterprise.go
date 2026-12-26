@@ -92,6 +92,14 @@ func classifyLocalAiControlErrorWithEnterprise(err error) (code, message string,
 	if errors.As(err, &lockErr) {
 		return lockErr.Code, lockErr.Error(), false
 	}
+	var persistErr *AirlockPersistError
+	if errors.As(err, &persistErr) {
+		code := persistErr.Code
+		if code == "" {
+			code = errorCodeAirlockPersistFailed
+		}
+		return code, persistErr.Error(), true
+	}
 	var orgErr *OrgPolicyControlError
 	if errors.As(err, &orgErr) {
 		return orgErr.Code, orgErr.Message, orgErr.Retryable
@@ -1101,7 +1109,53 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 		return nil, err
 	}
 	if env.Clear {
-		return c.clearOrgPolicy(), nil
+		return c.clearOrgPolicy()
+	}
+
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	c.mu.RLock()
+	stateDir := c.stateDir
+	basePolicyCfg := c.policyEngine.Config()
+	curPolicy := c.policy
+	if c.policy.BlockCategories != nil {
+		curPolicy.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
+	}
+	curGlossary := append([]LocalAiGlossaryEntry(nil), c.glossary...)
+	curRegexRules := append([]privacy.OrgRegexRule(nil), c.regexRules...)
+	gmEnabled := c.gameMode.Status().Enabled
+	c.mu.RUnlock()
+
+	// Stage the org policy on a shadow engine to compute the exact merged
+	// floor and persist both files before mutating live in-memory state.
+	stagedEngine := privacy.NewPolicyEngine(basePolicyCfg)
+	if err := stagedEngine.SetOrgPolicy(&org); err != nil {
+		return nil, &OrgPolicyControlError{
+			Code:    errorCodeOrgPolicyInvalid,
+			Message: err.Error(),
+		}
+	}
+	effCfg := stagedEngine.Config()
+	effOrg := stagedEngine.OrgPolicy()
+	if effOrg == nil {
+		cp := org.Clone()
+		effOrg = &cp
+	}
+	storedOrg := effOrg.Clone()
+
+	stagedPolicy := curPolicy
+	stagedPolicy.Mode = string(effCfg.Mode)
+	cats := make([]string, 0, len(effCfg.BlockCategories))
+	for _, cat := range effCfg.BlockCategories {
+		cats = append(cats, string(cat))
+	}
+	stagedPolicy.BlockCategories = cats
+	stagedGlossary := fromPrivacyGlossaryEntries(privacy.MergeGlossaryWithOrg(effOrg, toPrivacyGlossaryEntries(curGlossary)))
+	stagedSnap := buildAirlockConfigSnapshot(stagedPolicy, stagedGlossary, curRegexRules, gmEnabled)
+
+	if err := c.persistOrgPolicyAndAirlockConfig(stateDir, storedOrg, stagedSnap); err != nil {
+		return nil, err
 	}
 
 	if err := c.policyEngine.SetOrgPolicy(&org); err != nil {
@@ -1110,9 +1164,8 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 			Message: err.Error(),
 		}
 	}
-
-	effCfg := c.policyEngine.Config()
-	effOrg := c.policyEngine.OrgPolicy()
+	effCfg = c.policyEngine.Config()
+	effOrg = c.policyEngine.OrgPolicy()
 	if effOrg == nil {
 		cp := org.Clone()
 		effOrg = &cp
@@ -1121,7 +1174,7 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 	var auditCfg *EnterpriseAuditUploaderConfig
 	c.mu.Lock()
 	ent := c.ensureEnterpriseLocked()
-	storedOrg := c.applyCompiledOrgPolicyLocked(ent, effCfg, effOrg)
+	c.applyCompiledOrgPolicyLocked(ent, effCfg, effOrg)
 
 	if strings.TrimSpace(env.TenantID) != "" {
 		ent.tenantID = strings.TrimSpace(env.TenantID)
@@ -1158,7 +1211,6 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 	}
 
 	onChange := c.onAirlockPolicyChange
-	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	statusResp := c.orgPolicyStatusMapLocked(effOrg)
 	c.mu.Unlock()
 
@@ -1175,8 +1227,6 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 			existingUploader.ResetDegraded()
 		}
 	}
-	c.persistOrgPolicySnapshot(stateDir, storedOrg)
-	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
 	c.syncAutoReviewEnterpriseLock(effOrg, rawPayload)
 	if onChange != nil {
 		go onChange()
@@ -1184,20 +1234,26 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 	return statusResp, nil
 }
 
-func (c *LocalAiController) clearOrgPolicy() map[string]any {
+func (c *LocalAiController) clearOrgPolicy() (map[string]any, error) {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	if err := c.removePersistedOrgPolicy(stateDir); err != nil {
+		return nil, err
+	}
+
 	_ = c.policyEngine.SetOrgPolicy(nil)
 	c.mu.Lock()
-	stateDir := c.stateDir
 	if c.enterprise != nil {
 		c.enterprise.orgPolicy = nil
 	}
 	_ = c.syncDetectorRegexRulesLocked()
 	c.mu.Unlock()
-	if strings.TrimSpace(stateDir) != "" {
-		_ = os.Remove(filepath.Join(stateDir, orgPolicyFileName))
-	}
 	c.syncAutoReviewEnterpriseLock(nil, nil)
-	return c.orgPolicyStatus()
+	return c.orgPolicyStatus(), nil
 }
 
 func (c *LocalAiController) pruneDisallowedCloudOverridesLocked() {
@@ -1255,24 +1311,7 @@ func (c *LocalAiController) validatePersonalPolicyChangeLocked(mode *string, blo
 }
 
 func (c *LocalAiController) updateGlossaryEnterprise(entries []LocalAiGlossaryEntry) (map[string]any, error) {
-	c.mu.Lock()
-	if c.enterprise == nil || c.enterprise.orgPolicy == nil {
-		c.mu.Unlock()
-		return c.updateGlossary(entries), nil
-	}
-	org := c.enterprise.orgPolicy
-	proposed := toPrivacyGlossaryEntries(entries)
-	if err := privacy.ValidatePersonalGlossaryUpdate(org, proposed); err != nil {
-		var lockErr *privacy.OrgPolicyLockedError
-		if errors.As(err, &lockErr) {
-			c.enqueuePolicyViolationAuditLocked("glossary_downgrade_blocked", lockErr.Field, lockErr.Reason)
-		}
-		c.mu.Unlock()
-		return nil, err
-	}
-	merged := privacy.MergeGlossaryWithOrg(org, proposed)
-	c.mu.Unlock()
-	return c.updateGlossary(fromPrivacyGlossaryEntries(merged)), nil
+	return c.updateGlossaryInternal(entries, true)
 }
 
 func (c *LocalAiController) validateDecisionChoiceAgainstOrgLocked(choice string) error {
@@ -1407,24 +1446,6 @@ func (c *LocalAiController) applyCompiledOrgPolicyLocked(
 	c.detector.SetGlossary(merged)
 	_ = c.syncDetectorRegexRulesLocked()
 	return storedOrg
-}
-
-func (c *LocalAiController) persistOrgPolicySnapshot(stateDir string, org privacy.OrgPolicy) {
-	if strings.TrimSpace(stateDir) == "" {
-		return
-	}
-	encoded, err := json.MarshalIndent(storedOrgPolicy{
-		Schema:    orgPolicyFileSchema,
-		OrgPolicy: org,
-	}, "", "  ")
-	if err != nil {
-		slog.Warn("privacy_airlock.org_policy_marshal_failed", "error", err)
-		return
-	}
-	encoded = append(encoded, '\n')
-	if err := privatefspkg.WriteFile(filepath.Join(stateDir, orgPolicyFileName), encoded, false); err != nil {
-		slog.Warn("privacy_airlock.org_policy_persist_failed", "error", err)
-	}
 }
 
 func fromPrivacyGlossaryEntries(entries []privacy.GlossaryEntry) []LocalAiGlossaryEntry {

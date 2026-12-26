@@ -3,12 +3,21 @@
 package privatefs
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
+
+var errUnsafePathPermissions = errors.New("path permissions are unsafe")
 
 func safe(file *os.File, kind string, ownerOnly bool) error {
 	info, err := file.Stat()
@@ -35,7 +44,359 @@ func safe(file *os.File, kind string, ownerOnly bool) error {
 		mask = 0o077
 	}
 	if info.Mode().Perm()&mask != 0 {
-		return errors.New("path permissions are unsafe")
+		return errUnsafePathPermissions
+	}
+	return nil
+}
+
+// isTightenableUPGDir reports whether an existing directory that failed the
+// 0o022 permission check is a plain self-owned Linux User Private Group (UPG)
+// directory whose solely unsafe bit is group-write (such as 0775 or 0770
+// created under default Linux umask 0002).
+//
+// Threat model invariants:
+//   - Symlinks are rejected earlier via O_NOFOLLOW.
+//   - World-writable directories (mode & 0o002 != 0, e.g. 0777 or 0757) are
+//     always rejected fail-closed without modification.
+//   - Special-bit directories (setuid, setgid team directories like 2775, or
+//     sticky shared roots like 1777) are always rejected without modification.
+//   - Directories owned by another UID or assigned to a non-UPG group (such as
+//     macOS staff, Linux users, docker, or sudo) are always rejected without
+//     modification.
+func isTightenableUPGDir(
+	mode fs.FileMode,
+	dirUID, dirGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+) bool {
+	if !mode.IsDir() {
+		return false
+	}
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return false
+	}
+	if dirUID != currentUID {
+		return false
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 || perm&0o020 == 0 {
+		return false
+	}
+	if dirGID != currentGID {
+		return false
+	}
+	return isUPG(dirUID, dirGID)
+}
+
+// isPrimaryGroupNamedForUser reports whether (uid, gid) names a User Private
+// Group (group name equals username when NSS lookup succeeds, or gid == uid in
+// minimal containers without /etc/passwd and /etc/group).
+func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
+	u, uErr := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	g, gErr := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
+	if uErr == nil && gErr == nil {
+		return u.Username, u.Username != "" && g.Name == u.Username
+	}
+	return "", gid == uid
+}
+
+// isUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
+// User Private Group:
+//   - The group name matches the user's username (or gid == uid in minimal
+//     containers without /etc/passwd and /etc/group).
+//   - When /etc/group (or /etc/passwd) is readable, zero other user accounts
+//     appear as supplementary members of gid or share gid as their primary GID.
+//
+// Failing closed when another user belongs to the group prevents trusting or
+// mutating a group-writable directory that another local account could write to.
+func isUserPrivateGroup(uid, gid uint32) bool {
+	username, ok := isPrimaryGroupNamedForUser(uid, gid)
+	if !ok {
+		return false
+	}
+	if username == "" {
+		return true
+	}
+	if groupHasOtherMembersInFile("/etc/group", gid, username) {
+		return false
+	}
+	if passwdHasOtherPrimaryGIDInFile("/etc/passwd", gid, username) {
+		return false
+	}
+	return true
+}
+
+func groupHasOtherMembersInFile(path string, gid uint32, username string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return groupHasOtherMembers(file, gid, username)
+}
+
+func groupHasOtherMembers(r io.Reader, gid uint32, username string) bool {
+	targetGID := strconv.FormatUint(uint64(gid), 10)
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 4 || fields[2] != targetGID {
+			continue
+		}
+		if strings.TrimSpace(fields[3]) == "" {
+			continue
+		}
+		for _, member := range strings.Split(fields[3], ",") {
+			m := strings.TrimSpace(member)
+			if m != "" && m != username {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func passwdHasOtherPrimaryGIDInFile(path string, gid uint32, username string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return passwdHasOtherPrimaryGID(file, gid, username)
+}
+
+func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
+	targetGID := strconv.FormatUint(uint64(gid), 10)
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 4 {
+			continue
+		}
+		if fields[3] == targetGID && fields[0] != username {
+			return true
+		}
+	}
+	return false
+}
+
+// hasOwnerOnlyAncestor reports whether parent is strictly enclosed inside a
+// self-owned owner-only (perm & 0o077 == 0, no special bits) ancestor directory
+// with no symlinks along the enclosing chain. Because Unix traversal requires
+// execute permission on every ancestor, no other non-root user can reach parent
+// even if another account was added to the user's primary group (e.g. a shared
+// dev host running Go t.TempDir() whose outer mkdtemp dir is 0700).
+func hasOwnerOnlyAncestor(parent string, currentUID uint32) bool {
+	absParent, err := filepath.Abs(parent)
+	if err != nil {
+		return false
+	}
+	cur := filepath.Dir(filepath.Clean(absParent))
+	for {
+		f, openErr := os.OpenFile(cur, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if openErr != nil {
+			return false
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || !info.IsDir() {
+			return false
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if ok &&
+			stat.Uid == currentUID &&
+			info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 &&
+			info.Mode().Perm()&0o077 == 0 {
+			return true
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return false
+		}
+		cur = next
+	}
+}
+
+func isCurrentUserHomeDir(parent string, dirInfo os.FileInfo) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return false
+	}
+	absParent, err := filepath.Abs(parent)
+	if err != nil {
+		return false
+	}
+	if filepath.Clean(home) != filepath.Clean(absParent) {
+		return false
+	}
+	homeInfo, err := os.Lstat(home)
+	if err != nil || homeInfo.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	return os.SameFile(dirInfo, homeInfo)
+}
+
+func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, currentUID, currentGID uint32) bool {
+	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, isUserPrivateGroup) {
+		return true
+	}
+	// If the directory uses the user's own named primary group but another user
+	// belongs to that group in /etc/group, still allow tightening ONLY when a
+	// symlink-free self-owned 0700 ancestor makes the directory unreachable to
+	// every other non-root user.
+	if !isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, func(uid, gid uint32) bool {
+		_, ok := isPrimaryGroupNamedForUser(uid, gid)
+		return ok
+	}) {
+		return false
+	}
+	return hasOwnerOnlyAncestor(parent, currentUID)
+}
+
+// openValidatedParentDir opens parent via O_NOFOLLOW and validates or tightens
+// it for WriteFileContext / RemoveFileContext. When createIfMissing is true and
+// parent does not exist, EnsureDir creates it as 0700. When createIfMissing is
+// false and parent does not exist, it returns (nil, os.ErrNotExist).
+func openValidatedParentDir(parent string, createIfMissing bool) (*os.File, error) {
+	file, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && createIfMissing {
+			if ensureErr := EnsureDir(parent); ensureErr != nil {
+				return nil, ensureErr
+			}
+			return os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		}
+		return nil, err
+	}
+
+	if err := safe(file, "directory", false); err == nil {
+		return file, nil
+	} else if !errors.Is(err, errUnsafePathPermissions) {
+		_ = file.Close()
+		return nil, err
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !canTightenUPGParentDir(parent, info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid())) {
+		_ = file.Close()
+		return nil, errUnsafePathPermissions
+	}
+	targetMode := os.FileMode(0o700)
+	ownerOnlyCheck := true
+	if isCurrentUserHomeDir(parent, info) {
+		targetMode = info.Mode().Perm() &^ 0o020
+		ownerOnlyCheck = false
+	}
+	if err := file.Chmod(targetMode); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if err := safe(file, "directory", ownerOnlyCheck); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// ensureParentDir validates an existing parent directory for WriteFileContext,
+// creates it with 0700 via EnsureDir if absent, and preserves already-safe
+// permissions (such as 0755). When a self-owned Linux UPG directory was created
+// under umask 0002 (0775 / 0770), it tightens permissions in place on the
+// O_NOFOLLOW handle (0700 for private state dirs, or stripping only 0o020 if
+// the target is the user's HOME directory) and re-validates fail-closed.
+func ensureParentDir(parent string) error {
+	file, err := openValidatedParentDir(parent, true)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+// RemoveFileContext validates and pins the parent directory via O_NOFOLLOW and
+// os.OpenRoot (verified with os.SameFile), validates the target via root.Lstat,
+// and unlinks strictly relative to the pinned root. Missing parents or missing
+// targets return nil; unsafe parents, symlinks, non-regular files, hardlinks,
+// foreign-owned files, and group/world-accessible files fail closed.
+func RemoveFileContext(ctx context.Context, path string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cleanPath := filepath.Clean(path)
+	parent := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return errors.New("invalid private file path")
+	}
+
+	parentFile, err := openValidatedParentDir(parent, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer parentFile.Close()
+
+	parentInfo, err := parentFile.Stat()
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(parentInfo, rootInfo) {
+		return errors.New("private directory changed during verification")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := root.Lstat(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: target is a symlink", errUnsafePathPermissions)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(stat.Uid) != uint64(os.Getuid()) {
+		return fmt.Errorf("%w: target is not owned by the current user", errUnsafePathPermissions)
+	}
+	if !info.Mode().IsRegular() || stat.Nlink != 1 {
+		return fmt.Errorf("%w: target is not a single regular file", errUnsafePathPermissions)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return errUnsafePathPermissions
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := root.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }
@@ -80,7 +441,10 @@ func EnsureDir(path string) error {
 	if !ok || !info.IsDir() || uint64(stat.Uid) != uint64(os.Getuid()) {
 		return errors.New("private directory is unsafe")
 	}
-	return file.Chmod(0o700)
+	if err := file.Chmod(0o700); err != nil {
+		return err
+	}
+	return safe(file, "directory", true)
 }
 
 // ProtectFile tightens an existing regular file owned by the current user to
