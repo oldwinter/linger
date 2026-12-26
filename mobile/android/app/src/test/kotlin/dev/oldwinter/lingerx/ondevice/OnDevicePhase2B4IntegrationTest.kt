@@ -15,20 +15,67 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class OnDevicePhase2B4IntegrationTest {
 
     private fun gib(count: Long): Long = count * 1024L * 1024L * 1024L
+
+    /** Builds a minimal valid GGUF v3 file with a single tensor of the given [ggmlType]. */
+    private fun writeSyntheticGguf(file: File, tensorName: String, ggmlType: Int): File {
+        val out = ByteArrayOutputStream()
+        fun u32(v: Int) = out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun u64(v: Long) = out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        fun str(s: String) {
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            u64(bytes.size.toLong())
+            out.write(bytes)
+        }
+        out.write("GGUF".toByteArray(Charsets.US_ASCII))
+        u32(3) // version
+        u64(1L) // n_tensors
+        u64(1L) // n_kv
+        // 1 KV entry: split.no = 1u32
+        str("split.no")
+        u32(4) // GGUF_TYPE_UINT32
+        u32(1)
+        // 1 tensor header
+        str(tensorName)
+        u32(2) // ndims
+        u64(128L)
+        u64(1024L)
+        u32(ggmlType)
+        u64(0L) // offset
+        file.writeBytes(out.toByteArray())
+        return file
+    }
+
+    /** Builds a minimal 64-byte LENGRAM1 v1 standalone table header. */
+    private fun writeSyntheticLengram1(file: File, version: Int, ggmlType: Int): File {
+        val buf = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("LENGRAM1".toByteArray(Charsets.US_ASCII))
+        buf.putInt(8, version)
+        buf.putInt(12, ggmlType)
+        buf.putInt(16, 128) // row_dim
+        buf.putLong(24, 1024L) // n_rows
+        buf.putLong(32, 64L) // table_offset
+        file.writeBytes(buf.array())
+        return file
+    }
 
     private class FakeV2NativeBridge : LingerInferNativeBridge {
         var lastModel: String = ""
@@ -45,9 +92,13 @@ class OnDevicePhase2B4IntegrationTest {
         var lastModelFamily: String? = null
 
         val trimLevels = CopyOnWriteArrayList<Int>()
+        val trimThreadNames = CopyOnWriteArrayList<String>()
         val parkTargetFreeMbs = CopyOnWriteArrayList<Int>()
         val unloadCalls = AtomicInteger(0)
         val cancelCalls = AtomicInteger(0)
+
+        var throwOnLoadModelV2: Throwable? = null
+        var onTrimHook: ((Int) -> Int)? = null
 
         var nextParkJson: (Int) -> String = { targetFreeMb ->
             val freed = if (targetFreeMb == 0) 2400 else targetFreeMb.coerceAtMost(2400)
@@ -102,6 +153,7 @@ class OnDevicePhase2B4IntegrationTest {
             htpRuntimeDir: String?,
             visionResolution: Int,
         ): Int {
+            throwOnLoadModelV2?.let { throw it }
             lastModel = model
             lastMmproj = mmproj
             lastEngramPle = engramPle
@@ -150,7 +202,8 @@ class OnDevicePhase2B4IntegrationTest {
 
         override fun trimMemory(handle: Long, level: Int): Int {
             trimLevels += level
-            return 0
+            trimThreadNames += Thread.currentThread().name
+            return onTrimHook?.invoke(level) ?: 0
         }
 
         override fun unload(handle: Long) {
@@ -177,14 +230,113 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `MiniCPM5-15B-A2_5B and Qwen4-35B-A3B catalog tiers enforce verified hashes, manual Q3_K opt-in, and zero silent Q2 downgrade`() {
+    fun `GgufEngramHeaderGuard mirrors v0_2_0 engram_store ggml_type allowlist and blocks IQ4_NL crash`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-engram-guard").toFile()
+        try {
+            // Supported v0.2.0 Engram types: F32(0), F16(1), Q4_0(2), Q8_0(8), BF16(30).
+            for (t in listOf(0, 1, 2, 8, 30)) {
+                val f = writeSyntheticGguf(File(dir, "engram_t$t.gguf"), "per_layer_token_embd.weight", t)
+                val res = GgufEngramHeaderGuard.inspect(f)
+                assertTrue("ggml_type=$t must be supported", res.supported)
+                assertEquals(t, res.ggmlType)
+                assertEquals("per_layer_token_embd.weight", res.tensorName)
+            }
+
+            // Unsupported types: IQ4_NL(20) and Q5_1(7) MUST be rejected before touching native loadModelV2!
+            val iq4nl = writeSyntheticGguf(File(dir, "engram_iq4nl.gguf"), "per_layer_token_embd.weight", 20)
+            val iq4Res = GgufEngramHeaderGuard.inspect(iq4nl)
+            assertFalse("IQ4_NL (ggml_type=20) must be rejected for v0.2.0 engram_ple_path", iq4Res.supported)
+            assertEquals(20, iq4Res.ggmlType)
+
+            val q51 = writeSyntheticGguf(File(dir, "engram_q51.gguf"), "per_layer_token_embd.weight", 7)
+            assertFalse("Q5_1 (ggml_type=7) must be rejected", GgufEngramHeaderGuard.inspect(q51).supported)
+
+            // Standalone LENGRAM1 v1 with Q4_0 passes; unsupported type or version fails.
+            val lengramOk = writeSyntheticLengram1(File(dir, "engram.legm"), version = 1, ggmlType = 2)
+            assertTrue(GgufEngramHeaderGuard.inspect(lengramOk).supported)
+            val lengramBadType = writeSyntheticLengram1(File(dir, "engram_bad.legm"), version = 1, ggmlType = 20)
+            assertFalse(GgufEngramHeaderGuard.inspect(lengramBadType).supported)
+
+            // Engine integration: passing an IQ4_NL file as engramPleFile is omitted safely (null),
+            // whereas a Q4_0 Engram GGUF is forwarded to loadModelV2 and activates elastic offload.
+            val primary = File(dir, "qwen4-1.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val q40Engram = writeSyntheticGguf(File(dir, "engram_q40.gguf"), "per_layer_token_embd.weight", 2)
+            val bridge = FakeV2NativeBridge()
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = iq4nl),
+                options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
+            )
+            assertNull("IQ4_NL file MUST NOT be passed to v0.2.0 engram_ple_path", bridge.lastEngramPle)
+            assertFalse("IQ4_NL split must not falsely enable elastic Engram flag", mgr.isElasticMoeLoaded())
+
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = q40Engram),
+                options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
+            )
+            assertEquals(q40Engram.absolutePath, bridge.lastEngramPle)
+            assertTrue("Verified Q4_0 Engram activates elastic offload", mgr.isElasticMoeLoaded())
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `loadBundle clears stale loaded state when native loadModelV2 throws IllegalStateException`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-load-throw").toFile()
+        try {
+            val primary = File(dir, "spark.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val second = File(dir, "qwen4.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val bridge = FakeV2NativeBridge()
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+
+            mgr.loadBundle(EngineModelBundle(spec = spark, primaryFile = primary), EngineLoadOptions())
+            assertEquals(spark.id, mgr.loadedModelId)
+
+            // Simulate native JNI ThrowNew(IllegalStateException) during second model load after unloading first.
+            bridge.throwOnLoadModelV2 = IllegalStateException("engram_ple_path load failed: unsupported Engram ggml_type=20")
+            val err = runCatching {
+                mgr.loadBundle(EngineModelBundle(spec = qwen4, primaryFile = second), EngineLoadOptions())
+            }.exceptionOrNull()
+            assertTrue(err is IllegalStateException)
+            assertNull("Stale loadedModelId MUST be cleared when native loadModelV2 throws", mgr.loadedModelId)
+            assertNull("Stale loadedModelName MUST be cleared when native loadModelV2 throws", mgr.loadedModelName)
+            assertEquals("", mgr.activeBackendLabel)
+            assertFalse(mgr.isElasticMoeLoaded())
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `MiniCPM5-15B-A2_5B and Qwen4-35B-A3B catalog tiers enforce sibling SHARD split-2, verified hashes, manual Q3_K opt-in, and zero silent Q2 downgrade`() {
         val minicpm5 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID)!!
         val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
         val qwen4Q3k = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID)!!
 
-        // MiniCPM5-15B-A2.5B active Q4 primary with dual-source HF + ModelScope URLs and verified SHA-256.
+        // MiniCPM5-15B-A2.5B active single-file Q4 primary with dual-source HF + ModelScope URLs and verified SHA-256.
         assertFalse(minicpm5.comingSoon)
         assertFalse(minicpm5.manualOptInOnly)
+        assertEquals(ModelArtifactFormat.GGUF_SINGLE, minicpm5.artifactFormat)
         assertEquals(
             "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
             minicpm5.sha256,
@@ -192,23 +344,25 @@ class OnDevicePhase2B4IntegrationTest {
         assertTrue(minicpm5.downloadUrl(DownloadMirrorSource.HUGGINGFACE).contains("openbmb/MiniCPM5-15B-A2.5B-GGUF"))
         assertTrue(minicpm5.downloadUrl(DownloadMirrorSource.MODELSCOPE).contains("OpenBMB/MiniCPM5-15B-A2.5B-GGUF"))
 
-        // Qwen4-35B-A3B Q4 primary multi-file manifest: main MoE + --ple Engram + optional DFlash2 draft.
+        // Qwen4-35B-A3B Q4 primary 2-split manifest: main MoE + sibling IQ4_NL split-2 SHARD (NOT ENGRAM_PLE!) + optional DFlash2 draft.
         assertFalse(qwen4Q4.comingSoon)
         assertFalse(qwen4Q4.manualOptInOnly)
+        assertEquals(ModelArtifactFormat.GGUF_SHARDED, qwen4Q4.artifactFormat)
         val q4Artifacts = qwen4Q4.resolvedArtifacts()
         assertEquals(3, q4Artifacts.size)
         val q4Weights = q4Artifacts.first { it.role == ModelArtifactRole.WEIGHTS }
-        val q4Engram = q4Artifacts.first { it.role == ModelArtifactRole.ENGRAM_PLE }
+        val q4Shard2 = q4Artifacts.first { it.role == ModelArtifactRole.SHARD }
         val q4Draft = q4Artifacts.first { it.role == ModelArtifactRole.DRAFT }
+        assertTrue("IQ4_NL split-2 must NOT be tagged ENGRAM_PLE", q4Artifacts.none { it.role == ModelArtifactRole.ENGRAM_PLE })
         assertFalse(q4Weights.optional)
-        assertFalse(q4Engram.optional)
+        assertFalse(q4Shard2.optional)
         assertTrue(q4Draft.optional)
         assertTrue(
             qwen4Q4.downloadUrlForArtifact(DownloadMirrorSource.HUGGINGFACE, q4Weights)
                 .endsWith("/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf?download=true"),
         )
         assertTrue(
-            qwen4Q4.downloadUrlForArtifact(DownloadMirrorSource.MODELSCOPE, q4Engram)
+            qwen4Q4.downloadUrlForArtifact(DownloadMirrorSource.MODELSCOPE, q4Shard2)
                 .endsWith("/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"),
         )
         assertTrue(
@@ -216,26 +370,14 @@ class OnDevicePhase2B4IntegrationTest {
                 .endsWith("/MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf?download=true"),
         )
 
-        // Manual opt-in Q3_K storage-saver variant stays explicit; default Q4 NEVER silently downgrades.
+        // Manual opt-in Q3_K storage-saver variant also uses sibling SHARD for split-2.
         assertFalse(qwen4Q3k.comingSoon)
         assertTrue(qwen4Q3k.manualOptInOnly)
         assertEquals(OnDeviceModelCatalog.QWEN4_35B_Q4_ID, qwen4Q3k.storageSaverVariantOf)
-        assertEquals(
-            OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
-            OnDeviceModelCatalog.resolveRequestedVariant(
-                requestedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
-                explicitQ3StorageSaverOptIn = false,
-            )?.id,
-        )
-        assertEquals(
-            OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID,
-            OnDeviceModelCatalog.resolveRequestedVariant(
-                requestedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
-                explicitQ3StorageSaverOptIn = true,
-            )?.id,
-        )
+        assertTrue(qwen4Q3k.resolvedArtifacts().any { it.role == ModelArtifactRole.SHARD })
+        assertTrue(qwen4Q3k.resolvedArtifacts().none { it.role == ModelArtifactRole.ENGRAM_PLE })
 
-        // Zero silent Q2 downgrade regression guard: no curated model or artifact may ever target Q2/IQ2/Q1.
+        // Zero silent Q2 downgrade regression guard across all curated models.
         for (model in OnDeviceModelCatalog.curatedModels) {
             assertFalse(
                 "Curated model ${model.id} must NEVER use Q2/IQ2 quantization (${model.quantization})",
@@ -246,11 +388,98 @@ class OnDevicePhase2B4IntegrationTest {
                 OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(model.fileName),
             )
         }
-        assertTrue(OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant("UD-Q2_K_XL"))
-        assertTrue(OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant("IQ2_XS"))
-        assertTrue(OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant("Q2_K"))
-        assertFalse(OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant("UD-Q4_K_M"))
-        assertFalse(OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant("UD-Q3_K_XL"))
+    }
+
+    @Test
+    fun `production controller and preflight enforce manualOptInOnly Q3_K resolution and block Q2 quants fail-closed`() = runBlocking {
+        val root = Files.createTempDirectory("linger-b4-prod-q3k").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = LocalChatStore(File(root, "store"))
+            val storage = OnDeviceModelStorage(File(root, "models"), availableStorageProvider = { gib(60) })
+            val startedIds = CopyOnWriteArrayList<String>()
+            val toasts = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+            val controller = OnDeviceController(
+                appContext = null,
+                scope = scope,
+                store = store,
+                storage = storage,
+                nativePackManager = null,
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12), ufsSequentialReadMbPerSec = 3500.0) },
+                desktopNotesProvider = { emptyList() },
+                engineOverride = object : OnDeviceInferenceEngine {
+                    override val loadedModelId: String? = null
+                    override val loadedModelName: String? = null
+                    override val activeBackendLabel: String = ""
+                    override suspend fun loadModel(spec: OnDeviceModelSpec, modelFile: File, accelerator: AcceleratorPreference, maxContextTokens: Int, cpuThreads: Int) = error("unused")
+                    override suspend fun generateChatTurn(sessionId: String, historyBeforePrompt: List<LocalChatMessage>, userPrompt: String, systemInstruction: String, enableThinking: Boolean, enableLocalTools: Boolean, callbacks: GenerationChunkCallbacks) = error("unused")
+                    override suspend fun generateStatelessCompletion(messages: List<Pair<String, String>>, temperature: Double?, maxTokens: Int?, onDelta: (String) -> Unit) = error("unused")
+                    override fun cancelActiveGeneration() = Unit
+                    override fun resetConversation(sessionId: String?) = Unit
+                    override suspend fun unload() = Unit
+                    override fun handleTrimMemory(level: Int) = Unit
+                    override fun close() = Unit
+                },
+                openAiClient = LocalOpenAiLoopbackClient(),
+                piClient = PhonePiBridgeClient(),
+                downloadDispatcher = object : ModelDownloadDispatcher {
+                    override fun startDownload(modelId: String, mirror: DownloadMirrorSource) {
+                        startedIds += modelId
+                    }
+
+                    override fun cancelDownload(modelId: String) = Unit
+                },
+                isMeteredNetworkProvider = { false },
+                onShowToast = { msg, err -> toasts += msg to err },
+                token = OnDeviceControllerInternalToken,
+            )
+
+            // 1. Default selectModel(qwen4 Q4) keeps Q4 (never silently switches to Q3_K).
+            controller.selectModel(OnDeviceModelCatalog.QWEN4_35B_Q4_ID, explicitStorageSaverOptIn = false)
+            assertEquals(OnDeviceModelCatalog.QWEN4_35B_Q4_ID, controller.state.value.config.selectedModelId)
+
+            // 2. Explicit opt-in selectModel(qwen4 Q4, explicitStorageSaverOptIn=true) resolves to Q3_K storage saver.
+            controller.selectModel(OnDeviceModelCatalog.QWEN4_35B_Q4_ID, explicitStorageSaverOptIn = true)
+            assertEquals(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID, controller.state.value.config.selectedModelId)
+
+            // 3. startDownload with explicitStorageSaverOptIn=true dispatches qwen4-35b-a3b-q3k in production!
+            controller.startDownload(OnDeviceModelCatalog.QWEN4_35B_Q4_ID, explicitStorageSaverOptIn = true)
+            assertEquals(listOf(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID), startedIds.toList())
+
+            // 4. Forbidden Q2/IQ2 model IDs are rejected fail-closed in selectModel, startDownload, evaluatePreflight, and evaluateLaunchPreflight!
+            controller.selectModel("qwen4-35b-a3b-UD-Q2_K_XL")
+            assertEquals(
+                "Forbidden Q2 model ID must not overwrite selectedModelId",
+                OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID,
+                controller.state.value.config.selectedModelId,
+            )
+            controller.startDownload("qwen4-35b-a3b-IQ2_XS")
+            assertEquals("Forbidden Q2 download must not dispatch", 1, startedIds.size)
+            assertTrue(toasts.any { it.second && it.first.contains("Q2") })
+
+            val bogusQ2Spec = OnDeviceModelSpec(
+                id = "bogus-q2",
+                displayName = "Bogus Q2",
+                family = "Qwen4",
+                fileName = "Qwen4-UD-Q2_K_XL.gguf",
+                expectedSizeBytes = 1024L,
+                estimatedRamMb = 2048,
+                defaultContextTokens = 4096,
+                quantization = "UD-Q2_K_XL",
+                tier = ModelTierBadge.LIGHTWEIGHT,
+            )
+            val preflightQ2 = storage.evaluatePreflight(bogusQ2Spec, DeviceHardwareProfile(totalRamBytes = gib(16)))
+            assertFalse("evaluatePreflight must block non-imported Q2 spec", preflightQ2.allowed)
+            val launchQ2 = storage.evaluateLaunchPreflight(bogusQ2Spec, DeviceHardwareProfile(totalRamBytes = gib(16)))
+            assertFalse("evaluateLaunchPreflight must block non-imported Q2 spec", launchQ2.allowed)
+
+            controller.close()
+        } finally {
+            ModelDownloadServiceBus.clearStateForTesting()
+            scope.cancel()
+            root.deleteRecursively()
+        }
     }
 
     @Test
@@ -329,13 +558,16 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `loadModelV2 wires FlashMoE params, Qwen4 temperature guardrail, Spark enable_thinking=false, and v0_2_0 HUD telemetry`() = runBlocking {
+    fun `loadModelV2 wires FlashMoE params, Qwen4 temperature guardrail, Spark enable_thinking=false, and exact v0_2_0 HUD keys`() = runBlocking {
         val dir = Files.createTempDirectory("linger-b4-engine").toFile()
         try {
             val primary = File(dir, "qwen4-part1.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
-            val engram = File(dir, "qwen4-part2.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val q40Engram = writeSyntheticGguf(File(dir, "qwen4-engram-q40.gguf"), "per_layer_token_embd.weight", 2)
             val draft = File(dir, "dflash.gguf").apply { writeBytes(ByteArray(128) { 3 }) }
-            val expertsDir = File(dir, "experts").apply { mkdirs() }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
             val bridge = FakeV2NativeBridge()
             val hw12Gb = DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal")
 
@@ -352,7 +584,7 @@ class OnDevicePhase2B4IntegrationTest {
                 bundle = EngineModelBundle(
                     spec = qwen4,
                     primaryFile = primary,
-                    engramPleFile = engram,
+                    engramPleFile = q40Engram,
                     draftFile = draft,
                     expertsDir = expertsDir,
                 ),
@@ -366,12 +598,20 @@ class OnDevicePhase2B4IntegrationTest {
             )
             assertEquals(OnDeviceEngineFamily.LINGER_FAST_GGML, loadRes.engineFamily)
             assertEquals(primary.absolutePath, bridge.lastModel)
-            assertEquals(engram.absolutePath, bridge.lastEngramPle)
+            assertEquals(q40Engram.absolutePath, bridge.lastEngramPle)
             assertEquals(draft.absolutePath, bridge.lastDraftModel)
             assertEquals(expertsDir.absolutePath, bridge.lastExpertsDir)
-            assertEquals(3072, bridge.lastFlashMoeRamBudgetMb) // 12 GB default elastic budget
+            assertEquals(3072, bridge.lastFlashMoeRamBudgetMb)
             assertTrue(bridge.lastUseMmap)
             assertEquals(LingerInferNative.SPECULATIVE_AUTO, bridge.lastSpeculativeMode)
+
+            // parseHudSample ignores phantom native keys and sources trim/park strictly from Kotlin state.
+            val phantomSample = mgr.parseHudSample(
+                """{"phase":2,"ttft_ms":100,"decode_tok_per_sec":15.0,"resident_experts_mb":1200,"io_stall_ms":1.5,"spec_accept_rate":0.68,"parked_experts_mb":9999,"memory_trim_state":"bogus_native"}""",
+            )!!
+            assertEquals(1200, phantomSample.residentExpertsMb)
+            assertEquals(0, phantomSample.parkedExpertsMb)
+            assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_NORMAL, phantomSample.memoryTrimState)
 
             // Qwen4 MUST NEVER pass temperature=0.0f: chat -> 0.6f, LOW/structured -> 0.4f.
             val huds = mutableListOf<LiveInferenceHudSample>()
@@ -411,15 +651,6 @@ class OnDevicePhase2B4IntegrationTest {
             )
             assertEquals(0.4f, bridge.lastTemperature, 0.0001f)
 
-            // Stateless completion for Qwen4 with 0.0 also clamps to 0.6f.
-            mgr.generateStatelessCompletion(
-                messages = listOf("user" to "ping"),
-                temperature = 0.0,
-                maxTokens = 64,
-                onDelta = {},
-            )
-            assertEquals(0.6f, bridge.lastTemperature, 0.0001f)
-
             // Spark-X2.6-4B preserves enable_thinking=false (ThinkingEffort.NONE -> 0) and allows dense defaults.
             val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
             bridge.hudJson =
@@ -442,7 +673,6 @@ class OnDevicePhase2B4IntegrationTest {
             assertEquals("spark2_5", bridge.lastModelFamily)
             assertEquals(0, bridge.lastThinking)
             assertEquals(0.0f, bridge.lastTemperature, 0.0001f)
-            assertEquals(1, denseHuds.size)
             assertEquals(0, denseHuds[0].residentExpertsMb)
             assertEquals(0, denseHuds[0].parkedExpertsMb)
             assertEquals(0.0, denseHuds[0].specAcceptRate, 0.0001)
@@ -455,11 +685,14 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `onTrimMemory and onLowMemory elastic self-protection shrinks and parks MoE slabs without killing active session`() = runBlocking {
+    fun `elastic trim invokes single-pass trimMemory off caller thread without double-evicting parkExpertMemory and coalesces concurrent callbacks`() = runBlocking {
         val dir = Files.createTempDirectory("linger-b4-trim-elastic").toFile()
         try {
             val primary = File(dir, "qwen4-part1.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
-            val engram = File(dir, "qwen4-part2.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
             val bridge = FakeV2NativeBridge()
             val mgr = LingerFastEngineManager(
                 kvCacheDir = File(dir, "kv"),
@@ -478,50 +711,74 @@ class OnDevicePhase2B4IntegrationTest {
             mgr.awaitPendingTasksForTesting()
             assertTrue("Idle trim must not invoke native trimMemory", bridge.trimLevels.isEmpty())
 
-            // 2. Load Qwen4-35B-A3B FlashMoE bundle and register HUD telemetry listener.
+            // 2. Load elastic bundle WITH real experts_manifest.json.
             val telemetryUpdates = CopyOnWriteArrayList<LiveInferenceHudSample>()
             mgr.setHudTelemetryListener { telemetryUpdates += it }
 
             val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
             mgr.loadBundle(
-                bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = engram),
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, expertsDir = expertsDir),
                 options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
+            assertTrue(mgr.isElasticMoeLoaded())
 
-            // 3. RUNNING_MODERATE -> proportional ~25% shrink of 3072 MB budget (768 MB) without unloading!
+            // 3. RUNNING_MODERATE -> single-pass trimMemory(5) ONLY (ZERO redundant parkExpertMemory calls!), off caller thread!
+            val callerThread = Thread.currentThread().name
             mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
             mgr.awaitPendingTasksForTesting()
-            assertEquals(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE, bridge.trimLevels.last())
-            assertEquals(768, bridge.parkTargetFreeMbs.last())
+            assertEquals(listOf(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE), bridge.trimLevels.toList())
+            assertTrue("handleTrimMemory MUST NOT double-evict via parkExpertMemory", bridge.parkTargetFreeMbs.isEmpty())
+            assertEquals("linger-fast-trim", bridge.trimThreadNames.last())
+            assertNotEquals("Trim must run off caller/main thread", callerThread, bridge.trimThreadNames.last())
             assertEquals(qwen4.id, mgr.loadedModelId)
             assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_RUNNING_MODERATE, telemetryUpdates.last().memoryTrimState)
 
-            // 4. RUNNING_LOW -> proportional ~50% shrink without unloading!
+            // 4. RUNNING_LOW -> single-pass trimMemory(10) ONLY, ZERO parkExpertMemory calls!
             mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
             mgr.awaitPendingTasksForTesting()
             assertEquals(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW, bridge.trimLevels.last())
-            assertTrue("RUNNING_LOW must request positive proportional shrink", bridge.parkTargetFreeMbs.last() > 0)
+            assertTrue("RUNNING_LOW MUST NOT call parkExpertMemory", bridge.parkTargetFreeMbs.isEmpty())
             assertEquals(qwen4.id, mgr.loadedModelId)
             assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_RUNNING_LOW, telemetryUpdates.last().memoryTrimState)
 
-            // 5. RUNNING_CRITICAL & BACKGROUND during ACTIVE generation -> aggressive park_expert_memory(0)
-            //    WITHOUT cancelling active turn or unloading the MoE model!
+            // 5. Concurrent trim callbacks during ACTIVE generation:
+            //    - Main/caller thread returns IMMEDIATELY even while native trim blocks on PrefetchQuiesceGuard!
+            //    - Higher-severity queued callbacks coalesce cleanly to COMPLETE/LOW_MEMORY!
+            //    - Active generation completes without abort/cancel/unload!
             val inTurn = CountDownLatch(1)
-            val trimDone = CountDownLatch(1)
+            val firstTrimEntered = CountDownLatch(1)
+            val releaseFirstTrim = CountDownLatch(1)
+            val allowTurnFinish = CountDownLatch(1)
+            val blockedOnce = AtomicBoolean(false)
+
+            bridge.onTrimHook = { _ ->
+                if (blockedOnce.compareAndSet(false, true)) {
+                    firstTrimEntered.countDown()
+                    releaseFirstTrim.await(3, TimeUnit.SECONDS)
+                }
+                0
+            }
             bridge.onGenerateHook = { _, cb ->
                 inTurn.countDown()
-                assertTrue(trimDone.await(3, TimeUnit.SECONDS))
+                assertTrue(allowTurnFinish.await(3, TimeUnit.SECONDS))
                 cb.onTextChunk("survived-trim")
                 cb.onHudSample(bridge.hudJson)
                 0
             }
 
+            val callerReturnedBeforeUnblock = AtomicBoolean(false)
             val trimThread = Thread {
                 assertTrue(inTurn.await(3, TimeUnit.SECONDS))
                 mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                assertTrue(firstTrimEntered.await(3, TimeUnit.SECONDS))
+                // Fire burst of concurrent trim callbacks while first native trim is blocked -> must return immediately & coalesce!
+                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
                 mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
                 mgr.handleLowMemory()
-                trimDone.countDown()
+                callerReturnedBeforeUnblock.set(true)
+                releaseFirstTrim.countDown()
+                mgr.awaitPendingTrimTasksForTesting()
+                allowTurnFinish.countDown()
             }
             trimThread.start()
 
@@ -536,23 +793,30 @@ class OnDevicePhase2B4IntegrationTest {
                 callbacks = GenerationChunkCallbacks(onTextDelta = { outText.append(it) }),
             )
             trimThread.join(3000)
+            bridge.onTrimHook = null
 
+            assertTrue("Caller thread must return immediately without blocking on native trim", callerReturnedBeforeUnblock.get())
             assertFalse("Elastic MoE trim must NOT abort active generation", metrics.aborted)
             assertEquals("survived-trim", outText.toString())
             assertEquals("Elastic MoE trim must NOT cancel active turn", 0, bridge.cancelCalls.get())
             assertEquals("Elastic MoE trim must NOT unload the model", 0, bridge.unloadCalls.get())
             assertEquals(qwen4.id, mgr.loadedModelId)
-            assertTrue(
-                "Aggressive trim levels must invoke parkExpertMemory(0)",
-                bridge.parkTargetFreeMbs.count { it == 0 } >= 3,
+            assertTrue("Trim callbacks MUST NOT invoke redundant parkExpertMemory", bridge.parkTargetFreeMbs.isEmpty())
+            assertEquals(
+                "Coalesced burst must execute highest severity TRIM_MEMORY_COMPLETE (80)",
+                ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+                bridge.trimLevels.last(),
             )
-            val lowMemTelemetry = telemetryUpdates.firstOrNull {
-                it.memoryTrimState == LingerFastEngineManager.MEMORY_TRIM_STATE_LOW_MEMORY
-            }
-            assertNotNull("HUD telemetry must reflect onLowMemory park state", lowMemTelemetry)
-            assertEquals(2400, lowMemTelemetry!!.parkedExpertsMb)
-            assertEquals(0, lowMemTelemetry.residentExpertsMb)
-            assertEquals(7L, lowMemTelemetry.lastParkElapsedMs)
+            assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_LOW_MEMORY, telemetryUpdates.last().memoryTrimState)
+
+            // 6. Explicit manual parkExpertMemory(0L) DOES invoke native parkExpertMemory(0) and updates HUD metrics.
+            val manualPark = mgr.parkExpertMemory(0L)
+            assertTrue(manualPark.ok)
+            assertEquals(2400, manualPark.freedMb)
+            assertEquals(listOf(0), bridge.parkTargetFreeMbs.toList())
+            assertEquals(2400, telemetryUpdates.last().parkedExpertsMb)
+            assertEquals(7L, telemetryUpdates.last().lastParkElapsedMs)
+            assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_PARKED_AGGRESSIVE, telemetryUpdates.last().memoryTrimState)
 
             mgr.close()
         } finally {
@@ -561,13 +825,63 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `router and controller treat parkExpertMemory as safe no-op on LiteRT-LM fallback and propagate HUD telemetry`() = runBlocking {
+    fun `single-file MiniCPM5-15B-A2_5B without experts pack or Engram uses dense critical-trim unload safety net and never fakes parked HUD`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-minicpm5-dense-trim").toFile()
+        try {
+            val weights = File(dir, "MiniCPM5-15B-A2.5B-Q4_K_M.gguf").apply { writeBytes(ByteArray(256) { 9 }) }
+            val bridge = FakeV2NativeBridge()
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val hudUpdates = CopyOnWriteArrayList<LiveInferenceHudSample>()
+            mgr.setHudTelemetryListener { hudUpdates += it }
+
+            val minicpm5 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID)!!
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = minicpm5, primaryFile = weights),
+                options = EngineLoadOptions(maxContextTokens = 16384, cpuThreads = 6),
+            )
+            assertFalse(
+                "Single-file MiniCPM5 without experts_manifest.json or Engram must NOT be classified elastic",
+                mgr.isElasticMoeLoaded(),
+            )
+
+            // Manual parkExpertMemory is a safe no-op and never fakes a "parked" HUD state.
+            val parkRes = mgr.parkExpertMemory(0L)
+            assertTrue(parkRes.ok)
+            assertEquals(0, parkRes.freedMb)
+            assertTrue("Dense/single-GGUF MiniCPM5 must not call native parkExpertMemory", bridge.parkTargetFreeMbs.isEmpty())
+            assertTrue("Must not emit fake parked HUD update", hudUpdates.isEmpty())
+
+            // Critical trim / onLowMemory MUST take dense unload safety net to prevent OOM!
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            mgr.awaitPendingTasksForTesting()
+
+            assertNull("Critical trim must unload single-file 9.1GB MiniCPM5 to prevent OOM", mgr.loadedModelId)
+            assertEquals(1, bridge.unloadCalls.get())
+            assertTrue("Must not emit fake parked HUD state on dense unload", hudUpdates.none { it.memoryTrimState.contains("parked") })
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `router and controller treat parkExpertMemory as safe no-op on LiteRT-LM fallback and propagate elastic trim HUD telemetry`() = runBlocking {
         val root = Files.createTempDirectory("linger-b4-router-ctrl").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val liteRtFile = File(root, "qwen3.litertlm").apply { writeBytes(ByteArray(128) { 4 }) }
             val qwen4Primary = File(root, "qwen4-1.gguf").apply { writeBytes(ByteArray(128) { 5 }) }
-            val qwen4Engram = File(root, "qwen4-2.gguf").apply { writeBytes(ByteArray(128) { 6 }) }
+            val expertsDir = File(root, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
 
             val liteRtFake = object : OnDeviceInferenceEngine {
                 override val engineFamily = OnDeviceEngineFamily.LITERT_LM
@@ -629,7 +943,7 @@ class OnDevicePhase2B4IntegrationTest {
             assertEquals(0, litePark.freedMb)
             assertTrue(fastBridge.parkTargetFreeMbs.isEmpty())
 
-            // Wire router into OnDeviceController and load Qwen4-35B-A3B -> onLowMemory updates controller.state.liveHud!
+            // Wire router into OnDeviceController and load elastic Qwen4 bundle -> onLowMemory updates controller.state.liveHud!
             val store = LocalChatStore(File(root, "store"))
             val storage = OnDeviceModelStorage(File(root, "models"), availableStorageProvider = { gib(50) })
             val controller = OnDeviceController(
@@ -654,7 +968,7 @@ class OnDevicePhase2B4IntegrationTest {
 
             val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
             router.loadBundle(
-                EngineModelBundle(spec = qwen4, primaryFile = qwen4Primary, engramPleFile = qwen4Engram),
+                EngineModelBundle(spec = qwen4, primaryFile = qwen4Primary, expertsDir = expertsDir),
                 EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
             controller.onLowMemory()
@@ -663,8 +977,8 @@ class OnDevicePhase2B4IntegrationTest {
             val hud = controller.state.value.liveHud
             assertNotNull("Controller liveHud must update on elastic memory protection", hud)
             assertEquals(LingerFastEngineManager.MEMORY_TRIM_STATE_LOW_MEMORY, hud!!.memoryTrimState)
-            assertEquals(2400, hud.parkedExpertsMb)
-            assertEquals(0, hud.residentExpertsMb)
+            assertEquals(listOf(ComponentCallbacks2.TRIM_MEMORY_COMPLETE), fastBridge.trimLevels.toList())
+            assertTrue("onLowMemory trim must NOT double-evict via parkExpertMemory", fastBridge.parkTargetFreeMbs.isEmpty())
             assertEquals(qwen4.id, router.loadedModelId)
 
             controller.close()

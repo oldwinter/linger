@@ -93,7 +93,8 @@ class OnDeviceModelsAndHardwareTest {
         assertEquals(12, qwen4Moe.minRecommendedRamGb)
         assertTrue(qwen4Moe.requiresFastUfs)
         assertEquals(OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES, qwen4Moe.minRequiredFreeStorageBytes)
-        assertTrue(qwen4Moe.resolvedArtifacts().any { it.role == ModelArtifactRole.ENGRAM_PLE })
+        assertTrue(qwen4Moe.resolvedArtifacts().any { it.role == ModelArtifactRole.SHARD })
+        assertTrue(qwen4Moe.resolvedArtifacts().none { it.role == ModelArtifactRole.ENGRAM_PLE })
         assertTrue(qwen4Moe.resolvedArtifacts().any { it.role == ModelArtifactRole.DRAFT && it.optional })
     }
 

@@ -417,6 +417,10 @@ class OnDeviceModelStorage(
                 maxOf(remaining * policy.remainingMultiplier, minHeadroom)
         }
 
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
         val ufsTier = hardware.ufsReadSpeedTier
         val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
         val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
@@ -434,6 +438,8 @@ class OnDeviceModelStorage(
         val blockReason = when {
             spec.comingSoon ->
                 spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." }
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
             ramBlocked ->
                 "${spec.displayName} requires at least 12 GB RAM (this device has ${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB). Use Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID}) instead."
             !storageOk -> {
@@ -480,15 +486,21 @@ class OnDeviceModelStorage(
         val avail = availableStorageBytes()
         val ufsTier = hardware.ufsReadSpeedTier
         val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
         val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
             spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
             spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
         val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
         val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
-        val blockReason = if (ramBlocked) {
-            "${spec.displayName} is blocked on 8 GB devices (${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB RAM). Recommended model: Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID})."
-        } else {
-            null
+        val blockReason = when {
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
+            ramBlocked ->
+                "${spec.displayName} is blocked on 8 GB devices (${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB RAM). Recommended model: Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID})."
+            else -> null
         }
         return DownloadPreflightResult(
             allowed = blockReason == null,

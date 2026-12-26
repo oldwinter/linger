@@ -593,7 +593,11 @@ object OnDeviceModelCatalog {
             supportedVisionResolutions = listOf(256, 512, 1024),
             minRecommendedRamGb = 6,
         ),
-        // Phase 2 active Flash-Streaming MoE models (v0.2.0; strict Q4 primary, optional manual Q3_K, NEVER silent Q2).
+        // Phase 2 active MoE models (v0.2.0; strict Q4 primary, optional manual Q3_K, NEVER silent Q2).
+        // Note: MiniCPM5-15B-A2.5B is a single GGUF file (GGUF_SINGLE), and Unsloth's Qwen4-35B-A3B
+        // bundles are 2-file split GGUFs (split-2 holds IQ4_NL ggml_type=20 per_layer_token_embd.weight
+        // loaded natively by llama.cpp as a sibling SHARD, NOT passed to v0.2.0 engram_ple_path which
+        // accepts only F32/F16/Q4_0/Q8_0/BF16).
         OnDeviceModelSpec(
             id = "minicpm5-15b-a2.5b-q4",
             displayName = "MiniCPM5-15B-A2.5B Q4",
@@ -609,7 +613,7 @@ object OnDeviceModelCatalog {
             supportsThinking = true,
             supportsTools = true,
             engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
-            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
             modelFamilyHint = "minicpm5_moe",
             sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
             artifacts = listOf(
@@ -635,12 +639,12 @@ object OnDeviceModelCatalog {
             expectedSizeBytes = 35_184_587_040L,
             estimatedRamMb = 8_600,
             defaultContextTokens = 32768,
-            quantization = "UD-Q4_K_M + Engram",
+            quantization = "UD-Q4_K_M 2-split",
             tier = ModelTierBadge.FLAGSHIP_RECOMMENDED,
             supportsThinking = true,
             supportsTools = true,
             engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
-            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifactFormat = ModelArtifactFormat.GGUF_SHARDED,
             modelFamilyHint = "qwen4",
             sha256 = "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
             artifacts = listOf(
@@ -652,7 +656,7 @@ object OnDeviceModelCatalog {
                     sha256 = "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
                 ),
                 ModelArtifactSpec(
-                    role = ModelArtifactRole.ENGRAM_PLE,
+                    role = ModelArtifactRole.SHARD,
                     fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
                     remotePath = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
                     expectedSizeBytes = 11_520_258_240L,
@@ -683,12 +687,12 @@ object OnDeviceModelCatalog {
             expectedSizeBytes = 30_881_001_760L,
             estimatedRamMb = 7_600,
             defaultContextTokens = 32768,
-            quantization = "UD-Q3_K_XL + Engram",
+            quantization = "UD-Q3_K_XL 2-split",
             tier = ModelTierBadge.LIGHTWEIGHT,
             supportsThinking = true,
             supportsTools = true,
             engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
-            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifactFormat = ModelArtifactFormat.GGUF_SHARDED,
             modelFamilyHint = "qwen4",
             sha256 = "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
             artifacts = listOf(
@@ -700,7 +704,7 @@ object OnDeviceModelCatalog {
                     sha256 = "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
                 ),
                 ModelArtifactSpec(
-                    role = ModelArtifactRole.ENGRAM_PLE,
+                    role = ModelArtifactRole.SHARD,
                     fileName = "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
                     remotePath = "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
                     expectedSizeBytes = 11_520_258_240L,
