@@ -177,11 +177,24 @@ describe("Group Room Threads UI", () => {
     resetLanguageForTest();
   });
 
-  it("keeps the Group Thread tab strip visible with 0 active threads and creates on + click", async () => {
+  it("collapses the Group Thread tab strip with 0 active threads and shows + create when a thread is active", async () => {
     const onCreate = vi.fn();
-    renderGroupStrip({
+    const { unmount } = renderGroupStrip({
       currentRoom: makeGroupRoom(),
       sideChats: [],
+      onCreateSideChat: onCreate,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
+    });
+    unmount();
+
+    renderGroupStrip({
+      currentRoom: makeGroupRoom(),
+      sideChats: [
+        makeGroupThread({ id: "room_group_sc_active", title: "Release prep" }),
+      ],
       onCreateSideChat: onCreate,
     });
 

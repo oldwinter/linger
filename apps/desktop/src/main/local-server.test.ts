@@ -68,6 +68,8 @@ import {
   formatInstallJobFailure,
   freeDiskBytes,
   hasNativePostgres,
+  resolveQuitStopRuntime,
+  windowsQuitStopAppDir,
   InstallerApi,
   installLocation,
   legacyMigrationResult,
@@ -5894,6 +5896,100 @@ describe("LocalServerModule after a restart", () => {
       ],
       runAsNode: "1",
     });
+  });
+
+  it("prefers the Linger Home shared node.exe over Linger.exe for Windows quit --stop", () => {
+    const homeA = path.join("C:\\Users\\alice\\.simplexai");
+    const preferred = path.join(
+      homeA,
+      "desktop",
+      "node",
+      `v${NODE_RUNTIME_VERSION}`,
+      "node.exe",
+    );
+    const newerFallback = path.join(
+      homeA,
+      "desktop",
+      "node",
+      "v26.9.0",
+      "node.exe",
+    );
+
+    expect(
+      resolveQuitStopRuntime({
+        platform: "win32",
+        homes: [homeA],
+        preferredNodeVersion: NODE_RUNTIME_VERSION,
+        fallbackExecPath:
+          "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\Linger.exe",
+        exists: (p) => p === preferred,
+        readdir: () => [`v${NODE_RUNTIME_VERSION}`],
+      }),
+    ).toEqual({ executable: preferred, useElectronRunAsNode: false });
+
+    expect(
+      resolveQuitStopRuntime({
+        platform: "win32",
+        homes: [homeA],
+        preferredNodeVersion: NODE_RUNTIME_VERSION,
+        fallbackExecPath:
+          "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\Linger.exe",
+        exists: (p) => p === newerFallback,
+        readdir: () => ["v22.0.0", "v26.9.0"],
+      }),
+    ).toEqual({ executable: newerFallback, useElectronRunAsNode: false });
+
+    expect(
+      resolveQuitStopRuntime({
+        platform: "win32",
+        homes: [homeA],
+        preferredNodeVersion: NODE_RUNTIME_VERSION,
+        fallbackExecPath:
+          "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\Linger.exe",
+        exists: () => false,
+        readdir: () => [],
+      }),
+    ).toEqual({
+      executable:
+        "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\Linger.exe",
+      useElectronRunAsNode: true,
+    });
+
+    expect(
+      resolveQuitStopRuntime({
+        platform: "darwin",
+        homes: [homeA],
+        preferredNodeVersion: NODE_RUNTIME_VERSION,
+        fallbackExecPath: "/Applications/Linger.app/Contents/MacOS/Linger",
+        exists: () => true,
+        readdir: () => [`v${NODE_RUNTIME_VERSION}`],
+      }),
+    ).toEqual({
+      executable: "/Applications/Linger.app/Contents/MacOS/Linger",
+      useElectronRunAsNode: true,
+    });
+
+    expect(
+      windowsQuitStopAppDir(
+        "win32",
+        "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\Linger.exe",
+      ),
+    ).toBe("C:\\Users\\alice\\AppData\\Local\\Programs\\Linger");
+    expect(
+      windowsQuitStopAppDir(
+        "win32",
+        "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\app-0.2.9\\Linger.exe",
+      ),
+    ).toBe("C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\app-0.2.9");
+    expect(
+      windowsQuitStopAppDir("win32", "C:\\Program Files\\nodejs\\node.exe"),
+    ).toBeUndefined();
+    expect(
+      windowsQuitStopAppDir(
+        "darwin",
+        "/Applications/Linger.app/Contents/MacOS/Linger",
+      ),
+    ).toBeUndefined();
   });
 
   it("stops local models through the Go daemon before host.stop(quit) without blocking quit on failure", async () => {
@@ -15138,5 +15234,42 @@ describe("LocalServerModule setup sources", () => {
     } finally {
       await f.host.stop("quit");
     }
+  });
+
+  it("reports hasLocalInstance() false when local-server.json is absent or config points to a remote server", async () => {
+    const f = fixture(() => ({}));
+    // 1. No desktop/local-server.json on disk -> Thin Client (remote mode).
+    expect(await f.module.hasLocalInstance()).toBe(false);
+
+    // 2. Seed a local-server.json record matching http://127.0.0.1:41234.
+    const recordPath = path.join(f.home, "desktop", "local-server.json");
+    mkdirSync(path.dirname(recordPath), { recursive: true });
+    writeFileSync(
+      recordPath,
+      JSON.stringify({
+        origin: "http://127.0.0.1:41234",
+        home: f.home,
+        repo: path.join(f.home, "source"),
+      }),
+    );
+
+    // Matching origin or unset serverUrl -> local server mode.
+    expect(await f.module.hasLocalInstance({})).toBe(true);
+    expect(
+      await f.module.hasLocalInstance({ serverUrl: "http://127.0.0.1:41234" }),
+    ).toBe(true);
+
+    // Explicit localServer: false or remote serverUrl -> remote mode even with residual local-server.json.
+    expect(
+      await f.module.hasLocalInstance({
+        serverUrl: "http://127.0.0.1:41234",
+        localServer: false,
+      }),
+    ).toBe(false);
+    expect(
+      await f.module.hasLocalInstance({
+        serverUrl: "https://remote.heylinger.com",
+      }),
+    ).toBe(false);
   });
 });

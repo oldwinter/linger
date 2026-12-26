@@ -128,6 +128,10 @@ interface LaunchTerminalDialogProps {
   readonly tenantId?: string;
   readonly pending?: boolean;
   readonly error?: string | null;
+  readonly errorAction?: {
+    readonly label: string;
+    readonly onClick: () => void;
+  } | null;
   readonly onClose: () => void;
   readonly onLaunch: (
     request: HerdrCoreLaunchRequest,
@@ -179,6 +183,7 @@ export function LaunchTerminalDialog({
   tenantId: explicitTenantId,
   pending = false,
   error = null,
+  errorAction = null,
   onClose,
   onLaunch,
 }: LaunchTerminalDialogProps) {
@@ -1423,12 +1428,25 @@ export function LaunchTerminalDialog({
         )}
 
         {error ? (
-          <p
-            className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+            data-testid="launch-terminal-error"
             role="alert"
           >
-            {error}
-          </p>
+            <p className="m-0 min-w-0 flex-1 break-words">{error}</p>
+            {errorAction ? (
+              <Button
+                className="shrink-0"
+                data-testid="launch-terminal-error-action"
+                onClick={errorAction.onClick}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {errorAction.label}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
 
         {inline && isExpert && advancedOpen ? (

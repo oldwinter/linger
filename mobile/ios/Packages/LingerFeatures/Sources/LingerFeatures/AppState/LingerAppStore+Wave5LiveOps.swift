@@ -35,15 +35,27 @@ extension LingerAppStore {
     }
 
     public var liveOverviewSnapshot: LiveOverviewSnapshot {
-        LiveOverviewEngine.project(scope: viewerLiveScope, filters: liveFilterState)
+        LiveOverviewEngine.project(
+            scope: viewerLiveScope,
+            filters: liveFilterState,
+            includeTerminals: layoutPolicy.showTerminals
+        )
     }
 
     public var liveUnfilteredOverviewCount: Int {
-        LiveOverviewEngine.project(scope: viewerLiveScope, filters: LiveOpsFilterState()).totalVisibleCount
+        LiveOverviewEngine.project(
+            scope: viewerLiveScope,
+            filters: LiveOpsFilterState(),
+            includeTerminals: layoutPolicy.showTerminals
+        ).totalVisibleCount
     }
 
     public var liveAvailableRooms: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableRooms(scope: viewerLiveScope, roomNames: liveRoomNamesMap)
+        LiveOverviewEngine.availableRooms(
+            scope: viewerLiveScope,
+            roomNames: liveRoomNamesMap,
+            includeTerminals: layoutPolicy.showTerminals
+        )
     }
 
     public var liveAvailableAssistants: [LiveFilterFacetOption] {
@@ -52,7 +64,12 @@ extension LingerAppStore {
 
     public var liveNeedsYouCount: Int {
         // The core aggregate includes other owners and has no actor metadata.
-        LiveRunsOrdering.needsYouCount(viewerLiveScope, blockedTerminalCount: core.blockedTerminalCount)
+        let showTerminals = layoutPolicy.showTerminals
+        return LiveRunsOrdering.needsYouCount(
+            viewerLiveScope,
+            blockedTerminalCount: showTerminals ? core.blockedTerminalCount : 0,
+            includeTerminals: showTerminals
+        )
     }
 
     public var liveRunsBadgeCount: Int {
@@ -64,28 +81,28 @@ extension LingerAppStore {
     }
 
     public func runStatus(forRunId runId: String, roomId: String? = nil) -> RoomRunStatusDTO? {
-        if let found = liveScope.activeRuns.first(where: { $0.runId == runId }) {
-            return found
+        var best: RoomRunStatusDTO?
+        if let fromLive = liveScope.activeRuns.first(where: { $0.runId == runId }) {
+            best = fromLive
         }
-        if let roomId, let found = roomDetailsById[roomId]?.runStatuses.first(where: { $0.runId == runId }) {
-            return found
-        }
-        for detail in roomDetailsById.values {
-            if let found = detail.runStatuses.first(where: { $0.runId == runId }) {
-                return found
+        if let roomId, let fromRoom = roomDetailsById[roomId]?.runStatuses.first(where: { $0.runId == runId }) {
+            best = best.map { preferredRoomRunStatus($0, fromRoom) } ?? fromRoom
+        } else {
+            for detail in roomDetailsById.values {
+                if let fromDetail = detail.runStatuses.first(where: { $0.runId == runId }) {
+                    best = best.map { preferredRoomRunStatus($0, fromDetail) } ?? fromDetail
+                }
             }
         }
-        return nil
+        if let best, isSupersededBySeenTerminalRun(best) {
+            return nil
+        }
+        return best
     }
 
     /// Active or recently aborted run banner for a Room Chat screen (1:1 with Android RunWatchChatBanner).
     public func chatBannerRun(forRoomId roomId: String) -> RoomRunStatusDTO? {
-        let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
-        let fromLive = liveScope.activeRuns.filter { $0.roomId == roomId }
-        var byId: [String: RoomRunStatusDTO] = [:]
-        for r in fromLive { byId[r.runId] = r }
-        for r in fromDetail { byId[r.runId] = r }
-        return RunPresentationFold.bannerRun(from: Array(byId.values))
+        RunPresentationFold.bannerRun(from: mergedRoomRunStatuses(forRoomId: roomId))
     }
 
     public func roomDisplayName(forRoomId roomId: String) -> String {
@@ -573,40 +590,23 @@ extension LingerAppStore {
         await cancelRun(roomId: roomId, runId: runId, workspace: workspace)
     }
 
-    func cancelRun(roomId: String, runId: String, workspace: WorkspaceLease) async {
-        guard !runId.isEmpty, workspace === currentWorkspace, canUseWorkspaceNetwork else { return }
-        runWatchBusyByRunId[runId] = true
+    func cancelRun(
+        roomId: String,
+        runId: String,
+        expectedRequestId: String? = nil,
+        visitEpoch: UInt64? = nil,
+        workspace: WorkspaceLease
+    ) async {
+        guard !runId.isEmpty, workspace === currentWorkspace else { return }
         clearLiveStopRunTarget()
-        defer {
-            if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
-        }
-
-        if core.demoMode {
-            demoStoppedRunIds.insert(runId)
-            liveScope = enrichWave5LiveScope(liveScope)
-            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
-            return
-        }
-
-        let resp = await dispatchWorkspace(
-            type: "runs.cancel",
-            payload: .object([
-                "room_id": .string(roomId),
-                "run_id": .string(runId),
-            ]),
-            workspace: workspace
+        _ = await requestStopRun(
+            roomId: roomId,
+            runId: runId,
+            expectedRequestId: expectedRequestId,
+            visitEpoch: visitEpoch,
+            workspace: workspace,
+            refreshLive: true
         )
-        guard workspace === currentWorkspace else { return }
-        if resp.ok {
-            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
-            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
-            guard workspace === currentWorkspace else { return }
-            await refreshAllScopes(scopes: ["core", "live", "rooms"])
-        } else {
-            let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
-            runWatchErrorByRunId[runId] = msg
-            showToast(msg, isError: true)
-        }
     }
 
     public func redeliverRunInputs(roomId: String, runId: String) async {
@@ -880,6 +880,7 @@ extension LingerAppStore {
         runWatchSyncingByRunId.removeAll()
         runWatchBusyByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
+        clearRunStopRetryState()
         liveTerminalBusySessionIds.removeAll()
         liveSnoozeTargetDecision = nil
         liveStopRunTarget = nil

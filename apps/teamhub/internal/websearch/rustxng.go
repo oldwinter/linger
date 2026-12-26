@@ -281,7 +281,11 @@ func (c *rustXNGClient) execute(ctx context.Context, key string, req Request) (r
 
 	results, enginesUsed := fuseRustXNGResults(raw.Results, req.Limit, req.Sites)
 	if !passesQualityGate(results, req) {
-		c.logger.Debug("web_search.rustxng_quality_gate_missed", "count", len(results), "limit", req.Limit)
+		if len(raw.Results) == 0 && len(raw.UnresponsiveEngines) > 0 {
+			c.logger.Warn("web_search.rustxng_no_upstream_results", "unresponsive_engines", len(raw.UnresponsiveEngines), "limit", req.Limit)
+		} else {
+			c.logger.Debug("web_search.rustxng_quality_gate_missed", "count", len(results), "raw_count", len(raw.Results), "limit", req.Limit)
+		}
 		return rustXNGExecResult{passed: false}, nil
 	}
 

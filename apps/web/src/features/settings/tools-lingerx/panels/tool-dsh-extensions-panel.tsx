@@ -1040,6 +1040,7 @@ export function ToolDshExtensionsPanel() {
                 { name: title },
               )}
               data-testid={`dsh-extension-install-${entry.package_name}`}
+              data-voice-risk="never"
               disabled={
                 anyMutationBusy ||
                 isIncompatible ||
@@ -1100,6 +1101,7 @@ export function ToolDshExtensionsPanel() {
                   checked={entry.enabled}
                   className="agent-connector-switch"
                   data-testid={`dsh-extension-toggle-${entry.package_name}`}
+                  data-voice-risk="never"
                   disabled={anyMutationBusy || isIncompatible}
                   onChange={(event) => {
                     toggleMutation.mutate({
@@ -1552,6 +1554,7 @@ export function ToolDshExtensionsPanel() {
           footer={
             <>
               <Button
+                data-voice-close=""
                 disabled={installMutation.isPending}
                 onClick={resetInstallModal}
                 size="compact"
@@ -1562,6 +1565,7 @@ export function ToolDshExtensionsPanel() {
               </Button>
               <Button
                 data-testid="dsh-advanced-install-confirm"
+                data-voice-risk="never"
                 disabled={
                   !confirmRisks ||
                   installMutation.isPending ||

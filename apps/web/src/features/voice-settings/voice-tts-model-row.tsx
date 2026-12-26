@@ -13,6 +13,8 @@ import {
   type VoiceHostPlatform,
   VoiceModelEngineMetadataStrip,
 } from "@/features/local-models/multi-angle/voice-models-enhanced";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubLocalTtsModel,
   TeamHubLocalTtsView,
@@ -98,6 +100,7 @@ export function VoiceTtsModelRow({
   view,
 }: VoiceTtsModelRowProps) {
   const t = useT();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const resolvedName =
     computerName || view?.computer.display_name || t(m.tabLocal);
 
@@ -232,6 +235,7 @@ export function VoiceTtsModelRow({
           rowKey={rowKey}
           runtimeFailed={isRuntimeFailed}
           savingSettings={savingSettings}
+          showDiagnostics={layoutPolicy.showVoiceDiagnostics}
         />
       );
     });
@@ -258,7 +262,7 @@ export function VoiceTtsModelRow({
       {ttsFallbackMessage ? (
         <VoiceFallbackBanner message={ttsFallbackMessage} runtime={runtime} />
       ) : null}
-      {runtime && !computerOffline ? (
+      {layoutPolicy.showVoiceDiagnostics && runtime && !computerOffline ? (
         <VoiceRuntimeTelemetryBar runtime={runtime} />
       ) : null}
       <div
@@ -288,6 +292,7 @@ function TtsModelListItem({
   rowKey,
   runtimeFailed = false,
   savingSettings,
+  showDiagnostics = true,
 }: {
   canAct: boolean;
   downloadHint?: VoiceDownloadHint;
@@ -304,6 +309,7 @@ function TtsModelListItem({
   rowKey: string;
   runtimeFailed?: boolean;
   savingSettings: boolean;
+  showDiagnostics?: boolean;
 }) {
   const t = useT();
   const { download } = useSteadyModelDownload(
@@ -447,16 +453,18 @@ function TtsModelListItem({
         pendingAction === undefined
       }
       specs={
-        <>
-          <VoiceModelEngineMetadataStrip
-            hint={downloadHint?.message}
-            onRecheck={downloadHint?.onRecheck}
-            hintId={hintId}
-            host={host}
-            modelId={model.id}
-          />
-          <TtsModelSpecStrip model={model} />
-        </>
+        showDiagnostics ? (
+          <>
+            <VoiceModelEngineMetadataStrip
+              hint={downloadHint?.message}
+              onRecheck={downloadHint?.onRecheck}
+              hintId={hintId}
+              host={host}
+              modelId={model.id}
+            />
+            <TtsModelSpecStrip model={model} />
+          </>
+        ) : undefined
       }
     />
   );
@@ -523,7 +531,12 @@ export function TtsModelDialogs({
       closeOnBackdrop
       footer={
         <div className="flex justify-end gap-2">
-          <Button onClick={onCloseDelete} size="compact" tone="secondary">
+          <Button
+            data-voice-close=""
+            onClick={onCloseDelete}
+            size="compact"
+            tone="secondary"
+          >
             {t(commonMessages.cancel)}
           </Button>
           <Button

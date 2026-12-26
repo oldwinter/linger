@@ -11,17 +11,22 @@ import type {
   CuaHumanTakeoverState,
   CuaHumanTakeoverStatus,
   CuaTakeoverHintEntry,
+  NativeCuaPipState,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
   OpenKitchenBlockerKind,
   OpenKitchenCursor,
+  OpenKitchenFeedStatus,
   OpenKitchenProfileActionResult,
   OpenKitchenProfileSite,
   OpenKitchenProfileSitesSnapshot,
+  OpenKitchenSessionSourceKind,
   OpenKitchenSessionState,
   OpenKitchenSessionView,
   OpenKitchenSnapshot,
   OpenKitchenTakeoverInput,
+  WatchPipDaemonPolicyPatch,
+  WatchPipScreenRect,
 } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
@@ -50,6 +55,18 @@ const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
   "passkey_sso",
   "two_factor",
   "captcha",
+]);
+
+const VALID_SOURCE_KINDS = new Set<OpenKitchenSessionSourceKind>([
+  "browser",
+  "cua",
+]);
+
+const VALID_FEED_STATUSES = new Set<OpenKitchenFeedStatus>([
+  "live",
+  "input_yield",
+  "watchdog_timeout",
+  "paused",
 ]);
 
 const VALID_HUMAN_TAKEOVER_STATUSES = new Set<CuaHumanTakeoverStatus>([
@@ -174,6 +191,31 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   const frameHeight = asNumber(obj.frame_height);
   const errorMessage = asString(obj.error_message);
   const takeoverCount = asNumber(obj.takeover_count);
+  const envColor = asString(obj.env_color);
+  const envLabel = asString(obj.env_label);
+  const vaultFillActive =
+    typeof obj.vault_fill_active === "boolean"
+      ? obj.vault_fill_active
+      : undefined;
+  const rawSourceKind = asString(obj.source_kind) as
+    | OpenKitchenSessionSourceKind
+    | undefined;
+  const sourceKind =
+    rawSourceKind && VALID_SOURCE_KINDS.has(rawSourceKind)
+      ? rawSourceKind
+      : undefined;
+  const appName = asString(obj.app_name);
+  const bundleId = asString(obj.bundle_id);
+  const rawFeedStatus = asString(obj.feed_status) as
+    | OpenKitchenFeedStatus
+    | undefined;
+  const feedStatus =
+    rawFeedStatus && VALID_FEED_STATUSES.has(rawFeedStatus)
+      ? rawFeedStatus
+      : undefined;
+  const feedDegraded =
+    typeof obj.feed_degraded === "boolean" ? obj.feed_degraded : undefined;
+  const inputYieldUntil = asString(obj.input_yield_until);
 
   return {
     sessionId,
@@ -181,6 +223,9 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     ...(roomId ? { roomId } : {}),
     ...(runRef ? { runRef } : {}),
     ...(taskId ? { taskId } : {}),
+    ...(sourceKind ? { sourceKind } : {}),
+    ...(appName ? { appName } : {}),
+    ...(bundleId ? { bundleId } : {}),
     state,
     ...(pageTitle ? { pageTitle } : {}),
     ...(displayUrl ? { displayUrl } : {}),
@@ -199,6 +244,52 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
     ...(errorMessage ? { errorMessage } : {}),
     ...(takeoverCount !== undefined ? { takeoverCount } : {}),
+    ...(envColor ? { envColor } : {}),
+    ...(envLabel ? { envLabel } : {}),
+    ...(vaultFillActive !== undefined ? { vaultFillActive } : {}),
+    ...(feedStatus ? { feedStatus } : {}),
+    ...(feedDegraded !== undefined ? { feedDegraded } : {}),
+    ...(inputYieldUntil ? { inputYieldUntil } : {}),
+  };
+}
+
+function normalizeScreenRect(raw: unknown): WatchPipScreenRect | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const x = asNumber(obj.x);
+  const y = asNumber(obj.y);
+  const width = asNumber(obj.width);
+  const height = asNumber(obj.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
+}
+
+function normalizeNativeCuaPip(raw: unknown): NativeCuaPipState | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const corner = asNumber(obj.corner);
+  const bounds = normalizeScreenRect(obj.bounds);
+  return {
+    supported: Boolean(obj.supported),
+    active: Boolean(obj.active),
+    visible: Boolean(obj.visible),
+    taskCount: Math.max(0, Math.floor(asNumber(obj.task_count) ?? 0)),
+    ...(corner !== undefined ? { corner: Math.floor(corner) } : {}),
+    ...(bounds ? { bounds } : {}),
   };
 }
 
@@ -477,6 +568,7 @@ export function normalizeOpenKitchenSnapshot(
   const airgapEnabled = Boolean(
     obj?.airgap_enabled || enrichment?.airgapEnabled,
   );
+  const nativeCuaPip = normalizeNativeCuaPip(obj?.native_cua_pip);
   const humanTakeover = normalizeHumanTakeoverState(obj?.human_takeover);
   const humanTakeoverPrefs = normalizeHumanTakeoverPrefs(
     obj?.human_takeover_prefs,
@@ -493,6 +585,7 @@ export function normalizeOpenKitchenSnapshot(
     airgapEnabled,
     ...(activeSessionId ? { activeSessionId } : {}),
     sessions,
+    ...(nativeCuaPip ? { nativeCuaPip } : {}),
     ...(humanTakeover ? { humanTakeover } : {}),
     ...(humanTakeoverPrefs ? { humanTakeoverPrefs } : {}),
     updatedAt: asString(obj?.updated_at) ?? new Date().toISOString(),
@@ -549,11 +642,16 @@ export class OpenKitchenBridge {
   #sseRequest: http.ClientRequest | undefined;
   #sseReconnectTimer: ReturnType<typeof setTimeout> | undefined;
   #sseDeliver: ((snapshot: OpenKitchenSnapshot) => boolean) | undefined;
+  readonly #snapshotListeners = new Set<
+    (snapshot: OpenKitchenSnapshot) => void
+  >();
   #sseActive = false;
   #sseAttempt = 0;
   #sseBlockSeq = 0;
   #sseDeliveredSeq = 0;
   #cachedPackState: OptionalPackState | undefined;
+  readonly #watchers = { renderer: new Set<string>(), pip: new Set<string>() };
+  readonly #watchRequests = new Map<string, Promise<OpenKitchenActionResult>>();
   #lastDaemonInstanceId: string | undefined;
   #lastStateSeq = 0;
   #retiredDaemonInstanceIds = new Set<string>();
@@ -734,12 +832,22 @@ export class OpenKitchenBridge {
     return true;
   }
 
+  #notifySnapshotListeners(snapshot: OpenKitchenSnapshot): void {
+    for (const listener of this.#snapshotListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate listener failures so other subscribers keep receiving updates.
+      }
+    }
+  }
+
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
     this.#syncedPrivacyExclusionsSig = undefined;
     this.#privacySyncSeq += 1;
     this.#appliedVersion += 1;
-    if (!this.#sseActive || !this.#sseDeliver) return;
+    if (!this.#sseActive) return;
     const enrichment = this.#syncEnrichment();
     const disconnectedSnapshot: OpenKitchenSnapshot = {
       available: false,
@@ -752,7 +860,8 @@ export class OpenKitchenBridge {
       updatedAt: new Date().toISOString(),
     };
     this.#lastSnapshot = disconnectedSnapshot;
-    this.#sseDeliver(disconnectedSnapshot);
+    this.#sseDeliver?.(disconnectedSnapshot);
+    this.#notifySnapshotListeners(disconnectedSnapshot);
   }
 
   async getState(options?: {
@@ -849,8 +958,33 @@ export class OpenKitchenBridge {
   setWatching(
     sessionId: string,
     watching: boolean,
+    viewer: "renderer" | "pip" = "renderer",
   ): Promise<OpenKitchenActionResult> {
-    return this.#postSessionAction(sessionId, "watch", { watching });
+    // The daemon has one expiring watch per session. Renewals are idempotent
+    // per viewer, and only the last viewer may turn the watch off.
+    if (watching) {
+      this.#watchers[viewer].add(sessionId);
+    } else {
+      this.#watchers[viewer].delete(sessionId);
+      if (
+        this.#watchers.renderer.has(sessionId) ||
+        this.#watchers.pip.has(sessionId)
+      ) {
+        return Promise.resolve({ ok: true });
+      }
+    }
+
+    // A delayed release must not overtake a rapid reopen of the same session.
+    const send = () =>
+      this.#postSessionAction(sessionId, "watch", { watching });
+    const previous = this.#watchRequests.get(sessionId);
+    const request = previous ? previous.then(send, send) : send();
+    this.#watchRequests.set(sessionId, request);
+    return request.finally(() => {
+      if (this.#watchRequests.get(sessionId) === request) {
+        this.#watchRequests.delete(sessionId);
+      }
+    });
   }
 
   startTakeover(sessionId: string): Promise<OpenKitchenActionResult> {
@@ -1069,6 +1203,59 @@ export class OpenKitchenBridge {
     return this.#postSessionAction(sessionId, "stop", {});
   }
 
+  /**
+   * Synchronizes unified Watch PiP preferences, lock-screen state, privacy
+   * veil status, Flight Mode pause, and anti-overlap bounds to the Local
+   * Computer Daemon so macOS native FloatingPIP.swift and cross-platform CUA
+   * feeds follow the exact same source of truth.
+   */
+  async syncWatchPipPolicy(patch: WatchPipDaemonPolicyPatch): Promise<boolean> {
+    const wire: Record<string, unknown> = {};
+    if (patch.autoShow !== undefined) wire.auto_show = patch.autoShow;
+    if (patch.alwaysOnTop !== undefined) wire.always_on_top = patch.alwaysOnTop;
+    if (patch.hideInFullscreen !== undefined) {
+      wire.hide_in_fullscreen = patch.hideInFullscreen;
+    }
+    if (patch.contentProtection !== undefined) {
+      wire.content_protection = patch.contentProtection;
+    }
+    if (patch.locked !== undefined) wire.locked = patch.locked;
+    if (patch.privacyVeil !== undefined) wire.privacy_veil = patch.privacyVeil;
+    if (patch.privacyReason !== undefined) {
+      wire.privacy_reason = patch.privacyReason;
+    }
+    if (patch.airgapPaused !== undefined) {
+      wire.airgap_paused = patch.airgapPaused;
+    }
+    if (patch.watchPipVisible !== undefined) {
+      wire.watch_pip_visible = patch.watchPipVisible;
+    }
+    if (patch.clearAvoidRect) {
+      wire.clear_avoid_rect = true;
+    } else if (patch.avoidRect) {
+      wire.avoid_rect = {
+        x: Math.round(patch.avoidRect.x),
+        y: Math.round(patch.avoidRect.y),
+        width: Math.round(patch.avoidRect.width),
+        height: Math.round(patch.avoidRect.height),
+      };
+    }
+    if (patch.nativePipCapable !== undefined) {
+      wire.native_pip_capable = patch.nativePipCapable;
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "PUT",
+        "/open-kitchen/watch-pip/policy",
+        wire,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      return res.status >= 200 && res.status < 300 && Boolean(env?.ok);
+    } catch {
+      return false;
+    }
+  }
+
   async listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
     try {
       const res = await this.#options.requestDaemon(
@@ -1123,20 +1310,56 @@ export class OpenKitchenBridge {
   }
 
   /**
+   * Registers an in-process listener (such as WatchPipModule) alongside any
+   * renderer SSE subscriber. Keeps the daemon SSE stream ref-counted so
+   * closing one viewer never tears down another active viewer's updates.
+   */
+  addSnapshotListener(
+    listener: (snapshot: OpenKitchenSnapshot) => void,
+  ): () => void {
+    this.#snapshotListeners.add(listener);
+    if (this.#lastSnapshot) {
+      try {
+        listener(this.#lastSnapshot);
+      } catch {
+        // Best-effort initial replay.
+      }
+    }
+    this.#ensureEventStreamRunning();
+    return () => {
+      this.#snapshotListeners.delete(listener);
+      this.#teardownEventStreamIfIdle();
+    };
+  }
+
+  /**
    * Starts streaming SSE events from the Local Daemon control socket into the
    * renderer while at least one viewer is subscribed.
    */
   startEventStream(deliver: (snapshot: OpenKitchenSnapshot) => boolean): void {
     this.#sseDeliver = deliver;
+    this.#ensureEventStreamRunning();
+  }
+
+  stopEventStream(): void {
+    this.#sseDeliver = undefined;
+    for (const id of this.#watchers.renderer) {
+      void this.setWatching(id, false);
+    }
+    this.#teardownEventStreamIfIdle();
+  }
+
+  #ensureEventStreamRunning(): void {
     if (this.#sseActive) return;
+    if (!this.#sseDeliver && this.#snapshotListeners.size === 0) return;
     this.#sseActive = true;
     this.#sseAttempt = 0;
     this.#connectSSE();
   }
 
-  stopEventStream(): void {
+  #teardownEventStreamIfIdle(): void {
+    if (this.#sseDeliver || this.#snapshotListeners.size > 0) return;
     this.#sseActive = false;
-    this.#sseDeliver = undefined;
     this.#sseBlockSeq += 1;
     this.#sseDeliveredSeq = this.#sseBlockSeq;
     if (this.#sseReconnectTimer) {
@@ -1235,7 +1458,11 @@ export class OpenKitchenBridge {
     } catch {
       return;
     }
-    if (!this.#sseActive || !this.#sseDeliver) return;
+    if (
+      !this.#sseActive ||
+      (!this.#sseDeliver && this.#snapshotListeners.size === 0)
+    )
+      return;
     const seq = ++this.#sseBlockSeq;
     const parsedObj = asRecord(parsed);
     // Any snapshot carrying human_takeover (all live daemon snapshots) is
@@ -1255,11 +1482,16 @@ export class OpenKitchenBridge {
       ) {
         return;
       }
-      this.#sseDeliver(snapshot);
+      this.#sseDeliver?.(snapshot);
+      this.#notifySnapshotListeners(snapshot);
       return;
     }
     void this.#enrichment().then((enrichment) => {
-      if (!this.#sseActive || !this.#sseDeliver) return;
+      if (
+        !this.#sseActive ||
+        (!this.#sseDeliver && this.#snapshotListeners.size === 0)
+      )
+        return;
       if (seq < this.#sseDeliveredSeq) return;
       this.#sseDeliveredSeq = seq;
       const snapshot = normalizeOpenKitchenSnapshot(parsed, enrichment);
@@ -1271,7 +1503,8 @@ export class OpenKitchenBridge {
       ) {
         return;
       }
-      this.#sseDeliver(snapshot);
+      this.#sseDeliver?.(snapshot);
+      this.#notifySnapshotListeners(snapshot);
     });
   }
 

@@ -38,6 +38,7 @@ import { cn } from "@/lib/cn";
 import { fileToBase64, type HerdrCoreClient } from "./api";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card";
+import { PaneHealthBanner } from "./alma-ux-lingerx/pane-health-banner";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   TerminalContextMenu,
@@ -1134,6 +1135,17 @@ export function LazyXtermView({
           </div>
         </div>
       </div>
+
+      {/* Pane health banner (disconnected / usage_limit) */}
+      {terminal?.state === "live" ? (
+        <PaneHealthBanner
+          health={terminal.health}
+          onReconnect={() => {
+            triggerReconnect();
+            onRefreshList?.();
+          }}
+        />
+      ) : null}
 
       {/* Clear Observe Spectator Banner */}
       {observe && (!compact || observeNudge) ? (

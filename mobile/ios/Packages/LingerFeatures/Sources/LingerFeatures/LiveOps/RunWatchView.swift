@@ -7,17 +7,24 @@ struct RunWatchStopConfirmation: Identifiable {
     let id = UUID()
     let roomId: String
     let runId: String
+    let visitEpoch: UInt64
     let workspace: WorkspaceLease
 
     @MainActor
     func isCurrent(in store: LingerAppStore) -> Bool {
-        workspace === store.currentWorkspace
+        workspace === store.currentWorkspace && visitEpoch == store.runStopVisitEpoch
     }
 
     @MainActor
     func confirm(in store: LingerAppStore) async {
         guard isCurrent(in: store) else { return }
-        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+        await store.cancelRun(
+            roomId: roomId,
+            runId: runId,
+            expectedRequestId: nil,
+            visitEpoch: visitEpoch,
+            workspace: workspace
+        )
     }
 }
 
@@ -194,16 +201,62 @@ public struct RunWatchView: View {
                         }
 
                         if currentModel.isLive {
-                            TownDestructiveButton(
-                                label: TownL10n.string("runwatch_stop_run", language: language),
-                                loading: isBusy
-                            ) {
-                                guard let workspace, workspace === store.currentWorkspace else { return }
-                                stopConfirm = RunWatchStopConfirmation(
-                                    roomId: roomId,
-                                    runId: runId,
-                                    workspace: workspace
+                            let matchedStop = store.runStopRetryState.matchesRun(roomId: roomId, runId: runId)
+                                ? store.runStopRetryState
+                                : nil
+                            let stopPhase = matchedStop?.phase ?? .idle
+                            let capturedRequestId = stopPhase == .retryRequired ? matchedStop?.requestId : nil
+                            let capturedVisitEpoch = store.runStopVisitEpoch
+                            if stopPhase == .retryRequired {
+                                let reasonKey: String = {
+                                    switch matchedStop?.failureReason {
+                                    case .offline:
+                                        return "run_stop_offline_hint"
+                                    case .timeout:
+                                        return "run_stop_timeout_hint"
+                                    default:
+                                        return "run_stop_not_delivered"
+                                    }
+                                }()
+                                TownNoticeBanner(
+                                    message: TownL10n.string(reasonKey, table: "StopRetry", language: language),
+                                    isError: true
                                 )
+                            }
+                            TownDestructiveButton(
+                                label: {
+                                    switch stopPhase {
+                                    case .stopping:
+                                        return TownL10n.string("run_stop_stopping", table: "StopRetry", language: language)
+                                    case .retryRequired:
+                                        return TownL10n.string("run_stop_retry_action", table: "StopRetry", language: language)
+                                    case .idle, .stopped:
+                                        return TownL10n.string("runwatch_stop_run", language: language)
+                                    }
+                                }(),
+                                // Drive stop loading strictly from stopPhase so 8s timeout unlocks Retry immediately
+                                // even while an earlier hung bridge dispatch has not yet settled.
+                                loading: stopPhase == .stopping
+                            ) {
+                                guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
+                                if stopPhase == .retryRequired {
+                                    Task {
+                                        await store.cancelRun(
+                                            roomId: roomId,
+                                            runId: runId,
+                                            expectedRequestId: capturedRequestId,
+                                            visitEpoch: capturedVisitEpoch,
+                                            workspace: workspace
+                                        )
+                                    }
+                                } else {
+                                    stopConfirm = RunWatchStopConfirmation(
+                                        roomId: roomId,
+                                        runId: runId,
+                                        visitEpoch: capturedVisitEpoch,
+                                        workspace: workspace
+                                    )
+                                }
                             }
                         }
 
@@ -326,7 +379,20 @@ public struct RunWatchView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .onChange(of: workspace?.id) { _, _ in stopConfirm = nil }
+        .onChange(of: workspace?.id) { _, _ in
+            stopConfirm = nil
+            store.leaveRunStopSurface(roomId: roomId, runId: runId)
+        }
+        .onChange(of: currentModel.isLive) { _, isLive in
+            if !isLive {
+                stopConfirm = nil
+                store.reconcileRunStopRetryState(forRoomId: roomId)
+            }
+        }
+        .onDisappear {
+            stopConfirm = nil
+            store.leaveRunStopSurface(roomId: roomId, runId: runId)
+        }
         .sheet(
             item: Binding(
                 get: {

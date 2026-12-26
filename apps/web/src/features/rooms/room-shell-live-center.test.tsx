@@ -606,7 +606,7 @@ describe("RoomShell Live Center state preservation", () => {
 
       await screen.findByText("Simple route");
       window.dispatchEvent(new CustomEvent("linger:open-action-center"));
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
     } finally {
       localStorage.removeItem(modeStorageKey);
     }

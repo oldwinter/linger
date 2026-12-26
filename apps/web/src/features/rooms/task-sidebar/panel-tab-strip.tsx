@@ -22,6 +22,11 @@ import { Icon } from "@/components/ui/icon";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  isRightPanelTabAllowed,
+  resolveLayoutPolicyFromContext,
+} from "../interface-mode/layout-policy";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { roomSurfaceMessages } from "../room-surface.messages";
 import type { PanelCreateChoice } from "./panel-create-items";
 import { panelCreateItems } from "./panel-create-items";
@@ -163,6 +168,7 @@ export function PanelTabStrip({
   tabs: PanelTab[];
 }) {
   const t = useT();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const tooltipId = useId();
   const [tooltip, setTooltip] = useState<TabTooltipState | null>(null);
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(
@@ -244,11 +250,13 @@ export function PanelTabStrip({
   const createItems: ActionMenuItem[] = panelCreateItems(
     includeAgentInfo,
     isDirectRoom,
-  ).map((item) => ({
-    icon: <Icon icon={resolvePanelCreateIcon(item.kind)} size={14} />,
-    label: t(item.label),
-    onSelect: () => onCreate(item.kind),
-  }));
+  )
+    .filter((item) => isRightPanelTabAllowed(layoutPolicy, item.kind))
+    .map((item) => ({
+      icon: <Icon icon={resolvePanelCreateIcon(item.kind)} size={14} />,
+      label: t(item.label),
+      onSelect: () => onCreate(item.kind),
+    }));
 
   if (launcherOpen) {
     return (

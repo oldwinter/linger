@@ -86,7 +86,11 @@ describe("JumpPage", () => {
     expect(
       within(list).getByRole("option", { name: /Another Me/ }),
     ).toHaveAttribute("aria-selected", "true");
-    fireEvent.click(within(list).getByRole("link", { name: /Another Me/ }));
+    const option = within(list).getByRole("option", { name: /Another Me/ });
+    expect(option.tagName).toBe("A");
+    expect(option).toHaveAttribute("tabindex", "-1");
+    expect(option.querySelector("a,button")).toBeNull();
+    fireEvent.click(option);
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/rooms/room-another-me/chat",
     );
@@ -108,6 +112,30 @@ describe("JumpPage", () => {
     );
     expect(router.state.location.search).toBe("?entry=meeting-launch");
     expect(screen.getByText("Opened the meeting")).toBeVisible();
+  });
+
+  it("keeps the active descendant on a focusable option link without nested controls", async () => {
+    renderJump();
+    const field = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    const list = await screen.findByRole("listbox", { name: "Places" });
+    const option = within(list).getByRole("option", { name: /Another Me/ });
+
+    expect(option).toHaveAttribute("id", "jump-place-room-room-another-me");
+    expect(option).toHaveAttribute("tabindex", "-1");
+    expect(field).toHaveAttribute(
+      "aria-activedescendant",
+      "jump-place-room-room-another-me",
+    );
+    expect(option.tagName).toBe("A");
+    expect(option.querySelector("a,button")).toBeNull();
+
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    const next = within(list).getAllByRole("option")[1]!;
+    expect(field).toHaveAttribute("aria-activedescendant", next.id);
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("Opened the room")).toBeVisible();
   });
 
   it("says when nothing matches", async () => {

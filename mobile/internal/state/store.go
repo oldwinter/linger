@@ -240,54 +240,59 @@ type AppStore struct {
 	edgeHandoffDrainMu   sync.Mutex
 	quickAskDrainMu      sync.Mutex
 
-	client              *api.Client
-	stream              *realtime.StreamManager
-	streamCancel        context.CancelFunc
-	presentation        *realtime.RunPresentationTracker
-	cacheStore          *cache.Store
-	browser             *discovery.Browser
-	browserCancel       context.CancelFunc
-	discovered          []discovery.DiscoveredHost
-	companionStatus     *api.CompanionStatus
-	identity            *api.CurrentIdentity
-	identityHostID      string
-	tenants             []api.Tenant
-	tenantID            string
-	rooms               []api.RoomListItem
-	activeRuns          []api.RoomRunStatus
-	runningTasks        []api.TenantRunningTask
-	runningTasksByRoom  map[string][]api.TenantRunningTask
-	workItems           []api.WorkItem
-	routines            []api.Routine
-	pocketNotes         []api.PocketNote
-	documents           []api.Document
-	computers           []api.LocalComputer
-	localModels         *api.LocalModelsView
-	cacheStats          cache.CacheStats
-	offlineViewingCache bool
-	actors              []api.Actor
-	agents              []api.TenantAgent
-	allHelperAgents     []api.TenantAgent
-	agentAvailability   map[string]api.TenantAgentAvailabilitySnapshot
-	skillManifests      []api.SkillManifest
-	modelSource         *api.ModelSourceView
-	roomMessages        map[string][]api.Message
-	roomBodies          roomBodySync
-	roomHasMore         map[string]bool
-	roomNextCursor      map[string]string
-	roomDrafts          map[string]string
-	roomDraftSeq        map[string]uint64
-	runPresEvents       map[string][]api.RuntimePresentationEvent
-	pendingDecisions    []PendingDecisionItem
-	workingRoomIDs      map[string]bool
-	hostProbes          map[string]HostProbeResult
-	companionHealth     *api.CompanionHealth
-	companionDevices    []api.CompanionDevice
-	edgeModel           *edgemodel.EdgeModel
-	pendingHandoffs     int
-	memHandoffs         []edgeHandoffJob
-	updaterMgr          *updater.Manager
-	pushMgr             *pushbridge.Manager
+	client               *api.Client
+	stream               *realtime.StreamManager
+	streamCancel         context.CancelFunc
+	presentation         *realtime.RunPresentationTracker
+	cacheStore           *cache.Store
+	browser              *discovery.Browser
+	browserCancel        context.CancelFunc
+	discovered           []discovery.DiscoveredHost
+	companionStatus      *api.CompanionStatus
+	identity             *api.CurrentIdentity
+	identityHostID       string
+	tenants              []api.Tenant
+	tenantID             string
+	rooms                []api.RoomListItem
+	activeRuns           []api.RoomRunStatus
+	runningTasks         []api.TenantRunningTask
+	runningTasksByRoom   map[string][]api.TenantRunningTask
+	workItems            []api.WorkItem
+	routines             []api.Routine
+	pocketNotes          []api.PocketNote
+	documents            []api.Document
+	computers            []api.LocalComputer
+	localModels          *api.LocalModelsView
+	cacheStats           cache.CacheStats
+	offlineViewingCache  bool
+	actors               []api.Actor
+	agents               []api.TenantAgent
+	allHelperAgents      []api.TenantAgent
+	agentAvailability    map[string]api.TenantAgentAvailabilitySnapshot
+	skillManifests       []api.SkillManifest
+	modelSource          *api.ModelSourceView
+	roomMessages         map[string][]api.Message
+	roomBodies           roomBodySync
+	roomHasMore          map[string]bool
+	roomNextCursor       map[string]string
+	roomDrafts           map[string]string
+	roomDraftSeq         map[string]uint64
+	nextCancelAttemptSeq uint64
+	cancelAttemptSeq     map[string]uint64
+	nextRunMutationSeq   uint64
+	runMutationSeq       map[string]uint64
+	recentTerminalRuns   map[string]terminalRunWatermark
+	runPresEvents        map[string][]api.RuntimePresentationEvent
+	pendingDecisions     []PendingDecisionItem
+	workingRoomIDs       map[string]bool
+	hostProbes           map[string]HostProbeResult
+	companionHealth      *api.CompanionHealth
+	companionDevices     []api.CompanionDevice
+	edgeModel            *edgemodel.EdgeModel
+	pendingHandoffs      int
+	memHandoffs          []edgeHandoffJob
+	updaterMgr           *updater.Manager
+	pushMgr              *pushbridge.Manager
 
 	orgSyncDebounce      time.Duration
 	orgSyncGen           uint64
@@ -1299,6 +1304,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
+		VPNNoiseURLs:          profile.VPNNoiseURLs,
 		HostPublicKey:         profile.HostPublicKey,
 		PhonePrivateKey:       noisePriv,
 		PreferredRoute:        profile.EffectivePreferredRoute(),

@@ -4,7 +4,7 @@ import {
   useSuspenseInfiniteQuery,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
 import { loadAllManifestPages } from "../members/manifest-pages";
@@ -45,11 +45,34 @@ export function useRoomChatData() {
   const queryClient = useQueryClient();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const roomId = requireRoomRouteParam(params.roomId, "Room");
-  const [forwardMessage, setForwardMessage] = useState<TeamHubMessage | null>(
-    null,
+  const [scopedForwardMessage, setScopedForwardMessage] = useState<{
+    message: TeamHubMessage;
+    roomId: string;
+  } | null>(null);
+  const [scopedCreateIssueMessage, setScopedCreateIssueMessage] = useState<{
+    message: TeamHubMessage;
+    roomId: string;
+  } | null>(null);
+  const forwardMessage =
+    scopedForwardMessage?.roomId === roomId
+      ? scopedForwardMessage.message
+      : null;
+  const createIssueMessage =
+    scopedCreateIssueMessage?.roomId === roomId
+      ? scopedCreateIssueMessage.message
+      : null;
+  const setForwardMessage = useCallback(
+    (next: TeamHubMessage | null) => {
+      setScopedForwardMessage(next ? { message: next, roomId } : null);
+    },
+    [roomId],
   );
-  const [createIssueMessage, setCreateIssueMessage] =
-    useState<TeamHubMessage | null>(null);
+  const setCreateIssueMessage = useCallback(
+    (next: TeamHubMessage | null) => {
+      setScopedCreateIssueMessage(next ? { message: next, roomId } : null);
+    },
+    [roomId],
+  );
   const navigation = useRoomChatNavigation(client, tenantId, roomId);
   const {
     lastAppliedRoomSeq,

@@ -1,5 +1,12 @@
 import "@/app/room-chat-surface.css";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useLocation } from "react-router";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -118,9 +125,36 @@ export function RoomChatImpl() {
             (!message.card || isProfileSetupCard(message)),
         ))),
   );
-  const [canStart, setCanStart] = useState(false);
-  const [decisionDraftSelection, setDecisionDraftSelection] =
-    useState<DecisionDraftSelection | null>(null);
+  const [scopedCanStart, setScopedCanStart] = useState<{
+    roomId: string;
+    value: boolean;
+  }>({ roomId, value: false });
+  const canStart =
+    scopedCanStart.roomId === roomId ? scopedCanStart.value : false;
+  const handleStarterAvailabilityChange = useCallback(
+    (next: boolean) => {
+      setScopedCanStart((current) =>
+        current.roomId === roomId && current.value === next
+          ? current
+          : { roomId, value: next },
+      );
+    },
+    [roomId],
+  );
+  const [scopedDecisionDraft, setScopedDecisionDraft] = useState<{
+    roomId: string;
+    selection: DecisionDraftSelection;
+  } | null>(null);
+  const decisionDraftSelection =
+    scopedDecisionDraft?.roomId === roomId
+      ? scopedDecisionDraft.selection
+      : null;
+  const handleDecisionDraftSelection = useCallback(
+    (selection: DecisionDraftSelection | null) => {
+      setScopedDecisionDraft(selection ? { roomId, selection } : null);
+    },
+    [roomId],
+  );
   const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -228,6 +262,7 @@ export function RoomChatImpl() {
             <Suspense fallback={null}>
               <MessageForwardDialog
                 client={client}
+                key={`${roomId}:${forwardMessage.id}`}
                 message={forwardMessage}
                 onClose={() => setForwardMessage(null)}
                 tenantId={tenantId}
@@ -245,6 +280,7 @@ export function RoomChatImpl() {
                   message: createIssueMessage.raw_message,
                   roomId: createIssueMessage.room_id,
                 })}
+                key={`${roomId}:${createIssueMessage.id}`}
                 onClose={() => setCreateIssueMessage(null)}
                 rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
                 tenantId={tenantId}
@@ -264,7 +300,7 @@ export function RoomChatImpl() {
             <Suspense fallback={null}>
               <LazyHelperMessageSelectionControl
                 enabled
-                onCreateDecisionDraft={setDecisionDraftSelection}
+                onCreateDecisionDraft={handleDecisionDraftSelection}
                 onSaveSelection={onSaveHelperSnippet}
                 roomId={roomId}
                 root={timeline.timelineElement}
@@ -275,7 +311,8 @@ export function RoomChatImpl() {
             <Suspense fallback={null}>
               <LazyDecisionDraftDialog
                 initialSelection={decisionDraftSelection}
-                onClose={() => setDecisionDraftSelection(null)}
+                key={roomId}
+                onClose={() => handleDecisionDraftSelection(null)}
                 tenantId={tenantId}
               />
             </Suspense>
@@ -283,7 +320,7 @@ export function RoomChatImpl() {
           <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
           <Suspense fallback={null}>
             <LazyRoomChatComposerSection
-              onStarterAvailabilityChange={setCanStart}
+              onStarterAvailabilityChange={handleStarterAvailabilityChange}
               actions={actions}
               data={data}
               state={state}

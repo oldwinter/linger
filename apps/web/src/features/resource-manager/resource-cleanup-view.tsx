@@ -69,11 +69,13 @@ export function ResourceCleanupView({
     (node) => !node.isOrphan && node.category === "parked_residents",
   );
 
+  const unloadableModelsCount = models.filter((item) => item.canUnload).length;
+
   const hasReclaimable =
     summary.reclaimableEstimateBytes > 0 ||
     summary.orphanCount > 0 ||
     summary.parkedResidentsCount > 0 ||
-    models.some((item) => item.canUnload);
+    unloadableModelsCount > 0;
 
   const ramPct = computeUsagePct(host.ramUsedBytes, host.ramTotalBytes);
   const swapPct = computeUsagePct(host.swapUsedBytes, host.swapTotalBytes);
@@ -299,11 +301,11 @@ export function ResourceCleanupView({
             <span>{t(m.cleanupModelsSection)}</span>
             <span className="tabular-nums opacity-75">({models.length})</span>
           </div>
-          {models.some((item) => item.canUnload) ? (
+          {models.length > 0 ? (
             <Button
               data-testid="cleanup-unload-models"
               data-voice-risk="never"
-              disabled={busyKey !== null}
+              disabled={busyKey !== null || unloadableModelsCount === 0}
               loading={busyKey === "unload_idle_models"}
               onClick={() =>
                 void onRunAction(
@@ -314,7 +316,7 @@ export function ResourceCleanupView({
               size="compact"
               tone="secondary"
             >
-              {t(m.expertUnloadAllModels)} ({models.length})
+              {t(m.expertUnloadAllModels)} ({unloadableModelsCount})
             </Button>
           ) : null}
         </div>

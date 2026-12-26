@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -37,7 +37,10 @@ import {
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router.messages";
+import {
+  privacyPausedBadgeStrings,
+  privacyRouterStrings as m,
+} from "./privacy-router.messages";
 import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 import {
   useComparePrivacyClassifiersMutation,
@@ -49,6 +52,12 @@ import {
   useUpdatePrivacyPolicyMutation,
 } from "./queries";
 import { SavingsCockpitCard } from "./savings-cockpit-card";
+
+const LazyRearviewLedgerCard = lazy(() =>
+  import("@/features/rearview-lingerx/rearview-card").then((module) => ({
+    default: module.RearviewLedgerCard,
+  })),
+);
 
 export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
@@ -370,11 +379,13 @@ export function PrivacyRouterPage({
                   ? t(m.shieldPendingCount, {
                       count: pendingDecisionCount,
                     })
-                  : totalMasked > 0
-                    ? t(m.shieldActiveCount, {
-                        count: totalMasked,
-                      })
-                    : t(m.shieldClean)}
+                  : policyMode === "off"
+                    ? t(privacyPausedBadgeStrings.shieldPaused)
+                    : totalMasked > 0
+                      ? t(m.shieldActiveCount, {
+                          count: totalMasked,
+                        })
+                      : t(m.shieldClean)}
               </span>
             </StatusPill>
           ) : null}
@@ -512,7 +523,10 @@ export function PrivacyRouterPage({
           </section>
 
           {enterpriseLock?.active ? (
-            <EnterprisePolicyLockCard lock={enterpriseLock} />
+            <EnterprisePolicyLockCard
+              key={`enterprise-lock:${tenantId}:${computerId ?? ""}`}
+              lock={enterpriseLock}
+            />
           ) : null}
 
           <PrivacyAirlockSettingsPanel
@@ -527,7 +541,7 @@ export function PrivacyRouterPage({
               updatePolicy.isPending ||
               Boolean(enterpriseLock?.privacyAirlockLocked)
             }
-            key={`airlock-panel:${computerId ?? ""}`}
+            key={`airlock-panel:${tenantId}:${computerId ?? ""}`}
             onLocalClassifierChange={handleLocalClassifierChange}
             onPolicyModeChange={handlePolicyModeChange}
             onPurgeSession={handlePurgeSession}
@@ -547,7 +561,7 @@ export function PrivacyRouterPage({
             }
             compareResult={compareClassifiers.data ?? null}
             isComparing={compareClassifiers.isPending}
-            key={`dry-run:${computerId ?? ""}`}
+            key={`dry-run:${tenantId}:${computerId ?? ""}`}
             onRunTest={handleRunDryRun}
             policy={overview.policy}
           />
@@ -555,6 +569,7 @@ export function PrivacyRouterPage({
           {teamHubRuntime && resolvedTenantId && computerId ? (
             <AutoreviewConsoleSection
               computerId={computerId}
+              key={`autoreview:${resolvedTenantId}:${computerId}`}
               tenantId={resolvedTenantId}
             />
           ) : null}
@@ -573,6 +588,7 @@ export function PrivacyRouterPage({
             ) : null}
             <SavingsCockpitCard
               isUpdatingReferenceModel={setReferenceModel.isPending}
+              key={`savings:${tenantId}:${computerId ?? ""}`}
               onSelectReferenceModel={handleSelectReferenceModel}
               pricingModels={pricingModels}
               snapshot={overview.savings}
@@ -581,7 +597,14 @@ export function PrivacyRouterPage({
         </div>
       )}
 
-      <LocalCredentialVaultSection highlight={highlightVault} />
+      <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
+        <LazyRearviewLedgerCard tenantId={resolvedTenantId} />
+      </Suspense>
+
+      <LocalCredentialVaultSection
+        highlight={highlightVault}
+        key={`vault:${tenantId}`}
+      />
     </div>
   );
 }

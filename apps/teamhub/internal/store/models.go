@@ -1172,6 +1172,8 @@ type DocumentVersion struct {
 	SourceInvocationID    pgtype.Text        `json:"source_invocation_id"`
 	ExporterSchemaVersion pgtype.Int4        `json:"exporter_schema_version"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	ImageWidth            pgtype.Int4        `json:"image_width"`
+	ImageHeight           pgtype.Int4        `json:"image_height"`
 }
 
 type DocumentWikiPage struct {
@@ -1609,6 +1611,13 @@ type ExternalMailImportDocument struct {
 	Ordinal      int32  `json:"ordinal"`
 	Document     []byte `json:"document"`
 	ConnectionID string `json:"connection_id"`
+}
+
+type GalleryHiddenItem struct {
+	AccountID         string             `json:"account_id"`
+	TenantID          string             `json:"tenant_id"`
+	DocumentVersionID string             `json:"document_version_id"`
+	HiddenAt          pgtype.Timestamptz `json:"hidden_at"`
 }
 
 type GmailCanvasDraft struct {
@@ -2347,6 +2356,8 @@ type Message struct {
 	ExternalTrigger         bool               `json:"external_trigger"`
 	ExternalNonOwner        bool               `json:"external_non_owner"`
 	MentionEveryone         bool               `json:"mention_everyone"`
+	RuntimeDirectives       []byte             `json:"runtime_directives"`
+	CancelGoal              bool               `json:"cancel_goal"`
 }
 
 type MessageCard struct {

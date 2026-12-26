@@ -1,6 +1,7 @@
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import type { TeamHubTenantUsageDailyBucket } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
@@ -114,9 +115,21 @@ export function DailyTokenBarChart({
   const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : count <= 35 ? 5 : 14;
   const minEndGap =
     labelStep === 1 ? 1 : Math.max(2, Math.ceil(labelStep * 0.6));
-  const hoveredBucket =
+  const safeActiveIndex =
     activeIndex !== null && activeIndex >= 0 && activeIndex < safeBuckets.length
-      ? safeBuckets[activeIndex]
+      ? activeIndex
+      : null;
+  const hoveredBucket =
+    safeActiveIndex !== null ? (safeBuckets[safeActiveIndex] ?? null) : null;
+  const crosshairX =
+    safeActiveIndex !== null
+      ? Math.min(
+          CHART_WIDTH - PAD_RIGHT,
+          Math.max(
+            PAD_LEFT,
+            PAD_LEFT + safeActiveIndex * slotWidth + slotWidth / 2,
+          ),
+        )
       : null;
   const effectiveRovingIndex =
     safeBuckets.length > 0
@@ -132,6 +145,7 @@ export function DailyTokenBarChart({
   }
 
   function handleBarKeyDown(event: KeyboardEvent<SVGGElement>, index: number) {
+    if (!canHandleRovingKey(event.nativeEvent)) return;
     if (safeBuckets.length === 0) return;
     if (event.key === "ArrowRight") {
       event.preventDefault();
@@ -154,36 +168,40 @@ export function DailyTokenBarChart({
       data-bucket-count={safeBuckets.length}
       data-testid="daily-token-chart"
     >
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-muted-foreground">
-          {seriesMeta.map((series) => (
-            <span className="inline-flex items-center gap-1.5" key={series.id}>
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 rounded-[2px]"
-                style={{ backgroundColor: series.color }}
-              />
-              <span>{series.label}</span>
-            </span>
-          ))}
-          {hasFailures ? (
+      <div className="mb-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-muted-foreground">
+        {seriesMeta.map((series) => (
+          <span className="inline-flex items-center gap-1.5" key={series.id}>
             <span
-              className="inline-flex items-center gap-1.5"
-              data-testid="daily-token-chart-failure-legend"
-            >
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 rounded-full"
-                style={{ backgroundColor: "var(--telemetry-bad)" }}
-              />
-              <span>{t(m.seriesHasFailures)}</span>
-            </span>
-          ) : null}
-        </div>
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-[2px]"
+              style={{ backgroundColor: series.color }}
+            />
+            <span>{series.label}</span>
+          </span>
+        ))}
+        {hasFailures ? (
+          <span
+            className="inline-flex items-center gap-1.5"
+            data-testid="daily-token-chart-failure-legend"
+          >
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full"
+              style={{ backgroundColor: "var(--telemetry-bad)" }}
+            />
+            <span>{t(m.seriesHasFailures)}</span>
+          </span>
+        ) : null}
+      </div>
 
+      {/* Fixed-height readout slot prevents vertical CLS layout shift on hover/focus. */}
+      <div
+        className="mb-1.5 flex h-7 items-center justify-end overflow-x-auto"
+        data-testid="daily-token-chart-tooltip-slot"
+      >
         {hoveredBucket ? (
           <div
-            className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md border border-border bg-muted/60 px-2 py-0.5 text-[11px] text-foreground tabular-nums"
+            className="inline-flex h-6 shrink-0 items-center gap-x-2.5 whitespace-nowrap rounded-md border border-border bg-muted/60 px-2 text-[11px] text-foreground tabular-nums"
             data-testid="daily-token-chart-tooltip"
           >
             <span className="font-mono text-[10.5px] text-muted-foreground">
@@ -251,14 +269,15 @@ export function DailyTokenBarChart({
             );
           })}
 
-          {/* Crosshair guide for hovered / focused day */}
-          {activeIndex !== null ? (
+          {/* Crosshair guide for hovered / focused day, clamped to plot bounds */}
+          {crosshairX !== null ? (
             <line
+              data-testid="daily-token-chart-crosshair"
               stroke="hsl(var(--town-border-hover))"
               strokeDasharray="2 2"
               strokeWidth={1}
-              x1={PAD_LEFT + activeIndex * slotWidth + slotWidth / 2}
-              x2={PAD_LEFT + activeIndex * slotWidth + slotWidth / 2}
+              x1={crosshairX}
+              x2={crosshairX}
               y1={PAD_TOP}
               y2={PAD_TOP + INNER_HEIGHT}
             />

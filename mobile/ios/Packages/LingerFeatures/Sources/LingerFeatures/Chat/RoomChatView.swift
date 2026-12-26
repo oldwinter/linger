@@ -267,7 +267,29 @@ public struct RoomChatView: View {
                     },
                     onStopGenerating: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
-                        Task { await store.stopGenerating(roomId: roomId, workspace: currentWorkspace) }
+                        let capturedRunId = store.activeStopTargetRun(forRoomId: roomId)?.runId
+                        let capturedEpoch = store.runStopVisitEpoch
+                        Task {
+                            await store.stopGenerating(
+                                roomId: roomId,
+                                targetRunId: capturedRunId,
+                                expectedRequestId: nil,
+                                visitEpoch: capturedEpoch,
+                                workspace: currentWorkspace
+                            )
+                        }
+                    },
+                    onStopTarget: { targetRunId, expectedRequestId, visitEpoch in
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task {
+                            await store.stopGenerating(
+                                roomId: roomId,
+                                targetRunId: targetRunId,
+                                expectedRequestId: expectedRequestId,
+                                visitEpoch: visitEpoch,
+                                workspace: currentWorkspace
+                            )
+                        }
                     },
                     onStartVoice: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
@@ -295,6 +317,13 @@ public struct RoomChatView: View {
         .onAppear {
             replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
+            store.reconcileRunStopRetryState(forRoomId: roomId)
+        }
+        .onDisappear {
+            store.leaveRunStopSurface(roomId: roomId)
+        }
+        .onChange(of: store.activeStopTargetRun(forRoomId: roomId)?.runId) { _, _ in
+            store.reconcileRunStopRetryState(forRoomId: roomId)
         }
         .onChange(of: store.draftRevision) { _, _ in
             let latest = store.draftText(for: roomId)
@@ -709,10 +738,24 @@ public struct RoomChatView: View {
                 }
 
                 Button {
-                    guard let workspace, workspace === store.currentWorkspace else { return }
-                    contextTelemetryWorkspace = workspace
+                    store.toggleInterfaceMode()
                 } label: {
-                    Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
+                    Label(
+                        TownL10n.string(
+                            store.layoutPolicy.isEveryday ? "mode_switch_to_engineering" : "mode_switch_to_everyday",
+                            language: language
+                        ),
+                        systemImage: store.layoutPolicy.isEveryday ? "wrench.and.screwdriver" : "sparkles"
+                    )
+                }
+
+                if store.layoutPolicy.showContextTelemetryMenu {
+                    Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        contextTelemetryWorkspace = workspace
+                    } label: {
+                        Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
+                    }
                 }
 
                 if store.experimentalFeaturesSession.isEffectiveEnabled(.localJury, simpleMode: store.isSimpleMode) || store.core.demoMode {
@@ -830,14 +873,32 @@ public struct RoomChatView: View {
 
     private func activeRunProgressBanner(workspace: WorkspaceLease?) -> some View {
         let hub = store.hub
+        let activeRun = store.activeStopTargetRun(forRoomId: roomId)
         let activeName: String
         if let author = store.streamingMessageByRoom[roomId]?.author {
             activeName = hub.bot(for: author, in: roomId)?.name ?? author.displayName
-        } else if let run = detail.runStatuses.first(where: \.isActive) {
+        } else if let run = activeRun {
             activeName = hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
         } else {
             activeName = TownL10n.string("common_default_agent", language: language)
         }
+        let matchedStop = activeRun.flatMap { run in
+            store.runStopRetryState.matchesRun(roomId: roomId, runId: run.runId) ? store.runStopRetryState : nil
+        }
+        let stopPhase = matchedStop?.phase ?? .idle
+        let stopLabel: String = {
+            switch stopPhase {
+            case .stopping:
+                return TownL10n.string("run_stop_stopping", table: "StopRetry", language: language)
+            case .retryRequired:
+                return TownL10n.string("run_stop_retry_action", table: "StopRetry", language: language)
+            case .idle, .stopped:
+                return TownL10n.string("ios_chat_stop_label", language: language)
+            }
+        }()
+        let capturedRunId = activeRun?.runId
+        let capturedRequestId = stopPhase == .retryRequired ? matchedStop?.requestId : nil
+        let capturedVisitEpoch = store.runStopVisitEpoch
         return HStack(spacing: 8) {
             ProgressView()
                 .scaleEffect(0.75)
@@ -848,17 +909,26 @@ public struct RoomChatView: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button {
-                guard let workspace, workspace === store.currentWorkspace else { return }
-                Task { await store.stopGenerating(roomId: roomId, workspace: workspace) }
+                guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
+                Task {
+                    await store.stopGenerating(
+                        roomId: roomId,
+                        targetRunId: capturedRunId,
+                        expectedRequestId: capturedRequestId,
+                        visitEpoch: capturedVisitEpoch,
+                        workspace: workspace
+                    )
+                }
             } label: {
-                Text(TownL10n.string("ios_chat_stop_label", language: language))
+                Text(stopLabel)
                     .font(TownTypography.badge.weight(.semibold))
-                    .foregroundStyle(colors.danger)
+                    .foregroundStyle(stopPhase == .retryRequired ? colors.onPrimary : colors.danger)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(colors.dangerSoft))
+                    .background(Capsule().fill(stopPhase == .retryRequired ? colors.danger : colors.dangerSoft))
             }
             .buttonStyle(.plain)
+            .disabled(stopPhase == .stopping)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 7)

@@ -809,9 +809,15 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
 
     func testRunWatchStopConfirmationCapturesImmutableLeaseAcrossSwitch() async throws {
         let store = makeStore()
+        defer { store.clearRunStopRetryState() }
         await activate(snapshot("one", generation: 1, account: "a"), in: store)
         let first = try XCTUnwrap(store.currentWorkspace)
-        let confirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: first)
+        let confirm = RunWatchStopConfirmation(
+            roomId: "r",
+            runId: "same",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: first
+        )
         XCTAssertTrue(confirm.isCurrent(in: store))
 
         // Switch workspaces while the animated confirmation sheet is open or in the same turn.
@@ -825,7 +831,12 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
 
         // Retiring the workspace also invalidates a newly captured confirmation lease.
         let second = try XCTUnwrap(store.currentWorkspace)
-        let retiredConfirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: second)
+        let retiredConfirm = RunWatchStopConfirmation(
+            roomId: "r",
+            runId: "same",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: second
+        )
         XCTAssertTrue(retiredConfirm.isCurrent(in: store))
         store.retireWorkspaceContent()
         XCTAssertFalse(retiredConfirm.isCurrent(in: store))
@@ -833,10 +844,31 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         let requestsAfterRetirement = await bridge.requests.count
         XCTAssertEqual(requestsBefore, requestsAfterRetirement)
 
-        // Confirming while still on the captured lease cancels only that workspace's run.
+        // Leaving and re-entering the same workspace surface advances runStopVisitEpoch,
+        // invalidating a previously captured confirmation on the identical workspace lease.
         await activate(snapshot("three", generation: 3, account: "c"), in: store)
         let third = try XCTUnwrap(store.currentWorkspace)
-        let validConfirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: third)
+        let staleVisitConfirm = RunWatchStopConfirmation(
+            roomId: "r",
+            runId: "same",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: third
+        )
+        XCTAssertTrue(staleVisitConfirm.isCurrent(in: store))
+        store.leaveRunStopSurface(roomId: "r", runId: "same")
+        XCTAssertTrue(store.currentWorkspace === third)
+        XCTAssertFalse(staleVisitConfirm.isCurrent(in: store))
+        await staleVisitConfirm.confirm(in: store)
+        let requestsAfterSameWorkspaceLeave = await bridge.requests.count
+        XCTAssertEqual(requestsBefore, requestsAfterSameWorkspaceLeave)
+
+        // Confirming while still on the captured lease and visitEpoch cancels only that workspace's run.
+        let validConfirm = RunWatchStopConfirmation(
+            roomId: "r",
+            runId: "same",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: third
+        )
         XCTAssertTrue(validConfirm.isCurrent(in: store))
         await validConfirm.confirm(in: store)
         let cancelRequests = await bridge.requests.filter { $0.type == "runs.cancel" }

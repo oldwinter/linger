@@ -48,11 +48,16 @@ type Dependencies struct {
 	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
+	// History reclaim optional ViewStore hooks (Tier 2 safe reclaim).
+	ActiveContextKeys      func() []string
+	SharedTaskBoundTargets func(context.Context) (map[string]int, error)
+	UnlinkSharedTaskTarget func(ctx context.Context, removedTargetPath string) (UnlinkedSharedTaskLinksResult, error)
 }
 
 type inFlightScan struct {
 	done       chan struct{}
 	summary    StorageSummary
+	cacheable  bool
 	err        error
 	generation uint64
 }
@@ -70,8 +75,9 @@ type Service struct {
 
 	cleanupMu sync.Mutex
 
-	awMu      sync.Mutex
-	migrateMu sync.Mutex
+	awMu            sync.Mutex
+	migrateMu       sync.Mutex
+	historyPolicyMu sync.Mutex
 
 	// Unexported test hooks for deterministic fault/race injection.
 	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
@@ -115,8 +121,8 @@ func NewService(deps Dependencies) *Service {
 }
 
 // Summary returns a cached (30s TTL) or freshly scanned storage summary for
-// StateDirectory, coalescing concurrent scans via singleflight. Truncated
-// partial scans are never cached as complete summaries.
+// StateDirectory, coalescing concurrent scans via singleflight. Summaries with
+// read errors or truncated fast/reclaimable categories are never cached.
 func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummary, error) {
 	stateDir := strings.TrimSpace(s.deps.StateDirectory)
 	if stateDir == "" {
@@ -125,7 +131,7 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 
 	s.mu.Lock()
 	now := s.deps.Now()
-	if !forceRefresh && s.cached != nil && !s.cached.Truncated && !s.cached.Incomplete && now.Sub(s.cachedAt) < s.deps.CacheTTL {
+	if !forceRefresh && s.cached != nil && now.Sub(s.cachedAt) < s.deps.CacheTTL {
 		out := cloneSummary(*s.cached)
 		out.Cached = true
 		s.mu.Unlock()
@@ -137,7 +143,7 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 		select {
 		case <-flight.done:
 			out := cloneSummary(flight.summary)
-			out.Cached = !out.Truncated && !out.Incomplete
+			out.Cached = flight.cacheable
 			return out, flight.err
 		case <-ctx.Done():
 			return StorageSummary{}, ctx.Err()
@@ -153,17 +159,18 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 	}
 	s.mu.Unlock()
 
-	summary, err := s.scanFresh(ctx, filepath.Clean(stateDir))
+	summary, cacheable, err := s.scanFresh(ctx, filepath.Clean(stateDir))
 
 	s.mu.Lock()
 	flight.summary = summary
+	flight.cacheable = cacheable
 	flight.err = err
-	if err == nil && !summary.Truncated && !summary.Incomplete && s.generation == flight.generation {
+	if err == nil && cacheable && s.generation == flight.generation {
 		copied := cloneSummary(summary)
 		copied.Cached = false
 		s.cached = &copied
 		s.cachedAt = s.deps.Now()
-	} else if err == nil && (summary.Truncated || summary.Incomplete) && s.generation == flight.generation {
+	} else if err == nil && !cacheable && s.generation == flight.generation {
 		s.cached = nil
 	}
 	if s.inFlight == flight {
@@ -200,7 +207,7 @@ func (s *Service) Cleanup(ctx context.Context, req CleanupRequest) (CleanupResul
 	defer s.cleanupMu.Unlock()
 
 	cleanRoot := filepath.Clean(stateDir)
-	beforeSummary, err := s.scanFresh(ctx, cleanRoot)
+	beforeSummary, _, err := s.scanFresh(ctx, cleanRoot)
 	if err != nil {
 		return CleanupResult{}, err
 	}
@@ -238,12 +245,12 @@ func (s *Service) Cleanup(ctx context.Context, req CleanupRequest) (CleanupResul
 	s.inFlight = nil
 	s.mu.Unlock()
 
-	afterSummary, err := s.scanFresh(ctx, cleanRoot)
+	afterSummary, afterCacheable, err := s.scanFresh(ctx, cleanRoot)
 	if err != nil {
 		return CleanupResult{}, err
 	}
 
-	if !afterSummary.Truncated && !afterSummary.Incomplete {
+	if afterCacheable {
 		s.mu.Lock()
 		copied := cloneSummary(afterSummary)
 		copied.Cached = false
@@ -305,13 +312,13 @@ func (s *Service) claimToolDirForCleanup(dir string) (func(), bool) {
 	return s.deps.ClaimToolDirForCleanup(dir)
 }
 
-func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummary, error) {
+func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummary, bool, error) {
 	if s.deps.OnScanExecuted != nil {
 		s.deps.OnScanExecuted()
 	}
 	stateRoot, err := openStateRoot(stateDir)
 	if err != nil {
-		return StorageSummary{}, err
+		return StorageSummary{}, false, err
 	}
 	defer func() { _ = stateRoot.Close() }()
 
@@ -319,55 +326,37 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 	defer cancel()
 
 	now := s.deps.Now()
-	budget := newScanBudget(s.deps.MaxScanEntries)
+	globalBudget := newScanBudget(s.deps.MaxScanEntries)
 	topK := newContextTopK(maxContextItems)
 
 	ops, _, active := s.activeSnapshot()
 	categories := make([]StorageDirectoryStat, 0, 10)
+	fastTruncated := false
+	hasReadError := false
 
-	// 1. context-views
-	cvStat := scanNamedContextsRoot(scanCtx, stateRoot, "context_views", "context-views", filepath.Join(stateDir, "context-views"), active, budget, topK)
-	categories = append(categories, cvStat)
-
-	// 2. task-workspaces
-	twStat := scanNamedContextsRoot(scanCtx, stateRoot, "task_workspaces", "task-workspaces", filepath.Join(stateDir, "task-workspaces"), active, budget, topK)
-	categories = append(categories, twStat)
-
-	// 3. runtime-homes
-	rhStat := scanRuntimeHomesRoot(scanCtx, stateRoot, "runtime-homes", filepath.Join(stateDir, "runtime-homes"), active, budget, topK)
-	categories = append(categories, rhStat)
-
-	// 4. worktrees (read-only accounting; never cleaned by Storage Manager)
-	wtStat := scanNamedContextsRoot(scanCtx, stateRoot, "worktrees", "worktrees", filepath.Join(stateDir, "worktrees"), active, budget, topK)
-	categories = append(categories, wtStat)
-
-	// 5. operation-tmp
-	opTmpStat := scanOperationTmpRoot(scanCtx, stateRoot, "operation-tmp", filepath.Join(stateDir, "operation-tmp"), active, budget)
-	categories = append(categories, opTmpStat)
-
-	// 6. local-models, local-speech, local-tts (read-only accounting; never cleaned here)
-	for _, spec := range []struct {
-		key string
-		dir string
-	}{
-		{key: "local_models", dir: "local-models"},
-		{key: "local_speech", dir: "local-speech"},
-		{key: "local_tts", dir: "local-tts"},
-	} {
-		res := scanChildTreeSafe(scanCtx, stateRoot, spec.dir, treeScanOptions{Budget: budget})
-		categories = append(categories, StorageDirectoryStat{
-			Key:        spec.key,
-			Bytes:      res.Bytes,
-			EntryCount: res.EntryCount,
-			Exists:     res.Exists,
-			Truncated:  res.Truncated || res.Incomplete,
-			Path:       filepath.Join(stateDir, spec.dir),
-		})
+	// Scan fast and reclaimable roots FIRST so large historical context-views
+	// or task-workspaces trees can never starve reclaimable accounting.
+	fastBudget := func() *scanBudget {
+		return newChildScanBudget(globalBudget, s.deps.MaxScanEntries)
 	}
 
-	// 7. computer-tools (confined through verified real *os.Root so a symlinked
-	// or junctioned computer-tools directory can never escape StateDirectory;
-	// excludes browser-profiles subdir to avoid double counting).
+	// 1. operation-tmp (reclaimable)
+	opTmpStat := scanOperationTmpRoot(scanCtx, stateRoot, "operation-tmp", filepath.Join(stateDir, "operation-tmp"), active, fastBudget())
+	if opTmpStat.Truncated {
+		fastTruncated = true
+	}
+	categories = append(categories, opTmpStat)
+
+	// 2. runtime-homes (reclaimable)
+	rhStat := scanRuntimeHomesRoot(scanCtx, stateRoot, "runtime-homes", filepath.Join(stateDir, "runtime-homes"), active, fastBudget(), topK)
+	if rhStat.Truncated {
+		fastTruncated = true
+	}
+	categories = append(categories, rhStat)
+
+	// 3. computer-tools (reclaimable; confined through verified real *os.Root so
+	// a symlinked or junctioned computer-tools directory can never escape
+	// StateDirectory; excludes browser-profiles subdir to avoid double counting).
 	toolsPath := filepath.Join(stateDir, "computer-tools")
 	toolsSubRoot, toolsExists, toolsUnsafe, toolsErr := openRealSubroot(stateRoot, "computer-tools")
 	var toolsStat StorageDirectoryStat
@@ -377,7 +366,8 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 
 	var bpNestedRes treeScanResult
 	if toolsErr == nil && !toolsUnsafe && toolsSubRoot != nil {
-		toolsRes := scanRootTreeSafe(scanCtx, toolsSubRoot, treeScanOptions{Budget: budget, SkipDirectSubdir: "browser-profiles"})
+		toolsBudget := fastBudget()
+		toolsRes := scanRootTreeSafe(scanCtx, toolsSubRoot, treeScanOptions{Budget: toolsBudget, SkipDirectSubdir: "browser-profiles"})
 		toolsReclaimable, toolsActiveCount, toolsCacheTruncated := scanComputerToolsCachesReclaimableRoot(
 			scanCtx,
 			toolsSubRoot,
@@ -385,42 +375,142 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 			active,
 			now,
 			s.deps.TransientGraceWindow,
-			budget,
+			toolsBudget,
 		)
 		toolsStat.Bytes = toolsRes.Bytes
 		toolsStat.ReclaimableBytes = toolsReclaimable
 		toolsStat.EntryCount = toolsRes.EntryCount
 		toolsStat.ActiveCount = toolsActiveCount
 		toolsStat.Truncated = toolsRes.Truncated || toolsRes.Incomplete || toolsCacheTruncated
+		if toolsRes.Incomplete {
+			hasReadError = true
+		}
 
-		// Descend into computer-tools/browser-profiles ONLY through the verified toolsSubRoot!
-		bpNestedRes = scanChildTreeSafe(scanCtx, toolsSubRoot, "browser-profiles", treeScanOptions{Budget: budget})
+		// Descend into computer-tools/browser-profiles ONLY through the verified toolsSubRoot.
+		bpNestedRes = scanChildTreeSafe(scanCtx, toolsSubRoot, "browser-profiles", treeScanOptions{Budget: fastBudget()})
 		_ = toolsSubRoot.Close()
 	} else if toolsErr != nil && !toolsUnsafe && !errors.Is(toolsErr, os.ErrNotExist) {
 		toolsStat.Truncated = true
+		hasReadError = true
+	}
+	if toolsStat.Truncated {
+		fastTruncated = true
 	}
 	categories = append(categories, toolsStat)
 
-	// 8. browser-profiles (prefer <state>/computer-tools/browser-profiles, also account <state>/browser-profiles)
+	// 4. browser-profiles (prefer <state>/computer-tools/browser-profiles, also account <state>/browser-profiles)
 	bpNested := filepath.Join(toolsPath, "browser-profiles")
 	bpTop := filepath.Join(stateDir, "browser-profiles")
-	bpTopRes := scanChildTreeSafe(scanCtx, stateRoot, "browser-profiles", treeScanOptions{Budget: budget})
+	bpTopRes := scanChildTreeSafe(scanCtx, stateRoot, "browser-profiles", treeScanOptions{Budget: fastBudget()})
 	bpPath := bpNested
 	if !bpNestedRes.Exists && bpTopRes.Exists {
 		bpPath = bpTop
 	}
-	categories = append(categories, StorageDirectoryStat{
+	bpStat := StorageDirectoryStat{
 		Key:        "browser_profiles",
 		Bytes:      bpNestedRes.Bytes + bpTopRes.Bytes,
 		EntryCount: bpNestedRes.EntryCount + bpTopRes.EntryCount,
 		Exists:     bpNestedRes.Exists || bpTopRes.Exists,
 		Truncated:  bpNestedRes.Truncated || bpNestedRes.Incomplete || bpTopRes.Truncated || bpTopRes.Incomplete,
 		Path:       bpPath,
-	})
+	}
+	if bpNestedRes.Incomplete || bpTopRes.Incomplete {
+		hasReadError = true
+	}
+	if bpStat.Truncated {
+		fastTruncated = true
+	}
+	categories = append(categories, bpStat)
+
+	// 5. local-models, local-speech, local-tts (read-only accounting; never cleaned here)
+	for _, spec := range []struct {
+		key string
+		dir string
+	}{
+		{key: "local_models", dir: "local-models"},
+		{key: "local_speech", dir: "local-speech"},
+		{key: "local_tts", dir: "local-tts"},
+	} {
+		res := scanChildTreeSafe(scanCtx, stateRoot, spec.dir, treeScanOptions{Budget: fastBudget()})
+		if res.Incomplete {
+			hasReadError = true
+		}
+		stat := StorageDirectoryStat{
+			Key:        spec.key,
+			Bytes:      res.Bytes,
+			EntryCount: res.EntryCount,
+			Exists:     res.Exists,
+			Truncated:  res.Truncated || res.Incomplete,
+			Path:       filepath.Join(stateDir, spec.dir),
+		}
+		if stat.Truncated {
+			fastTruncated = true
+		}
+		categories = append(categories, stat)
+	}
+
+	// 6. worktrees (read-only accounting; never cleaned by Storage Manager)
+	wtCap := s.deps.MaxScanEntries
+	if rem := globalBudget.remaining(); s.deps.MaxScanEntries >= 64 && rem > 0 {
+		wtCap = max(1, rem/3)
+	}
+	wtStat, wtIncomplete := scanNamedContextsRoot(scanCtx, stateRoot, "worktrees", "worktrees", filepath.Join(stateDir, "worktrees"), active, newChildScanBudget(globalBudget, wtCap), topK)
+	if wtIncomplete {
+		hasReadError = true
+	}
+	if wtStat.Truncated {
+		fastTruncated = true
+	}
+	categories = append(categories, wtStat)
+
+	if globalBudget.truncated || scanCtx.Err() != nil {
+		fastTruncated = true
+	}
+
+	// Helper for splitting remaining time cleanly between heavy roots so one
+	// heavy root cannot starve the next or trip the outer scan deadline.
+	childTimeSlice := func(fraction float64) (context.Context, context.CancelFunc) {
+		deadline, ok := scanCtx.Deadline()
+		if !ok {
+			return scanCtx, func() {}
+		}
+		rem := time.Until(deadline)
+		if rem <= 20*time.Millisecond {
+			return scanCtx, func() {}
+		}
+		slice := time.Duration(float64(rem) * fraction)
+		if slice < 10*time.Millisecond {
+			slice = 10 * time.Millisecond
+		}
+		return context.WithTimeout(scanCtx, slice)
+	}
+
+	// 7. context-views (heavy; isolated entry/time budget + SQLite footprint)
+	cvCap := max(1, globalBudget.remaining()/2)
+	cvCtx, cvCancel := childTimeSlice(0.5)
+	cvStat, cvIncomplete := scanNamedContextsRoot(cvCtx, stateRoot, "context_views", "context-views", filepath.Join(stateDir, "context-views"), active, newChildScanBudget(globalBudget, cvCap), topK)
+	cvCancel()
+	if addContextViewsSQLiteUsage(stateRoot, &cvStat, topK) {
+		cvIncomplete = true
+	}
+	if cvIncomplete {
+		hasReadError = true
+	}
+	categories = append(categories, cvStat)
+
+	// 8. task-workspaces (heavy; isolated entry/time budget + per-task drill-down)
+	twCap := max(1, globalBudget.remaining())
+	twCtx, twCancel := childTimeSlice(0.9)
+	twStat, twIncomplete := scanTaskWorkspacesRoot(twCtx, stateRoot, "task-workspaces", filepath.Join(stateDir, "task-workspaces"), active, newChildScanBudget(globalBudget, twCap), topK)
+	twCancel()
+	if twIncomplete {
+		hasReadError = true
+	}
+	categories = append(categories, twStat)
 
 	var totalBytes int64
 	var reclaimableBytes int64
-	truncated := budget.truncated || scanCtx.Err() != nil
+	truncated := globalBudget.truncated || scanCtx.Err() != nil
 	for _, cat := range categories {
 		totalBytes += cat.Bytes
 		reclaimableBytes += cat.ReclaimableBytes
@@ -429,18 +519,21 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 		}
 	}
 
+	heavyBudgetOnly := truncated && !fastTruncated && !hasReadError && scanCtx.Err() == nil && (cvStat.Truncated || twStat.Truncated)
+	cacheable := (!truncated && !hasReadError) || heavyBudgetOnly
+
 	return StorageSummary{
 		ScannedAtMs:           now.UnixMilli(),
 		Cached:                false,
 		Truncated:             truncated,
-		Incomplete:            truncated,
+		Incomplete:            truncated || hasReadError,
 		StateDirectory:        stateDir,
 		TotalBytes:            totalBytes,
 		ReclaimableBytes:      reclaimableBytes,
 		ActiveOperationsCount: len(ops),
 		Categories:            categories,
 		Contexts:              topK.finalize(),
-	}, nil
+	}, cacheable, nil
 }
 
 func (s *Service) cleanupRuntimeHomesIdle(ctx context.Context, stateDir string) CleanupCategoryResult {

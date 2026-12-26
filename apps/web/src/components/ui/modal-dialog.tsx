@@ -60,18 +60,22 @@ function isFocusableTarget(
   );
 }
 
-function firstFocusable(root: Element | null): HTMLElement | null {
+function focusableElements(root: Element | null): HTMLElement[] {
   if (!root) {
-    return null;
+    return [];
   }
 
+  const elements: HTMLElement[] = [];
   for (const element of root.querySelectorAll<HTMLElement>(focusableSelector)) {
     if (!element.closest("[inert]")) {
-      return element;
+      elements.push(element);
     }
   }
+  return elements;
+}
 
-  return null;
+function firstFocusable(root: Element | null): HTMLElement | null {
+  return focusableElements(root)[0] ?? null;
 }
 
 function captureActiveOpener(): HTMLElement | null {
@@ -100,6 +104,7 @@ export function ModalDialog({
   returnFocusTo,
   size,
   title,
+  trapFocus = false,
 }: {
   /** Used when no `title` names the dialog; a titled dialog labels itself. */
   ariaLabel?: string;
@@ -123,6 +128,8 @@ export function ModalDialog({
   size?: DialogSize;
   /** Rendering a title opts the dialog into the shared header/body/footer chrome. */
   title?: ReactNode;
+  /** Opt-in explicit JS Tab/Shift+Tab focus trap and fallback Escape handling. */
+  trapFocus?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeFromBackdrop = useEffectEvent(() => onClose());
@@ -209,6 +216,15 @@ export function ModalDialog({
       }
     } else {
       dialog.setAttribute("open", "");
+      if (trapFocus) {
+        const target =
+          dialog.querySelector<HTMLElement>("[data-autofocus]") ??
+          firstFocusable(dialog.querySelector(".app-dialog-body")) ??
+          firstFocusable(dialog.querySelector(".app-dialog-footer")) ??
+          closeButtonRef.current ??
+          firstFocusable(dialog);
+        target?.focus();
+      }
     }
 
     return () => {
@@ -252,7 +268,7 @@ export function ModalDialog({
         });
       }
     };
-  }, [activeOpener, open]);
+  }, [activeOpener, open, trapFocus]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -277,10 +293,66 @@ export function ModalDialog({
       data-size={size}
       hidden={!open}
       onCancel={(event) => {
-        if (event.target !== event.currentTarget) return;
+        if (event.target !== event.currentTarget || event.defaultPrevented) {
+          return;
+        }
         event.preventDefault();
         (onCancel ?? onClose)();
       }}
+      onKeyDown={
+        trapFocus
+          ? (event) => {
+              if (
+                event.nativeEvent.isComposing ||
+                event.keyCode === 229 ||
+                event.defaultPrevented
+              ) {
+                return;
+              }
+              if (event.key === "Escape") {
+                const dialog = dialogRef.current;
+                if (dialog && typeof dialog.showModal !== "function") {
+                  event.preventDefault();
+                  (onCancel ?? onClose)();
+                }
+                return;
+              }
+              if (
+                event.key !== "Tab" ||
+                event.altKey ||
+                event.ctrlKey ||
+                event.metaKey
+              ) {
+                return;
+              }
+              const dialog = dialogRef.current;
+              if (!dialog) return;
+              const focusables = focusableElements(dialog);
+              if (focusables.length === 0) return;
+              const first = focusables[0]!;
+              const last = focusables[focusables.length - 1]!;
+              const active = document.activeElement;
+              if (event.shiftKey) {
+                if (
+                  active === first ||
+                  active === dialog ||
+                  !(active instanceof Node) ||
+                  !dialog.contains(active)
+                ) {
+                  event.preventDefault();
+                  last.focus();
+                }
+              } else if (
+                active === last ||
+                !(active instanceof Node) ||
+                !dialog.contains(active)
+              ) {
+                event.preventDefault();
+                first.focus();
+              }
+            }
+          : undefined
+      }
       ref={dialogRef}
     >
       {standard ? (

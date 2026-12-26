@@ -197,6 +197,9 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
+	// hosts the cross-platform throttled CUA Watch PiP feed.
+	cuaPip *cuaPipController
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
 	humanTakeover      *uiruntime.HumanTakeoverController
@@ -230,6 +233,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
+	m.cuaPip = newCuaPipController(m)
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
 	htMonitor := options.HumanTakeoverMonitor
@@ -263,6 +267,9 @@ func New(options Options) (*Manager, error) {
 		if m.openKitchen != nil {
 			m.openKitchen.Close()
 		}
+		if m.cuaPip != nil {
+			m.cuaPip.Close()
+		}
 	}()
 	if options.CredentialVault != nil {
 		options.CredentialVault.SetSecureFormFiller(m.ExecuteSecureFormFill)
@@ -283,6 +290,9 @@ func New(options Options) (*Manager, error) {
 		// record of that question is gone too.
 		if err := os.Remove(filepath.Join(options.StateDirectory, "computer-tools", "everyday-chrome-quit")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("agent_browser.retire_quit_record_failed", "error", err)
+		}
+		if runtime.GOOS == "darwin" && options.CuaPath != "" {
+			warmupMacCGQueryAsync()
 		}
 	}
 	bridge, err := startTakeover(options.TakeoverPath, options.TakeoverSecret)
@@ -881,6 +891,9 @@ func (m *Manager) TryClaimTransientDirForCleanup(dir string) (func(), bool) {
 // tools gets only that one background launch. Failures are dropped here and
 // left to the first Bind, which retries discovery as before.
 func (m *Manager) Prewarm(ctx context.Context) {
+	if runtime.GOOS == "darwin" && m.options.CuaPath != "" {
+		warmupMacCGQueryAsync()
+	}
 	if m.journal == nil {
 		return
 	}
@@ -1429,18 +1442,32 @@ func (op *operation) close() error {
 		op.cuaMu.Lock()
 		cua := op.cua
 		op.cuaMu.Unlock()
+		cuaDrained := false
 		if cua != nil {
 			if cuaErr := cua.closeAndPool(); cuaErr != nil {
 				op.closeErr = errors.Join(op.closeErr, cuaErr)
-			} else if cua.isPooled() {
-				op.cuaMu.Lock()
-				if op.cua == cua {
-					op.cua = nil
+			} else {
+				cuaDrained = true
+				if cua.isPooled() {
+					op.cuaMu.Lock()
+					if op.cua == cua {
+						op.cua = nil
+					}
+					op.cuaMu.Unlock()
 				}
-				op.cuaMu.Unlock()
 			}
 		}
-		op.closeErr = errors.Join(op.closeErr, op.closeLinux())
+		op.cuaMu.Lock()
+		hadLinux := op.linux != nil
+		op.cuaMu.Unlock()
+		if !hadLinux {
+			op.mu.Lock()
+			hadLinux = op.linuxUnknown != nil
+			op.mu.Unlock()
+		}
+		linuxErr := op.closeLinux()
+		op.closeErr = errors.Join(op.closeErr, linuxErr)
+		linuxDrained := hadLinux && linuxErr == nil
 		if op.closeErr == nil {
 			op.closeErr = op.settleBrowserUnknown()
 		} else if op.browserUnknown != nil {
@@ -1449,10 +1476,7 @@ func (op *operation) close() error {
 		op.mu.Lock()
 		unknown := op.unknown
 		op.mu.Unlock()
-		op.cuaMu.Lock()
-		cuaNil := op.cua == nil
-		op.cuaMu.Unlock()
-		if unknown && (cuaNil && op.linux == nil || op.closeErr != nil) {
+		if unknown && ((!cuaDrained && !linuxDrained) || op.closeErr != nil) {
 			op.closeErr = errors.Join(op.closeErr, mcpproxy.ErrCleanupUnconfirmed)
 		}
 		if op.closeErr == nil {
@@ -1543,6 +1567,9 @@ func (m *Manager) Close() error {
 	}
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
+	}
+	if m.cuaPip != nil {
+		m.cuaPip.Close()
 	}
 	m.closeSharedWindowShare()
 	closeMacQueryHelper()

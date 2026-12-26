@@ -368,6 +368,7 @@ describe("DiscordChannelCard on ChannelsSettingsPage", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect channel" }));
     await waitFor(() =>
       expect(api.DELETE).toHaveBeenCalledWith("/v0/channels/{provider}", {
         params: { path: { provider: "discord" } },

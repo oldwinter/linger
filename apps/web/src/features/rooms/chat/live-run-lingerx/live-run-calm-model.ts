@@ -28,6 +28,11 @@ export interface LiveRunCalmTelemetrySummary {
 
 const MAX_SCAN_CODE_UNITS = 4096;
 const DEFAULT_MAX_CODE_POINTS = 120;
+const MACHINE_RESPONSE_PHASE_TITLES: ReadonlySet<string> = new Set([
+  "awaiting_model",
+  "prefilling_context",
+  "responding",
+]);
 
 /**
  * Resolves Simple vs Expert display mode for the live run details panel.
@@ -199,10 +204,15 @@ export function deriveCalmRunProgress(
       ? Math.min(100, Math.max(0, Math.round((completed / total) * 100)))
       : 0;
 
+  const fallbackActiveTitle =
+    activeToolTitle &&
+    !MACHINE_RESPONSE_PHASE_TITLES.has(activeToolTitle.trim())
+      ? activeToolTitle
+      : undefined;
   const rawSummary =
     total > 0
       ? (inProgressContent ?? (allDone ? undefined : firstPendingContent))
-      : activeToolTitle;
+      : fallbackActiveTitle;
   const sanitized = sanitizeCalmRunText(rawSummary, DEFAULT_MAX_CODE_POINTS);
 
   return {

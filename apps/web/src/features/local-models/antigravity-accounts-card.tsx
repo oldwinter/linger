@@ -131,7 +131,7 @@ export function AntigravityAccountsCard({
     if (!hasActiveResetCountdown) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 30_000);
+    }, 1_000);
     return () => window.clearInterval(timer);
   }, [hasActiveResetCountdown]);
 
@@ -363,14 +363,17 @@ export function AntigravityAccountsCard({
                           <div className="flex flex-wrap items-baseline justify-between gap-1.5 text-[11px] tabular-nums">
                             <span
                               className={cn(
-                                "font-medium",
+                                "font-medium tabular-nums",
                                 bucketTextToneClass(bucket.used_percent),
                               )}
                             >
                               {summaryText}
                             </span>
                             {!isExhausted && countdown ? (
-                              <span className="font-mono text-[10px] text-muted-foreground">
+                              <span
+                                className="font-mono text-[10px] text-muted-foreground tabular-nums"
+                                data-antigravity-quota-countdown=""
+                              >
                                 {t(m.antigravityQuotaResetsIn, { countdown })}
                               </span>
                             ) : null}

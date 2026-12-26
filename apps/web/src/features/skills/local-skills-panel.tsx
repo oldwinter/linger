@@ -17,6 +17,7 @@ import {
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -600,6 +601,7 @@ export function LocalSkillsPanel({
                       key={harnessOption}
                       onClick={() => setSelectedHarness(harnessOption)}
                       onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                        if (!canHandleRovingKey(event.nativeEvent)) return;
                         let nextIndex: number | null = null;
                         if (event.key === "ArrowRight") {
                           nextIndex = (index + 1) % allOptions.length;
@@ -728,6 +730,7 @@ export function LocalSkillsPanel({
               targetAgentName &&
               !importedBanner.boundToAgent ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={bindImportedMutation.isPending}
                   onClick={() => bindImportedMutation.mutate(importedBanner)}
                   size="compact"
@@ -951,6 +954,7 @@ export function LocalSkillsPanel({
                         <div className="flex shrink-0 items-center gap-1.5">
                           {isReady ? (
                             <Button
+                              data-voice-risk="never"
                               disabled={importMutation.isPending}
                               onClick={() =>
                                 handleImportClick({
@@ -979,7 +983,6 @@ export function LocalSkillsPanel({
                             <button
                               aria-expanded={isExpanded}
                               className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              data-voice-close={isExpanded ? "true" : undefined}
                               onClick={() =>
                                 setExpandedKey(isExpanded ? null : rowKey)
                               }

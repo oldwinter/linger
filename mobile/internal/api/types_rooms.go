@@ -266,6 +266,14 @@ type RoomRunStatus struct {
 	UpdatedAt                 time.Time                     `json:"updated_at"`
 }
 
+// RoomRunCancelResult mirrors POST /v0/rooms/:roomId/runs/:runId/cancel.
+type RoomRunCancelResult struct {
+	RunID        string   `json:"run_id"`
+	Status       string   `json:"status"` // "cancel_requested" | "canceled" | "already_terminal"
+	AgentActorID string   `json:"agent_actor_id,omitempty"`
+	MessageIDs   []string `json:"message_ids,omitempty"`
+}
+
 // RoomRunResumeResult mirrors POST /v1/rooms/:roomId/runs/:runId/resume.
 type RoomRunResumeResult struct {
 	SourceRunID    string  `json:"source_run_id"`

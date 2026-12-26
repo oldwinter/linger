@@ -51,6 +51,8 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
 import { isLanguage, LANGUAGES, setLanguage } from "@/i18n/language";
+import { InterfaceLayoutSwitcher } from "@/features/rooms/interface-mode/interface-layout-switcher";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -69,6 +71,7 @@ import { BrowserPreferencesSettings } from "./browser-preferences-settings";
 import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
+import { DesktopHapticsSettingsLingerx } from "./desktop-haptics-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
@@ -118,6 +121,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const [failed, setFailed] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [navCustomizerOpen, setNavCustomizerOpen] = useState(false);
@@ -175,35 +179,13 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
             </Select>
           </div>
         </SettingRow>
-        {mode && (
-          <SettingRow
-            label={t(modeMessages.mode)}
-            description={
-              mode.preview
-                ? t(modeMessages.previewing)
-                : t(modeMessages.deviceOnly)
-            }
-          >
-            <Select
-              align="right"
-              variant="pill"
-              aria-label={t(modeMessages.mode)}
-              placeholder={mode.preview ? t(modeMessages.preview) : undefined}
-              value={mode.preview ? "" : mode.simple ? "simple" : "expert"}
-              onValueChange={(value) => {
-                if (value === "simple" || value === "expert")
-                  mode.choose(value);
-              }}
-            >
-              <SelectItem value="simple">{t(modeMessages.simple)}</SelectItem>
-              <SelectItem value="expert">{t(modeMessages.expert)}</SelectItem>
-            </Select>
-          </SettingRow>
-        )}
         {mode?.simple && mode.setReplyRhythm ? (
           <SettingRow
             description={t(
-              (mode.replyRhythm ?? "concise") === "concise"
+              (mode.replyRhythm ??
+                (layoutPolicy.defaultNaturalReading
+                  ? "detailed"
+                  : "concise")) === "concise"
                 ? modeMessages.rhythmConciseHint
                 : modeMessages.rhythmDetailedHint,
             )}
@@ -217,7 +199,10 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
                   mode.setReplyRhythm?.(value);
                 }
               }}
-              value={mode.replyRhythm ?? "concise"}
+              value={
+                mode.replyRhythm ??
+                (layoutPolicy.defaultNaturalReading ? "detailed" : "concise")
+              }
               variant="pill"
             >
               <SelectItem value="concise">
@@ -231,8 +216,10 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         ) : null}
         <AppearanceSettingRow />
         <LiveAtmosphereSettingRow />
-        <ReplyTelemetrySettingsRow />
-        {!mode?.simple ? (
+        {layoutPolicy.showSettingsEngineeringTelemetry ? (
+          <ReplyTelemetrySettingsRow />
+        ) : null}
+        {layoutPolicy.showPrimaryRailCustomization ? (
           <SettingRow
             description={t(
               navigationMessages.customizeNavigationSettingsDescription,
@@ -252,9 +239,10 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         <DesktopPowerAwakeSettings />
         <DesktopPreventSleep />
         <DesktopDockVisibilitySettingsLingerx />
+        <DesktopHapticsSettingsLingerx />
         <ChatUxSettingsRow />
       </SettingsCard>
-      {navCustomizerOpen && !mode?.simple ? (
+      {navCustomizerOpen && layoutPolicy.showPrimaryRailCustomization ? (
         <Suspense fallback={null}>
           <PrimaryNavCustomizerDialog
             onChange={updatePreferences}
@@ -271,6 +259,8 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
 /** Settings › General: the unified user card (profile + credentials), local preferences, appearance, notifications, updates, and browser preferences. */
 export function AccountSettingsPage() {
   const t = useT();
+  const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
@@ -287,6 +277,8 @@ export function AccountSettingsPage() {
 
   return (
     <SettingsPage title={t(settingsMessages.general)}>
+      <InterfaceLayoutSwitcher />
+
       {accountQuery.isPending ? (
         <div
           aria-busy="true"
@@ -344,11 +336,15 @@ export function AccountSettingsPage() {
         <LazyActionHomeMuteSettingsSection tenantId={tenantId} />
       </Suspense>
 
-      <RestartRecoverySettings tenantId={tenantId} />
+      {layoutPolicy.showSettingsEngineeringTelemetry ? (
+        <>
+          <RestartRecoverySettings tenantId={tenantId} />
 
-      <Suspense fallback={null}>
-        <LazyDeveloperModeSettingsSection />
-      </Suspense>
+          <Suspense fallback={null}>
+            <LazyDeveloperModeSettingsSection />
+          </Suspense>
+        </>
+      ) : null}
 
       <BrowserPreferencesSettings actors={identity?.actors} />
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (

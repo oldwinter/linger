@@ -406,6 +406,22 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 			}
 		}
 	}
+	effectiveTemp := request.Temperature
+	effectiveMaxTokens := request.MaxTokens
+	if command.RuntimeType == "pi" && localmodels.IsLocalRuntimeModel(model) {
+		if presetProvider, ok := d.localModels.(localModelPresetProvider); ok {
+			if preset, found := presetProvider.PresetForRuntimeModel(model); found {
+				if effectiveTemp == nil && preset.Temperature != nil {
+					v := *preset.Temperature
+					effectiveTemp = &v
+				}
+				if effectiveMaxTokens <= 0 && preset.MaxTokens != nil && *preset.MaxTokens > 0 {
+					ctxWin := d.resolveLocalModelContextWindow(command.RuntimeType, model, 0)
+					effectiveMaxTokens = int(localmodels.ClampPresetMaxTokensToContext(*preset.MaxTokens, uint64(max(ctxWin, 0))))
+				}
+			}
+		}
+	}
 	invokeReq := provider.ModelInvokeRequest{
 		RuntimeType: command.RuntimeType, Model: model, Mode: request.Mode, ReasoningEffort: reasoningEffort,
 		Instructions: request.Instructions, Input: request.Input, OutputSchema: request.OutputSchema,
@@ -413,8 +429,8 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
-		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.Temperature),
-		MaxTokens:               request.MaxTokens,
+		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, effectiveTemp),
+		MaxTokens:               effectiveMaxTokens,
 		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
 		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),

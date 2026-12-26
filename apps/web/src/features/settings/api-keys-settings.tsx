@@ -10,6 +10,7 @@ import { externalAppsQueryOptions } from "@/features/apps/connected-apps-queries
 import { ComposioKeyDialog } from "@/features/apps/provider-key-form";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import { uxHubs2165Messages as hubs } from "@/i18n/ux-hubs-2165.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { accountSettingsMessages } from "./account-settings.messages";
@@ -159,6 +160,11 @@ export function ProviderKeySettingRow({
         </Button>
       ) : canSave ? (
         <Button
+          aria-label={
+            source === "stored"
+              ? t(hubs.replaceProviderKeyAria, { provider: name })
+              : t(hubs.addProviderKeyAria, { provider: name })
+          }
           className={selector ? "z-10" : undefined}
           onClick={onOpen}
           size="compact"

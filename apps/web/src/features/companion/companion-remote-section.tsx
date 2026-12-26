@@ -14,6 +14,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { StatusDot } from "@/features/local-computer/computer-row";
+import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 import {
   pairedPhoneLabel,
   PairedPhoneName,
@@ -27,6 +28,7 @@ import {
   pairedPhonesQueryOptions,
   removePairedPhone,
 } from "@/features/settings/phone-queries";
+import { VirtualLanManualHostsField } from "@/features/settings/virtual-lan-manual-hosts-field";
 import {
   activityPath,
   isLocalClient,
@@ -72,18 +74,20 @@ function RoutingTierCard({
   title: string;
 }) {
   return (
-    <li className="rounded-xl border border-border bg-muted/40 p-3">
+    <li className="min-w-0 rounded-xl border border-border bg-muted/40 p-3">
       <div className="flex items-center justify-between gap-2">
         <span
           className={cn(
-            "inline-flex items-center gap-1.5",
+            "inline-flex min-w-0 items-center gap-1.5",
             "text-xs font-medium text-foreground",
           )}
         >
           <StatusDot tone={dotTone} />
-          {title}
+          <span className="truncate">{title}</span>
         </span>
-        <StatusPill tone={badgeTone}>{badge}</StatusPill>
+        <span className="shrink-0">
+          <StatusPill tone={badgeTone}>{badge}</StatusPill>
+        </span>
       </div>
       <p className="mt-1 text-[11px] text-muted-foreground">{hint}</p>
       <p className="mt-1.5 truncate font-mono text-[11px] text-foreground">
@@ -197,6 +201,19 @@ export function CompanionRemoteSection({
         (addr): addr is string => typeof addr === "string",
       )
     : [];
+  const hasVirtualLanField =
+    relay?.manual_virtual_net_hosts !== undefined ||
+    relay?.vpn_addresses !== undefined;
+  const vpnAddresses = Array.isArray(relay?.vpn_addresses)
+    ? relay.vpn_addresses.filter(
+        (addr): addr is string => typeof addr === "string",
+      )
+    : [];
+  const manualVirtualNetHosts = Array.isArray(relay?.manual_virtual_net_hosts)
+    ? relay.manual_virtual_net_hosts.filter(
+        (host): host is string => typeof host === "string",
+      )
+    : [];
   const spkiPins = Array.isArray(relay?.spki_pins)
     ? relay.spki_pins.filter((pin): pin is string => typeof pin === "string")
     : [];
@@ -227,7 +244,7 @@ export function CompanionRemoteSection({
           <span>{t(m.remotePairQrAction)}</span>
         </Button>
       }
-      description={t(m.remoteSectionDescription)}
+      description={t(vl.remoteSectionDescription)}
       title={t(m.remoteSectionTitle)}
     >
       <CompanionCard>
@@ -236,7 +253,7 @@ export function CompanionRemoteSection({
             {t(m.remoteTopologyHeading)}
           </p>
           <ol
-            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2"
             data-testid="companion-routing-topology"
           >
             <RoutingTierCard
@@ -249,7 +266,7 @@ export function CompanionRemoteSection({
               badgeTone={lanAddresses.length > 0 ? "success" : "neutral"}
               dotTone={lanAddresses.length > 0 ? "success" : "neutral"}
               hint={t(m.remoteTierLanHint)}
-              title={t(m.remoteTierLanTitle)}
+              title={t(vl.topologyTierLanTitle)}
             />
             <RoutingTierCard
               address={tailscaleAddresses[0] ?? t(m.remoteTierNotDetected)}
@@ -261,7 +278,19 @@ export function CompanionRemoteSection({
               badgeTone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
               dotTone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
               hint={t(m.remoteTierTailscaleHint)}
-              title={t(m.remoteTierTailscaleTitle)}
+              title={t(vl.topologyTierTailscaleTitle)}
+            />
+            <RoutingTierCard
+              address={vpnAddresses[0] ?? t(m.remoteTierNotDetected)}
+              badge={
+                vpnAddresses.length > 0
+                  ? t(m.remoteTierActiveBadge)
+                  : t(m.remoteTierStandbyBadge)
+              }
+              badgeTone={vpnAddresses.length > 0 ? "success" : "neutral"}
+              dotTone={vpnAddresses.length > 0 ? "success" : "neutral"}
+              hint={t(vl.topologyTierVpnHint)}
+              title={t(vl.topologyTierVpnTitle)}
             />
             <RoutingTierCard
               address={relay?.relay_url || t(m.remoteTierOffBadge)}
@@ -287,10 +316,26 @@ export function CompanionRemoteSection({
                   : "neutral"
               }
               hint={t(m.remoteTierRelayHint)}
-              title={t(m.remoteTierRelayTitle)}
+              title={t(vl.topologyTierRelayTitle)}
             />
           </ol>
         </div>
+
+        {hasVirtualLanField ? (
+          <div className="border-t border-border px-4 py-3">
+            <VirtualLanManualHostsField
+              detectedVpnAddresses={vpnAddresses}
+              disabled={status.air_gapped}
+              idPrefix="companion-remote"
+              onSaved={() =>
+                void invalidateCompanionQueries(queryClient, tenantId)
+              }
+              savedManualHosts={manualVirtualNetHosts}
+              showDetectedAddresses={vpnAddresses.length > 0}
+              testIdPrefix="companion-virtual-lan"
+            />
+          </div>
+        ) : null}
 
         <CompanionSwitchRow
           checked={relayEnabledEffective}

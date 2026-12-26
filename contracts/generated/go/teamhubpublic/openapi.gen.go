@@ -5225,6 +5225,27 @@ func (e GenerationLanguageRequestLanguage) Valid() bool {
 	}
 }
 
+// Defines values for GoalStateStatus.
+const (
+	GoalStateStatusActive    GoalStateStatus = "active"
+	GoalStateStatusCancelled GoalStateStatus = "cancelled"
+	GoalStateStatusCompleted GoalStateStatus = "completed"
+)
+
+// Valid indicates whether the value is a known member of the GoalStateStatus enum.
+func (e GoalStateStatus) Valid() bool {
+	switch e {
+	case GoalStateStatusActive:
+		return true
+	case GoalStateStatusCancelled:
+		return true
+	case GoalStateStatusCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleAuthMode.
 const (
 	GoogleAuthModeComposio    GoogleAuthMode = "composio"
@@ -5624,6 +5645,42 @@ func (e HelperSimilarMatchMatchReason) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreArchiveEntrySource.
+const (
+	HerdrCoreArchiveSourceArchive     HerdrCoreArchiveEntrySource = "archive"
+	HerdrCoreArchiveSourcePastSession HerdrCoreArchiveEntrySource = "past_session"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreArchiveEntrySource enum.
+func (e HerdrCoreArchiveEntrySource) Valid() bool {
+	switch e {
+	case HerdrCoreArchiveSourceArchive:
+		return true
+	case HerdrCoreArchiveSourcePastSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreBranchMode.
+const (
+	HerdrCoreBranchModeAfter  HerdrCoreBranchMode = "after"
+	HerdrCoreBranchModeBefore HerdrCoreBranchMode = "before"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreBranchMode enum.
+func (e HerdrCoreBranchMode) Valid() bool {
+	switch e {
+	case HerdrCoreBranchModeAfter:
+		return true
+	case HerdrCoreBranchModeBefore:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreConversationAgent.
 const (
 	HerdrCoreConversationAgentClaude HerdrCoreConversationAgent = "claude"
@@ -5666,6 +5723,210 @@ func (e HerdrCoreConversationEntriesKind) Valid() bool {
 	case HerdrCoreConversationTool:
 		return true
 	case HerdrCoreConversationUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationAgentV2.
+const (
+	HerdrCoreConversationAgentV2Agy      HerdrCoreConversationAgentV2 = "agy"
+	HerdrCoreConversationAgentV2Claude   HerdrCoreConversationAgentV2 = "claude"
+	HerdrCoreConversationAgentV2Codex    HerdrCoreConversationAgentV2 = "codex"
+	HerdrCoreConversationAgentV2Grok     HerdrCoreConversationAgentV2 = "grok"
+	HerdrCoreConversationAgentV2Omp      HerdrCoreConversationAgentV2 = "omp"
+	HerdrCoreConversationAgentV2Opencode HerdrCoreConversationAgentV2 = "opencode"
+	HerdrCoreConversationAgentV2Pi       HerdrCoreConversationAgentV2 = "pi"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationAgentV2 enum.
+func (e HerdrCoreConversationAgentV2) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAgentV2Agy:
+		return true
+	case HerdrCoreConversationAgentV2Claude:
+		return true
+	case HerdrCoreConversationAgentV2Codex:
+		return true
+	case HerdrCoreConversationAgentV2Grok:
+		return true
+	case HerdrCoreConversationAgentV2Omp:
+		return true
+	case HerdrCoreConversationAgentV2Opencode:
+		return true
+	case HerdrCoreConversationAgentV2Pi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationImageRefMime.
+const (
+	Imagegif  HerdrCoreConversationImageRefMime = "image/gif"
+	Imagejpeg HerdrCoreConversationImageRefMime = "image/jpeg"
+	Imagepng  HerdrCoreConversationImageRefMime = "image/png"
+	Imagewebp HerdrCoreConversationImageRefMime = "image/webp"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationImageRefMime enum.
+func (e HerdrCoreConversationImageRefMime) Valid() bool {
+	switch e {
+	case Imagegif:
+		return true
+	case Imagejpeg:
+		return true
+	case Imagepng:
+		return true
+	case Imagewebp:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationItemKind.
+const (
+	HerdrCoreConversationItemKindAssistant HerdrCoreConversationItemKind = "assistant"
+	HerdrCoreConversationItemKindNotice    HerdrCoreConversationItemKind = "notice"
+	HerdrCoreConversationItemKindRecap     HerdrCoreConversationItemKind = "recap"
+	HerdrCoreConversationItemKindTeammate  HerdrCoreConversationItemKind = "teammate"
+	HerdrCoreConversationItemKindThinking  HerdrCoreConversationItemKind = "thinking"
+	HerdrCoreConversationItemKindTool      HerdrCoreConversationItemKind = "tool"
+	HerdrCoreConversationItemKindUser      HerdrCoreConversationItemKind = "user"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationItemKind enum.
+func (e HerdrCoreConversationItemKind) Valid() bool {
+	switch e {
+	case HerdrCoreConversationItemKindAssistant:
+		return true
+	case HerdrCoreConversationItemKindNotice:
+		return true
+	case HerdrCoreConversationItemKindRecap:
+		return true
+	case HerdrCoreConversationItemKindTeammate:
+		return true
+	case HerdrCoreConversationItemKindThinking:
+		return true
+	case HerdrCoreConversationItemKindTool:
+		return true
+	case HerdrCoreConversationItemKindUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreLandedResponseStatus.
+const (
+	HerdrCoreLandedStatusDiverged  HerdrCoreLandedResponseStatus = "diverged"
+	HerdrCoreLandedStatusMerged    HerdrCoreLandedResponseStatus = "merged"
+	HerdrCoreLandedStatusNotLanded HerdrCoreLandedResponseStatus = "not_landed"
+	HerdrCoreLandedStatusSquashed  HerdrCoreLandedResponseStatus = "squashed"
+	HerdrCoreLandedStatusUnknown   HerdrCoreLandedResponseStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreLandedResponseStatus enum.
+func (e HerdrCoreLandedResponseStatus) Valid() bool {
+	switch e {
+	case HerdrCoreLandedStatusDiverged:
+		return true
+	case HerdrCoreLandedStatusMerged:
+		return true
+	case HerdrCoreLandedStatusNotLanded:
+		return true
+	case HerdrCoreLandedStatusSquashed:
+		return true
+	case HerdrCoreLandedStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCorePermissionMode.
+const (
+	HerdrCorePermissionModeAsk    HerdrCorePermissionMode = "ask"
+	HerdrCorePermissionModeAuto   HerdrCorePermissionMode = "auto"
+	HerdrCorePermissionModeBypass HerdrCorePermissionMode = "bypass"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCorePermissionMode enum.
+func (e HerdrCorePermissionMode) Valid() bool {
+	switch e {
+	case HerdrCorePermissionModeAsk:
+		return true
+	case HerdrCorePermissionModeAuto:
+		return true
+	case HerdrCorePermissionModeBypass:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreRewindMode.
+const (
+	HerdrCoreRewindModeBoth         HerdrCoreRewindMode = "both"
+	HerdrCoreRewindModeCode         HerdrCoreRewindMode = "code"
+	HerdrCoreRewindModeConversation HerdrCoreRewindMode = "conversation"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreRewindMode enum.
+func (e HerdrCoreRewindMode) Valid() bool {
+	switch e {
+	case HerdrCoreRewindModeBoth:
+		return true
+	case HerdrCoreRewindModeCode:
+		return true
+	case HerdrCoreRewindModeConversation:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreScheduledResumeItemStatus.
+const (
+	HerdrCoreScheduledResumeStatusResumed   HerdrCoreScheduledResumeItemStatus = "resumed"
+	HerdrCoreScheduledResumeStatusScheduled HerdrCoreScheduledResumeItemStatus = "scheduled"
+	HerdrCoreScheduledResumeStatusSnoozed   HerdrCoreScheduledResumeItemStatus = "snoozed"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreScheduledResumeItemStatus enum.
+func (e HerdrCoreScheduledResumeItemStatus) Valid() bool {
+	switch e {
+	case HerdrCoreScheduledResumeStatusResumed:
+		return true
+	case HerdrCoreScheduledResumeStatusScheduled:
+		return true
+	case HerdrCoreScheduledResumeStatusSnoozed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreScheduledSendItemStatus.
+const (
+	HerdrCoreScheduledSendStatusDeferredBlocked HerdrCoreScheduledSendItemStatus = "deferred_blocked"
+	HerdrCoreScheduledSendStatusDeferredBusy    HerdrCoreScheduledSendItemStatus = "deferred_busy"
+	HerdrCoreScheduledSendStatusPending         HerdrCoreScheduledSendItemStatus = "pending"
+	HerdrCoreScheduledSendStatusSent            HerdrCoreScheduledSendItemStatus = "sent"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreScheduledSendItemStatus enum.
+func (e HerdrCoreScheduledSendItemStatus) Valid() bool {
+	switch e {
+	case HerdrCoreScheduledSendStatusDeferredBlocked:
+		return true
+	case HerdrCoreScheduledSendStatusDeferredBusy:
+		return true
+	case HerdrCoreScheduledSendStatusPending:
+		return true
+	case HerdrCoreScheduledSendStatusSent:
 		return true
 	default:
 		return false
@@ -6119,6 +6380,45 @@ func (e LibraryDocumentSelectionView) Valid() bool {
 	case LibraryDocumentSelectionViewOwned:
 		return true
 	case LibraryDocumentSelectionViewShared:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LibraryGalleryItemOrigin.
+const (
+	LibraryGalleryItemOriginGenerated LibraryGalleryItemOrigin = "generated"
+	LibraryGalleryItemOriginUploaded  LibraryGalleryItemOrigin = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the LibraryGalleryItemOrigin enum.
+func (e LibraryGalleryItemOrigin) Valid() bool {
+	switch e {
+	case LibraryGalleryItemOriginGenerated:
+		return true
+	case LibraryGalleryItemOriginUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LibraryGalleryOriginFilter.
+const (
+	LibraryGalleryOriginFilterAll       LibraryGalleryOriginFilter = "all"
+	LibraryGalleryOriginFilterGenerated LibraryGalleryOriginFilter = "generated"
+	LibraryGalleryOriginFilterUploaded  LibraryGalleryOriginFilter = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the LibraryGalleryOriginFilter enum.
+func (e LibraryGalleryOriginFilter) Valid() bool {
+	switch e {
+	case LibraryGalleryOriginFilterAll:
+		return true
+	case LibraryGalleryOriginFilterGenerated:
+		return true
+	case LibraryGalleryOriginFilterUploaded:
 		return true
 	default:
 		return false
@@ -10580,6 +10880,27 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryStatus.
+const (
+	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
+	MeetingSummaryStatusReady       MeetingSummaryStatus = "ready"
+	MeetingSummaryStatusUnavailable MeetingSummaryStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryStatus enum.
+func (e MeetingSummaryStatus) Valid() bool {
+	switch e {
+	case MeetingSummaryStatusPending:
+		return true
+	case MeetingSummaryStatusReady:
+		return true
+	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MemoryEntryKind.
 const (
 	MemoryEntryKindDaily   MemoryEntryKind = "daily"
@@ -11138,6 +11459,249 @@ func (e NotionResourceKind) Valid() bool {
 	case NotionResourceKindNotionDatabase:
 		return true
 	case NotionResourceKindNotionPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasEnd.
+const (
+	ObsidianJsonCanvasEndArrow ObsidianJsonCanvasEnd = "arrow"
+	ObsidianJsonCanvasEndNone  ObsidianJsonCanvasEnd = "none"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasEnd enum.
+func (e ObsidianJsonCanvasEnd) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasEndArrow:
+		return true
+	case ObsidianJsonCanvasEndNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasNodeType.
+const (
+	ObsidianJsonCanvasNodeTypeGroup ObsidianJsonCanvasNodeType = "group"
+	ObsidianJsonCanvasNodeTypeText  ObsidianJsonCanvasNodeType = "text"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasNodeType enum.
+func (e ObsidianJsonCanvasNodeType) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasNodeTypeGroup:
+		return true
+	case ObsidianJsonCanvasNodeTypeText:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ObsidianJsonCanvasSide.
+const (
+	ObsidianJsonCanvasSideBottom ObsidianJsonCanvasSide = "bottom"
+	ObsidianJsonCanvasSideLeft   ObsidianJsonCanvasSide = "left"
+	ObsidianJsonCanvasSideRight  ObsidianJsonCanvasSide = "right"
+	ObsidianJsonCanvasSideTop    ObsidianJsonCanvasSide = "top"
+)
+
+// Valid indicates whether the value is a known member of the ObsidianJsonCanvasSide enum.
+func (e ObsidianJsonCanvasSide) Valid() bool {
+	switch e {
+	case ObsidianJsonCanvasSideBottom:
+		return true
+	case ObsidianJsonCanvasSideLeft:
+		return true
+	case ObsidianJsonCanvasSideRight:
+		return true
+	case ObsidianJsonCanvasSideTop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasConflictReasonKind.
+const (
+	OpsCanvasConflictReasonBranchOverlap    OpsCanvasConflictReasonKind = "branch_overlap"
+	OpsCanvasConflictReasonResourceLock     OpsCanvasConflictReasonKind = "resource_lock"
+	OpsCanvasConflictReasonWorkspaceOverlap OpsCanvasConflictReasonKind = "workspace_overlap"
+	OpsCanvasConflictReasonWorktreeOverlap  OpsCanvasConflictReasonKind = "worktree_overlap"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasConflictReasonKind enum.
+func (e OpsCanvasConflictReasonKind) Valid() bool {
+	switch e {
+	case OpsCanvasConflictReasonBranchOverlap:
+		return true
+	case OpsCanvasConflictReasonResourceLock:
+		return true
+	case OpsCanvasConflictReasonWorkspaceOverlap:
+		return true
+	case OpsCanvasConflictReasonWorktreeOverlap:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasConflictSeverity.
+const (
+	OpsCanvasConflictSeverityCritical OpsCanvasConflictSeverity = "critical"
+	OpsCanvasConflictSeverityWarning  OpsCanvasConflictSeverity = "warning"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasConflictSeverity enum.
+func (e OpsCanvasConflictSeverity) Valid() bool {
+	switch e {
+	case OpsCanvasConflictSeverityCritical:
+		return true
+	case OpsCanvasConflictSeverityWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasEdgeKind.
+const (
+	OpsCanvasEdgeKindApprovalFor OpsCanvasEdgeKind = "approval_for"
+	OpsCanvasEdgeKindAssignedTo  OpsCanvasEdgeKind = "assigned_to"
+	OpsCanvasEdgeKindBlocks      OpsCanvasEdgeKind = "blocks"
+	OpsCanvasEdgeKindConflict    OpsCanvasEdgeKind = "conflict"
+	OpsCanvasEdgeKindContains    OpsCanvasEdgeKind = "contains"
+	OpsCanvasEdgeKindQueuedAfter OpsCanvasEdgeKind = "queued_after"
+	OpsCanvasEdgeKindSideChatOf  OpsCanvasEdgeKind = "side_chat_of"
+	OpsCanvasEdgeKindTriggers    OpsCanvasEdgeKind = "triggers"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasEdgeKind enum.
+func (e OpsCanvasEdgeKind) Valid() bool {
+	switch e {
+	case OpsCanvasEdgeKindApprovalFor:
+		return true
+	case OpsCanvasEdgeKindAssignedTo:
+		return true
+	case OpsCanvasEdgeKindBlocks:
+		return true
+	case OpsCanvasEdgeKindConflict:
+		return true
+	case OpsCanvasEdgeKindContains:
+		return true
+	case OpsCanvasEdgeKindQueuedAfter:
+		return true
+	case OpsCanvasEdgeKindSideChatOf:
+		return true
+	case OpsCanvasEdgeKindTriggers:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasNodeKind.
+const (
+	OpsCanvasNodeKindAgent      OpsCanvasNodeKind = "agent"
+	OpsCanvasNodeKindApproval   OpsCanvasNodeKind = "approval"
+	OpsCanvasNodeKindAutomation OpsCanvasNodeKind = "automation"
+	OpsCanvasNodeKindRoom       OpsCanvasNodeKind = "room"
+	OpsCanvasNodeKindSideChat   OpsCanvasNodeKind = "side_chat"
+	OpsCanvasNodeKindTask       OpsCanvasNodeKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasNodeKind enum.
+func (e OpsCanvasNodeKind) Valid() bool {
+	switch e {
+	case OpsCanvasNodeKindAgent:
+		return true
+	case OpsCanvasNodeKindApproval:
+		return true
+	case OpsCanvasNodeKindAutomation:
+		return true
+	case OpsCanvasNodeKindRoom:
+		return true
+	case OpsCanvasNodeKindSideChat:
+		return true
+	case OpsCanvasNodeKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasNodeStatus.
+const (
+	OpsCanvasNodeStatusDone     OpsCanvasNodeStatus = "done"
+	OpsCanvasNodeStatusError    OpsCanvasNodeStatus = "error"
+	OpsCanvasNodeStatusNeedsYou OpsCanvasNodeStatus = "needs_you"
+	OpsCanvasNodeStatusWaiting  OpsCanvasNodeStatus = "waiting"
+	OpsCanvasNodeStatusWorking  OpsCanvasNodeStatus = "working"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasNodeStatus enum.
+func (e OpsCanvasNodeStatus) Valid() bool {
+	switch e {
+	case OpsCanvasNodeStatusDone:
+		return true
+	case OpsCanvasNodeStatusError:
+		return true
+	case OpsCanvasNodeStatusNeedsYou:
+		return true
+	case OpsCanvasNodeStatusWaiting:
+		return true
+	case OpsCanvasNodeStatusWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasQueueRuleStatus.
+const (
+	OpsCanvasQueueRuleStatusCancelled  OpsCanvasQueueRuleStatus = "cancelled"
+	OpsCanvasQueueRuleStatusDispatched OpsCanvasQueueRuleStatus = "dispatched"
+	OpsCanvasQueueRuleStatusQueued     OpsCanvasQueueRuleStatus = "queued"
+	OpsCanvasQueueRuleStatusReady      OpsCanvasQueueRuleStatus = "ready"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasQueueRuleStatus enum.
+func (e OpsCanvasQueueRuleStatus) Valid() bool {
+	switch e {
+	case OpsCanvasQueueRuleStatusCancelled:
+		return true
+	case OpsCanvasQueueRuleStatusDispatched:
+		return true
+	case OpsCanvasQueueRuleStatusQueued:
+		return true
+	case OpsCanvasQueueRuleStatusReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasViewMode.
+const (
+	OpsCanvasViewModeCompact  OpsCanvasViewMode = "compact"
+	OpsCanvasViewModeFocus    OpsCanvasViewMode = "focus"
+	OpsCanvasViewModeLanes    OpsCanvasViewMode = "lanes"
+	OpsCanvasViewModeTopology OpsCanvasViewMode = "topology"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasViewMode enum.
+func (e OpsCanvasViewMode) Valid() bool {
+	switch e {
+	case OpsCanvasViewModeCompact:
+		return true
+	case OpsCanvasViewModeFocus:
+		return true
+	case OpsCanvasViewModeLanes:
+		return true
+	case OpsCanvasViewModeTopology:
 		return true
 	default:
 		return false
@@ -12203,6 +12767,24 @@ func (e ProactiveRuleStatus) Valid() bool {
 	case ProactiveRuleStatusActive:
 		return true
 	case ProactiveRuleStatusShadow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PromptOptimizeMode.
+const (
+	PromptOptimizeModeChat  PromptOptimizeMode = "chat"
+	PromptOptimizeModeHerdr PromptOptimizeMode = "herdr"
+)
+
+// Valid indicates whether the value is a known member of the PromptOptimizeMode enum.
+func (e PromptOptimizeMode) Valid() bool {
+	switch e {
+	case PromptOptimizeModeChat:
+		return true
+	case PromptOptimizeModeHerdr:
 		return true
 	default:
 		return false
@@ -19289,10 +19871,13 @@ type AgentRuntimePresentationOutputCreatedEventSurface string
 // AgentRuntimeStoppedStatusChangedEvent defines model for AgentRuntimeStoppedStatusChangedEvent.
 type AgentRuntimeStoppedStatusChangedEvent struct {
 	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. waiting_background_timeout means the Run remained in waiting_background with no substantive progress beyond its configured idle timeout and was terminated to unblock subsequent queued work. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
-	Failure *AgentRuntimeExecutionFailure                `json:"failure,omitempty"`
-	Outcome AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
-	Status  string                                       `json:"status"`
-	Type    string                                       `json:"type"`
+	Failure *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState                                   `json:"goal_state,omitempty"`
+	Outcome   AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
+	Status    string                                       `json:"status"`
+	Type      string                                       `json:"type"`
 
 	// UnconfirmedInputIds Follow-up inputs whose application to this Run could not be confirmed. Does not change the Run outcome.
 	UnconfirmedInputIds *[]string `json:"unconfirmed_input_ids,omitempty"`
@@ -19378,6 +19963,9 @@ type AgentRuntimeUsageUpdatedEvent struct {
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -20889,14 +21477,16 @@ type CompanionRecoveryPhraseResponse struct {
 
 // CompanionRelayStatusResponse defines model for CompanionRelayStatusResponse.
 type CompanionRelayStatusResponse struct {
-	AirGapped          bool     `json:"air_gapped"`
-	Connected          bool     `json:"connected"`
-	Enabled            bool     `json:"enabled"`
-	LanAddresses       []string `json:"lan_addresses"`
-	RelayUrl           string   `json:"relay_url"`
-	SpkiPins           []string `json:"spki_pins"`
-	StaticPublicKey    string   `json:"static_public_key"`
-	TailscaleAddresses []string `json:"tailscale_addresses"`
+	AirGapped             bool      `json:"air_gapped"`
+	Connected             bool      `json:"connected"`
+	Enabled               bool      `json:"enabled"`
+	LanAddresses          []string  `json:"lan_addresses"`
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+	RelayUrl              string    `json:"relay_url"`
+	SpkiPins              []string  `json:"spki_pins"`
+	StaticPublicKey       string    `json:"static_public_key"`
+	TailscaleAddresses    []string  `json:"tailscale_addresses"`
+	VpnAddresses          *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // CompanionRollbackResponse defines model for CompanionRollbackResponse.
@@ -21370,6 +21960,14 @@ type CreateMobileRelayNodeRequest struct {
 
 	// Url ws or wss origin of a Relay node, such as ws://203.0.113.7:7787. Plain ws is allowed: the session through it is end-to-end encrypted.
 	Url string `json:"url"`
+}
+
+// CreateOpsCanvasQueueAfterRequest defines model for CreateOpsCanvasQueueAfterRequest.
+type CreateOpsCanvasQueueAfterRequest struct {
+	Note          *string `json:"note,omitempty"`
+	OperationId   string  `json:"operationId"`
+	QueuedNodeId  string  `json:"queuedNodeId"`
+	WaitForNodeId string  `json:"waitForNodeId"`
 }
 
 // CreatePersonalGoalRequest defines model for CreatePersonalGoalRequest.
@@ -24476,6 +25074,21 @@ type GitHubRepositoryPage struct {
 	Repositories []GitHubRepository `json:"repositories"`
 }
 
+// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+type GoalState struct {
+	Objective *string `json:"objective,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt *Timestamp      `json:"started_at,omitempty"`
+	Status    GoalStateStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// GoalStateStatus defines model for GoalStateStatus.
+type GoalStateStatus string
+
 // GoogleAuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
 type GoogleAuthMode string
 
@@ -25055,11 +25668,113 @@ type HelperSimilarMatch struct {
 // HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
 type HelperSimilarMatchMatchReason string
 
+// HerdrCoreArchiveCreateRequest defines model for HerdrCoreArchiveCreateRequest.
+type HerdrCoreArchiveCreateRequest struct {
+	Address   string             `json:"address"`
+	Agent     *string            `json:"agent,omitempty"`
+	Cwd       *string            `json:"cwd,omitempty"`
+	Labels    *map[string]string `json:"labels,omitempty"`
+	Name      *string            `json:"name,omitempty"`
+	Preview   *string            `json:"preview,omitempty"`
+	ResumeCmd *string            `json:"resume_cmd,omitempty"`
+	SessionId *string            `json:"session_id,omitempty"`
+	Title     *string            `json:"title,omitempty"`
+}
+
+// HerdrCoreArchiveCreateResponse defines model for HerdrCoreArchiveCreateResponse.
+type HerdrCoreArchiveCreateResponse struct {
+	Entry HerdrCoreArchiveEntry `json:"entry"`
+}
+
+// HerdrCoreArchiveDeleteResponse defines model for HerdrCoreArchiveDeleteResponse.
+type HerdrCoreArchiveDeleteResponse struct {
+	Deleted bool   `json:"deleted"`
+	Id      string `json:"id"`
+}
+
+// HerdrCoreArchiveEntry defines model for HerdrCoreArchiveEntry.
+type HerdrCoreArchiveEntry struct {
+	Address    *string                     `json:"address,omitempty"`
+	Agent      *string                     `json:"agent,omitempty"`
+	ArchivedAt string                      `json:"archived_at"`
+	Cwd        *string                     `json:"cwd,omitempty"`
+	Id         string                      `json:"id"`
+	Labels     *map[string]string          `json:"labels,omitempty"`
+	Name       *string                     `json:"name,omitempty"`
+	Preview    *string                     `json:"preview,omitempty"`
+	ReadOnly   bool                        `json:"read_only"`
+	ResumeCmd  *string                     `json:"resume_cmd,omitempty"`
+	SessionId  *string                     `json:"session_id,omitempty"`
+	Source     HerdrCoreArchiveEntrySource `json:"source"`
+	Title      *string                     `json:"title,omitempty"`
+	UpdatedAt  *string                     `json:"updated_at,omitempty"`
+}
+
+// HerdrCoreArchiveEntrySource defines model for HerdrCoreArchiveEntry.Source.
+type HerdrCoreArchiveEntrySource string
+
+// HerdrCoreArchiveListResponse defines model for HerdrCoreArchiveListResponse.
+type HerdrCoreArchiveListResponse struct {
+	Entries []HerdrCoreArchiveEntry `json:"entries"`
+}
+
+// HerdrCoreArchiveReopenRequest defines model for HerdrCoreArchiveReopenRequest.
+type HerdrCoreArchiveReopenRequest struct {
+	Cwd *string `json:"cwd,omitempty"`
+	Id  string  `json:"id"`
+}
+
+// HerdrCoreArchiveReopenResponse defines model for HerdrCoreArchiveReopenResponse.
+type HerdrCoreArchiveReopenResponse struct {
+	Cwd        string `json:"cwd"`
+	ReopenedId string `json:"reopened_id"`
+
+	// Terminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
+	Terminal HerdrCoreTerminal `json:"terminal"`
+}
+
 // HerdrCoreBlockedPrompt Verify this exact live blocked prompt immediately before sending input.
 type HerdrCoreBlockedPrompt struct {
 	CreatedMs int64 `json:"created_ms"`
 	StatusMs  int64 `json:"status_ms"`
 	Turn      int64 `json:"turn"`
+}
+
+// HerdrCoreBranchMode defines model for HerdrCoreBranchMode.
+type HerdrCoreBranchMode string
+
+// HerdrCoreBranchRequest defines model for HerdrCoreBranchRequest.
+type HerdrCoreBranchRequest struct {
+	Address   string              `json:"address"`
+	MessageId string              `json:"message_id"`
+	Mode      HerdrCoreBranchMode `json:"mode"`
+}
+
+// HerdrCoreBranchResponse defines model for HerdrCoreBranchResponse.
+type HerdrCoreBranchResponse struct {
+	BranchId      string              `json:"branch_id"`
+	CreatedAt     string              `json:"created_at"`
+	MessageId     string              `json:"message_id"`
+	Mode          HerdrCoreBranchMode `json:"mode"`
+	NewAddress    *string             `json:"new_address,omitempty"`
+	SeedItemCount int                 `json:"seed_item_count"`
+	SourceAddress string              `json:"source_address"`
+}
+
+// HerdrCoreCheckpointPoint defines model for HerdrCoreCheckpointPoint.
+type HerdrCoreCheckpointPoint struct {
+	Address            string  `json:"address"`
+	CapturedFileCount  int     `json:"captured_file_count"`
+	CommitOid          string  `json:"commit_oid"`
+	CreatedAt          string  `json:"created_at"`
+	Id                 string  `json:"id"`
+	IsUndoBeforeRewind *bool   `json:"is_undo_before_rewind,omitempty"`
+	Label              *string `json:"label,omitempty"`
+	MessageId          string  `json:"message_id"`
+	RepoRoot           string  `json:"repo_root"`
+	SkippedLargeFiles  *int    `json:"skipped_large_files,omitempty"`
+	SkippedUntracked   *bool   `json:"skipped_untracked,omitempty"`
+	TreeOid            string  `json:"tree_oid"`
 }
 
 // HerdrCoreConversation defines model for HerdrCoreConversation.
@@ -25082,6 +25797,93 @@ type HerdrCoreConversationAgent string
 
 // HerdrCoreConversationEntriesKind defines model for HerdrCoreConversation.Entries.Kind.
 type HerdrCoreConversationEntriesKind string
+
+// HerdrCoreConversationAgentV2 Coding-assistant engine backing a v2 transcript timeline.
+type HerdrCoreConversationAgentV2 string
+
+// HerdrCoreConversationImageRef defines model for HerdrCoreConversationImageRef.
+type HerdrCoreConversationImageRef struct {
+	Mime HerdrCoreConversationImageRefMime `json:"mime"`
+	Name string                            `json:"name"`
+	Url  string                            `json:"url"`
+}
+
+// HerdrCoreConversationImageRefMime defines model for HerdrCoreConversationImageRef.Mime.
+type HerdrCoreConversationImageRefMime string
+
+// HerdrCoreConversationItem defines model for HerdrCoreConversationItem.
+type HerdrCoreConversationItem struct {
+	Id        string                           `json:"id"`
+	Images    *[]HerdrCoreConversationImageRef `json:"images,omitempty"`
+	Kind      HerdrCoreConversationItemKind    `json:"kind"`
+	Queued    *bool                            `json:"queued,omitempty"`
+	Streaming *bool                            `json:"streaming,omitempty"`
+	Text      string                           `json:"text"`
+	Time      *string                          `json:"time,omitempty"`
+	Tool      *HerdrCoreConversationToolCall   `json:"tool,omitempty"`
+}
+
+// HerdrCoreConversationItemKind defines model for HerdrCoreConversationItemKind.
+type HerdrCoreConversationItemKind string
+
+// HerdrCoreConversationPageResponse Byte-offset paginated coding-assistant transcript response across all 7 engines.
+type HerdrCoreConversationPageResponse struct {
+	// Agent Coding-assistant engine backing a v2 transcript timeline.
+	Agent            *HerdrCoreConversationAgentV2           `json:"agent,omitempty"`
+	End              int64                                   `json:"end"`
+	HasMore          bool                                    `json:"has_more"`
+	Items            []HerdrCoreConversationItem             `json:"items"`
+	PendingSubagents *[]HerdrCoreConversationPendingSubagent `json:"pending_subagents,omitempty"`
+	Queued           *[]HerdrCoreConversationQueuedMessage   `json:"queued,omitempty"`
+	SessionId        *string                                 `json:"session_id,omitempty"`
+	Settings         *HerdrCoreConversationSettings          `json:"settings,omitempty"`
+	Start            int64                                   `json:"start"`
+	Supported        bool                                    `json:"supported"`
+	Todos            *[]HerdrCoreConversationTodo            `json:"todos,omitempty"`
+}
+
+// HerdrCoreConversationPendingSubagent defines model for HerdrCoreConversationPendingSubagent.
+type HerdrCoreConversationPendingSubagent struct {
+	Role    *string `json:"role,omitempty"`
+	Running bool    `json:"running"`
+	ToolId  string  `json:"tool_id"`
+}
+
+// HerdrCoreConversationQueuedMessage defines model for HerdrCoreConversationQueuedMessage.
+type HerdrCoreConversationQueuedMessage struct {
+	Id   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// HerdrCoreConversationSettings defines model for HerdrCoreConversationSettings.
+type HerdrCoreConversationSettings struct {
+	ContextTokens  *int64  `json:"context_tokens,omitempty"`
+	Effort         *string `json:"effort,omitempty"`
+	GitBranch      *string `json:"git_branch,omitempty"`
+	Model          *string `json:"model,omitempty"`
+	PermissionMode *string `json:"permission_mode,omitempty"`
+}
+
+// HerdrCoreConversationTodo defines model for HerdrCoreConversationTodo.
+type HerdrCoreConversationTodo struct {
+	ActiveForm *string `json:"active_form,omitempty"`
+	Content    string  `json:"content"`
+	Status     string  `json:"status"`
+}
+
+// HerdrCoreConversationToolCall defines model for HerdrCoreConversationToolCall.
+type HerdrCoreConversationToolCall struct {
+	Background *bool                   `json:"background,omitempty"`
+	Diff       *string                 `json:"diff,omitempty"`
+	Done       bool                    `json:"done"`
+	Id         string                  `json:"id"`
+	Input      *map[string]interface{} `json:"input,omitempty"`
+	IsError    *bool                   `json:"is_error,omitempty"`
+	Name       string                  `json:"name"`
+	Result     *string                 `json:"result,omitempty"`
+	SubagentId *string                 `json:"subagent_id,omitempty"`
+	Summary    *string                 `json:"summary,omitempty"`
+}
 
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
@@ -25122,6 +25924,23 @@ type HerdrCoreDocPutResponse struct {
 	Version int64 `json:"version"`
 }
 
+// HerdrCoreLandedResponse defines model for HerdrCoreLandedResponse.
+type HerdrCoreLandedResponse struct {
+	Base          string                        `json:"base"`
+	BaseOid       string                        `json:"base_oid"`
+	Branch        string                        `json:"branch"`
+	BranchOid     string                        `json:"branch_oid"`
+	Cached        bool                          `json:"cached"`
+	CheckedAt     string                        `json:"checked_at"`
+	ConflictFiles *[]string                     `json:"conflict_files,omitempty"`
+	Landed        bool                          `json:"landed"`
+	RepoRoot      string                        `json:"repo_root"`
+	Status        HerdrCoreLandedResponseStatus `json:"status"`
+}
+
+// HerdrCoreLandedResponseStatus defines model for HerdrCoreLandedResponse.Status.
+type HerdrCoreLandedResponseStatus string
+
 // HerdrCoreLoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
 type HerdrCoreLoginSession struct {
 	Gui               bool   `json:"gui"`
@@ -25145,11 +25964,142 @@ type HerdrCoreMachinesResponse struct {
 	Machines []HerdrCoreMachine `json:"machines"`
 }
 
+// HerdrCoreModelOption defines model for HerdrCoreModelOption.
+type HerdrCoreModelOption struct {
+	Agent         string   `json:"agent"`
+	DefaultEffort *string  `json:"default_effort,omitempty"`
+	DisplayName   string   `json:"display_name"`
+	Efforts       []string `json:"efforts"`
+	Fast          *bool    `json:"fast,omitempty"`
+	Id            string   `json:"id"`
+}
+
+// HerdrCoreModelsResponse defines model for HerdrCoreModelsResponse.
+type HerdrCoreModelsResponse struct {
+	Agent     *string                `json:"agent,omitempty"`
+	Cached    bool                   `json:"cached"`
+	FetchedAt string                 `json:"fetched_at"`
+	Models    []HerdrCoreModelOption `json:"models"`
+	Stale     bool                   `json:"stale"`
+}
+
+// HerdrCoreMutesPinsResponse defines model for HerdrCoreMutesPinsResponse.
+type HerdrCoreMutesPinsResponse struct {
+	MutedPanes      []string `json:"muted_panes"`
+	MutedWorkspaces []string `json:"muted_workspaces"`
+	PinnedPanes     []string `json:"pinned_panes"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+// HerdrCoreMutesUpdateRequest defines model for HerdrCoreMutesUpdateRequest.
+type HerdrCoreMutesUpdateRequest struct {
+	Address   *string `json:"address,omitempty"`
+	Muted     bool    `json:"muted"`
+	Workspace *string `json:"workspace,omitempty"`
+}
+
+// HerdrCorePermissionMode Unified permission policy for a herdr-core terminal.
+type HerdrCorePermissionMode string
+
+// HerdrCorePermissionModeRequest defines model for HerdrCorePermissionModeRequest.
+type HerdrCorePermissionModeRequest struct {
+	Address string `json:"address"`
+
+	// Mode Unified permission policy for a herdr-core terminal.
+	Mode HerdrCorePermissionMode `json:"mode"`
+}
+
+// HerdrCorePermissionModeResponse defines model for HerdrCorePermissionModeResponse.
+type HerdrCorePermissionModeResponse struct {
+	Address string `json:"address"`
+
+	// Mode Unified permission policy for a herdr-core terminal.
+	Mode      HerdrCorePermissionMode `json:"mode"`
+	UpdatedAt string                  `json:"updated_at"`
+}
+
+// HerdrCorePinsUpdateRequest defines model for HerdrCorePinsUpdateRequest.
+type HerdrCorePinsUpdateRequest struct {
+	Address string `json:"address"`
+	Pinned  bool   `json:"pinned"`
+}
+
 // HerdrCorePtyUsage Host PTY allocation telemetry and safety reserve margin.
 type HerdrCorePtyUsage struct {
 	Max     int `json:"max"`
 	Reserve int `json:"reserve"`
 	Used    int `json:"used"`
+}
+
+// HerdrCoreRecapRequest defines model for HerdrCoreRecapRequest.
+type HerdrCoreRecapRequest struct {
+	Address     string `json:"address"`
+	AwaySeconds *int64 `json:"away_seconds,omitempty"`
+	Force       *bool  `json:"force,omitempty"`
+}
+
+// HerdrCoreRecapResponse defines model for HerdrCoreRecapResponse.
+type HerdrCoreRecapResponse struct {
+	Address     string `json:"address"`
+	AwaySeconds int64  `json:"away_seconds"`
+	Eligible    bool   `json:"eligible"`
+	GeneratedAt string `json:"generated_at"`
+	Summary     string `json:"summary"`
+}
+
+// HerdrCoreRepliesRequest defines model for HerdrCoreRepliesRequest.
+type HerdrCoreRepliesRequest struct {
+	Address string `json:"address"`
+}
+
+// HerdrCoreRepliesResponse defines model for HerdrCoreRepliesResponse.
+type HerdrCoreRepliesResponse struct {
+	Address     string   `json:"address"`
+	Deduped     *bool    `json:"deduped,omitempty"`
+	GeneratedAt string   `json:"generated_at"`
+	Replies     []string `json:"replies"`
+	Turn        int64    `json:"turn"`
+}
+
+// HerdrCoreRewindMode defines model for HerdrCoreRewindMode.
+type HerdrCoreRewindMode string
+
+// HerdrCoreRewindPointsResponse defines model for HerdrCoreRewindPointsResponse.
+type HerdrCoreRewindPointsResponse struct {
+	Address string                     `json:"address"`
+	Points  []HerdrCoreCheckpointPoint `json:"points"`
+}
+
+// HerdrCoreRewindPreviewResponse defines model for HerdrCoreRewindPreviewResponse.
+type HerdrCoreRewindPreviewResponse struct {
+	AffectedFiles int      `json:"affected_files"`
+	CheckpointId  string   `json:"checkpoint_id"`
+	Files         []string `json:"files"`
+	LinesAdded    int      `json:"lines_added"`
+	LinesRemoved  int      `json:"lines_removed"`
+	MessageId     string   `json:"message_id"`
+}
+
+// HerdrCoreRewindRequest defines model for HerdrCoreRewindRequest.
+type HerdrCoreRewindRequest struct {
+	Address   string              `json:"address"`
+	Cwd       *string             `json:"cwd,omitempty"`
+	MessageId string              `json:"message_id"`
+	Mode      HerdrCoreRewindMode `json:"mode"`
+}
+
+// HerdrCoreRewindResponse defines model for HerdrCoreRewindResponse.
+type HerdrCoreRewindResponse struct {
+	Address          string              `json:"address"`
+	AffectedFiles    int                 `json:"affected_files"`
+	CodeRestored     bool                `json:"code_restored"`
+	ConversationCut  bool                `json:"conversation_cut"`
+	LinesAdded       int                 `json:"lines_added"`
+	LinesRemoved     int                 `json:"lines_removed"`
+	MessageId        string              `json:"message_id"`
+	Mode             HerdrCoreRewindMode `json:"mode"`
+	RewoundAt        string              `json:"rewound_at"`
+	UndoCheckpointId *string             `json:"undo_checkpoint_id,omitempty"`
 }
 
 // HerdrCoreRuleCondition Optional My Rules filter matching herdr-core event attributes.
@@ -25167,6 +26117,101 @@ type HerdrCoreRuleCondition struct {
 	Machine *string `json:"machine,omitempty"`
 }
 
+// HerdrCoreScheduleResumeDeleteResponse defines model for HerdrCoreScheduleResumeDeleteResponse.
+type HerdrCoreScheduleResumeDeleteResponse struct {
+	Deleted bool `json:"deleted"`
+}
+
+// HerdrCoreScheduleResumeRequest defines model for HerdrCoreScheduleResumeRequest.
+type HerdrCoreScheduleResumeRequest struct {
+	Address       string  `json:"address"`
+	ResetAt       *string `json:"reset_at,omitempty"`
+	ResumeCmd     *string `json:"resume_cmd,omitempty"`
+	SnoozeSeconds *int    `json:"snooze_seconds,omitempty"`
+	WindowKind    *string `json:"window_kind,omitempty"`
+}
+
+// HerdrCoreScheduleResumeResponse defines model for HerdrCoreScheduleResumeResponse.
+type HerdrCoreScheduleResumeResponse struct {
+	Resume HerdrCoreScheduledResumeItem `json:"resume"`
+}
+
+// HerdrCoreScheduledResumeItem defines model for HerdrCoreScheduledResumeItem.
+type HerdrCoreScheduledResumeItem struct {
+	Address      string                             `json:"address"`
+	CreatedAt    string                             `json:"created_at"`
+	LastFiredAt  *string                            `json:"last_fired_at,omitempty"`
+	ResetAt      *string                            `json:"reset_at,omitempty"`
+	ResumeAt     string                             `json:"resume_at"`
+	ResumeCmd    string                             `json:"resume_cmd"`
+	SnoozedUntil *string                            `json:"snoozed_until,omitempty"`
+	Status       HerdrCoreScheduledResumeItemStatus `json:"status"`
+	WindowKind   *string                            `json:"window_kind,omitempty"`
+}
+
+// HerdrCoreScheduledResumeItemStatus defines model for HerdrCoreScheduledResumeItem.Status.
+type HerdrCoreScheduledResumeItemStatus string
+
+// HerdrCoreScheduledSendDeleteResponse defines model for HerdrCoreScheduledSendDeleteResponse.
+type HerdrCoreScheduledSendDeleteResponse struct {
+	Deleted      bool `json:"deleted"`
+	RemovedCount int  `json:"removed_count"`
+}
+
+// HerdrCoreScheduledSendItem defines model for HerdrCoreScheduledSendItem.
+type HerdrCoreScheduledSendItem struct {
+	Address       string                           `json:"address"`
+	Attempts      int                              `json:"attempts"`
+	CreatedAt     string                           `json:"created_at"`
+	Id            string                           `json:"id"`
+	LastCheckedAt *string                          `json:"last_checked_at,omitempty"`
+	NextCheckAt   string                           `json:"next_check_at"`
+	ScheduledFor  string                           `json:"scheduled_for"`
+	Status        HerdrCoreScheduledSendItemStatus `json:"status"`
+	Text          string                           `json:"text"`
+}
+
+// HerdrCoreScheduledSendItemStatus defines model for HerdrCoreScheduledSendItem.Status.
+type HerdrCoreScheduledSendItemStatus string
+
+// HerdrCoreScheduledSendListResponse defines model for HerdrCoreScheduledSendListResponse.
+type HerdrCoreScheduledSendListResponse struct {
+	Items []HerdrCoreScheduledSendItem `json:"items"`
+}
+
+// HerdrCoreScheduledSendPutRequest defines model for HerdrCoreScheduledSendPutRequest.
+type HerdrCoreScheduledSendPutRequest struct {
+	Address      string  `json:"address"`
+	Id           *string `json:"id,omitempty"`
+	ScheduledFor *string `json:"scheduled_for,omitempty"`
+	Text         string  `json:"text"`
+}
+
+// HerdrCoreScheduledSendPutResponse defines model for HerdrCoreScheduledSendPutResponse.
+type HerdrCoreScheduledSendPutResponse struct {
+	Item HerdrCoreScheduledSendItem `json:"item"`
+}
+
+// HerdrCoreSearchHit defines model for HerdrCoreSearchHit.
+type HerdrCoreSearchHit struct {
+	Address    *string `json:"address,omitempty"`
+	Agent      *string `json:"agent,omitempty"`
+	ArchiveId  *string `json:"archive_id,omitempty"`
+	Cwd        *string `json:"cwd,omitempty"`
+	MessageId  *string `json:"message_id,omitempty"`
+	Score      int     `json:"score"`
+	SessionKey string  `json:"session_key"`
+	Snippet    string  `json:"snippet"`
+	Title      *string `json:"title,omitempty"`
+	UpdatedAt  *string `json:"updated_at,omitempty"`
+}
+
+// HerdrCoreSearchResponse defines model for HerdrCoreSearchResponse.
+type HerdrCoreSearchResponse struct {
+	Hits  []HerdrCoreSearchHit `json:"hits"`
+	Query string               `json:"query"`
+}
+
 // HerdrCoreSessionRepairResponse Result of an explicit owner-triggered macOS login session repair.
 type HerdrCoreSessionRepairResponse struct {
 	AlreadyHealthy   *bool `json:"already_healthy,omitempty"`
@@ -25179,6 +26224,22 @@ type HerdrCoreSessionRepairResponse struct {
 	Repaired     bool                   `json:"repaired"`
 }
 
+// HerdrCoreSleepSettings Owner opt-in tiered idle sleep and PTY emergency archive configuration (both automatic flags default to false).
+type HerdrCoreSleepSettings struct {
+	AutoSleepEnabled           bool `json:"auto_sleep_enabled"`
+	IdleTimeoutSeconds         int  `json:"idle_timeout_seconds"`
+	PtyEmergencyArchiveEnabled bool `json:"pty_emergency_archive_enabled"`
+	RestShellTimeoutSeconds    int  `json:"rest_shell_timeout_seconds"`
+}
+
+// HerdrCoreSleepSettingsUpdateRequest defines model for HerdrCoreSleepSettingsUpdateRequest.
+type HerdrCoreSleepSettingsUpdateRequest struct {
+	AutoSleepEnabled           *bool `json:"auto_sleep_enabled,omitempty"`
+	IdleTimeoutSeconds         *int  `json:"idle_timeout_seconds,omitempty"`
+	PtyEmergencyArchiveEnabled *bool `json:"pty_emergency_archive_enabled,omitempty"`
+	RestShellTimeoutSeconds    *int  `json:"rest_shell_timeout_seconds,omitempty"`
+}
+
 // HerdrCoreStatusResponse defines model for HerdrCoreStatusResponse.
 type HerdrCoreStatusResponse struct {
 	Available    bool   `json:"available"`
@@ -25186,7 +26247,7 @@ type HerdrCoreStatusResponse struct {
 	CoreId       string `json:"core_id"`
 	CoreName     string `json:"core_name"`
 
-	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2, herdr_core_sleep_v1, herdr_core_archive_v1, herdr_core_rewind_v1, herdr_core_search_v1).
 	Features      *[]string `json:"features,omitempty"`
 	FinishedCount int       `json:"finished_count"`
 	LiveCount     int       `json:"live_count"`
@@ -25240,10 +26301,22 @@ type HerdrCoreTerminal struct {
 	Labels map[string]string        `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
-	Machine  string                   `json:"machine"`
-	Name     string                   `json:"name"`
-	Parent   string                   `json:"parent"`
-	Rows     int                      `json:"rows"`
+	Machine string `json:"machine"`
+
+	// Muted Whether proactive phone push notifications are muted for this terminal or its workspace.
+	Muted  *bool  `json:"muted,omitempty"`
+	Name   string `json:"name"`
+	Parent string `json:"parent"`
+
+	// PermissionMode Unified permission policy for a herdr-core terminal.
+	PermissionMode *HerdrCorePermissionMode `json:"permission_mode,omitempty"`
+
+	// Pinned Whether this terminal is pinned across devices.
+	Pinned *bool `json:"pinned,omitempty"`
+	Rows   int   `json:"rows"`
+
+	// Sleeping Whether this terminal is currently in opt-in idle sleep or rest-shell state.
+	Sleeping *bool                    `json:"sleeping,omitempty"`
 	State    HerdrCoreTerminalState   `json:"state"`
 	Status   *HerdrCoreTerminalStatus `json:"status"`
 	StatusMs int64                    `json:"status_ms"`
@@ -25980,6 +27053,85 @@ type LibraryDocumentSelection struct {
 
 // LibraryDocumentSelectionView defines model for LibraryDocumentSelection.View.
 type LibraryDocumentSelectionView string
+
+// LibraryGalleryClearRequest defines model for LibraryGalleryClearRequest.
+type LibraryGalleryClearRequest struct {
+	Origin *LibraryGalleryOriginFilter `json:"origin,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// LibraryGalleryClearResult defines model for LibraryGalleryClearResult.
+type LibraryGalleryClearResult struct {
+	HiddenCount int `json:"hidden_count"`
+}
+
+// LibraryGalleryItem defines model for LibraryGalleryItem.
+type LibraryGalleryItem struct {
+	Author UnifiedDocumentActor `json:"author"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id     `json:"document_version_id"`
+	Filename          string `json:"filename"`
+	ImageHeight       *int   `json:"image_height,omitempty"`
+	ImageWidth        *int   `json:"image_width,omitempty"`
+	MediaType         string `json:"media_type"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id                       `json:"message_id"`
+	Origin    LibraryGalleryItemOrigin `json:"origin"`
+
+	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentRoomId *Id `json:"parent_room_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id     `json:"room_id"`
+	RoomName  string `json:"room_name"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// LibraryGalleryItemOrigin defines model for LibraryGalleryItemOrigin.
+type LibraryGalleryItemOrigin string
+
+// LibraryGalleryOriginFilter defines model for LibraryGalleryOriginFilter.
+type LibraryGalleryOriginFilter string
+
+// LibraryGalleryPage defines model for LibraryGalleryPage.
+type LibraryGalleryPage struct {
+	HiddenCount *int                        `json:"hidden_count,omitempty"`
+	Items       []LibraryGalleryItem        `json:"items"`
+	Page        PageMeta                    `json:"page"`
+	Rooms       []LibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                         `json:"total_count"`
+}
+
+// LibraryGalleryRestoreAllResult defines model for LibraryGalleryRestoreAllResult.
+type LibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// LibraryGalleryRestoreResult defines model for LibraryGalleryRestoreResult.
+type LibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
+}
+
+// LibraryGalleryRoomSummary defines model for LibraryGalleryRoomSummary.
+type LibraryGalleryRoomSummary struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id     `json:"id"`
+	ImageCount int    `json:"image_count"`
+	Name       string `json:"name"`
+}
 
 // LibraryTrashDocument defines model for LibraryTrashDocument.
 type LibraryTrashDocument struct {
@@ -26962,6 +28114,9 @@ type LocalComputerPage struct {
 type LocalComputerRuntime struct {
 	// AccountEmail Optional non-secret active login email observed for this Runtime on the Computer.
 	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AvailableCommands Optional slash commands advertised by an ACP Runtime (such as Antigravity) via available_commands_update. Omitted when none were reported.
+	AvailableCommands *[]RuntimeCommand `json:"available_commands,omitempty"`
 
 	// AvailableVersion Newer pinned version available for one-click update on this Computer when strictly higher than the active version.
 	AvailableVersion *string                          `json:"available_version,omitempty"`
@@ -29817,6 +30972,8 @@ type MarkPersonalMomentsSeenResponse struct {
 
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
+	// CanRegenerate True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary.
+	CanRegenerate       *bool     `json:"can_regenerate,omitempty"`
 	CaptureId           string    `json:"capture_id"`
 	RecordingDocumentId string    `json:"recording_document_id"`
 	RecordingFilename   string    `json:"recording_filename"`
@@ -29824,8 +30981,9 @@ type MeetingFiles struct {
 	StartedAt           time.Time `json:"started_at"`
 
 	// SummaryPath Reader-facing Markdown path under timeline/meetings in the personal memory tree.
-	SummaryPath  *string `json:"summary_path,omitempty"`
-	SummaryReady bool    `json:"summary_ready"`
+	SummaryPath   *string               `json:"summary_path,omitempty"`
+	SummaryReady  bool                  `json:"summary_ready"`
+	SummaryStatus *MeetingSummaryStatus `json:"summary_status,omitempty"`
 
 	// Title Generated meeting title from ready quick notes when available.
 	Title                *string `json:"title,omitempty"`
@@ -29842,6 +31000,15 @@ type MeetingNotesSegment struct {
 	Content string `json:"content"`
 	Type    string `json:"type"`
 }
+
+// MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
+type MeetingSummaryRegenerateResult struct {
+	CaptureId     string               `json:"capture_id"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+}
+
+// MeetingSummaryStatus defines model for MeetingSummaryStatus.
+type MeetingSummaryStatus string
 
 // MemberAddedNotice The Message author added this Human or Agent to the Room.
 type MemberAddedNotice struct {
@@ -29888,6 +31055,9 @@ type Message struct {
 	// Attachments Ordered exact immutable Document Versions attached to this Message.
 	Attachments []MessageAttachment `json:"attachments"`
 	Author      ActorRef            `json:"author"`
+
+	// CancelGoal Present and true when a Human steer Message explicitly requests soft-cancelling an active Goal Run so the Agent wraps up gracefully and transitions goal_state to cancelled.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
 
 	// Card A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; all AnotherMe setup kinds use profile_setup.
 	Card *DecisionRequestedMessageCard `json:"card,omitempty"`
@@ -29942,8 +31112,11 @@ type Message struct {
 	RoomSeq *int64 `json:"room_seq,omitempty"`
 
 	// RoutineName Human-only display label for an Agent Message produced by a fired Room Routine. Omitted when provenance or the name is unavailable.
-	RoutineName *string          `json:"routine_name,omitempty"`
-	Segments    []MessageSegment `json:"segments"`
+	RoutineName *string `json:"routine_name,omitempty"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
@@ -30129,6 +31302,9 @@ type MessageCreateRequest struct {
 	// AttachmentUploadIds Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order.
 	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
+	// CancelGoal Optional soft-cancel flag for steer Messages targeting an active Goal Run. Requires delivery_mode='steer'.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
+
 	// ContextDocumentVersionIds Ordered exact Document Versions selected as immutable Agent context. TeamHub derives provenance from each Version, requires the current Human to remain authorized for both the source Room and this target Room, and persists the Versions as Message attachments without downloading or re-uploading their bytes. A later Version of the same Document never changes this selection.
 	ContextDocumentVersionIds *[]Id `json:"context_document_version_ids,omitempty"`
 
@@ -30148,9 +31324,12 @@ type MessageCreateRequest struct {
 	} `json:"expected_membership,omitempty"`
 
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
-	MessageKind *MessageKind     `json:"message_kind,omitempty"`
-	RawMessage  string           `json:"raw_message"`
-	Segments    []MessageSegment `json:"segments"`
+	MessageKind *MessageKind `json:"message_kind,omitempty"`
+	RawMessage  string       `json:"raw_message"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -30393,8 +31572,14 @@ type MobileRelayNodeList struct {
 	// LinksOff TEAMHUB_MOBILE_RELAY_URL is set to off/empty on this computer, or it runs on the public development seed, so it keeps no Relay link whatever the list says.
 	LinksOff bool `json:"links_off"`
 
+	// ManualVirtualNetHosts Host-configured manual virtual LAN IPv4 addresses or hostnames merged ahead of auto-discovered virtual LAN candidates.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
+
 	// TailscaleAddresses Shared overlay IPv4 addresses (RFC 6598, 100.64.0.0/10, such as Tailscale) where this computer accepts direct phone connections now.
 	TailscaleAddresses *[]string `json:"tailscale_addresses,omitempty"`
+
+	// VpnAddresses Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird, Nebula, plus host-configured manual virtual LAN addresses) where this computer accepts direct Noise_XK phone connections now.
+	VpnAddresses *[]string `json:"vpn_addresses,omitempty"`
 }
 
 // ModelSourceAffectedAgent One Agent deferred or skipped by a model-source switch.
@@ -30769,6 +31954,47 @@ type NotionResourcePage struct {
 	Resources  []NotionResource `json:"resources"`
 }
 
+// ObsidianJsonCanvasDocument JSON Canvas 1.0 specification document containing only redacted titles, minimal-disclosure status summaries, group frames, and safe edge labels.
+type ObsidianJsonCanvasDocument struct {
+	Edges []ObsidianJsonCanvasEdge `json:"edges"`
+	Nodes []ObsidianJsonCanvasNode `json:"nodes"`
+}
+
+// ObsidianJsonCanvasEdge defines model for ObsidianJsonCanvasEdge.
+type ObsidianJsonCanvasEdge struct {
+	Color    *string                 `json:"color,omitempty"`
+	FromEnd  *ObsidianJsonCanvasEnd  `json:"fromEnd,omitempty"`
+	FromNode string                  `json:"fromNode"`
+	FromSide *ObsidianJsonCanvasSide `json:"fromSide,omitempty"`
+	Id       string                  `json:"id"`
+	Label    *string                 `json:"label,omitempty"`
+	ToEnd    *ObsidianJsonCanvasEnd  `json:"toEnd,omitempty"`
+	ToNode   string                  `json:"toNode"`
+	ToSide   *ObsidianJsonCanvasSide `json:"toSide,omitempty"`
+}
+
+// ObsidianJsonCanvasEnd defines model for ObsidianJsonCanvasEnd.
+type ObsidianJsonCanvasEnd string
+
+// ObsidianJsonCanvasNode defines model for ObsidianJsonCanvasNode.
+type ObsidianJsonCanvasNode struct {
+	Color  *string                    `json:"color,omitempty"`
+	Height int                        `json:"height"`
+	Id     string                     `json:"id"`
+	Label  *string                    `json:"label,omitempty"`
+	Text   *string                    `json:"text,omitempty"`
+	Type   ObsidianJsonCanvasNodeType `json:"type"`
+	Width  int                        `json:"width"`
+	X      int                        `json:"x"`
+	Y      int                        `json:"y"`
+}
+
+// ObsidianJsonCanvasNodeType defines model for ObsidianJsonCanvasNodeType.
+type ObsidianJsonCanvasNodeType string
+
+// ObsidianJsonCanvasSide defines model for ObsidianJsonCanvasSide.
+type ObsidianJsonCanvasSide string
+
 // OffboardEnterpriseMemberRequest defines model for OffboardEnterpriseMemberRequest.
 type OffboardEnterpriseMemberRequest struct {
 	Reason *string `json:"reason,omitempty"`
@@ -30779,6 +32005,186 @@ type OffboardEnterpriseMemberResponse struct {
 	Member                      EnterpriseMember `json:"member"`
 	RevokedInferenceTokensCount int64            `json:"revoked_inference_tokens_count"`
 	RevokedSessionsCount        int64            `json:"revoked_sessions_count"`
+}
+
+// OpsCanvasConflict defines model for OpsCanvasConflict.
+type OpsCanvasConflict struct {
+	ConflictId string `json:"conflictId"`
+	NodeA      string `json:"nodeA"`
+	NodeB      string `json:"nodeB"`
+
+	// ReasonKind Real observable concurrent resource occupancy conflict cause.
+	ReasonKind OpsCanvasConflictReasonKind `json:"reasonKind"`
+
+	// ResourceKey Redacted canonical resource identifier shared by both active nodes.
+	ResourceKey string `json:"resourceKey"`
+
+	// Severity Severity of a detected concurrent occupancy conflict.
+	Severity OpsCanvasConflictSeverity `json:"severity"`
+}
+
+// OpsCanvasConflictReasonKind Real observable concurrent resource occupancy conflict cause.
+type OpsCanvasConflictReasonKind string
+
+// OpsCanvasConflictSeverity Severity of a detected concurrent occupancy conflict.
+type OpsCanvasConflictSeverity string
+
+// OpsCanvasEdge defines model for OpsCanvasEdge.
+type OpsCanvasEdge struct {
+	FromNodeId string `json:"fromNodeId"`
+	Id         string `json:"id"`
+
+	// Kind Directed relationship kind connecting two topology nodes.
+	Kind     OpsCanvasEdgeKind `json:"kind"`
+	Label    *string           `json:"label,omitempty"`
+	ToNodeId string            `json:"toNodeId"`
+}
+
+// OpsCanvasEdgeKind Directed relationship kind connecting two topology nodes.
+type OpsCanvasEdgeKind string
+
+// OpsCanvasGroupGeometry defines model for OpsCanvasGroupGeometry.
+type OpsCanvasGroupGeometry struct {
+	Color   *string   `json:"color,omitempty"`
+	Height  float64   `json:"height"`
+	Id      string    `json:"id"`
+	Label   string    `json:"label"`
+	NodeIds *[]string `json:"nodeIds,omitempty"`
+	Width   float64   `json:"width"`
+	X       float64   `json:"x"`
+	Y       float64   `json:"y"`
+}
+
+// OpsCanvasLayout defines model for OpsCanvasLayout.
+type OpsCanvasLayout struct {
+	Groups    []OpsCanvasGroupGeometry         `json:"groups"`
+	Nodes     map[string]OpsCanvasNodeGeometry `json:"nodes"`
+	UpdatedAt time.Time                        `json:"updatedAt"`
+	Version   int                              `json:"version"`
+
+	// ViewMode Persisted canvas view mode preference.
+	ViewMode OpsCanvasViewMode  `json:"viewMode"`
+	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
+}
+
+// OpsCanvasLayoutUpdateRequest defines model for OpsCanvasLayoutUpdateRequest.
+type OpsCanvasLayoutUpdateRequest struct {
+	Groups  *[]OpsCanvasGroupGeometry        `json:"groups,omitempty"`
+	Nodes   map[string]OpsCanvasNodeGeometry `json:"nodes"`
+	Version *int                             `json:"version,omitempty"`
+
+	// ViewMode Persisted canvas view mode preference.
+	ViewMode *OpsCanvasViewMode `json:"viewMode,omitempty"`
+	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
+}
+
+// OpsCanvasNode defines model for OpsCanvasNode.
+type OpsCanvasNode struct {
+	AgentId      *string  `json:"agentId,omitempty"`
+	ApprovalId   *string  `json:"approvalId,omitempty"`
+	AutomationId *string  `json:"automationId,omitempty"`
+	BlockedBy    []string `json:"blockedBy"`
+
+	// Id Canonical node identifier scoped within the tenant snapshot (for example room:<id>, task:<id>).
+	Id string `json:"id"`
+
+	// Kind Topology node category represented on the Agent Operations Canvas.
+	Kind         OpsCanvasNodeKind `json:"kind"`
+	ParentRoomId *string           `json:"parentRoomId,omitempty"`
+	RoomId       *string           `json:"roomId,omitempty"`
+	RunId        *string           `json:"runId,omitempty"`
+
+	// Status Real observable lifecycle status of a topology node.
+	Status OpsCanvasNodeStatus `json:"status"`
+
+	// Summary Minimal-disclosure redacted single-line status summary.
+	Summary string  `json:"summary"`
+	TaskId  *string `json:"taskId,omitempty"`
+
+	// Title Redacted display title for the node.
+	Title     string             `json:"title"`
+	Triggers  []OpsCanvasTrigger `json:"triggers"`
+	UpdatedAt time.Time          `json:"updatedAt"`
+}
+
+// OpsCanvasNodeGeometry defines model for OpsCanvasNodeGeometry.
+type OpsCanvasNodeGeometry struct {
+	Height float64 `json:"height"`
+	Width  float64 `json:"width"`
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+}
+
+// OpsCanvasNodeKind Topology node category represented on the Agent Operations Canvas.
+type OpsCanvasNodeKind string
+
+// OpsCanvasNodeStatus Real observable lifecycle status of a topology node.
+type OpsCanvasNodeStatus string
+
+// OpsCanvasQueueAfterCancelResponse defines model for OpsCanvasQueueAfterCancelResponse.
+type OpsCanvasQueueAfterCancelResponse struct {
+	CancelledAt time.Time          `json:"cancelledAt"`
+	Rule        OpsCanvasQueueRule `json:"rule"`
+	RuleId      string             `json:"ruleId"`
+
+	// Status Lifecycle status of an idempotent queue-after dependency rule.
+	Status OpsCanvasQueueRuleStatus `json:"status"`
+}
+
+// OpsCanvasQueueAfterMutationResponse defines model for OpsCanvasQueueAfterMutationResponse.
+type OpsCanvasQueueAfterMutationResponse struct {
+	IdempotentReplay bool               `json:"idempotentReplay"`
+	Rule             OpsCanvasQueueRule `json:"rule"`
+}
+
+// OpsCanvasQueueRule defines model for OpsCanvasQueueRule.
+type OpsCanvasQueueRule struct {
+	CancelledAt  *time.Time `json:"cancelledAt,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	Note         *string    `json:"note,omitempty"`
+	OperationId  string     `json:"operationId"`
+	QueuedNodeId string     `json:"queuedNodeId"`
+	RuleId       string     `json:"ruleId"`
+
+	// Status Lifecycle status of an idempotent queue-after dependency rule.
+	Status        OpsCanvasQueueRuleStatus `json:"status"`
+	TriggeredAt   *time.Time               `json:"triggeredAt,omitempty"`
+	UpdatedAt     time.Time                `json:"updatedAt"`
+	WaitForNodeId string                   `json:"waitForNodeId"`
+}
+
+// OpsCanvasQueueRuleStatus Lifecycle status of an idempotent queue-after dependency rule.
+type OpsCanvasQueueRuleStatus string
+
+// OpsCanvasSnapshotResponse defines model for OpsCanvasSnapshotResponse.
+type OpsCanvasSnapshotResponse struct {
+	Conflicts   []OpsCanvasConflict  `json:"conflicts"`
+	Edges       []OpsCanvasEdge      `json:"edges"`
+	GeneratedAt time.Time            `json:"generatedAt"`
+	Layout      OpsCanvasLayout      `json:"layout"`
+	Nodes       []OpsCanvasNode      `json:"nodes"`
+	QueueRules  []OpsCanvasQueueRule `json:"queueRules"`
+	Revision    string               `json:"revision"`
+}
+
+// OpsCanvasTrigger defines model for OpsCanvasTrigger.
+type OpsCanvasTrigger struct {
+	DeliveryTarget *string `json:"deliveryTarget,omitempty"`
+
+	// Source Redacted trigger source descriptor (for example schedule:daily, event:webhook, handoff).
+	Source        string  `json:"source"`
+	TargetAgentId *string `json:"targetAgentId,omitempty"`
+	TargetRoomId  *string `json:"targetRoomId,omitempty"`
+}
+
+// OpsCanvasViewMode Persisted canvas view mode preference.
+type OpsCanvasViewMode string
+
+// OpsCanvasViewport defines model for OpsCanvasViewport.
+type OpsCanvasViewport struct {
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+	Zoom float64 `json:"zoom"`
 }
 
 // PageMeta defines model for PageMeta.
@@ -31708,6 +33114,9 @@ type PhonePairingCode struct {
 
 	// Relays Every Relay node this computer keeps a link to now, in list order.
 	Relays *[]MobileRelayEndpoint `json:"relays,omitempty"`
+
+	// VpnUrls ws origins the computer answers on over discovered or configured virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula).
+	VpnUrls *[]string `json:"vpn_urls,omitempty"`
 }
 
 // PhonePlatform defines model for PhonePlatform.
@@ -32170,6 +33579,28 @@ type PromotePersonalIdeaRequest struct {
 type PromotePersonalIdeaResponse struct {
 	Goal PersonalGoal `json:"goal"`
 	Idea PersonalIdea `json:"idea"`
+}
+
+// PromptOptimizeMode defines model for PromptOptimizeMode.
+type PromptOptimizeMode string
+
+// PromptOptimizeRequest defines model for PromptOptimizeRequest.
+type PromptOptimizeRequest struct {
+	// LocalOnly When true, only bound local models may process the draft; cloud models are never called. Server-side Air-Gap or enterprise cloud-block policies also force local_only.
+	LocalOnly *bool               `json:"local_only,omitempty"`
+	Mode      *PromptOptimizeMode `json:"mode,omitempty"`
+
+	// Prompt Unsent draft prompt to refine without persisting to any Room or log.
+	Prompt string `json:"prompt"`
+
+	// RoomId Optional Room ID used to verify membership and prefer the Room's active model.
+	RoomId *string `json:"room_id,omitempty"`
+}
+
+// PromptOptimizeResponse defines model for PromptOptimizeResponse.
+type PromptOptimizeResponse struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
 }
 
 // ProposeTrustFileTransferRequest defines model for ProposeTrustFileTransferRequest.
@@ -33331,6 +34762,9 @@ type RoomRunStatus struct {
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
 
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional count of active or queued runs ahead of a starting Run waiting to run.
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -34004,6 +35438,25 @@ type RunLocalHealthCheckupResponse struct {
 	Report LocalHealthReport `json:"report"`
 }
 
+// RuntimeCommand defines model for RuntimeCommand.
+type RuntimeCommand struct {
+	Description *string              `json:"description,omitempty"`
+	Input       *RuntimeCommandInput `json:"input,omitempty"`
+	Name        string               `json:"name"`
+}
+
+// RuntimeCommandInput defines model for RuntimeCommandInput.
+type RuntimeCommandInput struct {
+	Hint *string `json:"hint,omitempty"`
+}
+
+// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+type RuntimeDirectives struct {
+	Commands   []string `json:"commands"`
+	PromptBody *string  `json:"prompt_body,omitempty"`
+	Runtime    *string  `json:"runtime,omitempty"`
+}
+
 // RuntimePermissionComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
 type RuntimePermissionComputerApp struct {
 	AppName     string `json:"app_name"`
@@ -34540,7 +35993,9 @@ type SideChatSummary struct {
 
 // SideChatUpdateRequest defines model for SideChatUpdateRequest.
 type SideChatUpdateRequest struct {
-	Archived *bool `json:"archived,omitempty"`
+	// ArchiveIfIdle Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers.
+	ArchiveIfIdle *bool `json:"archive_if_idle,omitempty"`
+	Archived      *bool `json:"archived,omitempty"`
 
 	// ClearReasoningEffortOverride When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort.
 	ClearReasoningEffortOverride *bool `json:"clear_reasoning_effort_override,omitempty"`
@@ -36641,6 +38096,14 @@ type UpdateLocalHealthPolicyResponse struct {
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// UpdateMobileRelaysRequest defines model for UpdateMobileRelaysRequest.
+type UpdateMobileRelaysRequest struct {
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ManualVirtualNetHosts Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE.
+	ManualVirtualNetHosts *[]string `json:"manual_virtual_net_hosts,omitempty"`
 }
 
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
@@ -39024,6 +40487,13 @@ type VoiceProviderKeyRefused = VoiceProviderKeyErrorResponse
 // sessionCookieContextKey is the context key for sessionCookie security scheme
 type sessionCookieContextKey string
 
+// GetHerdrCoreArchiveConversationParams defines parameters for GetHerdrCoreArchiveConversation.
+type GetHerdrCoreArchiveConversationParams struct {
+	Id     string `form:"id" json:"id"`
+	Before *int64 `form:"before,omitempty" json:"before,omitempty"`
+	Limit  *int   `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // AttachHerdrCoreTerminalParams defines parameters for AttachHerdrCoreTerminal.
 type AttachHerdrCoreTerminalParams struct {
 	Address      string `form:"address" json:"address"`
@@ -39046,6 +40516,61 @@ type PutHerdrCoreDocParams struct {
 	On *string `form:"on,omitempty" json:"on,omitempty"`
 }
 
+// CheckHerdrCoreLandedParams defines parameters for CheckHerdrCoreLanded.
+type CheckHerdrCoreLandedParams struct {
+	Cwd    string  `form:"cwd" json:"cwd"`
+	Branch *string `form:"branch,omitempty" json:"branch,omitempty"`
+	Base   *string `form:"base,omitempty" json:"base,omitempty"`
+}
+
+// ListHerdrCoreModelsParams defines parameters for ListHerdrCoreModels.
+type ListHerdrCoreModelsParams struct {
+	Agent *string `form:"agent,omitempty" json:"agent,omitempty"`
+	Cwd   *string `form:"cwd,omitempty" json:"cwd,omitempty"`
+	Fast  *bool   `form:"fast,omitempty" json:"fast,omitempty"`
+}
+
+// GetHerdrCoreRecapParams defines parameters for GetHerdrCoreRecap.
+type GetHerdrCoreRecapParams struct {
+	Address     string `form:"address" json:"address"`
+	AwaySeconds *int64 `form:"away_seconds,omitempty" json:"away_seconds,omitempty"`
+}
+
+// ListHerdrCoreRewindPointsParams defines parameters for ListHerdrCoreRewindPoints.
+type ListHerdrCoreRewindPointsParams struct {
+	Address string  `form:"address" json:"address"`
+	Cwd     *string `form:"cwd,omitempty" json:"cwd,omitempty"`
+}
+
+// PreviewHerdrCoreRewindParams defines parameters for PreviewHerdrCoreRewind.
+type PreviewHerdrCoreRewindParams struct {
+	Address   string  `form:"address" json:"address"`
+	MessageId string  `form:"message_id" json:"message_id"`
+	Cwd       *string `form:"cwd,omitempty" json:"cwd,omitempty"`
+}
+
+// DeleteHerdrCoreScheduledResumeParams defines parameters for DeleteHerdrCoreScheduledResume.
+type DeleteHerdrCoreScheduledResumeParams struct {
+	Address string `form:"address" json:"address"`
+}
+
+// DeleteHerdrCoreScheduledSendParams defines parameters for DeleteHerdrCoreScheduledSend.
+type DeleteHerdrCoreScheduledSendParams struct {
+	Id      *string `form:"id,omitempty" json:"id,omitempty"`
+	Address *string `form:"address,omitempty" json:"address,omitempty"`
+}
+
+// ListHerdrCoreScheduledSendsParams defines parameters for ListHerdrCoreScheduledSends.
+type ListHerdrCoreScheduledSendsParams struct {
+	Address *string `form:"address,omitempty" json:"address,omitempty"`
+}
+
+// SearchHerdrCoreSessionsParams defines parameters for SearchHerdrCoreSessions.
+type SearchHerdrCoreSessionsParams struct {
+	Q     string `form:"q" json:"q"`
+	Limit *int   `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // DeleteHerdrCoreTerminalParams defines parameters for DeleteHerdrCoreTerminal.
 type DeleteHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
@@ -39054,6 +40579,28 @@ type DeleteHerdrCoreTerminalParams struct {
 // GetHerdrCoreTerminalParams defines parameters for GetHerdrCoreTerminal.
 type GetHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
+}
+
+// GetHerdrCoreTerminalConversationParams defines parameters for GetHerdrCoreTerminalConversation.
+type GetHerdrCoreTerminalConversationParams struct {
+	Address string `form:"address" json:"address"`
+	Before  *int64 `form:"before,omitempty" json:"before,omitempty"`
+	Since   *int64 `form:"since,omitempty" json:"since,omitempty"`
+	Limit   *int   `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// StreamHerdrCoreTerminalConversationParams defines parameters for StreamHerdrCoreTerminalConversation.
+type StreamHerdrCoreTerminalConversationParams struct {
+	Address string `form:"address" json:"address"`
+	From    *int64 `form:"from,omitempty" json:"from,omitempty"`
+}
+
+// GetHerdrCoreTerminalSubagentConversationParams defines parameters for GetHerdrCoreTerminalSubagentConversation.
+type GetHerdrCoreTerminalSubagentConversationParams struct {
+	Address string `form:"address" json:"address"`
+	ToolId  string `form:"tool_id" json:"tool_id"`
+	Before  *int64 `form:"before,omitempty" json:"before,omitempty"`
+	Limit   *int   `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // ReadHerdrCoreTerminalParams defines parameters for ReadHerdrCoreTerminal.
@@ -39670,6 +41217,16 @@ type GetNeedsYouInboxParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListLibraryGalleryImagesParams defines parameters for ListLibraryGalleryImages.
+type ListLibraryGalleryImagesParams struct {
+	Cursor     *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Origin     *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                     `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                       `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
+}
+
 // ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
 type ListLibraryTrashDocumentsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -40210,8 +41767,44 @@ type GetVoiceCompanionMeetingCoachStateParams struct {
 	Category *string `form:"category,omitempty" json:"category,omitempty"`
 }
 
+// CreateHerdrCoreArchiveJSONRequestBody defines body for CreateHerdrCoreArchive for application/json ContentType.
+type CreateHerdrCoreArchiveJSONRequestBody = HerdrCoreArchiveCreateRequest
+
+// ReopenHerdrCoreArchiveJSONRequestBody defines body for ReopenHerdrCoreArchive for application/json ContentType.
+type ReopenHerdrCoreArchiveJSONRequestBody = HerdrCoreArchiveReopenRequest
+
+// BranchHerdrCoreSessionJSONRequestBody defines body for BranchHerdrCoreSession for application/json ContentType.
+type BranchHerdrCoreSessionJSONRequestBody = HerdrCoreBranchRequest
+
 // PutHerdrCoreDocJSONRequestBody defines body for PutHerdrCoreDoc for application/json ContentType.
 type PutHerdrCoreDocJSONRequestBody = HerdrCoreDocPutRequest
+
+// UpdateHerdrCoreMutesJSONRequestBody defines body for UpdateHerdrCoreMutes for application/json ContentType.
+type UpdateHerdrCoreMutesJSONRequestBody = HerdrCoreMutesUpdateRequest
+
+// SetHerdrCorePermissionModeJSONRequestBody defines body for SetHerdrCorePermissionMode for application/json ContentType.
+type SetHerdrCorePermissionModeJSONRequestBody = HerdrCorePermissionModeRequest
+
+// UpdateHerdrCorePinsJSONRequestBody defines body for UpdateHerdrCorePins for application/json ContentType.
+type UpdateHerdrCorePinsJSONRequestBody = HerdrCorePinsUpdateRequest
+
+// GenerateHerdrCoreRecapJSONRequestBody defines body for GenerateHerdrCoreRecap for application/json ContentType.
+type GenerateHerdrCoreRecapJSONRequestBody = HerdrCoreRecapRequest
+
+// SuggestHerdrCoreRepliesJSONRequestBody defines body for SuggestHerdrCoreReplies for application/json ContentType.
+type SuggestHerdrCoreRepliesJSONRequestBody = HerdrCoreRepliesRequest
+
+// ExecuteHerdrCoreRewindJSONRequestBody defines body for ExecuteHerdrCoreRewind for application/json ContentType.
+type ExecuteHerdrCoreRewindJSONRequestBody = HerdrCoreRewindRequest
+
+// ScheduleHerdrCoreResumeJSONRequestBody defines body for ScheduleHerdrCoreResume for application/json ContentType.
+type ScheduleHerdrCoreResumeJSONRequestBody = HerdrCoreScheduleResumeRequest
+
+// PutHerdrCoreScheduledSendJSONRequestBody defines body for PutHerdrCoreScheduledSend for application/json ContentType.
+type PutHerdrCoreScheduledSendJSONRequestBody = HerdrCoreScheduledSendPutRequest
+
+// UpdateHerdrCoreSleepSettingsJSONRequestBody defines body for UpdateHerdrCoreSleepSettings for application/json ContentType.
+type UpdateHerdrCoreSleepSettingsJSONRequestBody = HerdrCoreSleepSettingsUpdateRequest
 
 // InterruptHerdrCoreTerminalJSONRequestBody defines body for InterruptHerdrCoreTerminal for application/json ContentType.
 type InterruptHerdrCoreTerminalJSONRequestBody = HerdrCoreTerminalInterruptRequest
@@ -40397,7 +41990,7 @@ type PutPhonePushGrantJSONRequestBody = PhonePushGrantRequest
 type PutPhonePushPreferencesJSONRequestBody = PhonePushPreferences
 
 // UpdateMobileRelaysJSONRequestBody defines body for UpdateMobileRelays for application/json ContentType.
-type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelayNodeRequest
+type UpdateMobileRelaysJSONRequestBody = UpdateMobileRelaysRequest
 
 // CreateMobileRelayNodeJSONRequestBody defines body for CreateMobileRelayNode for application/json ContentType.
 type CreateMobileRelayNodeJSONRequestBody = CreateMobileRelayNodeRequest
@@ -40723,6 +42316,9 @@ type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
 // UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
 type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
 
+// ClearLibraryGalleryImagesJSONRequestBody defines body for ClearLibraryGalleryImages for application/json ContentType.
+type ClearLibraryGalleryImagesJSONRequestBody = LibraryGalleryClearRequest
+
 // PurgeLibraryTrashDocumentsJSONRequestBody defines body for PurgeLibraryTrashDocuments for application/json ContentType.
 type PurgeLibraryTrashDocumentsJSONRequestBody = LibraryTrashPurgeRequest
 
@@ -40930,6 +42526,12 @@ type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 // ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
 type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest
 
+// PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
+type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
+
+// CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
+type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
 // CreatePersonalProfileGenerationJSONRequestBody defines body for CreatePersonalProfileGeneration for application/json ContentType.
 type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationCreateRequest
 
@@ -41016,6 +42618,9 @@ type ReplyLivePanelBlockJSONRequestBody = LivePanelReplyRequest
 
 // CreateLivePanelShareJSONRequestBody defines body for CreateLivePanelShare for application/json ContentType.
 type CreateLivePanelShareJSONRequestBody = CreateLivePanelShareRequest
+
+// OptimizePromptJSONRequestBody defines body for OptimizePrompt for application/json ContentType.
+type OptimizePromptJSONRequestBody = PromptOptimizeRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

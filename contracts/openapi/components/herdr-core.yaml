@@ -131,6 +131,18 @@ components:
           nullable: true
         health:
           $ref: "#/components/schemas/HerdrCoreTerminalHealth"
+        muted:
+          type: boolean
+          description: Whether proactive phone push notifications are muted for this terminal or its workspace.
+        pinned:
+          type: boolean
+          description: Whether this terminal is pinned across devices.
+        sleeping:
+          type: boolean
+          description: Whether this terminal is currently in opt-in idle sleep or rest-shell state.
+        permission_mode:
+          $ref: "#/components/schemas/HerdrCorePermissionMode"
+          description: Unified permission mode configured for this terminal.
     HerdrCoreTerminalHealth:
       type: object
       additionalProperties: false
@@ -326,7 +338,7 @@ components:
           items:
             type: string
             maxLength: 128
-          description: Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+          description: Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2, herdr_core_sleep_v1, herdr_core_archive_v1, herdr_core_rewind_v1, herdr_core_search_v1).
         login_session:
           $ref: "#/components/schemas/HerdrCoreLoginSession"
         pty_usage:
@@ -724,6 +736,9 @@ components:
         - doc_set
         - answer
         - session_repair
+        - conversation
+        - conversation_subagent
+        - image
         - worktree_create
         - worktree_list
         - worktree_status
@@ -731,6 +746,31 @@ components:
         - worktree_file
         - worktree_remove
         - worktree_prune
+        - sleep_settings_get
+        - sleep_settings_set
+        - archive_list
+        - archive_create
+        - archive_conversation
+        - archive_reopen
+        - archive_delete
+        - rewind_points
+        - rewind_preview
+        - rewind
+        - branch
+        - search
+        - mutes_set
+        - pins_set
+        - scheduled_send_list
+        - scheduled_send_set
+        - scheduled_send_delete
+        - schedule_resume_set
+        - schedule_resume_delete
+        - models_list
+        - permission_mode_set
+        - recap_get
+        - recap_generate
+        - replies_generate
+        - landed_check
     HerdrCoreAskOption:
       type: object
       additionalProperties: false
@@ -1339,3 +1379,1037 @@ components:
           items:
             type: string
             maxLength: 4096
+    HerdrCoreConversationAgentV2:
+      type: string
+      enum: [claude, codex, pi, omp, agy, opencode, grok]
+      x-enum-varnames:
+        - HerdrCoreConversationAgentV2Claude
+        - HerdrCoreConversationAgentV2Codex
+        - HerdrCoreConversationAgentV2Pi
+        - HerdrCoreConversationAgentV2Omp
+        - HerdrCoreConversationAgentV2Agy
+        - HerdrCoreConversationAgentV2Opencode
+        - HerdrCoreConversationAgentV2Grok
+      description: Coding-assistant engine backing a v2 transcript timeline.
+    HerdrCoreConversationItemKind:
+      type: string
+      enum: [user, assistant, thinking, tool, notice, teammate, recap]
+      x-enum-varnames:
+        - HerdrCoreConversationItemKindUser
+        - HerdrCoreConversationItemKindAssistant
+        - HerdrCoreConversationItemKindThinking
+        - HerdrCoreConversationItemKindTool
+        - HerdrCoreConversationItemKindNotice
+        - HerdrCoreConversationItemKindTeammate
+        - HerdrCoreConversationItemKindRecap
+    HerdrCoreConversationImageRef:
+      type: object
+      additionalProperties: false
+      required: [name, url, mime]
+      properties:
+        name:
+          type: string
+          pattern: "^[0-9a-f]{32}\\.(png|jpg|jpeg|webp|gif)$"
+          maxLength: 40
+        url:
+          type: string
+          maxLength: 1024
+        mime:
+          type: string
+          enum: [image/png, image/jpeg, image/webp, image/gif]
+    HerdrCoreConversationToolCall:
+      type: object
+      additionalProperties: false
+      required: [id, name, done]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        name:
+          type: string
+          maxLength: 120
+        summary:
+          type: string
+          maxLength: 500
+        input:
+          type: object
+          additionalProperties: true
+        result:
+          type: string
+        is_error:
+          type: boolean
+        done:
+          type: boolean
+        background:
+          type: boolean
+        diff:
+          type: string
+        subagent_id:
+          type: string
+          maxLength: 128
+    HerdrCoreConversationItem:
+      type: object
+      additionalProperties: false
+      required: [id, kind, text]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/HerdrCoreConversationItemKind"
+        time:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+        queued:
+          type: boolean
+        streaming:
+          type: boolean
+        images:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationImageRef"
+        tool:
+          $ref: "#/components/schemas/HerdrCoreConversationToolCall"
+    HerdrCoreConversationTodo:
+      type: object
+      additionalProperties: false
+      required: [content, status]
+      properties:
+        content:
+          type: string
+          maxLength: 500
+        status:
+          type: string
+          maxLength: 64
+        active_form:
+          type: string
+          maxLength: 500
+    HerdrCoreConversationQueuedMessage:
+      type: object
+      additionalProperties: false
+      required: [id, text]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        text:
+          type: string
+          maxLength: 4000
+    HerdrCoreConversationSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          maxLength: 128
+        effort:
+          type: string
+          maxLength: 64
+        permission_mode:
+          type: string
+          maxLength: 64
+        context_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        git_branch:
+          type: string
+          maxLength: 256
+    HerdrCoreConversationPendingSubagent:
+      type: object
+      additionalProperties: false
+      required: [tool_id, running]
+      properties:
+        tool_id:
+          type: string
+          maxLength: 128
+        role:
+          type: string
+          maxLength: 120
+        running:
+          type: boolean
+    HerdrCoreConversationPageResponse:
+      type: object
+      additionalProperties: false
+      required: [supported, start, end, has_more, items]
+      description: Byte-offset paginated coding-assistant transcript response across all 7 engines.
+      properties:
+        supported:
+          type: boolean
+        agent:
+          $ref: "#/components/schemas/HerdrCoreConversationAgentV2"
+        session_id:
+          type: string
+          maxLength: 128
+        start:
+          type: integer
+          format: int64
+          minimum: 0
+        end:
+          type: integer
+          format: int64
+          minimum: 0
+        has_more:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationItem"
+        todos:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationTodo"
+        queued:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationQueuedMessage"
+        settings:
+          $ref: "#/components/schemas/HerdrCoreConversationSettings"
+        pending_subagents:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreConversationPendingSubagent"
+    HerdrCorePermissionMode:
+      type: string
+      enum: [ask, auto, bypass]
+      x-enum-varnames:
+        - HerdrCorePermissionModeAsk
+        - HerdrCorePermissionModeAuto
+        - HerdrCorePermissionModeBypass
+      description: Unified permission policy for a herdr-core terminal.
+    HerdrCoreRewindMode:
+      type: string
+      enum: [both, conversation, code]
+      x-enum-varnames:
+        - HerdrCoreRewindModeBoth
+        - HerdrCoreRewindModeConversation
+        - HerdrCoreRewindModeCode
+    HerdrCoreBranchMode:
+      type: string
+      enum: [after, before]
+      x-enum-varnames:
+        - HerdrCoreBranchModeAfter
+        - HerdrCoreBranchModeBefore
+    HerdrCoreSleepSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - auto_sleep_enabled
+        - pty_emergency_archive_enabled
+        - idle_timeout_seconds
+        - rest_shell_timeout_seconds
+      description: Owner opt-in tiered idle sleep and PTY emergency archive configuration (both automatic flags default to false).
+      properties:
+        auto_sleep_enabled:
+          type: boolean
+        pty_emergency_archive_enabled:
+          type: boolean
+        idle_timeout_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+        rest_shell_timeout_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+    HerdrCoreSleepSettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        auto_sleep_enabled:
+          type: boolean
+        pty_emergency_archive_enabled:
+          type: boolean
+        idle_timeout_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+        rest_shell_timeout_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+    HerdrCoreArchiveEntry:
+      type: object
+      additionalProperties: false
+      required: [id, source, archived_at, read_only]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        source:
+          type: string
+          enum: [archive, past_session]
+          x-enum-varnames:
+            - HerdrCoreArchiveSourceArchive
+            - HerdrCoreArchiveSourcePastSession
+        address:
+          type: string
+          maxLength: 256
+        name:
+          type: string
+          maxLength: 256
+        title:
+          type: string
+          maxLength: 500
+        preview:
+          type: string
+          maxLength: 1000
+        agent:
+          type: string
+          maxLength: 64
+        session_id:
+          type: string
+          maxLength: 128
+        cwd:
+          type: string
+          maxLength: 4096
+        resume_cmd:
+          type: string
+          maxLength: 512
+        archived_at:
+          type: string
+          maxLength: 64
+        updated_at:
+          type: string
+          maxLength: 64
+        read_only:
+          type: boolean
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+    HerdrCoreArchiveListResponse:
+      type: object
+      additionalProperties: false
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreArchiveEntry"
+    HerdrCoreArchiveCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        name:
+          type: string
+          maxLength: 256
+        title:
+          type: string
+          maxLength: 500
+        preview:
+          type: string
+          maxLength: 1000
+        agent:
+          type: string
+          maxLength: 64
+        session_id:
+          type: string
+          maxLength: 128
+        cwd:
+          type: string
+          maxLength: 4096
+        resume_cmd:
+          type: string
+          maxLength: 512
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+    HerdrCoreArchiveCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [entry]
+      properties:
+        entry:
+          $ref: "#/components/schemas/HerdrCoreArchiveEntry"
+    HerdrCoreArchiveReopenRequest:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        cwd:
+          type: string
+          maxLength: 4096
+    HerdrCoreArchiveReopenResponse:
+      type: object
+      additionalProperties: false
+      required: [reopened_id, cwd, terminal]
+      properties:
+        reopened_id:
+          type: string
+          maxLength: 128
+        cwd:
+          type: string
+          maxLength: 4096
+        terminal:
+          $ref: "#/components/schemas/HerdrCoreTerminal"
+    HerdrCoreArchiveDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted, id]
+      properties:
+        deleted:
+          type: boolean
+        id:
+          type: string
+          maxLength: 128
+    HerdrCoreCheckpointPoint:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          address,
+          message_id,
+          commit_oid,
+          tree_oid,
+          repo_root,
+          created_at,
+          captured_file_count,
+        ]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        address:
+          type: string
+          maxLength: 256
+        message_id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 256
+        commit_oid:
+          type: string
+          maxLength: 64
+        tree_oid:
+          type: string
+          maxLength: 64
+        repo_root:
+          type: string
+          maxLength: 4096
+        created_at:
+          type: string
+          maxLength: 64
+        skipped_large_files:
+          type: integer
+          minimum: 0
+        skipped_untracked:
+          type: boolean
+        captured_file_count:
+          type: integer
+          minimum: 0
+        is_undo_before_rewind:
+          type: boolean
+    HerdrCoreRewindPointsResponse:
+      type: object
+      additionalProperties: false
+      required: [address, points]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreCheckpointPoint"
+    HerdrCoreRewindPreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          checkpoint_id,
+          message_id,
+          affected_files,
+          lines_added,
+          lines_removed,
+          files,
+        ]
+      properties:
+        checkpoint_id:
+          type: string
+          maxLength: 128
+        message_id:
+          type: string
+          maxLength: 128
+        affected_files:
+          type: integer
+          minimum: 0
+        lines_added:
+          type: integer
+          minimum: 0
+        lines_removed:
+          type: integer
+          minimum: 0
+        files:
+          type: array
+          items:
+            type: string
+            maxLength: 4096
+    HerdrCoreRewindRequest:
+      type: object
+      additionalProperties: false
+      required: [address, message_id, mode]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/HerdrCoreRewindMode"
+        cwd:
+          type: string
+          maxLength: 4096
+    HerdrCoreRewindResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          address,
+          message_id,
+          mode,
+          affected_files,
+          lines_added,
+          lines_removed,
+          conversation_cut,
+          code_restored,
+          rewound_at,
+        ]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        message_id:
+          type: string
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/HerdrCoreRewindMode"
+        undo_checkpoint_id:
+          type: string
+          maxLength: 128
+        affected_files:
+          type: integer
+          minimum: 0
+        lines_added:
+          type: integer
+          minimum: 0
+        lines_removed:
+          type: integer
+          minimum: 0
+        conversation_cut:
+          type: boolean
+        code_restored:
+          type: boolean
+        rewound_at:
+          type: string
+          maxLength: 64
+    HerdrCoreBranchRequest:
+      type: object
+      additionalProperties: false
+      required: [address, message_id, mode]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/HerdrCoreBranchMode"
+    HerdrCoreBranchResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          branch_id,
+          source_address,
+          message_id,
+          mode,
+          seed_item_count,
+          created_at,
+        ]
+      properties:
+        branch_id:
+          type: string
+          maxLength: 128
+        source_address:
+          type: string
+          maxLength: 256
+        new_address:
+          type: string
+          maxLength: 256
+        message_id:
+          type: string
+          maxLength: 128
+        mode:
+          $ref: "#/components/schemas/HerdrCoreBranchMode"
+        seed_item_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          maxLength: 64
+    HerdrCoreSearchHit:
+      type: object
+      additionalProperties: false
+      required: [session_key, snippet, score]
+      properties:
+        session_key:
+          type: string
+          maxLength: 256
+        address:
+          type: string
+          maxLength: 256
+        archive_id:
+          type: string
+          maxLength: 128
+        message_id:
+          type: string
+          maxLength: 128
+        title:
+          type: string
+          maxLength: 500
+        agent:
+          type: string
+          maxLength: 64
+        cwd:
+          type: string
+          maxLength: 4096
+        snippet:
+          type: string
+          maxLength: 256
+        updated_at:
+          type: string
+          maxLength: 64
+        score:
+          type: integer
+    HerdrCoreSearchResponse:
+      type: object
+      additionalProperties: false
+      required: [query, hits]
+      properties:
+        query:
+          type: string
+          maxLength: 256
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreSearchHit"
+    HerdrCoreMutesUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [muted]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        workspace:
+          type: string
+          maxLength: 512
+        muted:
+          type: boolean
+    HerdrCorePinsUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [address, pinned]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        pinned:
+          type: boolean
+    HerdrCoreMutesPinsResponse:
+      type: object
+      additionalProperties: false
+      required: [muted_panes, muted_workspaces, pinned_panes, updated_at]
+      properties:
+        muted_panes:
+          type: array
+          items:
+            type: string
+            maxLength: 256
+        muted_workspaces:
+          type: array
+          items:
+            type: string
+            maxLength: 512
+        pinned_panes:
+          type: array
+          items:
+            type: string
+            maxLength: 256
+        updated_at:
+          type: string
+          maxLength: 64
+    HerdrCoreScheduledSendItem:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          address,
+          text,
+          scheduled_for,
+          next_check_at,
+          status,
+          attempts,
+          created_at,
+        ]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        address:
+          type: string
+          maxLength: 256
+        text:
+          type: string
+          maxLength: 16384
+        scheduled_for:
+          type: string
+          maxLength: 64
+        next_check_at:
+          type: string
+          maxLength: 64
+        status:
+          type: string
+          enum: [pending, deferred_busy, deferred_blocked, sent]
+          x-enum-varnames:
+            - HerdrCoreScheduledSendStatusPending
+            - HerdrCoreScheduledSendStatusDeferredBusy
+            - HerdrCoreScheduledSendStatusDeferredBlocked
+            - HerdrCoreScheduledSendStatusSent
+        attempts:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          maxLength: 64
+        last_checked_at:
+          type: string
+          maxLength: 64
+    HerdrCoreScheduledSendListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreScheduledSendItem"
+    HerdrCoreScheduledSendPutRequest:
+      type: object
+      additionalProperties: false
+      required: [address, text]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        text:
+          type: string
+          minLength: 1
+          maxLength: 16384
+        scheduled_for:
+          type: string
+          maxLength: 64
+    HerdrCoreScheduledSendPutResponse:
+      type: object
+      additionalProperties: false
+      required: [item]
+      properties:
+        item:
+          $ref: "#/components/schemas/HerdrCoreScheduledSendItem"
+    HerdrCoreScheduledSendDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted, removed_count]
+      properties:
+        deleted:
+          type: boolean
+        removed_count:
+          type: integer
+          minimum: 0
+    HerdrCoreScheduleResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        resume_cmd:
+          type: string
+          maxLength: 512
+        reset_at:
+          type: string
+          maxLength: 64
+        window_kind:
+          type: string
+          maxLength: 32
+        snooze_seconds:
+          type: integer
+          minimum: 0
+          maximum: 86400
+    HerdrCoreScheduledResumeItem:
+      type: object
+      additionalProperties: false
+      required: [address, resume_cmd, resume_at, status, created_at]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        resume_cmd:
+          type: string
+          maxLength: 512
+        window_kind:
+          type: string
+          maxLength: 32
+        reset_at:
+          type: string
+          maxLength: 64
+        resume_at:
+          type: string
+          maxLength: 64
+        snoozed_until:
+          type: string
+          maxLength: 64
+        last_fired_at:
+          type: string
+          maxLength: 64
+        status:
+          type: string
+          enum: [scheduled, snoozed, resumed]
+          x-enum-varnames:
+            - HerdrCoreScheduledResumeStatusScheduled
+            - HerdrCoreScheduledResumeStatusSnoozed
+            - HerdrCoreScheduledResumeStatusResumed
+        created_at:
+          type: string
+          maxLength: 64
+    HerdrCoreScheduleResumeResponse:
+      type: object
+      additionalProperties: false
+      required: [resume]
+      properties:
+        resume:
+          $ref: "#/components/schemas/HerdrCoreScheduledResumeItem"
+    HerdrCoreScheduleResumeDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted:
+          type: boolean
+    HerdrCoreModelOption:
+      type: object
+      additionalProperties: false
+      required: [id, display_name, agent, efforts]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 256
+        agent:
+          type: string
+          maxLength: 64
+        efforts:
+          type: array
+          items:
+            type: string
+            maxLength: 32
+        default_effort:
+          type: string
+          maxLength: 32
+        fast:
+          type: boolean
+    HerdrCoreModelsResponse:
+      type: object
+      additionalProperties: false
+      required: [models, cached, stale, fetched_at]
+      properties:
+        agent:
+          type: string
+          maxLength: 64
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreModelOption"
+        cached:
+          type: boolean
+        stale:
+          type: boolean
+        fetched_at:
+          type: string
+          maxLength: 64
+    HerdrCorePermissionModeRequest:
+      type: object
+      additionalProperties: false
+      required: [address, mode]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        mode:
+          $ref: "#/components/schemas/HerdrCorePermissionMode"
+    HerdrCorePermissionModeResponse:
+      type: object
+      additionalProperties: false
+      required: [address, mode, updated_at]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        mode:
+          $ref: "#/components/schemas/HerdrCorePermissionMode"
+        updated_at:
+          type: string
+          maxLength: 64
+    HerdrCoreRecapRequest:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        away_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        force:
+          type: boolean
+    HerdrCoreRecapResponse:
+      type: object
+      additionalProperties: false
+      required: [address, eligible, summary, away_seconds, generated_at]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        eligible:
+          type: boolean
+        summary:
+          type: string
+          maxLength: 1000
+        away_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        generated_at:
+          type: string
+          maxLength: 64
+    HerdrCoreRepliesRequest:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+    HerdrCoreRepliesResponse:
+      type: object
+      additionalProperties: false
+      required: [address, turn, replies, generated_at]
+      properties:
+        address:
+          type: string
+          maxLength: 256
+        turn:
+          type: integer
+          format: int64
+          minimum: 0
+        replies:
+          type: array
+          maxItems: 3
+          items:
+            type: string
+            maxLength: 120
+        deduped:
+          type: boolean
+        generated_at:
+          type: string
+          maxLength: 64
+    HerdrCoreLandedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          repo_root,
+          branch,
+          base,
+          branch_oid,
+          base_oid,
+          landed,
+          status,
+          cached,
+          checked_at,
+        ]
+      properties:
+        repo_root:
+          type: string
+          maxLength: 4096
+        branch:
+          type: string
+          maxLength: 256
+        base:
+          type: string
+          maxLength: 256
+        branch_oid:
+          type: string
+          maxLength: 64
+        base_oid:
+          type: string
+          maxLength: 64
+        landed:
+          type: boolean
+        status:
+          type: string
+          enum: [merged, squashed, diverged, not_landed, unknown]
+          x-enum-varnames:
+            - HerdrCoreLandedStatusMerged
+            - HerdrCoreLandedStatusSquashed
+            - HerdrCoreLandedStatusDiverged
+            - HerdrCoreLandedStatusNotLanded
+            - HerdrCoreLandedStatusUnknown
+        conflict_files:
+          type: array
+          items:
+            type: string
+            maxLength: 4096
+        cached:
+          type: boolean
+        checked_at:
+          type: string
+          maxLength: 64

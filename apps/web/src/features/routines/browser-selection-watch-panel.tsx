@@ -21,6 +21,7 @@ import {
   DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
   formatSelectionWatchRelocateHint,
   normalizeSelectionWatchSelector,
+  resolveSelectionWatchPageUrl,
   resolveSelectionWatchPreviewRegions,
   resolveSelectionWatchRelocateGuidance,
   SELECTED_SELECTOR,
@@ -33,7 +34,6 @@ type WatchFrequency = 10 | 30 | 60;
 type ComparisonRule = "text" | "number";
 type WatchStatus = "enabled" | "paused";
 
-const CONTROLLED_PAGE_URL = "https://status.example.test/overview";
 const SELECTED_BASELINE = "Operational";
 
 // Tracks which mounted relocating panel most recently received user interaction
@@ -52,11 +52,13 @@ function isDocumentBodyFallback(node: EventTarget | null): boolean {
 }
 
 export interface BrowserSelectionWatchPanelProps {
+  readonly initialPageUrl?: string;
   readonly onEnableScheduledAutomation: (prefill: RoutineDialogPrefill) => void;
   readonly previewRegions?: readonly SelectionWatchPreviewRegion[];
 }
 
 function selectionWatchInstruction(
+  pageUrl: string,
   selector: string,
   frequency: WatchFrequency,
   comparisonRule: ComparisonRule,
@@ -64,13 +66,14 @@ function selectionWatchInstruction(
   const comparison =
     comparisonRule === "number" ? "numeric value" : "text content";
   return [
-    `Recheck only ${selector} on ${CONTROLLED_PAGE_URL} using the authorized read-only browser.`,
+    `Recheck only ${selector} on ${pageUrl} using the authorized read-only browser.`,
     `Extract the selected region and compare its ${comparison} every ${frequency} minutes.`,
     "Ignore unrelated page changes. Report selector, login, and offline failures explicitly and keep the last verified snapshot.",
   ].join(" ");
 }
 
 export function BrowserSelectionWatchPanel({
+  initialPageUrl = "",
   onEnableScheduledAutomation,
   previewRegions = DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
 }: BrowserSelectionWatchPanelProps) {
@@ -79,6 +82,7 @@ export function BrowserSelectionWatchPanel({
   const titleId = `${instanceId}-title`;
   const relocateButtonId = `${instanceId}-relocate-button`;
   const relocateHintId = `${instanceId}-relocate-hint`;
+  const urlFeedbackId = `${instanceId}-url-feedback`;
   const panelRef = useRef<HTMLElement>(null);
   const relocateButtonRef = useRef<HTMLButtonElement>(null);
   const panelOwnsBodyEscapeRef = useRef(false);
@@ -92,6 +96,7 @@ export function BrowserSelectionWatchPanel({
       SELECTED_SELECTOR,
     [displayRegions],
   );
+  const [pageUrl, setPageUrl] = useState(initialPageUrl);
   const [selector, setSelector] = useState(defaultSelector);
   const [frequency, setFrequency] = useState<WatchFrequency>(30);
   const [comparisonRule, setComparisonRule] = useState<ComparisonRule>("text");
@@ -207,10 +212,17 @@ export function BrowserSelectionWatchPanel({
     matchedIgnoredRegion?.currentValue ??
     "";
 
+  const pageUrlState = useMemo(
+    () => resolveSelectionWatchPageUrl(pageUrl),
+    [pageUrl],
+  );
+
   const enableScheduledAutomation = () => {
+    if (pageUrlState.kind !== "valid") return;
     onEnableScheduledAutomation({
       cadenceKind: "every_n_minutes",
       instruction: selectionWatchInstruction(
+        pageUrlState.url,
         normalizedSelector || defaultSelector,
         frequency,
         comparisonRule,
@@ -242,6 +254,7 @@ export function BrowserSelectionWatchPanel({
             onClick={() => {
               setDeleted(false);
               setStatus("enabled");
+              setPageUrl(initialPageUrl);
               setSelector(defaultSelector);
               setSelecting(false);
               setPreviewed(false);
@@ -259,6 +272,10 @@ export function BrowserSelectionWatchPanel({
 
   const isPaused = status === "paused";
   const canPreview = selectorState === "selected";
+  const canEnable = canPreview && !isPaused && pageUrlState.kind === "valid";
+  const hasPageUrlError =
+    pageUrlState.kind === "invalid" ||
+    pageUrlState.kind === "reserved_test_host";
 
   return (
     <section
@@ -281,32 +298,45 @@ export function BrowserSelectionWatchPanel({
             {t(m.selectionWatchSubtitle)}
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2.5 py-1 text-2xs font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-app-surface-soft px-2.5 py-1 text-2xs font-medium text-muted-foreground">
           <span
             aria-hidden="true"
-            className="size-1.5 rounded-full bg-sky-500"
+            className="size-1.5 rounded-full bg-app-info"
           />
           {t(m.selectionWatchControlledBrowser)}
         </span>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-        <div className="min-w-0 rounded-lg border border-border bg-app-surface-soft p-3">
+        <div className="min-w-0 rounded-lg bg-app-surface-soft p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-foreground">
               <Icon icon={Target02Icon} size={14} />
-              <span className="truncate">{CONTROLLED_PAGE_URL}</span>
+              <span
+                className={cn(
+                  "truncate",
+                  pageUrlState.kind !== "valid" && "text-muted-foreground",
+                )}
+                data-testid="selection-watch-preview-url"
+                title={
+                  pageUrlState.kind === "valid" ? pageUrlState.url : undefined
+                }
+              >
+                {pageUrlState.kind === "valid"
+                  ? pageUrlState.url
+                  : t(swm.targetUrlUnsetPreviewLabel)}
+              </span>
             </div>
             <span className="text-2xs text-muted-foreground">
               {t(m.selectionWatchSyntheticFixture)}
             </span>
           </div>
 
-          <div className="mt-3 overflow-hidden rounded-lg border border-border bg-background">
-            <div className="border-b border-border/70 px-3 py-2 text-2xs text-muted-foreground">
+          <div className="mt-3 overflow-hidden rounded-lg bg-background">
+            <div className="px-3 pt-2.5 pb-1 text-2xs text-muted-foreground">
               {t(m.selectionWatchPreviewHeading)}
             </div>
-            <div className="space-y-2 p-3 text-xs">
+            <div className="space-y-2 p-3 pt-1.5 text-xs">
               {displayRegions.map((region) => {
                 if (!region.selectable) {
                   return (
@@ -447,6 +477,42 @@ export function BrowserSelectionWatchPanel({
 
         <div className="min-w-0 space-y-3">
           <label className="block text-xs font-medium text-foreground">
+            {t(swm.targetUrlLabel)}
+            <input
+              aria-describedby={urlFeedbackId}
+              aria-invalid={hasPageUrlError || undefined}
+              aria-label={t(swm.targetUrlLabel)}
+              className="mt-1.5 h-9 w-full rounded-lg border border-border bg-background px-2.5 font-mono text-xs text-foreground outline-none focus:border-app-field-focus focus:ring-2 focus:ring-ring"
+              data-testid="selection-watch-url"
+              onChange={(event) => setPageUrl(event.target.value)}
+              placeholder={t(swm.targetUrlPlaceholder)}
+              type="url"
+              value={pageUrl}
+            />
+          </label>
+          {pageUrlState.kind === "reserved_test_host" ? (
+            <p
+              className="text-2xs text-app-danger"
+              id={urlFeedbackId}
+              role="alert"
+            >
+              {t(swm.targetUrlReservedError)}
+            </p>
+          ) : pageUrlState.kind === "invalid" ? (
+            <p
+              className="text-2xs text-app-danger"
+              id={urlFeedbackId}
+              role="alert"
+            >
+              {t(swm.targetUrlError)}
+            </p>
+          ) : (
+            <p className="text-2xs text-muted-foreground" id={urlFeedbackId}>
+              {t(swm.targetUrlHelp)}
+            </p>
+          )}
+
+          <label className="block text-xs font-medium text-foreground">
             {t(m.selectionWatchSelectorLabel)}
             <input
               aria-label={t(m.selectionWatchSelectorLabel)}
@@ -511,7 +577,7 @@ export function BrowserSelectionWatchPanel({
             </Select>
           </label>
 
-          <label className="flex items-start gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-foreground">
+          <label className="flex items-start gap-2 rounded-lg bg-app-surface-soft px-3 py-2 text-xs text-foreground">
             <input
               checked={quietWhenUnchanged}
               className="mt-0.5 size-3.5 accent-primary"
@@ -542,7 +608,7 @@ export function BrowserSelectionWatchPanel({
             </StatusPill>
           </div>
           <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
-            <div className="rounded-md border border-border/70 bg-card px-2.5 py-2">
+            <div className="rounded-md bg-card/90 px-2.5 py-2">
               <span className="block text-2xs text-muted-foreground">
                 {t(m.selectionWatchBaselineLabel)}
               </span>
@@ -550,7 +616,7 @@ export function BrowserSelectionWatchPanel({
                 {SELECTED_BASELINE}
               </span>
             </div>
-            <div className="rounded-md border border-border/70 bg-card px-2.5 py-2">
+            <div className="rounded-md bg-card/90 px-2.5 py-2">
               <span className="block text-2xs text-muted-foreground">
                 {t(m.selectionWatchCurrentLabel)}
               </span>
@@ -604,7 +670,7 @@ export function BrowserSelectionWatchPanel({
           </Button>
         </div>
         <Button
-          disabled={!canPreview || isPaused}
+          disabled={!canEnable}
           onClick={enableScheduledAutomation}
           size="compact"
           tone="primary"

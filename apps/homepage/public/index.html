@@ -1,0 +1,1110 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="LingerX — Open-source personal AI workspace with Claude-class local models, multi-agent rooms, and a plaintext memory wiki on macOS, Windows, and Linux."
+    />
+    <meta name="theme-color" content="#FDFDFC" />
+    <title>LingerX — Your agents. Your machine. Your rules.</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+    <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main" data-i18n="skipToMain"
+      >Skip to main content</a
+    >
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/" aria-label="LingerX Home">
+          <img
+            class="brand-mark"
+            src="/assets/linger-mark.svg"
+            alt=""
+            width="28"
+            height="28"
+          />
+          <span class="brand-name">LingerX</span>
+          <span class="town-badge brand-badge">
+            <span
+              class="status-dot status-dot-success"
+              aria-hidden="true"
+            ></span>
+            <span data-i18n="badgeOpenSource">Open-Source</span>
+          </span>
+        </a>
+
+        <nav class="header-nav" aria-label="Primary">
+          <a href="#features" data-i18n="navFeatures">Features</a>
+          <a href="#benchmarks" data-i18n="navBenchmarks">Benchmarks</a>
+          <a href="#downloads" data-i18n="navDownloads">Downloads</a>
+          <a href="#security" data-i18n="navSecurity">Security</a>
+          <a
+            href="https://docs.heylinger.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-i18n="navDocs"
+            >Docs</a
+          >
+        </nav>
+
+        <div class="header-controls">
+          <div
+            class="segmented-control lang-switch"
+            role="group"
+            aria-label="Language"
+            data-i18n-aria="ariaLanguage"
+          >
+            <button
+              type="button"
+              class="seg-btn is-active"
+              data-lang-btn="en"
+              aria-pressed="true"
+            >
+              EN
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              data-lang-btn="zh"
+              aria-pressed="false"
+              data-i18n="langZhLabel"
+            >
+              ZH
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="icon-btn"
+            id="theme-toggle"
+            aria-label="Toggle color theme"
+            data-i18n-aria="ariaThemeToggle"
+            title="Switch Light / Dark theme"
+          >
+            <svg
+              class="icon-sun"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" />
+              <path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" />
+              <path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" />
+              <path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" />
+              <path d="m19.07 4.93-1.41 1.41" />
+            </svg>
+            <svg
+              class="icon-moon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+          </button>
+
+          <a
+            class="icon-btn"
+            href="https://github.com/oldwinter/linger"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="LingerX on GitHub"
+            title="GitHub"
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+              />
+            </svg>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero: fits cleanly above the fold on 1280x800 laptops -->
+      <section class="hero">
+        <div class="container hero-inner">
+          <a
+            class="release-pill town-badge"
+            href="#downloads"
+            id="release-pill"
+          >
+            <span
+              class="status-dot status-dot-success"
+              aria-hidden="true"
+            ></span>
+            <span id="release-pill-version" class="mono">v0.13.0</span>
+            <span class="pill-sep" aria-hidden="true">&middot;</span>
+            <span data-i18n="heroBadgeSuffix"
+              >Ed25519 Signed Desktop Release</span
+            >
+          </a>
+
+          <h1 class="hero-title" data-i18n="heroTitle">
+            Your agents. Your machine. Your rules.
+          </h1>
+
+          <p class="hero-subtitle" data-i18n="heroSubtitle">
+            An open-source personal AI workspace with Claude-class local models,
+            multi-agent rooms, and a plaintext memory wiki — installed in one
+            command with zero token fees.
+          </p>
+
+          <!-- Herdr-inspired one-line install bar -->
+          <div class="install-card" id="install-widget">
+            <div class="install-card-bar">
+              <div
+                class="underline-tabs"
+                role="tablist"
+                aria-label="Installer platform"
+                data-i18n-aria="ariaInstallTabs"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  class="tab-btn is-active"
+                  id="tab-unix"
+                  data-os-tab="unix"
+                  aria-selected="true"
+                  aria-controls="install-cmd-box"
+                >
+                  macOS &middot; Linux
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="tab-btn"
+                  id="tab-windows"
+                  data-os-tab="windows"
+                  aria-selected="false"
+                  aria-controls="install-cmd-box"
+                >
+                  Windows
+                </button>
+              </div>
+
+              <div class="install-bar-links">
+                <button
+                  type="button"
+                  class="text-action"
+                  id="preview-script-btn"
+                  aria-expanded="false"
+                  aria-controls="script-preview-drawer"
+                  data-i18n="previewScriptBtn"
+                >
+                  Preview script
+                </button>
+                <span class="link-dot" aria-hidden="true">&middot;</span>
+                <a
+                  class="text-action"
+                  id="view-script-link"
+                  href="/install.sh"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span data-i18n="viewScriptLinkUnix">View install.sh</span>
+                  <span aria-hidden="true">&#8599;</span>
+                </a>
+              </div>
+            </div>
+
+            <div
+              class="install-plate"
+              id="install-cmd-box"
+              role="tabpanel"
+              aria-labelledby="tab-unix"
+            >
+              <span
+                class="install-prompt mono"
+                id="install-prompt"
+                aria-hidden="true"
+                >$</span
+              >
+              <code class="install-command mono" id="install-command"
+                >curl -fsSL https://lingerx.oldwinter.top/install.sh | sh</code
+              >
+              <button
+                type="button"
+                class="copy-btn"
+                id="copy-cmd-btn"
+                aria-label="Copy install command"
+                data-i18n-aria="ariaCopyCmd"
+              >
+                <svg
+                  class="copy-icon-default"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                  <path
+                    d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
+                  />
+                </svg>
+                <svg
+                  class="copy-icon-done"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M20 6 9 17l-5-5" />
+                </svg>
+                <span id="copy-cmd-label" data-i18n="copyBtn">Copy</span>
+              </button>
+            </div>
+
+            <div class="install-meta">
+              <span id="install-meta-note" data-i18n="installNoteUnix">
+                Zero sudo &middot; Mandatory SHA-256 verification &middot;
+                Preserves ~/.lingerx on upgrade
+              </span>
+              <span class="detected-os mono" id="detected-os-label"></span>
+            </div>
+
+            <div class="script-preview" id="script-preview-drawer" hidden>
+              <div class="script-preview-head">
+                <span class="mono" id="script-preview-title">/install.sh</span>
+                <button
+                  type="button"
+                  class="text-action"
+                  id="close-preview-btn"
+                  data-i18n="closeBtn"
+                >
+                  Close
+                </button>
+              </div>
+              <pre class="script-preview-code mono" id="script-preview-code">
+Loading...</pre
+              >
+            </div>
+          </div>
+
+          <!-- Primary action row -->
+          <div class="hero-actions">
+            <a
+              class="btn btn-primary"
+              id="primary-download-btn"
+              href="/download/macos-arm64.dmg"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.9"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" x2="12" y1="15" y2="3" />
+              </svg>
+              <span id="primary-download-label" data-i18n="primaryCtaMac"
+                >Download for macOS (Apple Silicon)</span
+              >
+              <span class="btn-version mono" id="primary-download-ver"
+                >v0.13.0</span
+              >
+            </a>
+
+            <a
+              class="btn btn-secondary"
+              href="#downloads"
+              data-i18n="secondaryCta"
+              >All platforms &amp; checksums</a
+            >
+
+            <a
+              class="btn btn-ghost"
+              href="https://github.com/oldwinter/linger/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              id="hero-release-notes-link"
+            >
+              <span data-i18n="releaseNotesLink">Release notes</span>
+              <span aria-hidden="true">&#8599;</span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real Product Visual Showcase -->
+      <section class="section showcase-section" aria-label="Product showcase">
+        <div class="container">
+          <div class="showcase-shell">
+            <div
+              class="showcase-tabs"
+              role="tablist"
+              aria-label="Product views"
+            >
+              <button
+                type="button"
+                role="tab"
+                class="showcase-tab is-active"
+                data-showcase="agents"
+                aria-selected="true"
+                data-i18n="showcaseTabAgents"
+              >
+                Agent Rooms &amp; Chrome
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="showcase-tab"
+                data-showcase="autopilot"
+                aria-selected="false"
+                data-i18n="showcaseTabAutopilot"
+              >
+                Model Autopilot
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="showcase-tab"
+                data-showcase="wiki"
+                aria-selected="false"
+                data-i18n="showcaseTabWiki"
+              >
+                Memory Wiki
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="showcase-tab"
+                data-showcase="computer"
+                aria-selected="false"
+                data-i18n="showcaseTabComputer"
+              >
+                Privacy Airlock
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="showcase-tab"
+                data-showcase="voice"
+                aria-selected="false"
+                data-i18n="showcaseTabVoice"
+              >
+                Voice &amp; Meetings
+              </button>
+            </div>
+
+            <figure class="showcase-stage">
+              <img
+                id="showcase-img"
+                src="/assets/showcase-agents.webp"
+                alt="LingerX multi-agent room collaborating across desktop apps and signed-in Chrome."
+                width="1280"
+                height="800"
+                decoding="async"
+              />
+              <figcaption
+                class="showcase-caption"
+                id="showcase-caption"
+                data-i18n="showcaseCapAgents"
+              >
+                Agents coordinate in one Room, work inside your everyday apps
+                and signed-in Chrome, and pause for your approval before sending
+                or posting.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <!-- Four Core Value Pillars -->
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-head">
+            <p class="section-eyebrow" data-i18n="featuresEyebrow">
+              Built for local autonomy
+            </p>
+            <h2 class="section-title" data-i18n="featuresTitle">
+              One desktop app. Full local AI stack.
+            </h2>
+          </div>
+
+          <div class="pillars-grid">
+            <article class="pillar-card">
+              <div class="pillar-header">
+                <span class="pillar-index mono">01</span>
+                <span class="town-badge">
+                  <span
+                    class="status-dot status-dot-info"
+                    aria-hidden="true"
+                  ></span>
+                  <span data-i18n="pillar1Tag">PolyStrata + BasinKV</span>
+                </span>
+              </div>
+              <h3 class="pillar-title" data-i18n="pillar1Title">
+                Claude-class local models on consumer hardware
+              </h3>
+              <p class="pillar-body" data-i18n="pillar1Body">
+                PolyStrata keeps active MoE experts on your GPU and cold experts
+                in RAM, running a 125B model on a 12 GB GPU. BasinKV stretches
+                Qwen4-35B-A3B to 128K–256K context within everyday VRAM budgets
+                — with zero token fees.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-header">
+                <span class="pillar-index mono">02</span>
+                <span class="town-badge">
+                  <span
+                    class="status-dot status-dot-success"
+                    aria-hidden="true"
+                  ></span>
+                  <span data-i18n="pillar2Tag">95% LoCoMo</span>
+                </span>
+              </div>
+              <h3 class="pillar-title" data-i18n="pillar2Title">
+                Multi-agent Rooms &amp; plaintext Memory Wiki
+              </h3>
+              <p class="pillar-body" data-i18n="pillar2Body">
+                Tell one agent and every agent knows. Another Me distills mail,
+                chats, and meetings each night into inspectable Markdown wiki
+                pages on your own disk — shared across specialist rooms under
+                one team.md plan.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-header">
+                <span class="pillar-index mono">03</span>
+                <span class="town-badge">
+                  <span
+                    class="status-dot status-dot-warning"
+                    aria-hidden="true"
+                  ></span>
+                  <span data-i18n="pillar3Tag">Approval Guardrails</span>
+                </span>
+              </div>
+              <h3 class="pillar-title" data-i18n="pillar3Title">
+                Privacy airlock &amp; offline execution
+              </h3>
+              <p class="pillar-body" data-i18n="pillar3Body">
+                Agents drive your real desktop apps, terminal, and signed-in
+                Chrome without uploading credentials to a cloud sandbox. Every
+                state-changing action passes rule-based and LLM guardrails with
+                one-tap approval.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-header">
+                <span class="pillar-index mono">04</span>
+                <span class="town-badge">
+                  <span
+                    class="status-dot status-dot-success"
+                    aria-hidden="true"
+                  ></span>
+                  <span data-i18n="pillar4Tag">Mobile + BYO Runtime</span>
+                </span>
+              </div>
+              <h3 class="pillar-title" data-i18n="pillar4Title">
+                Phone companion &amp; open-source ecosystem
+              </h3>
+              <p class="pillar-body" data-i18n="pillar4Body">
+                Pair Android or iOS over LAN Wi-Fi or end-to-end encrypted Relay
+                for chat, approvals, and live voice. Bring Claude Code, Codex,
+                Pi, or Antigravity on local models or your existing
+                subscription.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real Hardware Tiers & Benchmarks (cited from README.md) -->
+      <section class="section" id="benchmarks">
+        <div class="container">
+          <div class="section-head section-head-row">
+            <div>
+              <p class="section-eyebrow" data-i18n="benchEyebrow">
+                Measured hardware tiers
+              </p>
+              <h2 class="section-title" data-i18n="benchTitle">
+                What your machine runs out of the box
+              </h2>
+            </div>
+
+            <div
+              class="segmented-control bench-switch"
+              role="tablist"
+              aria-label="Benchmark view"
+            >
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn is-active"
+                data-bench-tab="tiers"
+                aria-selected="true"
+                data-i18n="benchTabTiers"
+              >
+                Model Autopilot
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                data-bench-tab="qwen4"
+                aria-selected="false"
+                data-i18n="benchTabQwen4"
+              >
+                Qwen4 128K–256K
+              </button>
+            </div>
+          </div>
+
+          <div class="table-card" id="bench-panel-tiers">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="thHardware">Hardware</th>
+                    <th data-i18n="thModel">Recommended model</th>
+                    <th class="num" data-i18n="thSpeed">Writing (tok/s)</th>
+                    <th class="num" data-i18n="thScore">SimplexAI</th>
+                    <th data-i18n="thCompares">Compares with</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Mac 16 GB</td>
+                    <td class="mono">Spark-X2.6-4B Q4_K_M</td>
+                    <td class="num mono">41</td>
+                    <td class="num mono">31.5</td>
+                    <td>&#8776; Gemini 2.5 Pro</td>
+                  </tr>
+                  <tr>
+                    <td>Mac 24 GB</td>
+                    <td class="mono">Inkling 2 Mini UD-IQ3_XXS</td>
+                    <td class="num mono">29.9</td>
+                    <td class="num mono">53.4</td>
+                    <td>&#8776; Claude Sonnet 4.6</td>
+                  </tr>
+                  <tr>
+                    <td>Mac 32 GB</td>
+                    <td class="mono">Inkling 2 Mini UD-Q4_K_M</td>
+                    <td class="num mono">30</td>
+                    <td class="num mono">54.2</td>
+                    <td>&#8776; Claude Sonnet 4.6</td>
+                  </tr>
+                  <tr>
+                    <td>Linux NVIDIA 8 GB + 32 GB</td>
+                    <td class="mono">Inkling 2 Mini UD-Q3_K_XL</td>
+                    <td class="num mono">50</td>
+                    <td class="num mono">53.9</td>
+                    <td>&#8776; Claude Sonnet 4.6</td>
+                  </tr>
+                  <tr>
+                    <td>Linux NVIDIA 12 GB + 32 GB</td>
+                    <td class="mono">Inkling 2 Mini UD-Q3_K_XL</td>
+                    <td class="num mono">68</td>
+                    <td class="num mono">53.9</td>
+                    <td>&#8776; Claude Sonnet 4.6</td>
+                  </tr>
+                  <tr>
+                    <td>Linux NVIDIA 24 GB + 64 GB</td>
+                    <td class="mono">Qwen3.8-Flash-Next GSQ-RCO IQ2_XS</td>
+                    <td class="num mono">128.5</td>
+                    <td class="num mono">58.8</td>
+                    <td>&#8776; Claude Opus 4.6</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-footnote">
+              <span data-i18n="benchFootnoteTiers"
+                >Source: LingerX README hardware tiers (64K+ context). Full
+                methodology at</span
+              >
+              <a
+                href="https://docs.heylinger.com/hardware/benchmarks"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="mono"
+                >docs.heylinger.com/hardware/benchmarks &#8599;</a
+              >
+            </div>
+          </div>
+
+          <div class="table-card" id="bench-panel-qwen4" hidden>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="thHardware">Hardware</th>
+                    <th data-i18n="thQuant">Quant &amp; config</th>
+                    <th class="num" data-i18n="thContext">Context</th>
+                    <th class="num" data-i18n="thDecode">Decode (tok/s)</th>
+                    <th class="num">NIAH</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>8 GB NVIDIA VRAM cap (CUDA 13)</td>
+                    <td class="mono">UD-Q3_K_XL &middot; BasinKV + MTP</td>
+                    <td class="num mono">8K &rarr; 128K</td>
+                    <td class="num mono">82&ndash;94</td>
+                    <td class="num">
+                      <span class="town-badge"
+                        ><span class="status-dot status-dot-success"></span
+                        >PASS</span
+                      >
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Laptop RTX 5060 8 GB (Windows)</td>
+                    <td class="mono">
+                      UD-IQ2_XS &middot; BasinKV (6.1 GiB peak)
+                    </td>
+                    <td class="num mono">8K &rarr; 256K</td>
+                    <td class="num mono">50.0 &rarr; 33.6</td>
+                    <td class="num">
+                      <span class="town-badge"
+                        ><span class="status-dot status-dot-success"></span>5/5
+                        PASS</span
+                      >
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>RTX 4090 D 24 GB (Linux CUDA 13)</td>
+                    <td class="mono">UD-Q4_K_XL &middot; BasinKV + MTP</td>
+                    <td class="num mono">8K &rarr; 256K</td>
+                    <td class="num mono">131&ndash;191</td>
+                    <td class="num">
+                      <span class="town-badge"
+                        ><span class="status-dot status-dot-success"></span
+                        >PASS</span
+                      >
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Apple M5 Ultra (macOS Metal)</td>
+                    <td class="mono">
+                      UD-Q4_K_XL &middot; Metal FP16 KV + MTP
+                    </td>
+                    <td class="num mono">8K &rarr; 256K</td>
+                    <td class="num mono">121 &rarr; 105</td>
+                    <td class="num">
+                      <span class="town-badge"
+                        ><span class="status-dot status-dot-success"></span>5/5
+                        PASS</span
+                      >
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-footnote">
+              <span data-i18n="benchFootnoteQwen4"
+                >PolyStrata v0.2.20-poly.10 with Qwen4-35B-A3B native vision
+                &amp; zero-thinking mode. Install directly in Settings &rsaquo;
+                Models.</span
+              >
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- All Platforms Download Matrix -->
+      <section class="section" id="downloads">
+        <div class="container">
+          <div class="section-head section-head-row">
+            <div>
+              <p class="section-eyebrow" data-i18n="downloadsEyebrow">
+                Direct downloads
+              </p>
+              <h2 class="section-title" data-i18n="downloadsTitle">
+                All platforms &amp; packages
+              </h2>
+            </div>
+
+            <div
+              class="downloads-status town-badge"
+              id="downloads-version-badge"
+            >
+              <span
+                class="status-dot status-dot-success"
+                aria-hidden="true"
+              ></span>
+              <span data-i18n="latestVerifiedLabel">Latest verified:</span>
+              <span class="mono" id="matrix-version">v0.13.0</span>
+            </div>
+          </div>
+
+          <div class="downloads-grid">
+            <!-- macOS -->
+            <article class="dl-card" data-platform-card="macos">
+              <div class="dl-card-head">
+                <h3 class="dl-card-title">macOS</h3>
+                <span class="town-badge mono">Apple Silicon</span>
+              </div>
+              <p class="dl-card-desc" data-i18n="dlMacDesc">
+                macOS 14.0+ on M1 / M2 / M3 / M4 / M5. Intel Macs can run
+                LingerX via Docker Compose.
+              </p>
+              <div class="dl-list">
+                <a
+                  class="dl-item dl-item-primary"
+                  href="/download/macos-arm64.dmg"
+                  id="dl-macos-dmg"
+                >
+                  <span class="dl-item-name" data-i18n="dlMacDmg"
+                    >Disk Image (.dmg)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-macos-dmg"
+                    >arm64 &middot; DMG</span
+                  >
+                </a>
+                <a
+                  class="dl-item"
+                  href="/download/macos-arm64.app.tar.gz"
+                  id="dl-macos-tar"
+                >
+                  <span class="dl-item-name" data-i18n="dlMacTar"
+                    >App Archive (.app.tar.gz)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-macos-tar"
+                    >install.sh package</span
+                  >
+                </a>
+              </div>
+            </article>
+
+            <!-- Windows -->
+            <article class="dl-card" data-platform-card="windows">
+              <div class="dl-card-head">
+                <h3 class="dl-card-title">Windows</h3>
+                <span class="town-badge mono">x64</span>
+              </div>
+              <p class="dl-card-desc" data-i18n="dlWinDesc">
+                Windows 10 &amp; 11 (x64). Includes bundled PowerShell &amp; Git
+                Bash for agent tools — no WSL required.
+              </p>
+              <div class="dl-list">
+                <a
+                  class="dl-item dl-item-primary"
+                  href="/download/windows-x64-setup.exe"
+                  id="dl-win-setup"
+                >
+                  <span class="dl-item-name" data-i18n="dlWinSetup"
+                    >Installer (setup.exe)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-win-setup"
+                    >x64 &middot; NSIS</span
+                  >
+                </a>
+                <a
+                  class="dl-item"
+                  href="/download/windows-x64-portable.zip"
+                  id="dl-win-portable"
+                >
+                  <span class="dl-item-name" data-i18n="dlWinPortable"
+                    >Portable Archive (.zip)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-win-portable"
+                    >No UAC &middot; install.ps1</span
+                  >
+                </a>
+              </div>
+            </article>
+
+            <!-- Linux -->
+            <article class="dl-card" data-platform-card="linux">
+              <div class="dl-card-head">
+                <h3 class="dl-card-title">Linux</h3>
+                <span class="town-badge mono">x86_64</span>
+              </div>
+              <p class="dl-card-desc" data-i18n="dlLinuxDesc">
+                Ubuntu 22.04+, Debian 12+, Fedora &amp; Arch (glibc 2.35+).
+                Zero-sudo XDG desktop &amp; icon setup.
+              </p>
+              <div class="dl-list">
+                <a
+                  class="dl-item dl-item-primary"
+                  href="/download/linux-x64.tar.gz"
+                  id="dl-linux-tar"
+                >
+                  <span class="dl-item-name" data-i18n="dlLinuxTar"
+                    >Desktop Archive (.tar.gz)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-linux-tar"
+                    >x86_64 &middot; tar.gz</span
+                  >
+                </a>
+                <a
+                  class="dl-item"
+                  href="https://docs.heylinger.com/install/docker-compose"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span class="dl-item-name" data-i18n="dlDocker"
+                    >Docker Compose (Self-Host)</span
+                  >
+                  <span class="dl-item-meta mono">docs &#8599;</span>
+                </a>
+              </div>
+            </article>
+
+            <!-- Mobile -->
+            <article class="dl-card" data-platform-card="mobile">
+              <div class="dl-card-head">
+                <h3 class="dl-card-title" data-i18n="dlMobileTitle">Mobile</h3>
+                <span class="town-badge mono">Android &middot; iOS</span>
+              </div>
+              <p class="dl-card-desc" data-i18n="dlMobileDesc">
+                Pairs directly with your desktop over Wi-Fi or encrypted Relay
+                for chat, approvals, and live voice.
+              </p>
+              <div class="dl-list">
+                <a
+                  class="dl-item dl-item-primary"
+                  href="/download/android-arm64.apk"
+                  id="dl-android-apk"
+                >
+                  <span class="dl-item-name" data-i18n="dlAndroidApk"
+                    >Android Package (.apk)</span
+                  >
+                  <span class="dl-item-meta mono" id="meta-android-apk"
+                    >arm64-v8a</span
+                  >
+                </a>
+                <a
+                  class="dl-item"
+                  href="https://testflight.apple.com/join/vgz851MA"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span class="dl-item-name" data-i18n="dlIosTestflight"
+                    >iOS TestFlight Beta</span
+                  >
+                  <span class="dl-item-meta mono">Apple &#8599;</span>
+                </a>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Trust, Cryptographic Verification & Transparency -->
+      <section class="section" id="security">
+        <div class="container">
+          <div class="section-head">
+            <p class="section-eyebrow" data-i18n="securityEyebrow">
+              Verifiable supply chain
+            </p>
+            <h2 class="section-title" data-i18n="securityTitle">
+              Signed manifests. Fail-closed installs.
+            </h2>
+          </div>
+
+          <div class="trust-grid">
+            <div class="trust-steps">
+              <div class="trust-step">
+                <span class="trust-step-num mono">1</span>
+                <div>
+                  <h3 data-i18n="trust1Title">
+                    Edge Ed25519 signature verification
+                  </h3>
+                  <p data-i18n="trust1Body">
+                    Before serving /latest.json or redirecting downloads, our
+                    Cloudflare Worker verifies manifest.json.sig with Web Crypto
+                    Ed25519 against LingerX's pinned release key. Unverified or
+                    tampered payloads fail closed.
+                  </p>
+                </div>
+              </div>
+
+              <div class="trust-step">
+                <span class="trust-step-num mono">2</span>
+                <div>
+                  <h3 data-i18n="trust2Title">
+                    Mandatory SHA-256 &amp; traversal checks
+                  </h3>
+                  <p data-i18n="trust2Body">
+                    Both install.sh and install.ps1 verify the archive SHA-256
+                    digest and reject path-traversal entries before extraction,
+                    then swap atomically without touching ~/.lingerx user data.
+                  </p>
+                </div>
+              </div>
+
+              <div class="trust-step">
+                <span class="trust-step-num mono">3</span>
+                <div>
+                  <h3 data-i18n="trust3Title">
+                    Dry-run inspection &amp; HTTPS mirrors
+                  </h3>
+                  <p data-i18n="trust3Body">
+                    Set LINGERX_DRY_RUN=1 to inspect version, URL, size,
+                    SHA-256, and destination before writing anything to disk.
+                    Optional LINGERX_MIRROR_URL strictly requires HTTPS.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="trust-ledger">
+              <div class="ledger-head">
+                <span class="mono">Ed25519 Release Verification</span>
+                <span class="town-badge">
+                  <span
+                    class="status-dot status-dot-success"
+                    aria-hidden="true"
+                  ></span>
+                  <span>Fail-Closed</span>
+                </span>
+              </div>
+
+              <dl class="ledger-dl">
+                <dt data-i18n="ledgerPubKey">
+                  Pinned Ed25519 Public Key (SPKI)
+                </dt>
+                <dd class="mono break-all">
+                  MCowBQYDK2VwAyEAWLMTyNYGKXGTauGyWI58wfECwYhrEOjtce9CHEbKh/0=
+                </dd>
+
+                <dt data-i18n="ledgerFingerprint">Key Fingerprint (SHA-256)</dt>
+                <dd class="mono break-all" id="ledger-key-fp">
+                  a567f3d300e29dcfae274629069c93f36d3f33f96fb941ef67596518fb151f2c
+                </dd>
+
+                <dt data-i18n="ledgerDryRun">Preview before installing</dt>
+                <dd class="mono ledger-cmd">
+                  LINGERX_DRY_RUN=1 curl -fsSL
+                  https://lingerx.oldwinter.top/install.sh | sh
+                </dd>
+              </dl>
+
+              <div class="ledger-links">
+                <a class="ledger-chip mono" href="/SHA256SUMS.txt"
+                  >SHA256SUMS.txt</a
+                >
+                <a class="ledger-chip mono" href="/manifest.json"
+                  >manifest.json</a
+                >
+                <a class="ledger-chip mono" href="/manifest.json.sig"
+                  >manifest.json.sig</a
+                >
+                <a class="ledger-chip mono" href="/latest.json">latest.json</a>
+                <a
+                  class="ledger-chip mono"
+                  href="https://github.com/oldwinter/linger/releases"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >GitHub Releases &#8599;</a
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-top">
+          <div class="footer-brand">
+            <img
+              class="brand-mark"
+              src="/assets/linger-mark.svg"
+              alt=""
+              width="24"
+              height="24"
+            />
+            <span class="brand-name">LingerX</span>
+          </div>
+
+          <div class="footer-links">
+            <a
+              href="https://github.com/oldwinter/linger"
+              target="_blank"
+              rel="noopener noreferrer"
+              >GitHub</a
+            >
+            <a
+              href="https://docs.heylinger.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="footerDocs"
+              >Documentation</a
+            >
+            <a
+              href="https://github.com/oldwinter/linger/blob/main/SECURITY.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="footerSecurity"
+              >Security Policy</a
+            >
+            <a
+              href="https://github.com/simplexai-labs/linger"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="footerUpstream"
+              >Upstream Linger</a
+            >
+            <a
+              href="https://discord.gg/bmgnw6pdZ7"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Discord</a
+            >
+          </div>
+        </div>
+
+        <p class="footer-legal" data-i18n="footerLegal">
+          LingerX is licensed under the Linger Open Source License (Modified
+          Apache 2.0), based on upstream Linger (&copy; 2026 SIMPLEX AI
+          TECHNOLOGIES PTE. LTD.). One-line installer UX inspired by Herdr
+          (Apache-2.0).
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

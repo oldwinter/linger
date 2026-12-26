@@ -35,6 +35,7 @@ import {
 } from "@/features/teamhub/point-chat-envelope";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { formatDateTime } from "@/lib/date-format";
 
 import { isPairUriExpired, parsePairUri, type ParsedPairUri } from "./pair-uri";
@@ -64,6 +65,7 @@ import {
   type WorkspaceState,
 } from "./remote-connect-helpers";
 import { remoteRelayMessages as m } from "./remote-relay.messages";
+import { virtualLanDirectLingerxMessages as vl } from "./virtual-lan-direct-lingerx.messages";
 
 interface RemoteConnectPageProps {
   webSocketFactory?: WebSocketFactory;
@@ -110,6 +112,10 @@ export function RemoteConnectPage({
   const roomLoadAbortRef = useRef<AbortController | null>(null);
   const roomCursorRef = useRef<Map<string, number>>(new Map());
   const sendGenerationRef = useRef(0);
+  const connectInFlightRef = useRef(false);
+  const sendInFlightRef = useRef(false);
+  const decisionInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
 
   const sendingMessage =
     sendingRoomId !== null && sendingRoomId === workspace.selectedRoomId;
@@ -158,7 +164,11 @@ export function RemoteConnectPage({
       roomLoadAbortRef.current = controller;
       const generation = ++roomLoadGenerationRef.current;
 
-      setWorkspace((prev) => ({ ...prev, loadingMessages: true }));
+      setWorkspace((prev) => ({
+        ...prev,
+        loadingMessages: true,
+        messagesError: null,
+      }));
       try {
         const page = await client.requestJson<MessagePage>({
           method: "GET",
@@ -181,11 +191,17 @@ export function RemoteConnectPage({
         recordRoomCursor(roomId, maxMessageSeq);
         setWorkspace((prev) =>
           prev.selectedRoomId === roomId
-            ? { ...prev, messages: sorted, loadingMessages: false }
+            ? {
+                ...prev,
+                messages: sorted,
+                messagesError: null,
+                loadingMessages: false,
+              }
             : prev,
         );
       } catch {
         if (
+          controller.signal.aborted ||
           roomLoadGenerationRef.current !== generation ||
           clientRef.current !== client
         ) {
@@ -193,12 +209,16 @@ export function RemoteConnectPage({
         }
         setWorkspace((prev) =>
           prev.selectedRoomId === roomId
-            ? { ...prev, loadingMessages: false }
+            ? {
+                ...prev,
+                loadingMessages: false,
+                messagesError: t(uxr.remoteMessagesLoadFailed),
+              }
             : prev,
         );
       }
     },
-    [recordRoomCursor],
+    [recordRoomCursor, t],
   );
 
   const loadWorkspace = useCallback(
@@ -412,6 +432,7 @@ export function RemoteConnectPage({
   }, [activeClient, phase, streamReconnectNonce, workspace.selectedRoomId]);
 
   const handleConnect = async () => {
+    if (connectInFlightRef.current) return;
     setErrorMessage(null);
     setStatusNotice(null);
 
@@ -423,6 +444,7 @@ export function RemoteConnectPage({
       return;
     }
 
+    connectInFlightRef.current = true;
     intentionalDisconnectRef.current = false;
     setPhase("connecting");
 
@@ -460,7 +482,20 @@ export function RemoteConnectPage({
             setPhase("connected");
             await loadWorkspace(client);
           })
-          .catch(() => undefined);
+          .catch((error) => {
+            if (intentionalDisconnectRef.current) return;
+            if (clientRef.current !== client) return;
+            clientRef.current = null;
+            setActiveClient(null);
+            setConfirmationCode("");
+            setPhase("disconnected");
+            setWorkspace(INITIAL_WORKSPACE);
+            setErrorMessage(
+              error instanceof Error
+                ? classifyConnectionError(error, t)
+                : t(uxr.remoteApprovalFailed),
+            );
+          });
       } else {
         setPhase("connected");
         await loadWorkspace(client);
@@ -468,6 +503,8 @@ export function RemoteConnectPage({
     } catch (error) {
       setPhase("disconnected");
       setErrorMessage(classifyConnectionError(error, t));
+    } finally {
+      connectInFlightRef.current = false;
     }
   };
 
@@ -482,6 +519,7 @@ export function RemoteConnectPage({
       ...prev,
       selectedRoomId: roomId,
       messages: prev.selectedRoomId === roomId ? prev.messages : [],
+      messagesError: null,
     }));
     if (activeClient && !activeClient.isClosed()) {
       void loadRoomMessages(activeClient, roomId);
@@ -494,10 +532,12 @@ export function RemoteConnectPage({
       !trimmed ||
       !activeClient ||
       !workspace.selectedRoomId ||
-      sendingMessage
+      sendingMessage ||
+      sendInFlightRef.current
     ) {
       return;
     }
+    sendInFlightRef.current = true;
     const client = activeClient;
     const roomId = workspace.selectedRoomId;
     const sendGen = ++sendGenerationRef.current;
@@ -537,6 +577,7 @@ export function RemoteConnectPage({
       if (clientRef.current !== client) return;
       setErrorMessage(t(m.errorSendMessageFailed));
     } finally {
+      sendInFlightRef.current = false;
       if (sendGenerationRef.current === sendGen) {
         setSendingRoomId(null);
       }
@@ -558,7 +599,9 @@ export function RemoteConnectPage({
     action: "approve" | "deny",
     decisionRoomId?: string,
   ) => {
-    if (!activeClient || submittingDecisionId) return;
+    if (!activeClient || submittingDecisionId || decisionInFlightRef.current)
+      return;
+    decisionInFlightRef.current = true;
     const client = activeClient;
     setSubmittingDecisionId(decisionId);
     setSubmittingAction(action);
@@ -609,14 +652,20 @@ export function RemoteConnectPage({
       if (clientRef.current !== client) return;
       setErrorMessage(t(m.errorDecisionFailed));
     } finally {
+      decisionInFlightRef.current = false;
       setSubmittingDecisionId(null);
       setSubmittingAction(null);
     }
   };
 
   const handleRefresh = () => {
-    if (!activeClient || phase !== "connected") return;
-    void loadWorkspace(activeClient, workspace.selectedRoomId);
+    if (!activeClient || phase !== "connected" || refreshInFlightRef.current) {
+      return;
+    }
+    refreshInFlightRef.current = true;
+    void loadWorkspace(activeClient, workspace.selectedRoomId).finally(() => {
+      refreshInFlightRef.current = false;
+    });
   };
 
   const isDark = theme.resolved === "dark";
@@ -806,6 +855,16 @@ export function RemoteConnectPage({
                           })}
                         </span>
                       ) : null}
+                      {previewParsed.vpn.length > 0 ? (
+                        <span
+                          className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-app-muted"
+                          data-testid="preview-vpn-endpoints"
+                        >
+                          {t(vl.previewVpn, {
+                            count: previewParsed.vpn.length,
+                          })}
+                        </span>
+                      ) : null}
                     </div>
                     {previewExpired ? (
                       <p className="mt-2 text-app-warning">
@@ -815,7 +874,7 @@ export function RemoteConnectPage({
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-4">
                   <div>
                     <label
                       className="mb-1.5 block text-xs font-medium text-app-ink"
@@ -836,19 +895,26 @@ export function RemoteConnectPage({
                   </div>
 
                   <div>
-                    <span className="mb-1.5 block text-xs font-medium text-app-ink">
+                    <span
+                      className="mb-1.5 block text-xs font-medium text-app-ink"
+                      id="remote-route-preference-label"
+                    >
                       {t(m.routePreferenceLabel)}
                     </span>
                     <div
-                      aria-label={t(m.routePreferenceLabel)}
-                      className="grid grid-cols-3 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
+                      aria-describedby="remote-route-preference-hint"
+                      aria-labelledby="remote-route-preference-label"
+                      className="flex flex-wrap gap-1.5 rounded-lg border border-app-border bg-app-surface-soft p-1.5"
+                      data-testid="route-preference-group"
                       role="radiogroup"
                     >
                       {(
                         [
-                          ["auto", t(m.routeAuto)],
-                          ["relay", t(m.routeRelayOnly)],
-                          ["lan", t(m.routeLanOnly)],
+                          ["auto", t(vl.routePrefAuto)],
+                          ["virtual_lan_only", t(vl.routePrefVirtualLanOnly)],
+                          ["skip_virtual_lan", t(vl.routePrefSkipVirtualLan)],
+                          ["lan", t(vl.routePrefLanOnly)],
+                          ["relay", t(vl.routePrefRelayOnly)],
                         ] as const
                       ).map(([value, label]) => {
                         const checked = routePreference === value;
@@ -857,9 +923,10 @@ export function RemoteConnectPage({
                             aria-checked={checked}
                             className={
                               checked
-                                ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm"
-                                : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink"
+                                ? "rounded-md border border-app-border bg-app-surface px-2.5 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                                : "rounded-md border border-transparent px-2.5 py-1.5 text-xs text-app-muted hover:text-app-ink"
                             }
+                            data-testid={`route-pref-${value}`}
                             disabled={phase === "connecting"}
                             key={value}
                             onClick={() => setRoutePreference(value)}
@@ -871,6 +938,20 @@ export function RemoteConnectPage({
                         );
                       })}
                     </div>
+                    <p
+                      className="mt-1.5 text-xs leading-relaxed text-app-muted"
+                      id="remote-route-preference-hint"
+                    >
+                      {routePreference === "auto"
+                        ? t(vl.routePrefAutoHint)
+                        : routePreference === "virtual_lan_only"
+                          ? t(vl.routePrefVirtualLanOnlyHint)
+                          : routePreference === "skip_virtual_lan"
+                            ? t(vl.routePrefSkipVirtualLanHint)
+                            : routePreference === "lan"
+                              ? t(vl.routePrefLanOnlyHint)
+                              : t(vl.routePrefRelayOnlyHint)}
+                    </p>
                   </div>
                 </div>
 
@@ -1260,6 +1341,34 @@ export function RemoteConnectPage({
                       <div className="flex items-center justify-center gap-2 py-12 text-xs text-app-muted">
                         <Spinner size={15} />
                         <span>{t(m.messagesLoading)}</span>
+                      </div>
+                    ) : workspace.messagesError ? (
+                      <div
+                        className="flex flex-col items-center justify-center gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-8 text-center text-xs text-(--app-status-danger-text)"
+                        data-testid="remote-messages-error"
+                        role="alert"
+                      >
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <Icon icon={AlertCircleIcon} size={15} />
+                          <span>{workspace.messagesError}</span>
+                        </div>
+                        <Button
+                          data-testid="remote-messages-retry"
+                          onClick={() => {
+                            if (activeClient && selectedRoom) {
+                              void loadRoomMessages(
+                                activeClient,
+                                selectedRoom.id,
+                              );
+                            }
+                          }}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          <Icon icon={RefreshIcon} size={13} />
+                          <span>{t(uxr.retryAction)}</span>
+                        </Button>
                       </div>
                     ) : workspace.messages.length === 0 ? (
                       <p className="py-12 text-center text-xs text-app-muted">

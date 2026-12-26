@@ -4,6 +4,8 @@
 package agentconnectedapps
 
 import (
+	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -56,6 +58,24 @@ const googleCalendarBatchTool = "GOOGLECALENDAR_BATCH_EVENTS"
 // always_allow never silently triggers tag-based release pipelines.
 const githubCreateReferenceTool = "GITHUB_CREATE_A_REFERENCE"
 
+// githubDeleteReferenceTool deletes a Git reference in a GitHub repository.
+// Only well-formed non-default branch refs under heads/* or refs/heads/*
+// (excluding main/master) with strictly whitelisted arguments qualify as
+// tierWorkspaceWrite. Tag refs and default branches always fail closed to
+// tierConfirmStrict.
+const githubDeleteReferenceTool = "GITHUB_DELETE_A_REFERENCE"
+
+// githubDeleteBranchTool deletes a branch in a GitHub repository when exposed
+// as a dedicated provider tool. Only safe non-default branch names with
+// strictly whitelisted arguments qualify as tierWorkspaceWrite.
+const githubDeleteBranchTool = "GITHUB_DELETE_BRANCH"
+
+// githubCreateOrUpdateFileTool writes a single file through the GitHub
+// Contents API. Only writes targeting an explicit safe non-default branch
+// qualify as tierWorkspaceWrite; omitted or default branches fail closed to
+// tierConfirmStrict.
+const githubCreateOrUpdateFileTool = "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS"
+
 // classifyTool assigns a provider tool call to its risk tier using explicit
 // allowlists, Composio annotations/tags, and fail-closed destructive verb
 // checks. Unlisted tools without an explicit readOnlyHint fail closed to
@@ -88,8 +108,26 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 			return tierReadOnly
 		}
 		return tierConfirmStrict
+	// GITHUB_COMMIT_MULTIPLE_FILES carries a coarse provider-level
+	// destructiveHint because it can delete files or force-update branches;
+	// trust strict argument validation so safe non-default feature-branch
+	// commits qualify as tierWorkspaceWrite while default branches, force
+	// updates, sensitive deletions, or unknown keys fail closed.
 	case slug == githubCommitMultipleFilesTool:
-		if !tool.IsDestructiveHint() && githubCommitHasOnlyNonDeleteUpserts(arguments) {
+		if githubCommitIsSafeWorkspaceWrite(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	// Deleting a non-default feature branch ref is routine PR cleanup; check
+	// the exact reference before destructive-verb fallback so tag refs,
+	// default branches, and malformed payloads still fail closed.
+	case slug == githubDeleteReferenceTool:
+		if githubDeleteReferenceIsSafeBranch(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	case slug == githubDeleteBranchTool:
+		if githubDeleteBranchIsSafe(arguments) {
 			return tierWorkspaceWrite
 		}
 		return tierConfirmStrict
@@ -102,6 +140,11 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 		return tierConfirmStrict
 	case slug == githubCreateReferenceTool:
 		if githubCreateReferenceIsSafe(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	case slug == githubCreateOrUpdateFileTool:
+		if githubCreateOrUpdateFileIsSafe(arguments) {
 			return tierWorkspaceWrite
 		}
 		return tierConfirmStrict
@@ -339,18 +382,11 @@ func isValidGitSHA(value string) bool {
 	return true
 }
 
-func isSafeNewGitRef(ref string) bool {
-	if ref == "" || ref != strings.TrimSpace(ref) || !utf8.ValidString(ref) {
+func isValidGitBranchName(name string) bool {
+	if name == "" || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
 		return false
 	}
-	if !strings.HasPrefix(ref, "refs/heads/") {
-		return false
-	}
-	name := strings.TrimPrefix(ref, "refs/heads/")
-	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") {
-		return false
-	}
-	if len(name) == 0 || len(name) > 255 || name == "@" {
+	if len(name) > 255 || name == "@" || strings.HasPrefix(name, "-") {
 		return false
 	}
 	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
@@ -361,7 +397,7 @@ func isSafeNewGitRef(ref string) bool {
 		return false
 	}
 	for _, part := range strings.Split(name, "/") {
-		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(strings.ToLower(part), ".lock") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") || strings.HasSuffix(strings.ToLower(part), ".lock") {
 			return false
 		}
 	}
@@ -377,24 +413,276 @@ func isSafeNewGitRef(ref string) bool {
 	return true
 }
 
+func isSafeNonDefaultBranchName(name string) bool {
+	if !isValidGitBranchName(name) {
+		return false
+	}
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, forbiddenPrefix := range []string{"refs/", "heads/", "tags/", "remotes/", "pull/", "notes/"} {
+		if strings.HasPrefix(lower, forbiddenPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeNewGitRef(ref string) bool {
+	if ref == "" || ref != strings.TrimSpace(ref) || !utf8.ValidString(ref) {
+		return false
+	}
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return false
+	}
+	return isSafeNonDefaultBranchName(strings.TrimPrefix(ref, "refs/heads/"))
+}
+
+func isSafeDeleteGitRef(ref string) bool {
+	if ref == "" || ref != strings.TrimSpace(ref) || !utf8.ValidString(ref) {
+		return false
+	}
+	if strings.HasPrefix(ref, "refs/heads/") {
+		return isSafeNonDefaultBranchName(strings.TrimPrefix(ref, "refs/heads/"))
+	}
+	if strings.HasPrefix(ref, "heads/") {
+		return isSafeNonDefaultBranchName(strings.TrimPrefix(ref, "heads/"))
+	}
+	return false
+}
+
+// githubDeleteReferenceIsSafeBranch reports whether GITHUB_DELETE_A_REFERENCE
+// deletes a well-formed non-default branch ref using strictly whitelisted
+// arguments. Tag refs, default branches, unknown keys, and malformed inputs
+// fail closed to tierConfirmStrict.
+func githubDeleteReferenceIsSafeBranch(arguments map[string]any) bool {
+	if len(arguments) == 0 || !argsOnlyHaveKeys(arguments, "owner", "repo", "ref") {
+		return false
+	}
+	owner, ok := arguments["owner"].(string)
+	if !ok || !isSafeGitHubOwner(owner) {
+		return false
+	}
+	repo, ok := arguments["repo"].(string)
+	if !ok || !isSafeGitHubRepo(repo) {
+		return false
+	}
+	ref, ok := arguments["ref"].(string)
+	if !ok {
+		return false
+	}
+	return isSafeDeleteGitRef(ref)
+}
+
+// githubDeleteBranchIsSafe reports whether GITHUB_DELETE_BRANCH deletes a
+// well-formed non-default branch using strictly whitelisted arguments.
+func githubDeleteBranchIsSafe(arguments map[string]any) bool {
+	if len(arguments) == 0 || !argsOnlyHaveKeys(arguments, "owner", "repo", "branch") {
+		return false
+	}
+	owner, ok := arguments["owner"].(string)
+	if !ok || !isSafeGitHubOwner(owner) {
+		return false
+	}
+	repo, ok := arguments["repo"].(string)
+	if !ok || !isSafeGitHubRepo(repo) {
+		return false
+	}
+	branch, ok := arguments["branch"].(string)
+	if !ok {
+		return false
+	}
+	return isSafeNonDefaultBranchName(branch)
+}
+
+func isSafeGitHubRepoPath(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) || !utf8.ValidString(raw) {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.Contains(raw, "\\") || strings.Contains(raw, "//") {
+		return false
+	}
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+			return false
+		}
+	}
+	return true
+}
+
+// isSensitiveGitHubDeletePath reports whether deleting raw from a repository
+// targets CI workflows, ownership/guard files, license/legal notices, security
+// policy files, git metadata, or any invalid path.
+func isSensitiveGitHubDeletePath(raw string) bool {
+	if !isSafeGitHubRepoPath(raw) {
+		return true
+	}
+	rawSegs := strings.Split(raw, "/")
+	normSegs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		segTrim := strings.TrimRight(strings.ToLower(seg), ". ")
+		if segTrim == "" || segTrim == ".git" {
+			return true
+		}
+		normSegs = append(normSegs, segTrim)
+	}
+	norm := strings.Join(normSegs, "/")
+	wrapped := "/" + norm + "/"
+	if strings.Contains(wrapped, "/.github/workflows/") ||
+		strings.Contains(wrapped, "/.github/actions/") {
+		return true
+	}
+	switch {
+	case norm == ".github/codeowners" || norm == "codeowners" || norm == "docs/codeowners":
+		return true
+	case norm == "evolution/guards" || strings.HasPrefix(norm, "evolution/guards/"):
+		return true
+	case norm == "license" || strings.HasPrefix(norm, "license.") || strings.HasPrefix(norm, "license-") || strings.HasPrefix(norm, "license_"):
+		return true
+	case norm == "notice" || strings.HasPrefix(norm, "notice.") || strings.HasPrefix(norm, "notice-") || strings.HasPrefix(norm, "notice_"):
+		return true
+	case norm == "security.md" || norm == ".github/security.md" || norm == "docs/security.md":
+		return true
+	}
+	return false
+}
+
+// parseGitHubCommitMaxRetries validates the optional Composio max_retries
+// integer field (0..10), failing closed on booleans, strings, fractions,
+// negatives, or oversized values.
+func parseGitHubCommitMaxRetries(raw any) (value int, present bool, ok bool) {
+	if raw == nil {
+		return 0, false, true
+	}
+	switch typed := raw.(type) {
+	case int:
+		if typed < 0 || typed > 10 {
+			return 0, true, false
+		}
+		return typed, true, true
+	case int64:
+		if typed < 0 || typed > 10 {
+			return 0, true, false
+		}
+		return int(typed), true, true
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed || typed < 0 || typed > 10 {
+			return 0, true, false
+		}
+		return int(typed), true, true
+	case json.Number:
+		n, err := typed.Int64()
+		if err != nil || n < 0 || n > 10 {
+			return 0, true, false
+		}
+		return int(n), true, true
+	default:
+		return 0, true, false
+	}
+}
+
+// githubCreateOrUpdateFileIsSafe reports whether
+// GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS writes a safe repository path on an
+// explicit non-default branch with only recognized arguments.
+func githubCreateOrUpdateFileIsSafe(arguments map[string]any) bool {
+	if len(arguments) == 0 || !argsOnlyHaveKeys(arguments,
+		"owner", "repo", "path", "branch", "message", "content", "sha", "committer", "author",
+	) {
+		return false
+	}
+	owner, ok := arguments["owner"].(string)
+	if !ok || !isSafeGitHubOwner(owner) {
+		return false
+	}
+	repo, ok := arguments["repo"].(string)
+	if !ok || !isSafeGitHubRepo(repo) {
+		return false
+	}
+	path, ok := arguments["path"].(string)
+	if !ok || !isSafeGitHubRepoPath(path) {
+		return false
+	}
+	branch, ok := arguments["branch"].(string)
+	if !ok || !isSafeNonDefaultBranchName(branch) {
+		return false
+	}
+	for _, key := range []string{"message", "content", "sha"} {
+		if raw, exists := arguments[key]; exists && raw != nil {
+			if _, isStr := raw.(string); !isStr {
+				return false
+			}
+		}
+	}
+	if _, ok := githubCommitActorSummary(arguments["author"]); !ok {
+		return false
+	}
+	if _, ok := githubCommitActorSummary(arguments["committer"]); !ok {
+		return false
+	}
+	return true
+}
+
 // githubCommitAllowedKeys are the top-level GITHUB_COMMIT_MULTIPLE_FILES keys
 // recognized by both risk classification and structured confirmation cards.
 var githubCommitAllowedKeys = []string{
 	"owner", "repo", "branch", "base_branch", "message", "commit_message",
 	"upserts", "deletes", "author", "committer", "create_branch", "force",
+	"max_retries",
 }
 
-// githubCommitHasOnlyNonDeleteUpserts reports whether
-// GITHUB_COMMIT_MULTIPLE_FILES explicitly provides non-empty file upserts with
-// no deletions, no force flag, and only recognized safe top-level keys. Any
-// delete entry, force flag, missing upserts, or unknown schema key fails closed
-// to strict confirmation.
-func githubCommitHasOnlyNonDeleteUpserts(arguments map[string]any) bool {
+// githubCommitIsSafeWorkspaceWrite reports whether GITHUB_COMMIT_MULTIPLE_FILES
+// targets a valid non-default branch with force omitted/false, recognized
+// arguments only, safe repository paths, and no deletions of sensitive repo
+// files. Any default branch, force flag, sensitive delete, traversal path,
+// empty mutation set, or unknown key fails closed to strict confirmation.
+func githubCommitIsSafeWorkspaceWrite(arguments map[string]any) bool {
 	if len(arguments) == 0 {
 		return false
 	}
 	if !argsOnlyHaveKeys(arguments, githubCommitAllowedKeys...) {
 		return false
+	}
+	owner, ok := arguments["owner"].(string)
+	if !ok || !isSafeGitHubOwner(owner) {
+		return false
+	}
+	repo, ok := arguments["repo"].(string)
+	if !ok || !isSafeGitHubRepo(repo) {
+		return false
+	}
+	branch, ok := arguments["branch"].(string)
+	if !ok || !isSafeNonDefaultBranchName(branch) {
+		return false
+	}
+	if rawBase, exists := arguments["base_branch"]; exists && rawBase != nil {
+		baseBranch, isStr := rawBase.(string)
+		if !isStr || !isValidGitBranchName(baseBranch) {
+			return false
+		}
+	}
+	for _, key := range []string{"message", "commit_message"} {
+		if raw, exists := arguments[key]; exists && raw != nil {
+			if _, isStr := raw.(string); !isStr {
+				return false
+			}
+		}
+	}
+	if rawCreate, exists := arguments["create_branch"]; exists && rawCreate != nil {
+		if _, isBool := rawCreate.(bool); !isBool {
+			return false
+		}
 	}
 	if force, ok := arguments["force"]; ok && force != nil {
 		flag, isBool := force.(bool)
@@ -402,45 +690,79 @@ func githubCommitHasOnlyNonDeleteUpserts(arguments map[string]any) bool {
 			return false
 		}
 	}
-	if rawDeletes, ok := arguments["deletes"]; ok && rawDeletes != nil {
+	if _, _, ok := parseGitHubCommitMaxRetries(arguments["max_retries"]); !ok {
+		return false
+	}
+	if _, ok := githubCommitActorSummary(arguments["author"]); !ok {
+		return false
+	}
+	if _, ok := githubCommitActorSummary(arguments["committer"]); !ok {
+		return false
+	}
+
+	mutationCount := 0
+	if rawUpserts, exists := arguments["upserts"]; exists && rawUpserts != nil {
+		upserts, isList := rawUpserts.([]any)
+		if !isList {
+			return false
+		}
+		for _, entry := range upserts {
+			item, isMap := entry.(map[string]any)
+			if !isMap || !argsOnlyHaveKeys(item, "path", "content", "encoding", "mode") {
+				return false
+			}
+			path, ok := item["path"].(string)
+			if !ok || !isSafeGitHubRepoPath(path) {
+				return false
+			}
+			content, hasContent := item["content"]
+			if !hasContent || content == nil {
+				return false
+			}
+			if _, isStr := content.(string); !isStr {
+				return false
+			}
+			for _, optKey := range []string{"encoding", "mode"} {
+				if rawOpt, exists := item[optKey]; exists && rawOpt != nil {
+					if _, isStr := rawOpt.(string); !isStr {
+						return false
+					}
+				}
+			}
+			mutationCount++
+		}
+	}
+
+	if rawDeletes, exists := arguments["deletes"]; exists && rawDeletes != nil {
 		deletes, isList := rawDeletes.([]any)
-		if !isList || len(deletes) > 0 {
+		if !isList {
 			return false
 		}
-	}
-	rawUpserts, ok := arguments["upserts"]
-	if !ok {
-		return false
-	}
-	upserts, ok := rawUpserts.([]any)
-	if !ok || len(upserts) == 0 {
-		return false
-	}
-	for _, entry := range upserts {
-		item, ok := entry.(map[string]any)
-		if !ok {
-			return false
-		}
-		path, ok := item["path"].(string)
-		if !ok || strings.TrimSpace(path) == "" {
-			return false
-		}
-		content, hasContent := item["content"]
-		if !hasContent || content == nil {
-			return false
-		}
-		if _, isStr := content.(string); !isStr {
-			return false
-		}
-		for itemKey := range item {
-			switch itemKey {
-			case "path", "content", "encoding", "mode":
+		for _, entry := range deletes {
+			var path string
+			switch typed := entry.(type) {
+			case string:
+				path = typed
+			case map[string]any:
+				if !argsOnlyHaveKeys(typed, "path") {
+					return false
+				}
+				var isStr bool
+				path, isStr = typed["path"].(string)
+				if !isStr {
+					return false
+				}
 			default:
 				return false
 			}
+			if !isSafeGitHubRepoPath(path) || isSensitiveGitHubDeletePath(path) {
+				return false
+			}
+			mutationCount++
 		}
 	}
-	return true
+
+	return mutationCount > 0
 }
 
 // onlyQueries reports whether document is a GraphQL document whose operations
@@ -598,7 +920,6 @@ var workspaceWriteTools = map[string]bool{
 	"GITHUB_CREATE_A_TREE":                              true,
 	"GITHUB_CREATE_AN_ISSUE":                            true,
 	"GITHUB_CREATE_AN_ISSUE_COMMENT":                    true,
-	"GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS":             true,
 	"GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM":             true,
 	"GITHUB_UPDATE_A_PULL_REQUEST":                      true,
 	"GITHUB_UPDATE_AN_ISSUE":                            true,

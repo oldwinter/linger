@@ -27,6 +27,8 @@ import {
 import { usePiThreshold } from "./context-compaction-lingerx/use-pi-threshold";
 import { ContextCompactionFooter } from "./context-compaction-lingerx/context-compaction-footer";
 import { composerMessages as m } from "./composer.messages";
+import { interfaceLayoutMessages as lm } from "../interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { modeMessages } from "../interface-mode/mode.messages";
 import { EstimatedContextSourcesSection } from "./estimated-context-sources";
@@ -93,7 +95,9 @@ export function ComposerContextGauge({
 }: ComposerContextGaugeProps) {
   const t = useT();
   const queryClient = useQueryClient();
-  const simple = useInterfaceMode()?.simple;
+  const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
+  const simple = layoutPolicy.layoutKind === "everyday";
   const popoverId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -209,7 +213,9 @@ export function ComposerContextGauge({
       ? (entry.compaction_threshold_tokens / contextWindow) * 100
       : null;
 
-  const showPercentAtGlance = roundedPct != null && roundedPct >= 60;
+  const showPercentAtGlance =
+    roundedPct != null &&
+    roundedPct >= layoutPolicy.contextGaugeThresholdPercent;
   const revealPercent =
     roundedPct != null && (showPercentAtGlance || hovered || focused || open);
 
@@ -217,6 +223,13 @@ export function ComposerContextGauge({
     occupancyPct != null
       ? contextOccupancyTone(occupancyPct, thresholdPct)
       : "normal";
+  const everydayHint = simple
+    ? showPercentAtGlance
+      ? t(lm.everydayContextCleanupHint)
+      : tone !== "normal"
+        ? t(modeMessages.context)
+        : undefined
+    : undefined;
 
   if (simple && !showPercentAtGlance && !hasKvWarning && !open) return null;
   const triggerAriaLabel =
@@ -277,9 +290,7 @@ export function ComposerContextGauge({
         aria-controls={open ? popoverId : undefined}
         aria-expanded={open}
         aria-haspopup="dialog"
-        title={
-          simple && tone !== "normal" ? t(modeMessages.context) : undefined
-        }
+        title={everydayHint}
         aria-label={triggerAriaLabel}
         className="relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-[9px] px-1.5 text-[11px] font-medium leading-none text-muted-foreground transition-colors duration-150 hover:bg-app-hover/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
         data-availability={entry.availability}
@@ -344,9 +355,7 @@ export function ComposerContextGauge({
               inspectingThreshold={inspectingThreshold}
             />
           }
-          warning={
-            simple && tone !== "normal" ? t(modeMessages.context) : undefined
-          }
+          warning={everydayHint}
           computerId={computerId}
           entry={entry}
           id={popoverId}

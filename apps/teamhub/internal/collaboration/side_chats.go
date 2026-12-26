@@ -42,6 +42,8 @@ var (
 	// ErrSideChatForkMessageNotFound reports a forked_from_message_id that is
 	// not a visible conversation Message in the parent Room.
 	ErrSideChatForkMessageNotFound = errors.New("forked source Message was not found")
+	// ErrSideChatNotIdle protects work that appeared after an archive preview.
+	ErrSideChatNotIdle = errors.New("side chat is no longer idle")
 	// ErrSideChatInvalidInput reports malformed Side Chat request fields.
 	ErrSideChatInvalidInput = errors.New("side chat request is invalid")
 	// ErrSideChatEmpty reports a recap request without custom summary on a Side
@@ -970,6 +972,38 @@ func (s *Service) createSideChat(ctx context.Context, accountID, roomID string, 
 	return summary, nil
 }
 
+// Serialize with Room Event writers before taking a fresh read-committed
+// snapshot. A read performed before waiting on the Room row can miss a message.
+func requireIdleSideChat(ctx context.Context, queries *store.Queries, accountID, tenantID, parentID, sideChatID string) error {
+	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: tenantID, RoomIds: []string{sideChatID},
+	}); err != nil {
+		return err
+	}
+	row, err := queries.GetSideChatSummaryForAccount(ctx, store.GetSideChatSummaryForAccountParams{
+		AccountID: accountID, ParentRoomID: parentID, SideChatID: sideChatID,
+	})
+	if err != nil {
+		return err
+	}
+	if row.ArchivedAt.Valid || row.SideChatKind != string(httpapi.Standard) || row.QuickAskEphemeral || row.IsRunning || row.UnreadMessageCount != 0 {
+		return ErrSideChatNotIdle
+	}
+	activity, err := tenantRoomActivity(ctx, queries, accountID, tenantID)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(activity.RunningRoomIds, sideChatID) || slices.Contains(activity.FailedRoomIds, sideChatID) {
+		return ErrSideChatNotIdle
+	}
+	for _, task := range *activity.RunningTasks {
+		if task.OriginRoomId == sideChatID || (task.AssigneeRoomId != nil && *task.AssigneeRoomId == sideChatID) {
+			return ErrSideChatNotIdle
+		}
+	}
+	return nil
+}
+
 func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error) {
 	promote := false
 	if request.Promote != nil {
@@ -1001,7 +1035,15 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 	if promote && request.Archived != nil && *request.Archived {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 	}
-	if request.Title == nil && request.Archived == nil && !promote && !setEffort && !clearEffort {
+	// Keep conditional archive distinct from archived=true. Older servers must
+	// never interpret an unsupported precondition as a manual archive.
+	archiveIfIdle := request.ArchiveIfIdle != nil
+	hasUpdate := request.Title != nil || request.Archived != nil || promote || setEffort || clearEffort
+	if archiveIfIdle {
+		if !*request.ArchiveIfIdle || hasUpdate {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+	} else if !hasUpdate {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 	}
 	nextTitle := ""
@@ -1013,8 +1055,8 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 		}
 		setTitle = true
 	}
-	setArchived := request.Archived != nil
-	archivedValue := request.Archived != nil && *request.Archived
+	setArchived := archiveIfIdle || request.Archived != nil
+	archivedValue := archiveIfIdle || (request.Archived != nil && *request.Archived)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1069,6 +1111,11 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 
 	if err := roomcreation.LockMembership(ctx, queries, sideChatID); err != nil {
 		return httpapi.SideChatSummary{}, err
+	}
+	if archiveIfIdle {
+		if err := requireIdleSideChat(ctx, queries, accountID, parent.TenantID, parent.ID, sideChatID); err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
 	}
 	updated, err := queries.UpdateSideChatRoom(ctx, store.UpdateSideChatRoomParams{
 		SideChatID:                   sideChatID,

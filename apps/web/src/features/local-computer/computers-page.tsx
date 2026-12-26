@@ -5,7 +5,7 @@ import {
   useSuspenseQuery,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 
 import { Add01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
@@ -55,7 +55,9 @@ export function ComputersPage() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const requestedComputerId = searchParams.get("computer")?.trim() || null;
 
   const cliInstallAvailable = useCliInstallAvailable();
   const [setupOpen, setSetupOpen] = useState(false);
@@ -84,6 +86,7 @@ export function ComputersPage() {
     : currentComputer(inventory.items, {
         desktopComputerId: desktop?.status?.computerId,
         enrolledComputerId: expectedComputerId,
+        requestedComputerId,
         shownComputerId,
       });
   const selectedComputerId = selectedComputer?.computer_id ?? null;
@@ -358,18 +361,24 @@ function currentComputer(
   {
     desktopComputerId,
     enrolledComputerId,
+    requestedComputerId,
     shownComputerId,
   }: {
     desktopComputerId: string | undefined;
     enrolledComputerId: string | null;
+    requestedComputerId: string | null;
     shownComputerId: string | null;
   },
 ): LocalComputer | undefined {
   const byId = (id: string | null | undefined) =>
     id ? computers.find((computer) => computer.computer_id === id) : undefined;
+  const anyOnline = computers.some((computer) => computer.status === "online");
+  const requested = byId(requestedComputerId);
+  if (requested && (requested.status === "online" || !anyOnline)) {
+    return requested;
+  }
   const desktop = byId(desktopComputerId) ?? byId(enrolledComputerId);
   if (desktop) return desktop;
-  const anyOnline = computers.some((computer) => computer.status === "online");
   const shown = byId(shownComputerId);
   if (shown && (shown.status === "online" || !anyOnline)) return shown;
   const byLastSeen = [...computers].sort((a, b) => lastSeen(b) - lastSeen(a));

@@ -21,11 +21,13 @@ import {
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DockVisibilityStateSnapshot,
+  type HapticsStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
   type OpenKitchenSnapshot,
   type PowerAwakeStateSnapshot,
   type PreviewViewState,
+  type WatchPipDesktopState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
 import type {
@@ -46,6 +48,8 @@ import {
   type TeachTaskSessionSnapshot,
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
+import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
+import { REARVIEW_IPC } from "../shared/rearview-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -521,6 +525,24 @@ const api: LingerDesktopApi = {
             };
           },
         },
+        haptics: {
+          getState: () => ipcRenderer.invoke(IPC.hapticsGetState),
+          setMode: (mode) => ipcRenderer.invoke(IPC.hapticsSetMode, mode),
+          tick: (sequence) =>
+            ipcRenderer
+              .invoke(IPC.hapticsTick, sequence)
+              .catch(() => undefined),
+          onState: (callback) => {
+            const listener = (
+              _event: unknown,
+              state: HapticsStateSnapshot,
+            ): void => callback(state);
+            ipcRenderer.on(IPC.hapticsStateEvent, listener);
+            return () => {
+              ipcRenderer.off(IPC.hapticsStateEvent, listener);
+            };
+          },
+        },
       }
     : {}),
   // LingerX onboarding-lx
@@ -685,6 +707,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
     resetDefaults: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
+    getModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxGetModelPreset, request),
+    saveModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxSaveModelPreset, request),
+    deleteModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxDeleteModelPreset, request),
     getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
     preflightRelocate: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),
@@ -741,6 +769,16 @@ const api: LingerDesktopApi = {
     setWallpaper: (request) =>
       ipcRenderer.invoke(WRAPPED_IPC.setWallpaper, request),
   },
+  rearview: {
+    status: () => ipcRenderer.invoke(REARVIEW_IPC.status),
+    entries: (request) => ipcRenderer.invoke(REARVIEW_IPC.entries, request),
+    entry: (request) => ipcRenderer.invoke(REARVIEW_IPC.entry, request),
+    stats: () => ipcRenderer.invoke(REARVIEW_IPC.stats),
+    freeze: (request) => ipcRenderer.invoke(REARVIEW_IPC.freeze, request),
+    ack: (request) => ipcRenderer.invoke(REARVIEW_IPC.ack, request),
+    openSnapshotsFolder: (request) =>
+      ipcRenderer.invoke(REARVIEW_IPC.openSnapshotsFolder, request),
+  },
   developerMode: {
     getState: () => ipcRenderer.invoke(IPC.developerModeGetState),
     update: (patch) => ipcRenderer.invoke(IPC.developerModeUpdate, patch),
@@ -774,6 +812,25 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  watchPip: {
+    getState: () => ipcRenderer.invoke(IPC.watchPipGetState),
+    updatePreferences: (patch) =>
+      ipcRenderer.invoke(IPC.watchPipUpdatePreferences, patch),
+    open: (sessionId) => ipcRenderer.invoke(IPC.watchPipOpen, sessionId),
+    close: (sessionId) => ipcRenderer.invoke(IPC.watchPipClose, sessionId),
+    resetPosition: () => ipcRenderer.invoke(IPC.watchPipResetPosition),
+    setExpandedModalSession: (sessionId) =>
+      ipcRenderer.invoke(IPC.watchPipSetExpandedModalSession, sessionId),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: WatchPipDesktopState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.watchPipStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.watchPipStateEvent, listener);
+      };
+    },
+  },
+  soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
