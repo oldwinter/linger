@@ -5,7 +5,6 @@ package googleoauth
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -27,15 +26,17 @@ const (
 )
 
 type darwinKeychainProvider struct {
-	dir      string
-	fallback *PrivateFSKeyProvider
+	dir  string
+	core *keychainBackedKeyProvider
 }
 
 func defaultKeyProvider(dir string) KeyProvider {
-	return &darwinKeychainProvider{
-		dir:      dir,
-		fallback: NewPrivateFSKeyProvider(dir),
-	}
+	p := &darwinKeychainProvider{dir: dir}
+	p.core = newKeychainBackedKeyProvider(dir, keychainBackendOps{
+		read:  p.readKeychain,
+		write: p.writeKeychain,
+	})
+	return p
 }
 
 func defaultKeyBackendName() string {
@@ -52,77 +53,11 @@ func (p *darwinKeychainProvider) serviceName() string {
 }
 
 func (p *darwinKeychainProvider) LoadExistingKey(ctx context.Context) ([]byte, string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-	}
-	key, found, readErr := p.readKeychain(ctx)
-	if found {
-		return key, keyBackendKeychn, nil
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-	}
-	if existing, backend, err := p.readFallbackOnly(); err == nil {
-		return existing, backend, nil
-	}
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	return nil, "", errors.New("local Google OAuth master key not found in Keychain or privatefs")
+	return p.core.LoadExistingKey(ctx)
 }
 
 func (p *darwinKeychainProvider) LoadOrCreateKey(ctx context.Context) ([]byte, string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-	}
-	key, found, readErr := p.readKeychain(ctx)
-	if found {
-		return key, keyBackendKeychn, nil
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-	}
-	// If a privatefs fallback key already exists (e.g., created while Keychain
-	// was locked or in headless mode), keep using it so previously sealed
-	// records stay readable.
-	if existing, backend, err := p.readFallbackOnly(); err == nil {
-		return existing, backend, nil
-	}
-	newKey := make([]byte, masterKeySize)
-	if _, err := rand.Read(newKey); err != nil {
-		return nil, "", err
-	}
-	// Only write a new Keychain entry when Keychain explicitly reported the
-	// item was absent; never overwrite an existing Keychain key after a locked
-	// or transient read failure.
-	if readErr == nil && p.writeKeychain(ctx, newKey) == nil {
-		return newKey, keyBackendKeychn, nil
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-	}
-	if shouldRefuseFallbackKey(readErr, p.dir) {
-		return nil, "", readErr
-	}
-	return p.fallback.LoadOrCreateKey(ctx)
-}
-
-func (p *darwinKeychainProvider) readFallbackOnly() ([]byte, string, error) {
-	raw, err := p.fallback.LoadOrCreateKeyIfPresent()
-	if err != nil {
-		return nil, "", err
-	}
-	return raw, keyBackendFS, nil
+	return p.core.LoadOrCreateKey(ctx)
 }
 
 // LoadOrCreateKeyIfPresent reads an existing privatefs key without creating a
@@ -153,10 +88,11 @@ func readExistingPrivateKey(path string) ([]byte, error) {
 // Keychain explicitly reported errSecItemNotFound (exit 44), or
 // (nil, false, err) for locked/unavailable/cancelled Keychain access.
 func (p *darwinKeychainProvider) readKeychain(ctx context.Context) ([]byte, bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	account, err := user.Current()
 	if err != nil || account.Username == "" {
@@ -184,6 +120,9 @@ func (p *darwinKeychainProvider) readKeychain(ctx context.Context) ([]byte, bool
 }
 
 func (p *darwinKeychainProvider) writeKeychain(ctx context.Context, key []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	account, err := user.Current()
 	if err != nil || account.Username == "" {
 		return errors.New("resolve current user for macOS Keychain")
@@ -197,11 +136,14 @@ func (p *darwinKeychainProvider) writeKeychain(ctx context.Context, key []byte) 
 }
 
 func (p *darwinKeychainProvider) DeleteKey(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if account, err := user.Current(); err == nil && account.Username != "" {
 		cmdCtx, cancel := context.WithTimeout(ctx, keychainCommandTimeout)
 		defer cancel()
 		_ = exec.CommandContext(cmdCtx, "security", "delete-generic-password",
 			"-a", account.Username, "-s", p.serviceName()).Run()
 	}
-	return p.fallback.DeleteKey(ctx)
+	return p.core.fallback.DeleteKey(ctx)
 }

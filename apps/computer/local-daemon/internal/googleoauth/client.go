@@ -141,11 +141,14 @@ func (c apiClient) sendOnceWithRetryMeta(ctx context.Context, method, targetURL,
 	defer resp.Body.Close()
 
 	retryAfter, hasRetryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), c.manager.now())
-	readLimit := maxBytes
+	var (
+		data []byte
+	)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		readLimit = defaultMaxErrorBytes
+		data, err = readBoundedErrorBody(resp.Body)
+	} else {
+		data, err = readBoundedBody(resp.Body, maxBytes)
 	}
-	data, err := readBoundedBody(resp.Body, readLimit)
 	if err != nil {
 		return nil, resp.StatusCode, retryAfter, hasRetryAfter, err
 	}
@@ -154,7 +157,7 @@ func (c apiClient) sendOnceWithRetryMeta(ctx context.Context, method, targetURL,
 
 func validatePathSegment(name, value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || len(trimmed) > 256 || strings.ContainsAny(trimmed, "/\\?#%\r\n\x00") || hasASCIIControl(trimmed) || trimmed == "." || trimmed == ".." {
+	if trimmed == "" || len(trimmed) > 256 || strings.ContainsAny(trimmed, "/\\?%\r\n\x00") || hasASCIIControl(trimmed) || trimmed == "." || trimmed == ".." {
 		return "", fmt.Errorf("%w: invalid %s", ErrInvalidInput, name)
 	}
 	return url.PathEscape(trimmed), nil

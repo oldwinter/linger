@@ -299,7 +299,11 @@ func buildRFC2822Draft(input GmailDraftInput) (string, error) {
 		b.WriteString("Bcc: " + strings.Join(bccList, ", ") + "\r\n")
 	}
 	if subject != "" {
-		b.WriteString("Subject: " + encodeRFC2047Subject(subject) + "\r\n")
+		encodedSubject := encodeRFC2047Subject(subject)
+		if err := validateSubjectHeaderLines(encodedSubject); err != nil {
+			return "", err
+		}
+		b.WriteString("Subject: " + encodedSubject + "\r\n")
 	}
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=\"UTF-8\"\r\n")

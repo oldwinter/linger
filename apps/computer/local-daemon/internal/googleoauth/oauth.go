@@ -199,6 +199,8 @@ type LoopbackSession struct {
 	listener     net.Listener
 	server       *http.Server
 	resultCh     chan callbackResult
+	closedCh     chan struct{}
+	deliverOnce  sync.Once
 	closeOnce    sync.Once
 }
 
@@ -210,12 +212,24 @@ type callbackResult struct {
 // StartLoopbackSession prepares an RFC 7636 S256 PKCE + single-use state
 // authorization URL backed by an ephemeral 127.0.0.1 loopback listener.
 func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions) (*LoopbackSession, error) {
-	if err := m.acquireTokenLock(ctx); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	existing, found, err := m.store.Load(ctx)
-	m.releaseTokenLock()
-	if err != nil {
+	var (
+		existing Record
+		found    bool
+	)
+	if err := m.withTokenLock(ctx, func() error {
+		var loadErr error
+		existing, found, loadErr = m.store.Load(ctx)
+		return loadErr
+	}); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	clientID := strings.TrimSpace(opts.ClientID)
@@ -248,14 +262,25 @@ func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions)
 	if err != nil {
 		return nil, err
 	}
-	stateNonce, err := NewStateNonce(opts.StateTTL, m.now)
+	stateTTL := opts.StateTTL
+	if stateTTL <= 0 {
+		stateTTL = defaultStateTTL
+	}
+	stateNonce, err := NewStateNonce(stateTTL, m.now)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("bind loopback OAuth callback listener: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = listener.Close()
+		return nil, err
 	}
 	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok {
@@ -293,6 +318,7 @@ func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions)
 		stateNonce:   stateNonce,
 		listener:     listener,
 		resultCh:     make(chan callbackResult, 1),
+		closedCh:     make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -303,9 +329,23 @@ func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions)
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 	}
+	if err := ctx.Err(); err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
 	go func() {
 		if serveErr := session.server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			session.deliver(callbackResult{err: serveErr})
+		}
+	}()
+	go func() {
+		timer := time.NewTimer(stateTTL)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			session.deliver(callbackResult{err: ErrStateExpired})
+			_ = session.Close()
+		case <-session.closedCh:
 		}
 	}()
 	return session, nil
@@ -355,16 +395,16 @@ func (s *LoopbackSession) handleCallback(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *LoopbackSession) deliver(res callbackResult) {
-	select {
-	case s.resultCh <- res:
-	default:
-	}
+	s.deliverOnce.Do(func() {
+		s.resultCh <- res
+	})
 }
 
 // Close shuts down the ephemeral loopback HTTP listener.
 func (s *LoopbackSession) Close() error {
 	var shutdownErr error
 	s.closeOnce.Do(func() {
+		close(s.closedCh)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		shutdownErr = s.server.Shutdown(ctx)
@@ -375,17 +415,26 @@ func (s *LoopbackSession) Close() error {
 	return shutdownErr
 }
 
-// Wait blocks until Google invokes the loopback callback or ctx expires, then
-// exchanges the authorization code with the PKCE verifier and stores the
-// encrypted credentials and tokens on disk.
+// Wait blocks until Google invokes the loopback callback, StateTTL expires,
+// Close is called, or ctx expires, then exchanges the authorization code with
+// the PKCE verifier and stores the encrypted credentials and tokens on disk.
 func (s *LoopbackSession) Wait(ctx context.Context) (StatusReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer s.Close()
 
 	var result callbackResult
 	select {
+	case result = <-s.resultCh:
+	case <-s.closedCh:
+		select {
+		case result = <-s.resultCh:
+		default:
+			return StatusReport{}, fmt.Errorf("loopback OAuth session closed: %w", context.Canceled)
+		}
 	case <-ctx.Done():
 		return StatusReport{}, ctx.Err()
-	case result = <-s.resultCh:
 	}
 	if result.err != nil {
 		return StatusReport{}, result.err
@@ -411,53 +460,66 @@ func (m *Manager) exchangeAndSave(ctx context.Context, clientID, clientSecret, c
 	if len(token.Scopes) == 0 {
 		token.Scopes = requestedScopes
 	}
-	if err := m.acquireTokenLock(ctx); err != nil {
+	var existing Record
+	if err := m.withTokenLock(ctx, func() error {
+		loaded, found, loadErr := m.store.Load(ctx)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !found {
+			loaded = Record{Version: recordVersion}
+		}
+		sameClient := found && sameOAuthClient(loaded.Credentials.ClientID, clientID)
+		if token.RefreshToken == "" && sameClient && loaded.Token.RefreshToken != "" {
+			token.RefreshToken = loaded.Token.RefreshToken
+		}
+		accountEmail := ""
+		if sameClient {
+			accountEmail = loaded.Credentials.AccountEmail
+		}
+		now := m.now().UTC()
+		loaded.Credentials = Credentials{
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			Scopes:       token.Scopes,
+			AccountEmail: accountEmail,
+			UpdatedAt:    now,
+		}
+		token.UpdatedAt = now
+		loaded.Token = token
+		if err := m.store.Save(ctx, loaded); err != nil {
+			return err
+		}
+		existing = loaded
+		return nil
+	}); err != nil {
 		return StatusReport{}, err
 	}
-	existing, found, loadErr := m.store.Load(ctx)
-	if loadErr != nil {
-		m.releaseTokenLock()
-		return StatusReport{}, loadErr
-	}
-	if !found {
-		existing = Record{Version: recordVersion}
-	}
-	sameClient := found && sameOAuthClient(existing.Credentials.ClientID, clientID)
-	if token.RefreshToken == "" && sameClient && existing.Token.RefreshToken != "" {
-		token.RefreshToken = existing.Token.RefreshToken
-	}
-	accountEmail := ""
-	if sameClient {
-		accountEmail = existing.Credentials.AccountEmail
-	}
-	now := m.now().UTC()
-	existing.Credentials = Credentials{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		Scopes:       token.Scopes,
-		AccountEmail: accountEmail,
-		UpdatedAt:    now,
-	}
-	token.UpdatedAt = now
-	existing.Token = token
-	if err := m.store.Save(ctx, existing); err != nil {
-		m.releaseTokenLock()
-		return StatusReport{}, err
-	}
-	m.releaseTokenLock()
 
 	// Best-effort account email lookup when Gmail read scope was granted.
 	if hasScope(token.Scopes, ScopeGmailReadonly) {
 		if profile, profErr := NewGmailClient(m).GetProfile(ctx); profErr == nil && strings.TrimSpace(profile.EmailAddress) != "" {
-			if lockErr := m.acquireTokenLock(ctx); lockErr == nil {
-				if updated, ok, err := m.store.Load(ctx); err == nil && ok {
-					updated.Credentials.AccountEmail = strings.TrimSpace(profile.EmailAddress)
-					updated.Credentials.UpdatedAt = m.now().UTC()
-					_ = m.store.Save(ctx, updated)
+			_ = m.withTokenLock(ctx, func() error {
+				updated, ok, err := m.store.Load(ctx)
+				if err != nil || !ok {
+					return err
+				}
+				// Re-verify the stored client and token session still match
+				// this exchange so a concurrent ClientID switch or re-auth is
+				// never polluted with a stale AccountEmail.
+				if !sameOAuthClient(updated.Credentials.ClientID, clientID) ||
+					updated.Token.AccessToken != token.AccessToken ||
+					updated.Token.RefreshToken != token.RefreshToken ||
+					!updated.Token.UpdatedAt.Equal(token.UpdatedAt) {
+					return nil
+				}
+				updated.Credentials.AccountEmail = strings.TrimSpace(profile.EmailAddress)
+				updated.Credentials.UpdatedAt = m.now().UTC()
+				if err := m.store.Save(ctx, updated); err == nil {
 					existing = updated
 				}
-				m.releaseTokenLock()
-			}
+				return nil
+			})
 		}
 	}
 	return m.buildStatus(existing, true), nil
@@ -549,16 +611,20 @@ func (m *Manager) requestToken(ctx context.Context, form url.Values) (TokenSet, 
 	}
 	defer resp.Body.Close()
 
-	body, err := readBoundedBody(resp.Body, defaultMaxJSONBytes)
-	if err != nil {
-		return TokenSet{}, err
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		apiErr := parseGoogleAPIError("oauth2", resp.StatusCode, body)
+		errBody, readErr := readBoundedErrorBody(resp.Body)
+		if readErr != nil {
+			return TokenSet{}, readErr
+		}
+		apiErr := parseGoogleAPIError("oauth2", resp.StatusCode, errBody)
 		if apiErr.Code == "invalid_grant" {
 			return TokenSet{}, errors.Join(ErrTokenRevoked, apiErr)
 		}
 		return TokenSet{}, apiErr
+	}
+	body, err := readBoundedBody(resp.Body, defaultMaxJSONBytes)
+	if err != nil {
+		return TokenSet{}, err
 	}
 	var payload struct {
 		AccessToken  string `json:"access_token"`

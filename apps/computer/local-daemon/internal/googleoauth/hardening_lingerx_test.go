@@ -1,11 +1,13 @@
 package googleoauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -675,6 +677,810 @@ func TestHardeningInputAndEndpointBoundaries(t *testing.T) {
 		}
 		if _, ok := parseRetryAfterHeader("garbage", now); ok {
 			t.Fatal("parseRetryAfterHeader(garbage) unexpectedly succeeded")
+		}
+	})
+}
+
+// TestHardeningR2PercentEncodedAndEscapedJSONRedaction verifies P1-2:
+// percent-encoded credentials, Bearer headers, Google token prefixes without
+// word boundaries, and JSON values containing escaped quotes are redacted
+// before UTF-8 rune truncation.
+func TestHardeningR2PercentEncodedAndEscapedJSONRedaction(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "percent-encoded access_token with literal dot",
+			input:     "upstream error: access_token%3Dya29.secret123",
+			forbidden: []string{"ya29.secret123", "secret123"},
+		},
+		{
+			name:      "percent-encoded access_token and refresh_token",
+			input:     "redirect=https%3A%2F%2Fexample.test%2Fcb%3Faccess_token%3Dya29%2Esecret123%26refresh_token%3D1%2F%2FrefreshSecret99",
+			forbidden: []string{"ya29%2Esecret123", "secret123", "refreshSecret99"},
+		},
+		{
+			name:      "percent-encoded Authorization Bearer header",
+			input:     "proxy failed Authorization%3A%20Bearer%20ya29.secret123%20upstream",
+			forbidden: []string{"ya29.secret123", "secret123"},
+		},
+		{
+			name:      "percent-encoded Bearer with encoded dot and plus separator",
+			input:     "header=Bearer%20ya29%2EencBearer99 other=Bearer+plusTok88",
+			forbidden: []string{"encBearer99", "plusTok88"},
+		},
+		{
+			name:      "percent-encoded client_secret code_verifier id_token token and code",
+			input:     "x%26client_secret%3DGOCSPX-secretClient99%26code_verifier%3DverifierVal88%26id_token%3DidTok77%26token%3DrawTok66%26code%3D4%2F0ASecretAuthCode55",
+			forbidden: []string{"secretClient99", "verifierVal88", "idTok77", "rawTok66", "SecretAuthCode55"},
+		},
+		{
+			name:      "bare Google token prefixes after percent-encoded delimiter",
+			input:     "a%3Dya29%2EbareAccess11 b%3D1%2F%2FbareRefresh22 c%3DGOCSPX-bareClient33 d%3Dya29.bareAccess44",
+			forbidden: []string{"bareAccess11", "bareRefresh22", "bareClient33", "bareAccess44"},
+		},
+		{
+			name:      "JSON string values containing escaped quotes and backslashes",
+			input:     `{"access_token":"tok\"innerSecret1\"end","refresh_token":"ref\"innerSecret2\\","client_secret":"sec\"innerSecret3"}`,
+			forbidden: []string{"innerSecret1", "innerSecret2", "innerSecret3"},
+		},
+		{
+			name:      "escaped JSON inside error message",
+			input:     `upstream body: {\"access_token\":\"customEscJsonTok11\",\"code_verifier\":\"customEscVerifier22\",\"client_secret\":\"GOCSPX-escJsonSec33\"}`,
+			forbidden: []string{"customEscJsonTok11", "customEscVerifier22", "escJsonSec33"},
+		},
+		{
+			name:      "percent-encoded JSON secret fields",
+			input:     `body=%7B%22access_token%22%3A%22pctJsonTok11%22%2C%22client_secret%22%3A%22pctJsonSec22%22%7D`,
+			forbidden: []string{"pctJsonTok11", "pctJsonSec22"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apiErr := parseGoogleAPIError("oauth2", http.StatusBadGateway, []byte(tc.input))
+			formatted := apiErr.Error()
+			for _, secret := range tc.forbidden {
+				if strings.Contains(formatted, secret) || strings.Contains(apiErr.Message, secret) {
+					t.Fatalf("redaction leaked %q in %q", secret, formatted)
+				}
+			}
+			if !strings.Contains(apiErr.Message, "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] placeholder in %q", apiErr.Message)
+			}
+		})
+	}
+
+	t.Run("redacts before UTF-8 truncation", func(t *testing.T) {
+		raw := strings.Repeat("\u00e9", 290) + " access_token%3Dya29%2EtailSecret999"
+		got := sanitizeErrorText(raw, maxErrorMessageRunes)
+		if !utf8.ValidString(got) {
+			t.Fatalf("sanitizeErrorText produced invalid UTF-8: %q", got)
+		}
+		if strings.Contains(got, "tailSecret999") || strings.Contains(got, "ya29") {
+			t.Fatalf("sanitizeErrorText leaked secret near truncation boundary: %q", got)
+		}
+	})
+
+	t.Run("preserves non-secret error codes", func(t *testing.T) {
+		apiErr := parseGoogleAPIError("gmail", http.StatusForbidden, []byte(`{"error":{"code":403,"message":"Access denied for code=403","status":"PERMISSION_DENIED"}}`))
+		if apiErr.Code != "PERMISSION_DENIED" {
+			t.Fatalf("unexpected apiErr.Code = %q", apiErr.Code)
+		}
+		if !strings.Contains(apiErr.Message, "code=403") {
+			t.Fatalf("short numeric code=403 was over-redacted: %q", apiErr.Message)
+		}
+	})
+}
+
+// TestHardeningR2LoopbackSessionExpiryTimerAndConcurrentClose verifies P1-3:
+// Wait(context.Background()) unblocks with ErrStateExpired when StateTTL elapses
+// without any callback, and unblocks promptly when Close() is called externally.
+func TestHardeningR2LoopbackSessionExpiryTimerAndConcurrentClose(t *testing.T) {
+	store := NewFileStore(t.TempDir(), WithPrivateFSOnly())
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	t.Run("StateTTL expiry without callback unblocks Wait and closes listener", func(t *testing.T) {
+		session, err := mgr.StartLoopbackSession(context.Background(), ConnectOptions{
+			ClientID: "123456789012-ttl.apps.googleusercontent.com",
+			Scopes:   DefaultScopes(),
+			StateTTL: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("StartLoopbackSession: %v", err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			_, wErr := session.Wait(context.Background())
+			waitErrCh <- wErr
+		}()
+
+		select {
+		case wErr := <-waitErrCh:
+			if !errors.Is(wErr, ErrStateExpired) {
+				t.Fatalf("Wait() after StateTTL without callback = %v, want ErrStateExpired", wErr)
+			}
+		case <-time.After(1 * time.Second):
+			_ = session.Close()
+			t.Fatal("Wait(context.Background()) hung after StateTTL elapsed without callback")
+		}
+
+		// Listener must be closed after expiry.
+		client := &http.Client{Timeout: 200 * time.Millisecond}
+		if resp, reqErr := client.Get(session.RedirectURI); reqErr == nil {
+			_ = resp.Body.Close()
+			t.Fatal("loopback listener remained open after StateTTL expiry")
+		}
+	})
+
+	t.Run("external concurrent Close unblocks Wait and is idempotent", func(t *testing.T) {
+		session, err := mgr.StartLoopbackSession(context.Background(), ConnectOptions{
+			ClientID: "123456789012-close.apps.googleusercontent.com",
+			Scopes:   DefaultScopes(),
+			StateTTL: 5 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("StartLoopbackSession: %v", err)
+		}
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			_, wErr := session.Wait(context.Background())
+			waitErrCh <- wErr
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+
+		var closeWG sync.WaitGroup
+		for range 8 {
+			closeWG.Add(1)
+			go func() {
+				defer closeWG.Done()
+				_ = session.Close()
+			}()
+		}
+		closeWG.Wait()
+
+		select {
+		case wErr := <-waitErrCh:
+			if wErr == nil {
+				t.Fatal("Wait() returned nil after external Close()")
+			}
+			if !errors.Is(wErr, context.Canceled) {
+				t.Fatalf("Wait() after external Close() = %v, want wrapped context.Canceled", wErr)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Wait(context.Background()) hung after external Close()")
+		}
+	})
+
+	t.Run("concurrent callback Close and short StateTTL are race-free", func(t *testing.T) {
+		session, err := mgr.StartLoopbackSession(context.Background(), ConnectOptions{
+			ClientID: "123456789012-race.apps.googleusercontent.com",
+			Scopes:   DefaultScopes(),
+			StateTTL: 30 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("StartLoopbackSession: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = session.Wait(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(15 * time.Millisecond)
+			_ = session.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(15 * time.Millisecond)
+			client := &http.Client{Timeout: 200 * time.Millisecond}
+			if resp, reqErr := client.Get(session.RedirectURI + "?state=" + url.QueryEscape(session.State) + "&error=access_denied"); reqErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		wg.Wait()
+	})
+}
+
+// TestHardeningR2RFC2047SubjectFoldingAndLineLimits verifies P1-4:
+// long non-ASCII subjects (emoji, CJK, mixed) fold into <= 75-byte RFC 2047
+// encoded-words on UTF-8 rune boundaries so every physical header line stays
+// well within RFC 5322's 998-byte limit and decodes losslessly.
+func TestHardeningR2RFC2047SubjectFoldingAndLineLimits(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+	}{
+		{
+			name:    "80 emoji",
+			subject: strings.Repeat("\U0001f600", 80),
+		},
+		{
+			name:    "80 CJK runes",
+			subject: strings.Repeat("\u6d4b", 80),
+		},
+		{
+			name:    "long mixed CJK and ASCII",
+			subject: strings.TrimSpace("\u9879\u76ee\u5468\u62a5 Q4 Review: " + strings.Repeat("\u5b89\u5168\u5ba1\u8ba1 ABC-123 ", 12)),
+		},
+	}
+
+	dec := new(mime.WordDecoder)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := buildRFC2822Draft(GmailDraftInput{
+				To:       []string{"alice@example.test"},
+				Subject:  tc.subject,
+				BodyText: "Body",
+			})
+			if err != nil {
+				t.Fatalf("buildRFC2822Draft: %v", err)
+			}
+			headerBlock, _, ok := strings.Cut(raw, "\r\n\r\n")
+			if !ok {
+				t.Fatalf("draft missing header separator: %q", raw)
+			}
+			lines := strings.Split(headerBlock, "\r\n")
+			var subjectParts []string
+			inSubject := false
+			for _, line := range lines {
+				if len(line) > maxEmailSubjectBytes {
+					t.Fatalf("physical header line exceeded %d bytes (%d bytes): %q", maxEmailSubjectBytes, len(line), line)
+				}
+				switch {
+				case strings.HasPrefix(line, "Subject: "):
+					inSubject = true
+					part := strings.TrimPrefix(line, "Subject: ")
+					if len(part) > 75 {
+						t.Fatalf("encoded-word exceeded RFC 2047 75-byte limit (%d bytes): %q", len(part), part)
+					}
+					subjectParts = append(subjectParts, part)
+				case inSubject && strings.HasPrefix(line, " "):
+					part := strings.TrimPrefix(line, " ")
+					if len(part) > 75 {
+						t.Fatalf("folded encoded-word exceeded RFC 2047 75-byte limit (%d bytes): %q", len(part), part)
+					}
+					subjectParts = append(subjectParts, part)
+				default:
+					inSubject = false
+				}
+			}
+			if len(subjectParts) == 0 {
+				t.Fatal("missing Subject header in RFC 2822 draft")
+			}
+			decoded, err := dec.DecodeHeader(strings.Join(subjectParts, "\r\n "))
+			if err != nil {
+				t.Fatalf("mime.WordDecoder.DecodeHeader failed: %v", err)
+			}
+			if decoded != tc.subject {
+				t.Fatalf("decoded subject mismatch:\ngot:  %q\nwant: %q", decoded, tc.subject)
+			}
+		})
+	}
+
+	t.Run("oversized pure ASCII subject exceeding 998 bytes with header name rejected", func(t *testing.T) {
+		if _, err := buildRFC2822Draft(GmailDraftInput{
+			To:      []string{"alice@example.test"},
+			Subject: strings.Repeat("A", 995),
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput when 'Subject: ' + ASCII exceeds 998 bytes, got %v", err)
+		}
+	})
+}
+
+// TestHardeningR2CalendarIDWithHashEncoded verifies P2-1:
+// official Google Calendar IDs containing '#' are accepted and percent-encoded
+// as '%23' in the wire path instead of being rejected or truncated as fragments.
+func TestHardeningR2CalendarIDWithHashEncoded(t *testing.T) {
+	ctx := context.Background()
+	var capturedPaths []string
+	var mu sync.Mutex
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		capturedPaths = append(capturedPaths, r.URL.EscapedPath())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/events") {
+			_, _ = io.WriteString(w, `{"items":[{"id":"hol-1","summary":"Holiday"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"hol-1","summary":"Holiday"}`)
+	})
+
+	mgr, _ := newTestAdapterManager(t, mux)
+	cal := NewCalendarClient(mgr)
+
+	for _, calID := range []string{
+		"en.usa#holiday@group.v.calendar.google.com",
+		"#contacts@group.v.calendar.google.com",
+	} {
+		events, err := cal.ListEvents(ctx, calID, ListEventsOptions{MaxResults: 5})
+		if err != nil {
+			t.Fatalf("ListEvents(%q): %v", calID, err)
+		}
+		if len(events.Items) != 1 {
+			t.Fatalf("ListEvents(%q) items = %+v", calID, events.Items)
+		}
+	}
+
+	mu.Lock()
+	gotPaths := append([]string(nil), capturedPaths...)
+	mu.Unlock()
+	wantPaths := []string{
+		"/calendar/v3/calendars/en.usa%23holiday@group.v.calendar.google.com/events",
+		"/calendar/v3/calendars/%23contacts@group.v.calendar.google.com/events",
+	}
+	if len(gotPaths) != len(wantPaths) {
+		t.Fatalf("captured paths = %v, want %v", gotPaths, wantPaths)
+	}
+	for i := range wantPaths {
+		if gotPaths[i] != wantPaths[i] {
+			t.Fatalf("path[%d] = %q, want %q", i, gotPaths[i], wantPaths[i])
+		}
+	}
+
+	for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "a?b", "a%2fb", "a\x00b", "a\x1fb", "a\x7fb"} {
+		if _, err := validatePathSegment("calendar_id", bad); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("validatePathSegment(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+	}
+}
+
+// TestHardeningR2ExchangeAndSaveSkipsEmailWritebackOnClientSwitch verifies P2-2:
+// if ClientID switches while exchangeAndSave is fetching the Gmail profile
+// unlocked, the stale AccountEmail is NOT written onto the new client record.
+func TestHardeningR2ExchangeAndSaveSkipsEmailWritebackOnClientSwitch(t *testing.T) {
+	ctx := context.Background()
+	clientA := "111111111111-racea.apps.googleusercontent.com"
+	clientB := "222222222222-raceb.apps.googleusercontent.com"
+	tokA := syntheticSecret("acc", "raceA", "1")
+
+	profileEntered := make(chan struct{})
+	releaseProfile := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseProfile:
+		default:
+			close(releaseProfile)
+		}
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"`+tokA+`","token_type":"Bearer","expires_in":3600,"scope":"https://www.googleapis.com/auth/gmail.readonly"}`)
+		case "/gmail/v1/users/me/profile":
+			close(profileEntered)
+			<-releaseProfile
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"emailAddress":"stale-client-a@example.test"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ep, err := TestEndpoints(Endpoints{
+		TokenURL:  srv.URL + "/token",
+		GmailBase: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("TestEndpoints: %v", err)
+	}
+	store := NewFileStore(t.TempDir(), WithPrivateFSOnly())
+	mgr, err := NewManager(store, WithEndpoints(ep))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	exchangeDone := make(chan error, 1)
+	go func() {
+		_, exErr := mgr.exchangeAndSave(ctx, clientA, "", "code-a", "verifier-a", "http://127.0.0.1:1/oauth2/callback", []string{ScopeGmailReadonly})
+		exchangeDone <- exErr
+	}()
+
+	<-profileEntered
+	if _, err := mgr.SaveClientCredentials(ctx, clientB, "", []string{ScopeCalendarReadonly}); err != nil {
+		t.Fatalf("SaveClientCredentials(clientB): %v", err)
+	}
+	close(releaseProfile)
+
+	if exErr := <-exchangeDone; exErr != nil {
+		t.Fatalf("exchangeAndSave(clientA): %v", exErr)
+	}
+
+	rec, found, err := store.Load(ctx)
+	if err != nil || !found {
+		t.Fatalf("store.Load: found=%v err=%v", found, err)
+	}
+	if rec.Credentials.ClientID != clientB {
+		t.Fatalf("stored ClientID = %q, want %q", rec.Credentials.ClientID, clientB)
+	}
+	if rec.Credentials.AccountEmail != "" {
+		t.Fatalf("concurrent exchangeAndSave polluted clientB AccountEmail with %q", rec.Credentials.AccountEmail)
+	}
+}
+
+type hookStore struct {
+	inner     Store
+	onLoad    func(ctx context.Context) error
+	onSave    func(ctx context.Context, record Record) error
+	panicLoad atomic.Bool
+	panicSave atomic.Bool
+}
+
+func (s *hookStore) Load(ctx context.Context) (Record, bool, error) {
+	if s.panicLoad.Load() {
+		panic("injected store load panic")
+	}
+	if s.onLoad != nil {
+		if err := s.onLoad(ctx); err != nil {
+			return Record{}, false, err
+		}
+	}
+	return s.inner.Load(ctx)
+}
+
+func (s *hookStore) Save(ctx context.Context, record Record) error {
+	if s.panicSave.Load() {
+		panic("injected store save panic")
+	}
+	if s.onSave != nil {
+		if err := s.onSave(ctx, record); err != nil {
+			return err
+		}
+	}
+	return s.inner.Save(ctx, record)
+}
+
+func (s *hookStore) Delete(ctx context.Context) error { return s.inner.Delete(ctx) }
+func (s *hookStore) Backend() string                  { return s.inner.Backend() }
+
+// TestHardeningR2StartLoopbackSessionRechecksCtxAfterStoreLoad verifies P2-3:
+// if ctx is cancelled during store.Load, StartLoopbackSession fails closed
+// without binding or returning a live loopback listener.
+func TestHardeningR2StartLoopbackSessionRechecksCtxAfterStoreLoad(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &hookStore{
+		inner: NewFileStore(t.TempDir(), WithPrivateFSOnly()),
+		onLoad: func(context.Context) error {
+			cancel()
+			return nil
+		},
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sess, err := mgr.StartLoopbackSession(ctx, ConnectOptions{
+		ClientID: "123456789012-recheck.apps.googleusercontent.com",
+		Scopes:   DefaultScopes(),
+	})
+	if sess != nil {
+		_ = sess.Close()
+		t.Fatal("StartLoopbackSession returned a live listener after ctx cancelled during store.Load")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartLoopbackSession err = %v, want context.Canceled", err)
+	}
+}
+
+type countingReadCloser struct {
+	r    io.Reader
+	read *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestHardeningR2RequestTokenErrorBodyBounded64KiB verifies P2-4:
+// non-2xx responses from the token endpoint are bounded to 64 KiB instead of
+// 5 MiB, never OOM on huge upstream error bodies, and return a structured APIError.
+func TestHardeningR2RequestTokenErrorBodyBounded64KiB(t *testing.T) {
+	var bytesRead atomic.Int64
+	oversizedBody := append([]byte("upstream proxy error token=ya29.secretBigBody99 "), bytes.Repeat([]byte("X"), 512*1024)...)
+
+	ep, err := TestEndpoints(Endpoints{TokenURL: "http://127.0.0.1:1/token"})
+	if err != nil {
+		t.Fatalf("TestEndpoints: %v", err)
+	}
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     make(http.Header),
+				Body: &countingReadCloser{
+					r:    bytes.NewReader(oversizedBody),
+					read: &bytesRead,
+				},
+			}, nil
+		}),
+	}
+	store := NewFileStore(t.TempDir(), WithPrivateFSOnly())
+	mgr, err := NewManager(store, WithEndpoints(ep), WithHTTPClient(httpClient))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	_, err = mgr.requestToken(context.Background(), url.Values{"grant_type": {"refresh_token"}})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway {
+		t.Fatalf("requestToken(502 oversized) err = %v, want 502 *APIError", err)
+	}
+	if strings.Contains(apiErr.Error(), "secretBigBody99") {
+		t.Fatalf("APIError leaked token from oversized error body: %q", apiErr.Error())
+	}
+	if got := bytesRead.Load(); got > defaultMaxErrorBytes {
+		t.Fatalf("requestToken read %d bytes from non-2xx body, want <= %d", got, defaultMaxErrorBytes)
+	}
+}
+
+// TestHardeningR2TokenLockReleasedOnStorePanic verifies P2-5:
+// a panic inside Store.Load or Store.Save that is recovered by the caller must
+// never permanently leak Manager's 1-slot token lock semaphore.
+func TestHardeningR2TokenLockReleasedOnStorePanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"`+syntheticSecret("acc", "panic", "1")+`","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ep, err := TestEndpoints(Endpoints{TokenURL: srv.URL + "/token"})
+	if err != nil {
+		t.Fatalf("TestEndpoints: %v", err)
+	}
+	store := &hookStore{inner: NewFileStore(t.TempDir(), WithPrivateFSOnly())}
+	mgr, err := NewManager(store, WithEndpoints(ep))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	t.Run("StartLoopbackSession Store.Load panic releases token lock", func(t *testing.T) {
+		store.panicLoad.Store(true)
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			_, _ = mgr.StartLoopbackSession(context.Background(), ConnectOptions{
+				ClientID: "123456789012-panic.apps.googleusercontent.com",
+				Scopes:   DefaultScopes(),
+			})
+		}()
+		store.panicLoad.Store(false)
+		if !panicked {
+			t.Fatal("expected injected Store.Load panic")
+		}
+		checkCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := mgr.Status(checkCtx); err != nil {
+			t.Fatalf("Manager token lock deadlocked after recovered StartLoopbackSession panic: %v", err)
+		}
+	})
+
+	t.Run("exchangeAndSave Store.Save panic releases token lock", func(t *testing.T) {
+		store.panicSave.Store(true)
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			_, _ = mgr.exchangeAndSave(context.Background(), "123456789012-panic.apps.googleusercontent.com", "", "code", "verifier", "http://127.0.0.1:1/oauth2/callback", []string{ScopeCalendarReadonly})
+		}()
+		store.panicSave.Store(false)
+		if !panicked {
+			t.Fatal("expected injected Store.Save panic")
+		}
+		checkCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := mgr.Status(checkCtx); err != nil {
+			t.Fatalf("Manager token lock deadlocked after recovered exchangeAndSave panic: %v", err)
+		}
+	})
+}
+
+// TestHardeningR2ValidateEndpointRejectsForceQuery verifies P3-1:
+// bare trailing '?' (url.URL.ForceQuery), fragments, and userinfo are rejected
+// by validateEndpointNoQuery and TestEndpoints.
+func TestHardeningR2ValidateEndpointRejectsForceQuery(t *testing.T) {
+	for _, ep := range []Endpoints{
+		{TokenURL: "http://127.0.0.1:1/token?"},
+		{RevokeURL: "http://127.0.0.1:1/revoke?"},
+		{GmailBase: "http://127.0.0.1:1?"},
+		{CalendarBase: "http://127.0.0.1:1/cal?"},
+		{DriveBase: "http://127.0.0.1:1/drive?"},
+	} {
+		if _, err := TestEndpoints(ep); !errors.Is(err, ErrUnsafeEndpoint) {
+			t.Fatalf("TestEndpoints(%+v) = %v, want ErrUnsafeEndpoint", ep, err)
+		}
+	}
+	for _, raw := range []string{
+		"http://127.0.0.1:1/token?",
+		"http://127.0.0.1:1/token#frag",
+		"http://127.0.0.1:1/token#",
+		"http://user:pass@127.0.0.1:1/token",
+	} {
+		if err := validateEndpointNoQuery(raw); !errors.Is(err, ErrUnsafeEndpoint) {
+			t.Fatalf("validateEndpointNoQuery(%q) = %v, want ErrUnsafeEndpoint", raw, err)
+		}
+	}
+}
+
+// TestHardeningR2KeychainItemNotFoundNoFallbackResurrection verifies P1-1 in a
+// platform-independent manner (Darwin/Linux/Windows):
+//  1. When Keychain is reachable and explicitly reports errSecItemNotFound
+//     (found=false, err=nil), LoadExistingKey NEVER resurrects a stale
+//     privatefs fallback key file to decrypt deleted credentials.
+//  2. LoadOrCreateKey creates a fresh Keychain key instead of reusing the stale
+//     fallback file and deterministically deletes the stale fallback key file.
+//  3. When Keychain is unavailable/locked (err != nil), legitimate privatefs
+//     fallback remains intact (and refuses creating a conflicting key if an
+//     encrypted store already exists without a fallback key).
+//  4. DeleteKey deterministically removes both Keychain and fallback keys.
+func TestHardeningR2KeychainItemNotFoundNoFallbackResurrection(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("errSecItemNotFound never resurrects stale fallback key on read", func(t *testing.T) {
+		dir := t.TempDir()
+		// Seed a stale privatefs fallback key and an encrypted record sealed by it.
+		fsStore := NewFileStore(dir, WithPrivateFSOnly())
+		if err := fsStore.Save(ctx, Record{
+			Credentials: Credentials{ClientID: "123456789012-stale.apps.googleusercontent.com", Scopes: DefaultScopes()},
+			Token:       TokenSet{AccessToken: syntheticSecret("acc", "stale", "1"), RefreshToken: syntheticSecret("ref", "stale", "1")},
+		}); err != nil {
+			t.Fatalf("seed fallback store: %v", err)
+		}
+		staleKey, _, err := NewPrivateFSKeyProvider(dir).LoadExistingKey(ctx)
+		if err != nil {
+			t.Fatalf("read seeded fallback key: %v", err)
+		}
+
+		// Simulate accessible Keychain explicitly reporting errSecItemNotFound.
+		provider := newKeychainBackedKeyProvider(dir, keychainBackendOps{
+			read: func(context.Context) ([]byte, bool, error) {
+				return nil, false, nil
+			},
+			write: func(context.Context, []byte) error {
+				return errors.New("unexpected write during read")
+			},
+			delete: func(context.Context) error { return nil },
+		})
+
+		if gotKey, _, err := provider.LoadExistingKey(ctx); err == nil {
+			t.Fatalf("LoadExistingKey resurrected stale fallback key (%x) on errSecItemNotFound", gotKey)
+		}
+
+		store := NewFileStore(dir, WithKeyProvider(provider))
+		if _, found, err := store.Load(ctx); err == nil || found {
+			t.Fatalf("FileStore.Load resurrected deleted record via stale fallback key: found=%v err=%v", found, err)
+		}
+
+		// LoadOrCreateKey on errSecItemNotFound must mint a fresh Keychain key
+		// (distinct from staleKey) and delete the stale fallback key file.
+		var writtenKey []byte
+		provider.ops.write = func(_ context.Context, k []byte) error {
+			writtenKey = append([]byte(nil), k...)
+			return nil
+		}
+		newKey, backend, err := provider.LoadOrCreateKey(ctx)
+		if err != nil {
+			t.Fatalf("LoadOrCreateKey(errSecItemNotFound): %v", err)
+		}
+		if backend != keyBackendKeychn {
+			t.Fatalf("backend = %q, want %q", backend, keyBackendKeychn)
+		}
+		if bytes.Equal(newKey, staleKey) {
+			t.Fatal("LoadOrCreateKey reused stale fallback key instead of generating fresh Keychain key")
+		}
+		if !bytes.Equal(newKey, writtenKey) {
+			t.Fatal("LoadOrCreateKey did not persist generated key into Keychain")
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, keyFileName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("LoadOrCreateKey left stale fallback key file behind: statErr=%v", statErr)
+		}
+	})
+
+	t.Run("platform keychain error preserves legitimate fallback and split-brain guard", func(t *testing.T) {
+		lockedErr := errors.New("keychain locked or headless")
+
+		// 1. Existing fallback key remains readable & reusable while Keychain is unavailable.
+		dirWithFallback := t.TempDir()
+		fsStore := NewFileStore(dirWithFallback, WithPrivateFSOnly())
+		if err := fsStore.Save(ctx, Record{
+			Credentials: Credentials{ClientID: "123456789012-fb.apps.googleusercontent.com", Scopes: DefaultScopes()},
+			Token:       TokenSet{AccessToken: syntheticSecret("acc", "fb", "1")},
+		}); err != nil {
+			t.Fatalf("seed fallback store: %v", err)
+		}
+		fbProvider := newKeychainBackedKeyProvider(dirWithFallback, keychainBackendOps{
+			read:   func(context.Context) ([]byte, bool, error) { return nil, false, lockedErr },
+			write:  func(context.Context, []byte) error { return lockedErr },
+			delete: func(context.Context) error { return nil },
+		})
+		if _, backend, err := fbProvider.LoadExistingKey(ctx); err != nil || backend != keyBackendFS {
+			t.Fatalf("LoadExistingKey(locked with fallback) = (%q, %v), want (%q, nil)", backend, err, keyBackendFS)
+		}
+		if _, backend, err := fbProvider.LoadOrCreateKey(ctx); err != nil || backend != keyBackendFS {
+			t.Fatalf("LoadOrCreateKey(locked with fallback) = (%q, %v), want (%q, nil)", backend, err, keyBackendFS)
+		}
+
+		// 2. Encrypted store without fallback key + locked Keychain must fail closed.
+		dirSplitBrain := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dirSplitBrain, recordFileName), []byte("sealed-by-keychain"), 0o600); err != nil {
+			t.Fatalf("seed sealed record: %v", err)
+		}
+		sbProvider := newKeychainBackedKeyProvider(dirSplitBrain, keychainBackendOps{
+			read:   func(context.Context) ([]byte, bool, error) { return nil, false, lockedErr },
+			write:  func(context.Context, []byte) error { return lockedErr },
+			delete: func(context.Context) error { return nil },
+		})
+		if _, _, err := sbProvider.LoadOrCreateKey(ctx); !errors.Is(err, lockedErr) {
+			t.Fatalf("LoadOrCreateKey(locked + existing enc, no fallback) = %v, want %v", err, lockedErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirSplitBrain, keyFileName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("split-brain guard unexpectedly created fallback key file: %v", statErr)
+		}
+
+		// 3. Fresh headless dir (no enc, no fallback) degrades cleanly to privatefs.
+		dirFresh := t.TempDir()
+		freshProvider := newKeychainBackedKeyProvider(dirFresh, keychainBackendOps{
+			read:   func(context.Context) ([]byte, bool, error) { return nil, false, lockedErr },
+			write:  func(context.Context, []byte) error { return lockedErr },
+			delete: func(context.Context) error { return nil },
+		})
+		if key, backend, err := freshProvider.LoadOrCreateKey(ctx); err != nil || backend != keyBackendFS || len(key) != masterKeySize {
+			t.Fatalf("LoadOrCreateKey(fresh headless) = (len=%d, backend=%q, err=%v)", len(key), backend, err)
+		}
+	})
+
+	t.Run("DeleteKey deterministically removes fallback file even when keychain delete fails", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, _, err := NewPrivateFSKeyProvider(dir).LoadOrCreateKey(ctx); err != nil {
+			t.Fatalf("seed fallback key: %v", err)
+		}
+		var keychainDeleted atomic.Bool
+		provider := newKeychainBackedKeyProvider(dir, keychainBackendOps{
+			read:  func(context.Context) ([]byte, bool, error) { return nil, false, nil },
+			write: func(context.Context, []byte) error { return nil },
+			delete: func(context.Context) error {
+				keychainDeleted.Store(true)
+				return errors.New("keychain delete failed")
+			},
+		})
+		err := provider.DeleteKey(ctx)
+		if err == nil || !keychainDeleted.Load() {
+			t.Fatalf("DeleteKey = %v, keychainDeleted=%v", err, keychainDeleted.Load())
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, keyFileName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("DeleteKey did not remove stale fallback key file: %v", statErr)
 		}
 	})
 }
