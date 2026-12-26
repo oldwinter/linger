@@ -152,20 +152,24 @@ export function CheckupVerificationLedger({
   );
   const [historyExpanded, setHistoryExpanded] = useState(false);
 
-  if (!verification && snapshots.length === 0) return null;
+  const safeSnapshots = Array.isArray(snapshots) ? snapshots : [];
+  if (!verification && safeSnapshots.length === 0) return null;
 
   const locale = formatLocale(language);
   const canOperate = viewerIsOwner && !offline;
   const activeSnapshot = verification
-    ? findRollbackableSnapshot(snapshots, verification.snapshot_id)
-    : findRollbackableSnapshot(snapshots);
+    ? findRollbackableSnapshot(safeSnapshots, verification.snapshot_id)
+    : findRollbackableSnapshot(safeSnapshots);
   const isRegressed = Boolean(
     verification &&
     (verification.verdict === "regressed" || verification.rollback_recommended),
   );
   const isObserving = verification?.verdict === "collecting";
+  const verificationDeltas = Array.isArray(verification?.deltas)
+    ? verification.deltas
+    : [];
   const comparisonItems = verification
-    ? buildComparisonItems(verification.deltas, t, language)
+    ? buildComparisonItems(verificationDeltas, t, language)
     : [];
 
   function verdictTitle(verdict: LocalHealthVerification["verdict"]): string {
@@ -220,8 +224,10 @@ export function CheckupVerificationLedger({
     }
   }
 
-  const visibleSnapshots = historyExpanded ? snapshots : snapshots.slice(0, 1);
-  const extraSnapshotCount = Math.max(0, snapshots.length - 1);
+  const visibleSnapshots = historyExpanded
+    ? safeSnapshots
+    : safeSnapshots.slice(0, 1);
+  const extraSnapshotCount = Math.max(0, safeSnapshots.length - 1);
 
   return (
     <section
@@ -314,10 +320,10 @@ export function CheckupVerificationLedger({
             ) : null}
           </div>
 
-          {verification.deltas.length > 0 ? (
+          {verificationDeltas.length > 0 ? (
             <div className="mt-3 space-y-2.5">
               <div className="flex flex-wrap gap-1.5">
-                {verification.deltas.map((delta) => (
+                {verificationDeltas.map((delta) => (
                   <span
                     className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 py-0.5 text-[11px] font-mono tabular-nums"
                     key={delta.metric_key}
@@ -391,7 +397,9 @@ export function CheckupVerificationLedger({
                     </StatusPill>
                     <span className="tabular-nums text-foreground">
                       {t(m.snapshotParamCount, {
-                        count: snapshot.param_diffs.length,
+                        count: Array.isArray(snapshot.param_diffs)
+                          ? snapshot.param_diffs.length
+                          : 0,
                       })}
                     </span>
                     <span className="text-muted-foreground">
