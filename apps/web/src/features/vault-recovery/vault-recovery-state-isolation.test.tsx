@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -135,6 +135,8 @@ describe("Vault Recovery panels cross-tenant and cross-vault state isolation", (
       const client = makeFakeVaultClient();
       const queryClient = createClient();
       const onAction = vi.fn();
+      const onOtherAction = vi.fn();
+      const restoring = action === m.snapshotRestoreAction;
       const view = (snapshot: RecoverySnapshotSummary) => (
         <QueryClientProvider client={queryClient}>
           <RecoveryTimelinePanel
@@ -142,8 +144,8 @@ describe("Vault Recovery panels cross-tenant and cross-vault state isolation", (
             deletePending={false}
             isExpert={false}
             isLoading={false}
-            onDeleteSnapshot={onAction}
-            onRestoreSnapshot={onAction}
+            onDeleteSnapshot={restoring ? onOtherAction : onAction}
+            onRestoreSnapshot={restoring ? onAction : onOtherAction}
             onSelectSnapshot={vi.fn()}
             onTogglePin={vi.fn()}
             onTriggerFilterChange={vi.fn()}
@@ -156,13 +158,35 @@ describe("Vault Recovery panels cross-tenant and cross-vault state isolation", (
         </QueryClientProvider>
       );
       const { rerender } = render(view(snapA));
-      fireEvent.click(screen.getByRole("button", { name: translate(action) }));
+      const trigger = () =>
+        screen.getByRole("button", { name: translate(action) });
+      const dialogButton = (name: string) =>
+        within(screen.getByRole("dialog")).getByRole("button", { name });
+      const confirm = translate(
+        restoring ? m.snapshotRestoreConfirm : m.snapshotDeleteConfirm,
+      );
+      expect(trigger()).toHaveAttribute("data-voice-risk", "never");
+      fireEvent.click(trigger());
       expect(screen.getByRole("dialog")).toBeVisible();
+      expect(dialogButton(confirm)).toHaveAttribute("data-voice-risk", "never");
       rerender(view(snapB));
       expect(screen.queryByRole("dialog")).toBeNull();
       rerender(view(snapA));
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(onAction).not.toHaveBeenCalled();
+      expect(onOtherAction).not.toHaveBeenCalled();
+
+      // A fresh confirmation must use the visible fallback, not the missing selection.
+      rerender(view(snapB));
+      fireEvent.click(trigger());
+      fireEvent.click(dialogButton(translate(m.cancel)));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.click(trigger());
+      expect(onAction).not.toHaveBeenCalled();
+      fireEvent.click(dialogButton(confirm));
+      expect(onAction).toHaveBeenCalledExactlyOnceWith(snapB.id);
+      expect(onOtherAction).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).toBeNull();
     },
   );
 

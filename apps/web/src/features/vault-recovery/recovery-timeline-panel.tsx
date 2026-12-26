@@ -306,6 +306,11 @@ function RecoveryTimelinePanelContent({
     ? diffQuery.data.files
     : [];
 
+  function setRestoreConfirm() {
+    if (!selectedSnapshot || restorePending) return;
+    setConfirmation({ action: "restore", scope: selectionScope });
+  }
+
   return (
     <>
       <RecoverySplitPane
@@ -535,12 +540,7 @@ function RecoveryTimelinePanelContent({
                   <Button
                     data-voice-risk="never"
                     loading={restorePending}
-                    onClick={() =>
-                      setConfirmation({
-                        action: "restore",
-                        scope: selectionScope,
-                      })
-                    }
+                    onClick={setRestoreConfirm}
                     size="compact"
                     tone="primary"
                   >
@@ -639,10 +639,9 @@ function RecoveryTimelinePanelContent({
                 data-voice-risk="never"
                 loading={restorePending}
                 onClick={() => {
+                  const target = selectedSnapshot.id;
                   setConfirmation(null);
-                  void runScopedAction(() =>
-                    onRestoreSnapshot(selectedSnapshot.id),
-                  );
+                  void runScopedAction(() => onRestoreSnapshot(target));
                 }}
                 tone="primary"
               >
