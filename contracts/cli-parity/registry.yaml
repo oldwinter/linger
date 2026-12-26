@@ -2606,6 +2606,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/restore-all
+    operation_id: restoreAllLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI batch restore action removing all soft-hide tombstones in one Tenant.
   - method: DELETE
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
     operation_id: hideLibraryGalleryImage
@@ -2613,6 +2620,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore
+    operation_id: restoreLibraryGalleryImage
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI restore action removing one soft-hide tombstone.
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction
