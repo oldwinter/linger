@@ -82,9 +82,14 @@ func TestMacCGQueryEmbeddedSwiftMatchesWindowShareQueryHandler(t *testing.T) {
 			t.Fatal("FloatingPIP.swift teardown must not emit pause_toggled after stop")
 		}
 	}
-	for _, forbidden := range []string{"NSButton", "tabsStack", "collapseButton", "pauseButton", "stopButton", "collapsedSize"} {
+	for _, forbidden := range []string{"NSButton", "tabsStack", "collapseButton", "pauseButton", "stopButton", "collapsedSize", "NSScreen.screens.first?.frame.height"} {
 		if strings.Contains(pipSrc, forbidden) {
-			t.Fatalf("FloatingPIP.swift must stay a single-window buttonless preview without %q", forbidden)
+			t.Fatalf("FloatingPIP.swift must not contain forbidden pattern %q", forbidden)
+		}
+	}
+	for _, required := range []string{"PIPSampleGenerationGate", "capturedGeneration", "CGMainDisplayID()", "userDraggedDuringAvoidance"} {
+		if !strings.Contains(pipSrc, required) {
+			t.Fatalf("FloatingPIP.swift missing required safety invariant %q", required)
 		}
 	}
 

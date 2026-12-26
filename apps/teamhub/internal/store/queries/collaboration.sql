@@ -381,13 +381,14 @@ SELECT count(*) FROM active_room_members WHERE room_id=$1 AND role='owner';
 -- clock_timestamp keeps Messages written in one transaction in write order.
 -- Contexts and attachments arrive already validated, in their order.
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
-                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner, mention_everyone)
+                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner, mention_everyone, runtime_directives, cancel_goal)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif(sqlc.arg(delivery_mode)::text,''),'queue'), $9, sqlc.narg(notice)::jsonb, sqlc.narg(card_title), sqlc.narg(card_kind), clock_timestamp(),
         sqlc.narg(reply_to_message_id), coalesce(sqlc.narg(context_message_ids)::text[],'{}'),
         coalesce(sqlc.narg(attachments)::jsonb,'[]'::jsonb), sqlc.narg(fired_routine_id), sqlc.narg(fired_routine_instruction),
-        sqlc.arg(human_waiting)::boolean, sqlc.arg(continues)::boolean, sqlc.arg(external_trigger)::boolean, sqlc.arg(external_non_owner)::boolean, sqlc.arg(mention_everyone)::boolean)
+        sqlc.arg(human_waiting)::boolean, sqlc.arg(continues)::boolean, sqlc.arg(external_trigger)::boolean, sqlc.arg(external_non_owner)::boolean, sqlc.arg(mention_everyone)::boolean,
+        sqlc.narg(runtime_directives)::jsonb, sqlc.arg(cancel_goal)::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
-          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title, mention_everyone;
+          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title, mention_everyone, runtime_directives, cancel_goal;
 
 -- name: CanHumanSteerRoomInbox :one
 -- Reports whether caller_actor_id may submit delivery_mode='steer' in inbox_id
@@ -491,7 +492,7 @@ WHERE run.run_id=sqlc.arg(run_id)::text AND run.status='running'
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone, m.continues,
+       m.reply_to_message_id, m.mention_everyone, m.continues, m.runtime_directives, m.cancel_goal,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -550,7 +551,7 @@ WITH message_page AS (
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone, m.continues,
+       m.reply_to_message_id, m.mention_everyone, m.continues, m.runtime_directives, m.cancel_goal,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,

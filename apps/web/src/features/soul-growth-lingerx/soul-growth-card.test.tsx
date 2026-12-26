@@ -8,8 +8,10 @@ import zhShard from "@/i18n/locales/lingerx/soul-growth-lingerx.zh-CN.json";
 import { SoulGrowthCard } from "./soul-growth-card";
 import type {
   DesktopSoulGrowthBridge,
+  SoulGrowthRunNowResponse,
   SoulGrowthStatusResponse,
 } from "./soul-growth-client";
+import { soulGrowthQueryKey } from "./soul-growth-client";
 import { soulGrowthMessages } from "./soul-growth.messages";
 
 const DEFAULT_TENANT_ID = "tenant-1";
@@ -346,4 +348,310 @@ describe("SoulGrowthCard", () => {
     expect(await screen.findByText(zhEntries.cardTitle)).toBeVisible();
     expect(await screen.findByText(zhEntries.reflectNowAction)).toBeVisible();
   });
+});
+
+describe("reflection reply ordering", () => {
+  type Status = SoulGrowthStatusResponse;
+  type Config = Status["config"];
+
+  function pending<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<T>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function setup(overrides: Partial<DesktopSoulGrowthBridge>) {
+    const cache = new QueryClient();
+    setDesktopBridge({
+      getStatus: async (scope) => makeStatus(scope),
+      updateConfig: vi.fn(),
+      runNow: vi.fn(),
+      deleteTrait: vi.fn(),
+      toggleLockTrait: vi.fn(),
+      restoreReplacedTrait: vi.fn(),
+      ...overrides,
+    });
+    const card = (agentId: string, tenantId = DEFAULT_TENANT_ID) => (
+      <QueryClientProvider client={cache}>
+        <SoulGrowthCard tenantId={tenantId} agentId={agentId} />
+      </QueryClientProvider>
+    );
+    const view = render(card("alpha"));
+    return {
+      cache,
+      change: (agentId: string, tenantId?: string) =>
+        view.rerender(card(agentId, tenantId)),
+      toggle: async () => fireEvent.click(await screen.findByRole("switch")),
+      reflect: async () =>
+        fireEvent.click(await screen.findByTestId("soul-growth-reflect-now")),
+      settled: () => waitFor(() => expect(cache.isMutating()).toBe(0)),
+    };
+  }
+
+  const disabled = { enabled: false, everyDays: 3 };
+  const alpha = soulGrowthQueryKey(DEFAULT_TENANT_ID, "alpha");
+
+  it("keeps a saved toggle when an earlier refresh finishes", async () => {
+    const old = pending<Status>();
+    const getStatus = vi
+      .fn<DesktopSoulGrowthBridge["getStatus"]>()
+      .mockResolvedValueOnce(makeStatus({ agentId: "alpha" }))
+      .mockReturnValueOnce(old.promise);
+    const { cache, toggle, settled } = setup({
+      getStatus,
+      updateConfig: async () => disabled,
+    });
+    await screen.findByRole("switch");
+    const refresh = cache.refetchQueries({ queryKey: alpha });
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    await toggle();
+    await settled();
+    old.resolve(makeStatus({ agentId: "alpha" }));
+    await refresh;
+    expect(cache.getQueryData<Status>(alpha)?.config).toEqual(disabled);
+    expect(await screen.findByRole("switch", { checked: false })).toBeEnabled();
+  });
+
+  it("restarts another assistant's pending first read after a config save", async () => {
+    const save = pending<Config>();
+    const old = pending<Status>();
+    const getStatus = vi
+      .fn<DesktopSoulGrowthBridge["getStatus"]>()
+      .mockResolvedValueOnce(makeStatus({ agentId: "alpha" }))
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(makeStatus({ agentId: "beta", config: disabled }));
+    const { change, toggle, settled } = setup({
+      getStatus,
+      updateConfig: () => save.promise,
+    });
+    await toggle();
+    change("beta");
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
+    save.resolve(disabled);
+    await settled();
+    old.resolve(makeStatus({ agentId: "beta" }));
+    expect(await screen.findByRole("switch", { checked: false })).toBeEnabled();
+    expect(getStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the newer reflection after switching away and back", async () => {
+    const old = pending<SoulGrowthRunNowResponse>();
+    const habit = (text: string) =>
+      makeStatus({
+        agentId: "alpha",
+        traits: [{ id: "one", locked: false, text, date: "2026-12-25" }],
+      });
+    let current = makeStatus({ agentId: "alpha" });
+    const runNow = vi
+      .fn<DesktopSoulGrowthBridge["runNow"]>()
+      .mockReturnValueOnce(old.promise)
+      .mockImplementationOnce(async () => {
+        current = habit("New habit");
+        return { outcome: "added", status: current };
+      });
+    const { cache, change, reflect, settled } = setup({
+      getStatus: async (scope) =>
+        scope.agentId === "alpha" ? current : makeStatus(scope),
+      runNow,
+    });
+    await reflect();
+    await waitFor(() => expect(runNow).toHaveBeenCalledOnce());
+    change("beta");
+    await screen.findByRole("switch");
+    change("alpha");
+    await reflect();
+    await screen.findByText("New habit");
+    old.resolve({ outcome: "added", status: habit("Old habit") });
+    await settled();
+    expect(cache.getQueryData<Status>(alpha)?.traits).toEqual(current.traits);
+    expect(screen.getByText("New habit")).toBeVisible();
+  });
+
+  it("reconciles a delayed reflection with config saved on another assistant", async () => {
+    const old = pending<SoulGrowthRunNowResponse>();
+    const reflected = makeStatus({
+      agentId: "alpha",
+      traits: [
+        {
+          id: "one",
+          locked: false,
+          text: "Short summaries",
+          date: "2026-12-25",
+        },
+      ],
+    });
+    let saved = false;
+    const { change, reflect, toggle, cache, settled } = setup({
+      getStatus: async (scope) =>
+        saved ? { ...reflected, config: disabled } : makeStatus(scope),
+      runNow: () => old.promise,
+      updateConfig: async () => {
+        saved = true;
+        return disabled;
+      },
+    });
+    await reflect();
+    change("beta");
+    await toggle();
+    await waitFor(() =>
+      expect(cache.getQueryData<Status>(alpha)?.config).toEqual(disabled),
+    );
+    old.resolve({ outcome: "added", status: reflected });
+    await settled();
+    change("alpha");
+    expect(await screen.findByText("Short summaries")).toBeVisible();
+    expect(screen.getByRole("switch")).not.toBeChecked();
+  });
+
+  it("queues cadence after a toggle in the same tenant", async () => {
+    const save = pending<Config>();
+    const updateConfig = vi
+      .fn<DesktopSoulGrowthBridge["updateConfig"]>()
+      .mockReturnValueOnce(save.promise)
+      .mockResolvedValueOnce({ ...disabled, everyDays: 7 });
+    const { change, toggle, cache, settled } = setup({ updateConfig });
+    await toggle();
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledOnce());
+    change("beta");
+    fireEvent.click(await screen.findByRole("combobox"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Every 7 days" }),
+    );
+    await waitFor(() => expect(cache.isMutating()).toBe(2));
+    expect(updateConfig).toHaveBeenCalledOnce();
+    save.resolve(disabled);
+    await settled();
+    expect(updateConfig).toHaveBeenLastCalledWith({
+      tenantId: DEFAULT_TENANT_ID,
+      everyDays: 7,
+    });
+    expect(cache.getQueryData<Status>(alpha)?.config).toEqual({
+      ...disabled,
+      everyDays: 7,
+    });
+  });
+
+  it.each(["saved", "failed"])(
+    "recomputes a queued toggle after the first save %s",
+    async (result) => {
+      const save = pending<Config>();
+      const updateConfig = vi
+        .fn<DesktopSoulGrowthBridge["updateConfig"]>()
+        .mockReturnValueOnce(save.promise)
+        .mockImplementationOnce(async ({ enabled }) => ({
+          enabled: enabled!,
+          everyDays: 3,
+        }));
+      const { change, toggle, cache, settled } = setup({ updateConfig });
+      await toggle();
+      await waitFor(() => expect(updateConfig).toHaveBeenCalledOnce());
+      change("beta");
+      await toggle();
+      await waitFor(() => expect(cache.isMutating()).toBe(2));
+      expect(updateConfig).toHaveBeenCalledOnce();
+      if (result === "saved") save.resolve(disabled);
+      else save.reject(new Error("offline"));
+      await settled();
+      expect(updateConfig).toHaveBeenLastCalledWith({
+        tenantId: DEFAULT_TENANT_ID,
+        enabled: result === "saved",
+      });
+      expect(
+        await screen.findByRole("switch", { checked: result === "saved" }),
+      ).toBeEnabled();
+    },
+  );
+
+  it("allows an independent tenant to save and drops unsent work on leaving a card", async () => {
+    const save = pending<Config>();
+    const updateConfig = vi
+      .fn<DesktopSoulGrowthBridge["updateConfig"]>()
+      .mockReturnValueOnce(save.promise)
+      .mockResolvedValue(disabled);
+    const { change, cache, toggle, settled } = setup({ updateConfig });
+    await toggle();
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledOnce());
+    change("beta");
+    await toggle();
+    await waitFor(() => expect(cache.isMutating()).toBe(2));
+    change("alpha", "tenant-2");
+    await toggle();
+    await screen.findByRole("switch", { checked: false });
+    save.resolve({ enabled: true, everyDays: 7 });
+    await settled();
+    expect(updateConfig.mock.calls).toEqual([
+      [{ tenantId: DEFAULT_TENANT_ID, enabled: false }],
+      [{ tenantId: "tenant-2", enabled: false }],
+    ]);
+    expect(
+      cache.getQueryData<Status>(soulGrowthQueryKey("tenant-2", "alpha"))
+        ?.config,
+    ).toEqual(disabled);
+  });
+});
+
+it("keeps late reflection replies and retry feedback on the initiating assistant", async () => {
+  const cache = new QueryClient();
+  const first = makeStatus({
+    agentId: "alpha",
+    traits: [
+      { id: "one", locked: false, text: "Alpha habit", date: "2026-12-25" },
+    ],
+  });
+  type Reply = Awaited<ReturnType<DesktopSoulGrowthBridge["runNow"]>>;
+  let resolveLate!: (result: Reply) => void;
+  const late = new Promise<Reply>((resolve) => {
+    resolveLate = resolve;
+  });
+  const runNow = vi
+    .fn<DesktopSoulGrowthBridge["runNow"]>()
+    .mockReturnValueOnce(late)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({
+      outcome: "unchanged",
+      status: makeStatus({ agentId: "beta" }),
+    });
+  setDesktopBridge({
+    getStatus: async ({ agentId }) => makeStatus({ agentId }),
+    runNow,
+    updateConfig: vi.fn(),
+    deleteTrait: vi.fn(),
+    toggleLockTrait: vi.fn(),
+    restoreReplacedTrait: vi.fn(),
+  });
+  const card = (agentId: string) => (
+    <QueryClientProvider client={cache}>
+      <SoulGrowthCard tenantId={DEFAULT_TENANT_ID} agentId={agentId} />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(card("alpha"));
+  fireEvent.click(await screen.findByTestId("soul-growth-reflect-now"));
+  await waitFor(() => expect(runNow).toHaveBeenCalledTimes(1));
+  rerender(card("beta"));
+  await screen.findByTestId("soul-growth-empty");
+  resolveLate({ outcome: "added", status: first });
+  await waitFor(() =>
+    expect(screen.getByTestId("soul-growth-reflect-now")).toBeEnabled(),
+  );
+  await waitFor(() =>
+    expect(
+      cache.getQueryData(["soul-growth-lingerx", DEFAULT_TENANT_ID, "alpha"]),
+    ).toEqual(first),
+  );
+  expect(screen.queryByText("Alpha habit")).toBeNull();
+  expect(screen.queryByTestId("soul-growth-feedback")).toBeNull();
+  fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not complete reflection",
+  );
+  fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
+  await waitFor(() =>
+    expect(screen.getByTestId("soul-growth-feedback")).toHaveTextContent(
+      "Everything feels steady",
+    ),
+  );
 });

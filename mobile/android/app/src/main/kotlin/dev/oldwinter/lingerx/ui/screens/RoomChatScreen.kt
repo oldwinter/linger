@@ -251,7 +251,8 @@ fun RoomChatScreen(
     stopControl: dev.oldwinter.lingerx.ui.components.RoomStopControlState? = null,
 ) {
     val modes = LocalModes.current
-    val simple = modes?.session?.simple == true
+    val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
+    val simple = layoutPolicy.isEveryday
     val labs = LocalExperimentalFeatures.current
     val instantReplayEnabled = labs?.isEffectiveEnabled(ExperimentalFeatureId.INSTANT_REPLAY, simple) == true
     val tearOffEnabled = labs?.isEffectiveEnabled(ExperimentalFeatureId.TEAR_OFF_PINNED_CARDS, simple) == true
@@ -511,7 +512,7 @@ fun RoomChatScreen(
                 }
             }
             TownHairline(color = colors.dividerInset)
-            if (!simple) ChatStatus(contextTelemetryItems) { showContextSheet = true }
+            if (layoutPolicy.showChatStatusTelemetry) ChatStatus(contextTelemetryItems) { showContextSheet = true }
             BotRunSummary(detail.runStatuses, onOpenRunWatch)
             if (!readOnly) topBanner?.invoke()
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
@@ -895,7 +896,7 @@ fun RoomChatScreen(
                     onOpenAttach = { showAttachSheet = true },
                     onStartVoice = onStartVoice,
                     onSend = { sendCurrentDraft() },
-                    contextGauge = if (simple) null else composerContextGauge,
+                    contextGauge = if (layoutPolicy.showChatStatusTelemetry) composerContextGauge else null,
                     onOpenContextSheet = { showContextSheet = true },
                     focusRequester = composerFocusRequester,
                     modifier = Modifier

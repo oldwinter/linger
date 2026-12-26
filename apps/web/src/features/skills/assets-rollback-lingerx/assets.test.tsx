@@ -70,11 +70,12 @@ function mount(source = content) {
     .on("POST", `${version}/restore`, () => ({
       manifest: { ...content, manifest_version: "1.0.2" },
     }));
-  const viewer = (skillId: string) => (
+  const viewer = (skillId: string, editableAgentId?: string) => (
     <QueryClientProvider client={cache}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <SkillContentViewer
-          allowStandalonePublish
+          editableAgentId={editableAgentId}
+          allowStandalonePublish={!editableAgentId}
           manifestVersion={source.manifest_version}
           tenantId="tenant"
           skillId={skillId}
@@ -88,6 +89,7 @@ function mount(source = content) {
     runtime,
     cache,
     published,
+    switchAgent: (id: string) => rerender(viewer(source.skill_id, id)),
     switchSkill: (id: string) => rerender(viewer(id)),
   };
 }
@@ -331,4 +333,30 @@ it("closes history when switching between cached skills with the same version", 
   switchSkill("other");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByText("Version history")).toBeVisible();
+});
+
+it("resets unsaved assets when a different assistant uses the same skill version", async () => {
+  const { runtime, switchAgent } = mount();
+  switchAgent("alpha");
+  fireEvent.click(await screen.findByText("Manage files"));
+  fireEvent.change(await screen.findByDisplayValue("Plan"), {
+    target: { value: "Alpha's outline" },
+  });
+  switchAgent("beta");
+  expect(screen.queryByDisplayValue("Alpha's outline")).toBeNull();
+  fireEvent.click(await screen.findByText("Manage files"));
+  expect(await screen.findByDisplayValue("Plan")).toBeVisible();
+  expect(runtime.server.requestsTo("POST", catalog)).toHaveLength(0);
+});
+
+it("closes version recovery when switching the target assistant", async () => {
+  const { runtime, switchAgent } = mount();
+  switchAgent("alpha");
+  fireEvent.click(await screen.findByText("Version history"));
+  await screen.findByText("Version 1.0.0");
+  switchAgent("beta");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(runtime.server.requestsTo("POST", `${version}/restore`)).toHaveLength(
+    0,
+  );
 });

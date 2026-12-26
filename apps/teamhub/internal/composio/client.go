@@ -17,13 +17,14 @@ import (
 )
 
 const (
-	defaultBaseURL          = "https://backend.composio.dev"
-	defaultRetryLimit       = 2
-	defaultFetchConcurrency = 4
-	defaultMaxThreadBytes   = 1 << 20
-	defaultMaxBodyBytes     = 256 << 10
-	defaultMaxBatchBytes    = 10 << 20
-	defaultMaxRetryAfter    = 10 * time.Second
+	defaultBaseURL           = "https://backend.composio.dev"
+	defaultRetryLimit        = 2
+	defaultFetchConcurrency  = 4
+	defaultMaxThreadBytes    = 1 << 20
+	defaultMaxBodyBytes      = 256 << 10
+	defaultMaxBatchBytes     = 10 << 20
+	defaultMaxRetryAfter     = 10 * time.Second
+	maxRateLimitCooldownSecs = 86400
 )
 
 type Config struct {
@@ -122,6 +123,27 @@ type RateLimitError struct {
 }
 
 func (e *RateLimitError) Error() string { return "Composio " + e.Operation + " was rate limited" }
+
+// HTTPStatusCode returns HTTP 429 for structured circuit-breaker classification.
+func (e *RateLimitError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return http.StatusTooManyRequests
+}
+
+// RetryAfterDuration returns any structured retry delay advertised by upstream.
+func (e *RateLimitError) RetryAfterDuration() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.RetryAfter
+}
+
+// IsRateLimited reports that this error represents upstream rate limiting.
+func (e *RateLimitError) IsRateLimited() bool {
+	return e != nil
+}
 
 // ToolAnnotations carries optional MCP-style tool behavior hints reported by Composio.
 type ToolAnnotations struct {
@@ -310,9 +332,32 @@ type proxyResponse struct {
 }
 
 type remoteError struct {
-	operation string
-	status    int
-	source    ErrorSource
+	operation   string
+	status      int
+	source      ErrorSource
+	retryAfter  time.Duration
+	rateLimited bool
+}
+
+func (e *remoteError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.status
+}
+
+func (e *remoteError) RetryAfterDuration() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.retryAfter
+}
+
+func (e *remoteError) IsRateLimited() bool {
+	if e == nil {
+		return false
+	}
+	return e.rateLimited || e.status == http.StatusTooManyRequests
 }
 
 type connectionScopeError struct {
@@ -578,6 +623,20 @@ func ErrorSourceOf(err error) (ErrorSource, bool) {
 	return "", false
 }
 
+// ErrorRateLimit reports structured retry-after and rate-limit metadata
+// preserved on a Composio HTTP or proxy error.
+func ErrorRateLimit(err error) (time.Duration, bool) {
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return limited.RetryAfter, true
+	}
+	var remote *remoteError
+	if errors.As(err, &remote) {
+		return remote.retryAfter, remote.IsRateLimited()
+	}
+	return 0, false
+}
+
 func RemoteStatusError(operation string, status int) error {
 	return &remoteError{operation: operation, status: status}
 }
@@ -640,17 +699,29 @@ func (c *Client) proxyWithHeaders(ctx context.Context, request proxyRequest, tar
 			return nil, err
 		}
 		if response.Status == http.StatusTooManyRequests && attempt < retryLimit {
-			delay := parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), c.maxRetryAfter)
+			delay := parseRateLimitRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), headerValue(response.Headers, "x-ratelimit-reset"), c.maxRetryAfter)
 			if err := waitRetry(ctx, delay); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		if response.Status == http.StatusTooManyRequests {
-			return nil, &RateLimitError{Operation: operation, RetryAfter: parseRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), 0), Source: ErrorSourceProvider}
+			return nil, &RateLimitError{
+				Operation:  operation,
+				RetryAfter: parseRateLimitRetryAfter(time.Now(), headerValue(response.Headers, "retry-after"), headerValue(response.Headers, "x-ratelimit-reset"), 0),
+				Source:     ErrorSourceProvider,
+			}
 		}
 		if response.Status < 200 || response.Status >= 300 {
-			return nil, &remoteError{operation: operation, status: response.Status, source: ErrorSourceProvider}
+			return nil, remoteErrorFromHeaders(
+				time.Now(),
+				operation,
+				response.Status,
+				ErrorSourceProvider,
+				headerValue(response.Headers, "retry-after"),
+				headerValue(response.Headers, "x-ratelimit-remaining"),
+				headerValue(response.Headers, "x-ratelimit-reset"),
+			)
 		}
 		payload := response.Data
 		if text, ok := target.(*string); ok {
@@ -715,7 +786,7 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 			return fmt.Errorf("Composio %s request failed", operation)
 		}
 		if response.StatusCode == http.StatusTooManyRequests && attempt < retryLimit {
-			retryAfter := parseRetryAfter(time.Now(), response.Header.Get("Retry-After"), c.maxRetryAfter)
+			retryAfter := parseRateLimitRetryAfter(time.Now(), response.Header.Get("Retry-After"), response.Header.Get("X-RateLimit-Reset"), c.maxRetryAfter)
 			_ = response.Body.Close()
 			if err := waitRetry(ctx, retryAfter); err != nil {
 				return err
@@ -723,12 +794,22 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 			continue
 		}
 		if response.StatusCode == http.StatusTooManyRequests {
+			retryAfter := parseRateLimitRetryAfter(time.Now(), response.Header.Get("Retry-After"), response.Header.Get("X-RateLimit-Reset"), 0)
 			_ = response.Body.Close()
-			return &RateLimitError{Operation: operation, RetryAfter: parseRetryAfter(time.Now(), response.Header.Get("Retry-After"), 0), Source: ErrorSourceComposio}
+			return &RateLimitError{Operation: operation, RetryAfter: retryAfter, Source: ErrorSourceComposio}
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			remoteErr := remoteErrorFromHeaders(
+				time.Now(),
+				operation,
+				response.StatusCode,
+				ErrorSourceComposio,
+				response.Header.Get("Retry-After"),
+				response.Header.Get("X-RateLimit-Remaining"),
+				response.Header.Get("X-RateLimit-Reset"),
+			)
 			_ = response.Body.Close()
-			return &remoteError{operation: operation, status: response.StatusCode, source: ErrorSourceComposio}
+			return remoteErr
 		}
 		if response.StatusCode == http.StatusNoContent {
 			_ = response.Body.Close()
@@ -788,10 +869,22 @@ func (c *Client) requestJSONOnce(ctx context.Context, method, endpoint string, i
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusTooManyRequests {
-		return &RateLimitError{Operation: operation, RetryAfter: parseRetryAfter(time.Now(), response.Header.Get("Retry-After"), 0), Source: ErrorSourceComposio}
+		return &RateLimitError{
+			Operation:  operation,
+			RetryAfter: parseRateLimitRetryAfter(time.Now(), response.Header.Get("Retry-After"), response.Header.Get("X-RateLimit-Reset"), 0),
+			Source:     ErrorSourceComposio,
+		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &remoteError{operation: operation, status: response.StatusCode, source: ErrorSourceComposio}
+		return remoteErrorFromHeaders(
+			time.Now(),
+			operation,
+			response.StatusCode,
+			ErrorSourceComposio,
+			response.Header.Get("Retry-After"),
+			response.Header.Get("X-RateLimit-Remaining"),
+			response.Header.Get("X-RateLimit-Reset"),
+		)
 	}
 	if err := decodeResponseJSON(response.Body, output, int64(c.maxThreadBytes+c.maxBodyBytes+1<<20)); err != nil {
 		if errors.Is(err, ErrResponseTooLarge) {
@@ -803,6 +896,74 @@ func (c *Client) requestJSONOnce(ctx context.Context, method, endpoint string, i
 		return fmt.Errorf("Composio %s returned an invalid response", operation)
 	}
 	return nil
+}
+
+func remoteErrorFromHeaders(now time.Time, operation string, status int, source ErrorSource, retryAfterRaw, remainingRaw, resetRaw string) *remoteError {
+	retryAfter, hasRetryAfter := parseOptionalRetryAfter(now, retryAfterRaw)
+	remainingZero := strings.TrimSpace(remainingRaw) == "0"
+	rateLimited := status == http.StatusTooManyRequests ||
+		(status == http.StatusForbidden && (hasRetryAfter || remainingZero))
+	if rateLimited && retryAfter == 0 {
+		retryAfter = parseRateLimitReset(now, resetRaw)
+	}
+	return &remoteError{
+		operation:   operation,
+		status:      status,
+		source:      source,
+		retryAfter:  retryAfter,
+		rateLimited: rateLimited,
+	}
+}
+
+func parseRateLimitRetryAfter(now time.Time, retryAfterRaw, resetRaw string, maximum time.Duration) time.Duration {
+	if strings.TrimSpace(retryAfterRaw) != "" {
+		return parseRetryAfter(now, retryAfterRaw, maximum)
+	}
+	if resetDelay := parseRateLimitReset(now, resetRaw); resetDelay > 0 {
+		if maximum > 0 {
+			return min(resetDelay, maximum)
+		}
+		return resetDelay
+	}
+	return parseRetryAfter(now, retryAfterRaw, maximum)
+}
+
+func parseOptionalRetryAfter(now time.Time, value string) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	maxDur := time.Duration(maxRateLimitCooldownSecs) * time.Second
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds <= 0 {
+			return 0, false
+		}
+		return time.Duration(min(seconds, maxRateLimitCooldownSecs)) * time.Second, true
+	}
+	if retryAt, err := http.ParseTime(value); err == nil && retryAt.After(now) {
+		return min(retryAt.Sub(now), maxDur), true
+	}
+	return 0, false
+}
+
+func parseRateLimitReset(now time.Time, value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0
+	}
+	maxDur := time.Duration(maxRateLimitCooldownSecs) * time.Second
+	if parsed > now.Unix() {
+		delta := time.Unix(parsed, 0).Sub(now)
+		return min(max(delta, time.Second), maxDur)
+	}
+	if parsed <= maxRateLimitCooldownSecs {
+		return time.Duration(parsed) * time.Second
+	}
+	return 0
 }
 
 func parseRetryAfter(now time.Time, value string, maximum time.Duration) time.Duration {

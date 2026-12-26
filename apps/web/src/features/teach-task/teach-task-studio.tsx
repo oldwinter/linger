@@ -571,7 +571,7 @@ export function TeachTaskStudioModal({
                 stage === id
                   ? "border-primary bg-primary/10 text-foreground"
                   : "border-border bg-card text-muted-foreground hover:text-foreground"
-              }`}
+              } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
               data-testid={`teach-task-stage-${id}`}
               disabled={disabled}
               key={id}
@@ -655,9 +655,14 @@ export function TeachTaskStudioModal({
                   </span>
 
                   {desktopBridge ? (
-                    <div className="inline-flex rounded-lg border border-border bg-background p-0.5 text-[11px]">
+                    <div
+                      aria-label={t(m.captureModeLabel)}
+                      className="inline-flex rounded-lg border border-border bg-background p-0.5 text-[11px]"
+                      role="group"
+                    >
                       <button
-                        className={`rounded-md px-2 py-1 font-medium ${
+                        aria-pressed={captureMode === "isolated_browser"}
+                        className={`rounded-md px-2 py-1 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           captureMode === "isolated_browser"
                             ? "bg-card text-foreground shadow-xs"
                             : "text-muted-foreground"
@@ -669,7 +674,8 @@ export function TeachTaskStudioModal({
                         {t(m.captureModeBrowser)}
                       </button>
                       <button
-                        className={`rounded-md px-2 py-1 font-medium ${
+                        aria-pressed={captureMode !== "isolated_browser"}
+                        className={`rounded-md px-2 py-1 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           captureMode !== "isolated_browser"
                             ? "bg-card text-foreground shadow-xs"
                             : "text-muted-foreground"

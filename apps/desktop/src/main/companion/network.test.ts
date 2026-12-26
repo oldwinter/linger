@@ -1,12 +1,18 @@
+import { readFileSync } from "node:fs";
 import type os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyInterfaceEntries,
   discoverAddresses,
   extractHostName,
+  ipv4CidrsOverlap,
   isAllowedHostHeader,
   isBenchmarkOrProxyTunIpv4,
+  isIpv4InCidr,
   isIpv6LinkLocal,
   isIpv6Loopback,
   isIpv6Ula,
@@ -15,7 +21,12 @@ import {
   isPrivateLanHost,
   isPrivateLanIpv6,
   isVirtualOrNonLanInterface,
+  mergeManualVirtualNetHosts,
   normalizeCustomHost,
+  parseManualVirtualNetHosts,
+  validateManualVirtualNetHost,
+  validateManualVirtualNetHosts,
+  type InterfaceAddrEntry,
 } from "./network.js";
 
 function iface(
@@ -255,4 +266,235 @@ describe("gateway Host validation", () => {
       ).toBe(true);
     },
   );
+
+  it("permits configured manualVirtualNetHosts while still rejecting arbitrary or loopback hosts", () => {
+    const options = {
+      peerAddress: "10.126.126.9",
+      localIps: new Set(["127.0.0.1", "192.168.1.10"]),
+      hostname: "studio-mac.local",
+      manualVirtualNetHosts: ["10.126.126.2", "studio.easytier.local"],
+    };
+    expect(isAllowedHostHeader("10.126.126.2:48220", options)).toBe(true);
+    expect(isAllowedHostHeader("studio.easytier.local:48220", options)).toBe(
+      true,
+    );
+    expect(isAllowedHostHeader("evil.example.com:48220", options)).toBe(false);
+    expect(isAllowedHostHeader("127.0.0.1:48220", options)).toBe(false);
+  });
+});
+
+interface GoldenVectorFile {
+  readonly classification_cases: readonly {
+    readonly name: string;
+    readonly interfaces: readonly {
+      readonly name: string;
+      readonly address: string;
+      readonly prefix_bits: number;
+      readonly internal: boolean;
+    }[];
+    readonly expected: {
+      readonly lan: readonly string[];
+      readonly tailscale: readonly string[];
+      readonly vpn: readonly string[];
+      readonly excluded: readonly string[];
+    };
+  }[];
+  readonly manual_host_cases: readonly {
+    readonly name: string;
+    readonly raw_input?: string;
+    readonly auto_lan?: readonly string[];
+    readonly auto_tailscale?: readonly string[];
+    readonly auto_vpn?: readonly string[];
+    readonly expected_valid?: boolean;
+    readonly expected_parsed?: readonly string[];
+    readonly expected_merged_tailscale?: readonly string[];
+    readonly expected_merged_vpn?: readonly string[];
+    readonly invalid_inputs?: readonly string[];
+    readonly invalid_single_hosts?: readonly string[];
+  }[];
+}
+
+function ifaceWithPrefix(
+  address: string,
+  prefixBits: number,
+  internal = false,
+): os.NetworkInterfaceInfo {
+  const maskNum = prefixBits === 0 ? 0 : (~0 << (32 - prefixBits)) >>> 0;
+  const netmask = [
+    (maskNum >>> 24) & 0xff,
+    (maskNum >>> 16) & 0xff,
+    (maskNum >>> 8) & 0xff,
+    maskNum & 0xff,
+  ].join(".");
+  return {
+    address,
+    netmask,
+    family: "IPv4",
+    mac: "00:11:22:33:44:55",
+    internal,
+    cidr: `${address}/${prefixBits}`,
+  };
+}
+
+describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const fixturePath = path.resolve(
+    testDir,
+    "../../../../../contracts/fixtures/direct-addrs-virtual-lan-vectors.json",
+  );
+  const fixtures = JSON.parse(
+    readFileSync(fixturePath, "utf8"),
+  ) as GoldenVectorFile;
+
+  it("matches every shared classification golden vector 100% identically to TeamHub Go", () => {
+    expect(fixtures.classification_cases.length).toBeGreaterThan(0);
+    for (const tc of fixtures.classification_cases) {
+      const entries: InterfaceAddrEntry[] = tc.interfaces.map((item) => ({
+        name: item.name,
+        address: item.address,
+        prefixBits: item.prefix_bits,
+        internal: item.internal,
+      }));
+      const actual = classifyInterfaceEntries(entries);
+      expect(actual, tc.name).toEqual(tc.expected);
+    }
+  });
+
+  it("matches every shared manual virtual LAN host parsing and merging golden vector", () => {
+    expect(fixtures.manual_host_cases.length).toBeGreaterThan(0);
+    for (const tc of fixtures.manual_host_cases) {
+      if (tc.invalid_inputs || tc.invalid_single_hosts) {
+        for (const bad of tc.invalid_inputs ?? []) {
+          const res = parseManualVirtualNetHosts(bad);
+          expect(res.ok, `${tc.name}: ${bad}`).toBe(false);
+        }
+        for (const badSingle of tc.invalid_single_hosts ?? []) {
+          expect(
+            validateManualVirtualNetHost(badSingle),
+            `${tc.name} single: ${JSON.stringify(badSingle)}`,
+          ).toBeNull();
+          expect(
+            validateManualVirtualNetHosts([badSingle]).ok,
+            `${tc.name} list: ${JSON.stringify(badSingle)}`,
+          ).toBe(false);
+        }
+        continue;
+      }
+      const parsed = parseManualVirtualNetHosts(tc.raw_input ?? "");
+      expect(parsed.ok, tc.name).toBe(Boolean(tc.expected_valid));
+      if (!parsed.ok) continue;
+      expect(parsed.hosts, tc.name).toEqual(tc.expected_parsed);
+      const merged = mergeManualVirtualNetHosts(
+        {
+          lan: tc.auto_lan ?? [],
+          tailscale: tc.auto_tailscale ?? [],
+          vpn: tc.auto_vpn ?? [],
+        },
+        parsed.hosts,
+      );
+      expect(merged.tailscale, `${tc.name} tailscale`).toEqual(
+        tc.expected_merged_tailscale,
+      );
+      expect(merged.vpn, `${tc.name} vpn`).toEqual(tc.expected_merged_vpn);
+    }
+  });
+
+  it("discovers EasyTier, ZeroTier, and WireGuard /24 interfaces in vpn while excluding sing-box /30, Clash Fake-IP, Docker, and WSL", () => {
+    const discovered = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.50", 24)],
+      utun4: [ifaceWithPrefix("100.88.1.2", 32)],
+      et_0: [ifaceWithPrefix("10.126.126.1", 24)],
+      utun6: [ifaceWithPrefix("10.126.126.2", 24)],
+      zt3j12: [ifaceWithPrefix("172.24.0.9", 16)],
+      feth0: [ifaceWithPrefix("10.147.20.8", 24)],
+      wg0: [ifaceWithPrefix("10.200.0.2", 24)],
+      utun5: [ifaceWithPrefix("172.19.0.1", 30)],
+      utun9: [ifaceWithPrefix("198.18.0.1", 16)],
+      "br-abc": [ifaceWithPrefix("172.18.0.1", 16)],
+      "vEthernet (WSL)": [ifaceWithPrefix("172.25.16.1", 20)],
+    });
+
+    expect(discovered.lan).toEqual(["192.168.1.50"]);
+    expect(discovered.tailscale).toEqual(["100.88.1.2"]);
+    expect(discovered.vpn).toEqual([
+      "10.126.126.1",
+      "10.147.20.8",
+      "172.24.0.9",
+      "10.126.126.2",
+      "10.200.0.2",
+    ]);
+    expect(discovered.vpnCidrs).toEqual([
+      "10.126.126.1/24",
+      "10.126.126.2/24",
+      "10.147.20.8/24",
+      "10.200.0.2/24",
+      "172.24.0.9/16",
+    ]);
+    expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/24")).toBe(true);
+    expect(isIpv4InCidr("10.126.127.9", "10.126.126.2/24")).toBe(false);
+    expect(isIpv4InCidr("192.168.1.50", "10.126.126.2/24")).toBe(false);
+    expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/0")).toBe(false);
+  });
+
+  it("safely widens /32 mesh virtual LAN adapters to /24 unless overlapping any physical LAN CIDR (/8../32)", () => {
+    const safeMesh = discoverAddresses(
+      {
+        en0: [ifaceWithPrefix("192.168.1.42", 24)],
+        et_0: [ifaceWithPrefix("10.126.126.5", 32)],
+      },
+      { manualVirtualNetHosts: ["easytier.home.arpa"] },
+    );
+    expect(safeMesh.lan).toEqual(["192.168.1.42"]);
+    expect(safeMesh.lanCidrs).toEqual(["192.168.1.0/24"]);
+    expect(safeMesh.autoVpn).toEqual(["10.126.126.5"]);
+    expect(safeMesh.vpn).toEqual(["easytier.home.arpa", "10.126.126.5"]);
+    expect(safeMesh.vpnCidrs).toEqual(["10.126.126.0/24"]);
+
+    // When a /32 mesh adapter overlaps a physical /24, /23, or /16 LAN CIDR, NEVER widen it.
+    const overlapping24 = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.42", 24)],
+      et_0: [ifaceWithPrefix("192.168.1.50", 32)],
+    });
+    expect(overlapping24.lanCidrs).toEqual(["192.168.1.0/24"]);
+    expect(overlapping24.vpnCidrs).toEqual(["192.168.1.50/32"]);
+
+    const overlapping16 = discoverAddresses({
+      en0: [ifaceWithPrefix("10.126.126.42", 16)],
+      et_0: [ifaceWithPrefix("10.126.126.5", 32)],
+    });
+    expect(overlapping16.lanCidrs).toEqual(["10.126.0.0/16"]);
+    expect(overlapping16.vpnCidrs).toEqual(["10.126.126.5/32"]);
+
+    const overlapping23 = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.42", 23)],
+      et_0: [ifaceWithPrefix("192.168.0.5", 32)],
+    });
+    expect(overlapping23.lanCidrs).toEqual(["192.168.0.0/23"]);
+    expect(overlapping23.vpnCidrs).toEqual(["192.168.0.5/32"]);
+
+    // Missing prefixBits on a LAN interface falls back safely to /24.
+    const missingLanMask = discoverAddresses({
+      en0: [
+        {
+          address: "192.168.50.10",
+          netmask: "",
+          family: "IPv4",
+          mac: "00:11:22:33:44:55",
+          internal: false,
+          cidr: null,
+        },
+      ],
+    });
+    expect(missingLanMask.lanCidrs).toEqual(["192.168.50.0/24"]);
+
+    // Direct ipv4CidrsOverlap edge checks across /8, /16, /23, /24, /32, disjoint, and /0.
+    expect(ipv4CidrsOverlap("10.126.126.0/24", "10.126.0.0/16")).toBe(true);
+    expect(ipv4CidrsOverlap("10.126.0.0/16", "10.126.126.5/32")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.0.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.1.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("10.0.0.0/8", "10.126.126.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.1.0/24", "10.126.126.0/24")).toBe(false);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.2.0/24")).toBe(false);
+    expect(ipv4CidrsOverlap("10.0.0.0/0", "10.126.126.0/24")).toBe(false);
+  });
 });

@@ -31,6 +31,8 @@ const windowSharePipSource = path.join(
 const windowShareIcon = path.join(desktop, "resources/linger.icns");
 const WINDOW_SHARE_APP_NAME = "LingerWindowShare.app";
 const WINDOW_SHARE_BUNDLE_ID = "dev.oldwinter.lingerx.window-share";
+const hapticsSource = path.join(desktop, "packaging/mac/linger-haptics.swift");
+const HAPTICS_EXECUTABLE = "linger-haptics";
 
 // Node platform-arch -> Go GOOS/GOARCH.
 export const DAEMON_TARGETS = {
@@ -118,6 +120,7 @@ async function buildSingleDaemonTarget(target, version, goParallel) {
     throw new Error(`Go build of the daemon for ${target} failed`);
   });
   await stageWindowShareHelper(target, go, version);
+  await stageHapticsHelper(target, go);
 }
 
 export const buildDaemon = async (targets) => {
@@ -215,6 +218,30 @@ async function stageWindowShareHelper(target, go, version) {
     "utf8",
   );
   await copyFile(windowShareIcon, path.join(resourcesDir, "linger.icns"));
+}
+
+export async function stageHapticsHelper(target, go = DAEMON_TARGETS[target]) {
+  if (!go || go.goos !== "darwin") return;
+  const outputDir = path.join(desktop, "dist/computer", target);
+  const output = path.join(outputDir, HAPTICS_EXECUTABLE);
+  const prebuilt = process.env.LINGER_MACOS_HAPTICS_BIN?.trim();
+  if (prebuilt) {
+    await mkdir(outputDir, { recursive: true });
+    await copyFile(prebuilt, output);
+    await chmod(output, 0o755);
+    return;
+  }
+  if (process.platform !== "darwin" || !go.swiftTarget) return;
+  await mkdir(outputDir, { recursive: true });
+  await run("swiftc", [
+    "-O",
+    "-target",
+    go.swiftTarget,
+    hapticsSource,
+    "-o",
+    output,
+  ]);
+  await chmod(output, 0o755);
 }
 
 export async function buildTeamhubLauncher(target, outputPath) {

@@ -24,6 +24,7 @@ import {
   sessionFactText,
   SessionFactIndex,
 } from "../../src/memory/session-fact-index.js";
+import { deferred } from "./deferred.js";
 
 function syncHarness(concurrency?: number) {
   const sql = vi.fn().mockResolvedValue([]);
@@ -87,6 +88,31 @@ function recordFacts(sql: ReturnType<typeof syncHarness>["sql"]) {
 }
 
 describe("Session fact window queue", () => {
+  it("stops waiting for a stalled extraction on close without storing late results", async () => {
+    const { index, extract, sql, sync } = syncHarness();
+    const { done } = recordFacts(sql);
+    const started = deferred();
+    const resume = deferred();
+    extract.mockImplementationOnce(async (batch) => {
+      started.resolve();
+      await resume.promise;
+      return new Map(batch.map(({ window }) => [window.sha256, []]));
+    });
+    const pending = sync("agent_a");
+    await started.promise;
+    const closed = vi.fn();
+    const closing = index.close().then(closed);
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(closed).toHaveBeenCalledOnce();
+    } finally {
+      resume.resolve();
+      await closing;
+    }
+    expect((await pending).failed).toBe(1);
+    expect(done).toEqual([]);
+  });
+
   it.each(["unsupported", "auth_required", "runtime_incompatible"] as const)(
     "defers remaining batches on %s and catches up once on recovery",
     async (runtimeOutcome) => {

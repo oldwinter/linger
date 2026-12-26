@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -21,12 +23,56 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 )
 
+// WorkItemSettledHook reacts after a Work Item commits a lifecycle transition,
+// delivery acceptance, or archival change.
+type WorkItemSettledHook func(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error
+
 type Service struct {
-	pool *pgxpool.Pool
+	pool             *pgxpool.Pool
+	hooksMu          sync.RWMutex
+	workSettledHooks []WorkItemSettledHook
 }
 
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+// OnWorkItemSettled subscribes a post-commit hook invoked when a Work Item
+// transitions state, is accepted, or changes archival status.
+func (s *Service) OnWorkItemSettled(hook WorkItemSettledHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.workSettledHooks = append(s.workSettledHooks, hook)
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) notifyWorkItemSettled(ctx context.Context, item Item) {
+	if s == nil || item.TenantID == "" || item.ID == "" {
+		return
+	}
+	s.hooksMu.RLock()
+	hooks := append([]WorkItemSettledHook(nil), s.workSettledHooks...)
+	s.hooksMu.RUnlock()
+	if len(hooks) == 0 {
+		return
+	}
+	resolution := ""
+	if item.Resolution != nil {
+		resolution = *item.Resolution
+	}
+	archived := item.ArchivedAt != nil
+	for _, hook := range hooks {
+		if err := hook(ctx, item.TenantID, item.ID, item.State, resolution, archived); err != nil {
+			slog.WarnContext(ctx, "work_item.settled_hook_failed",
+				"tenant_id", item.TenantID,
+				"work_item_id", item.ID,
+				"state", item.State,
+				"error", err,
+			)
+		}
+	}
 }
 
 // ListForHuman returns a page of Work Items visible to the signed-in Human in the Tenant.
