@@ -235,15 +235,17 @@ export function useQuestionStickyContext({
       return;
     }
 
+    const prev = committedRef.current;
+    const nextExpanded = prev.scopeKey === scopeKey ? !prev.expanded : true;
+    committedRef.current = {
+      ...prev,
+      backToDraft: null,
+      expanded: nextExpanded,
+      scopeKey,
+    };
     setState((current) => {
       const base =
         current.scopeKey === scopeKey ? current : initialState(scopeKey);
-      const nextExpanded = !base.expanded;
-      committedRef.current = {
-        ...committedRef.current,
-        expanded: nextExpanded,
-        scopeKey,
-      };
       return {
         ...base,
         backToDraft: null,
