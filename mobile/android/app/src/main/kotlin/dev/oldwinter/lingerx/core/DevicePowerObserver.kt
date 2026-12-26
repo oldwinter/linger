@@ -44,10 +44,15 @@ data class DevicePowerState(
             isPowerSaveMode = isPowerSaveMode,
             animatorDurationScale = animatorDurationScale,
             motionGuardEnabled = motionGuardEnabled,
+            thermalTier = thermalTier,
         )
 
     val allowRichHaptics: Boolean
-        get() = DevicePowerPolicy.allowRichHaptics(isPowerSaveMode)
+        get() = DevicePowerPolicy.allowRichHaptics(
+            isPowerSaveMode = isPowerSaveMode,
+            thermalTier = thermalTier,
+            motionGuardEnabled = motionGuardEnabled,
+        )
 }
 
 /** Pure policy helpers for JVM unit testing without Android framework stubs. */
@@ -59,6 +64,9 @@ internal object DevicePowerPolicy {
         else -> ThermalTier.CRITICAL
     }
 
+    fun isThermalThrottled(thermalTier: ThermalTier): Boolean =
+        thermalTier == ThermalTier.SEVERE || thermalTier == ThermalTier.CRITICAL
+
     fun sanitizeAnimatorScale(raw: Float): Float =
         if (raw.isFinite() && raw >= 0f) raw else 1f
 
@@ -66,12 +74,18 @@ internal object DevicePowerPolicy {
         isPowerSaveMode: Boolean,
         animatorDurationScale: Float,
         motionGuardEnabled: Boolean = true,
+        thermalTier: ThermalTier = ThermalTier.NOMINAL,
     ): Boolean {
         val scale = sanitizeAnimatorScale(animatorDurationScale)
-        return scale == 0f || (motionGuardEnabled && isPowerSaveMode)
+        if (scale == 0f) return true
+        return motionGuardEnabled && (isPowerSaveMode || isThermalThrottled(thermalTier))
     }
 
-    fun allowRichHaptics(isPowerSaveMode: Boolean): Boolean = !isPowerSaveMode
+    fun allowRichHaptics(
+        isPowerSaveMode: Boolean,
+        thermalTier: ThermalTier = ThermalTier.NOMINAL,
+        motionGuardEnabled: Boolean = true,
+    ): Boolean = !(motionGuardEnabled && (isPowerSaveMode || isThermalThrottled(thermalTier)))
 }
 
 /**

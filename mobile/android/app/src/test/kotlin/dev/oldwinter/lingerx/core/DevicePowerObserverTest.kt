@@ -40,11 +40,27 @@ class DevicePowerObserverTest {
         assertTrue(powerSaveGuarded.reduceMotion)
         assertFalse(powerSaveGuarded.allowRichHaptics)
 
-        // Turning off powerSaveMotionGuard allows animations during Battery Saver,
-        // while rich haptics stay governed by power save mode.
+        // Turning off powerSaveMotionGuard resumes both ambient animations and non-critical haptics
+        // during Battery Saver, matching ux_pref_power_save_motion_subtitle.
         val powerSaveUnguarded = powerSaveGuarded.copy(motionGuardEnabled = false)
         assertFalse(powerSaveUnguarded.reduceMotion)
-        assertFalse(powerSaveUnguarded.allowRichHaptics)
+        assertTrue(powerSaveUnguarded.allowRichHaptics)
+
+        // SEVERE and CRITICAL thermal pressure engage motion reduction and haptic throttling when guarded.
+        for (hotTier in listOf(ThermalTier.SEVERE, ThermalTier.CRITICAL)) {
+            val hotGuarded = DevicePowerState(
+                isPowerSaveMode = false,
+                thermalTier = hotTier,
+                animatorDurationScale = 1f,
+                motionGuardEnabled = true,
+            )
+            assertTrue("expected reduceMotion for $hotTier", hotGuarded.reduceMotion)
+            assertFalse("expected allowRichHaptics=false for $hotTier", hotGuarded.allowRichHaptics)
+
+            val hotUnguarded = hotGuarded.copy(motionGuardEnabled = false)
+            assertFalse("expected guard off to resume motion for $hotTier", hotUnguarded.reduceMotion)
+            assertTrue("expected guard off to resume haptics for $hotTier", hotUnguarded.allowRichHaptics)
+        }
 
         // OS animator duration scale == 0 always reduces motion regardless of user guard toggle.
         val osNoAnim = DevicePowerState(

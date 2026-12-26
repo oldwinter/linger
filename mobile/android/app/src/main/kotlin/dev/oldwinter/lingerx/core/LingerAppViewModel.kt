@@ -179,8 +179,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         // A deep link, native navigation event or lock can replace the call
         // without going through the voice screen's Back handler.
         viewModelScope.launch {
+            var lastDiscoveryEligible = false
             _uiState.collect { current ->
                 reconcileRunStopState(current)
+                val discoveryEligible = current.nativeCoreActive && current.allowsNativeAction("discovery.start")
+                if (discoveryEligible && !lastDiscoveryEligible) {
+                    val retry = discoveryGate.reconcileNow()
+                    if (retry == DiscoveryCommand.START) applyDiscoveryCommand(retry)
+                }
+                lastDiscoveryEligible = discoveryEligible
                 val session = current.activeVoiceSession ?: return@collect
                 if (!current.hasVoiceSurface(session)) voiceClient.endCall()
             }
@@ -2829,7 +2836,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun applyDiscoveryCommand(command: DiscoveryCommand) {
         when (command) {
             DiscoveryCommand.NONE -> Unit
-            DiscoveryCommand.START -> dispatchAsync("discovery.start")
+            DiscoveryCommand.START -> {
+                if (!_uiState.value.allowsNativeAction("discovery.start")) {
+                    discoveryGate.onStartFailed()
+                    return
+                }
+                dispatchAsync(
+                    type = "discovery.start",
+                    observe = { resp ->
+                        if (!resp.ok) {
+                            discoveryGate.onStartFailed()
+                        }
+                    },
+                )
+            }
             DiscoveryCommand.STOP -> {
                 if (!_uiState.value.nativeCoreActive) return
                 viewModelScope.launch(Dispatchers.IO) {

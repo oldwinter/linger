@@ -82,6 +82,14 @@ class NetworkAndDiscoveryLifecycleTest {
         assertEquals(DiscoveryCommand.START, gate.setDesiredActive(true))
         assertEquals(DiscoveryCommand.STOP, gate.reset())
         assertEquals(DiscoveryCommand.NONE, gate.reset())
+
+        // Failed discovery.start (e.g., STALE_SCOPE) clears dispatchedActive so next reconcile retries
+        assertEquals(DiscoveryCommand.NONE, gate.setDesiredActive(true))
+        assertEquals(DiscoveryCommand.START, gate.setNativeReady(true))
+        gate.onStartFailed()
+        assertFalse(gate.isActive)
+        assertEquals(DiscoveryCommand.START, gate.reconcileNow())
+        assertTrue(gate.isActive)
     }
 
     @Test
@@ -126,7 +134,7 @@ class NetworkAndDiscoveryLifecycleTest {
     }
 
     @Test
-    fun `core bridge allows lifecycle setOnline and discovery stop under locked or busy state`() {
+    fun `core bridge allows lifecycle setOnline, discovery stop, and unlocked discovery start`() {
         val lockedBusy = LingerUiState(
             nativeCoreActive = true,
             busy = true,
@@ -135,5 +143,14 @@ class NetworkAndDiscoveryLifecycleTest {
         )
         assertTrue(lockedBusy.allowsNativeAction("lifecycle.setOnline"))
         assertTrue(lockedBusy.allowsNativeAction("discovery.stop"))
+        assertFalse(lockedBusy.allowsNativeAction("discovery.start"))
+
+        val busyConnect = LingerUiState(
+            nativeCoreActive = true,
+            busy = true,
+            core = CoreScopeDto(biometricLocked = false, suspended = false),
+        )
+        assertTrue(busyConnect.allowsNativeAction("discovery.start"))
+        assertFalse(busyConnect.copy(core = CoreScopeDto(suspended = true)).allowsNativeAction("discovery.start"))
     }
 }

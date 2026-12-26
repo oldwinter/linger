@@ -139,6 +139,7 @@ import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.components.isRoomDetailSettledForStreamHaptics
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
 import dev.oldwinter.lingerx.ui.components.rememberRoomContextTelemetry
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
@@ -267,7 +268,18 @@ fun RoomChatScreen(
     val context = LocalContext.current
 
     val hasActiveRun = remember(detail.runStatuses) { detail.runStatuses.any { it.isActive } }
-    StreamTransitionHapticEffect(scopeKey = detail.roomId, isStreaming = hasActiveRun)
+    val isDetailSettled = isRoomDetailSettledForStreamHaptics(
+        nativeCoreActive = nativeCoreActive,
+        hasRoomMetadata = detail.room != null,
+        latestRoomSeq = detail.room?.latestRoomSeq ?: 0L,
+        messageCount = detail.messages.size,
+        runStatusCount = detail.runStatuses.size,
+    )
+    StreamTransitionHapticEffect(
+        scopeKey = detail.roomId,
+        isStreaming = hasActiveRun,
+        ready = isDetailSettled,
+    )
     val coroutineScope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current

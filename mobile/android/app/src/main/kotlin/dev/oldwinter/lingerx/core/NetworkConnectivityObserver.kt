@@ -98,6 +98,14 @@ internal class DiscoveryLifecycleGate {
     }
 
     @Synchronized
+    fun onStartFailed() {
+        dispatchedActive = false
+    }
+
+    @Synchronized
+    fun reconcileNow(): DiscoveryCommand = reconcile()
+
+    @Synchronized
     fun reset(): DiscoveryCommand {
         desiredActive = false
         nativeReady = false
@@ -165,7 +173,10 @@ class NetworkConnectivityObserver(
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
-        val cm = connectivityManager ?: return
+        val cm = connectivityManager ?: run {
+            started.set(false)
+            return
+        }
         val initial = runCatching {
             val active = cm.activeNetwork
             val hasInternet = active != null && hasInternetCapability(active)

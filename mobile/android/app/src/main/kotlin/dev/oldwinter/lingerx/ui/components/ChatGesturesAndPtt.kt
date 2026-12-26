@@ -10,12 +10,14 @@ internal enum class StreamHapticSignal {
 }
 
 /**
- * Tracks active-run / generation state transitions without firing on initial composition.
+ * Tracks active-run / generation state transitions without firing on initial composition
+ * or on the first asynchronous arrival of an uncached room detail payload.
  */
 internal class StreamTransitionTracker {
     private var lastActive: Boolean? = null
 
-    fun update(isActive: Boolean): StreamHapticSignal {
+    fun update(isActive: Boolean, ready: Boolean = true): StreamHapticSignal {
+        if (!ready) return StreamHapticSignal.NONE
         val prev = lastActive
         lastActive = isActive
         if (prev == null || prev == isActive) return StreamHapticSignal.NONE
@@ -27,6 +29,31 @@ internal class StreamTransitionTracker {
     }
 }
 
+/**
+ * Determines whether a room detail snapshot has settled enough to arm [StreamTransitionTracker].
+ * Unlisted placeholders (`hasRoomMetadata == false`) and uncached rooms with known history
+ * (`latestRoomSeq > 0`) wait until `room:<id>` arrives so a pre-existing active run never fires
+ * a spurious `STREAM_START` haptic.
+ */
+internal fun isRoomDetailSettledForStreamHaptics(
+    nativeCoreActive: Boolean,
+    hasRoomMetadata: Boolean,
+    latestRoomSeq: Long,
+    messageCount: Int,
+    runStatusCount: Int,
+): Boolean = !nativeCoreActive ||
+    messageCount > 0 ||
+    runStatusCount > 0 ||
+    (hasRoomMetadata && latestRoomSeq <= 0L)
+
+/** Converts horizontal pointer delta into logical swipe-to-reply progress (LTR right, RTL left). */
+internal fun directionalSwipeDelta(rawDeltaX: Float, isRtl: Boolean): Float =
+    if (isRtl) -rawDeltaX else rawDeltaX
+
+/** Converts logical swipe-to-reply visual offset into screen-space X translation. */
+internal fun directionalTranslationX(visualOffsetPx: Float, isRtl: Boolean): Float =
+    if (isRtl) -visualOffsetPx else visualOffsetPx
+
 /** Output of one horizontal drag delta on a swipe-to-reply message bubble. */
 data class SwipeToReplyStep(
     val visualOffsetPx: Float,
@@ -37,7 +64,7 @@ data class SwipeToReplyStep(
 /**
  * Pure threshold + hysteresis state tracker for horizontal swipe-to-reply on chat bubbles.
  *
- * - Accumulates positive horizontal drag distance with soft damping past [latchThresholdPx].
+ * - Accumulates positive logical horizontal drag distance with soft damping past [latchThresholdPx].
  * - Latches at [latchThresholdPx], firing [shouldFireLatchHaptic] at most once per drag.
  * - Uses hysteresis ([releaseThresholdPx] < [latchThresholdPx]) so slight jitter near the
  *   threshold does not flicker the latched state.
@@ -110,6 +137,34 @@ class SwipeToReplyGestureTracker(
     }
 }
 
+/** Disposition of a vertical drag sample during an active QuickTalk PTT hold. */
+internal enum class PttDragDisposition {
+    CANCEL,
+    TRACK_UPWARD,
+    IGNORE,
+}
+
+/**
+ * Classifies window-space vertical movement while holding the QuickTalk PTT button:
+ * - Any consumed event or downward drag past [touchSlopPx] cancels PTT so vertical sheet scroll
+ *   never causes unintended recording or auto-submission.
+ * - Upward drag past `-touchSlopPx` tracks toward slide-up lock.
+ */
+internal fun evaluatePttDragDelta(
+    deltaYWindowPx: Float,
+    touchSlopPx: Float,
+    isConsumed: Boolean,
+): PttDragDisposition {
+    if (isConsumed) return PttDragDisposition.CANCEL
+    if (!deltaYWindowPx.isFinite()) return PttDragDisposition.IGNORE
+    val slop = touchSlopPx.coerceAtLeast(0f)
+    return when {
+        deltaYWindowPx > slop -> PttDragDisposition.CANCEL
+        deltaYWindowPx < -slop -> PttDragDisposition.TRACK_UPWARD
+        else -> PttDragDisposition.IGNORE
+    }
+}
+
 /** Interaction mode for the QuickTalk intercom press-to-talk / tap-to-talk control. */
 enum class QuickTalkPttState {
     IDLE,
@@ -171,7 +226,7 @@ class QuickTalkPttStateMachine(
         )
     }
 
-    /** Tracks cumulative vertical drag (`< 0` = upward toward lock). */
+    /** Tracks cumulative window-space vertical drag (`< 0` = upward toward lock). */
     fun onDragY(totalDeltaYPx: Float): QuickTalkPttTransition {
         if (state != QuickTalkPttState.HOLDING) {
             return QuickTalkPttTransition(state = state)
@@ -208,8 +263,8 @@ class QuickTalkPttStateMachine(
         -> QuickTalkPttTransition(state = state)
     }
 
-    fun onFinishManual(): QuickTalkPttTransition {
-        if (state == QuickTalkPttState.IDLE) {
+    fun onFinishManual(forceWhenRecording: Boolean = false): QuickTalkPttTransition {
+        if (state == QuickTalkPttState.IDLE && !forceWhenRecording) {
             return QuickTalkPttTransition(state = state)
         }
         state = QuickTalkPttState.IDLE
@@ -232,8 +287,8 @@ class QuickTalkPttStateMachine(
         else -> QuickTalkPttTransition(state = state)
     }
 
-    fun onCancel(): QuickTalkPttTransition {
-        if (state == QuickTalkPttState.IDLE) {
+    fun onCancel(forceWhenRecording: Boolean = false): QuickTalkPttTransition {
+        if (state == QuickTalkPttState.IDLE && !forceWhenRecording) {
             return QuickTalkPttTransition(state = state)
         }
         state = QuickTalkPttState.IDLE

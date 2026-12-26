@@ -22,15 +22,32 @@ class AttachmentImageTrimTest {
     }
 
     @Test
-    fun `trim policy ignores running levels, trims to 25 percent on UI hidden, and evicts all at background or higher`() {
-        for (runningLevel in listOf(
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE,
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
-        )) {
-            assertEquals(MemoryTrimAction.NONE, AttachmentImageTrimPolicy.resolveAction(runningLevel))
-            assertNull(AttachmentImageTrimPolicy.targetMaxBytes(16 * 1024 * 1024, runningLevel))
-        }
+    fun `trim policy handles foreground running pressure, UI hidden quarter trim, and background eviction`() {
+        assertEquals(
+            MemoryTrimAction.NONE,
+            AttachmentImageTrimPolicy.resolveAction(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE),
+        )
+        assertNull(
+            AttachmentImageTrimPolicy.targetMaxBytes(16 * 1024 * 1024, ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE),
+        )
+
+        assertEquals(
+            MemoryTrimAction.TRIM_HALF,
+            AttachmentImageTrimPolicy.resolveAction(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW),
+        )
+        assertEquals(
+            8 * 1024 * 1024,
+            AttachmentImageTrimPolicy.targetMaxBytes(16 * 1024 * 1024, ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW),
+        )
+
+        assertEquals(
+            MemoryTrimAction.EVICT_ALL,
+            AttachmentImageTrimPolicy.resolveAction(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL),
+        )
+        assertEquals(
+            0,
+            AttachmentImageTrimPolicy.targetMaxBytes(16 * 1024 * 1024, ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL),
+        )
 
         assertEquals(
             MemoryTrimAction.TRIM_QUARTER,
@@ -55,19 +72,26 @@ class AttachmentImageTrimTest {
     fun `applyTrim dispatches exact trimToBytes and evictAll operations on cache`() {
         val cache = FakeTrimCache(maxBytes = 20 * 1024 * 1024)
 
-        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
         assertEquals(emptyList<Int>(), cache.trimCalls)
         assertEquals(0, cache.evictAllCount)
 
-        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
-        assertEquals(listOf(5 * 1024 * 1024), cache.trimCalls)
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        assertEquals(listOf(10 * 1024 * 1024), cache.trimCalls)
         assertEquals(0, cache.evictAllCount)
 
-        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
-        assertEquals(listOf(5 * 1024 * 1024), cache.trimCalls)
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertEquals(listOf(10 * 1024 * 1024), cache.trimCalls)
         assertEquals(1, cache.evictAllCount)
 
-        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        assertEquals(listOf(10 * 1024 * 1024, 5 * 1024 * 1024), cache.trimCalls)
+        assertEquals(1, cache.evictAllCount)
+
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         assertEquals(2, cache.evictAllCount)
+
+        AttachmentImageTrimPolicy.applyTrim(cache, ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        assertEquals(3, cache.evictAllCount)
     }
 }

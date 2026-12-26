@@ -38,6 +38,7 @@ internal data class BitmapKey(val visit: WorkspaceVisit, val source: String, val
 
 internal enum class MemoryTrimAction {
     NONE,
+    TRIM_HALF,
     TRIM_QUARTER,
     EVICT_ALL,
 }
@@ -48,15 +49,19 @@ internal interface TrimCapableCache {
     fun evictAll()
 }
 
+@Suppress("DEPRECATION")
 internal object AttachmentImageTrimPolicy {
     fun resolveAction(level: Int): MemoryTrimAction = when {
         level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> MemoryTrimAction.EVICT_ALL
         level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> MemoryTrimAction.TRIM_QUARTER
+        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> MemoryTrimAction.EVICT_ALL
+        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> MemoryTrimAction.TRIM_HALF
         else -> MemoryTrimAction.NONE
     }
 
     fun targetMaxBytes(maxSize: Int, level: Int): Int? = when (resolveAction(level)) {
         MemoryTrimAction.NONE -> null
+        MemoryTrimAction.TRIM_HALF -> (maxSize / 2).coerceAtLeast(0)
         MemoryTrimAction.TRIM_QUARTER -> (maxSize / 4).coerceAtLeast(0)
         MemoryTrimAction.EVICT_ALL -> 0
     }
@@ -64,7 +69,9 @@ internal object AttachmentImageTrimPolicy {
     fun applyTrim(cache: TrimCapableCache, level: Int) {
         when (resolveAction(level)) {
             MemoryTrimAction.NONE -> Unit
-            MemoryTrimAction.TRIM_QUARTER -> {
+            MemoryTrimAction.TRIM_HALF,
+            MemoryTrimAction.TRIM_QUARTER,
+            -> {
                 val target = targetMaxBytes(cache.maxBytes, level) ?: return
                 cache.trimToBytes(target)
             }

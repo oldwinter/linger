@@ -87,6 +87,59 @@ class QuickTalkPttAndSwipeReplyTest {
     }
 
     @Test
+    fun `quick talk ptt evaluates downward scroll and consumed touch as cancel, upward drag as lock tracking`() {
+        assertEquals(PttDragDisposition.CANCEL, evaluatePttDragDelta(deltaYWindowPx = 30f, touchSlopPx = 24f, isConsumed = false))
+        assertEquals(PttDragDisposition.CANCEL, evaluatePttDragDelta(deltaYWindowPx = -40f, touchSlopPx = 24f, isConsumed = true))
+        assertEquals(PttDragDisposition.IGNORE, evaluatePttDragDelta(deltaYWindowPx = 10f, touchSlopPx = 24f, isConsumed = false))
+        assertEquals(PttDragDisposition.IGNORE, evaluatePttDragDelta(deltaYWindowPx = -10f, touchSlopPx = 24f, isConsumed = false))
+        assertEquals(PttDragDisposition.TRACK_UPWARD, evaluatePttDragDelta(deltaYWindowPx = -30f, touchSlopPx = 24f, isConsumed = false))
+        assertEquals(PttDragDisposition.IGNORE, evaluatePttDragDelta(deltaYWindowPx = Float.NaN, touchSlopPx = 24f, isConsumed = false))
+    }
+
+    @Test
+    fun `quick talk ptt force recovery clears stale external recording when machine reset to idle`() {
+        val sm = QuickTalkPttStateMachine()
+        assertEquals(QuickTalkPttState.IDLE, sm.state)
+
+        // Default no-op when not recording
+        val noopCancel = sm.onCancel()
+        assertFalse(noopCancel.cancelCapture)
+        val noopFinish = sm.onFinishManual()
+        assertFalse(noopFinish.stopAndSubmit)
+
+        // Recreation recovery when controller.recording survived while machine reset to IDLE
+        val recoveredCancel = sm.onCancel(forceWhenRecording = true)
+        assertEquals(QuickTalkPttState.IDLE, recoveredCancel.state)
+        assertTrue(recoveredCancel.cancelCapture)
+
+        val recoveredFinish = sm.onFinishManual(forceWhenRecording = true)
+        assertEquals(QuickTalkPttState.IDLE, recoveredFinish.state)
+        assertTrue(recoveredFinish.stopAndSubmit)
+        assertEquals(TownHapticEvent.PTT_RELEASE, recoveredFinish.haptic)
+    }
+
+    @Test
+    fun `swipe to reply mirrors drag direction and translation cleanly in RTL layouts`() {
+        // LTR: right swipe (+dx) advances logical swipe and translates right (+)
+        assertEquals(42f, directionalSwipeDelta(42f, isRtl = false), 0.01f)
+        assertEquals(42f, directionalTranslationX(42f, isRtl = false), 0.01f)
+
+        // RTL: left swipe (-dx) advances logical swipe and translates left (-)
+        assertEquals(42f, directionalSwipeDelta(-42f, isRtl = true), 0.01f)
+        assertEquals(-42f, directionalTranslationX(42f, isRtl = true), 0.01f)
+
+        val rtlTracker = SwipeToReplyGestureTracker(latchThresholdPx = 80f)
+        val wrongDir = rtlTracker.onDrag(directionalSwipeDelta(50f, isRtl = true))
+        assertEquals(0f, wrongDir.visualOffsetPx, 0.01f)
+        assertFalse(wrongDir.latched)
+
+        val leftSwipe = rtlTracker.onDrag(directionalSwipeDelta(-85f, isRtl = true))
+        assertTrue(leftSwipe.latched)
+        assertTrue(leftSwipe.shouldFireLatchHaptic)
+        assertTrue(directionalTranslationX(leftSwipe.visualOffsetPx, isRtl = true) < -80f)
+    }
+
+    @Test
     fun `swipe to reply fires latch haptic once per drag with hysteresis and damping`() {
         val tracker = SwipeToReplyGestureTracker(
             latchThresholdPx = 100f,
@@ -169,5 +222,75 @@ class QuickTalkPttAndSwipeReplyTest {
         val alreadyRunning = StreamTransitionTracker()
         assertEquals(StreamHapticSignal.NONE, alreadyRunning.update(true))
         assertEquals(StreamHapticSignal.COMPLETE, alreadyRunning.update(false))
+
+        // Uncached room placeholder (ready=false) followed by initial payload carrying an active run
+        // must seed cleanly without emitting a spurious START, then fire COMPLETE and real START.
+        val uncached = StreamTransitionTracker()
+        assertEquals(StreamHapticSignal.NONE, uncached.update(isActive = false, ready = false))
+        assertEquals(StreamHapticSignal.NONE, uncached.update(isActive = true, ready = true))
+        assertEquals(StreamHapticSignal.COMPLETE, uncached.update(isActive = false, ready = true))
+        assertEquals(StreamHapticSignal.START, uncached.update(isActive = true, ready = true))
+    }
+
+    @Test
+    fun `room detail settlement waits for unlisted placeholders and uncached rooms with history`() {
+        // Unlisted placeholder (no room metadata, no messages, no runStatuses) must NOT settle early
+        assertFalse(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = true,
+                hasRoomMetadata = false,
+                latestRoomSeq = 0L,
+                messageCount = 0,
+                runStatusCount = 0,
+            ),
+        )
+        // Listed uncached room with known message history waits until messages or runs hydrate
+        assertFalse(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = true,
+                hasRoomMetadata = true,
+                latestRoomSeq = 12L,
+                messageCount = 0,
+                runStatusCount = 0,
+            ),
+        )
+        // Hydrated messages or runStatuses settle immediately
+        assertTrue(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = true,
+                hasRoomMetadata = false,
+                latestRoomSeq = 0L,
+                messageCount = 0,
+                runStatusCount = 1,
+            ),
+        )
+        assertTrue(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = true,
+                hasRoomMetadata = true,
+                latestRoomSeq = 12L,
+                messageCount = 3,
+                runStatusCount = 0,
+            ),
+        )
+        // Brand-new listed empty room and demo/offline preview settle immediately
+        assertTrue(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = true,
+                hasRoomMetadata = true,
+                latestRoomSeq = 0L,
+                messageCount = 0,
+                runStatusCount = 0,
+            ),
+        )
+        assertTrue(
+            isRoomDetailSettledForStreamHaptics(
+                nativeCoreActive = false,
+                hasRoomMetadata = false,
+                latestRoomSeq = 0L,
+                messageCount = 0,
+                runStatusCount = 0,
+            ),
+        )
     }
 }

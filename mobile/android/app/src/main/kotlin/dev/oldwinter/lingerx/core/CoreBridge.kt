@@ -192,7 +192,8 @@ internal fun LingerUiState.allowsNativeAction(type: String): Boolean = when (typ
     "host.disconnect", "voice.endSession", "lifecycle.setSuspended", "lifecycle.setBiometricLocked",
     "lifecycle.setOnline", "discovery.stop" -> true
     "prefs.setBiometric" -> !restricted
-    "pair.withPin", "pair.withUri", "pair.withRelayUri", "auth.loginDirect", "host.connect", "demo.enable" ->
+    "pair.withPin", "pair.withUri", "pair.withRelayUri", "auth.loginDirect", "host.connect", "demo.enable",
+    "discovery.start" ->
         !restricted && !core.biometricLocked && !core.suspended
     else -> !restricted && !busy && !core.biometricLocked
 }

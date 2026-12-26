@@ -490,14 +490,20 @@ class TownHaptics(
     private val driver: AndroidHapticDriver? = null,
     private val view: View? = null,
 ) {
-    fun perform(event: TownHapticEvent) {
-        if (!enabled) return
+    fun perform(
+        event: TownHapticEvent,
+        richEnabledOverride: Boolean? = null,
+        appEnabledOverride: Boolean? = null,
+    ) {
+        val effectiveEnabled = appEnabledOverride ?: enabled
+        if (!effectiveEnabled) return
+        val effectiveRich = richEnabledOverride ?: richEnabled
         val hw = driver
         if (hw != null) {
             hw.perform(
                 event = event,
-                appEnabled = enabled,
-                richEnabled = richEnabled,
+                appEnabled = effectiveEnabled,
+                richEnabled = effectiveRich,
                 isPowerSaveMode = isPowerSaveMode,
                 view = view,
                 composeHaptics = platform,
@@ -612,10 +618,11 @@ fun TownTheme(
     val effectivePowerState = remember(powerState, uxPrefs.powerSaveMotionGuard) {
         powerState.copy(motionGuardEnabled = uxPrefs.powerSaveMotionGuard)
     }
+    val suppressNonCriticalHaptics = !effectivePowerState.allowRichHaptics
     val haptics = remember(
         hapticsEnabled,
         uxPrefs.richHapticsEnabled,
-        effectivePowerState.isPowerSaveMode,
+        suppressNonCriticalHaptics,
         platformHaptics,
         hapticDriver,
         view,
@@ -624,7 +631,7 @@ fun TownTheme(
             enabled = hapticsEnabled,
             platform = platformHaptics,
             richEnabled = uxPrefs.richHapticsEnabled,
-            isPowerSaveMode = effectivePowerState.isPowerSaveMode,
+            isPowerSaveMode = suppressNonCriticalHaptics,
             driver = hapticDriver,
             view = view,
         )

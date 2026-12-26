@@ -51,17 +51,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.BriefingPlaybackHelpers
 import dev.oldwinter.lingerx.core.CompanionSurfacesController
@@ -70,9 +79,11 @@ import dev.oldwinter.lingerx.core.QuickTalkBeat
 import dev.oldwinter.lingerx.core.QuickTalkPendingItemDto
 import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
 import dev.oldwinter.lingerx.core.TownHapticEvent
+import dev.oldwinter.lingerx.ui.components.PttDragDisposition
 import dev.oldwinter.lingerx.ui.components.QuickTalkPttState
 import dev.oldwinter.lingerx.ui.components.QuickTalkPttStateMachine
 import dev.oldwinter.lingerx.ui.components.QuickTalkPttTransition
+import dev.oldwinter.lingerx.ui.components.evaluatePttDragDelta
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
@@ -112,8 +123,11 @@ fun QuickTalkSheet(
 
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val latestHaptics by rememberUpdatedState(haptics)
     val context = LocalContext.current
     val density = LocalDensity.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val emptyAudioErr = stringResource(R.string.companion_quicktalk_err_empty_audio)
 
@@ -127,6 +141,9 @@ fun QuickTalkSheet(
     }
     var pttState by remember { mutableStateOf(QuickTalkPttState.IDLE) }
     var pttLockProgress by remember { mutableFloatStateOf(0f) }
+    var pttButtonCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val latestStateRecording by rememberUpdatedState(state.recording)
 
     var replyPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var replyPlaying by remember(state.result?.audioPath) { mutableStateOf(false) }
@@ -182,9 +199,13 @@ fun QuickTalkSheet(
 
     DisposableEffect(Unit) {
         onDispose {
+            val wasRecording = latestStateRecording || pttMachine.state != QuickTalkPttState.IDLE
             pttMachine.reset()
             recorder.release()
             stopReplyAudio()
+            if (wasRecording) {
+                controller.setQuickTalkRecording(recording = false)
+            }
         }
     }
 
@@ -207,7 +228,7 @@ fun QuickTalkSheet(
                     pttMachine.reset()
                     pttState = QuickTalkPttState.IDLE
                     pttLockProgress = 0f
-                    haptics?.pttRelease()
+                    latestHaptics?.pttRelease()
                     if (clip != null) {
                         controller.transcribeAndSubmitQuickTalk(
                             wavFilePath = clip.file.absolutePath,
@@ -259,10 +280,11 @@ fun QuickTalkSheet(
     }
 
     fun firePttHaptic(event: TownHapticEvent?) {
+        val currentHaptics = latestHaptics
         when (event) {
-            TownHapticEvent.PTT_PRESS -> haptics?.pttPress()
-            TownHapticEvent.PTT_LOCK -> haptics?.pttLock()
-            TownHapticEvent.PTT_RELEASE -> haptics?.pttRelease()
+            TownHapticEvent.PTT_PRESS -> currentHaptics?.pttPress()
+            TownHapticEvent.PTT_LOCK -> currentHaptics?.pttLock()
+            TownHapticEvent.PTT_RELEASE -> currentHaptics?.pttRelease()
             else -> Unit
         }
     }
@@ -284,6 +306,21 @@ fun QuickTalkSheet(
         }
     }
 
+    val latestApplyPttTransition by rememberUpdatedState(::applyPttTransition)
+
+    // Cancel any active PTT hold cleanly if the Activity/sheet stops (e.g., incoming call or background).
+    DisposableEffect(lifecycleOwner, pttMachine) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && pttMachine.state == QuickTalkPttState.HOLDING) {
+                latestApplyPttTransition(pttMachine.onPointerCancel())
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(
             context,
@@ -302,7 +339,7 @@ fun QuickTalkSheet(
 
     fun onMicToggle() {
         if (state.recording) {
-            applyPttTransition(pttMachine.onFinishManual())
+            applyPttTransition(pttMachine.onFinishManual(forceWhenRecording = true))
             return
         }
         if (hasRecordAudioPermission()) {
@@ -312,15 +349,15 @@ fun QuickTalkSheet(
         }
     }
 
-    val latestStateRecording by rememberUpdatedState(state.recording)
+    val latestOnMicToggle by rememberUpdatedState(::onMicToggle)
 
     fun submitDraft() {
         val clean = state.draftText.trim()
         if (clean.isEmpty()) return
-        haptics?.confirm()
+        latestHaptics?.confirm()
         stopReplyAudio()
         if (state.recording) {
-            applyPttTransition(pttMachine.onCancel())
+            applyPttTransition(pttMachine.onCancel(forceWhenRecording = true))
         }
         controller.submitQuickTalkText(clean, source = "mobile")
     }
@@ -561,7 +598,9 @@ fun QuickTalkSheet(
                 }
 
                 else -> {
-                    // Voice capture card (supports both tap-to-talk and press-hold-slide-up-to-lock PTT)
+                    // Voice capture card (supports both tap-to-talk and press-hold-slide-up-to-lock PTT).
+                    // Primary PTT / hands-free action row is anchored at the top of the card so
+                    // starting a recording never shifts the button beneath the user's finger.
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -573,6 +612,150 @@ fun QuickTalkSheet(
                     ) {
                         val isHoldingPtt = pttState == QuickTalkPttState.HOLDING
                         val showHandsFreeControls = state.recording && !isHoldingPtt
+
+                        if (showHandsFreeControls) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                TownSecondaryButton(
+                                    label = stringResource(R.string.common_cancel),
+                                    onClick = {
+                                        applyPttTransition(pttMachine.onCancel(forceWhenRecording = state.recording))
+                                    },
+                                )
+                                TownPrimaryButton(
+                                    label = stringResource(
+                                        if (reviewBeforeSend) {
+                                            R.string.companion_quicktalk_tap_to_transcribe
+                                        } else {
+                                            R.string.companion_quicktalk_tap_to_send
+                                        },
+                                    ),
+                                    leadingIconRes = if (reviewBeforeSend) R.drawable.ic_town_check else R.drawable.ic_town_send_up,
+                                    onClick = { onMicToggle() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            // Kept stably mounted at a fixed vertical position across IDLE -> HOLDING
+                            // so the active pointer gesture is never cancelled or shifted on press.
+                            val pttLabel = stringResource(
+                                if (isHoldingPtt) {
+                                    R.string.companion_quicktalk_slide_up_lock
+                                } else {
+                                    R.string.companion_quicktalk_tap_to_talk
+                                },
+                            )
+                            val pttButtonShape = TownTheme.shapes.control
+                            val pttContainer = if (isHoldingPtt) colors.dangerDot else colors.ink
+                            val pttContent = if (isHoldingPtt) colors.onFill else colors.onPrimary
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = TownTheme.spacing.touchTarget)
+                                    .clip(pttButtonShape)
+                                    .background(pttContainer)
+                                    .onGloballyPositioned { coords -> pttButtonCoords = coords }
+                                    .clearAndSetSemantics {
+                                        role = Role.Button
+                                        contentDescription = pttLabel
+                                        onClick(label = pttLabel) {
+                                            latestOnMicToggle()
+                                            true
+                                        }
+                                    }
+                                    .pointerInput(pttMachine, lockDragThresholdPx, touchSlop) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            if (down.isConsumed || latestStateRecording) return@awaitEachGesture
+                                            if (!hasRecordAudioPermission()) {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                return@awaitEachGesture
+                                            }
+                                            fun toWindowY(localPos: Offset): Float {
+                                                val coords = pttButtonCoords
+                                                return if (coords != null && coords.isAttached) {
+                                                    coords.localToWindow(localPos).y
+                                                } else {
+                                                    localPos.y
+                                                }
+                                            }
+                                            val startWindowY = toWindowY(down.position)
+                                            latestApplyPttTransition(pttMachine.onPressDown(SystemClock.uptimeMillis()))
+                                            try {
+                                                var pointerEnded = false
+                                                while (!pointerEnded) {
+                                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                                    if (change == null) {
+                                                        latestApplyPttTransition(pttMachine.onPointerCancel())
+                                                        pointerEnded = true
+                                                    } else if (!change.pressed) {
+                                                        val finalChange = awaitPointerEvent(PointerEventPass.Final)
+                                                            .changes.firstOrNull { it.id == down.id }
+                                                        if (change.isConsumed || finalChange?.isConsumed == true) {
+                                                            latestApplyPttTransition(pttMachine.onPointerCancel())
+                                                        } else {
+                                                            latestApplyPttTransition(pttMachine.onRelease(SystemClock.uptimeMillis()))
+                                                        }
+                                                        pointerEnded = true
+                                                    } else if (pttMachine.state == QuickTalkPttState.HOLDING) {
+                                                        val deltaYWindow = toWindowY(change.position) - startWindowY
+                                                        var consumedBySelf = false
+                                                        when (evaluatePttDragDelta(deltaYWindow, touchSlop, change.isConsumed)) {
+                                                            PttDragDisposition.CANCEL -> {
+                                                                latestApplyPttTransition(pttMachine.onPointerCancel())
+                                                                pointerEnded = true
+                                                            }
+                                                            PttDragDisposition.TRACK_UPWARD -> {
+                                                                pttLockProgress = ((-deltaYWindow) / lockDragThresholdPx).coerceIn(0f, 1f)
+                                                                change.consume()
+                                                                consumedBySelf = true
+                                                                latestApplyPttTransition(pttMachine.onDragY(deltaYWindow))
+                                                            }
+                                                            PttDragDisposition.IGNORE -> Unit
+                                                        }
+                                                        if (!pointerEnded && !consumedBySelf) {
+                                                            val finalChange = awaitPointerEvent(PointerEventPass.Final)
+                                                                .changes.firstOrNull { it.id == down.id }
+                                                            if (finalChange == null || finalChange.isConsumed) {
+                                                                latestApplyPttTransition(pttMachine.onPointerCancel())
+                                                                pointerEnded = true
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } finally {
+                                                if (pttMachine.state == QuickTalkPttState.HOLDING) {
+                                                    latestApplyPttTransition(pttMachine.onPointerCancel())
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TownIcon(
+                                        resId = if (isHoldingPtt) R.drawable.ic_town_lock else R.drawable.ic_town_mic,
+                                        contentDescription = null,
+                                        size = 16.dp,
+                                        tint = pttContent,
+                                    )
+                                    Text(
+                                        text = pttLabel,
+                                        style = TownTheme.typography.button,
+                                        color = pttContent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
 
                         if (state.recording) {
                             Row(
@@ -620,123 +803,23 @@ fun QuickTalkSheet(
                                     color = colors.ink,
                                 )
                             }
-                        }
-
-                        if (showHandsFreeControls) {
+                        } else if (!isHoldingPtt) {
+                            Text(
+                                text = stringResource(R.string.companion_quicktalk_hold_to_talk_hint),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Start,
                             ) {
-                                TownSecondaryButton(
-                                    label = stringResource(R.string.common_cancel),
-                                    onClick = {
-                                        applyPttTransition(pttMachine.onCancel())
-                                    },
+                                TownFilterChip(
+                                    label = stringResource(R.string.companion_quicktalk_review_before_send),
+                                    selected = reviewBeforeSend,
+                                    dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
+                                    onClick = { reviewBeforeSend = !reviewBeforeSend },
                                 )
-                                TownPrimaryButton(
-                                    label = stringResource(
-                                        if (reviewBeforeSend) {
-                                            R.string.companion_quicktalk_tap_to_transcribe
-                                        } else {
-                                            R.string.companion_quicktalk_tap_to_send
-                                        },
-                                    ),
-                                    leadingIconRes = if (reviewBeforeSend) R.drawable.ic_town_check else R.drawable.ic_town_send_up,
-                                    onClick = { onMicToggle() },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        } else {
-                            // Kept stably mounted across IDLE -> HOLDING so the active pointer gesture
-                            // is never torn down when state.recording flips true.
-                            val pttLabel = stringResource(
-                                if (isHoldingPtt) {
-                                    R.string.companion_quicktalk_slide_up_lock
-                                } else {
-                                    R.string.companion_quicktalk_tap_to_talk
-                                },
-                            )
-                            val pttButtonShape = TownTheme.shapes.control
-                            val pttContainer = if (isHoldingPtt) colors.dangerDot else colors.ink
-                            val pttContent = if (isHoldingPtt) colors.onFill else colors.onPrimary
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = TownTheme.spacing.touchTarget)
-                                    .clip(pttButtonShape)
-                                    .background(pttContainer)
-                                    .semantics { contentDescription = pttLabel }
-                                    .pointerInput(pttMachine, lockDragThresholdPx) {
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            if (latestStateRecording) return@awaitEachGesture
-                                            if (!hasRecordAudioPermission()) {
-                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                return@awaitEachGesture
-                                            }
-                                            val startY = down.position.y
-                                            applyPttTransition(pttMachine.onPressDown(SystemClock.uptimeMillis()))
-                                            var pointerEnded = false
-                                            while (!pointerEnded) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                if (change == null) {
-                                                    applyPttTransition(pttMachine.onPointerCancel())
-                                                    pointerEnded = true
-                                                } else if (!change.pressed) {
-                                                    applyPttTransition(pttMachine.onRelease(SystemClock.uptimeMillis()))
-                                                    pointerEnded = true
-                                                } else {
-                                                    val deltaY = change.position.y - startY
-                                                    if (deltaY < 0f && pttMachine.state == QuickTalkPttState.HOLDING) {
-                                                        pttLockProgress = ((-deltaY) / lockDragThresholdPx).coerceIn(0f, 1f)
-                                                        change.consume()
-                                                        applyPttTransition(pttMachine.onDragY(deltaY))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    TownIcon(
-                                        resId = if (isHoldingPtt) R.drawable.ic_town_lock else R.drawable.ic_town_mic,
-                                        contentDescription = null,
-                                        size = 16.dp,
-                                        tint = pttContent,
-                                    )
-                                    Text(
-                                        text = pttLabel,
-                                        style = TownTheme.typography.button,
-                                        color = pttContent,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            if (!isHoldingPtt) {
-                                Text(
-                                    text = stringResource(R.string.companion_quicktalk_hold_to_talk_hint),
-                                    style = TownTheme.typography.badge,
-                                    color = colors.inkMuted,
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Start,
-                                ) {
-                                    TownFilterChip(
-                                        label = stringResource(R.string.companion_quicktalk_review_before_send),
-                                        selected = reviewBeforeSend,
-                                        dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
-                                        onClick = { reviewBeforeSend = !reviewBeforeSend },
-                                    )
-                                }
                             }
                         }
                     }

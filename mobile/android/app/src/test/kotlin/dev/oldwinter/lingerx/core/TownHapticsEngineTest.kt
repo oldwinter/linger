@@ -3,6 +3,9 @@ package dev.oldwinter.lingerx.core
 import android.os.Build
 import android.os.VibrationEffect
 import android.view.HapticFeedbackConstants
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import dev.oldwinter.lingerx.ui.theme.TownHaptics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -243,5 +246,100 @@ class TownHapticsEngineTest {
             writeBool = { key, value -> backing[key] = value },
         )
         assertEquals(store.state.value, reloaded.state.value)
+    }
+
+    @Test
+    fun `power state allowRichHaptics drives thermal and power-save suppression consistently`() {
+        val severeThermal = DevicePowerState(
+            isPowerSaveMode = false,
+            thermalTier = ThermalTier.SEVERE,
+            motionGuardEnabled = true,
+        )
+        assertFalse(severeThermal.allowRichHaptics)
+        assertEquals(
+            HapticPlaybackMode.SUPPRESSED,
+            TownHapticSpecs.resolvePlaybackMode(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                appEnabled = true,
+                richEnabled = true,
+                systemEnabled = true,
+                isPowerSaveMode = !severeThermal.allowRichHaptics,
+                supportedPrimitives = allPrimitives,
+                hasAmplitudeControl = true,
+                event = TownHapticEvent.APPROVE,
+            ),
+        )
+        assertEquals(
+            HapticPlaybackMode.COMPOSITION,
+            TownHapticSpecs.resolvePlaybackMode(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                appEnabled = true,
+                richEnabled = true,
+                systemEnabled = true,
+                isPowerSaveMode = !severeThermal.allowRichHaptics,
+                supportedPrimitives = allPrimitives,
+                hasAmplitudeControl = true,
+                event = TownHapticEvent.DESTRUCTIVE_WARNING,
+            ),
+        )
+
+        val guardDisabled = DevicePowerState(
+            isPowerSaveMode = true,
+            thermalTier = ThermalTier.CRITICAL,
+            motionGuardEnabled = false,
+        )
+        assertTrue(guardDisabled.allowRichHaptics)
+        assertEquals(
+            HapticPlaybackMode.COMPOSITION,
+            TownHapticSpecs.resolvePlaybackMode(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                appEnabled = true,
+                richEnabled = true,
+                systemEnabled = true,
+                isPowerSaveMode = !guardDisabled.allowRichHaptics,
+                supportedPrimitives = allPrimitives,
+                hasAmplitudeControl = true,
+                event = TownHapticEvent.APPROVE,
+            ),
+        )
+    }
+
+    @Test
+    fun `town haptics perform honors appEnabledOverride when toggling haptics back on`() {
+        val recorded = mutableListOf<HapticFeedbackType>()
+        val fakePlatform = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                recorded += hapticFeedbackType
+            }
+        }
+        val disabledHaptics = TownHaptics(
+            enabled = false,
+            platform = fakePlatform,
+            richEnabled = false,
+            isPowerSaveMode = false,
+            driver = null,
+        )
+
+        // Default call stays suppressed while disabled
+        disabledHaptics.tick()
+        assertTrue(recorded.isEmpty())
+
+        // Explicit appEnabledOverride fires immediately before recomposition
+        disabledHaptics.perform(TownHapticEvent.TICK, appEnabledOverride = true)
+        assertEquals(listOf(HapticFeedbackType.TextHandleMove), recorded)
+
+        // Power save suppresses non-critical events on fallback path too, while preserving destructive warning
+        val powerSaveHaptics = TownHaptics(
+            enabled = true,
+            platform = fakePlatform,
+            richEnabled = true,
+            isPowerSaveMode = true,
+            driver = null,
+        )
+        recorded.clear()
+        powerSaveHaptics.approve()
+        assertTrue(recorded.isEmpty())
+        powerSaveHaptics.destructiveWarning()
+        assertEquals(listOf(HapticFeedbackType.LongPress), recorded)
     }
 }

@@ -64,6 +64,7 @@ import dev.oldwinter.lingerx.core.SettingsController
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.SettingsScopeDto
 import dev.oldwinter.lingerx.core.SettingsUiState
+import dev.oldwinter.lingerx.core.TownHapticEvent
 import dev.oldwinter.lingerx.core.UpdatePhase
 import dev.oldwinter.lingerx.core.UpdaterSnapshotDto
 import dev.oldwinter.lingerx.core.VoicePackPhase
@@ -653,7 +654,12 @@ fun MoreScreen(
                                         )
                                         PreferenceItem.HAPTICS -> SettingsToggleRow(
                                             item.icon, label, !core.prefs.hapticsDisabled,
-                                            { enabled -> onToggleHaptics(enabled); if (enabled) haptics?.tick() },
+                                            { enabled ->
+                                                onToggleHaptics(enabled)
+                                                if (enabled) {
+                                                    haptics?.perform(TownHapticEvent.TICK, appEnabledOverride = true)
+                                                }
+                                            },
                                         )
                                         PreferenceItem.RICH_HAPTICS -> {
                                             val uxPrefs = TownTheme.uxPrefs
@@ -664,7 +670,12 @@ fun MoreScreen(
                                                 uxPrefs.richHapticsEnabled,
                                                 { enabled ->
                                                     uxStore?.setRichHapticsEnabled(enabled)
-                                                    if (enabled) haptics?.confirm()
+                                                    if (enabled) {
+                                                        haptics?.perform(
+                                                            TownHapticEvent.CONFIRM,
+                                                            richEnabledOverride = true,
+                                                        )
+                                                    }
                                                 },
                                                 stringResource(R.string.ux_pref_rich_haptics_subtitle),
                                                 enabled = !core.prefs.hapticsDisabled,

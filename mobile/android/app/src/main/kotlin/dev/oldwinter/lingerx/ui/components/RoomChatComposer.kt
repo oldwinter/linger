@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -57,6 +58,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import dev.oldwinter.lingerx.R
@@ -417,17 +419,18 @@ private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
 
 /**
  * Observes a boolean streaming/generation signal and fires [TownHaptics.streamStart]
- * and [TownHaptics.streamComplete] strictly on state transitions.
+ * and [TownHaptics.streamComplete] strictly on state transitions after [ready] settles.
  */
 @Composable
 fun StreamTransitionHapticEffect(
     scopeKey: Any?,
     isStreaming: Boolean,
+    ready: Boolean = true,
 ) {
     val haptics = TownTheme.haptics
     val tracker = remember(scopeKey) { StreamTransitionTracker() }
-    LaunchedEffect(scopeKey, isStreaming) {
-        when (tracker.update(isStreaming)) {
+    LaunchedEffect(scopeKey, isStreaming, ready) {
+        when (tracker.update(isStreaming, ready = ready)) {
             StreamHapticSignal.START -> haptics?.streamStart()
             StreamHapticSignal.COMPLETE -> haptics?.streamComplete()
             StreamHapticSignal.NONE -> Unit
@@ -436,9 +439,9 @@ fun StreamTransitionHapticEffect(
 }
 
 /**
- * Wraps a chat message bubble with a right-swipe gesture to reply.
- * Only engages on positive horizontal-dominant drags so vertical LazyColumn
- * scrolling and horizontal code-block scrolling remain unobstructed.
+ * Wraps a chat message bubble with a direction-aware swipe gesture to reply (right in LTR,
+ * left in RTL). Respects child consumption so horizontal code blocks and Markdown tables
+ * keep priority, and resets visual offset cleanly on any gesture cancellation.
  */
 @Composable
 fun SwipeToReplyMessageContainer(
@@ -456,6 +459,7 @@ fun SwipeToReplyMessageContainer(
     val haptics = TownTheme.haptics
     val reduceMotion = TownTheme.powerState.reduceMotion
     val density = LocalDensity.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val latchThresholdPx = with(density) { 60.dp.toPx() }
     val tracker = remember(latchThresholdPx) { SwipeToReplyGestureTracker(latchThresholdPx = latchThresholdPx) }
@@ -477,40 +481,54 @@ fun SwipeToReplyMessageContainer(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(tracker, touchSlop) {
+            .pointerInput(tracker, touchSlop, isRtl) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.isConsumed) return@awaitEachGesture
                     var horizontalLocked = false
                     var cancelled = false
+                    var completedNormally = false
                     var lastPos = down.position
                     val startPos = down.position
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id }
-                        if (change == null) {
-                            cancelled = true
-                            break
-                        }
-                        if (!change.pressed) {
-                            break
-                        }
-                        val totalDx = change.position.x - startPos.x
-                        val totalDy = change.position.y - startPos.y
-                        if (!horizontalLocked) {
-                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null || change.isConsumed || event.changes.any { it.isConsumed }) {
                                 cancelled = true
                                 break
                             }
-                            if (totalDx < -touchSlop) {
-                                cancelled = true
+                            if (!change.pressed) {
+                                completedNormally = true
                                 break
                             }
-                            if (totalDx > touchSlop && abs(totalDx) > abs(totalDy) * 1.2f) {
-                                horizontalLocked = true
-                                dragging = true
-                                tracker.reset()
-                                val step = tracker.onDrag(totalDx)
+                            val totalDx = directionalSwipeDelta(change.position.x - startPos.x, isRtl)
+                            val totalDy = change.position.y - startPos.y
+                            if (!horizontalLocked) {
+                                if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (totalDx < -touchSlop) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (totalDx > touchSlop && abs(totalDx) > abs(totalDy) * 1.2f) {
+                                    horizontalLocked = true
+                                    dragging = true
+                                    tracker.reset()
+                                    val step = tracker.onDrag(totalDx)
+                                    targetOffsetPx = step.visualOffsetPx
+                                    latched = step.latched
+                                    if (step.shouldFireLatchHaptic) {
+                                        latestHaptics?.swipeLatch()
+                                    }
+                                    change.consume()
+                                }
+                            } else {
+                                val deltaX = directionalSwipeDelta(change.position.x - lastPos.x, isRtl)
+                                val step = tracker.onDrag(deltaX)
                                 targetOffsetPx = step.visualOffsetPx
                                 latched = step.latched
                                 if (step.shouldFireLatchHaptic) {
@@ -518,28 +536,19 @@ fun SwipeToReplyMessageContainer(
                                 }
                                 change.consume()
                             }
-                        } else {
-                            val deltaX = change.position.x - lastPos.x
-                            val step = tracker.onDrag(deltaX)
-                            targetOffsetPx = step.visualOffsetPx
-                            latched = step.latched
-                            if (step.shouldFireLatchHaptic) {
-                                latestHaptics?.swipeLatch()
+                            lastPos = change.position
+                        }
+                    } finally {
+                        dragging = false
+                        targetOffsetPx = 0f
+                        latched = false
+                        if (completedNormally && horizontalLocked && !cancelled) {
+                            if (tracker.onDragEnd()) {
+                                latestOnReply()
                             }
-                            change.consume()
+                        } else {
+                            tracker.onDragCancel()
                         }
-                        lastPos = change.position
-                    }
-
-                    dragging = false
-                    targetOffsetPx = 0f
-                    latched = false
-                    if (horizontalLocked && !cancelled) {
-                        if (tracker.onDragEnd()) {
-                            latestOnReply()
-                        }
-                    } else {
-                        tracker.onDragCancel()
                     }
                 }
             },
@@ -571,7 +580,7 @@ fun SwipeToReplyMessageContainer(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationX = animatedOffsetPx },
+                .graphicsLayer { translationX = directionalTranslationX(animatedOffsetPx, isRtl) },
         ) {
             content()
         }
