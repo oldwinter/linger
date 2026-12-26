@@ -41,8 +41,9 @@ type FileCheckpoint struct {
 
 	// In-memory last access timestamp and cached parsed items for fast
 	// incremental steady-state reads.
-	lastAccess time.Time
-	items      []Item
+	lastAccess   time.Time
+	pendingAskID string
+	items        []Item
 }
 
 // ScanPlan describes the minimal byte range to read for a file after
@@ -132,7 +133,7 @@ func (sk *ScanKeep) Plan(path string, f *os.File, info os.FileInfo) (ScanPlan, e
 		existing.lastAccess = now
 		if existing.Size == size && existing.ModTimeNS == mtimeNS &&
 			(existing.Inode == 0 || inode == 0 || existing.Inode == inode) &&
-			existing.ParsedOffset == size && existing.items != nil {
+			existing.ParsedOffset <= size && existing.items != nil {
 			cloned := cloneCheckpoint(existing)
 			sk.mu.Unlock()
 			return ScanPlan{
@@ -161,7 +162,7 @@ func (sk *ScanKeep) Plan(path string, f *os.File, info os.FileInfo) (ScanPlan, e
 	if priorCopy != nil && priorCopy.items != nil {
 		sameInode := priorCopy.Inode == 0 || inode == 0 || priorCopy.Inode == inode
 		// Exact match even if mtime drifted (e.g. backup/copy touch).
-		if sameInode && priorCopy.Size == size && priorCopy.HeadSHA256 == headHash && priorCopy.TailSHA256 == tailHash && priorCopy.ParsedOffset == size {
+		if sameInode && priorCopy.Size == size && priorCopy.HeadSHA256 == headHash && priorCopy.TailSHA256 == tailHash && priorCopy.ParsedOffset <= size {
 			sk.mu.Lock()
 			if cur := sk.entries[cleanPath]; cur != nil {
 				cur.ModTimeNS = mtimeNS

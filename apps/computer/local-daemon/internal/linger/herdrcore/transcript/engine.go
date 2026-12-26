@@ -1,11 +1,14 @@
 package transcript
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -225,7 +228,7 @@ func (e *Engine) ReadSubagent(ctx context.Context, term TerminalContext, toolID 
 	if err != nil || ref == nil {
 		return ConversationPage{Supported: false, Items: []Item{}}, err
 	}
-	parentState, _, err := e.loadParsedState(ctx, ref, term.Cwd, opts.ImageURLBase)
+	parentState, _, err := e.loadParsedState(ctx, ref, term.Cwd)
 	if err != nil || parentState == nil {
 		return ConversationPage{Supported: false, Items: []Item{}}, err
 	}
@@ -266,7 +269,7 @@ func (e *Engine) ReadSessionFile(ctx context.Context, ref SessionRef, cwd string
 }
 
 func (e *Engine) readSessionRef(ctx context.Context, ref *SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
-	state, fileEnd, err := e.loadParsedState(ctx, ref, cwd, opts.ImageURLBase)
+	state, fileEnd, err := e.loadParsedState(ctx, ref, cwd)
 	if err != nil {
 		return ConversationPage{Supported: false, Items: []Item{}}, err
 	}
@@ -276,18 +279,18 @@ func (e *Engine) readSessionRef(ctx context.Context, ref *SessionRef, cwd string
 	return buildConversationPage(state, ref, fileEnd, opts), nil
 }
 
-func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imageURLBase string) (*parserState, int64, error) {
+func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd string) (*parserState, int64, error) {
 	if ref.IsSQLite {
 		switch ref.Agent {
 		case AgentOpenCode:
-			state, end, err := e.readOpenCodeSQLite(ctx, ref, cwd, imageURLBase)
+			state, end, err := e.readOpenCodeSQLite(ctx, ref, cwd)
 			if err != nil {
 				return nil, 0, err
 			}
 			state.resolveSubagentStates()
 			return state, end, nil
 		case AgentGrok:
-			state, end, err := e.readGrokSQLite(ctx, ref, imageURLBase)
+			state, end, err := e.readGrokSQLite(ctx, ref)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -307,11 +310,11 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 		return nil, 0, err
 	}
 
-	state := newParserState(ref.Agent, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images, imageURLBase)
+	state := newParserState(ref.Agent, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images)
 	if plan.Unchanged && plan.PriorState != nil {
 		state.seedFromCheckpoint(plan.PriorState)
 		state.resolveSubagentStates()
-		return state, plan.FileSize, nil
+		return state, plan.PriorState.ParsedOffset, nil
 	}
 
 	if !plan.Reset && plan.PriorState != nil && plan.ReadFrom > 0 {
@@ -320,6 +323,17 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 
 	var scannedBytes int64
 	var scanErr error
+	// A writer may still be appending the last JSON object. Keep the file
+	// fingerprint at physical EOF but resume at the uncommitted record.
+	parsedEnd := plan.FileSize
+	feed := func(offset, nextOffset int64, line []byte) bool {
+		if nextOffset == plan.FileSize && int64(len(line)) == nextOffset-offset && !json.Valid(line) {
+			parsedEnd = offset
+			return false
+		}
+		state.feedLine(offset, nextOffset, line)
+		return true
+	}
 	if ref.Agent == AgentAgy && ref.AuxFullPath != "" {
 		var neededLines map[int]struct{}
 		firstTruncOffset := int64(-1)
@@ -334,9 +348,8 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 					scanLineNum++
 					return true
 				}
-				state.feedLine(offset, nextOffset, line)
 				scanLineNum++
-				return true
+				return feed(offset, nextOffset, line)
 			}
 			if lineNeedsAgyFullBackfill(line) {
 				neededLines[scanLineNum] = struct{}{}
@@ -347,17 +360,11 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 		if scanErr == nil && firstTruncOffset >= 0 {
 			state.auxFullLines = loadAgyFullTranscriptLines(ctx, ref.AuxFullPath, neededLines)
 			state.lineNum = firstTruncLineNum
-			_, scanErr = ScanLinesRange(ctx, f, firstTruncOffset, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
-				state.feedLine(offset, nextOffset, line)
-				return true
-			})
+			_, scanErr = ScanLinesRange(ctx, f, firstTruncOffset, plan.FileSize, feed)
 			state.auxFullLines = nil
 		}
 	} else {
-		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
-			state.feedLine(offset, nextOffset, line)
-			return true
-		})
+		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, feed)
 	}
 	if scannedBytes > 0 {
 		e.totalBytesScanned.Add(scannedBytes)
@@ -385,19 +392,20 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 		ModTimeNS:     plan.ModTimeNS,
 		HeadSHA256:    plan.HeadSHA256,
 		TailSHA256:    plan.TailSHA256,
-		ParsedOffset:  plan.FileSize,
+		ParsedOffset:  parsedEnd,
 		LineNum:       state.lineNum,
 		Todos:         state.todos,
 		Queued:        state.queued,
 		Settings:      settingsPtr,
 		Subagents:     state.pendingSubagentsSlice(),
 		HasAskUser:    state.pendingAskID != "",
+		pendingAskID:  state.pendingAskID,
 		AskUserPrompt: state.pendingAskQ,
 		HasActiveGoal: state.hasActiveGoal,
 		items:         state.items,
 	}, false)
 
-	return state, plan.FileSize, nil
+	return state, parsedEnd, nil
 }
 
 func buildConversationPage(state *parserState, ref *SessionRef, fileEnd int64, opts PageOptions) ConversationPage {
@@ -412,6 +420,7 @@ func buildConversationPage(state *parserState, ref *SessionRef, fileEnd int64, o
 	all := state.items
 	var sliced []Item
 	hasMore := false
+	var startOff, endOff int64
 
 	switch {
 	case opts.Since != nil:
@@ -419,12 +428,24 @@ func buildConversationPage(state *parserState, ref *SessionRef, fileEnd int64, o
 		if since < 0 {
 			since = 0
 		}
+		hasUpdates := false
 		for _, item := range all {
 			if item.ByteOffset >= since {
 				sliced = append(sliced, item)
+			} else if item.Tool != nil && item.Tool.updatedAt >= since {
+				// A result patches the original ID, even when the call is on
+				// an earlier page. Order this delta by its update cursor.
+				item.ByteOffset = item.Tool.updatedAt
+				sliced = append(sliced, item)
+				hasUpdates = true
 			}
 		}
+		if hasUpdates {
+			slices.SortStableFunc(sliced, func(a, b Item) int { return cmp.Compare(a.ByteOffset, b.ByteOffset) })
+		}
+		endOff = fileEnd
 		if len(sliced) > limit {
+			endOff = sliced[limit].ByteOffset
 			sliced = sliced[:limit]
 			hasMore = true
 		}
@@ -462,11 +483,19 @@ func buildConversationPage(state *parserState, ref *SessionRef, fileEnd int64, o
 		sliced = cp
 	}
 
-	var startOff, endOff int64
+	// Checkpoints are shared by status probes, local control and TeamHub.
+	// Only the response knows which transport should serve its images.
+	for i := range sliced {
+		sliced[i].Images = slices.Clone(sliced[i].Images)
+		for j, img := range sliced[i].Images {
+			sliced[i].Images[j] = makeImageRef(img.Name, img.MIME, opts.ImageURLBase)
+		}
+	}
 	if len(sliced) > 0 {
 		startOff = sliced[0].ByteOffset
-		endOff = sliced[len(sliced)-1].ByteEnd
-		if opts.Before == nil && opts.Since == nil && fileEnd > endOff {
+		if opts.Since == nil && opts.Before != nil {
+			endOff = min(*opts.Before, sliced[len(sliced)-1].ByteEnd)
+		} else if opts.Since == nil {
 			endOff = fileEnd
 		}
 	} else {

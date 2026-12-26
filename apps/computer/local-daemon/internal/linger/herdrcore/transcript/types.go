@@ -95,7 +95,8 @@ type Item struct {
 	Images    []ImageRef `json:"images,omitempty"`
 	Tool      *ToolCall  `json:"tool,omitempty"`
 
-	// ByteOffset records the start offset in the source file for paging.
+	// ByteOffset is a paging cursor within the source record. IDs still
+	// refer to the physical record start and the content block number.
 	ByteOffset int64 `json:"-"`
 	ByteEnd    int64 `json:"-"`
 }
@@ -109,6 +110,7 @@ type ImageRef struct {
 
 // ToolCall holds normalized tool invocation and result fields.
 type ToolCall struct {
+	updatedAt  int64
 	ID         string         `json:"id"`
 	Name       string         `json:"name"`
 	Summary    string         `json:"summary,omitempty"`
