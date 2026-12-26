@@ -4,10 +4,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   buildBaseConfig,
   classifyTlcOutcome,
+  compareCoverageActions,
   configGaps,
   findZeroHitActions,
   parseTlcConfig,
@@ -23,14 +25,28 @@ export const CACHE_JAR = path.join(
   "linger-formal-verification",
   `tla2tools-${TLC_VERSION}.jar`,
 );
+const FORMAL_MANIFEST_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "formal-gate.manifest.json",
+);
 const JAVA_FALLBACK_TOOL = "java@temurin-25";
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TLC_TIMEOUT_MS = 300_000;
+const MUTATION_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+const RETRYABLE_CACHE_ERROR_CODES = new Set(["ENOENT", "EPERM"]);
 
 function sha256File(filePath) {
   const hash = createHash("sha256");
   hash.update(fs.readFileSync(filePath));
   return hash.digest("hex");
+}
+
+function isRetryableCacheError(error) {
+  return (
+    Boolean(error) &&
+    typeof error === "object" &&
+    RETRYABLE_CACHE_ERROR_CODES.has(error.code)
+  );
 }
 
 export async function ensureTlcJar() {
@@ -44,31 +60,74 @@ export async function ensureTlcJar() {
     }
     return envJar;
   }
-  if (fs.existsSync(CACHE_JAR)) {
-    const actual = sha256File(CACHE_JAR);
-    if (actual === TLC_SHA256) {
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (fs.existsSync(CACHE_JAR)) {
+        const actual = sha256File(CACHE_JAR);
+        if (actual === TLC_SHA256) {
+          return CACHE_JAR;
+        }
+        fs.rmSync(CACHE_JAR, { force: true });
+      }
+      fs.mkdirSync(path.dirname(CACHE_JAR), { recursive: true });
+      const response = await fetch(TLC_URL);
+      if (!response.ok) {
+        throw new Error(
+          `Failed to download tla2tools.jar (${response.status} ${response.statusText})`,
+        );
+      }
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const actual = createHash("sha256").update(bytes).digest("hex");
+      if (actual !== TLC_SHA256) {
+        throw new Error(
+          `Downloaded tla2tools.jar checksum mismatch: expected ${TLC_SHA256}, got ${actual}`,
+        );
+      }
+      const staged = `${CACHE_JAR}.${process.pid}.${Date.now()}.${attempt}.tmp`;
+      fs.writeFileSync(staged, bytes);
+      try {
+        fs.renameSync(staged, CACHE_JAR);
+      } finally {
+        fs.rmSync(staged, { force: true });
+      }
+      if (sha256File(CACHE_JAR) !== TLC_SHA256) {
+        throw new Error(
+          `Cached tla2tools.jar checksum mismatch after rename: ${CACHE_JAR}`,
+        );
+      }
       return CACHE_JAR;
+    } catch (error) {
+      if (attempt === 0 && isRetryableCacheError(error)) {
+        continue;
+      }
+      throw error;
     }
-    fs.rmSync(CACHE_JAR, { force: true });
   }
-  fs.mkdirSync(path.dirname(CACHE_JAR), { recursive: true });
-  const response = await fetch(TLC_URL);
-  if (!response.ok) {
+
+  throw new Error(`Unable to prepare cached tla2tools.jar at ${CACHE_JAR}`);
+}
+
+export function loadExpectedActionsFromManifest(
+  modelId,
+  manifestPath = FORMAL_MANIFEST_PATH,
+) {
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const entry = manifest.models?.find((model) => model.id === modelId);
+  if (!entry) {
     throw new Error(
-      `Failed to download tla2tools.jar (${response.status} ${response.statusText})`,
+      `Model "${modelId}" not found in formal gate manifest (${manifestPath})`,
     );
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== TLC_SHA256) {
+  if (
+    !Array.isArray(entry.expectedActions) ||
+    entry.expectedActions.length === 0
+  ) {
     throw new Error(
-      `Downloaded tla2tools.jar checksum mismatch: expected ${TLC_SHA256}, got ${actual}`,
+      `Model "${modelId}" is missing a non-empty expectedActions array in ${manifestPath}`,
     );
   }
-  const staged = `${CACHE_JAR}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(staged, bytes);
-  fs.renameSync(staged, CACHE_JAR);
-  return CACHE_JAR;
+  return entry.expectedActions;
 }
 
 // TLC 1.7.4 exits 1 for -h, including on a working JVM. The actual model run verifies the classpath.
@@ -130,7 +189,9 @@ export function extractTrace(tlcOutput) {
   const end = lines.findIndex(
     (line, idx) =>
       idx > start &&
-      (/^\d+ states generated/.test(line) || /^Finished in /.test(line)),
+      (/^\d+ states generated/.test(line) ||
+        /^Finished (?:in |checking temporal properties)/.test(line) ||
+        /^The coverage statistics at\b/.test(line)),
   );
   const slice = lines.slice(start, end === -1 ? lines.length : end);
   const steps = [];
@@ -360,6 +421,10 @@ export function validateMutationsManifest(manifest, parsedConfig) {
     }
     if (typeof mutation.id !== "string" || !mutation.id.trim()) {
       errors.push(`${label} requires a non-empty string id`);
+    } else if (!MUTATION_ID_PATTERN.test(mutation.id)) {
+      errors.push(
+        `${label} id must match /^[A-Za-z0-9_-]+$/ to prevent workdir collisions`,
+      );
     } else if (seenIds.has(mutation.id)) {
       errors.push(`duplicate mutation id "${mutation.id}"`);
     } else {
@@ -459,8 +524,7 @@ async function runSingleMutation({
   parentWorkDir,
   timeoutMs,
 }) {
-  const safeName = mutation.id.replace(/[^A-Za-z0-9_-]/g, "_");
-  const mutDir = path.join(parentWorkDir, `mut-${safeName}`);
+  const mutDir = path.join(parentWorkDir, `mut-${mutation.id}`);
   fs.mkdirSync(mutDir, { recursive: true });
 
   let mutatedSpec;
@@ -490,7 +554,7 @@ async function runSingleMutation({
     workDir: mutDir,
     moduleName,
     cfgContent,
-    runName: safeName,
+    runName: mutation.id,
     coverage: false,
     timeoutMs,
   });
@@ -602,6 +666,8 @@ function loadMutations(mutationsPath, parsedConfig) {
 export async function runTlcSkillCli({
   skillDir,
   moduleName,
+  modelId,
+  expectedActions,
   specFile = `${moduleName}.tla`,
   cfgFile = `${moduleName}.cfg`,
   mutationsFile = "mutations.json",
@@ -614,11 +680,26 @@ export async function runTlcSkillCli({
   const cfgSource = path.join(skillDir, cfgFile);
   const mutationsSource = path.join(skillDir, mutationsFile);
 
-  const jarPath = await ensureTlcJar();
-  const javaBin = resolveJavaBinary();
   const specText = fs.readFileSync(specSource, "utf8");
   const cfgText = fs.readFileSync(cfgSource, "utf8");
-  const parsedConfig = parseTlcConfig(cfgText);
+
+  let parsedConfig;
+  try {
+    parsedConfig = parseTlcConfig(cfgText);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`ERROR ${moduleName}: invalid .cfg (${message})`);
+    console.log("Verdict: ERROR");
+    return 2;
+  }
+
+  let resolvedExpectedActions = expectedActions;
+  if (resolvedExpectedActions === undefined && modelId) {
+    resolvedExpectedActions = loadExpectedActionsFromManifest(modelId);
+  }
+
+  const jarPath = await ensureTlcJar();
+  const javaBin = resolveJavaBinary();
 
   const workDir = fs.mkdtempSync(
     path.join(os.tmpdir(), `linger-${moduleName.toLowerCase()}-`),
@@ -763,6 +844,35 @@ export async function runTlcSkillCli({
         console.log("Verdict: UNCHECKED");
         return 2;
       }
+      if (combinedOutcome.coverage.unparsedHeaders.length > 0) {
+        console.error(
+          `UNCHECKED ${moduleName}: invalid-coverage headers (${combinedOutcome.coverage.unparsedHeaders.join("; ")})`,
+        );
+        console.log("Verdict: UNCHECKED");
+        return 2;
+      }
+      if (resolvedExpectedActions !== undefined) {
+        const inventory = compareCoverageActions(
+          combinedOutcome.coverage,
+          resolvedExpectedActions,
+        );
+        if (!inventory.ok) {
+          const parts = [];
+          if (inventory.missing.length > 0) {
+            parts.push(
+              `missing-expected-actions: ${inventory.missing.join(", ")}`,
+            );
+          }
+          if (inventory.unexpected.length > 0) {
+            parts.push(
+              `unexpected-actions: ${inventory.unexpected.join(", ")}`,
+            );
+          }
+          console.error(`UNCHECKED ${moduleName}: ${parts.join("; ")}`);
+          console.log("Verdict: UNCHECKED");
+          return 2;
+        }
+      }
       const deadActions = findZeroHitActions(
         combinedOutcome.coverage,
         allowedZeroHitActions,
@@ -781,9 +891,13 @@ export async function runTlcSkillCli({
       console.log(
         `Explored ${combinedOutcome.distinctStates} distinct states (${combinedOutcome.generatedStates} generated, ${combinedOutcome.leftOnQueue} left on queue).`,
       );
-      const totalActions = combinedOutcome.coverage.actions.length;
+      const uniqueActions = new Set(
+        combinedOutcome.coverage.actions.map((action) => action.name),
+      );
+      const totalActions = uniqueActions.size;
+      const deadActionCount = new Set(deadActions).size;
       console.log(
-        `Coverage: ${totalActions - deadActions.length}/${totalActions} actions hit (${deadActions.length} dead actions).`,
+        `Coverage: ${totalActions - deadActionCount}/${totalActions} actions hit (${deadActionCount} dead actions).`,
       );
       console.log("Verdict: PASS");
       return 0;

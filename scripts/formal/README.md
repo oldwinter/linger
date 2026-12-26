@@ -20,13 +20,21 @@ The gate runs two layers with bounded parallelism (`Math.min(3, os.availablePara
      isolation runs so every violated check prints its own `FAIL` and compact
      state-diff trace.
    - **Fail-closed 4-way verdicts** (`PASS` | `COUNTEREXAMPLE` | `UNCHECKED` | `ERROR`):
-     `PASS` requires the exact TLC completion line, parsed state counts with
-     `distinct >= 1` and `leftOnQueue === 0`, exit code `0`, zero hard error
-     lines or SANY parse errors, no simulation (`-simulate`) or depth-first
-     (`-dfid`) modes, no symmetry/constraint liveness soundness gaps, and a
-     non-empty config. Any shortfall exits `2` (`UNCHECKED` or `ERROR`).
-   - **Action-reachability gate**: parses TLC `-coverage 0` action hit counts
-     and fails closed if any unlisted top-level action has `0` transition hits.
+     `PASS` (exit `0`) requires a valid `.cfg` (no unclosed comments/strings,
+     no leading garbage, no invalid/duplicate `CHECK_DEADLOCK`), the exact TLC
+     completion line, parsed state counts with `distinct >= 1` and
+     `leftOnQueue === 0`, exit code `0`, zero hard error lines or SANY parse
+     errors, no simulation (`-simulate`) or depth-first (`-dfid`) modes, no
+     symmetry/constraint liveness soundness gaps, and a non-empty config.
+     `COUNTEREXAMPLE` runs per-check isolation and exits `1`; `UNCHECKED` and
+     `ERROR` fail closed with exit `2`.
+   - **Action-reachability & pinned inventory gate**: parses TLC `-coverage 0`
+     top-level action hit counts, rejects count-less or malformed action
+     headers, enforces an exact match against each model's pinned
+     `expectedActions` array in [formal-gate.manifest.json](./formal-gate.manifest.json),
+     and fails closed if any unlisted top-level action has `0` transition hits
+     (top-level action reachability only; sub-expression branch coverage inside
+     actions is audited separately via [ATTACKING_RUBRIC.md](./ATTACKING_RUBRIC.md)).
    - **Declarative non-vacuity mutations** (`mutations.json`): supports
      `--counterexample` (default counterexample check) and `--mutate` (runs all
      mutations in isolated temp copies and requires each to produce

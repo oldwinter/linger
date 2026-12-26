@@ -13,6 +13,7 @@ try {
   process.exitCode = await runTlcSkillCli({
     skillDir,
     moduleName: "DocumentDurability",
+    modelId: "document-durability",
   });
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));

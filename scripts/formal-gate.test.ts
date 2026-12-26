@@ -15,6 +15,7 @@ import {
 import {
   buildBaseConfig,
   classifyTlcOutcome,
+  compareCoverageActions,
   configGaps,
   findZeroHitActions,
   parseTlcConfig,
@@ -23,11 +24,13 @@ import {
 } from "./formal/tlc-rules.mjs";
 import {
   applyMutationReplacements,
+  loadExpectedActionsFromManifest,
   validateMutationsManifest,
 } from "./formal/tlc-runner.mjs";
 
 const model = {
   expectedChecks: ["NoDeadlock", "CommittedEditsPreserved"],
+  expectedActions: ["Init", "StepA", "StepB"],
   expectedToolVersion: "1.7.4",
 };
 
@@ -54,7 +57,6 @@ describe("tlc-rules: parseTlcConfig and stripTlcComments", () => {
       "INVARIANTS",
       "  (* inline comment *) InvOne",
       "  InvTwo \\* another comment",
-      "CHECK_DEADLOCK FALSE",
       "CHECK_DEADLOCK",
       "  true",
     ].join("\n");
@@ -75,23 +77,68 @@ describe("tlc-rules: parseTlcConfig and stripTlcComments", () => {
       "CONSTANT",
       "INVARIANTS",
       "CHECK_DEADLOCK",
-      "CHECK_DEADLOCK",
     ]);
   });
 
-  it("defaults CHECK_DEADLOCK to true when omitted and applies last value when repeated", () => {
+  it("defaults CHECK_DEADLOCK to true when omitted and parses single-value multiline FALSE/TRUE", () => {
     const omitted = parseTlcConfig("INIT Init\nNEXT Next\nINVARIANT Safe\n");
     expect(omitted.checkDeadlock).toBe(true);
 
-    const lastFalse = parseTlcConfig(
-      "SPECIFICATION Spec\nCHECK_DEADLOCK TRUE\nCHECK_DEADLOCK\n  false\n",
+    const multilineFalse = parseTlcConfig(
+      "SPECIFICATION Spec\nCHECK_DEADLOCK\n  false\n",
     );
-    expect(lastFalse.checkDeadlock).toBe(false);
+    expect(multilineFalse.checkDeadlock).toBe(false);
 
-    const lastTrue = parseTlcConfig(
-      "SPECIFICATION Spec\nCHECK_DEADLOCK false\nCHECK_DEADLOCK TRUE\n",
+    const singleTrue = parseTlcConfig(
+      "SPECIFICATION Spec\nCHECK_DEADLOCK TRUE\n",
     );
-    expect(lastTrue.checkDeadlock).toBe(true);
+    expect(singleTrue.checkDeadlock).toBe(true);
+  });
+
+  it("fails closed on malformed .cfg files (unclosed comments/strings, leading garbage, invalid or duplicate CHECK_DEADLOCK)", () => {
+    expect(() =>
+      parseTlcConfig(
+        "SPECIFICATION Spec\n(* unclosed comment\nINVARIANT Safe\n",
+      ),
+    ).toThrow(/Unclosed TLC block comment/);
+
+    expect(() =>
+      parseTlcConfig(
+        "SPECIFICATION Spec\n(* outer (* inner *) still open\nINVARIANT Safe\n",
+      ),
+    ).toThrow(/Unclosed TLC block comment/);
+
+    expect(() =>
+      parseTlcConfig("SPECIFICATION Spec *)\nINVARIANT Safe\n"),
+    ).toThrow(/Unexpected closing TLC block comment/);
+
+    expect(() =>
+      parseTlcConfig('SPECIFICATION Spec\nCONSTANT Name = "unterminated\n'),
+    ).toThrow(/Unclosed string literal/);
+
+    expect(() =>
+      parseTlcConfig("GARBAGE_TOKEN\nSPECIFICATION Spec\nINVARIANT Safe\n"),
+    ).toThrow(
+      /Unexpected token "GARBAGE_TOKEN" before first TLC config directive/,
+    );
+
+    expect(() =>
+      parseTlcConfig("SPECIFICATION Spec\nCHECK_DEADLOCK\nINVARIANT Safe\n"),
+    ).toThrow(/CHECK_DEADLOCK requires strictly one TRUE or FALSE value/);
+
+    expect(() =>
+      parseTlcConfig("SPECIFICATION Spec\nCHECK_DEADLOCK MAYBE\n"),
+    ).toThrow(/Invalid CHECK_DEADLOCK value "MAYBE"/);
+
+    expect(() =>
+      parseTlcConfig("SPECIFICATION Spec\nCHECK_DEADLOCK FALSE TRUE\n"),
+    ).toThrow(/CHECK_DEADLOCK requires strictly one TRUE or FALSE value/);
+
+    expect(() =>
+      parseTlcConfig(
+        "SPECIFICATION Spec\nCHECK_DEADLOCK TRUE\nCHECK_DEADLOCK FALSE\n",
+      ),
+    ).toThrow(/Duplicate CHECK_DEADLOCK directive/);
   });
 
   it("recognizes all TLC config directives across line breaks and preserves base config", () => {
@@ -149,7 +196,10 @@ describe("tlc-rules: parseTlcConfig and stripTlcComments", () => {
 });
 
 describe("tlc-rules: configGaps", () => {
-  it("flags checks-nothing when invariants, properties, and deadlock are all off", () => {
+  it("fails closed with checks-nothing when parsedConfig is missing or checks nothing", () => {
+    expect(configGaps(undefined)).toEqual(["checks-nothing"]);
+    expect(configGaps(null)).toEqual(["checks-nothing"]);
+
     const parsed = parseTlcConfig("SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
     expect(configGaps(parsed)).toEqual(["checks-nothing"]);
   });
@@ -166,14 +216,16 @@ describe("tlc-rules: configGaps", () => {
     expect(configGaps(parsed)).toEqual(["liveness-under-symmetry"]);
   });
 
-  it("flags liveness-under-constraint only when noWarning suppresses TLC warnings", () => {
+  it("flags liveness-under-constraint unconditionally whenever constraints and properties coexist", () => {
     const parsed = parseTlcConfig(
       "SPECIFICATION Spec\nACTION_CONSTRAINT Bound\nPROPERTY Live\n",
     );
-    expect(configGaps(parsed, { noWarning: false })).toEqual([]);
-    expect(configGaps(parsed, { noWarning: true })).toEqual([
-      "liveness-under-constraint",
-    ]);
+    expect(configGaps(parsed)).toEqual(["liveness-under-constraint"]);
+
+    const stateConstrained = parseTlcConfig(
+      "SPECIFICATION Spec\nCONSTRAINT Bound\nPROPERTY Live\n",
+    );
+    expect(configGaps(stateConstrained)).toEqual(["liveness-under-constraint"]);
   });
 });
 
@@ -204,13 +256,91 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     });
     expect(outcome.coverage.hasCoverage).toBe(true);
     expect(outcome.coverage.actions).toHaveLength(3);
+    expect(outcome.coverage.invariantHeaders).toEqual([
+      { name: "Safety", module: "Sample" },
+    ]);
+    expect(outcome.coverage.unparsedHeaders).toEqual([]);
   });
 
-  it("classifies invariant, deadlock, action-property, and temporal violations as COUNTEREXAMPLE (not ERROR)", () => {
+  it("handles real TLC v1.7.4 PROPERTY outputs (passing temporal, violated temporal, violated action property)", () => {
+    const passingPropCfg = parseTlcConfig(
+      "SPECIFICATION Spec\nINVARIANT Safe\nPROPERTY EventuallyOne\nCHECK_DEADLOCK TRUE\n",
+    );
+    const passingPropOut = classifyTlcOutcome({
+      stdout: [
+        "Model checking completed. No error has been found.",
+        "The coverage statistics at 2026-12-27 03:57:08",
+        "<Init line 4, col 1 to line 4, col 4 of module PassProp>: 1:1",
+        "<Step line 5, col 1 to line 5, col 4 of module PassProp (5 10 5 24)>: 1:1",
+        "<Step line 5, col 1 to line 5, col 4 of module PassProp (5 31 5 45)>: 0:1",
+        "<Safe line 7, col 1 to line 7, col 4 of module PassProp>",
+        "End of statistics.",
+        "3 states generated, 2 distinct states found, 0 states left on queue.",
+      ].join("\n"),
+      exitCode: 0,
+      parsedConfig: passingPropCfg,
+    });
+    expect(passingPropOut.verdict).toBe("PASS");
+    expect(passingPropOut.coverage.actions).toEqual([
+      { name: "Init", module: "PassProp", distinct: 1, total: 1 },
+      { name: "Step", module: "PassProp", distinct: 1, total: 1 },
+      { name: "Step", module: "PassProp", distinct: 0, total: 1 },
+    ]);
+    expect(passingPropOut.coverage.unparsedHeaders).toEqual([]);
+
+    const temporalCfg = parseTlcConfig(
+      "SPECIFICATION Spec\nPROPERTY EventuallyTwo\nCHECK_DEADLOCK TRUE\n",
+    );
+    const temporalOut = classifyTlcOutcome({
+      stdout: [
+        "Checking temporal properties for the complete state space with 2 total distinct states at (2026-12-27 03:57:06)",
+        "Error: Temporal properties were violated.",
+        "",
+        "Error: The following behavior constitutes a counter-example:",
+        "",
+        "State 1: <Initial predicate>",
+        "x = 0",
+        "State 2: <Step line 5, col 10 to line 5, col 24 of module TempProp>",
+        "x = 1",
+        "Back to state 1: <Step line 5, col 31 to line 5, col 45 of module TempProp>",
+        "3 states generated, 2 distinct states found, 0 states left on queue.",
+      ].join("\n"),
+      exitCode: 13,
+      parsedConfig: temporalCfg,
+    });
+    expect(temporalOut.verdict).toBe("COUNTEREXAMPLE");
+    expect(temporalOut.violatedChecks).toEqual(["TemporalProperties"]);
+    expect(temporalOut.errorLines).toEqual([]);
+
+    const actionPropCfg = parseTlcConfig(
+      "SPECIFICATION Spec\nPROPERTY Monotonic\nCHECK_DEADLOCK TRUE\n",
+    );
+    const actionPropOut = classifyTlcOutcome({
+      stdout: [
+        "Error: Action property Monotonic is violated.",
+        "Error: The behavior up to this point is:",
+        "State 1: <Initial predicate>",
+        "x = 0",
+        "State 2: <Inc line 5, col 8 to line 5, col 26 of module ActProp>",
+        "x = 1",
+        "State 3: <Dec line 6, col 8 to line 6, col 22 of module ActProp>",
+        "x = 0",
+        "3 states generated, 2 distinct states found, 0 states left on queue.",
+      ].join("\n"),
+      exitCode: 13,
+      parsedConfig: actionPropCfg,
+    });
+    expect(actionPropOut.verdict).toBe("COUNTEREXAMPLE");
+    expect(actionPropOut.violatedChecks).toEqual(["Monotonic"]);
+    expect(actionPropOut.errorLines).toEqual([]);
+  });
+
+  it("classifies invariant and deadlock violations as COUNTEREXAMPLE and prefers COUNTEREXAMPLE over non-fatal trace framing", () => {
     const invariantOut = classifyTlcOutcome({
       stdout: [
         "Error: Invariant ResidentHasAppliedChange is violated.",
         "Error: The behavior up to this point is:",
+        "Error: Trace summary follows:",
         "State 1: <Initial predicate>",
         "86 states generated, 52 distinct states found, 20 states left on queue.",
       ].join("\n"),
@@ -235,34 +365,18 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     expect(deadlockOut.violatedChecks).toEqual(["NoDeadlock"]);
     expect(deadlockOut.errorLines).toEqual([]);
 
-    const temporalOut = classifyTlcOutcome({
+    const fatalWithViolation = classifyTlcOutcome({
       stdout: [
-        "Error: Temporal properties were violated.",
-        "Error: The following behavior constitutes a counter-example:",
-        "State 1: <Initial predicate>",
-        "Back to state 1: <Stutter>",
-        "40 states generated, 20 distinct states found, 0 states left on queue.",
-      ].join("\n"),
-      exitCode: 13,
-      parsedConfig: safeConfig,
-    });
-    expect(temporalOut.verdict).toBe("COUNTEREXAMPLE");
-    expect(temporalOut.violatedChecks).toEqual(["TemporalProperties"]);
-    expect(temporalOut.errorLines).toEqual([]);
-
-    const actionPropOut = classifyTlcOutcome({
-      stdout: [
-        "Error: Action property MonotonicEpoch is violated.",
-        "Error: The behavior up to this point is:",
-        "State 1: <Initial predicate>",
-        "10 states generated, 5 distinct states found, 2 states left on queue.",
+        "Error: Invariant Safety is violated.",
+        "Error: Evaluating invariant Safety failed due to undefined operator.",
       ].join("\n"),
       exitCode: 12,
       parsedConfig: safeConfig,
     });
-    expect(actionPropOut.verdict).toBe("COUNTEREXAMPLE");
-    expect(actionPropOut.violatedChecks).toEqual(["MonotonicEpoch"]);
-    expect(actionPropOut.errorLines).toEqual([]);
+    expect(fatalWithViolation.verdict).toBe("ERROR");
+    expect(fatalWithViolation.errorLines).toEqual([
+      "Error: Evaluating invariant Safety failed due to undefined operator.",
+    ]);
   });
 
   it("classifies real TLC errors and SANY error blocks as ERROR regardless of exit code", () => {
@@ -293,15 +407,25 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     expect(sanyError.errorLines).toContain("*** Errors: 2");
 
     const parseError = classifyTlcOutcome({
-      stdout: "***Parse Error***\nEncountered EOF",
+      stdout: "*** Parse Error: Encountered EOF",
       exitCode: 150,
       parsedConfig: safeConfig,
     });
     expect(parseError.verdict).toBe("ERROR");
-    expect(parseError.errorLines).toContain("***Parse Error***");
+    expect(parseError.errorLines).toContain("*** Parse Error: Encountered EOF");
   });
 
   it("classifies every incomplete or unsound run as UNCHECKED with exact reason codes", () => {
+    expect(
+      classifyTlcOutcome({
+        stdout: VALID_PASS_TLC_OUTPUT,
+        exitCode: 0,
+      }),
+    ).toMatchObject({
+      verdict: "UNCHECKED",
+      uncheckedReasons: expect.arrayContaining(["checks-nothing"]),
+    });
+
     expect(
       classifyTlcOutcome({
         stdout: VALID_PASS_TLC_OUTPUT,
@@ -392,7 +516,10 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     );
     expect(
       classifyTlcOutcome({
-        stdout: VALID_PASS_TLC_OUTPUT,
+        stdout: [
+          "Model checking completed. No error has been found.",
+          "17 states generated, 6 distinct states found, 0 states left on queue.",
+        ].join("\n"),
         exitCode: 0,
         parsedConfig: emptyCfg,
       }),
@@ -406,7 +533,10 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     );
     expect(
       classifyTlcOutcome({
-        stdout: VALID_PASS_TLC_OUTPUT,
+        stdout: [
+          "Model checking completed. No error has been found.",
+          "17 states generated, 6 distinct states found, 0 states left on queue.",
+        ].join("\n"),
         exitCode: 0,
         parsedConfig: symLiveCfg,
       }),
@@ -434,10 +564,13 @@ describe("tlc-rules: classifyTlcOutcome", () => {
     );
     expect(
       classifyTlcOutcome({
-        stdout: VALID_PASS_TLC_OUTPUT,
+        stdout: [
+          "Model checking completed. No error has been found.",
+          "17 states generated, 6 distinct states found, 0 states left on queue.",
+        ].join("\n"),
         exitCode: 0,
         parsedConfig: constraintLiveCfg,
-        noWarning: true,
+        noWarning: false,
       }),
     ).toMatchObject({
       verdict: "UNCHECKED",
@@ -468,11 +601,30 @@ describe("tlc-rules: classifyTlcOutcome", () => {
       verdict: "UNCHECKED",
       uncheckedReasons: ["failed-exit"],
     });
+
+    const uncountedActionOutput = [
+      "Model checking completed. No error has been found.",
+      "The coverage statistics at 2026-12-27 03:31:34",
+      "<Init line 10, col 1 to line 10, col 4 of module Sample>: 1:1",
+      "<StepA line 20, col 1 to line 20, col 5 of module Sample>",
+      "End of statistics.",
+      "17 states generated, 6 distinct states found, 0 states left on queue.",
+    ].join("\n");
+    expect(
+      classifyTlcOutcome({
+        stdout: uncountedActionOutput,
+        exitCode: 0,
+        parsedConfig: safeConfig,
+      }),
+    ).toMatchObject({
+      verdict: "UNCHECKED",
+      uncheckedReasons: ["invalid-coverage"],
+    });
   });
 });
 
-describe("tlc-rules: parseTlcCoverage and findZeroHitActions", () => {
-  it("parses the last coverage block and distinguishes 0:N (hit) from 0:0 (dead)", () => {
+describe("tlc-rules: parseTlcCoverage, findZeroHitActions, and compareCoverageActions", () => {
+  it("parses the last coverage block, distinguishes 0:N from 0:0, and fails closed on count-less action headers", () => {
     const output = [
       "The coverage statistics at 2026-12-27 03:30:00",
       "<Init line 10, col 1 to line 10, col 4 of module Demo>: 1:1",
@@ -489,8 +641,14 @@ describe("tlc-rules: parseTlcCoverage and findZeroHitActions", () => {
       "End of statistics.",
     ].join("\n");
 
-    const coverage = parseTlcCoverage(output);
+    const coverage = parseTlcCoverage(output, {
+      knownInvariants: ["SafetyInv"],
+    });
     expect(coverage.hasCoverage).toBe(true);
+    expect(coverage.unparsedHeaders).toEqual([]);
+    expect(coverage.invariantHeaders).toEqual([
+      { name: "SafetyInv", module: "Demo" },
+    ]);
     expect(coverage.actions).toEqual([
       { name: "Init", module: "Demo", distinct: 1, total: 1 },
       { name: "ActiveAction", module: "Demo", distinct: 10, total: 25 },
@@ -506,6 +664,76 @@ describe("tlc-rules: parseTlcCoverage and findZeroHitActions", () => {
     expect(findZeroHitActions(coverage, ["DeadAction", "AllowedDead"])).toEqual(
       [],
     );
+
+    // Without declaring SafetyInv as a known invariant, or with a count-less action header,
+    // parseTlcCoverage records it in unparsedHeaders (fail closed).
+    const unparsed = parseTlcCoverage(output);
+    expect(unparsed.unparsedHeaders).toEqual([
+      "<SafetyInv line 30, col 1 to line 30, col 9 of module Demo>",
+    ]);
+
+    const malformedColon = parseTlcCoverage(
+      [
+        "The coverage statistics at 2026-12-27 03:31:00",
+        "<Init line 10, col 1 to line 10, col 4 of module Demo>: 1:1",
+        "<BrokenAction line 12, col 1 to line 12, col 12 of module Demo>:",
+        "<SingleCount line 14, col 1 to line 14, col 11 of module Demo>: 5",
+        "End of statistics.",
+      ].join("\n"),
+    );
+    expect(malformedColon.unparsedHeaders).toEqual([
+      "<BrokenAction line 12, col 1 to line 12, col 12 of module Demo>:",
+      "<SingleCount line 14, col 1 to line 14, col 11 of module Demo>: 5",
+    ]);
+  });
+
+  it("detects deleted or unexpected actions against pinned expectedActions", () => {
+    const coverage = {
+      actions: [
+        { name: "Init", module: "Demo", distinct: 1, total: 1 },
+        { name: "StepA", module: "Demo", distinct: 3, total: 5 },
+      ],
+    };
+    expect(compareCoverageActions(coverage, ["Init", "StepA"])).toEqual({
+      missing: [],
+      unexpected: [],
+      ok: true,
+    });
+    expect(
+      compareCoverageActions(coverage, ["Init", "StepA", "DeletedAction"]),
+    ).toEqual({
+      missing: ["DeletedAction"],
+      unexpected: [],
+      ok: false,
+    });
+    expect(compareCoverageActions(coverage, ["Init"])).toEqual({
+      missing: [],
+      unexpected: ["StepA"],
+      ok: false,
+    });
+  });
+
+  it("pins exact expectedActions in formal-gate.manifest.json matching real .tla action definitions", () => {
+    const manifest = loadManifest();
+    for (const entry of manifest.models) {
+      const actions = loadExpectedActionsFromManifest(entry.id);
+      expect(actions).toEqual(entry.expectedActions);
+      expect(new Set(actions).size).toBe(actions.length);
+
+      const mutationsManifest = JSON.parse(
+        readFileSync(join(process.cwd(), entry.mutations), "utf8"),
+      );
+      const specText = readFileSync(
+        join(process.cwd(), entry.skill, `${mutationsManifest.module}.tla`),
+        "utf8",
+      );
+      for (const actionName of actions) {
+        expect(
+          specText,
+          `${entry.id}: expected action ${actionName} defined in ${mutationsManifest.module}.tla`,
+        ).toMatch(new RegExp(`^${actionName}\\s*==`, "m"));
+      }
+    }
   });
 });
 
@@ -537,7 +765,7 @@ describe("mutations manifest validation and replacement matching", () => {
     }
   });
 
-  it("rejects malformed mutation manifests and stale or ambiguous replacement patterns", () => {
+  it("rejects malformed mutation manifests, unsafe mutation IDs, and stale or ambiguous replacement patterns", () => {
     const parsedCfg = parseTlcConfig(
       "SPECIFICATION Spec\nINVARIANT Safety\nCHECK_DEADLOCK TRUE\n",
     );
@@ -558,6 +786,12 @@ describe("mutations manifest validation and replacement matching", () => {
           defaultCounterexample: true,
           replacements: [],
         },
+        {
+          id: "bad/id with spaces",
+          description: "unsafe id",
+          expectedViolation: "Safety",
+          replacements: [{ find: "a", replace: "b" }],
+        },
       ],
     };
     const errors = validateMutationsManifest(badManifest, parsedCfg);
@@ -569,6 +803,7 @@ describe("mutations manifest validation and replacement matching", () => {
         expect.stringContaining('duplicate mutation id "dup"'),
         expect.stringContaining("requires a non-empty string description"),
         expect.stringContaining("requires a non-empty replacements array"),
+        expect.stringContaining("must match /^[A-Za-z0-9_-]+$/"),
         expect.stringContaining("defaultCounterexample entries"),
       ]),
     );
@@ -596,7 +831,7 @@ Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
 PASS  NoDeadlock
 PASS  CommittedEditsPreserved
 Explored 438 distinct states (1,021 generated, 0 left on queue).
-Coverage: 25/25 actions hit (0 dead actions).
+Coverage: 3/3 actions hit (0 dead actions).
 Verdict: PASS
 `);
 
@@ -607,12 +842,12 @@ Verdict: PASS
       verdict: "PASS",
       tool: { name: "TLC", version: "1.7.4" },
       states: { distinct: 438, generated: 1021, left: 0 },
-      actionCoverage: { hit: 25, total: 25, dead: 0 },
+      actionCoverage: { hit: 3, total: 3, dead: 0 },
     });
     expect(validateCheckResult(model, { ...result, exitCode: 0 })).toEqual([]);
   });
 
-  it("rejects UNCHECKED, ERROR, non-empty queue, missing queue count, zero states, and dead actions", () => {
+  it("rejects UNCHECKED, ERROR, non-empty queue, missing queue count, missing coverage, action-count mismatch, and dead actions", () => {
     const unchecked = parseCheckOutput(`
 Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
 UNCHECKED FormalModel (timeout)
@@ -622,26 +857,55 @@ Verdict: UNCHECKED
       expect.arrayContaining([
         "child exited with 2",
         "checker returned UNCHECKED verdict",
+        "missing action coverage metadata",
       ]),
     );
 
-    const nonEmptyQueue = parseCheckOutput(`
+    const nonEmptyQueueAndDead = parseCheckOutput(`
 Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
 PASS  NoDeadlock
 PASS  CommittedEditsPreserved
 Explored 438 distinct states (1,021 generated, 4 left on queue).
-Coverage: 24/25 actions hit (1 dead actions).
+Coverage: 2/3 actions hit (1 dead actions).
 Verdict: PASS
 `);
     expect(
-      validateCheckResult(model, { ...nonEmptyQueue, exitCode: 0 }),
-    ).toEqual(["state queue is not empty: 4", "dead actions detected: 1"]);
+      validateCheckResult(model, { ...nonEmptyQueueAndDead, exitCode: 0 }),
+    ).toEqual([
+      "state queue is not empty: 4",
+      "dead actions detected: 1",
+      "incomplete action coverage: 2/3 actions hit",
+    ]);
+
+    const missingCoverageLine = parseCheckOutput(`
+Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
+PASS  NoDeadlock
+PASS  CommittedEditsPreserved
+Explored 438 distinct states (1,021 generated, 0 left on queue).
+Verdict: PASS
+`);
+    expect(
+      validateCheckResult(model, { ...missingCoverageLine, exitCode: 0 }),
+    ).toEqual(["missing action coverage metadata"]);
+
+    const deletedActionCoverage = parseCheckOutput(`
+Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
+PASS  NoDeadlock
+PASS  CommittedEditsPreserved
+Explored 438 distinct states (1,021 generated, 0 left on queue).
+Coverage: 2/2 actions hit (0 dead actions).
+Verdict: PASS
+`);
+    expect(
+      validateCheckResult(model, { ...deletedActionCoverage, exitCode: 0 }),
+    ).toEqual(["expected 3 covered actions, got 2"]);
 
     const missingQueue = parseCheckOutput(`
 Formal model (TLC v1.7.4, 1 invariant(s) + NoDeadlock)
 PASS  NoDeadlock
 PASS  CommittedEditsPreserved
 Explored 438 distinct states (1,021 generated).
+Coverage: 3/3 actions hit (0 dead actions).
 Verdict: PASS
 `);
     expect(
@@ -664,6 +928,7 @@ Formal model (TLC v1.7.4)
 PASS  NoDeadlock
 tla-ts calls no CommittedEditsPreserved: its export was skipped
 Explored 1 distinct states (1 generated, 0 left on queue).
+Coverage: 3/3 actions hit (0 dead actions).
 `);
 
     expect(validateCheckResult(model, { ...result, exitCode: 0 })).toEqual([
@@ -676,6 +941,7 @@ Explored 1 distinct states (1 generated, 0 left on queue).
         exitCode: 1,
         states: undefined,
         tool: undefined,
+        actionCoverage: undefined,
       }),
     ).toEqual([
       "child exited with 1",
@@ -683,6 +949,7 @@ Explored 1 distinct states (1 generated, 0 left on queue).
       "missing PASS results: CommittedEditsPreserved",
       "missing TLC tool/version metadata",
       "missing state-count metadata",
+      "missing action coverage metadata",
     ]);
   });
 
@@ -799,6 +1066,7 @@ Explored 1 distinct states (1 generated, 0 left on queue).
             mutations: mutationsPath,
             runMutationsInDefaultGate: true,
             expectedChecks: ["NoDeadlock", "Safety"],
+            expectedActions: ["Init", "StepA", "StepB", "Idle"],
           },
         ],
       };
@@ -862,6 +1130,7 @@ Explored 1 distinct states (1 generated, 0 left on queue).
         expect.arrayContaining([
           "checker returned UNCHECKED verdict",
           "state queue is not empty: 5",
+          "missing action coverage metadata",
         ]),
       );
     } finally {

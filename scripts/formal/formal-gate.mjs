@@ -177,11 +177,33 @@ export function validateCheckResult(model, result) {
   if (result.states && result.states.left !== 0) {
     errors.push(`state queue is not empty: ${result.states.left ?? "missing"}`);
   }
-  if (result.actionCoverage && result.actionCoverage.dead > 0) {
-    errors.push(`dead actions detected: ${result.actionCoverage.dead}`);
+  if (!result.actionCoverage) {
+    errors.push("missing action coverage metadata");
+  } else {
+    if (result.actionCoverage.dead > 0) {
+      errors.push(`dead actions detected: ${result.actionCoverage.dead}`);
+    }
+    if (result.actionCoverage.total < 1) {
+      errors.push("action coverage count must be positive");
+    }
+    if (result.actionCoverage.hit !== result.actionCoverage.total) {
+      errors.push(
+        `incomplete action coverage: ${result.actionCoverage.hit}/${result.actionCoverage.total} actions hit`,
+      );
+    }
   }
-  if (result.actionCoverage && result.actionCoverage.total < 1) {
-    errors.push("action coverage count must be positive");
+  if (
+    !Array.isArray(model.expectedActions) ||
+    model.expectedActions.length === 0
+  ) {
+    errors.push("manifest missing expectedActions inventory");
+  } else if (
+    result.actionCoverage &&
+    result.actionCoverage.total !== model.expectedActions.length
+  ) {
+    errors.push(
+      `expected ${model.expectedActions.length} covered actions, got ${result.actionCoverage.total}`,
+    );
   }
   return errors;
 }
