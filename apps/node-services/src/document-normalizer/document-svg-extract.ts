@@ -2,7 +2,7 @@ import { DocumentNormalizationError } from "./document-normalizer.js";
 import {
   decodeXmlEntitiesSafe,
   sanitizeNormalizedText,
-} from "./document-normalizer-lingerx.js";
+} from "./document-text-sanitize.js";
 
 const FORBIDDEN_SVG_TAGS = new Set(["script", "style", "metadata"]);
 
