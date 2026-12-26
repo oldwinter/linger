@@ -17,6 +17,7 @@ const MAX_HISTORY_ENTRIES = 50;
 const MAX_RETAINED_MEDIA_ENTRIES = 10;
 /** Two captures within 0.05s belong to the same 0.1s video scrubber step. */
 const SAME_TENTH_EPSILON_SEC = 0.05;
+const COVERAGE_EPSILON = 1e-9;
 
 export interface ScaledDimensions {
   readonly width: number;
@@ -237,12 +238,157 @@ export interface FormatImageTextInput {
   readonly header: string;
 }
 
+export function doNormalizedRectsIntersect(
+  a: NormalizedBoxRect,
+  b: NormalizedBoxRect,
+): boolean {
+  const ca = clampBoxRect(a);
+  const cb = clampBoxRect(b);
+  return (
+    Math.min(ca.x + ca.width, cb.x + cb.width) >
+      Math.max(ca.x, cb.x) + COVERAGE_EPSILON &&
+    Math.min(ca.y + ca.height, cb.y + cb.height) >
+      Math.max(ca.y, cb.y) + COVERAGE_EPSILON
+  );
+}
+
+export function isPointCoveredByRedactions(
+  point: { readonly x: number; readonly y: number },
+  redactions: readonly NormalizedBoxRect[],
+): boolean {
+  if (redactions.length === 0) return false;
+  const px = clampNormalized(point.x);
+  const py = clampNormalized(point.y);
+  return redactions.some((mask) => {
+    const clamped = clampBoxRect(mask);
+    return (
+      px >= clamped.x - COVERAGE_EPSILON &&
+      px <= clamped.x + clamped.width + COVERAGE_EPSILON &&
+      py >= clamped.y - COVERAGE_EPSILON &&
+      py <= clamped.y + clamped.height + COVERAGE_EPSILON
+    );
+  });
+}
+
+/**
+ * Returns `true` when the union of `redactions` completely covers `target`
+ * in normalized frame coordinates.
+ */
+export function isRectFullyCoveredByRedactions(
+  target: NormalizedBoxRect,
+  redactions: readonly NormalizedBoxRect[],
+): boolean {
+  if (redactions.length === 0) return false;
+  const box = clampBoxRect(target);
+  const tx0 = box.x;
+  const ty0 = box.y;
+  const tx1 = box.x + box.width;
+  const ty1 = box.y + box.height;
+
+  const clipped: {
+    readonly x0: number;
+    readonly x1: number;
+    readonly y0: number;
+    readonly y1: number;
+  }[] = [];
+
+  for (const rawMask of redactions) {
+    const mask = clampBoxRect(rawMask);
+    const x0 = Math.max(tx0, mask.x);
+    const y0 = Math.max(ty0, mask.y);
+    const x1 = Math.min(tx1, mask.x + mask.width);
+    const y1 = Math.min(ty1, mask.y + mask.height);
+    if (x1 <= x0 + COVERAGE_EPSILON || y1 <= y0 + COVERAGE_EPSILON) {
+      continue;
+    }
+    if (
+      x0 <= tx0 + COVERAGE_EPSILON &&
+      x1 >= tx1 - COVERAGE_EPSILON &&
+      y0 <= ty0 + COVERAGE_EPSILON &&
+      y1 >= ty1 - COVERAGE_EPSILON
+    ) {
+      return true;
+    }
+    clipped.push({ x0, x1, y0, y1 });
+  }
+  if (clipped.length === 0) return false;
+
+  const yCoords = new Set<number>([ty0, ty1]);
+  for (const r of clipped) {
+    yCoords.add(r.y0);
+    yCoords.add(r.y1);
+  }
+  const sortedY = [...yCoords].sort((a, b) => a - b);
+
+  for (let i = 0; i < sortedY.length - 1; i += 1) {
+    const yStart = sortedY[i]!;
+    const yEnd = sortedY[i + 1]!;
+    if (yEnd - yStart <= COVERAGE_EPSILON) continue;
+    const midY = (yStart + yEnd) / 2;
+    const xIntervals = clipped
+      .filter((r) => r.y0 <= midY && r.y1 >= midY)
+      .sort((a, b) => a.x0 - b.x0);
+    let coveredX = tx0;
+    for (const interval of xIntervals) {
+      if (interval.x0 > coveredX + COVERAGE_EPSILON) {
+        return false;
+      }
+      if (interval.x1 > coveredX) {
+        coveredX = interval.x1;
+      }
+    }
+    if (coveredX < tx1 - COVERAGE_EPSILON) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isAnnotationCoveredByRedactions(
+  item: MediaAnnotationItem,
+  redactions: readonly NormalizedBoxRect[],
+): boolean {
+  if (item.kind === "redact") return true;
+  if (redactions.length === 0) return false;
+  if (item.kind === "pin") {
+    return isPointCoveredByRedactions(item, redactions);
+  }
+  return isRectFullyCoveredByRedactions(item, redactions);
+}
+
+function clearOcrNotesUnderMask(
+  annotations: readonly MediaAnnotationItem[],
+  mask: NormalizedBoxRect,
+): readonly MediaAnnotationItem[] {
+  let changed = false;
+  const next = annotations.map((item) => {
+    if (
+      item.kind === "box" &&
+      item.noteSource === "ocr" &&
+      item.note.length > 0 &&
+      doNormalizedRectsIntersect(item, mask)
+    ) {
+      changed = true;
+      return { ...item, note: "", noteSource: undefined };
+    }
+    return item;
+  });
+  return changed ? next : annotations;
+}
+
 export function formatImageAnnotationsText({
   annotations,
   emptyNoteFallback,
   header,
 }: FormatImageTextInput): string {
-  const callouts = annotations.filter((item) => item.kind !== "redact");
+  const redactions = annotations.filter(
+    (item): item is RedactAnnotation => item.kind === "redact",
+  );
+  const callouts = annotations.filter(
+    (item) =>
+      item.kind !== "redact" &&
+      !isAnnotationCoveredByRedactions(item, redactions),
+  );
   if (callouts.length === 0) return "";
   const lines = callouts.map((item) => {
     const note = item.note.trim() || emptyNoteFallback;
@@ -262,16 +408,21 @@ export function formatVideoAnnotationsText({
   emptyNoteFallback,
   timestampLabels,
 }: FormatVideoTextInput): string {
-  const sorted = sortVideoFramesAscending(frames).filter((frame) =>
-    frame.annotations.some((item) => item.kind !== "redact"),
-  );
-  if (sorted.length === 0) return "";
+  const sorted = sortVideoFramesAscending(frames);
   const labels = timestampLabels ?? resolveFrameTimestampLabels(frames);
   const lines: string[] = [];
   for (const frame of sorted) {
+    const redactions = frame.annotations.filter(
+      (item): item is RedactAnnotation => item.kind === "redact",
+    );
     const stamp = labels.get(frame.id) ?? formatTimestamp(frame.timestampSec);
     for (const item of frame.annotations) {
-      if (item.kind === "redact") continue;
+      if (
+        item.kind === "redact" ||
+        isAnnotationCoveredByRedactions(item, redactions)
+      ) {
+        continue;
+      }
       const note = item.note.trim() || emptyNoteFallback;
       lines.push(`[${stamp}] #${item.number} ${note}`);
     }
@@ -339,7 +490,12 @@ export type MediaAnnotationAction =
       readonly openEditor?: boolean;
     }
   | { readonly type: "close_editor" }
-  | { readonly type: "update_note"; readonly id: string; readonly note: string }
+  | {
+      readonly type: "update_note";
+      readonly id: string;
+      readonly note: string;
+      readonly fromOcr?: boolean;
+    }
   | {
       readonly type: "move_pin";
       readonly id: string;
@@ -362,6 +518,7 @@ export type MediaAnnotationAction =
   | {
       readonly type: "push_history_snapshot";
       readonly snapshot: AnnotationHistorySnapshot;
+      readonly changedRedactId?: string;
     }
   | { readonly type: "delete_annotation"; readonly id: string }
   | { readonly type: "clear_active_frame" }
@@ -695,7 +852,7 @@ export function mediaAnnotationReducer(
       };
       const nextFrames = updateActiveFrame(state, (frame) => ({
         ...frame,
-        annotations: [...frame.annotations, mask],
+        annotations: [...clearOcrNotesUnderMask(frame.annotations, mask), mask],
       }));
       const history = appendHistory(
         state,
@@ -729,12 +886,27 @@ export function mediaAnnotationReducer(
         (item) => item.id === action.id,
       );
       if (!existing) return state;
-      if (existing.note === action.note) return state;
+      const nextNoteSource =
+        existing.kind === "box" && action.fromOcr ? "ocr" : undefined;
+      if (
+        existing.note === action.note &&
+        (existing.kind !== "box" || existing.noteSource === nextNoteSource)
+      ) {
+        return state;
+      }
       const nextFrames = updateActiveFrame(state, (frame) => ({
         ...frame,
-        annotations: frame.annotations.map((item) =>
-          item.id === action.id ? { ...item, note: action.note } : item,
-        ),
+        annotations: frame.annotations.map((item) => {
+          if (item.id !== action.id) return item;
+          if (item.kind === "box") {
+            return {
+              ...item,
+              note: action.note,
+              noteSource: nextNoteSource,
+            };
+          }
+          return { ...item, note: action.note };
+        }),
       }));
       const history = appendHistory(
         state,
@@ -840,9 +1012,8 @@ export function mediaAnnotationReducer(
       ) {
         return state;
       }
-      const nextFrames = updateActiveFrame(state, (frame) => ({
-        ...frame,
-        annotations: frame.annotations.map((item) =>
+      const nextFrames = updateActiveFrame(state, (frame) => {
+        const updatedAnnotations = frame.annotations.map((item) =>
           item.id === action.id && item.kind === "redact"
             ? {
                 ...item,
@@ -852,8 +1023,14 @@ export function mediaAnnotationReducer(
                 height: nextRect.height,
               }
             : item,
-        ),
-      }));
+        );
+        return {
+          ...frame,
+          annotations: action.recordHistory
+            ? clearOcrNotesUnderMask(updatedAnnotations, nextRect)
+            : updatedAnnotations,
+        };
+      });
       const history = action.recordHistory
         ? appendHistory(
             state,
@@ -870,9 +1047,23 @@ export function mediaAnnotationReducer(
     }
 
     case "push_history_snapshot": {
+      let nextFrames = state.frames;
+      if (action.changedRedactId) {
+        const active = getActiveFrame(state);
+        const changedMask = active?.annotations.find(
+          (item): item is RedactAnnotation =>
+            item.kind === "redact" && item.id === action.changedRedactId,
+        );
+        if (changedMask) {
+          nextFrames = updateActiveFrame(state, (frame) => ({
+            ...frame,
+            annotations: clearOcrNotesUnderMask(frame.annotations, changedMask),
+          }));
+        }
+      }
       const history = appendHistory(
         state,
-        state.frames,
+        nextFrames,
         state.frameMediaKeys,
         state.mediaPool,
         action.snapshot,
@@ -880,6 +1071,7 @@ export function mediaAnnotationReducer(
       return {
         ...state,
         ...history,
+        frames: nextFrames,
       };
     }
 

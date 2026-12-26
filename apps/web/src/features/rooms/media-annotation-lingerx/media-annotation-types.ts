@@ -24,6 +24,7 @@ export interface BoxAnnotation {
   /** Normalized height in (0, 1]. */
   readonly height: number;
   readonly note: string;
+  readonly noteSource?: "ocr";
 }
 
 export interface RedactAnnotation {

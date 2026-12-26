@@ -55,6 +55,7 @@ import {
   getCalloutAnnotationCount,
   getRedactionCount,
   getTotalAnnotationCount,
+  isRectFullyCoveredByRedactions,
   mediaAnnotationReducer,
   resolveFrameTimestampLabels,
   sortVideoFramesAscending,
@@ -69,6 +70,7 @@ import type {
   BoxAnnotation,
   CapturedFrameData,
   MediaAnnotationRequest,
+  RedactAnnotation,
 } from "./media-annotation-types";
 import {
   VideoFilmstrip,
@@ -187,6 +189,7 @@ export function MediaAnnotationStudio({
   const exportGenerationRef = useRef(0);
   const ocrGenerationRef = useRef(0);
   const ocrAbortRef = useRef<AbortController | null>(null);
+  const ocrTargetBoxIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const imeEscapeGuardRef = useRef(false);
 
@@ -206,6 +209,7 @@ export function MediaAnnotationStudio({
       ocrGenerationRef.current += 1;
       ocrAbortRef.current?.abort();
       ocrAbortRef.current = null;
+      ocrTargetBoxIdRef.current = null;
       submittingRef.current = false;
     };
   }, []);
@@ -248,12 +252,23 @@ export function MediaAnnotationStudio({
     setEditingDraft(null);
   }, []);
 
+  const cancelPendingOcr = useCallback(() => {
+    ocrGenerationRef.current += 1;
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
+    ocrTargetBoxIdRef.current = null;
+    setOcrBusyBoxId(null);
+    setOcrBanner((current) => (current?.kind === "scanning" ? null : current));
+  }, []);
+
   /**
    * Synchronously commits any in-progress inline note text before submitting,
    * switching frames, adding a moment, selecting another marker, or placing a
-   * new pin/box so users never lose unconfirmed typing.
+   * new pin/box so users never lose unconfirmed typing, and invalidates any
+   * in-flight OCR request so late results cannot overwrite committed notes.
    */
   const flushEditingDraft = useCallback((): MediaAnnotationState => {
+    cancelPendingOcr();
     const current = stateRef.current;
     const draft = editingDraftRef.current;
     if (!current.editingId) {
@@ -285,27 +300,37 @@ export function MediaAnnotationStudio({
     stateRef.current = nextState;
     clearEditingDraft();
     return nextState;
-  }, [clearEditingDraft]);
-
-  const cancelPendingOcr = useCallback(() => {
-    ocrGenerationRef.current += 1;
-    ocrAbortRef.current?.abort();
-    ocrAbortRef.current = null;
-    setOcrBusyBoxId(null);
-    setOcrBanner((current) => (current?.kind === "scanning" ? null : current));
-  }, []);
+  }, [cancelPendingOcr, clearEditingDraft]);
 
   const runOcrForBox = useCallback(
-    async (boxId: string, rect: NormalizedBoxRect) => {
+    async (
+      boxId: string,
+      rect: NormalizedBoxRect,
+      options: { readonly expectEditorOpen: boolean },
+    ) => {
       if (submittingRef.current || !mountedRef.current) return;
       const frame = getActiveFrame(stateRef.current);
       if (!frame) return;
 
+      const activeRedactions = frame.annotations
+        .filter((item): item is RedactAnnotation => item.kind === "redact")
+        .map(({ height, width, x, y }) => ({ height, width, x, y }));
+      if (
+        activeRedactions.length > 0 &&
+        isRectFullyCoveredByRedactions(rect, activeRedactions)
+      ) {
+        cancelPendingOcr();
+        setOcrBanner({ kind: "notice", text: t(m.ocrRedactedNotice) });
+        return;
+      }
+
+      const startFrameId = frame.id;
       const generation = ocrGenerationRef.current + 1;
       ocrGenerationRef.current = generation;
       ocrAbortRef.current?.abort();
       const controller = new AbortController();
       ocrAbortRef.current = controller;
+      ocrTargetBoxIdRef.current = boxId;
 
       setOcrBusyBoxId(boxId);
       setOcrBanner({ kind: "scanning", text: t(m.ocrScanning) });
@@ -325,6 +350,7 @@ export function MediaAnnotationStudio({
           naturalHeight: img.naturalHeight || frame.naturalHeight || 1,
           naturalWidth: img.naturalWidth || frame.naturalWidth || 1,
           rect,
+          redactions: activeRedactions,
           signal: controller.signal,
           source: img,
           tenantId: resolvedTenantId,
@@ -333,6 +359,7 @@ export function MediaAnnotationStudio({
 
         if (ocrAbortRef.current === controller) {
           ocrAbortRef.current = null;
+          ocrTargetBoxIdRef.current = null;
         }
         setOcrBusyBoxId(null);
 
@@ -353,9 +380,11 @@ export function MediaAnnotationStudio({
                   ? m.ocrComputerOffline
                   : result.reason === "cors_restricted"
                     ? m.ocrCorsRestricted
-                    : result.reason === "update_required"
-                      ? m.ocrUpdateRequired
-                      : m.ocrFailed,
+                    : result.reason === "redacted"
+                      ? m.ocrRedactedNotice
+                      : result.reason === "update_required"
+                        ? m.ocrUpdateRequired
+                        : m.ocrFailed,
             ),
           });
           return;
@@ -367,19 +396,34 @@ export function MediaAnnotationStudio({
           return;
         }
 
-        // Verify the target box still exists on the active frame before updating.
-        const latestFrame = getActiveFrame(stateRef.current);
+        // Verify the target box still exists on the same frame and the editor
+        // session has not been committed, closed, or switched away.
+        const latestState = stateRef.current;
+        const latestFrame = getActiveFrame(latestState);
+        const editorMatches = options.expectEditorOpen
+          ? latestState.editingId === boxId
+          : latestState.editingId === null;
         if (
-          stateRef.current.selectedId !== boxId ||
-          !latestFrame?.annotations.some((item) => item.id === boxId)
+          !latestFrame ||
+          latestFrame.id !== startFrameId ||
+          latestState.selectedId !== boxId ||
+          !editorMatches ||
+          !latestFrame.annotations.some((item) => item.id === boxId)
         ) {
           setOcrBanner(null);
           return;
         }
 
         const clipped = recognized.slice(0, 1000);
-        dispatch({ id: boxId, note: clipped, type: "update_note" });
-        dispatch({ id: boxId, openEditor: true, type: "select_annotation" });
+        dispatch({
+          fromOcr: true,
+          id: boxId,
+          note: clipped,
+          type: "update_note",
+        });
+        if (!options.expectEditorOpen) {
+          dispatch({ id: boxId, openEditor: true, type: "select_annotation" });
+        }
         const draft = { id: boxId, note: clipped };
         editingDraftRef.current = draft;
         setEditingDraft(draft);
@@ -391,12 +435,14 @@ export function MediaAnnotationStudio({
         if (isStale()) return;
         if (ocrAbortRef.current === controller) {
           ocrAbortRef.current = null;
+          ocrTargetBoxIdRef.current = null;
         }
         setOcrBusyBoxId(null);
         setOcrBanner({ kind: "notice", text: t(m.ocrFailed) });
       }
     },
     [
+      cancelPendingOcr,
       computerId,
       localModelsHref,
       localOcrRunner,
@@ -429,6 +475,7 @@ export function MediaAnnotationStudio({
     }
     const current = stateRef.current;
     if (current.editingId !== null && !submittingRef.current) {
+      cancelPendingOcr();
       clearEditingDraft();
       dispatch({ type: "close_editor" });
       return;
@@ -442,7 +489,13 @@ export function MediaAnnotationStudio({
       return;
     }
     invalidateAndClose();
-  }, [clearEditingDraft, confirmingDiscard, invalidateAndClose, pickingMoment]);
+  }, [
+    cancelPendingOcr,
+    clearEditingDraft,
+    confirmingDiscard,
+    invalidateAndClose,
+    pickingMoment,
+  ]);
 
   const handleSubmit = useCallback(async () => {
     if (submittingRef.current || !mountedRef.current) return;
@@ -669,7 +722,9 @@ export function MediaAnnotationStudio({
 
   const handleChangeNoteDraft = useCallback(
     (id: string, note: string) => {
-      if (ocrAbortRef.current) cancelPendingOcr();
+      if (ocrAbortRef.current || ocrTargetBoxIdRef.current !== null) {
+        cancelPendingOcr();
+      }
       const next = { id, note };
       editingDraftRef.current = next;
       setEditingDraft(next);
@@ -680,13 +735,14 @@ export function MediaAnnotationStudio({
   const handleAddCapturedVideoFrame = useCallback(
     (frame: CapturedFrameData) => {
       if (submittingRef.current) return;
+      cancelPendingOcr();
       setErrorMessage(null);
       setConfirmingDiscard(false);
       clearEditingDraft();
       dispatch({ type: "add_video_frame", frame });
       setPickingMoment(false);
     },
-    [clearEditingDraft],
+    [cancelPendingOcr, clearEditingDraft],
   );
 
   const handleVideoCaptureError = useCallback(
@@ -1053,7 +1109,7 @@ export function MediaAnnotationStudio({
               rect,
               type: "add_box",
             });
-            void runOcrForBox(boxId, rect);
+            void runOcrForBox(boxId, rect, { expectEditorOpen: false });
           }}
           onAddPin={(x, y) => {
             if (submittingRef.current) return;
@@ -1068,6 +1124,7 @@ export function MediaAnnotationStudio({
             dispatch({ type: "add_redact", rect });
           }}
           onCancelEditor={() => {
+            cancelPendingOcr();
             clearEditingDraft();
             dispatch({ type: "close_editor" });
           }}
@@ -1075,10 +1132,14 @@ export function MediaAnnotationStudio({
             createHistorySnapshot(stateRef.current)
           }
           onChangeNoteDraft={handleChangeNoteDraft}
-          onCommitDragHistory={(snapshot) => {
+          onCommitDragHistory={(snapshot, changedRedactId) => {
             if (submittingRef.current) return;
             setConfirmingDiscard(false);
-            dispatch({ type: "push_history_snapshot", snapshot });
+            dispatch({
+              changedRedactId,
+              snapshot,
+              type: "push_history_snapshot",
+            });
           }}
           onCommitNoteDraft={() => {
             if (submittingRef.current) return;
@@ -1086,7 +1147,7 @@ export function MediaAnnotationStudio({
           }}
           onDeleteAnnotation={(id) => {
             if (submittingRef.current) return;
-            if (ocrBusyBoxId === id) {
+            if (ocrTargetBoxIdRef.current === id) {
               cancelPendingOcr();
             }
             if (editingDraftRef.current?.id === id) {
@@ -1115,15 +1176,22 @@ export function MediaAnnotationStudio({
           }}
           onScanBoxText={(box: BoxAnnotation) => {
             if (submittingRef.current) return;
-            void runOcrForBox(box.id, {
-              height: box.height,
-              width: box.width,
-              x: box.x,
-              y: box.y,
-            });
+            void runOcrForBox(
+              box.id,
+              {
+                height: box.height,
+                width: box.width,
+                x: box.x,
+                y: box.y,
+              },
+              { expectEditorOpen: true },
+            );
           }}
           onSelectAnnotation={(id, openEditor) => {
             if (submittingRef.current) return;
+            if (ocrTargetBoxIdRef.current !== null) {
+              cancelPendingOcr();
+            }
             if (
               stateRef.current.editingId !== null &&
               (stateRef.current.editingId !== id || !openEditor)
@@ -1137,11 +1205,12 @@ export function MediaAnnotationStudio({
           }}
           onUpdateBox={(id, rect) => {
             if (submittingRef.current) return;
-            if (ocrBusyBoxId === id) cancelPendingOcr();
+            if (ocrTargetBoxIdRef.current === id) cancelPendingOcr();
             dispatch({ type: "update_box", id, rect, recordHistory: false });
           }}
           onUpdateRedact={(id, rect) => {
             if (submittingRef.current) return;
+            if (ocrTargetBoxIdRef.current !== null) cancelPendingOcr();
             dispatch({ type: "update_redact", id, rect, recordHistory: false });
           }}
           selectedId={state.selectedId}

@@ -21,6 +21,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  MAX_ASR_DURATION_SECONDS,
   filterTranscriptSegments,
   transcribeVideoUrlLocally,
   type StudioLocalAsrErrorReason,
@@ -135,11 +136,13 @@ function localAsrDrawerReducer(
 }
 
 function VideoLocalAsrDrawer({
+  durationSec,
   localAsrRunner,
   localModelsHref,
   onSeek,
   videoUrl,
 }: {
+  readonly durationSec?: number;
   readonly localAsrRunner: (
     input: TranscribeVideoLocallyInput,
   ) => Promise<StudioLocalAsrResult>;
@@ -151,6 +154,11 @@ function VideoLocalAsrDrawer({
   const [asr, dispatch] = useReducer(localAsrDrawerReducer, INITIAL_ASR_STATE);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
+  const durationSecRef = useRef(durationSec);
+
+  useEffect(() => {
+    durationSecRef.current = durationSec;
+  }, [durationSec]);
 
   const cancelScan = useCallback(() => {
     seqRef.current += 1;
@@ -170,7 +178,12 @@ function VideoLocalAsrDrawer({
 
     let result: StudioLocalAsrResult;
     try {
+      const knownDuration = durationSecRef.current;
       result = await localAsrRunner({
+        durationSec:
+          typeof knownDuration === "number" && knownDuration > 0
+            ? knownDuration
+            : undefined,
         onProgress: (done, total) => {
           if (seq !== seqRef.current || controller.signal.aborted) return;
           dispatch({ done, total, type: "progress" });
@@ -263,15 +276,19 @@ function VideoLocalAsrDrawer({
           role="status"
         >
           <span>
-            {t(
-              asr.errorReason === "cors_restricted"
-                ? m.videoAsrCorsRestricted
-                : asr.errorReason === "audio_unsupported"
-                  ? m.videoAsrUnsupported
-                  : asr.errorReason === "no_speech"
-                    ? m.videoAsrNoSpeech
-                    : m.videoAsrUnavailable,
-            )}
+            {asr.errorReason === "audio_too_long"
+              ? t(m.videoAsrTooLong, {
+                  minutes: Math.round(MAX_ASR_DURATION_SECONDS / 60),
+                })
+              : t(
+                  asr.errorReason === "cors_restricted"
+                    ? m.videoAsrCorsRestricted
+                    : asr.errorReason === "audio_unsupported"
+                      ? m.videoAsrUnsupported
+                      : asr.errorReason === "no_speech"
+                        ? m.videoAsrNoSpeech
+                        : m.videoAsrUnavailable,
+                )}
           </span>
           {asr.errorReason === "asr_unavailable" && localModelsHref ? (
             <a
@@ -534,6 +551,7 @@ export function VideoMomentPicker({
 
       {asrOpen ? (
         <VideoLocalAsrDrawer
+          durationSec={resolvedDuration > 0 ? resolvedDuration : undefined}
           key={videoUrl}
           localAsrRunner={localAsrRunner}
           localModelsHref={localModelsHref}

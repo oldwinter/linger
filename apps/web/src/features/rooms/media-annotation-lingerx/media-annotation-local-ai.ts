@@ -16,15 +16,20 @@ import {
 import {
   clampBoxRect,
   computeScaledDimensions,
+  isRectFullyCoveredByRedactions,
   type NormalizedBoxRect,
 } from "./media-annotation-model";
+import { computePixelRedactionRect } from "./media-annotation-redaction";
 import { isCanvasSecurityError } from "./media-annotation-video-capture";
 
 const MAX_OCR_CROP_EDGE_PX = 2048;
-const MAX_VIDEO_ASR_FETCH_BYTES = 100 * 1024 * 1024; // 100 MiB renderer safety cap
+const OCR_REDACTION_FILL = "#0f172a";
+export const MAX_VIDEO_ASR_FETCH_BYTES = 100 * 1024 * 1024; // 100 MiB renderer safety cap
 const TARGET_ASR_SAMPLE_RATE_HZ = 16_000;
 const MAX_ASR_WINDOW_SEC = 8;
 const MAX_ASR_WINDOWS = 60;
+export const MAX_ASR_DURATION_SECONDS = MAX_ASR_WINDOW_SEC * MAX_ASR_WINDOWS; // 480s (8 min)
+const MAX_DECODED_PCM_SAMPLES = MAX_ASR_DURATION_SECONDS * 96_000;
 const SILENCE_RMS_THRESHOLD = 0.0015;
 
 export interface StudioLocalOcrSuccess {
@@ -41,6 +46,7 @@ export type StudioLocalOcrErrorReason =
   | "cors_restricted"
   | "crop_failed"
   | "model_unavailable"
+  | "redacted"
   | "update_required"
   | "request_failed";
 
@@ -60,6 +66,7 @@ export interface StudioLocalOcrInput {
   readonly naturalHeight: number;
   readonly naturalWidth: number;
   readonly rect: NormalizedBoxRect;
+  readonly redactions?: readonly NormalizedBoxRect[];
   readonly signal?: AbortSignal;
   readonly source: CanvasImageSource;
   readonly tenantId: string | null;
@@ -75,6 +82,7 @@ export interface VideoTranscriptSegment {
 export type StudioLocalAsrErrorReason =
   | "aborted"
   | "asr_unavailable"
+  | "audio_too_long"
   | "audio_unsupported"
   | "cors_restricted"
   | "no_speech";
@@ -103,6 +111,7 @@ export interface StudioLocalAsrClipResponse {
 
 export interface TranscribeVideoLocallyInput {
   readonly audioContextFactory?: () => AudioContext;
+  readonly durationSec?: number;
   readonly fetchImpl?: typeof fetch;
   readonly language?: string;
   readonly onProgress?: (completed: number, total: number) => void;
@@ -157,13 +166,15 @@ function estimateBase64ByteLength(base64: string): number {
 
 /**
  * Crops the normalized rectangle from the loaded image/frame onto a local
- * offscreen `<canvas>` and encodes it as a PNG base64 payload bounded within
- * the local OCR endpoint's 2.5 MiB live cap.
+ * offscreen `<canvas>`, burns opaque solid blackout over every intersecting
+ * active-frame redaction mask before encoding, and encodes it as a PNG base64
+ * payload bounded within the local OCR endpoint's 2.5 MiB live cap.
  */
 export function cropNormalizedBoxToPngBase64(input: {
   readonly naturalHeight: number;
   readonly naturalWidth: number;
   readonly rect: NormalizedBoxRect;
+  readonly redactions?: readonly NormalizedBoxRect[];
   readonly source: CanvasImageSource;
 }):
   | {
@@ -175,11 +186,19 @@ export function cropNormalizedBoxToPngBase64(input: {
     }
   | {
       readonly ok: false;
-      readonly reason: "cors_restricted" | "crop_failed";
+      readonly reason: "cors_restricted" | "crop_failed" | "redacted";
     } {
   const safeW = Math.max(1, Math.round(input.naturalWidth));
   const safeH = Math.max(1, Math.round(input.naturalHeight));
   const clamped = clampBoxRect(input.rect);
+  const redactions = input.redactions ?? [];
+
+  if (
+    redactions.length > 0 &&
+    isRectFullyCoveredByRedactions(clamped, redactions)
+  ) {
+    return { ok: false, reason: "redacted" };
+  }
 
   const sx = Math.max(0, Math.min(safeW - 1, Math.floor(clamped.x * safeW)));
   const sy = Math.max(0, Math.min(safeH - 1, Math.floor(clamped.y * safeH)));
@@ -191,6 +210,26 @@ export function cropNormalizedBoxToPngBase64(input: {
     1,
     Math.min(safeH - sy, Math.ceil(clamped.height * safeH)),
   );
+
+  const maskIntersections: {
+    readonly ix0: number;
+    readonly ix1: number;
+    readonly iy0: number;
+    readonly iy1: number;
+  }[] = [];
+  for (const mask of redactions) {
+    const maskPx = computePixelRedactionRect(mask, safeW, safeH);
+    const ix0 = Math.max(sx, maskPx.x);
+    const iy0 = Math.max(sy, maskPx.y);
+    const ix1 = Math.min(sx + sw, maskPx.x + maskPx.width);
+    const iy1 = Math.min(sy + sh, maskPx.y + maskPx.height);
+    if (ix1 > ix0 && iy1 > iy0) {
+      if (ix0 <= sx && iy0 <= sy && ix1 >= sx + sw && iy1 >= sy + sh) {
+        return { ok: false, reason: "redacted" };
+      }
+      maskIntersections.push({ ix0, ix1, iy0, iy1 });
+    }
+  }
 
   const edgeLimits = [MAX_OCR_CROP_EDGE_PX, 1280, 768, 512] as const;
 
@@ -206,6 +245,27 @@ export function cropNormalizedBoxToPngBase64(input: {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(input.source, sx, sy, sw, sh, 0, 0, width, height);
+
+      if (maskIntersections.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = OCR_REDACTION_FILL;
+        for (const hit of maskIntersections) {
+          const cx0 = Math.max(0, Math.floor(((hit.ix0 - sx) / sw) * width));
+          const cy0 = Math.max(0, Math.floor(((hit.iy0 - sy) / sh) * height));
+          const cx1 = Math.min(width, Math.ceil(((hit.ix1 - sx) / sw) * width));
+          const cy1 = Math.min(
+            height,
+            Math.ceil(((hit.iy1 - sy) / sh) * height),
+          );
+          if (cx1 > cx0 && cy1 > cy0) {
+            ctx.fillRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+          }
+        }
+        ctx.restore();
+      }
+
       const dataUrl = canvas.toDataURL("image/png");
       if (!dataUrl || dataUrl === "data:,") {
         return { ok: false, reason: "crop_failed" };
@@ -277,6 +337,13 @@ export async function runStudioLocalOcr(
   if (input.signal?.aborted) {
     return { ok: false, reason: "aborted" };
   }
+  const redactions = input.redactions ?? [];
+  if (
+    redactions.length > 0 &&
+    isRectFullyCoveredByRedactions(input.rect, redactions)
+  ) {
+    return { ok: false, reason: "redacted" };
+  }
   if (!input.client || !input.tenantId) {
     return { ok: false, reason: "model_unavailable" };
   }
@@ -285,6 +352,7 @@ export async function runStudioLocalOcr(
     naturalHeight: input.naturalHeight,
     naturalWidth: input.naturalWidth,
     rect: input.rect,
+    redactions,
     source: input.source,
   });
   if (!cropped.ok) {
@@ -340,18 +408,52 @@ export async function runStudioLocalOcr(
   }
 }
 
-function mixAudioBufferToMono(buffer: AudioBuffer): Float32Array {
+function mixAndResampleAudioBufferTo16k(buffer: AudioBuffer): Float32Array {
   const channels = buffer.numberOfChannels;
-  if (channels <= 1) {
-    return buffer.getChannelData(0);
-  }
   const length = buffer.length;
-  const out = new Float32Array(length);
-  for (let ch = 0; ch < channels; ch += 1) {
-    const channelData = buffer.getChannelData(ch);
-    for (let i = 0; i < length; i += 1) {
-      out[i] = (out[i] ?? 0) + (channelData[i] ?? 0) / channels;
+  const sourceRateHz = buffer.sampleRate;
+  if (channels <= 0 || length <= 0 || sourceRateHz <= 0) {
+    return new Float32Array(0);
+  }
+  if (channels === 1) {
+    const mono = buffer.getChannelData(0);
+    if (sourceRateHz === TARGET_ASR_SAMPLE_RATE_HZ) {
+      // Copy into a standalone 16 kHz buffer so the decoded AudioBuffer can be released promptly.
+      return new Float32Array(mono);
     }
+    return resampleMonoPcmTo16k(mono, sourceRateHz);
+  }
+
+  const channelData: Float32Array[] = [];
+  for (let ch = 0; ch < channels; ch += 1) {
+    channelData.push(buffer.getChannelData(ch));
+  }
+  if (sourceRateHz === TARGET_ASR_SAMPLE_RATE_HZ) {
+    const out = new Float32Array(length);
+    for (let ch = 0; ch < channels; ch += 1) {
+      const data = channelData[ch]!;
+      for (let i = 0; i < length; i += 1) {
+        out[i] = (out[i] ?? 0) + (data[i] ?? 0) / channels;
+      }
+    }
+    return out;
+  }
+
+  const ratio = sourceRateHz / TARGET_ASR_SAMPLE_RATE_HZ;
+  const outputLength = Math.max(1, Math.round(length / ratio));
+  const out = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const pos = i * ratio;
+    const left = Math.floor(pos);
+    const right = Math.min(length - 1, left + 1);
+    const frac = pos - left;
+    const invFrac = 1 - frac;
+    let mixed = 0;
+    for (let ch = 0; ch < channels; ch += 1) {
+      const data = channelData[ch]!;
+      mixed += (data[left] ?? 0) * invFrac + (data[right] ?? 0) * frac;
+    }
+    out[i] = mixed / channels;
   }
   return out;
 }
@@ -521,9 +623,14 @@ async function readResponseArrayBufferWithLimit(
   | { readonly ok: true; readonly buffer: ArrayBuffer }
   | { readonly ok: false; readonly reason: "aborted" | "too_large" }
 > {
+  if (signal?.aborted) {
+    await response.body?.cancel?.().catch(() => {});
+    return { ok: false, reason: "aborted" };
+  }
+
   const rawLength = response.headers?.get?.("content-length");
   if (rawLength) {
-    const declared = Number(rawLength);
+    const declared = Number(rawLength.trim());
     if (Number.isFinite(declared) && declared > maxBytes) {
       await response.body?.cancel?.().catch(() => {});
       return { ok: false, reason: "too_large" };
@@ -546,6 +653,7 @@ async function readResponseArrayBufferWithLimit(
     while (true) {
       if (signal?.aborted) {
         await reader.cancel().catch(() => {});
+        chunks.length = 0;
         return { ok: false, reason: "aborted" };
       }
       const { done, value } = await reader.read();
@@ -554,6 +662,7 @@ async function readResponseArrayBufferWithLimit(
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
+        chunks.length = 0;
         return { ok: false, reason: "too_large" };
       }
       chunks.push(value);
@@ -564,11 +673,126 @@ async function readResponseArrayBufferWithLimit(
 
   const merged = new Uint8Array(totalBytes);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]!;
     merged.set(chunk, offset);
     offset += chunk.byteLength;
+    chunks[i] = new Uint8Array(0);
   }
+  chunks.length = 0;
   return { buffer: merged.buffer, ok: true };
+}
+
+async function fetchBoundedVideoAudioBytes(input: {
+  readonly fetchImpl: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly videoUrl: string;
+}): Promise<
+  | { readonly ok: true; readonly buffer: ArrayBuffer }
+  | {
+      readonly ok: false;
+      readonly detail?: string;
+      readonly reason: StudioLocalAsrErrorReason;
+    }
+> {
+  try {
+    const response = await input.fetchImpl(input.videoUrl, {
+      credentials: "same-origin",
+      signal: input.signal,
+    });
+    if (!response.ok) {
+      return {
+        detail: `Video audio fetch failed (${response.status})`,
+        ok: false,
+        reason: "audio_unsupported",
+      };
+    }
+    const readOutcome = await readResponseArrayBufferWithLimit(
+      response,
+      MAX_VIDEO_ASR_FETCH_BYTES,
+      input.signal,
+    );
+    if (!readOutcome.ok) {
+      return readOutcome.reason === "aborted"
+        ? { ok: false, reason: "aborted" }
+        : {
+            detail: "Video exceeds the 100 MiB local audio indexing limit.",
+            ok: false,
+            reason: "audio_unsupported",
+          };
+    }
+    return { buffer: readOutcome.buffer, ok: true };
+  } catch (error) {
+    if (input.signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    return {
+      detail: errorMessageText(error),
+      ok: false,
+      reason: "cors_restricted",
+    };
+  }
+}
+
+async function extractBoundedSpeechWindows(input: {
+  readonly audioContextFactory: () => AudioContext;
+  readonly fetchImpl: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly videoUrl: string;
+}): Promise<
+  | { readonly ok: true; readonly windows: SpeechAudioWindow[] }
+  | {
+      readonly ok: false;
+      readonly detail?: string;
+      readonly reason: StudioLocalAsrErrorReason;
+    }
+> {
+  const fetchOutcome = await fetchBoundedVideoAudioBytes(input);
+  if (!fetchOutcome.ok) return fetchOutcome;
+  if (input.signal?.aborted) return { ok: false, reason: "aborted" };
+
+  let audioContext: AudioContext | undefined;
+  try {
+    audioContext = input.audioContextFactory();
+    const decoded = await audioContext.decodeAudioData(fetchOutcome.buffer);
+    if (input.signal?.aborted) return { ok: false, reason: "aborted" };
+
+    const reportedDuration =
+      Number.isFinite(decoded.duration) && decoded.duration > 0
+        ? decoded.duration
+        : 0;
+    const computedDuration =
+      Number.isFinite(decoded.sampleRate) &&
+      decoded.sampleRate > 0 &&
+      Number.isFinite(decoded.length) &&
+      decoded.length > 0
+        ? decoded.length / decoded.sampleRate
+        : 0;
+    const decodedDurationSec = Math.max(reportedDuration, computedDuration);
+
+    if (
+      decodedDurationSec > MAX_ASR_DURATION_SECONDS ||
+      decoded.length > MAX_DECODED_PCM_SAMPLES
+    ) {
+      return {
+        detail: `Decoded audio exceeds the ${MAX_ASR_DURATION_SECONDS}s local audio indexing limit.`,
+        ok: false,
+        reason: "audio_too_long",
+      };
+    }
+
+    const pcm16k = mixAndResampleAudioBufferTo16k(decoded);
+    const windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
+    return { ok: true, windows };
+  } catch (error) {
+    return {
+      detail: errorMessageText(error),
+      ok: false,
+      reason: "audio_unsupported",
+    };
+  } finally {
+    await audioContext?.close?.().catch(() => {});
+  }
 }
 
 /**
@@ -591,6 +815,18 @@ export async function transcribeVideoUrlLocally(
     };
   }
 
+  if (
+    typeof input.durationSec === "number" &&
+    Number.isFinite(input.durationSec) &&
+    input.durationSec > MAX_ASR_DURATION_SECONDS
+  ) {
+    return {
+      detail: `Video duration exceeds the ${MAX_ASR_DURATION_SECONDS}s local audio indexing limit.`,
+      ok: false,
+      reason: "audio_too_long",
+    };
+  }
+
   const AudioCtx =
     input.audioContextFactory ??
     (typeof AudioContext !== "undefined" ? () => new AudioContext() : null);
@@ -603,67 +839,16 @@ export async function transcribeVideoUrlLocally(
     return { ok: false, reason: "audio_unsupported" };
   }
 
-  let arrayBuffer: ArrayBuffer;
-  try {
-    const response = await fetchImpl(input.videoUrl, {
-      credentials: "same-origin",
-      signal: input.signal,
-    });
-    if (!response.ok) {
-      return {
-        detail: `Video audio fetch failed (${response.status})`,
-        ok: false,
-        reason: "cors_restricted",
-      };
-    }
-    const readOutcome = await readResponseArrayBufferWithLimit(
-      response,
-      MAX_VIDEO_ASR_FETCH_BYTES,
-      input.signal,
-    );
-    if (!readOutcome.ok) {
-      return readOutcome.reason === "aborted"
-        ? { ok: false, reason: "aborted" }
-        : {
-            detail: "Video exceeds the 100 MiB local audio indexing limit.",
-            ok: false,
-            reason: "audio_unsupported",
-          };
-    }
-    arrayBuffer = readOutcome.buffer;
-  } catch (error) {
-    if (input.signal?.aborted) {
-      return { ok: false, reason: "aborted" };
-    }
-    return {
-      detail: errorMessageText(error),
-      ok: false,
-      reason: "cors_restricted",
-    };
+  const extraction = await extractBoundedSpeechWindows({
+    audioContextFactory: AudioCtx,
+    fetchImpl,
+    signal: input.signal,
+    videoUrl: input.videoUrl,
+  });
+  if (!extraction.ok) {
+    return extraction;
   }
-
-  if (input.signal?.aborted) {
-    return { ok: false, reason: "aborted" };
-  }
-
-  let windows: SpeechAudioWindow[];
-  let audioContext: AudioContext | undefined;
-  try {
-    audioContext = AudioCtx();
-    const decoded = await audioContext.decodeAudioData(arrayBuffer);
-    if (input.signal?.aborted) return { ok: false, reason: "aborted" };
-    const mono = mixAudioBufferToMono(decoded);
-    const pcm16k = resampleMonoPcmTo16k(mono, decoded.sampleRate);
-    windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
-  } catch (error) {
-    return {
-      detail: errorMessageText(error),
-      ok: false,
-      reason: "audio_unsupported",
-    };
-  } finally {
-    await audioContext?.close().catch(() => {});
-  }
+  const windows = extraction.windows;
 
   if (windows.length === 0) {
     return { ok: false, reason: "no_speech" };

@@ -23,6 +23,9 @@ import { setLanguage } from "@/i18n/language";
 import * as canvasModule from "../media-annotation-canvas";
 import { resolveTimestampBadgePlacement } from "../media-annotation-geometry";
 import {
+  MAX_ASR_DURATION_SECONDS,
+  MAX_VIDEO_ASR_FETCH_BYTES,
+  cropNormalizedBoxToPngBase64,
   extractSpeechWindows,
   filterTranscriptSegments,
   isLocalOrSameOriginVideoUrl,
@@ -37,6 +40,7 @@ import {
   formatVideoAnnotationsText,
   getCalloutAnnotationCount,
   getRedactionCount,
+  isRectFullyCoveredByRedactions,
   mediaAnnotationReducer,
 } from "../media-annotation-model";
 import {
@@ -996,5 +1000,564 @@ it("keeps Voice Companion duration_ms separate from video seconds and falls back
   expect(result).toMatchObject({
     ok: true,
     segments: [{ startSec: 2, endSec: 3, text: "fallback" }],
+  });
+});
+
+describe("PR #2279 R1 regressions: OCR session cancellation, ASR memory bounds, and redaction privacy", () => {
+  it("cancels in-flight OCR on Done commit, Escape cancel, Enter commit, and selection switch without overwriting manual note or reopening editor", async () => {
+    stubStageBounds();
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 400,
+      naturalWidth: 600,
+    } as HTMLImageElement);
+
+    const pending: {
+      resolve: (result: StudioLocalOcrResult) => void;
+      signal: AbortSignal | undefined;
+    }[] = [];
+    const ocrRunner = vi.fn(
+      (input: Parameters<typeof runStudioLocalOcr>[0]) =>
+        new Promise<StudioLocalOcrResult>((resolve) => {
+          pending.push({ resolve, signal: input.signal });
+        }),
+    );
+
+    render(
+      <MediaAnnotationStudio
+        localOcrRunner={ocrRunner}
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          filename: "editor-race.png",
+          kind: "image",
+          src: "data:image/png;base64,AAA",
+        }}
+        sessionId={10}
+        tenantId="demo"
+      />,
+    );
+
+    // Draw box #1 and commit a manual note.
+    fireEvent.click(screen.getByTestId("media-annotation-tool-box"));
+    const stage = screen.getByTestId("media-annotation-stage");
+    dragOnStage(stage, { x: 40, y: 40 }, { x: 220, y: 120 });
+
+    fireEvent.change(screen.getByTestId("media-annotation-note-input"), {
+      target: { value: "Keep manual note" },
+    });
+    fireEvent.click(screen.getByTestId("media-annotation-note-confirm"));
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+
+    // Case 1: Reopen box, start Scan text, then click Done before OCR resolves.
+    const boxButton = within(
+      screen.getByTestId("annotation-box-1"),
+    ).getAllByRole("button")[0]!;
+    fireEvent.keyDown(boxButton, { key: "Enter" });
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "Keep manual note",
+    );
+
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(pending[0]!.signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByTestId("media-annotation-note-confirm"));
+    expect(pending[0]!.signal?.aborted).toBe(true);
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+    expect(screen.queryByTestId("media-annotation-ocr-banner")).toBeNull();
+
+    await act(async () => {
+      pending[0]!.resolve({
+        latencyMs: 55,
+        lineCount: 1,
+        ok: true,
+        provider: "cpu",
+        text: "STALE OCR OVERWRITE 1",
+      });
+    });
+
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+    expect(screen.queryByTestId("media-annotation-ocr-banner")).toBeNull();
+
+    // Case 2: Reopen box (verify manual note survived), start Scan text, then press Escape.
+    fireEvent.keyDown(boxButton, { key: "Enter" });
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "Keep manual note",
+    );
+
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1]!.signal?.aborted).toBe(false);
+
+    fireEvent.keyDown(screen.getByTestId("media-annotation-note-input"), {
+      key: "Escape",
+    });
+    expect(pending[1]!.signal?.aborted).toBe(true);
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+
+    await act(async () => {
+      pending[1]!.resolve({
+        latencyMs: 65,
+        lineCount: 1,
+        ok: true,
+        provider: "cpu",
+        text: "STALE OCR OVERWRITE 2",
+      });
+    });
+
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+
+    // Case 3: Add pin #2, reopen box #1, start Scan text, then switch selection to pin #2.
+    fireEvent.click(screen.getByTestId("media-annotation-tool-pin"));
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 420,
+      clientY: 260,
+      pointerId: 2,
+    });
+    fireEvent.click(screen.getByTestId("media-annotation-note-confirm"));
+
+    fireEvent.keyDown(boxButton, { key: "Enter" });
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "Keep manual note",
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(pending).toHaveLength(3));
+
+    fireEvent.keyDown(screen.getByTestId("annotation-pin-2"), { key: "Enter" });
+    expect(pending[2]!.signal?.aborted).toBe(true);
+    await act(async () => {
+      pending[2]!.resolve({
+        latencyMs: 70,
+        lineCount: 1,
+        ok: true,
+        provider: "cpu",
+        text: "STALE OCR OVERWRITE 3",
+      });
+    });
+
+    // Pin #2 stays open (empty note), and box #1 still preserves "Keep manual note".
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue("");
+    fireEvent.keyDown(boxButton, { key: "Enter" });
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "Keep manual note",
+    );
+
+    // Case 4: Modal close button while editor is open closes editor and cancels pending OCR.
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(pending).toHaveLength(4));
+    expect(pending[3]!.signal?.aborted).toBe(false);
+    fireEvent.click(screen.getByTestId("media-annotation-close"));
+    expect(pending[3]!.signal?.aborted).toBe(true);
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+    await act(async () => {
+      pending[3]!.resolve({
+        latencyMs: 75,
+        lineCount: 1,
+        ok: true,
+        provider: "cpu",
+        text: "STALE OCR OVERWRITE 4",
+      });
+    });
+    expect(screen.queryByTestId("media-annotation-note-input")).toBeNull();
+
+    // Case 5: Happy path — staying in the open editor lets OCR fill the note cleanly.
+    fireEvent.keyDown(boxButton, { key: "Enter" });
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "Keep manual note",
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(pending).toHaveLength(5));
+    await act(async () => {
+      pending[4]!.resolve({
+        latencyMs: 42,
+        lineCount: 1,
+        ok: true,
+        provider: "cpu",
+        text: "Fresh OCR text",
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+        "Fresh OCR text",
+      ),
+    );
+  });
+
+  it("rejects over-budget video ASR before fetch/decode, rejects post-decode long audio before PCM mixing, and enforces Content-Length before reading body", async () => {
+    // 1. Pre-decode duration guard: 0 fetch calls, 0 AudioContext calls.
+    const fetchSpy = vi.fn<typeof fetch>();
+    const audioCtxSpy = vi.fn();
+    const preDecodeRejected = await transcribeVideoUrlLocally({
+      audioContextFactory: audioCtxSpy,
+      durationSec: MAX_ASR_DURATION_SECONDS + 1,
+      fetchImpl: fetchSpy,
+      videoUrl: "blob:http://localhost/long-meeting",
+    });
+    expect(preDecodeRejected).toMatchObject({
+      ok: false,
+      reason: "audio_too_long",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(audioCtxSpy).not.toHaveBeenCalled();
+
+    // 2. UI check: VideoLocalAsrDrawer passes durationSec and shows calm notice without fetching.
+    const uiFetchSpy = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", uiFetchSpy);
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          durationSec: 600,
+          filename: "hour-long-call.mp4",
+          initialTimestampSec: 0,
+          kind: "video",
+          videoUrl: "blob:http://localhost/hour-long-call",
+        }}
+        sessionId={11}
+        tenantId="demo"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-video-asr-toggle"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("media-annotation-video-asr-notice"),
+      ).toHaveTextContent(
+        "This video is longer than 8 minutes. Local voice search supports clips up to 8 minutes to keep your browser responsive.",
+      ),
+    );
+    expect(uiFetchSpy).not.toHaveBeenCalled();
+
+    // 3. Post-decode duration guard: rejects 3600s AudioBuffer BEFORE getChannelData / mixing / resampling / ASR.
+    const getChannelDataSpy = vi.fn(() => new Float32Array(0));
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    const transcribeClipSpy = vi.fn();
+    const postDecodeRejected = await transcribeVideoUrlLocally({
+      audioContextFactory: () =>
+        ({
+          close: closeSpy,
+          decodeAudioData: vi.fn().mockResolvedValue({
+            duration: 3600,
+            getChannelData: getChannelDataSpy,
+            length: 3600 * 48_000,
+            numberOfChannels: 2,
+            sampleRate: 48_000,
+          }),
+        }) as unknown as AudioContext,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: async () => new ArrayBuffer(32),
+        ok: true,
+      }) as typeof fetch,
+      transcribeClip: transcribeClipSpy,
+      videoUrl: "blob:http://localhost/unknown-duration-recording",
+    });
+    expect(postDecodeRejected).toMatchObject({
+      ok: false,
+      reason: "audio_too_long",
+    });
+    expect(getChannelDataSpy).not.toHaveBeenCalled();
+    expect(transcribeClipSpy).not.toHaveBeenCalled();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Content-Length > maxBytes rejects before reading arrayBuffer in no-stream-reader fallback.
+    const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(16));
+    const oversizedNoReader = await transcribeVideoUrlLocally({
+      audioContextFactory: () => ({}) as AudioContext,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: arrayBufferSpy,
+        body: null,
+        headers: new Headers({
+          "content-length": String(MAX_VIDEO_ASR_FETCH_BYTES + 1),
+        }),
+        ok: true,
+      }) as typeof fetch,
+      videoUrl: "blob:http://localhost/huge-no-stream",
+    });
+    expect(oversizedNoReader).toMatchObject({
+      ok: false,
+      reason: "audio_unsupported",
+    });
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    // 5. Same-origin HTTP 404 is not misreported as cors_restricted.
+    const http404 = await transcribeVideoUrlLocally({
+      audioContextFactory: () => ({}) as AudioContext,
+      fetchImpl: vi.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+      }) as typeof fetch,
+      videoUrl: "/v0/attachments/missing-clip",
+    });
+    expect(http404).toMatchObject({
+      ok: false,
+      reason: "audio_unsupported",
+    });
+  });
+
+  it("burns opaque redaction masks onto OCR crop canvas before PNG export and short-circuits fully masked OCR boxes", async () => {
+    // 1. Partial overlap: verify pixel-exact opaque wipe on intersection before toDataURL.
+    const { ctx, pixels } = createPixelBackedContext(40, 40);
+    const callOrder: string[] = [];
+    const origFillRect = ctx.fillRect;
+    ctx.fillRect = vi.fn((x: number, y: number, w: number, h: number) => {
+      callOrder.push("fillRect");
+      return origFillRect(x, y, w, h);
+    });
+    (ctx as unknown as Record<string, unknown>).drawImage = vi.fn(() => {
+      callOrder.push("drawImage");
+      // Fill crop canvas with bright white "secret + visible" pixels (255,255,255,255).
+      pixels.fill(255);
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(
+      () => {
+        callOrder.push("toDataURL");
+        return "data:image/png;base64,AAAA";
+      },
+    );
+
+    const crop = cropNormalizedBoxToPngBase64({
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.4, width: 0.4, x: 0.2, y: 0.2 },
+      redactions: [{ height: 0.4, width: 0.2, x: 0.2, y: 0.2 }],
+      source: {} as HTMLImageElement,
+    });
+    expect(crop.ok).toBe(true);
+    expect(callOrder).toEqual(["drawImage", "fillRect", "toDataURL"]);
+
+    // Left half [0..20) x [0..40) must be completely wiped to opaque #0f172a (15,23,42,255).
+    for (let py = 0; py < 40; py += 1) {
+      for (let px = 0; px < 20; px += 1) {
+        const idx = (py * 40 + px) * 4;
+        expect(Array.from(pixels.slice(idx, idx + 4))).toEqual([
+          15, 23, 42, 255,
+        ]);
+      }
+      // Unmasked right half [20..40) remains intact.
+      for (let px = 20; px < 40; px += 1) {
+        const idx = (py * 40 + px) * 4;
+        expect(Array.from(pixels.slice(idx, idx + 4))).toEqual([
+          255, 255, 255, 255,
+        ]);
+      }
+    }
+
+    // 2. Full coverage (single mask or union of two masks) short-circuits with zero OCR calls.
+    expect(
+      isRectFullyCoveredByRedactions(
+        { height: 0.2, width: 0.4, x: 0.2, y: 0.2 },
+        [
+          { height: 0.2, width: 0.2, x: 0.2, y: 0.2 },
+          { height: 0.2, width: 0.2, x: 0.4, y: 0.2 },
+        ],
+      ),
+    ).toBe(true);
+
+    const postSpy = vi.fn();
+    const fullyMaskedOcr = await runStudioLocalOcr({
+      client: {
+        api: { POST: postSpy },
+      } as unknown as Parameters<typeof runStudioLocalOcr>[0]["client"],
+      computerId: "local",
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.2, width: 0.3, x: 0.2, y: 0.2 },
+      redactions: [{ height: 0.4, width: 0.4, x: 0.15, y: 0.15 }],
+      source: {} as HTMLImageElement,
+      tenantId: "demo",
+    });
+    expect(fullyMaskedOcr).toEqual({ ok: false, reason: "redacted" });
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // 3. Studio end-to-end: dragging OCR inside a redaction mask skips OCR; partial overlap forwards active redactions.
+    stubStageBounds();
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 400,
+      naturalWidth: 600,
+    } as HTMLImageElement);
+    const studioOcrRunner = vi.fn<
+      (
+        input: Parameters<typeof runStudioLocalOcr>[0],
+      ) => Promise<StudioLocalOcrResult>
+    >(async () => ({
+      latencyMs: 30,
+      lineCount: 1,
+      ok: true,
+      provider: "cpu",
+      text: "Visible suffix only",
+    }));
+
+    render(
+      <MediaAnnotationStudio
+        localOcrRunner={studioOcrRunner}
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          filename: "secrets.png",
+          kind: "image",
+          src: "data:image/png;base64,AAA",
+        }}
+        sessionId={12}
+        tenantId="demo"
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    // Draw mosaic mask over [60..240] x [60..140].
+    fireEvent.keyDown(window, { key: "3" });
+    dragOnStage(stage, { x: 60, y: 60 }, { x: 240, y: 140 });
+
+    // Drag OCR strictly inside the mosaic mask -> short-circuits with 0 OCR runner calls.
+    fireEvent.keyDown(window, { key: "4" });
+    dragOnStage(stage, { x: 80, y: 70 }, { x: 200, y: 130 });
+    expect(studioOcrRunner).not.toHaveBeenCalled();
+    expect(screen.getByTestId("media-annotation-ocr-banner")).toHaveTextContent(
+      "This area is covered by a privacy mask, so local OCR was skipped.",
+    );
+
+    // Drag OCR partially overlapping the mask -> passes active redactions into localOcrRunner.
+    dragOnStage(stage, { x: 180, y: 70 }, { x: 360, y: 130 });
+    await waitFor(() => expect(studioOcrRunner).toHaveBeenCalledTimes(1));
+    expect(studioOcrRunner.mock.calls[0]![0].redactions).toEqual([
+      expect.objectContaining({
+        height: expect.closeTo(0.2, 2),
+        width: expect.closeTo(0.3, 2),
+        x: expect.closeTo(0.1, 2),
+        y: expect.closeTo(0.15, 2),
+      }),
+    ]);
+  });
+
+  it("omits redacted callouts from exported image/video prompts and clears stale OCR notes when a mask is later added over them", () => {
+    const mask: RedactAnnotation = {
+      height: 0.3,
+      id: "redact-1",
+      kind: "redact",
+      note: "",
+      number: 1,
+      width: 0.3,
+      x: 0.1,
+      y: 0.1,
+    };
+    const annotations = [
+      mask,
+      {
+        height: 0.2,
+        id: "box-covered",
+        kind: "box" as const,
+        note: "sk-live-secret-token",
+        number: 1,
+        width: 0.2,
+        x: 0.15,
+        y: 0.15,
+      },
+      {
+        id: "pin-covered",
+        kind: "pin" as const,
+        note: "Hidden SSN",
+        number: 2,
+        x: 0.2,
+        y: 0.2,
+      },
+      {
+        height: 0.2,
+        id: "box-visible",
+        kind: "box" as const,
+        note: "Align submit button",
+        number: 3,
+        width: 0.2,
+        x: 0.6,
+        y: 0.6,
+      },
+      {
+        id: "pin-visible",
+        kind: "pin" as const,
+        note: "Check footer copy",
+        number: 4,
+        x: 0.8,
+        y: 0.8,
+      },
+    ];
+
+    const imageText = formatImageAnnotationsText({
+      annotations,
+      emptyNoteFallback: "Marked area",
+      header: "Annotations:",
+    });
+    expect(imageText).toBe(
+      "Annotations:\n3. Align submit button\n4. Check footer copy",
+    );
+    expect(imageText).not.toContain("sk-live-secret-token");
+    expect(imageText).not.toContain("Hidden SSN");
+
+    const videoText = formatVideoAnnotationsText({
+      emptyNoteFallback: "Marked area",
+      frames: [
+        {
+          annotations: [mask, annotations[1]!],
+          dataUrl: "data:image/png;base64,AAA",
+          id: "frame-redacted-only",
+          naturalHeight: 400,
+          naturalWidth: 600,
+          timestampSec: 5,
+        },
+        {
+          annotations,
+          dataUrl: "data:image/png;base64,BBB",
+          id: "frame-mixed",
+          naturalHeight: 400,
+          naturalWidth: 600,
+          timestampSec: 12,
+        },
+      ],
+    });
+    expect(videoText).toBe(
+      "[00:12] #3 Align submit button\n[00:12] #4 Check footer copy",
+    );
+    expect(videoText).not.toContain("sk-live-secret-token");
+    expect(videoText).not.toContain("00:05");
+
+    // Post-OCR redaction: adding a mask overlapping an OCR-populated box clears the stale OCR note atomically.
+    let state = createInitialImageAnnotationState({
+      naturalHeight: 400,
+      naturalWidth: 600,
+      src: "data:image/png;base64,AAA",
+    });
+    state = mediaAnnotationReducer(state, {
+      id: "ocr-box",
+      openEditor: false,
+      rect: { height: 0.2, width: 0.4, x: 0.1, y: 0.1 },
+      type: "add_box",
+    });
+    state = mediaAnnotationReducer(state, {
+      fromOcr: true,
+      id: "ocr-box",
+      note: "Password: hunter2",
+      type: "update_note",
+    });
+    // Draw a mask partially overlapping the OCR box.
+    state = mediaAnnotationReducer(state, {
+      rect: { height: 0.2, width: 0.2, x: 0.3, y: 0.1 },
+      type: "add_redact",
+    });
+    const frameAfterMask = state.frames[0]!;
+    expect(frameAfterMask.annotations[0]).toMatchObject({
+      id: "ocr-box",
+      note: "",
+    });
+    expect(
+      formatImageAnnotationsText({
+        annotations: frameAfterMask.annotations,
+        emptyNoteFallback: "Marked area",
+        header: "Annotations:",
+      }),
+    ).not.toContain("hunter2");
+
+    // Single Undo removes the mask and restores the prior note cleanly.
+    const undone = mediaAnnotationReducer(state, { type: "undo" });
+    expect(undone.frames[0]!.annotations).toHaveLength(1);
+    expect(undone.frames[0]!.annotations[0]!.note).toBe("Password: hunter2");
   });
 });

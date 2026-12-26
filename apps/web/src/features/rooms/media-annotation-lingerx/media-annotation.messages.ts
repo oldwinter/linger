@@ -58,6 +58,8 @@ export const mediaAnnotationMessages = defineMessages("mediaAnnotation", {
     "Your local Computer is offline. Local OCR requires an online local Computer and never falls back to the cloud.",
   ocrCorsRestricted:
     "This external image cannot be cropped for local OCR due to security restrictions.",
+  ocrRedactedNotice:
+    "This area is covered by a privacy mask, so local OCR was skipped.",
   ocrUpdateRequired:
     "Update LingerX on this computer to use local OCR, then try again.",
   ocrFailed:
@@ -71,6 +73,8 @@ export const mediaAnnotationMessages = defineMessages("mediaAnnotation", {
   videoAsrSearchAria: "Filter video transcript keywords",
   videoAsrNoMatches: 'No transcript lines match "{query}".',
   videoAsrNoSpeech: "No speech was detected in this video track.",
+  videoAsrTooLong:
+    "This video is longer than {minutes} minutes. Local voice search supports clips up to {minutes} minutes to keep your browser responsive.",
   videoAsrUnavailable:
     "Local speech transcription (ASR) is not ready yet. No audio was sent to the cloud.",
   videoAsrCorsRestricted:

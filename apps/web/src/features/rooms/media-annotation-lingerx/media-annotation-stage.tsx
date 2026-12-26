@@ -64,7 +64,10 @@ export interface MediaAnnotationStageProps {
   readonly onCancelEditor: () => void;
   readonly onCaptureHistorySnapshot: () => AnnotationHistorySnapshot;
   readonly onChangeNoteDraft: (id: string, note: string) => void;
-  readonly onCommitDragHistory: (snapshot: AnnotationHistorySnapshot) => void;
+  readonly onCommitDragHistory: (
+    snapshot: AnnotationHistorySnapshot,
+    changedRedactId?: string,
+  ) => void;
   readonly onCommitNoteDraft: () => void;
   readonly onDeleteAnnotation: (id: string) => void;
   readonly onImageError?: () => void;
@@ -433,7 +436,12 @@ export function MediaAnnotationStage({
     if (drag && drag.pointerId === event.pointerId) {
       dragRef.current = null;
       if (drag.moved) {
-        onCommitDragHistory(drag.snapshot);
+        onCommitDragHistory(
+          drag.snapshot,
+          drag.kind === "move_redact" || drag.kind === "resize_redact"
+            ? drag.id
+            : undefined,
+        );
       } else if (drag.kind === "move_pin" || drag.kind === "move_box") {
         onSelectAnnotation(drag.id, true);
       }
