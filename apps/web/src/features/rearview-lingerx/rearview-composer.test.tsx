@@ -12,6 +12,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   MessageComposer,
   type MessageComposerHandle,
+  type MessageComposerProps,
 } from "@/features/rooms/chat/message-composer";
 import {
   clearSendShortcutPreference,
@@ -35,6 +36,7 @@ afterEach(() => {
 
 function composer(
   state: "ready" | "empty" | "loading" | "unavailable" = "ready",
+  initial: Partial<MessageComposerProps> = {},
 ) {
   const noop = vi.fn();
   vi.stubGlobal(
@@ -60,14 +62,16 @@ function composer(
   );
   const ref = createRef<MessageComposerHandle>();
   const onSend = vi.fn().mockReturnValue(false);
-  render(<MessageComposer agentWorking ref={ref} onSend={onSend} />);
+  render(
+    <MessageComposer agentWorking {...initial} ref={ref} onSend={onSend} />,
+  );
   const editor = screen.getByRole("textbox");
-  const type = (value: string) =>
+  const type = (value: string, caret = value.length) =>
     fireEvent.change(editor, {
       target: {
         value,
-        selectionStart: value.length,
-        selectionEnd: value.length,
+        selectionStart: caret,
+        selectionEnd: caret,
       },
     });
   const attach = async (prefix = "") => {
@@ -75,7 +79,16 @@ function composer(
     fireEvent.click(await screen.findByTestId("at-rearview-option-" + entry.i));
     await screen.findByTestId(chip);
   };
-  return { ref, onSend, editor, type, attach };
+  const insertBefore = async (text: string, start: number) => {
+    for (const query of ["@", "@rear", "@rearview"]) {
+      type(
+        text.slice(0, start) + query + text.slice(start),
+        start + query.length,
+      );
+    }
+    return screen.findByTestId("at-rearview-option-" + entry.i);
+  };
+  return { ref, onSend, editor, type, attach, insertBefore };
 }
 
 it.each(["empty", "loading", "unavailable"] as const)(
@@ -157,3 +170,114 @@ it("shows the only attached trail in focus writing and disables empty sending af
   await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
   expect(onSend.mock.calls[0]![0].body).toBe("Only the visible draft");
 });
+
+const alex = {
+  id: "agent-alex",
+  tenant_id: "tenant-1",
+  kind: "agent" as const,
+  display_name: "Alex Chen",
+};
+const short = { ...alex, id: "agent-short", display_name: "Alex" };
+const plan = { token: "@Plan", documentId: "doc-1" };
+const review = {
+  token: "/review",
+  target: alex.id,
+  manifestVersion: "1.0.0",
+  skillId: "review-1",
+};
+const catalog = {
+  mentionOptions: [alex, short],
+  documentOptions: [
+    { documentId: plan.documentId, name: "Plan", updatedAt: "" },
+  ],
+  skillOptions: [
+    {
+      agent: alex,
+      name: "review",
+      manifestVersion: review.manifestVersion,
+      skillId: review.skillId,
+    },
+  ],
+};
+
+it.each(["@Alex Chen", "/review", "@Plan"] as const)(
+  "preserves the selected member, skill and document when a trail is inserted before %s",
+  async (token) => {
+    const text = "@Alex Chen /review check @Plan and notify @Alex";
+    const { editor, onSend, insertBefore } = composer("ready", {
+      ...catalog,
+      initialValue: text,
+      initialMentions: [alex, short],
+      initialSkillReferences: [review],
+      initialDocumentReferences: [plan],
+    });
+    const option = await insertBefore(text, text.indexOf(token));
+    if (token === "@Plan") fireEvent.keyDown(editor, { key: "Enter" });
+    else fireEvent.click(option);
+    await screen.findByTestId(chip);
+    expect(editor).toHaveValue(text);
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    const sent = onSend.mock.calls[0]![0];
+    expect(sent.mentions).toEqual([alex, short]);
+    expect(sent.skillReferences).toEqual([review]);
+    expect(sent.documentReferences).toEqual([plan]);
+    expect(sent.body).toContain(entry.i);
+  },
+);
+
+it("keeps a picked second document attached to its original occurrence", async () => {
+  const text = "Literal @Plan linked @Plan";
+  const documents = [{ ...plan, occurrence: 1 }];
+  const { editor, onSend, insertBefore } = composer("ready", {
+    ...catalog,
+    initialValue: text,
+    initialDocumentReferences: documents,
+  });
+  fireEvent.click(await insertBefore(text, text.lastIndexOf("@Plan")));
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  expect(onSend.mock.calls[0]![0].documentReferences).toEqual(documents);
+});
+
+it.each(["literal", "edited", "deleted", "dismissed"] as const)(
+  "does not reattach a %s reference from matching text",
+  async (kind) => {
+    const text = "@Alex Chen /review check @Plan";
+    const { editor, onSend, type, insertBefore } = composer("ready", {
+      ...catalog,
+      initialValue: text,
+      ...(kind === "literal"
+        ? {}
+        : {
+            initialMentions: [alex],
+            initialDocumentReferences: [plan],
+            initialSkillReferences: [review],
+          }),
+    });
+    await insertBefore(text, 0);
+    if (kind === "dismissed") {
+      fireEvent.keyDown(editor, { key: "Escape" });
+      type("");
+      type(text);
+      await insertBefore(text, 0);
+    } else if (kind !== "literal") {
+      // Keep the query open while replacing and retyping the suffix.
+      const query = "@rearview";
+      const suffix =
+        kind === "edited" ? "@Alexandra /approve check @Other" : "";
+      type(query + suffix, query.length);
+      type(query + text, query.length);
+    }
+    fireEvent.click(await screen.findByTestId("at-rearview-option-" + entry.i));
+    await screen.findByTestId(chip);
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    const sent = onSend.mock.calls[0]![0];
+    expect(sent.mentions).toEqual([]);
+    expect(sent.documentReferences ?? []).toEqual([]);
+    expect(sent.skillReferences ?? []).toEqual([]);
+  },
+);

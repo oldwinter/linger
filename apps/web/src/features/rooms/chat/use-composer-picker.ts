@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 
 import { matchesEveryonePickerQuery } from "@/features/teamhub/everyone-mention";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
@@ -109,10 +109,18 @@ export function useComposerPicker({
   const [slashCommandQuery, setSlashCommandQuery] =
     useState<MessageMentionQuery | null>(null);
   const mentionListId = useId();
+  // Typing a temporary picker query immediately before a selected token
+  // can hide its boundary and detach the pick before the query is removed.
+  const beforeTrail = useRef<{
+    body: string;
+    start: number;
+    refs: ComposerDraft["currentReferences"];
+  } | null>(null);
   const hasNonEmptyMentionQuery = Boolean(mentionQuery?.query);
 
   /** Opens or closes the `@` picker and reports the Document query to the owner. */
   function applyMentionQuery(nextMentionQuery: MessageMentionQuery | null) {
+    if (!nextMentionQuery) beforeTrail.current = null;
     setMentionQuery((current) =>
       current &&
       nextMentionQuery &&
@@ -148,7 +156,24 @@ export function useComposerPicker({
   });
   const rearviewRaw = useAtRearviewMentions({
     closePicker,
-    draft,
+    draft: {
+      bodyRef: draft.bodyRef,
+      pendingCaretRef: draft.pendingCaretRef,
+      updateBody(body) {
+        const saved = beforeTrail.current;
+        if (
+          saved &&
+          saved.body === body &&
+          saved.start === mentionQuery?.start
+        ) {
+          selectedMentionsRef.current = saved.refs.selectedMentions;
+          selectedMentionTokensRef.current = saved.refs.selectedMentionTokens;
+          draft.selectedDocumentsRef.current = saved.refs.documentReferences;
+          draft.selectedSkillsRef.current = saved.refs.skillReferences;
+        }
+        draft.updateBody(body);
+      },
+    },
     historyScope,
     mentionQuery,
     open: Boolean(mentionQuery),
@@ -501,6 +526,20 @@ export function useComposerPicker({
 
   function updateMentionQuery(nextBody: string, cursor: number) {
     const nextMentionQuery = findMessageMentionQuery(nextBody, cursor);
+    // Only remember a pure insertion. Never infer picks from matching text.
+    const saved = beforeTrail.current;
+    beforeTrail.current = null;
+    if (nextMentionQuery) {
+      const { start, end } = nextMentionQuery;
+      if (nextBody[end] === "@" || nextBody[end] === "/") {
+        const body = nextBody.slice(0, start) + nextBody.slice(end);
+        if (body === draft.body) {
+          beforeTrail.current = { body, start, refs: draft.currentReferences };
+        } else if (saved?.start === start && saved.body === body) {
+          beforeTrail.current = saved;
+        }
+      }
+    }
     applyMentionQuery(nextMentionQuery);
     const hasAnySkills = skillOptions.length > 0;
     const rawSkillQuery =
