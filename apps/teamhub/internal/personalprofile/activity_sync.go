@@ -982,6 +982,12 @@ func applyReadOnlyTranslations(input ActivitySyncRequest, out *Document, candida
 			if len(input.MemoryDelta) != 0 || !sameBackgroundShape(out.Background, candidate.Background) {
 				return errors.New("invalid background translation")
 			}
+			// The model must supply a kind, but translating a human's untyped
+			// timeline must not classify it. Keep the verified kinds verbatim.
+			candidate.Background.Timeline = slices.Clone(candidate.Background.Timeline)
+			for i, entry := range out.Background.Timeline {
+				candidate.Background.Timeline[i].Kind = entry.Kind
+			}
 			out.Background = candidate.Background
 		default:
 			return errors.New("unknown read-only translation")
@@ -999,7 +1005,7 @@ func sameModuleShape(base, next Module) bool {
 func sameBackgroundShape(base, next Background) bool {
 	return sameModuleShape(Module{Overview: base.Overview, Points: base.Points}, Module{Overview: next.Overview, Points: next.Points}) &&
 		slices.EqualFunc(base.Timeline, next.Timeline, func(a, b TimelineEntry) bool {
-			return a.Organization == b.Organization && a.Kind == b.Kind && a.Period == b.Period &&
+			return a.Organization == b.Organization && (a.Kind == "" || a.Kind == b.Kind) && a.Period == b.Period &&
 				(a.Place == "") == (b.Place == "") && (a.Role == "") == (b.Role == "") &&
 				(a.Description == "") == (b.Description == "") && len(a.Details) == len(b.Details)
 		})

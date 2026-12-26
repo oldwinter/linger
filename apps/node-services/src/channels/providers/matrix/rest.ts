@@ -396,16 +396,25 @@ export async function matrixSync(
   options: MatrixRestOptions & {
     readonly since?: string;
     readonly timeoutMs?: number;
+    readonly httpTimeoutMs?: number;
     readonly filter?: Record<string, unknown>;
   },
 ): Promise<MatrixSyncResponse> {
+  const syncTimeoutMs = options.timeoutMs ?? 0;
   const params = new URLSearchParams({
-    timeout: String(options.timeoutMs ?? 0),
+    timeout: String(syncTimeoutMs),
   });
   if (options.since) params.set("since", options.since);
   if (options.filter) params.set("filter", JSON.stringify(options.filter));
+  const httpTimeoutMs =
+    options.httpTimeoutMs ?? Math.max(20_000, syncTimeoutMs + 15_000);
+  const timeoutSignal = AbortSignal.timeout(httpTimeoutMs);
+  const abortSignal = options.abortSignal
+    ? AbortSignal.any([options.abortSignal, timeoutSignal])
+    : timeoutSignal;
   return matrixRequest<MatrixSyncResponse>({
     ...options,
+    abortSignal,
     path: `${MATRIX_API_PREFIX}/sync?${params.toString()}`,
     activityKind: "sync",
   });

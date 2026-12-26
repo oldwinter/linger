@@ -257,6 +257,8 @@ export function deriveRoomActionReceipts(
       if (event.type === "activity.started") {
         activities.set(event.activity_id, {
           id: event.activity_id,
+          // A replay of a start cannot erase an observed finish.
+          outcome: activities.get(event.activity_id)?.outcome,
           kind: event.kind,
           title: event.title,
         });
@@ -330,6 +332,7 @@ export function deriveRoomActionReceipts(
       hasCrossBoundaryOrSideEffect = true;
     };
 
+    const incomplete = new Map<string, SampleBucket>();
     for (const activity of activities.values()) {
       if (activity.outcome === "canceled") continue;
       switch (activity.kind) {
@@ -370,9 +373,28 @@ export function deriveRoomActionReceipts(
         case "recovery":
         case "review":
           // Internal runtime phases do not represent external data reads or writes.
-          break;
+          continue;
+      }
+      if (activity.outcome !== "succeeded") {
+        const status = activity.outcome ?? "unconfirmed";
+        const bucket = incomplete.get(status) ?? {
+          count: 0,
+          samples: [],
+          sampleCounts: new Map<string, number>(),
+        };
+        bucket.count += 1;
+        recordBucketSample(bucket, activity.title);
+        incomplete.set(status, bucket);
       }
     }
+    const incompleteSteps = (
+      ["failed", "declined", "unconfirmed"] as const
+    ).flatMap((status) => {
+      const entry = incomplete.get(status);
+      return entry
+        ? [{ status, count: entry.count, samples: entry.samples }]
+        : [];
+    });
 
     // Correlate settled decision cards executed during this run's window.
     const externalAppBuckets = new Map<
@@ -533,6 +555,7 @@ export function deriveRoomActionReceipts(
     receipts.push({
       externalAppActions,
       inboundBytes,
+      ...(incompleteSteps.length ? { incompleteSteps } : {}),
       messageId: targetMessageId,
       outboundBytes,
       outboundEstimated,

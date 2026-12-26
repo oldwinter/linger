@@ -444,4 +444,114 @@ describe("LibraryGalleryView", () => {
       "\u4f60\u5728\u5bf9\u8bdd\u91cc\u8ba9\u52a9\u624b\u753b\u7684\u56fe\uff0c\u4f1a\u81ea\u52a8\u6574\u7406\u5230\u8fd9\u91cc\u3002",
     );
   });
+  it("rolls back only the failed hide after a later hide succeeds", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const images = [makeGalleryItem(1), makeGalleryItem(2), makeGalleryItem(3)];
+    let rejectFirst!: (response: Response) => void;
+    const first = new Promise<Response>((resolve) => {
+      rejectFirst = resolve;
+    });
+    const hidden = new Set<string>();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      items: images.filter((item) => !hidden.has(item.document_version_id)),
+      page: { has_more: false },
+      rooms: [],
+      total_count: images.length - hidden.size,
+    }));
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      ({ params }) => {
+        if (params.documentVersionId === "ver-1") return first;
+        hidden.add(params.documentVersionId!);
+        return undefined;
+      },
+    );
+
+    const { queryClient } = renderGallery(runtime);
+    await screen.findByRole("button", { name: "Inspect artwork-1.png" });
+    for (const num of [1, 2]) {
+      const button = screen.getByRole("button", {
+        name: `Inspect artwork-${num}.png`,
+      });
+      fireEvent.click(
+        within(button.closest("article")!).getByTestId("gallery-card-hide"),
+      );
+      await waitFor(() => expect(button).not.toBeInTheDocument());
+    }
+    await waitFor(() => expect(queryClient.isMutating()).toBe(1));
+    rejectFirst(teamHubErrorResponse(500, "INTERNAL"));
+    await screen.findByRole("button", { name: "Inspect artwork-1.png" });
+    expect(
+      screen.queryByRole("button", { name: "Inspect artwork-2.png" }),
+    ).toBeNull();
+    expect(screen.getByTestId("gallery-total-count")).toHaveTextContent(
+      "2 images",
+    );
+  });
+
+  it("stops lightbox prefetch on failure and lets Next retry once", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let attempts = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const more = query.has("cursor");
+        if (more && ++attempts === 1)
+          return teamHubErrorResponse(503, "UNAVAILABLE");
+        return {
+          items: [makeGalleryItem(more ? 2 : 1)],
+          page: more
+            ? { has_more: false }
+            : { has_more: true, next_cursor: "page2" },
+          rooms: [],
+          total_count: 2,
+        };
+      },
+    );
+    renderGallery(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Inspect artwork-1.png" }),
+    );
+    await screen.findByTestId("gallery-load-more-error");
+    fireEvent.keyDown(window, { key: "+" });
+    expect(screen.getByTestId("gallery-load-more-error")).toBeVisible();
+    expect(attempts).toBe(1);
+    fireEvent.click(screen.getByTestId("gallery-lightbox-next"));
+    await waitFor(() =>
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2),
+    );
+    expect(attempts).toBe(2);
+  });
+
+  it("keeps the next cursor reachable after hiding the only loaded version", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => ({
+        items: [makeGalleryItem(query.has("cursor") ? 2 : 1)],
+        page: query.has("cursor")
+          ? { has_more: false }
+          : { has_more: true, next_cursor: "page2" },
+        rooms: [],
+        total_count: 2,
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      () => undefined,
+    );
+    renderGallery(runtime);
+    fireEvent.click(await screen.findByTestId("gallery-card-hide"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("gallery-card")).toBeNull(),
+    );
+    fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+    expect(
+      await screen.findByRole("button", { name: "Inspect artwork-2.png" }),
+    ).toBeVisible();
+  });
 });

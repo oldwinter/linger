@@ -314,6 +314,7 @@ export function SubagentDrillDownDrawer({
   const startRef = useRef(0);
   const itemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
   const loadingEarlierLockRef = useRef(false);
+  const sessionRef = useRef<string | undefined>(undefined);
   const earlierAbortRef = useRef<AbortController | null>(null);
   const asideRef = useRef<HTMLElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -386,6 +387,8 @@ export function SubagentDrillDownDrawer({
     startRef.current = 0;
     itemsRef.current = [];
 
+    sessionRef.current = undefined;
+    setLoadingEarlier(false);
     setItems([]);
     setAgent(undefined);
     setStart(0);
@@ -412,6 +415,7 @@ export function SubagentDrillDownDrawer({
       )
       .then((page) => {
         if (epochRef.current !== epoch || controller.signal.aborted) return;
+        sessionRef.current = page.session_id;
         startRef.current = page.start;
         itemsRef.current = page.items ?? [];
         setAgent(page.agent);
@@ -487,6 +491,14 @@ export function SubagentDrillDownDrawer({
         controller.signal,
       );
       if (epochRef.current !== epoch || controller.signal.aborted) return;
+      if (
+        sessionRef.current &&
+        page.session_id &&
+        sessionRef.current !== page.session_id
+      ) {
+        setHasMore(false);
+        return;
+      }
       const merged = mergeConversationItemsPrepend(
         page.items ?? [],
         itemsRef.current,

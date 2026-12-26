@@ -127,14 +127,28 @@ export function createDesktopBusyQuitConfirm(wiring: {
   readonly dialog: BusyDialogBox;
   readonly getWindow: () => BaseWindow | undefined;
   readonly language: { readonly t: Translate };
-}): () => Promise<boolean> {
-  return () =>
-    showBusyConfirmDialog({
+}): (options?: { readonly waitingShellVersion?: string }) => Promise<boolean> {
+  return (options) => {
+    const waitingShellVersion = options?.waitingShellVersion;
+    return showBusyConfirmDialog({
       dialog: wiring.dialog,
       getWindow: wiring.getWindow,
-      message: wiring.language.t(dialogMessages.quitConfirm),
-      detail: wiring.language.t(dialogMessages.quitConfirmDetail),
-      confirmLabel: wiring.language.t(dialogMessages.quitAndStop),
+      message: waitingShellVersion
+        ? wiring.language.t(dialogMessages.quitAndUpdateConfirm, {
+            version: waitingShellVersion,
+          })
+        : wiring.language.t(dialogMessages.quitConfirm),
+      detail: waitingShellVersion
+        ? wiring.language.t(dialogMessages.quitAndUpdateConfirmDetail, {
+            version: waitingShellVersion,
+          })
+        : wiring.language.t(dialogMessages.quitConfirmDetail),
+      confirmLabel: wiring.language.t(
+        waitingShellVersion
+          ? dialogMessages.quitAndUpdate
+          : dialogMessages.quitAndStop,
+      ),
       cancelLabel: wiring.language.t(dialogMessages.keepRunning),
     });
+  };
 }

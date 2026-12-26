@@ -858,19 +858,49 @@ describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
         status: { tone: "online", label: "Online", running: 0 },
         preventSleep: false,
         enrolled: true,
-        update: { kind: "failed", error: `Couldn't unpack ${"x".repeat(200)}` },
+        update: {
+          kind: "failed",
+          phase: "install",
+          errorCode: "unknown",
+          error: `Couldn't unpack ${"x".repeat(200)}`,
+        },
       }),
     );
-    expect(failedSlice[0]).toMatchObject({ kind: "label" });
-    expect((failedSlice[0] as { label: string }).label.length).toBe(
-      "Update Failed: ".length + 80,
-    );
+    expect(failedSlice[0]).toEqual({
+      kind: "label",
+      label: "Update Failed",
+    });
     expect(failedSlice[1]).toEqual({
       kind: "action",
       action: "check-update",
       icon: "update",
       label: "Try Updating Again",
     });
+
+    const checkFailedSlice = findUpdateSlice(
+      menu({
+        status: { tone: "online", label: "Online", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        update: {
+          kind: "failed",
+          phase: "check",
+          errorCode: "network",
+          error: "net::ERR_INTERNET_DISCONNECTED",
+        },
+      }),
+    );
+    expect(checkFailedSlice[0]).toEqual({
+      kind: "label",
+      label: "Couldn't Check for Updates",
+    });
+    expect(checkFailedSlice[1]).toEqual({
+      kind: "action",
+      action: "check-update",
+      icon: "update",
+      label: "Check for Updates Again",
+    });
+    expect(JSON.stringify(checkFailedSlice)).not.toContain("ERR_INTERNET");
 
     const waitingShell = findUpdateSlice(
       menu({

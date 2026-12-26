@@ -9,6 +9,7 @@ import dev.oldwinter.lingerx.core.NativePackSpec
 import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +50,7 @@ class OnDeviceController internal constructor(
     private val isMeteredNetworkProvider: () -> Boolean,
     private val onShowToast: (message: String, isError: Boolean) -> Unit,
     @Suppress("UNUSED_PARAMETER") token: OnDeviceControllerInternalToken,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : Closeable {
 
     constructor(
@@ -97,6 +99,9 @@ class OnDeviceController internal constructor(
 
     private var activeGenJob: Job? = null
     private val busId = "ctrl_${UUID.randomUUID().toString().take(8)}"
+
+    @Volatile
+    private var activeGenerationSource: LocalExecutionSource? = null
 
     @Volatile
     private var activeExternalCancel: (() -> Unit)? = null
@@ -284,6 +289,9 @@ class OnDeviceController internal constructor(
     // --- Execution Source & Settings ---
 
     fun selectExecutionSource(source: LocalExecutionSource) {
+        if (_state.value.isGenerating && source != _state.value.config.activeSource) {
+            stopGeneration()
+        }
         updateConfig { it.copy(activeSource = source) }
         val active = _state.value.activeSession ?: return
         mutateSession(active.id) { it.copy(preferredSource = source) }
@@ -443,7 +451,34 @@ class OnDeviceController internal constructor(
 
     // --- Model Download, Import, Delete, Load, Unload ---
 
-    fun startDownload(modelId: String) {
+    /**
+     * Evaluates B2 download pre-flight guardrails (storage headroom, UFS advisory, Wi-Fi/battery/thermal)
+     * off the main thread without mutating download state so Compose preflight sheets never perform
+     * synchronous disk or connectivity IPC during composition.
+     */
+    suspend fun evaluateDownloadPreflightAsync(modelId: String): Pair<DownloadPreflightResult, Boolean>? =
+        withContext(ioDispatcher) {
+            evaluateDownloadPreflight(modelId)
+        }
+
+    /**
+     * Synchronous pre-flight evaluation helper intended for background callers and tests.
+     * UI callers should use [evaluateDownloadPreflightAsync].
+     */
+    fun evaluateDownloadPreflight(modelId: String): Pair<DownloadPreflightResult, Boolean>? {
+        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return null
+        val cfg = _state.value.config
+        val hw = _state.value.hardware
+        val policy = DownloadPreflightPolicy(
+            wifiOnly = cfg.wifiOnlyDownloads,
+            pauseOnLowBattery = cfg.pauseOnLowBattery,
+            pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
+        )
+        val isMetered = isMeteredNetworkProvider()
+        return storage.evaluatePreflight(spec, hw, policy, isMetered) to isMetered
+    }
+
+    fun startDownload(modelId: String, allowMeteredOnce: Boolean = false) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
         if (spec.comingSoon) {
             onShowToast(spec.comingSoonNote.ifBlank { "${spec.displayName} is coming in Phase 2" }, false)
@@ -473,7 +508,7 @@ class OnDeviceController internal constructor(
         val cfg = _state.value.config
         val hw = _state.value.hardware
         val policy = DownloadPreflightPolicy(
-            wifiOnly = cfg.wifiOnlyDownloads,
+            wifiOnly = cfg.wifiOnlyDownloads && !allowMeteredOnce,
             pauseOnLowBattery = cfg.pauseOnLowBattery,
             pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
         )
@@ -507,7 +542,7 @@ class OnDeviceController internal constructor(
             st.copy(downloads = st.downloads + (modelId to initialProgress))
         }
         try {
-            downloadDispatcher.startDownload(modelId, cfg.downloadMirror)
+            downloadDispatcher.startDownload(modelId, cfg.downloadMirror, allowMeteredOnce)
         } catch (t: Throwable) {
             val msg = t.message ?: "Failed to start background model download service"
             val failedProgress = storage.currentDownloadState(spec).copy(
@@ -525,6 +560,7 @@ class OnDeviceController internal constructor(
         }
     }
 
+    /** Pauses an active download while preserving `.part` / `.meta.json` checkpoints for resume. */
     fun cancelDownload(modelId: String) {
         downloadDispatcher.cancelDownload(modelId)
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
@@ -536,6 +572,32 @@ class OnDeviceController internal constructor(
                 st.copy(
                     downloads = st.downloads + (modelId to storage.currentDownloadState(spec)),
                     totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+        }
+    }
+
+    /**
+     * Cancels any active download for [modelId] AND discards partial `.part` / `.meta.json` /
+     * incomplete bundle files on disk, resetting download progress cleanly to idle.
+     */
+    fun discardDownload(modelId: String) {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) return
+        val handledByService = runCatching { downloadDispatcher.discardDownload(cleanId) }.getOrDefault(false)
+        if (handledByService) {
+            return
+        }
+        ModelDownloadServiceBus.clear(cleanId)
+        val spec = OnDeviceModelCatalog.findById(cleanId, _state.value.importedModels) ?: return
+        scope.launch(ioDispatcher) {
+            storage.discardPartialDownload(spec)
+            val resetState = storage.currentDownloadState(spec)
+            val diskBytes = storage.totalDiskUsageBytes()
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (cleanId to resetState),
+                    totalModelsDiskBytes = diskBytes,
                 )
             }
         }
@@ -846,6 +908,7 @@ class OnDeviceController internal constructor(
             )
         }
 
+        activeGenerationSource = source
         _state.update { it.copy(isGenerating = true, engineError = null) }
 
         activeGenJob = scope.launch {
@@ -894,6 +957,7 @@ class OnDeviceController internal constructor(
                     )
                 }
             } finally {
+                activeGenerationSource = null
                 activeExternalCancel = null
                 activeGenJob = null
                 _state.update { st ->
@@ -908,7 +972,7 @@ class OnDeviceController internal constructor(
     }
 
     fun stopGeneration() {
-        val activeSource = _state.value.config.activeSource
+        val activeSource = activeGenerationSource ?: _state.value.config.activeSource
         val activeSessId = _state.value.activeSession?.id
         when (activeSource) {
             LocalExecutionSource.ON_DEVICE_LITERT -> engine.cancelActiveGeneration()

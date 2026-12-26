@@ -210,7 +210,7 @@ func restartHerdrCoreServerWith(
 			return nil
 		}
 		if restartErr != nil {
-			return fmt.Errorf("server.restart: %v; server start: %w", restartErr, startErr)
+			return fmt.Errorf("server.restart: %w; server start: %w", restartErr, startErr)
 		}
 		return startErr
 	}

@@ -593,13 +593,27 @@ export class DingTalkAdapter implements ChannelAdapter {
     if (error instanceof DingTalkApiError) {
       if (error.retryAfterSec !== undefined)
         this.#cooldownUntilMs = Date.now() + error.retryAfterSec * 1000;
+      const permanentRejection =
+        !error.intentCasConflict &&
+        !error.ambiguousDelivery &&
+        error.confirmedNotSent &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.httpStatus !== 401 &&
+        error.httpStatus !== 403 &&
+        error.httpStatus !== 408 &&
+        error.httpStatus !== 409 &&
+        error.httpStatus !== 429;
       return {
         ok: false,
         retryable:
           !error.intentCasConflict &&
-          (error.httpStatus === 429 ||
+          !error.ambiguousDelivery &&
+          (error.httpStatus === 408 ||
+            error.httpStatus === 429 ||
             error.httpStatus >= 500 ||
             error.httpStatus === 0),
+        ...(permanentRejection ? { permanentRejection: true } : {}),
         confirmedNotSent: error.intentCasConflict
           ? false
           : error.confirmedNotSent,
