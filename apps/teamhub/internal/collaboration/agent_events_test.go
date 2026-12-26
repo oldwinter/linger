@@ -68,6 +68,20 @@ func (r *fakeAgentEventRows) Scan(dest ...any) error {
 	*(dest[6].(*string)) = row.ResourceID
 	*(dest[7].(*[]byte)) = []byte(row.Payload)
 	*(dest[8].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: row.OccurredAt, Valid: !row.OccurredAt.IsZero()}
+	*(dest[9].(*string)) = row.DecisionID
+	*(dest[10].(*string)) = row.DecisionKind
+	*(dest[11].(*string)) = row.DecisionStatus
+	*(dest[12].(*string)) = row.DecisionAction
+	*(dest[13].(*string)) = row.DecisionSummary
+	*(dest[14].(*string)) = row.DecisionOutcomeCode
+	if row.DecisionExpiresAt != nil {
+		*(dest[15].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *row.DecisionExpiresAt, Valid: true}
+	} else {
+		*(dest[15].(*pgtype.Timestamptz)) = pgtype.Timestamptz{}
+	}
+	*(dest[16].(*string)) = row.WorkItemState
+	*(dest[17].(*string)) = row.WorkItemTaskExecutionStatus
+	*(dest[18].(*string)) = row.WorkItemTitle
 	return nil
 }
 
@@ -124,30 +138,83 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 	}
 
 	now := time.Date(2026, 12, 27, 6, 10, 0, 0, time.UTC)
+	expires := now.Add(10 * time.Minute)
 	q.rows = []AgentStreamRoomEvent{
 		{
-			EventID:    "ev_1",
-			TenantID:   "tenant_1",
-			RoomID:     "room_1",
-			RoomSeq:    43,
-			EventType:  "message.created",
-			ActorID:    "actor_human_1",
-			ResourceID: "msg_1",
-			Payload:    json.RawMessage(`{"body":"hello"}`),
-			OccurredAt: now,
+			EventID:             "ev_1",
+			TenantID:            "tenant_1",
+			RoomID:              "room_1",
+			RoomSeq:             43,
+			EventType:           "card.changed",
+			ActorID:             "actor_sponsor_1",
+			ResourceID:          "msg_card_1",
+			Payload:             json.RawMessage(`{"kind":"card.changed","message_id":"msg_card_1","version":2}`),
+			OccurredAt:          now,
+			DecisionID:          "dec_1",
+			DecisionKind:        "cli_action_confirmation",
+			DecisionStatus:      "succeeded",
+			DecisionAction:      "room.delete",
+			DecisionSummary:     "Approved room delete",
+			DecisionOutcomeCode: "executed",
+			DecisionExpiresAt:   &expires,
+		},
+		{
+			EventID:                     "ev_2",
+			TenantID:                    "tenant_1",
+			RoomID:                      "room_1",
+			RoomSeq:                     44,
+			EventType:                   "work_item.changed",
+			ActorID:                     "actor_human_1",
+			ResourceID:                  "wi_1",
+			Payload:                     json.RawMessage(`{"kind":"work_item.changed","work_item_id":"wi_1","version":3}`),
+			OccurredAt:                  now,
+			WorkItemState:               "waiting",
+			WorkItemTaskExecutionStatus: "running",
+			WorkItemTitle:               "Ship Wave 4",
 		},
 	}
-	events, err := readAgentRoomEventsThrough(context.Background(), q, "tenant_1", "actor_1", "room_1", 42, 43, 999)
+	scope := AgentRoomEventScope{
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		SponsorActorID: "actor_sponsor_1",
+		AlterEgoTaskID: "task_1",
+	}
+	events, err := readAgentRoomEventsThrough(context.Background(), q, scope, "room_1", 42, 44, 999)
 	if err != nil {
 		t.Fatalf("readAgentRoomEventsThrough error = %v", err)
 	}
-	if len(events) != 1 || events[0].EventID != "ev_1" || events[0].RoomSeq != 43 {
-		t.Fatalf("unexpected events: %+v", events)
+	if len(events) != 2 || events[0].DecisionID != "dec_1" || events[0].DecisionExpiresAt == nil || events[1].WorkItemTitle != "Ship Wave 4" {
+		t.Fatalf("unexpected enriched events: %+v", events)
 	}
 	if limitArg, ok := q.lastArgs[5].(int32); !ok || limitArg != 500 {
 		t.Fatalf("expected limit clamped to 500, got %#v", q.lastArgs[5])
 	}
-	if !strings.Contains(q.lastSQL, "r.side_chat_kind <> 'btw'") || !strings.Contains(q.lastSQL, "e.tenant_id = $1") {
-		t.Fatalf("read SQL missing tenant or /btw isolation:\n%s", q.lastSQL)
+	if sponsorArg, ok := q.lastArgs[6].(string); !ok || sponsorArg != "actor_sponsor_1" {
+		t.Fatalf("expected sponsor arg actor_sponsor_1, got %#v", q.lastArgs[6])
+	}
+	if taskArg, ok := q.lastArgs[7].(string); !ok || taskArg != "task_1" {
+		t.Fatalf("expected task arg task_1, got %#v", q.lastArgs[7])
+	}
+	for _, requiredClause := range []string{
+		"r.side_chat_kind <> 'btw'",
+		"e.tenant_id = $1",
+		"LEFT JOIN decisions d",
+		"d.message_id = e.resource_id",
+		"d.requested_by_actor_id = $2",
+		"d.decider_actor_id = $7",
+		"coalesce(d.alter_ego_task_id, '') = $8",
+		"coalesce(d.request->>'sponsor_actor_id', '') = $7",
+		"LEFT JOIN work_items wi",
+		"wi.id = e.resource_id",
+		"wi.tenant_id = e.tenant_id",
+	} {
+		if !strings.Contains(q.lastSQL, requiredClause) {
+			t.Fatalf("read SQL missing %q:\n%s", requiredClause, q.lastSQL)
+		}
+	}
+	for _, forbiddenFragment := range []string{"request->'params'", "request->>'params'", "d.answer", "d.screenshot"} {
+		if strings.Contains(q.lastSQL, forbiddenFragment) {
+			t.Fatalf("read SQL must never select sensitive field %q:\n%s", forbiddenFragment, q.lastSQL)
+		}
 	}
 }

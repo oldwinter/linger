@@ -283,6 +283,67 @@ describe("teamhub events tail", () => {
     });
   });
 
+  it("handles an immediate initial heartbeat frame cleanly without resetting --until-idle or emitting when --include-heartbeats is false", async () => {
+    const encoder = new TextEncoder();
+    const f = createEventsFixture(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `${JSON.stringify({
+                seq: 0,
+                type: "heartbeat",
+                occurred_at: "2026-12-27T06:00:00Z",
+              })}\n`,
+            ),
+          );
+          // Leave stream open with zero workspace events so --until-idle must close it.
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson",
+          "cache-control": "no-store",
+        },
+      });
+    });
+
+    const startedAt = Date.now();
+    const silentRes = await f.run([
+      "events",
+      "tail",
+      "--json",
+      "--until-idle",
+      "120ms",
+      "--timeout",
+      "5s",
+    ]);
+    const elapsedMs = Date.now() - startedAt;
+    expect(silentRes.code).toBe(0);
+    expect(silentRes.stderr).toBe("");
+    expect(silentRes.lines).toHaveLength(0);
+    expect(elapsedMs).toBeLessThan(1500);
+
+    const verboseRes = await f.run([
+      "events",
+      "tail",
+      "--json",
+      "--include-heartbeats",
+      "--until-idle",
+      "120ms",
+      "--timeout",
+      "5s",
+    ]);
+    expect(verboseRes.code).toBe(0);
+    expect(verboseRes.stderr).toBe("");
+    expect(verboseRes.lines).toHaveLength(1);
+    expect(JSON.parse(verboseRes.lines[0]!)).toMatchObject({
+      seq: 0,
+      type: "heartbeat",
+    });
+  });
+
   it("handles malformed NDJSON lines and HTTP errors cleanly", async () => {
     const malformed = createEventsFixture(async () =>
       ndjsonResponse(["{not-valid-json"]),
