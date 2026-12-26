@@ -47,6 +47,7 @@ import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width"
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { cn } from "@/lib/cn";
 import {
+  anotherMeQueryOptions,
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
@@ -122,7 +123,11 @@ import { WorkItemDetailDrawer } from "./work-item-detail-drawer";
 import { formatWorkItemDate } from "./work-item-format";
 import { dashboardPath, dashboardWorkItemPath } from "./work-item-routes";
 import { workItemStoryPath } from "./work-item-story";
-import { createWorkItemRoomFilterModel } from "./work-item-room-filter";
+import {
+  createWorkItemRoomFilterModel,
+  type WorkItemRoomDisplayOptions,
+  workItemRoomDisplayName,
+} from "./work-item-room-filter";
 import { WorkItemSelectionCopyLinks } from "./work-item-selection-copy";
 import {
   createWorkItemDashboardSort,
@@ -378,6 +383,7 @@ export function WorkItemsPage() {
     enabled: Boolean(focusedWorkItemId),
   });
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
+  const anotherMeQuery = useQuery(anotherMeQueryOptions(client, tenantId));
 
   const hasFocusedInBoard = Boolean(
     focusedWorkItemId &&
@@ -498,6 +504,9 @@ export function WorkItemsPage() {
       onUpdateViewMode={updateViewMode}
       peekWorkItem={peekWorkItem}
       rooms={rooms.items}
+      roomDisplayOptions={
+        anotherMeQuery.data ? { anotherMe: anotherMeQuery.data } : undefined
+      }
       sort={sort}
       tenantId={tenantId}
       viewMode={viewMode}
@@ -529,6 +538,7 @@ function WorkItemsLoadedView({
   onUpdateViewMode,
   peekWorkItem,
   rooms,
+  roomDisplayOptions,
   sort,
   tenantId,
   viewMode,
@@ -559,6 +569,7 @@ function WorkItemsLoadedView({
   onUpdateViewMode: (next: WorkItemViewMode) => void;
   peekWorkItem?: TeamHubWorkItem;
   rooms: TeamHubRoomListItem[];
+  roomDisplayOptions?: WorkItemRoomDisplayOptions;
   sort: WorkItemDashboardSort;
   tenantId: string;
   viewMode: WorkItemViewMode;
@@ -639,7 +650,12 @@ function WorkItemsLoadedView({
     Number(filters.assignment !== "all") +
     Number(Boolean(filters.execution)) +
     secondaryMoreCount;
-  const roomFilter = createWorkItemRoomFilterModel(rooms, items, t);
+  const roomFilter = createWorkItemRoomFilterModel(
+    rooms,
+    items,
+    t,
+    roomDisplayOptions,
+  );
   const goalOptions = useMemo(() => {
     const byId = new Map<string, string>();
     for (const item of items) {
@@ -1700,6 +1716,9 @@ function WorkItemsLoadedView({
         {createDialogOpen ? (
           <WorkItemCreateDialog
             onClose={() => setCreateDialogOpen(false)}
+            roomLabel={(room) =>
+              workItemRoomDisplayName(room, t, roomDisplayOptions)
+            }
             rooms={rooms}
             tenantId={tenantId}
           />
@@ -1709,6 +1728,9 @@ function WorkItemsLoadedView({
             initial={workItemDuplicateDraft(duplicateItem)}
             key={duplicateItem.id}
             onClose={onCloseDuplicate}
+            roomLabel={(room) =>
+              workItemRoomDisplayName(room, t, roomDisplayOptions)
+            }
             rooms={rooms}
             tenantId={tenantId}
           />
@@ -2789,6 +2811,7 @@ function WorkItemColumn({
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5 px-1 pb-0.5">
                 <Link
+                  aria-label={t(m.whatHappenedFor, { title: item.title })}
                   className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card/80 px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   to={workItemStoryPath(tenantId, item.id)}
                 >
@@ -2797,6 +2820,9 @@ function WorkItemColumn({
                 </Link>
                 {item.goal_id ? (
                   <Link
+                    aria-label={t(m.openGoalFor, {
+                      title: item.goal_title || item.title,
+                    })}
                     className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-card/80 px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
                   >

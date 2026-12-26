@@ -97,6 +97,27 @@ describe("Work Item creation", () => {
     ).toMatch(/^web:/u);
   });
 
+  it("sorts and renders origin Rooms using the supplied localized labels", async () => {
+    const runtime = createTestTeamHubRuntime();
+    renderAction(
+      runtime,
+      [
+        ...rooms,
+        { id: "room-agent", kind: "room" as const, name: "New Agent" },
+      ],
+      (room) => (room.name === "New Agent" ? "\u65b0 Agent" : room.name),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New issue" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Origin Room" }));
+    expect(
+      screen
+        .getAllByRole("option")
+        .map((option) => option.textContent)
+        .filter(Boolean),
+    ).toEqual(["No Room", "#Design", "#Release", "#\u65b0 Agent"]);
+  });
+
   it("sends no origin Room when none is chosen", async () => {
     const runtime = createTestTeamHubRuntime();
     const create = vi.fn<TestRouteHandler>(() => createdWorkItem({}));
@@ -370,7 +391,11 @@ describe("Work Item creation", () => {
   });
 });
 
-function renderAction(runtime: TestTeamHubRuntime) {
+function renderAction(
+  runtime: TestTeamHubRuntime,
+  roomList = rooms,
+  roomLabel?: (room: (typeof rooms)[number]) => string,
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -382,7 +407,8 @@ function renderAction(runtime: TestTeamHubRuntime) {
             <Route
               element={
                 <WorkItemCreateAction
-                  rooms={rooms}
+                  roomLabel={roomLabel}
+                  rooms={roomList}
                   tenantId="tenant-northstar"
                 />
               }

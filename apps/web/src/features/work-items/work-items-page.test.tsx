@@ -174,7 +174,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard/workitem-linked");
 
-    const card = await screen.findByRole("link", { name: /Linked task/ });
+    const card = await findWorkItemCard("Linked task");
     expect(card).toHaveAttribute("aria-current", "location");
     expect(card).toHaveFocus();
 
@@ -638,7 +638,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
-    const card = await screen.findByRole("link", { name: /Ship release/ });
+    const card = await findWorkItemCard("Ship release");
     expect(within(card).getByText("High")).toBeVisible();
     expect(within(card).getByText("Jenny Bin")).toBeVisible();
     expect(
@@ -670,6 +670,49 @@ describe("Dashboard page", () => {
     expect(await screen.findByText(title)).toHaveClass(
       "[overflow-wrap:anywhere]",
     );
+  });
+
+  it("labels board progress and goal links with their Work Item title", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [
+      workItem(human, {
+        goal_id: "goal-release",
+        goal_title: "Release goal",
+        id: "workitem-labeled",
+        title: "Publish release notes",
+      }),
+    ]);
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
+
+    expect(
+      await screen.findByRole("link", {
+        name: "What happened for Publish release notes",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Open goal Release goal" }),
+    ).toBeVisible();
+  });
+
+  it("labels list progress links with their Work Item title", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [
+      workItem(human, {
+        id: "workitem-list-labeled",
+        title: "Review release notes",
+      }),
+    ]);
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=list");
+
+    expect(
+      await screen.findByRole("link", {
+        name: "What happened for Review release notes",
+      }),
+    ).toBeVisible();
   });
 
   it("says when Another Me created a Work Item under the Human's rule", async () => {
@@ -747,9 +790,7 @@ describe("Dashboard page", () => {
       "/t/tenant-northstar/dashboard?room=room-gtm-launch",
     );
 
-    expect(
-      screen.getByRole("link", { name: /Agent-owned work/ }),
-    ).toHaveAttribute(
+    expect(await findWorkItemCard("Agent-owned work")).toHaveAttribute(
       "href",
       "/t/tenant-northstar/dashboard/workitem-agent?room=room-gtm-launch",
     );
@@ -1226,9 +1267,7 @@ describe("Dashboard page", () => {
       expect(screen.queryByText("Low priority work")).not.toBeInTheDocument(),
     );
 
-    expect(
-      screen.getByRole("link", { name: /High priority work/ }),
-    ).toHaveAttribute(
+    expect(await findWorkItemCard("High priority work")).toHaveAttribute(
       "href",
       "/t/tenant-northstar/dashboard/workitem-high?priority=high",
     );
@@ -1281,9 +1320,7 @@ describe("Dashboard page", () => {
     expect(screen.getByText("Human-created work")).toBeVisible();
     expect(screen.queryByText("Agent-created work")).not.toBeInTheDocument();
 
-    expect(
-      screen.getByRole("link", { name: /Human-created work/ }),
-    ).toHaveAttribute(
+    expect(await findWorkItemCard("Human-created work")).toHaveAttribute(
       "href",
       "/t/tenant-northstar/dashboard/workitem-human?room=room-all",
     );
@@ -1299,7 +1336,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard/workitem-focus");
 
-    const focused = await screen.findByRole("link", { name: /Focused work/ });
+    const focused = await findWorkItemCard("Focused work");
     expect(screen.getByRole("heading", { name: "Tasks" })).toBeVisible();
     expect(focused).toHaveAttribute("aria-current", "location");
     expect(focused).toHaveFocus();
@@ -1390,7 +1427,7 @@ describe("Dashboard page", () => {
       });
     });
 
-    const focused = await screen.findByRole("link", { name: /Delayed work/ });
+    const focused = await findWorkItemCard("Delayed work");
     expect(focused).toHaveAttribute("aria-current", "location");
     expect(focused).toHaveFocus();
   });
@@ -1517,7 +1554,7 @@ describe("Dashboard page", () => {
       runtime,
       "/t/tenant-northstar/dashboard/workitem-focus",
     );
-    await screen.findByRole("link", { name: /Fix login failure/ });
+    await findWorkItemCard("Fix login failure");
     await act(async () => {
       await queryClient.invalidateQueries({
         queryKey: tenantWorkItemTargetQueryKey(
@@ -1535,9 +1572,7 @@ describe("Dashboard page", () => {
     });
     expect(tryingAgain).toBeDisabled();
     await act(async () => retry.resolve(item));
-    expect(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
-    ).toBeVisible();
+    expect(await findWorkItemCard("Fix login failure")).toBeVisible();
     expect(get).toHaveBeenCalledTimes(3);
   });
 
@@ -1811,7 +1846,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
-    const urgentCard = await screen.findByRole("link", { name: /Outage fix/ });
+    const urgentCard = await findWorkItemCard("Outage fix");
     const urgentBadge = within(urgentCard).getByText("Urgent");
     expect(urgentBadge).toHaveAttribute("data-priority", "urgent");
     expect(urgentBadge).toHaveClass(
@@ -1820,7 +1855,7 @@ describe("Dashboard page", () => {
     );
     expect(urgentBadge).not.toHaveClass("work-item-priority");
 
-    const highCard = screen.getByRole("link", { name: /Release blocker/ });
+    const highCard = await findWorkItemCard("Release blocker");
     const highBadge = within(highCard).getByText("High");
     expect(highBadge).toHaveAttribute("data-priority", "high");
     expect(highBadge).toHaveClass(
@@ -1829,7 +1864,7 @@ describe("Dashboard page", () => {
     );
     expect(highBadge).not.toHaveClass("work-item-priority");
 
-    const lowCard = screen.getByRole("link", { name: /Backlog cleanup/ });
+    const lowCard = await findWorkItemCard("Backlog cleanup");
     const lowBadge = within(lowCard).getByText("Low");
     expect(lowBadge).toHaveAttribute("data-priority", "low");
     expect(lowBadge).toHaveClass("text-app-muted");
@@ -2206,4 +2241,13 @@ function taskExecution(
 /** Serves these Work Items from the test server. */
 function seedWorkItems(runtime: TestTeamHubRuntime, items: TeamHubWorkItem[]) {
   runtime.seed.workItems = items;
+}
+
+async function findWorkItemCard(title: string): Promise<HTMLAnchorElement> {
+  const links = await screen.findAllByRole("link", { name: new RegExp(title) });
+  const card = links.find((link) => link.hasAttribute("data-work-item-id"));
+  if (!(card instanceof HTMLAnchorElement)) {
+    throw new Error(`Work Item card not found for ${title}`);
+  }
+  return card;
 }
