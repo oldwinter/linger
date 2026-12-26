@@ -54,6 +54,7 @@
     "ocrFailed": "当前无法识别该区域文字，未向云端发送任何图片数据。",
     "ocrModelUnavailable": "本机 OCR 模型（PP-OCRv6）尚未就绪，未向云端发送任何图片数据。",
     "ocrScanning": "正在本机识字（0 字节出网）…",
+    "ocrUpdateRequired": "请先更新这台电脑上的 LingerX，再重试本地文字识别。",
     "openLocalModels": "前往本地模型",
     "putInComposer": "放入输入框",
     "putInComposerHint": "放入输入框（{shortcut}）",

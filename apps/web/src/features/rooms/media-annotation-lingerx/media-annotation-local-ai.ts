@@ -4,9 +4,10 @@ import {
 } from "@/features/local-models/multi-angle/ocr-queries";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
-  createVoiceCompanionClient,
-  VoiceCompanionApiError,
-} from "@/features/voice-companion/api";
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import { createVoiceCompanionClient } from "@/features/voice-companion/api";
 import {
   bytesToBase64,
   encodeMonoPcm16Wav,
@@ -40,6 +41,7 @@ export type StudioLocalOcrErrorReason =
   | "cors_restricted"
   | "crop_failed"
   | "model_unavailable"
+  | "update_required"
   | "request_failed";
 
 export interface StudioLocalOcrFailure {
@@ -243,26 +245,23 @@ function classifyLocalOcrError(error: unknown): StudioLocalOcrFailure {
     return { ok: false, reason: "aborted" };
   }
   const message = errorMessageText(error);
-  const lower = message.toLowerCase();
-  if (
-    lower.includes("offline") ||
-    lower.includes("not connected") ||
-    lower.includes("network")
-  ) {
+  if (error instanceof TeamHubTransportError) {
     return { detail: message, ok: false, reason: "computer_offline" };
   }
-  if (
-    lower.includes("not installed") ||
-    lower.includes("unavailable") ||
-    lower.includes("not ready") ||
-    lower.includes("onnx") ||
-    lower.includes("ocr") ||
-    lower.includes("model") ||
-    lower.includes("503") ||
-    lower.includes("501") ||
-    lower.includes("404")
-  ) {
-    return { detail: message, ok: false, reason: "model_unavailable" };
+  if (error instanceof TeamHubError) {
+    switch (error.code.toUpperCase()) {
+      case "LOCAL_OCR_UNSUPPORTED":
+        return { detail: message, ok: false, reason: "update_required" };
+      case "LOCAL_COMPUTER_OFFLINE":
+        return { detail: message, ok: false, reason: "computer_offline" };
+      case "ONNX_ENGINE_NOT_INSTALLED":
+      case "OCR_MODEL_NOT_INSTALLED":
+      case "LOCAL_MEDIA_NOT_INSTALLED":
+      case "MODEL_FILES_MISSING":
+      case "OCR_UNAVAILABLE":
+      case "ENGINE_NOT_INSTALLED":
+        return { detail: message, ok: false, reason: "model_unavailable" };
+    }
   }
   return { detail: message, ok: false, reason: "request_failed" };
 }
@@ -395,7 +394,8 @@ function computeRms(
 /**
  * Partitions mono 16 kHz PCM into non-silent speech windows (<= 8s each) with
  * exact sample-derived timestamps, skipping silent gaps and aligning cuts near
- * low-energy pauses so keyword jumps land accurately within <= 500ms.
+ * low-energy pauses. Transcript-only responses can seek to the window start.
+ * Finer seek targets require clip-relative segment timestamps in seconds.
  */
 export function extractSpeechWindows(
   samples: Float32Array,
@@ -647,9 +647,11 @@ export async function transcribeVideoUrlLocally(
   }
 
   let windows: SpeechAudioWindow[];
-  const audioContext = AudioCtx();
+  let audioContext: AudioContext | undefined;
   try {
+    audioContext = AudioCtx();
     const decoded = await audioContext.decodeAudioData(arrayBuffer);
+    if (input.signal?.aborted) return { ok: false, reason: "aborted" };
     const mono = mixAudioBufferToMono(decoded);
     const pcm16k = resampleMonoPcmTo16k(mono, decoded.sampleRate);
     windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
@@ -660,7 +662,7 @@ export async function transcribeVideoUrlLocally(
       reason: "audio_unsupported",
     };
   } finally {
-    await audioContext.close().catch(() => {});
+    await audioContext?.close().catch(() => {});
   }
 
   if (windows.length === 0) {
@@ -697,7 +699,8 @@ export async function transcribeVideoUrlLocally(
         return { ok: false, reason: "aborted" };
       }
 
-      if (Array.isArray(response.segments) && response.segments.length > 0) {
+      const previousCount = segments.length;
+      if (Array.isArray(response.segments)) {
         for (const sub of response.segments) {
           const text = (sub.text ?? "").trim();
           if (!text) continue;
@@ -719,7 +722,8 @@ export async function transcribeVideoUrlLocally(
           segments.push(segment);
           input.onSegment?.(segment);
         }
-      } else {
+      }
+      if (segments.length === previousCount) {
         const text = (response.transcript ?? "").trim();
         if (text) {
           const segment: VideoTranscriptSegment = {
@@ -735,17 +739,6 @@ export async function transcribeVideoUrlLocally(
     } catch (error) {
       if (input.signal?.aborted) {
         return { ok: false, reason: "aborted" };
-      }
-      if (
-        error instanceof VoiceCompanionApiError ||
-        (error instanceof Error &&
-          /503|501|404|unavailable|network|asr/iu.test(error.message))
-      ) {
-        return {
-          detail: errorMessageText(error),
-          ok: false,
-          reason: "asr_unavailable",
-        };
       }
       return {
         detail: errorMessageText(error),

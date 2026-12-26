@@ -11,8 +11,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import { setLanguage } from "@/i18n/language";
 
 import * as canvasModule from "../media-annotation-canvas";
@@ -654,6 +659,7 @@ describe("media-annotation studio local OCR, mosaic tool, and local video ASR", 
     if (asrResult.ok) {
       expect(asrResult.segments[0]).toMatchObject({
         startSec: 2.4,
+        endSec: 3.5,
         text: "Gateway request timeout occurred",
       });
       expect(
@@ -814,5 +820,181 @@ describe("media-annotation studio local OCR, mosaic tool, and local video ASR", 
     if (!oversized.ok) {
       expect(oversized.reason).toBe("audio_unsupported");
     }
+  });
+});
+
+describe("local media retry and cancellation", () => {
+  it("recovers from a failed scan after StrictMode effect replay", async () => {
+    const runner = vi
+      .fn<() => Promise<StudioLocalAsrResult>>()
+      .mockRejectedValue(new Error("unavailable"));
+    render(
+      <StrictMode>
+        <MediaAnnotationStudio
+          localAsrRunner={runner}
+          onClose={vi.fn()}
+          onSubmit={vi.fn(() => ({ ok: true as const }))}
+          request={{
+            durationSec: 2,
+            filename: "clip.mp4",
+            initialTimestampSec: 0,
+            kind: "video",
+            videoUrl: "blob:clip",
+          }}
+          sessionId={6}
+          tenantId="demo"
+        />
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-video-asr-toggle"));
+    expect(
+      await screen.findByTestId("media-annotation-video-asr-notice"),
+    ).toBeVisible();
+    runner.mockResolvedValue({
+      ok: true,
+      segments: [{ id: "hit", text: "ready", startSec: 1, endSec: 2 }],
+    });
+    fireEvent.click(screen.getByTestId("media-annotation-video-asr-rescan"));
+    expect(
+      await screen.findByTestId("media-annotation-video-asr-hit-hit"),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("media-annotation-video-asr-status"),
+    ).toBeNull();
+  });
+
+  it("maps audio context allocation failure to a recoverable result", async () => {
+    const result = await transcribeVideoUrlLocally({
+      audioContextFactory: () => {
+        throw new DOMException("allocation failed", "NotSupportedError");
+      },
+      fetchImpl: async () => new Response(new Uint8Array([0])),
+      videoUrl: "blob:clip",
+    });
+    expect(result).toMatchObject({ ok: false, reason: "audio_unsupported" });
+  });
+
+  it("does not replace a newer draft with a delayed OCR result", async () => {
+    stubStageBounds();
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 400,
+      naturalWidth: 600,
+    } as HTMLImageElement);
+    let finish!: (result: StudioLocalOcrResult) => void;
+    const runner = vi.fn(
+      () =>
+        new Promise<StudioLocalOcrResult>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(
+      <MediaAnnotationStudio
+        localOcrRunner={runner}
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          filename: "local.png",
+          kind: "image",
+          src: "data:image/png;base64,AAA",
+        }}
+        sessionId={7}
+        tenantId="demo"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-tool-box"));
+    dragOnStage(
+      screen.getByTestId("media-annotation-stage"),
+      { x: 40, y: 40 },
+      { x: 200, y: 120 },
+    );
+    fireEvent.click(screen.getByTestId("media-annotation-note-ocr"));
+    await waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByTestId("media-annotation-note-input"), {
+      target: { value: "manual draft" },
+    });
+    await act(async () =>
+      finish({
+        ok: true,
+        text: "delayed",
+        latencyMs: 100,
+        lineCount: 1,
+        provider: "cpu",
+      }),
+    );
+    expect(screen.getByTestId("media-annotation-note-input")).toHaveValue(
+      "manual draft",
+    );
+    expect(screen.queryByTestId("media-annotation-ocr-banner")).toBeNull();
+  });
+
+  it.each([
+    ["LOCAL_COMPUTER_OFFLINE", 409, "computer_offline"],
+    [null, 0, "computer_offline"],
+    ["LOCAL_MEDIA_NOT_INSTALLED", 503, "model_unavailable"],
+    ["LOCAL_MEDIA_TIMEOUT", 504, "request_failed"],
+    ["local_ocr_unsupported", 409, "update_required"],
+  ] as const)(
+    "classifies OCR failures by code (%s)",
+    async (code, status, reason) => {
+      const message = status === 504 ? "OCR model timeout" : "translated";
+      const error = code
+        ? new TeamHubError({ code, status, message })
+        : new TeamHubTransportError(message);
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+        drawImage: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+      vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+        "data:image/png;base64,AAAA",
+      );
+      const result = await runStudioLocalOcr({
+        client: {
+          api: { POST: vi.fn().mockRejectedValue(error) },
+        } as unknown as Parameters<typeof runStudioLocalOcr>[0]["client"],
+        computerId: "local",
+        naturalHeight: 10,
+        naturalWidth: 10,
+        rect: { height: 1, width: 1, x: 0, y: 0 },
+        source: {} as HTMLImageElement,
+        tenantId: "demo",
+      });
+      expect(result).toMatchObject({ ok: false, reason });
+    },
+  );
+});
+
+it("keeps Voice Companion duration_ms separate from video seconds and falls back on empty segments", async () => {
+  const pcm = new Float32Array(48000);
+  pcm.fill(0.2, 32000);
+  const signal = new AbortController().signal;
+  const request = vi.fn(async () =>
+    Response.json({
+      transcript: "fallback",
+      duration_ms: 1000,
+      segments: [{ text: " " }],
+    }),
+  );
+  vi.stubGlobal("fetch", request);
+  const result = await transcribeVideoUrlLocally({
+    signal,
+    audioContextFactory: () =>
+      ({
+        close: async () => {},
+        decodeAudioData: async () => ({
+          getChannelData: () => pcm,
+          length: pcm.length,
+          numberOfChannels: 1,
+          sampleRate: 16000,
+        }),
+      }) as unknown as AudioContext,
+    fetchImpl: async () => new Response(new Uint8Array([0])),
+    videoUrl: "blob:clip",
+  });
+  expect(request).toHaveBeenCalledWith(
+    expect.stringContaining("/v1/voice-companion/audio/transcribe"),
+    expect.objectContaining({ signal }),
+  );
+  expect(result).toMatchObject({
+    ok: true,
+    segments: [{ startSec: 2, endSec: 3, text: "fallback" }],
   });
 });

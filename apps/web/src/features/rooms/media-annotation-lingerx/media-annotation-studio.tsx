@@ -353,7 +353,9 @@ export function MediaAnnotationStudio({
                   ? m.ocrComputerOffline
                   : result.reason === "cors_restricted"
                     ? m.ocrCorsRestricted
-                    : m.ocrFailed,
+                    : result.reason === "update_required"
+                      ? m.ocrUpdateRequired
+                      : m.ocrFailed,
             ),
           });
           return;
@@ -367,7 +369,10 @@ export function MediaAnnotationStudio({
 
         // Verify the target box still exists on the active frame before updating.
         const latestFrame = getActiveFrame(stateRef.current);
-        if (!latestFrame?.annotations.some((item) => item.id === boxId)) {
+        if (
+          stateRef.current.selectedId !== boxId ||
+          !latestFrame?.annotations.some((item) => item.id === boxId)
+        ) {
           setOcrBanner(null);
           return;
         }
@@ -441,6 +446,7 @@ export function MediaAnnotationStudio({
 
   const handleSubmit = useCallback(async () => {
     if (submittingRef.current || !mountedRef.current) return;
+    cancelPendingOcr();
     const current = flushEditingDraft();
     if (getTotalAnnotationCount(current) === 0) return;
 
@@ -569,14 +575,15 @@ export function MediaAnnotationStudio({
         }
       }
     }
-  }, [flushEditingDraft, onSubmit, request, sessionId, t]);
+  }, [cancelPendingOcr, flushEditingDraft, onSubmit, request, sessionId, t]);
 
   const handleUndo = useCallback(() => {
     if (submittingRef.current || stateRef.current.past.length === 0) return;
     setConfirmingDiscard(false);
     clearEditingDraft();
+    cancelPendingOcr();
     dispatch({ type: "undo" });
-  }, [clearEditingDraft]);
+  }, [cancelPendingOcr, clearEditingDraft]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -660,11 +667,15 @@ export function MediaAnnotationStudio({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [handleSubmit, handleUndo, markImeEscapeGuard, showVideoPicker]);
 
-  const handleChangeNoteDraft = useCallback((id: string, note: string) => {
-    const next = { id, note };
-    editingDraftRef.current = next;
-    setEditingDraft(next);
-  }, []);
+  const handleChangeNoteDraft = useCallback(
+    (id: string, note: string) => {
+      if (ocrAbortRef.current) cancelPendingOcr();
+      const next = { id, note };
+      editingDraftRef.current = next;
+      setEditingDraft(next);
+    },
+    [cancelPendingOcr],
+  );
 
   const handleAddCapturedVideoFrame = useCallback(
     (frame: CapturedFrameData) => {
@@ -1126,6 +1137,7 @@ export function MediaAnnotationStudio({
           }}
           onUpdateBox={(id, rect) => {
             if (submittingRef.current) return;
+            if (ocrBusyBoxId === id) cancelPendingOcr();
             dispatch({ type: "update_box", id, rect, recordHistory: false });
           }}
           onUpdateRedact={(id, rect) => {

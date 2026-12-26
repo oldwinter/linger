@@ -58,6 +58,8 @@ export const mediaAnnotationMessages = defineMessages("mediaAnnotation", {
     "Your local Computer is offline. Local OCR requires an online local Computer and never falls back to the cloud.",
   ocrCorsRestricted:
     "This external image cannot be cropped for local OCR due to security restrictions.",
+  ocrUpdateRequired:
+    "Update LingerX on this computer to use local OCR, then try again.",
   ocrFailed:
     "Local OCR could not read this region right now. No image data was sent to the cloud.",
   openLocalModels: "Open Local Models",

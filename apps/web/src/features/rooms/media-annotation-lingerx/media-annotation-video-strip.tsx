@@ -151,7 +151,6 @@ function VideoLocalAsrDrawer({
   const [asr, dispatch] = useReducer(localAsrDrawerReducer, INITIAL_ASR_STATE);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
-  const startedRef = useRef(false);
 
   const cancelScan = useCallback(() => {
     seqRef.current += 1;
@@ -169,36 +168,40 @@ function VideoLocalAsrDrawer({
 
     dispatch({ type: "start" });
 
-    const result = await localAsrRunner({
-      onProgress: (done, total) => {
-        if (seq !== seqRef.current || controller.signal.aborted) return;
-        dispatch({ done, total, type: "progress" });
-      },
-      onSegment: (segment) => {
-        if (seq !== seqRef.current || controller.signal.aborted) return;
-        dispatch({ segment, type: "append_segment" });
-      },
-      signal: controller.signal,
-      videoUrl,
-    });
+    let result: StudioLocalAsrResult;
+    try {
+      result = await localAsrRunner({
+        onProgress: (done, total) => {
+          if (seq !== seqRef.current || controller.signal.aborted) return;
+          dispatch({ done, total, type: "progress" });
+        },
+        onSegment: (segment) => {
+          if (seq !== seqRef.current || controller.signal.aborted) return;
+          dispatch({ segment, type: "append_segment" });
+        },
+        signal: controller.signal,
+        videoUrl,
+      });
+    } catch {
+      result = { ok: false, reason: "asr_unavailable" };
+    }
 
     if (seq !== seqRef.current || controller.signal.aborted) return;
     if (abortRef.current === controller) abortRef.current = null;
 
     if (!result.ok) {
-      if (result.reason !== "aborted") {
-        dispatch({ reason: result.reason, type: "fail" });
-      }
+      dispatch(
+        result.reason === "aborted"
+          ? { type: "cancel" }
+          : { reason: result.reason, type: "fail" },
+      );
       return;
     }
     dispatch({ segments: result.segments, type: "finish" });
   }, [localAsrRunner, videoUrl]);
 
   useEffect(() => {
-    if (!startedRef.current) {
-      startedRef.current = true;
-      void startScan();
-    }
+    void startScan();
     return () => {
       seqRef.current += 1;
       abortRef.current?.abort();
