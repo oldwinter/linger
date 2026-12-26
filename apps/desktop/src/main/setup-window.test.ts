@@ -175,6 +175,14 @@ function setupHost(options: {
   piPrewarmer?: BundledPiPrewarmHost;
   initialServerUrl?: string;
   signedIn?: () => Promise<boolean>;
+  gatewayModeController?: {
+    getState: () => { phase: string; installKind?: string };
+    completeStandaloneUpgrade: () => Promise<{
+      ok: boolean;
+      code?: string;
+      message?: string;
+    }>;
+  };
 }) {
   const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
     ...(options.initialServerUrl
@@ -296,6 +304,14 @@ function setupHost(options: {
         } as Record<string, unknown>),
       },
       stubModule("WorkspaceGrants"),
+      ...(options.gatewayModeController
+        ? [
+            {
+              ...stubModule("GatewayModeController"),
+              ...(options.gatewayModeController as Record<string, unknown>),
+            },
+          ]
+        : []),
       localServer,
       setup,
     ],
@@ -1314,6 +1330,76 @@ describe("SetupWindowModule", () => {
       expect(showMainWindow).not.toHaveBeenCalled();
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("guards finish so managed gateway mode uses openFromSetup while standalone upgrade checks completeStandaloneUpgrade ok (P2-4)", async () => {
+    // 1. Managed Gateway Mode (phase === "gateway", installKind === "managed")
+    //    MUST NOT trigger completeStandaloneUpgrade().
+    const managedComplete = vi.fn(async () => ({ ok: true }));
+    const managed = setupHost({
+      initialComputerId: "cmp_enrolled",
+      show: true,
+      gatewayModeController: {
+        getState: () => ({ phase: "gateway", installKind: "managed" }),
+        completeStandaloneUpgrade: managedComplete,
+      },
+    });
+    await managed.host.start();
+    try {
+      const win = state.windows[0]!;
+      const runHandler = state.ipcHandlers.get(SETUP_IPC.run)!;
+      await runHandler(
+        { sender: win.webContents, senderFrame: { url: "app://setup/" } },
+        { op: "finish" },
+      );
+      expect(managedComplete).not.toHaveBeenCalled();
+      expect(managed.openMainFromSetup).toHaveBeenCalledTimes(1);
+      expect(win.close).toHaveBeenCalledTimes(1);
+    } finally {
+      await managed.host.stop("quit");
+    }
+
+    // 2. Standalone upgrade checks { ok } and keeps Setup open if completion fails,
+    //    then closes cleanly when completion succeeds.
+    state.windows.length = 0;
+    let shouldSucceed = false;
+    const standaloneComplete = vi.fn(async () =>
+      shouldSucceed
+        ? { ok: true }
+        : { ok: false, code: "TRANSITION_FAILED", message: "resume failed" },
+    );
+    const standalone = setupHost({
+      show: false,
+      gatewayModeController: {
+        getState: () => ({ phase: "gateway", installKind: "standalone" }),
+        completeStandaloneUpgrade: standaloneComplete,
+      },
+    });
+    await standalone.host.start();
+    try {
+      standalone.setup.openForStandaloneUpgrade();
+      const win = state.windows[0]!;
+      const runHandler = state.ipcHandlers.get(SETUP_IPC.run)!;
+      await expect(
+        runHandler(
+          { sender: win.webContents, senderFrame: { url: "app://setup/" } },
+          { op: "finish" },
+        ),
+      ).rejects.toThrow("resume failed");
+      expect(standaloneComplete).toHaveBeenCalledTimes(1);
+      expect(win.close).not.toHaveBeenCalled();
+
+      shouldSucceed = true;
+      await runHandler(
+        { sender: win.webContents, senderFrame: { url: "app://setup/" } },
+        { op: "finish" },
+      );
+      expect(standaloneComplete).toHaveBeenCalledTimes(2);
+      expect(win.close).toHaveBeenCalledTimes(1);
+      expect(standalone.openMainFromSetup).not.toHaveBeenCalled();
+    } finally {
+      await standalone.host.stop("quit");
     }
   });
 });

@@ -8,6 +8,10 @@ export const UNIFIED_GATEWAY_IPC = {
   unifiedGatewayModels: "unified-gateway.models",
   unifiedGatewayLoadModel: "unified-gateway.load-model",
   unifiedGatewayUnloadModel: "unified-gateway.unload-model",
+  unifiedGatewayCatalog: "unified-gateway.catalog",
+  unifiedGatewayDownloadModel: "unified-gateway.download-model",
+  unifiedGatewayCancelDownload: "unified-gateway.cancel-download",
+  unifiedGatewayRemoveModel: "unified-gateway.remove-model",
   unifiedGatewayMetrics: "unified-gateway.metrics",
 } as const;
 
@@ -19,6 +23,7 @@ export interface DesktopUnifiedGatewayEndpoints {
   readonly openaiEmbeddings: string;
   readonly audioTranscriptions: string;
   readonly audioSpeech: string;
+  readonly imagesGenerations?: string;
   readonly models: string;
 }
 
@@ -126,6 +131,34 @@ export type DesktopUnifiedGatewayResult<T> =
       readonly data?: T;
     };
 
+export interface DesktopUnifiedGatewayCatalogModel {
+  readonly id: string;
+  readonly name: string;
+  readonly publisher?: string;
+  readonly quant?: string;
+  readonly engine?: string;
+  readonly capabilities?: readonly string[];
+  readonly contextTokens?: number;
+  readonly downloadBytes?: number;
+  readonly memoryBytes?: number;
+  readonly fits: boolean;
+  readonly recommended: boolean;
+  readonly installed: boolean;
+  readonly state: string;
+  readonly downloadPercent?: number;
+  readonly downloadedBytes?: number;
+  readonly totalBytes?: number;
+  readonly speedBps?: number;
+  readonly error?: string;
+}
+
+export interface DesktopUnifiedGatewayCatalogSnapshot {
+  readonly available: boolean;
+  readonly airgapBlocked: boolean;
+  readonly reason?: string;
+  readonly models: readonly DesktopUnifiedGatewayCatalogModel[];
+}
+
 export interface DesktopUnifiedGatewayApi {
   getStatus(): Promise<DesktopUnifiedGatewayStatus>;
   getSecret(): Promise<
@@ -148,6 +181,20 @@ export interface DesktopUnifiedGatewayApi {
   >;
   unloadModel(modelId: string): Promise<
     DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  >;
+  getCatalog?(refresh?: boolean): Promise<DesktopUnifiedGatewayCatalogSnapshot>;
+  downloadModel?(
+    modelId: string,
+  ): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>>;
+  cancelModelDownload?(
+    modelId: string,
+  ): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>>;
+  removeModel?(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly catalog: DesktopUnifiedGatewayCatalogSnapshot;
       readonly models: readonly DesktopUnifiedGatewayModelEntry[];
       readonly status: DesktopUnifiedGatewayStatus;
     }>

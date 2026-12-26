@@ -630,6 +630,11 @@ export function UnifiedGatewayPage() {
       label: t(m.endpointSpeechLabel),
       url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
     },
+    {
+      id: "images",
+      label: t(m.endpointImagesLabel),
+      url: status.endpoints.imagesGenerations ?? `${baseV1}/images/generations`,
+    },
   ];
 
   const inlineError =
@@ -1475,11 +1480,13 @@ function GatewayModelRow({
                 ? ["audio_transcription"]
                 : model.kind === "tts"
                   ? ["audio_speech"]
-                  : [
-                      "chat",
-                      ...(model.vision ? ["vision"] : []),
-                      ...(model.reasoning ? ["reasoning"] : []),
-                    ]
+                  : model.kind === "image_generation"
+                    ? ["image_generation"]
+                    : [
+                        "chat",
+                        ...(model.vision ? ["vision"] : []),
+                        ...(model.reasoning ? ["reasoning"] : []),
+                      ]
           ).map((cap) => {
             const label =
               cap === "chat"
@@ -1494,7 +1501,9 @@ function GatewayModelRow({
                         ? t(m.modelCapabilityAsr)
                         : cap === "audio_speech"
                           ? t(m.modelCapabilityTts)
-                          : cap;
+                          : cap === "image_generation"
+                            ? t(m.modelCapabilityImageGen)
+                            : cap;
             return (
               <span className="rounded bg-muted/50 px-1.5 py-0.5" key={cap}>
                 {label}
