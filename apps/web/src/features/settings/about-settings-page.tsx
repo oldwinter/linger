@@ -124,10 +124,22 @@ const DAEMON_BRIDGE_MESSAGES = {
   reconnecting: diagnosticsMessages.daemonBridgeReconnecting,
   disconnected: diagnosticsMessages.daemonBridgeDisconnected,
   disabled: diagnosticsMessages.daemonBridgeDisabled,
+  auth_failed: diagnosticsMessages.daemonBridgeAuthFailed,
+  identity_conflict: diagnosticsMessages.daemonBridgeIdentityConflict,
+  upgrade_required: diagnosticsMessages.daemonBridgeUpgradeRequired,
 } as const;
 
 const LAST_ERROR_CATEGORY_MESSAGES = {
+  timeout: diagnosticsMessages.lastErrorTimeout,
+  dns: diagnosticsMessages.lastErrorDns,
+  http_403: diagnosticsMessages.lastErrorHttp403,
+  http_4xx: diagnosticsMessages.lastErrorHttp4xx,
+  http_5xx: diagnosticsMessages.lastErrorHttp5xx,
+  redirect_blocked: diagnosticsMessages.lastErrorRedirectBlocked,
+  restricted_ip: diagnosticsMessages.lastErrorRestrictedIp,
+  tls: diagnosticsMessages.lastErrorTls,
   network: diagnosticsMessages.lastErrorNetwork,
+  manifest: diagnosticsMessages.lastErrorManifest,
   http: diagnosticsMessages.lastErrorHttp,
   verification: diagnosticsMessages.lastErrorVerification,
   unknown: diagnosticsMessages.lastErrorUnknown,
@@ -138,8 +150,7 @@ function localizeDiagnosticStatus(
   messages: Readonly<Record<string, Parameters<Translate>[0]>>,
   t: Translate,
 ): string {
-  const message = messages[value];
-  return message ? t(message) : value;
+  return Object.hasOwn(messages, value) ? t(messages[value]!) : value;
 }
 
 export function formatDaemonStatus(

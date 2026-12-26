@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router";
 import { expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AgentPackageExportView } from "./agent-package-export-view";
@@ -89,4 +90,48 @@ it("keeps decorative Agent avatars out of export checkbox accessible names", asy
   expect(checkbox).toHaveAccessibleName(/20 Skills/);
   expect(checkbox).not.toHaveAccessibleName(/avatar/iu);
   client.clear();
+});
+
+it("keeps the Chinese export checkbox accessible name free of avatar text", async () => {
+  await setLanguage("zh-CN");
+  const runtime = createTestTeamHubRuntime();
+  const base = runtime.seed.tenantAgents[0]!;
+  const agent = {
+    ...base,
+    actor: {
+      ...base.actor,
+      id: "agent-accessible-name-zh",
+      display_name: "Linger Another Me Antigravity",
+    },
+    agent_management_id: "mgmt-accessible-name-zh",
+    created_by: runtime.seed.identity.actors[0],
+    skill_bindings: Array.from({ length: 20 }, (_, index) => ({
+      skill_id: `skill-${index}`,
+    })),
+  };
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+    items: [agent],
+  }));
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AgentPackageExportView tenantId="tenant-northstar" />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const row = await screen.findByTestId(
+    "export-agent-row-agent-accessible-name-zh",
+  );
+  const checkbox = within(row).getByRole("checkbox");
+  expect(checkbox).toHaveAccessibleName(/Linger Another Me Antigravity/);
+  expect(checkbox).toHaveAccessibleName(/20 \u4e2a Skill/);
+  expect(checkbox).not.toHaveAccessibleName(/\u5934\u50cf/);
+  client.clear();
+  await setLanguage("en");
 });
