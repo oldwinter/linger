@@ -272,9 +272,27 @@ function listOtherWorktreeBranches() {
   return [...branches].sort();
 }
 
+function readRemotesSnapshot() {
+  const listResult = gitStatus("remote");
+  if (listResult.status !== 0) return null;
+  const remotes = Object.create(null);
+  for (const rawName of listResult.stdout.split(/\r?\n/)) {
+    const name = rawName.trim();
+    if (!name) continue;
+    const urlResult = gitStatus("remote", "get-url", "--all", "--", name);
+    if (urlResult.status !== 0) return null;
+    const urls = urlResult.stdout.trim();
+    if (!urls) return null;
+    remotes[name] = urls;
+  }
+  return remotes;
+}
+
 function readRefsSnapshot(head) {
   const otherWorktreeBranches = listOtherWorktreeBranches();
   if (!otherWorktreeBranches) return null;
+  const remotes = readRemotesSnapshot();
+  if (!remotes) return null;
   const otherSet = new Set(otherWorktreeBranches);
   const result = gitStatus(
     "for-each-ref",
@@ -310,6 +328,7 @@ function readRefsSnapshot(head) {
     otherWorktreeBranches,
     localRefs,
     knownTips: [...knownTips].sort(),
+    remotes,
   };
 }
 
@@ -323,6 +342,17 @@ function isValidOidArray(value) {
   return (
     Array.isArray(value) &&
     value.every((entry) => typeof entry === "string" && HEX_OID_RE.test(entry))
+  );
+}
+
+function isValidStringMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value).every(
+    ([key, entry]) =>
+      typeof key === "string" &&
+      Boolean(key) &&
+      typeof entry === "string" &&
+      Boolean(entry),
   );
 }
 
@@ -535,7 +565,66 @@ function isReachableFromTips(shas, tips) {
   return result.status === 0 && result.stdout.trim() === "";
 }
 
-function isReachableFromVerifiedRemote(sha) {
+function matchConfiguredRemote(refname, sortedInitialRemoteNames) {
+  for (const remote of sortedInitialRemoteNames) {
+    if (refname.startsWith("refs/remotes/" + remote + "/")) return remote;
+  }
+  return "";
+}
+
+function listRemoteAdvertisedOids(remote, remoteOidsCache) {
+  if (remoteOidsCache.has(remote)) return remoteOidsCache.get(remote);
+  const result = spawnSync("git", ["ls-remote", "--quiet", "--", remote], {
+    encoding: "utf8",
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  if (result.error || result.status !== 0) {
+    remoteOidsCache.set(remote, null);
+    return null;
+  }
+  const oids = new Set();
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    const oid = (tab === -1 ? line : line.slice(0, tab)).trim();
+    if (HEX_OID_RE.test(oid)) oids.add(oid);
+  }
+  const entry = { oids, localCommits: null };
+  remoteOidsCache.set(remote, entry);
+  return entry;
+}
+
+function filterLocalCommitOids(oids) {
+  if (!oids.length) return [];
+  const result = spawnSync(
+    "git",
+    ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    {
+      encoding: "utf8",
+      input: oids.map((oid) => oid + "^{commit}").join("\n") + "\n",
+      maxBuffer: 128 * 1024 * 1024,
+    },
+  );
+  if (result.status !== 0) return [];
+  const commits = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line.endsWith(" commit")) continue;
+    const oid = line.slice(0, line.indexOf(" "));
+    if (HEX_OID_RE.test(oid)) commits.push(oid);
+  }
+  return commits;
+}
+
+function isReachableFromVerifiedRemote(
+  sha,
+  initialRemotes,
+  currentRemotes,
+  sortedInitialRemoteNames,
+  remoteOidsCache,
+) {
+  if (!sortedInitialRemoteNames.length) return false;
   const result = gitStatus(
     "for-each-ref",
     "--contains",
@@ -549,26 +638,62 @@ function isReachableFromVerifiedRemote(sha) {
     const [refname, tipOid, symref] = line.split("\t");
     if (!refname || !tipOid || symref || !refname.startsWith("refs/remotes/"))
       continue;
+    const remote = matchConfiguredRemote(refname, sortedInitialRemoteNames);
+    if (!remote) continue;
+    if (
+      !Object.hasOwn(currentRemotes, remote) ||
+      currentRemotes[remote] !== initialRemotes[remote]
+    )
+      continue;
     const top = readTopReflogEntry(refname);
-    if (top && top.head === tipOid && isRemoteFetchReflogAction(top.subject)) {
+    if (!top || top.head !== tipOid || !isRemoteFetchReflogAction(top.subject))
+      continue;
+    const remoteEntry = listRemoteAdvertisedOids(remote, remoteOidsCache);
+    if (!remoteEntry) continue;
+    if (remoteEntry.oids.has(tipOid) || remoteEntry.oids.has(sha)) {
+      return true;
+    }
+    if (remoteEntry.localCommits === null) {
+      remoteEntry.localCommits = filterLocalCommitOids([...remoteEntry.oids]);
+    }
+    if (isReachableFromTips([sha], remoteEntry.localCommits)) {
       return true;
     }
   }
   return false;
 }
 
-function areCommitsReachableFromTrustedTips(visitedHeads, initialKnownTips) {
+function areCommitsReachableFromTrustedTips(
+  visitedHeads,
+  initialKnownTips,
+  initialRemotes,
+  currentRemotes,
+) {
   const initialTipSet = new Set(initialKnownTips);
   const unchecked = [...new Set(visitedHeads)].filter(
     (sha) => !initialTipSet.has(sha),
   );
   if (!unchecked.length) return true;
   if (isReachableFromTips(unchecked, initialKnownTips)) return true;
+  const sortedInitialRemoteNames = Object.keys(initialRemotes).sort(
+    (a, b) => b.length - a.length,
+  );
+  const remoteOidsCache = new Map();
   for (const sha of unchecked) {
     if (unchecked.length > 1 && isReachableFromTips([sha], initialKnownTips)) {
       continue;
     }
-    if (!isReachableFromVerifiedRemote(sha)) return false;
+    if (
+      !isReachableFromVerifiedRemote(
+        sha,
+        initialRemotes,
+        currentRemotes,
+        sortedInitialRemoteNames,
+        remoteOidsCache,
+      )
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -592,6 +717,8 @@ function isReadOnlyHeadMove(initial, current) {
     !isValidStringArray(current.otherWorktreeBranches) ||
     !isValidRefMap(initial.localRefs) ||
     !isValidRefMap(current.localRefs) ||
+    !isValidStringMap(initial.remotes) ||
+    !isValidStringMap(current.remotes) ||
     !isValidOidArray(initial.knownTips) ||
     !initial.knownTips.length
   )
@@ -603,6 +730,8 @@ function isReadOnlyHeadMove(initial, current) {
   return areCommitsReachableFromTrustedTips(
     headMoves.map((entry) => entry.head),
     initial.knownTips,
+    initial.remotes,
+    current.remotes,
   );
 }
 

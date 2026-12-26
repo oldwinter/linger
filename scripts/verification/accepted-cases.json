@@ -29,6 +29,7 @@
     "scripts/verification/verification.test.ts › blocks Stop when a session commits and returns HEAD to the initial baseline",
     "scripts/verification/verification.test.ts › blocks Stop when legacy or tampered state lacks a valid HEAD reflog anchor",
     "scripts/verification/verification.test.ts › blocks Stop when reflog logging is disabled or initial worktree was dirty",
+    "scripts/verification/verification.test.ts › blocks Stop when remote reflogs or remote URLs are forged or added after SessionStart",
     "scripts/verification/verification.test.ts › cancels a child and its grandchild after the readiness signal",
     "scripts/verification/verification.test.ts › drives the configured hooks through stdin, deduplicates checks and invalidates stale results",
     "scripts/verification/verification.test.ts › fails on missing commands, child failures, signals and timeouts",

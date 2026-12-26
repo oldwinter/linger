@@ -1336,6 +1336,208 @@ it(
 );
 
 it(
+  "blocks Stop when remote reflogs or remote URLs are forged or added after SessionStart",
+  { timeout: 25000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-remote-forge-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+      const fabricateCommit = (cwd: string, label: string) => {
+        const tree = git(cwd, "rev-parse", "HEAD^{tree}").trim();
+        const parent = git(cwd, "rev-parse", "HEAD").trim();
+        return git(
+          cwd,
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit-tree",
+          tree,
+          "-p",
+          parent,
+          "-m",
+          label,
+        ).trim();
+      };
+
+      let expectedBlocks = 0;
+
+      // 1. Exact Codex R4 repro (no configured remote): forged fetch reflog subject on refs/remotes/origin/forged.
+      expect(
+        run({
+          session_id: "forged-remote-no-origin",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const forgedNoOrigin = fabricateCommit(repo, "forged-no-origin");
+      git(
+        repo,
+        "update-ref",
+        "-m",
+        "fetch origin: storing head",
+        "refs/remotes/origin/forged",
+        forgedNoOrigin,
+      );
+      git(repo, "checkout", "-q", "--detach", forgedNoOrigin);
+      expect(
+        run({
+          session_id: "forged-remote-no-origin",
+          hook_event_name: "Stop",
+        }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+      git(repo, "checkout", "-q", "main");
+      git(repo, "update-ref", "-d", "refs/remotes/origin/forged");
+
+      // Create a real bare origin remote and an evil bare remote containing an unverified commit.
+      const originBare = join(root, "origin.git");
+      git(root, "clone", "-q", "--bare", repo, originBare);
+
+      const evilSeed = join(root, "evil-seed");
+      git(root, "clone", "-q", originBare, evilSeed);
+      git(evilSeed, "checkout", "-qb", "forged");
+      writeFileSync(
+        join(evilSeed, "src/app.ts"),
+        "export const value = 'evil-remote';\n",
+      );
+      git(evilSeed, "add", "src/app.ts");
+      commit(evilSeed, "evil remote commit");
+      const evilBare = join(root, "evil.git");
+      git(root, "clone", "-q", "--bare", evilSeed, evilBare);
+
+      // 2. Forged remote reflog subject WITH a real pre-configured bare origin remote.
+      const cloneForged = join(root, "clone-forged");
+      git(root, "clone", "-q", originBare, cloneForged);
+      expect(
+        run(
+          {
+            session_id: "forged-remote-with-origin",
+            hook_event_name: "SessionStart",
+          },
+          cloneForged,
+        ),
+      ).toEqual({});
+      const forgedWithOrigin = fabricateCommit(
+        cloneForged,
+        "forged-with-origin",
+      );
+      git(
+        cloneForged,
+        "update-ref",
+        "-m",
+        "fetch origin: storing head",
+        "refs/remotes/origin/forged",
+        forgedWithOrigin,
+      );
+      git(cloneForged, "checkout", "-q", "--detach", forgedWithOrigin);
+      expect(
+        run(
+          {
+            session_id: "forged-remote-with-origin",
+            hook_event_name: "Stop",
+          },
+          cloneForged,
+        ),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 3. Post-SessionStart `git remote add evil` + `git fetch evil` + detached checkout.
+      const cloneAddEvil = join(root, "clone-add-evil");
+      git(root, "clone", "-q", originBare, cloneAddEvil);
+      expect(
+        run(
+          {
+            session_id: "post-start-remote-add",
+            hook_event_name: "SessionStart",
+          },
+          cloneAddEvil,
+        ),
+      ).toEqual({});
+      git(cloneAddEvil, "remote", "add", "evil", evilBare);
+      git(cloneAddEvil, "fetch", "-q", "evil");
+      git(cloneAddEvil, "checkout", "-q", "--detach", "evil/forged");
+      expect(
+        run(
+          { session_id: "post-start-remote-add", hook_event_name: "Stop" },
+          cloneAddEvil,
+        ),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 4. Post-SessionStart `git remote set-url origin` + `git fetch origin` + detached checkout.
+      const cloneSetUrl = join(root, "clone-set-url");
+      git(root, "clone", "-q", originBare, cloneSetUrl);
+      expect(
+        run(
+          {
+            session_id: "post-start-remote-set-url",
+            hook_event_name: "SessionStart",
+          },
+          cloneSetUrl,
+        ),
+      ).toEqual({});
+      git(cloneSetUrl, "remote", "set-url", "origin", evilBare);
+      git(cloneSetUrl, "fetch", "-q", "origin");
+      git(cloneSetUrl, "checkout", "-q", "--detach", "origin/forged");
+      expect(
+        run(
+          { session_id: "post-start-remote-set-url", hook_event_name: "Stop" },
+          cloneSetUrl,
+        ),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 5. Post-SessionStart `url.<evil>.insteadOf` hijacking + `git fetch origin` + detached checkout.
+      const cloneInsteadOf = join(root, "clone-instead-of");
+      git(root, "clone", "-q", originBare, cloneInsteadOf);
+      expect(
+        run(
+          {
+            session_id: "post-start-instead-of",
+            hook_event_name: "SessionStart",
+          },
+          cloneInsteadOf,
+        ),
+      ).toEqual({});
+      git(cloneInsteadOf, "config", `url.${evilBare}.insteadOf`, originBare);
+      git(cloneInsteadOf, "fetch", "-q", "origin");
+      git(cloneInsteadOf, "checkout", "-q", "--detach", "origin/forged");
+      expect(
+        run(
+          { session_id: "post-start-instead-of", hook_event_name: "Stop" },
+          cloneInsteadOf,
+        ),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      expect(readFileSync(calls, "utf8")).toBe(
+        "verify:quick\n".repeat(expectedBlocks),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
   "allows Stop on clean read-only worktrees across sibling worktree commits, git fetch, and fast-forward pull",
   { timeout: 25000 },
   () => {
