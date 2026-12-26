@@ -291,17 +291,6 @@ func (c *HumanTakeoverController) EffectivePrivacyExclusions() []PrivacyExclusio
 	return out
 }
 
-func (c *HumanTakeoverController) effectivePrivacyExclusionsLocked() []PrivacyExclusionRule {
-	base := slices.Clone(c.privacyExclusions)
-	provider := c.privacyExclusionsProvider
-	if provider == nil {
-		return base
-	}
-	// Do not invoke external callback while holding mu; callers outside mu use
-	// EffectivePrivacyExclusions(). Here we return the cached snapshot.
-	return base
-}
-
 func (c *HumanTakeoverController) scheduleBeforeBoundaryCaptureLocked(pauseID string, meta HumanTakeoverOperation) {
 	if c.boundarySnapshotter == nil || pauseID == "" || c.closed {
 		return
@@ -800,11 +789,11 @@ func (c *HumanTakeoverController) clearPendingCapsuleLocked(capsuleID, roomID st
 	return cleared
 }
 
-func (c *HumanTakeoverController) capsuleTripsPrivacyLocked(cap TakeoverHintCapsule, rules []PrivacyExclusionRule) bool {
-	if matchesPrivacyExclusionRules(cap.AppBundleID, cap.AppName, cap.WindowTitlePattern, "", rules) {
+func (c *HumanTakeoverController) capsuleTripsPrivacyLocked(capsule TakeoverHintCapsule, rules []PrivacyExclusionRule) bool {
+	if matchesPrivacyExclusionRules(capsule.AppBundleID, capsule.AppName, capsule.WindowTitlePattern, "", rules) {
 		return true
 	}
-	return evaluateTakeoverSummaryTextPrivacy(cap.Summary).Sensitive
+	return evaluateTakeoverSummaryTextPrivacy(capsule.Summary).Sensitive
 }
 
 func buildTakeoverSummaryRequest(

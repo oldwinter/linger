@@ -14,10 +14,10 @@ import (
 	"unicode/utf8"
 )
 
-type noopInputMonitor struct{}
+type capsuleNoopInputMonitor struct{}
 
-func (*noopInputMonitor) Start(func(InputSignal)) (bool, error) { return true, nil }
-func (*noopInputMonitor) Stop()                                 {}
+func (*capsuleNoopInputMonitor) Start(func(InputSignal)) (bool, error) { return true, nil }
+func (*capsuleNoopInputMonitor) Stop()                                 {}
 
 func runTakeoverCycle(
 	t *testing.T,
@@ -172,13 +172,12 @@ func TestHumanTakeoverCapsule_PrivacyZeroRecordingRedTeam(t *testing.T) {
 	}
 
 	for _, sc := range scenarios {
-		sc := sc
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			wsDir := t.TempDir()
 			var calls atomic.Int32
 			ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-				Monitor:           &noopInputMonitor{},
+				Monitor:           &capsuleNoopInputMonitor{},
 				PrivacyExclusions: sc.exclusions,
 				CapsuleSummarizer: sc.summarizer,
 				BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
@@ -220,7 +219,7 @@ func TestHumanTakeoverCapsule_ZeroSilentWritesAcross10Takeovers(t *testing.T) {
 	var step atomic.Int32
 
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			n := step.Add(1)
 			if n%2 == 1 {
@@ -271,7 +270,7 @@ func TestHumanTakeoverCapsule_SummaryCapAndLocalSummarizer(t *testing.T) {
 	var calls atomic.Int32
 
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			if calls.Add(1) == 1 {
 				return TakeoverBoundarySnapshot{
@@ -511,7 +510,7 @@ func TestHumanTakeoverCapsule_FiveDeterministicWorkaroundScenarios(t *testing.T)
 	var curBefore, curAfter TakeoverBoundarySnapshot
 	var callNum atomic.Int32
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			if callNum.Add(1)%2 == 1 {
 				return curBefore, nil
@@ -562,7 +561,7 @@ func TestHumanTakeoverCapsule_RaceFreeAndCleanClose(t *testing.T) {
 	wsDir := t.TempDir()
 	var seq atomic.Int32
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			n := seq.Add(1)
 			return TakeoverBoundarySnapshot{
@@ -610,7 +609,7 @@ func TestHumanTakeoverCapsule_ConcurrentEarlyFreshObservationAndSensitiveFreshOb
 	releaseAfterProbe := make(chan struct{})
 	var probeCount atomic.Int32
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			if probeCount.Add(1) == 2 {
 				<-releaseAfterProbe
@@ -726,7 +725,7 @@ func TestHumanTakeoverCapsule_SecurityHardeningRedTeam(t *testing.T) {
 	wsDir := t.TempDir()
 	var step atomic.Int32
 	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
-		Monitor: &noopInputMonitor{},
+		Monitor: &capsuleNoopInputMonitor{},
 		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
 			if step.Add(1)%2 == 1 {
 				return TakeoverBoundarySnapshot{
