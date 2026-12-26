@@ -443,3 +443,16 @@ func TestSetBlockedTerminalPushEnqueuerPreservedAcrossWithClock(t *testing.T) {
 		t.Fatal("expected clearing push enqueuer to disable it")
 	}
 }
+
+func TestSetNotificationPreferencesPreservedAcrossWithClock(t *testing.T) {
+	service := New(nil, nil, nil)
+	if service.subsessionNotificationPrefs() != nil {
+		t.Fatal("default service should start with nil notification preferences reader")
+	}
+	prefs := notificationprefs.New(notificationprefs.Config{})
+	service.SetNotificationPreferences(prefs)
+	clocked := service.WithClock(func() time.Time { return receivedAt })
+	if clocked.subsessionNotificationPrefs() != prefs {
+		t.Fatal("WithClock dropped notification preferences reader")
+	}
+}

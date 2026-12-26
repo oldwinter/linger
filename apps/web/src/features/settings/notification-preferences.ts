@@ -84,11 +84,20 @@ function subscribeNotificationPreference(listener: () => void): () => void {
   return subscribePreferenceChange(PREFERENCE_CHANGED, listener);
 }
 
+interface PendingPreferenceSync {
+  readonly baseline: boolean;
+  desired: boolean;
+  desiredSeq: number;
+  flushing: boolean;
+  waiters: Array<{ readonly resolve: () => void; readonly seq: number }>;
+}
+
 /**
  * Reads and updates the Account's sub-session completion notification setting,
  * persisted on TeamHub (`GET/PUT /v0/account/notification-preferences`) with a
- * local cross-tab mirror, sequence-guarded optimistic updates/rollback against
- * out-of-order responses, and safe 404 fallback for older TeamHub servers.
+ * local cross-tab mirror, serialized latest-desired-state PUT flushing to
+ * prevent out-of-order server writes, sequence-guarded rollback, and safe 404
+ * fallback for older TeamHub servers.
  */
 export function useAccountNotificationPreferences(accountId?: string) {
   const runtime = useOptionalTeamHubRuntime();
@@ -110,6 +119,9 @@ export function useAccountNotificationPreferences(accountId?: string) {
   const confirmedByAccountRef = useRef<
     Map<string, { readonly seq: number; readonly value: boolean }>
   >(new Map());
+  const pendingSyncByAccountRef = useRef<Map<string, PendingPreferenceSync>>(
+    new Map(),
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -120,7 +132,11 @@ export function useAccountNotificationPreferences(accountId?: string) {
 
   useEffect(() => {
     setSaveError(false);
-    setSaving(false);
+    setSaving(
+      Boolean(
+        pendingSyncByAccountRef.current.get(accountId ?? "default")?.flushing,
+      ),
+    );
   }, [accountId]);
 
   const cachedValue = useSyncExternalStore(
@@ -210,9 +226,6 @@ export function useAccountNotificationPreferences(accountId?: string) {
       }
 
       const seq = ++requestSeqRef.current;
-      inFlightCountRef.current += 1;
-      setSaveError(false);
-      setSaving(true);
 
       // Apply optimistic flip immediately so UI responds on the same frame.
       writeCachedSubsessionCompletionNotifications(targetAccountId, next);
@@ -220,96 +233,156 @@ export function useAccountNotificationPreferences(accountId?: string) {
         queryClient.setQueryData<AccountNotificationPreferences>(queryKey, {
           subsession_completion_notifications: next,
         });
-        await queryClient.cancelQueries({ queryKey });
       }
-      if (seq !== requestSeqRef.current) {
-        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+
+      if (!canQuery || !runtime) {
+        confirmedByAccountRef.current.set(accountBucket, {
+          seq,
+          value: next,
+        });
         if (
           mountedRef.current &&
           activeAccountRef.current === targetAccountId
         ) {
-          setSaving(inFlightCountRef.current > 0);
+          setSaveError(false);
+          setSaving(false);
         }
         return;
       }
 
-      try {
-        if (canQuery && runtime) {
-          try {
-            const saved = await teamHubData(
-              runtime.client.api.PUT("/v0/account/notification-preferences", {
-                body: { subsession_completion_notifications: next },
-              }),
-            );
-            const effective = Boolean(
-              saved?.subsession_completion_notifications,
-            );
-            const latestConfirmed =
-              confirmedByAccountRef.current.get(accountBucket);
-            if (!latestConfirmed || seq >= latestConfirmed.seq) {
-              confirmedByAccountRef.current.set(accountBucket, {
-                seq,
-                value: effective,
-              });
-            }
-            if (seq === requestSeqRef.current) {
-              writeCachedSubsessionCompletionNotifications(
-                targetAccountId,
-                effective,
-              );
-              queryClient?.setQueryData<AccountNotificationPreferences>(
-                queryKey,
-                { subsession_completion_notifications: effective },
-              );
-            }
-          } catch (error) {
-            if (!(error instanceof TeamHubError && error.status === 404)) {
-              throw error;
-            }
-            const latestConfirmed =
-              confirmedByAccountRef.current.get(accountBucket);
-            if (!latestConfirmed || seq >= latestConfirmed.seq) {
-              confirmedByAccountRef.current.set(accountBucket, {
-                seq,
-                value: next,
-              });
-            }
+      let sync = pendingSyncByAccountRef.current.get(accountBucket);
+      if (!sync) {
+        sync = {
+          baseline,
+          desired: next,
+          desiredSeq: seq,
+          flushing: false,
+          waiters: [],
+        };
+        pendingSyncByAccountRef.current.set(accountBucket, sync);
+      } else {
+        sync.desired = next;
+        sync.desiredSeq = seq;
+      }
+
+      const done = new Promise<void>((resolve) => {
+        sync.waiters.push({ resolve, seq });
+      });
+
+      if (mountedRef.current && activeAccountRef.current === targetAccountId) {
+        setSaveError(false);
+        setSaving(true);
+      }
+
+      if (sync.flushing) {
+        await done;
+        return;
+      }
+
+      sync.flushing = true;
+      inFlightCountRef.current += 1;
+
+      const resolveWaitersUpTo = (upToSeq: number) => {
+        const remaining: PendingPreferenceSync["waiters"] = [];
+        for (const waiter of sync.waiters) {
+          if (waiter.seq <= upToSeq) {
+            waiter.resolve();
+          } else {
+            remaining.push(waiter);
           }
-        } else {
-          confirmedByAccountRef.current.set(accountBucket, {
-            seq,
-            value: next,
-          });
         }
-      } catch {
-        if (seq === requestSeqRef.current) {
-          const rollback =
-            confirmedByAccountRef.current.get(accountBucket)?.value ?? baseline;
-          writeCachedSubsessionCompletionNotifications(
-            targetAccountId,
-            rollback,
-          );
-          if (canQuery && queryClient) {
-            queryClient.setQueryData<AccountNotificationPreferences>(queryKey, {
-              subsession_completion_notifications: rollback,
-            });
+        sync.waiters = remaining;
+      };
+
+      void (async () => {
+        let lastSentSeq = 0;
+        try {
+          if (queryClient) {
+            await queryClient.cancelQueries({ queryKey });
           }
+          while (sync.desiredSeq > lastSentSeq) {
+            const sentValue = sync.desired;
+            const sentSeq = sync.desiredSeq;
+            lastSentSeq = sentSeq;
+            try {
+              const saved = await teamHubData(
+                runtime.client.api.PUT("/v0/account/notification-preferences", {
+                  body: { subsession_completion_notifications: sentValue },
+                }),
+              );
+              const effective = Boolean(
+                saved?.subsession_completion_notifications,
+              );
+              const latestConfirmed =
+                confirmedByAccountRef.current.get(accountBucket);
+              if (!latestConfirmed || sentSeq >= latestConfirmed.seq) {
+                confirmedByAccountRef.current.set(accountBucket, {
+                  seq: sentSeq,
+                  value: effective,
+                });
+              }
+              if (sync.desiredSeq === sentSeq) {
+                writeCachedSubsessionCompletionNotifications(
+                  targetAccountId,
+                  effective,
+                );
+                queryClient?.setQueryData<AccountNotificationPreferences>(
+                  queryKey,
+                  { subsession_completion_notifications: effective },
+                );
+              }
+            } catch (error) {
+              if (error instanceof TeamHubError && error.status === 404) {
+                const latestConfirmed =
+                  confirmedByAccountRef.current.get(accountBucket);
+                if (!latestConfirmed || sentSeq >= latestConfirmed.seq) {
+                  confirmedByAccountRef.current.set(accountBucket, {
+                    seq: sentSeq,
+                    value: sentValue,
+                  });
+                }
+              } else if (sync.desiredSeq === sentSeq) {
+                const rollback =
+                  confirmedByAccountRef.current.get(accountBucket)?.value ??
+                  sync.baseline;
+                writeCachedSubsessionCompletionNotifications(
+                  targetAccountId,
+                  rollback,
+                );
+                queryClient?.setQueryData<AccountNotificationPreferences>(
+                  queryKey,
+                  { subsession_completion_notifications: rollback },
+                );
+                if (
+                  mountedRef.current &&
+                  activeAccountRef.current === targetAccountId
+                ) {
+                  setSaveError(true);
+                }
+              }
+            } finally {
+              resolveWaitersUpTo(sentSeq);
+            }
+          }
+        } finally {
+          sync.flushing = false;
+          inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+          const pendingWaiters = sync.waiters;
+          sync.waiters = [];
+          for (const waiter of pendingWaiters) {
+            waiter.resolve();
+          }
+          pendingSyncByAccountRef.current.delete(accountBucket);
           if (
             mountedRef.current &&
             activeAccountRef.current === targetAccountId
           ) {
-            setSaveError(true);
+            setSaving(false);
           }
         }
-      } finally {
-        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-        if (
-          mountedRef.current &&
-          activeAccountRef.current === targetAccountId
-        ) {
-          setSaving(inFlightCountRef.current > 0);
-        }
-      }
+      })();
+
+      await done;
     },
     [accountId, canQuery, queryClient, runtime, serverValue],
   );

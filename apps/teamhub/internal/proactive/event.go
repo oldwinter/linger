@@ -457,14 +457,15 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		eventKind := herdrCoreNotificationEventKind(event.Kind)
 		origin := notificationprefs.ClassifyHerdrCoreOrigin(event.HerdrCore.Labels, event.HerdrCore.Parent)
 		if !notificationprefs.IsMandatoryBypassEvent(eventKind) && origin == notificationprefs.OriginAgentSpawned {
-			subsessionEnabled := false
+			// Fail open when no preference reader is wired or actor/account
+			// lookup fails so opted-in alerts are never silently dropped.
+			subsessionEnabled := true
 			if prefs := s.subsessionNotificationPrefs(); prefs != nil {
 				ownerActor, actorErr := queries.GetActor(ctx, store.GetActorParams{
 					ID:       owner.ActorID,
 					TenantID: owner.TenantID,
 				})
 				if actorErr != nil || !ownerActor.AccountID.Valid || strings.TrimSpace(ownerActor.AccountID.String) == "" {
-					// Fail open on actor/account lookup errors so alerts are never silently dropped.
 					s.log().WarnContext(ctx, "proactive.subsession_prefs_lookup_failed_fail_open",
 						"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID, "error", actorErr)
 					subsessionEnabled = true

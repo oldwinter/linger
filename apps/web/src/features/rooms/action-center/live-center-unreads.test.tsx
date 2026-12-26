@@ -16,6 +16,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import type { TenantRunningTask } from "../use-room-activity";
 import { buildAnotherMeTreeModel } from "../side-chat/another-me-channels-lingerx/another-me-tree-model";
@@ -28,6 +29,7 @@ import {
   buildLiveCenterUnreadsModel,
   captureOptimisticRoomReadWatermark,
   clearRetainedReadNotification,
+  clearRetainedReadNotificationForRoom,
   reconcileOptimisticRoomReads,
   selectUnreadNotificationItem,
 } from "./live-center-unreads";
@@ -376,6 +378,85 @@ describe("live center unreads model state machine", () => {
     expect(afterSameRoomApproval.badgeCount).toBe(1);
   });
 
+  it("does not let a stale retained snapshot mask a rolled-back live unread and clears only matching room watermarks", () => {
+    const roomA = makeRoom("room_a", {
+      name: "Release Room",
+      unread_message_count: 2,
+      updated_at: "2026-12-26T09:10:00Z",
+    });
+    const roomB = makeRoom("room_b", {
+      name: "Design Notes",
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:05:00Z",
+    });
+    const baseModel = buildLiveCenterModel({
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: makeInbox(),
+      nowMs: Date.parse("2026-12-26T09:30:00Z"),
+      rooms: [roomA, roomB],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+    const initial = buildLiveCenterUnreadsModel({
+      model: baseModel,
+      retainedRead: null,
+      rooms: [roomA, roomB],
+    });
+    expect(initial.badgeCount).toBe(2);
+
+    const clickA = selectUnreadNotificationItem(null, initial.items[0]!);
+    expect(clickA.shouldMarkRead).toBe(true);
+    expect(clickA.nextRetained?.roomId).toBe("room_a");
+
+    // Helper clears matching room + watermark, but preserves another room or newer watermark.
+    expect(
+      clearRetainedReadNotificationForRoom(
+        clickA.nextRetained,
+        "room_b",
+        clickA.nextRetained?.watermark,
+      ),
+    ).toBe(clickA.nextRetained);
+    const otherWatermark = captureOptimisticRoomReadWatermark({
+      ...roomA,
+      latest_room_seq: 6,
+    });
+    expect(
+      clearRetainedReadNotificationForRoom(
+        clickA.nextRetained,
+        "room_a",
+        otherWatermark,
+      ),
+    ).toBe(clickA.nextRetained);
+    expect(
+      clearRetainedReadNotificationForRoom(
+        clickA.nextRetained,
+        "room_a",
+        clickA.nextRetained?.watermark,
+      ),
+    ).toBeNull();
+
+    // Even if a caller still holds the stale retained snapshot after rolling back
+    // optimisticReadWatermarks, the unacknowledged live unread MUST win (never masked).
+    const afterRollback = buildLiveCenterUnreadsModel({
+      model: baseModel,
+      optimisticReadWatermarks: new Map(),
+      retainedRead: clickA.nextRetained,
+      rooms: [roomA, roomB],
+    });
+    expect(afterRollback.retainedReadSuperseded).toBe(true);
+    expect(afterRollback.badgeCount).toBe(2);
+    expect(afterRollback.fyiUnreadCount).toBe(2);
+    expect(afterRollback.items[0]?.id).toBe("fyi_room:room_a");
+    expect(afterRollback.items[0]?.retainedRead).toBe(false);
+    expect(afterRollback.items[0]?.unreadCount).toBe(2);
+
+    // Clicking the restored unread row triggers a fresh mark-read retry.
+    const retry = selectUnreadNotificationItem(null, afterRollback.items[0]!);
+    expect(retry.shouldMarkRead).toBe(true);
+  });
+
   it("pins waiting_for_approval sub-tasks above ordinary running tasks in Live Center", () => {
     const tasks: TenantRunningTask[] = [
       {
@@ -612,5 +693,202 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       screen.queryByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
     ).toBeNull();
     expect(unreadsTab).toHaveTextContent("Unreads1");
+  });
+
+  it("clears retainedReadNotification on mark-read PUT failure, restores unread state and badge count, and retries on second click", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const markReadCalls: Array<{ roomId: string; throughRoomSeq: number }> = [];
+    let failNextPut = true;
+    const fyiRoomA = makeRoom("room_fyi_a", {
+      name: "Morning Briefing",
+      unread_message_count: 2,
+      updated_at: "2026-12-26T09:20:00Z",
+    });
+    const fyiRoomB = makeRoom("room_fyi_b", {
+      name: "Team Updates",
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:10:00Z",
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => makeInbox())
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("PUT", "/v0/rooms/{roomId}/read-state", ({ body, params }) => {
+        const payload = (body ?? {}) as { through_room_seq?: number };
+        const roomId = params.roomId ?? "";
+        markReadCalls.push({
+          roomId,
+          throughRoomSeq: payload.through_room_seq ?? 0,
+        });
+        if (failNextPut) {
+          failNextPut = false;
+          return teamHubErrorResponse(500, "INTERNAL_ERROR", "mark-read down");
+        }
+        return {
+          read_through_room_seq: payload.through_room_seq ?? 5,
+          room_id: roomId,
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveCenterPanel
+              failedRoomIds={[]}
+              rooms={[fyiRoomB, fyiRoomA]}
+              runningRoomIds={[]}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
+
+    fireEvent.click(unreadsTab);
+    await screen.findByTestId("live-center-unreads-list");
+
+    // 1. Click FYI unread item A -> PUT fails -> retainedReadNotification MUST be cleared,
+    //    badge restores to Unreads2, and row A returns to unread state (not masked as Read).
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_a"),
+    );
+
+    await waitFor(() =>
+      expect(markReadCalls).toEqual([
+        { roomId: "room_fyi_a", throughRoomSeq: 5 },
+      ]),
+    );
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
+    const restoredRowA = screen.getByTestId(
+      "live-center-unread-item-fyi_room:room_fyi_a",
+    );
+    expect(restoredRowA).not.toHaveAttribute("data-retained-read", "true");
+    expect(restoredRowA).toHaveTextContent("2 unread");
+
+    // 2. Clicking the restored unread row again retries mark-read PUT and succeeds.
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_a"),
+    );
+
+    await waitFor(() =>
+      expect(markReadCalls).toEqual([
+        { roomId: "room_fyi_a", throughRoomSeq: 5 },
+        { roomId: "room_fyi_a", throughRoomSeq: 5 },
+      ]),
+    );
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    expect(
+      screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_a"),
+    ).toHaveAttribute("data-retained-read", "true");
+  });
+
+  it("preserves a different room's retainedReadNotification when an earlier room's mark-read PUT fails late", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectRoomA!: (error: Error) => void;
+    const fyiRoomA = makeRoom("room_fyi_a", {
+      name: "Morning Briefing",
+      unread_message_count: 2,
+      updated_at: "2026-12-26T09:20:00Z",
+    });
+    const fyiRoomB = makeRoom("room_fyi_b", {
+      name: "Team Updates",
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:10:00Z",
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => makeInbox())
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("PUT", "/v0/rooms/{roomId}/read-state", ({ body, params }) => {
+        const payload = (body ?? {}) as { through_room_seq?: number };
+        const roomId = params.roomId ?? "";
+        if (roomId === "room_fyi_a") {
+          return new Promise((_resolve, reject) => {
+            rejectRoomA = reject;
+          });
+        }
+        return {
+          read_through_room_seq: payload.through_room_seq ?? 5,
+          room_id: roomId,
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveCenterPanel
+              failedRoomIds={[]}
+              rooms={[fyiRoomB, fyiRoomA]}
+              runningRoomIds={[]}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
+    fireEvent.click(unreadsTab);
+    await screen.findByTestId("live-center-unreads-list");
+
+    // Click room A (PUT hangs), then immediately click room B (PUT succeeds and retains room B).
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_a"),
+    );
+    await waitFor(() => expect(typeof rejectRoomA).toBe("function"));
+
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_b"),
+    );
+    await waitFor(() => expect(unreadsTab).toHaveTextContent(/^Unreads$/u));
+    expect(
+      screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
+    ).toHaveAttribute("data-retained-read", "true");
+
+    // Room A's PUT now fails late: room A restores as unread (Unreads1) while room B stays retained!
+    rejectRoomA(new Error("late network error"));
+
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    expect(
+      screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_a"),
+    ).not.toHaveAttribute("data-retained-read", "true");
+    expect(
+      screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
+    ).toHaveAttribute("data-retained-read", "true");
   });
 });

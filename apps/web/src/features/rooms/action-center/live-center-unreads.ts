@@ -207,34 +207,6 @@ export function reconcileOptimisticRoomReads(
   return changed ? next : current;
 }
 
-function isLiveUnreadNewerThanRetained(
-  liveItem: UnreadNotificationItem,
-  retained: RetainedReadNotification,
-): boolean {
-  if (liveItem.room && retained.watermark) {
-    if (hasNewerRoomActivityThanWatermark(liveItem.room, retained.watermark)) {
-      return true;
-    }
-    if (
-      retained.watermark.ackedRoomSeq > 0 &&
-      (liveItem.room.read_through_room_seq ?? 0) >=
-        retained.watermark.ackedRoomSeq &&
-      liveItem.unreadCount > 0
-    ) {
-      return true;
-    }
-  }
-  if (liveItem.timestampMs > retained.snapshot.timestampMs) {
-    return true;
-  }
-  const liveMsgId = liveItem.room?.latest_message?.id;
-  const retainedMsgId = retained.snapshot.room?.latest_message?.id;
-  if (liveMsgId && retainedMsgId && liveMsgId !== retainedMsgId) {
-    return true;
-  }
-  return false;
-}
-
 function previewText(raw: string | null | undefined): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = markdownPlainText(raw).replace(/\s+/gu, " ").trim();
@@ -331,6 +303,34 @@ export function selectUnreadNotificationItem(
  * a manual refresh, letting already-read items leave the list cleanly.
  */
 export function clearRetainedReadNotification(): null {
+  return null;
+}
+
+/**
+ * Clears a retained read FYI snapshot when its backing mark-read mutation
+ * fails and rolls back for `roomId`. When `watermark` is provided, only clears
+ * if the retained snapshot still corresponds to that failed mark-read attempt
+ * so a different room or newer selection is never cleared.
+ */
+export function clearRetainedReadNotificationForRoom(
+  current: RetainedReadNotification | null,
+  roomId: string,
+  watermark?: OptimisticRoomReadWatermark,
+): RetainedReadNotification | null {
+  if (!current) return null;
+  const currentRoomId =
+    current.roomId ??
+    current.snapshot.room?.id ??
+    current.snapshot.threadId ??
+    current.snapshot.roomId;
+  if (currentRoomId !== roomId) return current;
+  if (
+    watermark !== undefined &&
+    current.watermark !== undefined &&
+    current.watermark !== watermark
+  ) {
+    return current;
+  }
   return null;
 }
 
@@ -676,9 +676,10 @@ export function buildLiveCenterUnreadsModel({
 
   // 7. Selected Retention: keep the currently selected FYI read item anchored
   //    in place at its original timestamp so clicking an FYI unread never pulls
-  //    the rug out from under the rows below it — UNLESS a new live unread or
-  //    actionable approval/event arrives for the same room, in which case the
-  //    live item always supersedes the stale read snapshot.
+  //    the rug out from under the rows below it — UNLESS a live unread (newer
+  //    message or rolled-back/unconfirmed mark-read) or actionable approval
+  //    exists for the same room, in which case the live item always supersedes
+  //    the stale read snapshot.
   let retainedReadSuperseded = false;
   if (retainedRead && !retainedRead.snapshot.actionable) {
     const retainedRoomId =
@@ -690,16 +691,13 @@ export function buildLiveCenterUnreadsModel({
     const supersededByActionable = Boolean(
       retainedRoomId && actionableRoomIds.has(retainedRoomId),
     );
-    const supersededByNewerFyi = Boolean(
-      liveSameRoomFyi &&
-      isLiveUnreadNewerThanRetained(liveSameRoomFyi, retainedRead),
-    );
+    const supersededByLiveFyi = Boolean(liveSameRoomFyi);
 
-    if (supersededByActionable || supersededByNewerFyi) {
+    if (supersededByActionable || supersededByLiveFyi) {
       retainedReadSuperseded = true;
     } else {
       const retainedEntry: UnreadNotificationItem = {
-        ...(liveSameRoomFyi ?? retainedRead.snapshot),
+        ...retainedRead.snapshot,
         mentionCount: 0,
         retainedRead: true,
         timestampIso: retainedRead.snapshot.timestampIso,

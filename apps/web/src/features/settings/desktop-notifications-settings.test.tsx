@@ -391,9 +391,13 @@ describe("Sub-session completion notifications setting", () => {
     expect(reloadedToggle).toHaveAttribute("aria-checked", "true");
   });
 
-  it("prevents stale out-of-order PUT responses or errors from clobbering a newer toggle", async () => {
+  it("serializes rapid toggles so PUT requests never race on the server and stale failures do not clobber a newer desired state", async () => {
     stubNotification("granted");
     const runtime = createTestTeamHubRuntime();
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let serverValue = false;
+    const sentValues: boolean[] = [];
     const pendingResolvers: Array<{
       reject: (error: Error) => void;
       resolve: (value: {
@@ -404,15 +408,29 @@ describe("Sub-session completion notifications setting", () => {
 
     runtime.server
       .on("GET", "/v0/account/notification-preferences", () => ({
-        subsession_completion_notifications: false,
+        subsession_completion_notifications: serverValue,
       }))
       .on("PUT", "/v0/account/notification-preferences", ({ body }) => {
         const value = Boolean(
           (body as { subsession_completion_notifications?: boolean })
             ?.subsession_completion_notifications,
         );
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        sentValues.push(value);
         return new Promise((resolve, reject) => {
-          pendingResolvers.push({ reject, resolve, value });
+          pendingResolvers.push({
+            reject: (error) => {
+              inFlight -= 1;
+              reject(error);
+            },
+            resolve: (result) => {
+              inFlight -= 1;
+              serverValue = result.subsession_completion_notifications;
+              resolve(result);
+            },
+            value,
+          });
         });
       });
 
@@ -441,7 +459,7 @@ describe("Sub-session completion notifications setting", () => {
       expect(result.current.subsessionCompletionNotifications).toBe(false),
     );
 
-    // Fire two overlapping mutations: req #1 (true, slow) then req #2 (false, fast).
+    // Rapid double-click: toggle true, then toggle back false while PUT #1 is still in flight.
     let p1!: Promise<void>;
     let p2!: Promise<void>;
     act(() => {
@@ -452,23 +470,127 @@ describe("Sub-session completion notifications setting", () => {
     act(() => {
       p2 = result.current.setSubsessionCompletionNotifications(false);
     });
-    await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+    // UI updates optimistically immediately, and PUT #2 is queued (NOT sent concurrently).
     expect(result.current.subsessionCompletionNotifications).toBe(false);
+    expect(pendingResolvers).toHaveLength(1);
+    expect(maxConcurrent).toBe(1);
 
-    // Req #2 resolves first with false.
+    // Stale PUT #1 fails late: MUST NOT roll back or flash saveError; instead it flushes PUT #2 (false).
+    await act(async () => {
+      pendingResolvers[0]!.reject(new Error("late timeout"));
+      await p1;
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+    expect(pendingResolvers[1]!.value).toBe(false);
+    expect(result.current.saveError).toBe(false);
+    expect(result.current.saving).toBe(true);
+
+    // PUT #2 resolves -> client and server converge to false.
     await act(async () => {
       pendingResolvers[1]!.resolve({
         subsession_completion_notifications: false,
       });
       await p2;
     });
+    expect(sentValues).toEqual([true, false]);
+    expect(maxConcurrent).toBe(1);
+    expect(serverValue).toBe(false);
     expect(result.current.subsessionCompletionNotifications).toBe(false);
+    expect(result.current.saveError).toBe(false);
+    expect(result.current.saving).toBe(false);
+  });
 
-    // Stale Req #1 fails late: MUST NOT roll back or flash an error for the newer toggle!
+  it("coalesces rapid repeated toggles while a PUT is in flight so final server state matches the latest choice", async () => {
+    stubNotification("granted");
+    const runtime = createTestTeamHubRuntime();
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let serverValue = false;
+    const sentValues: boolean[] = [];
+    const pendingResolvers: Array<() => void> = [];
+
+    runtime.server
+      .on("GET", "/v0/account/notification-preferences", () => ({
+        subsession_completion_notifications: serverValue,
+      }))
+      .on("PUT", "/v0/account/notification-preferences", ({ body }) => {
+        const value = Boolean(
+          (body as { subsession_completion_notifications?: boolean })
+            ?.subsession_completion_notifications,
+        );
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        sentValues.push(value);
+        return new Promise((resolve) => {
+          pendingResolvers.push(() => {
+            inFlight -= 1;
+            serverValue = value;
+            resolve({ subsession_completion_notifications: value });
+          });
+        });
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { useAccountNotificationPreferences } =
+      await import("./notification-preferences");
+    const { renderHook } = await import("@testing-library/react");
+
+    const { result } = renderHook(
+      () => useAccountNotificationPreferences("account-rapid"),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await waitFor(() =>
+      expect(result.current.subsessionCompletionNotifications).toBe(false),
+    );
+
+    // Toggle #1 (false -> true): dispatches PUT #1.
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    let p3!: Promise<void>;
+    let p4!: Promise<void>;
+    act(() => {
+      p1 = result.current.setSubsessionCompletionNotifications(true);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(1));
+    expect(result.current.subsessionCompletionNotifications).toBe(true);
+
+    // Rapid toggles while PUT #1 is in flight: false -> true -> false.
+    // All intermediate values coalesce so at most one follow-up PUT (false) is sent.
+    act(() => {
+      p2 = result.current.setSubsessionCompletionNotifications(false);
+      p3 = result.current.setSubsessionCompletionNotifications(true);
+      p4 = result.current.setSubsessionCompletionNotifications(false);
+    });
+    expect(result.current.subsessionCompletionNotifications).toBe(false);
+    expect(pendingResolvers).toHaveLength(1);
+    expect(maxConcurrent).toBe(1);
+
+    // Complete PUT #1 -> flush loop sends exactly one follow-up PUT with final desired false.
     await act(async () => {
-      pendingResolvers[0]!.reject(new Error("late timeout"));
+      pendingResolvers[0]!();
       await p1;
     });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+    expect(sentValues).toEqual([true, false]);
+
+    await act(async () => {
+      pendingResolvers[1]!();
+      await Promise.all([p2, p3, p4]);
+    });
+    expect(maxConcurrent).toBe(1);
+    expect(serverValue).toBe(false);
     expect(result.current.subsessionCompletionNotifications).toBe(false);
     expect(result.current.saveError).toBe(false);
     expect(result.current.saving).toBe(false);

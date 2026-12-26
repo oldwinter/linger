@@ -133,6 +133,7 @@ import {
   buildLiveCenterUnreadsModel,
   captureOptimisticRoomReadWatermark,
   clearRetainedReadNotification,
+  clearRetainedReadNotificationForRoom,
   reconcileOptimisticRoomReads,
   selectUnreadNotificationItem,
   type OptimisticRoomReadWatermark,
@@ -616,7 +617,9 @@ export function LiveCenterPanel({
       }
       if (transition.shouldMarkRead && item.room) {
         const roomToMark = item.room;
-        const watermark = captureOptimisticRoomReadWatermark(roomToMark);
+        const watermark =
+          transition.nextRetained?.watermark ??
+          captureOptimisticRoomReadWatermark(roomToMark);
         setOptimisticReadWatermarks((current) => {
           const next = new Map(current);
           next.set(roomToMark.id, watermark);
@@ -631,6 +634,13 @@ export function LiveCenterPanel({
                 next.delete(roomToMark.id);
                 return next;
               });
+              setRetainedReadNotification((current) =>
+                clearRetainedReadNotificationForRoom(
+                  current,
+                  roomToMark.id,
+                  watermark,
+                ),
+              );
             },
           });
         }

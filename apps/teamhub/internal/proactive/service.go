@@ -259,6 +259,7 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 		guideline:                   s.guideline,
 		reminders:                   s.reminders,
 		tracking:                    s.tracking,
+		notificationPrefs:           s.notificationPrefs,
 		logger:                      s.logger,
 		blockedTerminalPushEnqueuer: s.blockedTerminalPushEnqueuer,
 		maxRunningTasks:             s.maxRunningTasks,

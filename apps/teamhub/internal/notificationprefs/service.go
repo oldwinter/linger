@@ -200,11 +200,12 @@ func (s *Service) Update(accountID string, prefs Preferences) (Preferences, erro
 // SubsessionCompletionNotificationsEnabled returns whether accountID opted in
 // to notifications for agent-spawned background sub-session completions and
 // failures. A missing preference file cleanly defaults to false (quiet), while
-// storage IO, corruption, or validation errors fail open (return true) so
-// alerts are never silently swallowed during a fault.
+// a nil service, storage IO, corruption, or validation errors fail open
+// (return true) so alerts are never silently swallowed during a fault or when
+// preferences are unavailable.
 func (s *Service) SubsessionCompletionNotificationsEnabled(accountID string) bool {
 	if s == nil {
-		return false
+		return true
 	}
 	if strings.TrimSpace(accountID) == "" {
 		if s.logger != nil {

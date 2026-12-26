@@ -752,4 +752,14 @@ func TestSubsessionNotificationPolicyMatrixAndWorkerDispatch(t *testing.T) {
 	if len(deliveredKinds) != 3 || deliveredKinds[2] != KindMessage {
 		t.Fatalf("corrupt prefs failed closed; delivered=%v, want third kind %q", deliveredKinds, KindMessage)
 	}
+
+	// Unwired (nil) preference reader also fails open consistently so an
+	// opted-in Account never silently loses push notifications.
+	worker.SetNotificationPreferences(nil)
+	if err := worker.Work(t.Context(), &river.Job[Args]{Args: Args{EventID: "evt_sub_1", TenantID: "ten_1"}}); err != nil {
+		t.Fatalf("worker.Work nil prefs fail-open: %v", err)
+	}
+	if len(deliveredKinds) != 4 || deliveredKinds[3] != KindMessage {
+		t.Fatalf("nil prefs failed closed; delivered=%v, want fourth kind %q", deliveredKinds, KindMessage)
+	}
 }

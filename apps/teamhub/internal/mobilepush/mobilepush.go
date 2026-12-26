@@ -303,7 +303,12 @@ func (w *Worker) deliver(ctx context.Context, facts store.GetMobilePushMessageRo
 
 	var failed error
 	for _, target := range targets {
-		subsessionEnabled := w.notificationPrefs != nil && w.notificationPrefs.SubsessionCompletionNotificationsEnabled(target.AccountID)
+		// Fail open when no preference reader is wired so an unwired worker
+		// cannot silently drop notifications for an opted-in Account.
+		subsessionEnabled := true
+		if w.notificationPrefs != nil {
+			subsessionEnabled = w.notificationPrefs.SubsessionCompletionNotificationsEnabled(target.AccountID)
+		}
 		kind := ClassifyWithPolicy(facts, target, subsessionEnabled)
 		if kind == "" || (!target.PushWhenActive && w.present(target.AccountID, facts.RoomID)) {
 			continue

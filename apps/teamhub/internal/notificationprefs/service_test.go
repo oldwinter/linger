@@ -135,6 +135,12 @@ func TestServiceCorruptAndReadErrorsFailOpenWithoutCachingError(t *testing.T) {
 	if svc.SubsessionCompletionNotificationsEnabled("acc_io") {
 		t.Fatalf("after removing broken dir, missing file should default false")
 	}
+
+	// 4. Nil service fails open consistently with Get returning ErrUnavailable.
+	var nilSvc *Service
+	if !nilSvc.SubsessionCompletionNotificationsEnabled("acc_nil") {
+		t.Fatalf("nil service failed closed (false), want fail-open (true)")
+	}
 }
 
 func TestServiceCacheRefreshesOnExternalWriteStatChangeAndTTL(t *testing.T) {
