@@ -781,6 +781,7 @@ describe("Browser preferences", () => {
       "Message send shortcut",
       "Pinned command palette actions",
       "Sidebar view mode and visible sections",
+      "Remembered thinking depth per Agent and model",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),
