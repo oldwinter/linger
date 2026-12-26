@@ -60,6 +60,129 @@ type browserCallTiming struct {
 	inlineSkippedDisk bool
 }
 
+// clearUserChromeState detaches any cached everyday-Chrome connection when an
+// Operation switches into (or runs inside) a named isolated browser
+// environment so Open Kitchen step-start metadata and pre-call error paths
+// immediately observe isolated=true and the target environment instead of
+// waiting for resolveUserChrome.
+func (op *operation) clearUserChromeState() {
+	op.connectMu.Lock()
+	op.setUserChrome(nil)
+	op.userChromeVerified = false
+	op.connectMu.Unlock()
+	op.releaseChromeProfile()
+}
+
+// ensureBrowserEnvForCallLocked validates and switches the Operation's active
+// browser environment while holding op.holdBrowserCalls. Both explicit
+// browser_env requests and parameterless follow-up calls reusing a sticky
+// non-default environment are re-validated against the registry so deleted
+// environments hard-fail with BROWSER_ENV_NOT_FOUND instead of recreating
+// directories or falling back to default.
+func (op *operation) ensureBrowserEnvForCallLocked(ctx context.Context, requestedEnvRef string) error {
+	op.mu.Lock()
+	stopped := op.takeoverStopped
+	op.mu.Unlock()
+	if stopped {
+		return errors.New("COMPUTER_SITE_BLOCKED: browser takeover ended without return")
+	}
+	resuming := op.pages.returnedID != ""
+
+	prevEnvID := op.getBrowserEnvID()
+	var resolvedEnv BrowserEnvironment
+	if requestedEnvRef != "" {
+		if op.manager == nil {
+			return codedError("BROWSER_ENV_NOT_FOUND", "browser environment manager unavailable")
+		}
+		env, resolveErr := op.manager.ResolveBrowserEnvironment(requestedEnvRef)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		resolvedEnv = env
+	} else if prevEnvID != DefaultBrowserEnvironmentID {
+		if op.manager == nil {
+			op.resetBrowserEnvID()
+			return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
+		}
+		env, resolveErr := op.manager.ResolveBrowserEnvironment(prevEnvID)
+		// A remembered ID must never resolve through another environment's display name.
+		if resolveErr == nil && env.ID != prevEnvID {
+			resolveErr = codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
+		}
+		if resolveErr != nil {
+			// Clear stale sticky environment state and drop any orphaned
+			// handle, then hard-fail without falling back to default.
+			if op.getNativeBrowser() != nil || op.browser != nil || op.userChromeSession != nil {
+				_ = op.dropBrowserSession()
+				op.setNativeBrowser(nil)
+			}
+			op.clearUserChromeState()
+			op.pages.forgetBeforeReturn()
+			op.clearLastBrowserURL()
+			op.resetBrowserEnvID()
+			return resolveErr
+		}
+		resolvedEnv = env
+	} else {
+		resolvedEnv = defaultBrowserEnvironment()
+	}
+
+	if prevEnvID != resolvedEnv.ID {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("browser environment switch cancelled (%w): %w", err, errNotSent)
+		}
+		if resuming {
+			return fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab in its original environment first: %w", errNotSent)
+		}
+		if op.getNativeBrowser() != nil || op.browser != nil || op.userChromeSession != nil {
+			if err := op.dropBrowserSession(); err != nil {
+				return err
+			}
+			op.setNativeBrowser(nil)
+		}
+		if resolvedEnv.ID != DefaultBrowserEnvironmentID {
+			op.clearUserChromeState()
+		}
+		op.pages.forgetBeforeReturn()
+		op.clearLastBrowserURL()
+		op.setBrowserEnvID(resolvedEnv.ID)
+	} else if resolvedEnv.ID != DefaultBrowserEnvironmentID && (op.getUserChrome() != nil || op.userChromeSession != nil) {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("browser environment switch cancelled (%w): %w", err, errNotSent)
+		}
+		if op.userChromeSession != nil {
+			if err := op.dropBrowserSession(); err != nil {
+				return err
+			}
+		}
+		op.clearUserChromeState()
+	}
+	return nil
+}
+
+// prepareBrowserEnvBeforeStep resolves and switches the target browser
+// environment BEFORE Open Kitchen registers step start so session metadata,
+// PiP swatch color, and endpoint/frame capture reflect the new environment
+// immediately on step start.
+func (op *operation) prepareBrowserEnvBeforeStep(ctx context.Context, name string, args json.RawMessage) error {
+	requestedEnvRef, _, envParseErr := extractBrowserEnvFromArgs(args)
+	if envParseErr != nil {
+		return envParseErr
+	}
+	if requestedEnvRef == "" && op.getBrowserEnvID() == DefaultBrowserEnvironmentID {
+		return nil
+	}
+	release, err := op.holdBrowserCalls(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if op.pages.returnedID != "" && name != "browser_snapshot" {
+		return fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab with ui.page() without a URL first: %w", errNotSent)
+	}
+	return op.ensureBrowserEnvForCallLocked(ctx, requestedEnvRef)
+}
+
 // nativeBrowserCall runs one browser tool in the Agent Chrome profile or in
 // the owner's connected Chrome. It never depends on the desktop driver and
 // runs in its Agent's browser lane, beside desktop input and other Agents'
@@ -85,6 +208,11 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
 		return nil, ErrVaultScreenshotBlocked
 	}
+	requestedEnvRef, strippedArgs, envParseErr := extractBrowserEnvFromArgs(args)
+	if envParseErr != nil {
+		return nil, envParseErr
+	}
+	args = strippedArgs
 	args, err := op.rewriteWorkspaceFileNavigate(name, args)
 	if err != nil {
 		return nil, err
@@ -107,6 +235,9 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	resuming := op.pages.returnedID != ""
 	if resuming && name != "browser_snapshot" {
 		return nil, fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab with ui.page() without a URL first: %w", errNotSent)
+	}
+	if err := op.ensureBrowserEnvForCallLocked(ctx, requestedEnvRef); err != nil {
+		return nil, err
 	}
 	chrome, err := op.resolveUserChrome(ctx)
 	if err != nil {
@@ -134,7 +265,8 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 			return nil, err
 		}
 	}
-	ctx, releaseLane, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+	activeEnvID := op.getBrowserEnvID()
+	ctx, releaseLane, err := op.manager.holdLane(ctx, browserLaneForEnv(op.spec.AgentID, activeEnvID))
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +312,7 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	}
 	// An Agent Chrome action is recorded for that Agent; one in the owner's
 	// Chrome for the seat this task holds, which another task may take next.
-	journalName := browserLane(op.spec.AgentID)
+	journalName := browserLaneForEnv(op.spec.AgentID, activeEnvID)
 	if chrome != nil {
 		journalName = chromeProfileJournal(seat)
 		// The seat follows the installed extension. An action left on the
@@ -227,8 +359,15 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		return op.userChromeCallTimed(ctx, chrome, name, args, &confirmed, &timing)
 	}
 	nb := op.getNativeBrowser()
+	if nb != nil && nb.effectiveEnvID() != activeEnvID {
+		if err := op.dropBrowserSession(); err != nil {
+			return nil, err
+		}
+		op.setNativeBrowser(nil)
+		nb = nil
+	}
 	if nb == nil {
-		nb, err = op.manager.nativeBrowserFor(ctx, op.spec.AgentID)
+		nb, err = op.manager.nativeBrowserForEnv(ctx, op.spec.AgentID, activeEnvID)
 		op.setNativeBrowser(nb)
 		if err != nil {
 			confirmed = !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed)
@@ -471,6 +610,13 @@ var errUserChromeRequired = codedError("BROWSER_CONNECTION_REQUIRED", "the user 
 func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection, error) {
 	op.connectMu.Lock()
 	defer op.connectMu.Unlock()
+	// Named environments always use their isolated profile, even when the
+	// default environment has an owner connection available.
+	if op.getBrowserEnvID() != DefaultBrowserEnvironmentID {
+		op.setUserChrome(nil)
+		op.userChromeVerified = false
+		return nil, nil
+	}
 	owner := browserOwner(op.spec.TenantID, op.spec.OwnerActorID)
 	rejected := op.userChromeRejected.Load()
 	disconnected := false
