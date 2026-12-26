@@ -14,6 +14,9 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class OnDeviceSpiV2AndRouterTest {
@@ -106,21 +109,39 @@ class OnDeviceSpiV2AndRouterTest {
         var lastModelFamily: String? = null
         var lastRequestSeq: Long = 0L
         var lastCancelledSeq: Long = 0L
+        val cancelCalls = AtomicInteger(0)
         var lastTrimLevel: Int = -1
+        var lastTrimThreadName: String? = null
+        val trimCalls = AtomicInteger(0)
         var unloadCalls: Int = 0
         var destroyCalls: Int = 0
+        val destroyed = AtomicBoolean(false)
+        val callAfterDestroy = AtomicBoolean(false)
+        private val inFlightStateful = AtomicInteger(0)
+        val maxConcurrentStateful = AtomicInteger(0)
         var probeJson: String =
             """{"cpu_isa":"sme2 i8mm asimddp bf16","vulkan_device":"Immortalis-G925","vulkan_available":1,"vulkan_blacklisted":0,"recommended_cpu_threads":6}"""
         var onGenerateHook: ((Long, LingerInferNative.Callbacks) -> Int)? = null
+
+        private inline fun <T> trackStateful(block: () -> T): T {
+            if (destroyed.get()) callAfterDestroy.set(true)
+            val now = inFlightStateful.incrementAndGet()
+            maxConcurrentStateful.accumulateAndGet(now) { prev, cur -> maxOf(prev, cur) }
+            try {
+                return block()
+            } finally {
+                inFlightStateful.decrementAndGet()
+            }
+        }
 
         override fun ensureAvailable(): NativeLibraryLoadResult = availableResult
         override fun abiVersion(): Int = 1
         override fun engineVersion(): String = "0.1.0"
         override fun probeHardware(blacklistPath: String?): String = probeJson
-        override fun create(kvCacheDir: String?, blacklistPath: String?): Long {
+        override fun create(kvCacheDir: String?, blacklistPath: String?): Long = trackStateful {
             lastKvCacheDir = kvCacheDir
             lastBlacklistPath = blacklistPath
-            return 42L
+            42L
         }
 
         override fun loadModel(
@@ -132,7 +153,7 @@ class OnDeviceSpiV2AndRouterTest {
             accelerator: Int,
             kvQuant: Int,
             visionResolution: Int,
-        ): Int {
+        ): Int = trackStateful {
             lastModelPath = model
             lastMmprojPath = mmproj
             lastContext = context
@@ -140,7 +161,7 @@ class OnDeviceSpiV2AndRouterTest {
             lastAccelerator = accelerator
             lastKvQuant = kvQuant
             lastVisionRes = visionResolution
-            return 0
+            0
         }
 
         override fun generateTurn(
@@ -154,42 +175,47 @@ class OnDeviceSpiV2AndRouterTest {
             maxTokens: Int,
             modelFamily: String?,
             callback: LingerInferNative.Callbacks,
-        ): Int {
+        ): Int = trackStateful {
             lastRequestSeq = requestSeq
             lastThinking = thinking
             lastTemperature = temperature
             lastModelFamily = modelFamily
             val hook = onGenerateHook
-            if (hook != null) return hook(requestSeq, callback)
+            if (hook != null) return@trackStateful hook(requestSeq, callback)
             callback.onThoughtChunk("plan")
             callback.onTextChunk("answer")
             callback.onHudSample(
                 """{"phase":2,"ttft_ms":92,"prefill_tok_per_sec":412.5,"decode_tok_per_sec":34.2,"prompt_tokens":48,"generated_tokens":16,"context_capacity_tokens":8192,"rss_mb":3200,"kv_cache_mb":144,"active_backend_detail":"Vulkan (Immortalis-G925)","flash_moe_cache_hit_rate":0.85}""",
             )
-            return 0
+            0
         }
 
         override fun cancel(handle: Long, requestSeq: Long): Int {
+            if (destroyed.get()) callAfterDestroy.set(true)
+            cancelCalls.incrementAndGet()
             lastCancelledSeq = requestSeq
             return 0
         }
 
-        override fun setVisionResolution(handle: Long, maxEdge: Int): Int {
+        override fun setVisionResolution(handle: Long, maxEdge: Int): Int = trackStateful {
             lastVisionRes = maxEdge
-            return 0
+            0
         }
 
-        override fun trimMemory(handle: Long, level: Int): Int {
+        override fun trimMemory(handle: Long, level: Int): Int = trackStateful {
             lastTrimLevel = level
-            return 0
+            lastTrimThreadName = Thread.currentThread().name
+            trimCalls.incrementAndGet()
+            0
         }
 
-        override fun unload(handle: Long) {
+        override fun unload(handle: Long) = trackStateful {
             unloadCalls += 1
         }
 
-        override fun destroy(handle: Long) {
+        override fun destroy(handle: Long) = trackStateful {
             destroyCalls += 1
+            destroyed.set(true)
         }
     }
 
@@ -383,12 +409,137 @@ class OnDeviceSpiV2AndRouterTest {
             assertEquals(3, bridge.lastThinking)
 
             mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            mgr.awaitPendingTasksForTesting()
             assertEquals(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW, bridge.lastTrimLevel)
+            assertEquals("linger-fast-ggml", bridge.lastTrimThreadName)
 
             mgr.unload()
             assertNull(mgr.loadedModelId)
             mgr.close()
             assertEquals(1, bridge.destroyCalls)
+            assertFalse("No native call may touch a destroyed handle", bridge.callAfterDestroy.get())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cancelActiveGeneration atomically clears activeRequestSeq so non-zero native return produces aborted instead of error`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-fast-cancel").toFile()
+        try {
+            val gguf = File(dir, "model.gguf").apply { writeBytes(ByteArray(256) { 3 }) }
+            val bridge = FakeNativeBridge()
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv-cache"),
+                blacklistSentinelFile = File(dir, "vulkan_blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile() },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+            mgr.loadModel(spark, gguf, AcceleratorPreference.AUTO, 8192, 4)
+
+            // 1. User cancels mid-turn and native generateTurn returns non-zero (-2): must yield aborted=true, NOT throw!
+            bridge.onGenerateHook = { seq, cb ->
+                cb.onTextChunk("partial")
+                mgr.cancelActiveGeneration()
+                // Second cancel must be an atomic no-op.
+                mgr.cancelActiveGeneration()
+                assertEquals(seq, bridge.lastCancelledSeq)
+                -2
+            }
+            val collected = StringBuilder()
+            val cancelledMetrics = mgr.generateChatTurnV2(
+                sessionId = "local_chat_abort",
+                historyBeforePrompt = emptyList(),
+                userPrompt = "abort me",
+                systemInstruction = "",
+                thinkingEffort = ThinkingEffort.NONE,
+                enableLocalTools = false,
+                callbacks = GenerationChunkCallbacks(onTextDelta = { collected.append(it) }),
+            )
+            assertTrue("Cancelled turn returning non-zero rc must report aborted=true", cancelledMetrics.aborted)
+            assertEquals("partial", collected.toString())
+            assertEquals("Duplicate cancel must invoke native cancel exactly once", 1, bridge.cancelCalls.get())
+
+            // 2. Uncancelled non-zero native error MUST still fail loudly.
+            bridge.onGenerateHook = { _, _ -> -5 }
+            val err = runCatching {
+                mgr.generateChatTurnV2(
+                    sessionId = "local_chat_err",
+                    historyBeforePrompt = emptyList(),
+                    userPrompt = "real error",
+                    systemInstruction = "",
+                    thinkingEffort = ThinkingEffort.NONE,
+                    enableLocalTools = false,
+                    callbacks = GenerationChunkCallbacks(onTextDelta = {}),
+                )
+            }.exceptionOrNull()
+            assertTrue("Uncancelled non-zero rc must throw IllegalStateException", err is IllegalStateException)
+            assertTrue(err!!.message.orEmpty().contains("code=-5"))
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `handleTrimMemory serializes onto engine executor with zero concurrent native handle overlap`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-fast-trim-race").toFile()
+        try {
+            val gguf = File(dir, "model.gguf").apply { writeBytes(ByteArray(256) { 5 }) }
+            val bridge = FakeNativeBridge()
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv-cache"),
+                blacklistSentinelFile = File(dir, "vulkan_blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile() },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+            mgr.loadModel(spark, gguf, AcceleratorPreference.AUTO, 8192, 4)
+
+            val turnEntered = CountDownLatch(1)
+            val trimQueued = CountDownLatch(1)
+            bridge.onGenerateHook = { _, cb ->
+                turnEntered.countDown()
+                // Hold the native turn briefly while another thread fires handleTrimMemory.
+                trimQueued.await(2, TimeUnit.SECONDS)
+                cb.onTextChunk("done")
+                0
+            }
+
+            val trimThread = Thread {
+                assertTrue(turnEntered.await(2, TimeUnit.SECONDS))
+                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                trimQueued.countDown()
+            }
+            trimThread.start()
+
+            val metrics = mgr.generateChatTurnV2(
+                sessionId = "local_chat_trim_race",
+                historyBeforePrompt = emptyList(),
+                userPrompt = "race check",
+                systemInstruction = "",
+                thinkingEffort = ThinkingEffort.NONE,
+                enableLocalTools = false,
+                callbacks = GenerationChunkCallbacks(onTextDelta = {}),
+            )
+            trimThread.join(2000)
+            mgr.awaitPendingTasksForTesting()
+
+            assertTrue("Critical trim during turn cancels active turn cleanly", metrics.aborted)
+            assertEquals("Stateful native calls must never overlap across threads", 1, bridge.maxConcurrentStateful.get())
+            assertEquals("linger-fast-ggml", bridge.lastTrimThreadName)
+            assertTrue("Both queued trimMemory calls executed on engine executor", bridge.trimCalls.get() >= 2)
+            assertNull("Critical trim must unload model on engine executor", mgr.loadedModelId)
+
+            // Calling handleTrimMemory after close must be a safe no-op with zero use-after-free.
+            mgr.close()
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            assertFalse("No native call may run after destroy", bridge.callAfterDestroy.get())
         } finally {
             dir.deleteRecursively()
         }

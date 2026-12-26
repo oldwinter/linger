@@ -252,10 +252,10 @@ class NativePackManager(
 
         val job = scope.launch(Dispatchers.IO) {
             try {
-                val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
-                val installedVersionCode = installed?.let { packageVersionCode(it) } ?: BuildConfig.VERSION_CODE.toLong()
-                val installedCerts = ApkInstaller.signingDigests(installed)
-                val primaryCert = installedCerts.firstOrNull()
+                val hostIdentity = requireInstalledHostIdentity()
+                val installedVersionCode = hostIdentity.versionCode
+                val installedCerts = hostIdentity.signingCertDigests
+                val primaryCert = hostIdentity.primaryCertSha256
                 val userAgent = "LingerX-Mobile/${BuildConfig.VERSION_NAME} (Android/$abi)"
 
                 val manifestFetch = NativePackDownloader.fetchManifestWithFailover(
@@ -418,9 +418,9 @@ class NativePackManager(
         val host = stagedHosts[packId] ?: "github.com"
         val job = scope.launch(Dispatchers.IO) {
             try {
-                val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
-                val installedVersionCode = installed?.let { packageVersionCode(it) } ?: BuildConfig.VERSION_CODE.toLong()
-                val installedCerts = ApkInstaller.signingDigests(installed)
+                val hostIdentity = requireInstalledHostIdentity()
+                val installedVersionCode = hostIdentity.versionCode
+                val installedCerts = hostIdentity.signingCertDigests
                 val actualApkSha = computeFileSha256(apk)
                 if (!VoicePackCatalog.digestsEqual(actualApkSha, manifest.apkSha256)) {
                     throw NativePackException(
@@ -601,6 +601,19 @@ class NativePackManager(
                 }
             }
         }
+    }
+
+    private fun requireInstalledHostIdentity(): InstalledHostIdentity {
+        val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
+            ?: throw NativePackException(
+                NativePackErrorCode.SIGNATURE_MISMATCH,
+                "Failed to read installed app package info; refusing Split APK installation.",
+            )
+        val certs = ApkInstaller.signingDigests(installed)
+        return NativePackCatalog.requireInstalledHostIdentity(
+            installedVersionCode = packageVersionCode(installed),
+            installedCertDigests = certs,
+        )
     }
 
     private fun verifyDownloadedSplitApk(

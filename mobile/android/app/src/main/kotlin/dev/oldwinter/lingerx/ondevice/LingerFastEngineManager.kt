@@ -78,9 +78,12 @@ class LingerFastEngineManager(
     @Volatile
     private var backendLabel: String = ""
 
+    private val handleLifecycleLock = Any()
+    private val closed = AtomicBoolean(false)
     private val generating = AtomicBoolean(false)
     private val requestSeqGen = AtomicLong(0L)
     private val activeRequestSeq = AtomicLong(0L)
+    private val cancelledRequestSeq = AtomicLong(0L)
 
     override val engineFamily: OnDeviceEngineFamily
         get() = OnDeviceEngineFamily.LINGER_FAST_GGML
@@ -348,9 +351,14 @@ class LingerFastEngineManager(
 
     override fun cancelActiveGeneration() {
         val seq = activeRequestSeq.get()
-        val handle = nativeHandle
-        if (seq > 0L && handle != 0L) {
-            bridge.cancel(handle, seq)
+        if (seq <= 0L) return
+        if (!activeRequestSeq.compareAndSet(seq, 0L)) return
+        cancelledRequestSeq.set(seq)
+        synchronized(handleLifecycleLock) {
+            val handle = nativeHandle
+            if (handle != 0L && !closed.get()) {
+                runCatching { bridge.cancel(handle, seq) }
+            }
         }
     }
 
@@ -358,38 +366,37 @@ class LingerFastEngineManager(
         // Native KV slots are keyed by session_id; no-op unless model is unloaded.
     }
 
-    override suspend fun unload() = withContext(dispatcher) {
+    override suspend fun unload() {
         cancelActiveGeneration()
-        val handle = nativeHandle
-        if (handle != 0L) {
-            runCatching { bridge.unload(handle) }
+        if (closed.get()) return
+        withContext(dispatcher) {
+            if (closed.get()) return@withContext
+            val handle = nativeHandle
+            if (handle != 0L) {
+                runCatching { bridge.unload(handle) }
+            }
+            clearLoadedStateLocked()
         }
-        loadedSpec = null
-        loadedPrimaryPath = null
-        loadedMmprojPath = null
-        loadedContextTokens = 0
-        loadedAccelerator = null
-        backendLabel = ""
     }
 
     override fun handleTrimMemory(level: Int) {
-        val handle = nativeHandle
-        if (handle == 0L || !isSupportedOnDevice()) return
+        if (closed.get() || !isSupportedOnDevice()) return
         val safeLevel = level.coerceAtLeast(0)
-        bridge.trimMemory(handle, safeLevel)
-        if (safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
-        ) {
+        if (safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             cancelActiveGeneration()
+        }
+        runCatching {
             executor.execute {
+                if (closed.get()) return@execute
                 val h = nativeHandle
-                if (h != 0L) {
+                if (h == 0L) return@execute
+                runCatching { bridge.trimMemory(h, safeLevel) }
+                if (shouldUnload) {
                     runCatching { bridge.unload(h) }
+                    clearLoadedStateLocked()
                 }
-                loadedSpec = null
-                loadedPrimaryPath = null
-                loadedMmprojPath = null
-                backendLabel = ""
             }
         }
     }
@@ -398,19 +405,34 @@ class LingerFastEngineManager(
         cancelActiveGeneration()
         runCatching {
             executor.submit {
-                val h = nativeHandle
-                if (h != 0L) {
-                    runCatching { bridge.unload(h) }
-                    runCatching { bridge.destroy(h) }
-                    nativeHandle = 0L
+                synchronized(handleLifecycleLock) {
+                    closed.set(true)
+                    val h = nativeHandle
+                    if (h != 0L) {
+                        runCatching { bridge.unload(h) }
+                        runCatching { bridge.destroy(h) }
+                        nativeHandle = 0L
+                    }
                 }
-                loadedSpec = null
-                loadedPrimaryPath = null
-                loadedMmprojPath = null
-                backendLabel = ""
+                clearLoadedStateLocked()
             }.get()
         }
+        closed.set(true)
         executor.shutdownNow()
+    }
+
+    internal fun awaitPendingTasksForTesting() {
+        if (closed.get()) return
+        runCatching { executor.submit {}.get() }
+    }
+
+    private fun clearLoadedStateLocked() {
+        loadedSpec = null
+        loadedPrimaryPath = null
+        loadedMmprojPath = null
+        loadedContextTokens = 0
+        loadedAccelerator = null
+        backendLabel = ""
     }
 
     private fun ensureApiAndNativeLoaded() {
@@ -429,6 +451,9 @@ class LingerFastEngineManager(
     }
 
     private fun ensureHandleLocked(): Long {
+        if (closed.get()) {
+            throw IllegalStateException("Linger Fast GGML engine has been closed")
+        }
         val existing = nativeHandle
         if (existing != 0L) return existing
         val created = bridge.create(
@@ -438,7 +463,9 @@ class LingerFastEngineManager(
         if (created == 0L) {
             throw IllegalStateException("Failed to create Linger Fast GGML native engine handle")
         }
-        nativeHandle = created
+        synchronized(handleLifecycleLock) {
+            nativeHandle = created
+        }
         return created
     }
 
@@ -496,19 +523,31 @@ class LingerFastEngineManager(
                 modelFamily = modelFamilyHint,
                 callback = nativeCallbacks,
             )
+            val wasCancelled = activeRequestSeq.get() != seq || cancelledRequestSeq.get() == seq
             if (rc != 0) {
-                if (activeRequestSeq.get() != seq) {
+                if (wasCancelled) {
                     aborted = true
                 } else {
                     throw IllegalStateException("Linger Fast GGML generation failed (code=$rc)")
                 }
+            } else if (wasCancelled) {
+                aborted = true
             }
         } catch (ce: CancellationException) {
             aborted = true
-            bridge.cancel(handle, seq)
+            if (activeRequestSeq.compareAndSet(seq, 0L)) {
+                cancelledRequestSeq.set(seq)
+                synchronized(handleLifecycleLock) {
+                    val cur = nativeHandle
+                    if (cur != 0L && !closed.get()) {
+                        runCatching { bridge.cancel(cur, seq) }
+                    }
+                }
+            }
             throw ce
         } finally {
             activeRequestSeq.compareAndSet(seq, 0L)
+            cancelledRequestSeq.compareAndSet(seq, 0L)
             generating.set(false)
         }
 

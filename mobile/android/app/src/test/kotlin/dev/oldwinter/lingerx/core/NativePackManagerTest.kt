@@ -234,6 +234,56 @@ class NativePackManagerTest {
             )
         }.exceptionOrNull() as? NativePackException
         assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, missingCerts?.code)
+
+        // Dual-empty cert sets MUST fail closed (never allow unsigned APK when host cert lookup failed).
+        val dualEmpty = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = emptySet(),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, dualEmpty?.code)
+
+        // Empty installedCertDigests even with a signed archive MUST fail closed.
+        val missingInstalledCerts = runCatching {
+            NativePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "dev.oldwinter.lingerx.mobile",
+                archiveVersionCode = 1000100L,
+                archiveCertDigests = setOf(validCert),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, missingInstalledCerts?.code)
+
+        // installedInfo lookup failure / missing host cert MUST terminate verification fail-closed.
+        val nullHostInfo = runCatching {
+            NativePackCatalog.requireInstalledHostIdentity(
+                installedVersionCode = null,
+                installedCertDigests = setOf(validCert),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, nullHostInfo?.code)
+
+        val emptyHostCerts = runCatching {
+            NativePackCatalog.requireInstalledHostIdentity(
+                installedVersionCode = 1000100L,
+                installedCertDigests = emptySet(),
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.SIGNATURE_MISMATCH, emptyHostCerts?.code)
+
+        val validHost = NativePackCatalog.requireInstalledHostIdentity(
+            installedVersionCode = 1000100L,
+            installedCertDigests = setOf(validCert.uppercase()),
+        )
+        assertEquals(1000100L, validHost.versionCode)
+        assertEquals(validCert, validHost.primaryCertSha256)
     }
 
     @Test
@@ -435,6 +485,43 @@ class NativePackManagerTest {
                 ),
             )
             NativePackCatalog.verifySplitApkElfAlignment(goodApk, spec, "arm64-v8a")
+
+            // Invalid minPageAlignBytes parameters (0, negative, 4096, non-16KB multiple) MUST fail closed upfront.
+            for (badMinAlign in listOf(0, -1, 4096, 20000)) {
+                val apkParamErr = runCatching {
+                    NativePackCatalog.verifySplitApkElfAlignment(
+                        apkFile = goodApk,
+                        spec = spec,
+                        expectedAbi = "arm64-v8a",
+                        minPageAlignBytes = badMinAlign,
+                    )
+                }.exceptionOrNull() as? NativePackException
+                assertEquals(
+                    "verifySplitApkElfAlignment(minPageAlignBytes=$badMinAlign) must fail closed",
+                    NativePackErrorCode.MANIFEST_INVALID,
+                    apkParamErr?.code,
+                )
+
+                val elfParamErr = runCatching {
+                    NativePackCatalog.verifyElf64PageAlignment(
+                        elfBytes = elf16k,
+                        entryName = "lib/arm64-v8a/liblinger_infer.so",
+                        minPageAlignBytes = badMinAlign,
+                    )
+                }.exceptionOrNull() as? NativePackException
+                assertEquals(
+                    "verifyElf64PageAlignment(minPageAlignBytes=$badMinAlign) must fail closed",
+                    NativePackErrorCode.MANIFEST_INVALID,
+                    elfParamErr?.code,
+                )
+            }
+
+            // 64 KiB page alignment parameter passes for a 64 KiB-aligned ELF.
+            NativePackCatalog.verifyElf64PageAlignment(
+                elfBytes = synthElf64(65536L),
+                entryName = "lib/arm64-v8a/liblinger_infer.so",
+                minPageAlignBytes = 65536,
+            )
 
             val badAlignApk = File(dir, "bad-align.apk")
             writeSplitApkZip(

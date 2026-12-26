@@ -851,4 +851,89 @@ class ModelDownloadManagerV2Test {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun `SAF directory bundle persists across LocalChatStore restart, resolves for load, deletes cleanly, and rejects unsafe paths`() {
+        val root = Files.createTempDirectory("linger-saf-restart").toFile()
+        try {
+            val modelsRoot = File(root, "models")
+            val storage1 = OnDeviceModelStorage(modelsRoot, availableStorageProvider = { Long.MAX_VALUE })
+            val store1 = LocalChatStore(root)
+
+            // Simulate SAF tree import staging under <root>/models/imported/bundle_vlm.
+            val bundleFolder = File(storage1.importedModelsDir(), "bundle_vlm_1").apply { mkdirs() }
+            File(bundleFolder, "model-00001-of-00002.gguf").writeBytes(ByteArray(1024) { 1 })
+            File(bundleFolder, "model-00002-of-00002.gguf").writeBytes(ByteArray(1024) { 2 })
+            File(bundleFolder, "mmproj-f16.gguf").writeBytes(ByteArray(512) { 3 })
+
+            val singleFile = File(storage1.importedModelsDir(), "single.gguf").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(1024) { 4 })
+            }
+            val singleSpec = OnDeviceModelSpec(
+                id = "imported_single",
+                displayName = "Single GGUF",
+                family = "Local GGUF",
+                fileName = singleFile.name,
+                expectedSizeBytes = singleFile.length(),
+                estimatedRamMb = 1024,
+                defaultContextTokens = 8192,
+                quantization = "GGUF",
+                tier = ModelTierBadge.IMPORTED,
+                isImported = true,
+                localPathOverride = singleFile.absolutePath,
+                engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            )
+
+            // Unsafe directory outside app-private imported root must be filtered out on reload.
+            val outsideDir = File(root, "outside_bundle").apply { mkdirs() }
+            File(outsideDir, "evil.gguf").writeBytes(ByteArray(1024) { 5 })
+            val outsideSpec = storage1.importBundleFromLocalDir("Outside Evil", outsideDir)
+
+            // Sibling directory sharing prefix ("imported_evil") must not bypass root containment.
+            val siblingPrefixDir = File(modelsRoot, "imported_evil").apply { mkdirs() }
+            File(siblingPrefixDir, "evil.gguf").writeBytes(ByteArray(1024) { 6 })
+            val siblingSpec = storage1.importBundleFromLocalDir("Sibling Prefix", siblingPrefixDir)
+
+            // Empty directory inside imported root without valid GGUF must be filtered out.
+            val emptyDir = File(storage1.importedModelsDir(), "bundle_empty").apply { mkdirs() }
+            File(emptyDir, "readme.txt").writeText("not a gguf")
+            val emptyDirSpec = singleSpec.copy(
+                id = "imported_empty_dir",
+                localPathOverride = emptyDir.absolutePath,
+            )
+
+            // Imported root itself must not be accepted as a bundle directory.
+            val rootDirSpec = singleSpec.copy(
+                id = "imported_root_itself",
+                localPathOverride = storage1.importedModelsDir().absolutePath,
+            )
+
+            val importedBundle = storage1.importBundleFromLocalDir("My VLM Bundle", bundleFolder)
+            store1.saveImportedModels(listOf(importedBundle, singleSpec, outsideSpec, siblingSpec, emptyDirSpec, rootDirSpec))
+
+            // Re-instantiate LocalChatStore and OnDeviceModelStorage to simulate process restart.
+            val store2 = LocalChatStore(root)
+            val storage2 = OnDeviceModelStorage(modelsRoot, availableStorageProvider = { Long.MAX_VALUE })
+            val reloaded = store2.loadImportedModels()
+            assertEquals(setOf(importedBundle.id, singleSpec.id), reloaded.map { it.id }.toSet())
+
+            val reloadedBundle = reloaded.first { it.id == importedBundle.id }
+            assertTrue("Reloaded directory bundle must be downloaded", storage2.isDownloaded(reloadedBundle))
+            val resolved = storage2.resolveBundle(reloadedBundle)
+            assertNotNull("Reloaded directory bundle must resolve for load", resolved)
+            assertEquals("model-00001-of-00002.gguf", resolved!!.primaryFile.name)
+            assertEquals(listOf("model-00002-of-00002.gguf"), resolved.shardFiles.map { it.name })
+            assertEquals("mmproj-f16.gguf", resolved.mmprojFile?.name)
+
+            // Deleting the reloaded directory bundle removes all files and its folder cleanly.
+            assertTrue(storage2.deleteModel(reloadedBundle))
+            assertFalse("Deleted bundle directory must not remain orphaned", bundleFolder.exists())
+            assertFalse(storage2.isDownloaded(reloadedBundle))
+            assertNull(storage2.resolveBundle(reloadedBundle))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

@@ -16,6 +16,7 @@ import java.util.UUID
  */
 class LocalChatStore(
     private val rootDir: File,
+    private val importedModelsRootDir: File = File(rootDir, "models/imported"),
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -96,10 +97,50 @@ class LocalChatStore(
     fun loadImportedModels(): List<OnDeviceModelSpec> = synchronized(lock) {
         readJson<List<OnDeviceModelSpec>>(importedModelsFile)
             .orEmpty()
-            .filter { spec ->
-                val path = spec.localPathOverride
-                !path.isNullOrBlank() && File(path).isFile
+            .filter { spec -> isValidImportedTarget(spec) }
+    }
+
+    private fun isValidImportedTarget(spec: OnDeviceModelSpec): Boolean {
+        val rawPath = spec.localPathOverride?.trim()
+        if (rawPath.isNullOrEmpty()) return false
+        val target = File(rawPath)
+        if (target.isFile) {
+            return target.length() > 0L
+        }
+        if (!target.isDirectory) return false
+
+        val canonicalRoot = runCatching { importedModelsRootDir.canonicalFile.toPath() }.getOrNull() ?: return false
+        val canonicalDir = runCatching { target.canonicalFile.toPath() }.getOrNull() ?: return false
+        if (!canonicalDir.startsWith(canonicalRoot) || canonicalDir == canonicalRoot) {
+            return false
+        }
+
+        val requiredArtifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        if (requiredArtifacts.isEmpty()) return false
+        var hasValidGgufWeights = false
+        for (artifact in requiredArtifacts) {
+            val fileName = artifact.fileName.trim()
+            if (fileName.isEmpty() ||
+                fileName.contains('/') ||
+                fileName.contains('\\') ||
+                fileName.contains("..") ||
+                !fileName.endsWith(".gguf", ignoreCase = true)
+            ) {
+                return false
             }
+            val artFile = File(canonicalDir.toFile(), fileName)
+            val canonicalArt = runCatching { artFile.canonicalFile.toPath() }.getOrNull() ?: return false
+            if (!canonicalArt.startsWith(canonicalDir) || canonicalArt == canonicalDir) {
+                return false
+            }
+            if (!artFile.isFile || artFile.length() <= 0L) {
+                return false
+            }
+            if (artifact.role == ModelArtifactRole.WEIGHTS) {
+                hasValidGgufWeights = true
+            }
+        }
+        return hasValidGgufWeights
     }
 
     fun saveImportedModels(models: List<OnDeviceModelSpec>) = synchronized(lock) {

@@ -174,6 +174,8 @@ class OnDeviceModelStorage(
         bundlesDir.mkdirs()
     }
 
+    fun importedModelsDir(): File = importedDir
+
     fun bundleDir(spec: OnDeviceModelSpec): File = File(bundlesDir, sanitizeSegment(spec.id))
 
     private fun bundleCommitMarker(spec: OnDeviceModelSpec): File =
@@ -503,7 +505,19 @@ class OnDeviceModelStorage(
                 deleted = bDir.deleteRecursively() || deleted
             }
         }
+        if (spec.isImported && !spec.localPathOverride.isNullOrBlank()) {
+            val overrideDir = File(spec.localPathOverride)
+            if (overrideDir.isDirectory && isStrictDescendantDir(overrideDir, importedDir)) {
+                deleted = overrideDir.deleteRecursively() || deleted
+            }
+        }
         return deleted
+    }
+
+    private fun isStrictDescendantDir(candidate: File, root: File): Boolean {
+        val canonicalRoot = runCatching { root.canonicalFile.toPath() }.getOrNull() ?: return false
+        val canonicalCandidate = runCatching { candidate.canonicalFile.toPath() }.getOrNull() ?: return false
+        return canonicalCandidate.startsWith(canonicalRoot) && canonicalCandidate != canonicalRoot
     }
 
     /**

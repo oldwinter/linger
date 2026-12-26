@@ -284,6 +284,14 @@ data class NativePackDownloadResult(
     val attemptedHosts: List<String>,
 )
 
+data class InstalledHostIdentity(
+    val versionCode: Long,
+    val signingCertDigests: Set<String>,
+) {
+    val primaryCertSha256: String
+        get() = signingCertDigests.first()
+}
+
 /**
  * Pure JVM-testable URL, manifest, API-level, certificate, and checksum verifier
  * for signed Android Split APK native packs.
@@ -521,6 +529,17 @@ object NativePackCatalog {
         )
     }
 
+    private fun requireValidMinPageAlignBytes(minPageAlignBytes: Int) {
+        if (minPageAlignBytes < NATIVE_PACK_MIN_PAGE_ALIGN_BYTES ||
+            (minPageAlignBytes % NATIVE_PACK_MIN_PAGE_ALIGN_BYTES) != 0
+        ) {
+            throw NativePackException(
+                NativePackErrorCode.MANIFEST_INVALID,
+                "Required ELF page alignment ($minPageAlignBytes) is below Android's 16 KB requirement or not a 16 KB multiple.",
+            )
+        }
+    }
+
     /**
      * Pure JVM-testable verifier for a downloaded Split APK's native `.so` entries:
      * ensures all required libraries for [expectedAbi] are present and every ELF64 `PT_LOAD`
@@ -533,6 +552,7 @@ object NativePackCatalog {
         expectedAbi: String,
         minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
     ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
         if (!apkFile.isFile || apkFile.length() <= 0L) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
@@ -596,6 +616,7 @@ object NativePackCatalog {
         entryName: String,
         minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
     ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
         if (elfBytes.size < 64 ||
             elfBytes[0] != 0x7f.toByte() ||
             elfBytes[1] != 'E'.code.toByte() ||
@@ -666,8 +687,39 @@ object NativePackCatalog {
     }
 
     /**
+     * Validates host app versionCode and signing certificate digests read from `PackageManager`
+     * so an `installedInfo` lookup failure fails closed before manifest resolution or APK install.
+     */
+    fun requireInstalledHostIdentity(
+        installedVersionCode: Long?,
+        installedCertDigests: Set<String>,
+    ): InstalledHostIdentity {
+        if (installedVersionCode == null || installedVersionCode <= 0L) {
+            throw NativePackException(
+                NativePackErrorCode.SIGNATURE_MISMATCH,
+                "Failed to read installed host package info; refusing unverified Split APK.",
+            )
+        }
+        val normalized = installedCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { VoicePackCatalog.isHexSha256(it) }
+            .toSet()
+        if (normalized.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.SIGNATURE_MISMATCH,
+                "Installed app signing certificate is unavailable; refusing unverified Split APK.",
+            )
+        }
+        return InstalledHostIdentity(
+            versionCode = installedVersionCode,
+            signingCertDigests = normalized,
+        )
+    }
+
+    /**
      * Pure JVM-testable verifier for an archive's parsed package name, versionCode, and
      * signing certificate digests against the installed host app.
+     * Both [installedCertDigests] and [archiveCertDigests] MUST be non-empty and intersect.
      */
     fun verifySplitArchiveIdentity(
         archivePackageName: String?,
@@ -695,16 +747,27 @@ object NativePackCatalog {
                 "Split APK versionCode $archiveVersionCode does not match installed build $expectedVersionCode.",
             )
         }
-        if (installedCertDigests.isNotEmpty() && archiveCertDigests.isEmpty()) {
+        val normalizedInstalled = installedCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (normalizedInstalled.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.SIGNATURE_MISMATCH,
+                "Installed app signing certificate is unavailable; refusing unverified Split APK.",
+            )
+        }
+        val normalizedArchive = archiveCertDigests
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (normalizedArchive.isEmpty()) {
             throw NativePackException(
                 NativePackErrorCode.SIGNATURE_MISMATCH,
                 "Split APK has no verifiable signing certificate.",
             )
         }
-        if (installedCertDigests.isNotEmpty() &&
-            archiveCertDigests.isNotEmpty() &&
-            installedCertDigests.intersect(archiveCertDigests).isEmpty()
-        ) {
+        if (normalizedInstalled.intersect(normalizedArchive).isEmpty()) {
             throw NativePackException(
                 NativePackErrorCode.SIGNATURE_MISMATCH,
                 "Split APK is signed with a different certificate than the installed app.",
