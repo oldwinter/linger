@@ -1,5 +1,8 @@
 export const ASSISTANT_WORKSPACES_IPC = {
   assistantWorkspacesGetSummary: "assistant-workspaces.get-summary",
+  assistantWorkspacesGetDropInbox: "assistant-workspaces.get-drop-inbox",
+  assistantWorkspacesConfigureDropInbox:
+    "assistant-workspaces.configure-drop-inbox",
   assistantWorkspacesPickAndSetDefaultRoot:
     "assistant-workspaces.pick-and-set-default-root",
   assistantWorkspacesResetDefaultRoot:
@@ -175,7 +178,46 @@ export interface DesktopAssistantWorkspaceMigrateResult {
   readonly summary?: DesktopAssistantWorkspacesSummary;
 }
 
+export interface DesktopAssistantDropInboxUpdateRequest {
+  readonly agentId: string;
+  readonly enabled?: boolean;
+  readonly scaffoldOnly?: boolean;
+  readonly rulesMarkdown?: string;
+}
+
+export interface DesktopAssistantDropInboxStatus {
+  readonly agent_id: string;
+  readonly workspace_path: string;
+  readonly inbox_path: string;
+  readonly outbox_path: string;
+  readonly rules_path: string;
+  readonly rules_exists: boolean;
+  readonly enabled: boolean;
+  readonly rules_markdown?: string;
+  readonly rules: {
+    readonly enabled: boolean;
+    readonly debounce_sec: number;
+    readonly airgap_only: boolean;
+    readonly auto_ocr: "local" | "off";
+    readonly output_format: "markdown" | "json" | "text";
+    readonly max_budget_usd: number;
+    readonly move_to_processed: boolean;
+    readonly instructions: string;
+  };
+  readonly watcher_running: boolean;
+  readonly watcher_active?: boolean;
+  readonly last_batch_at_ms?: number;
+  readonly processed_count: number;
+  readonly rejected_count: number;
+}
+
 export interface DesktopAssistantWorkspacesApi {
+  getDropInbox(request: {
+    readonly agentId: string;
+  }): Promise<DesktopAssistantDropInboxStatus>;
+  configureDropInbox(
+    request: DesktopAssistantDropInboxUpdateRequest,
+  ): Promise<DesktopAssistantDropInboxStatus>;
   getSummary(
     request?: DesktopAssistantWorkspacesGetSummaryRequest,
   ): Promise<DesktopAssistantWorkspacesSummary>;

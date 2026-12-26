@@ -315,8 +315,8 @@ export function registerOpenKitchenIpcHandlers(
   if (!bridge) return () => {};
 
   let subscriberCount = 0;
-  const observedContents = new WeakSet<object>();
-  const detachListeners: Array<() => void> = [];
+  let observedContents: ObservableWebContentsLike | undefined;
+  let detachListeners: (() => void) | undefined;
 
   const resetSubscriptions = () => {
     subscriberCount = 0;
@@ -331,11 +331,18 @@ export function registerOpenKitchenIpcHandlers(
       !contents ||
       typeof contents !== "object" ||
       typeof contents.on !== "function" ||
-      observedContents.has(contents)
+      observedContents === contents
     ) {
       return;
     }
-    observedContents.add(contents);
+    if (observedContents) {
+      detachListeners?.();
+      if (subscriberCount > 0) resetSubscriptions();
+    }
+    observedContents = contents;
+    const resetIfCurrent = () => {
+      if (observedContents === contents) resetSubscriptions();
+    };
     const onNavigate = (
       _event: unknown,
       _url: unknown,
@@ -343,23 +350,17 @@ export function registerOpenKitchenIpcHandlers(
       isMainFrame: unknown,
     ) => {
       if (isMainFrame !== false && isInPlace !== true) {
-        resetSubscriptions();
+        resetIfCurrent();
       }
     };
-    const onDestroyed = () => {
-      resetSubscriptions();
-    };
-    const onRenderProcessGone = () => {
-      resetSubscriptions();
-    };
     contents.on("did-start-navigation", onNavigate);
-    contents.on("destroyed", onDestroyed);
-    contents.on("render-process-gone", onRenderProcessGone);
-    detachListeners.push(() => {
+    contents.on("destroyed", resetIfCurrent);
+    contents.on("render-process-gone", resetIfCurrent);
+    detachListeners = () => {
       contents.removeListener?.("did-start-navigation", onNavigate);
-      contents.removeListener?.("destroyed", onDestroyed);
-      contents.removeListener?.("render-process-gone", onRenderProcessGone);
-    });
+      contents.removeListener?.("destroyed", resetIfCurrent);
+      contents.removeListener?.("render-process-gone", resetIfCurrent);
+    };
   };
   observeReset();
 
@@ -452,9 +453,9 @@ export function registerOpenKitchenIpcHandlers(
   );
 
   return () => {
-    for (const detach of detachListeners.splice(0)) {
-      detach();
-    }
+    observedContents = undefined;
+    detachListeners?.();
+    detachListeners = undefined;
     resetSubscriptions();
   };
 }

@@ -203,13 +203,16 @@ README demo materials
         workflow; docs/rearview-design.md, electron/rearview.ts,
         server-go/internal/rearview/: closed-vocabulary waypoint classification,
         honest monotonic downgrade receipts, two-column public/private ledger
-        isolation, and zero-upload trail snapshot design)
+        isolation, and zero-upload trail snapshot design; in-chat infographic
+        interaction spec and PM-009 pitfalls)
     Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
     per-turn change summaries, and conversation stability invariants), desktop
     floating Watch PiP stack, server-go/internal/gallery +
     postmortem/020-gallery-masonry-layout.md patterns, browser environment
-    model / manual cookie import UX, and Rearview trail ledger.
+    model / manual cookie import UX, Rearview trail ledger, and in-chat
+    infographic interaction specification (zoom/pan, fullscreen preview, theme
+    detection, streaming debounce, and SVG/PNG export).
     Adapted / inspired files in this repository:
       apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
       apps/desktop/src/main/browser-environments-lingerx.ts
@@ -248,6 +251,7 @@ README demo materials
       apps/desktop/src/shared/rearview-lingerx.ts
       apps/desktop/src/main/desktop-ipc-rearview-lingerx.ts
       apps/web/src/features/rearview-lingerx/
+      apps/web/src/features/rooms/chat/infographic-lingerx/
     License text: third_party/licenses/alma-MIT.txt
 
 13. herdr-app (herdrdev/herdr-app)
@@ -259,3 +263,11 @@ README demo materials
     PowerShell installers, and Town-styled landing page) is clean-room written
     for LingerX without copying upstream source files.
     License text: third_party/licenses/Apache-2.0.txt
+
+14. AntV Infographic (@antv/infographic)
+    Copyright (c) 2025 AntV. MIT License.
+    Source: https://github.com/antvis/Infographic
+    Used unmodified as an isolated sandboxed preview runtime dependency in
+    apps/web (`infographic-preview-runtime.html`) with remote icon and font
+    fetching disabled in favor of static local Hugeicons assets.
+    License text: third_party/licenses/antv-infographic-MIT.txt
