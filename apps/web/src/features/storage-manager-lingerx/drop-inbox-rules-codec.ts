@@ -1,3 +1,5 @@
+import { isMap, isScalar, parseDocument } from "yaml";
+
 export type DropInboxAutoOcrMode = "local" | "off";
 export type DropInboxOutputFormat = "markdown" | "json" | "text";
 
@@ -40,7 +42,7 @@ export function normalizeDropInboxRules(
   const raw = input ?? {};
   const rawDebounce =
     typeof raw.debounce_sec === "number" && Number.isFinite(raw.debounce_sec)
-      ? Math.round(raw.debounce_sec)
+      ? Math.trunc(raw.debounce_sec)
       : DEFAULT_DROP_INBOX_DEBOUNCE_SEC;
   const debounce_sec =
     rawDebounce < MIN_DROP_INBOX_DEBOUNCE_SEC
@@ -66,7 +68,7 @@ export function normalizeDropInboxRules(
       : DEFAULT_DROP_INBOX_RULES.max_budget_usd;
   const max_budget_usd = Math.max(
     0,
-    Math.min(MAX_DROP_INBOX_BUDGET_USD, Math.round(rawBudget * 100) / 100),
+    Math.min(MAX_DROP_INBOX_BUDGET_USD, rawBudget),
   );
 
   const instructions =
@@ -114,27 +116,21 @@ export function renderDropInboxRulesMarkdown(
   ].join("\n");
 }
 
-function parseYamlBoolean(value: string, fallback: boolean): boolean {
-  const lower = value.trim().toLowerCase();
-  if (lower === "true") return true;
-  if (lower === "false") return false;
-  return fallback;
-}
-
-function parseYamlNumber(value: string, fallback: number): number {
-  const parsed = Number(value.trim());
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function stripQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
+// The shared editor treats numeric properties as text and quotes edited
+// decimals. Only unquote these two fields in the YAML block before saving.
+export function prepareDropInboxEditorMarkdown(markdown: string): string {
+  const text = markdown.replace(/\r\n/gu, "\n");
+  if (!text.startsWith("---\n")) return markdown;
+  const end = text.indexOf("\n---\n", 4);
+  const boundary =
+    end >= 0 ? end : text.endsWith("\n---") ? text.length - 4 : -1;
+  if (boundary < 0) return markdown;
+  const header = text.slice(0, boundary);
+  const typed = header.replace(
+    /^([ \t]*(?:debounce_sec|max_budget_usd):[ \t]*)"(-?(?:0|[1-9]\d*)(?:\.\d+)?)"(?=[ \t]*(?:#.*)?$)/gmu,
+    "$1$2",
+  );
+  return typed === header ? markdown : typed + text.slice(boundary);
 }
 
 /**
@@ -147,6 +143,7 @@ export function parseDropInboxRulesMarkdown(markdown: string): {
   readonly error?:
     | "too_large"
     | "unterminated_frontmatter"
+    | "invalid_frontmatter"
     | "unknown_frontmatter_key";
   readonly unknownKey?: string;
 } {
@@ -188,78 +185,58 @@ export function parseDropInboxRulesMarkdown(markdown: string): {
     };
   }
 
-  const draft: {
-    enabled: boolean;
-    debounce_sec: number;
-    airgap_only: boolean;
-    auto_ocr: DropInboxAutoOcrMode;
-    output_format: DropInboxOutputFormat;
-    max_budget_usd: number;
-    move_to_processed: boolean;
-    instructions: string;
-  } = {
-    ...DEFAULT_DROP_INBOX_RULES,
-    instructions: body.trim(),
-  };
-
-  for (const rawLine of frontmatter.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const colonIndex = line.indexOf(":");
-    if (colonIndex <= 0) continue;
-    const key = line.slice(0, colonIndex).trim().toLowerCase();
-    const rawVal = stripQuotes(line.slice(colonIndex + 1));
+  const invalid = {
+    error: "invalid_frontmatter",
+    ok: false,
+    rules: DEFAULT_DROP_INBOX_RULES,
+  } as const;
+  const doc = parseDocument(frontmatter);
+  if (doc.errors.length || doc.warnings.length) return invalid;
+  const draft = { ...DEFAULT_DROP_INBOX_RULES, instructions: body.trim() };
+  if (doc.contents === null) return { ok: true, rules: draft };
+  if (!isMap(doc.contents)) return invalid;
+  for (const { key: field, value: scalar } of doc.contents.items) {
+    if (!isScalar(field) || typeof field.value !== "string") return invalid;
+    const key = field.value;
+    if (!Object.hasOwn(draft, key) || key === "instructions") {
+      return { ...invalid, error: "unknown_frontmatter_key", unknownKey: key };
+    }
+    if (!isScalar(scalar)) return invalid;
+    const value = scalar.value;
+    if (value === null) continue;
+    const label = typeof value === "string" ? value.trim().toLowerCase() : "";
     switch (key) {
       case "enabled":
-        draft.enabled = parseYamlBoolean(rawVal, false);
+      case "airgap_only":
+      case "move_to_processed":
+        // Go yaml.v3 also accepts legacy boolean spellings for typed fields.
+        if (typeof value === "boolean") draft[key] = value;
+        else if (
+          typeof value === "string" &&
+          /^(?:y|Y|yes|Yes|YES|on|On|ON)$/u.test(value)
+        )
+          draft[key] = true;
+        else if (
+          typeof value === "string" &&
+          /^(?:n|N|no|No|NO|off|Off|OFF)$/u.test(value)
+        )
+          draft[key] = false;
+        else return invalid;
         break;
       case "debounce_sec":
-        draft.debounce_sec = parseYamlNumber(
-          rawVal,
-          DEFAULT_DROP_INBOX_DEBOUNCE_SEC,
-        );
-        break;
-      case "airgap_only":
-        draft.airgap_only = parseYamlBoolean(rawVal, false);
+      case "max_budget_usd":
+        if (typeof value !== "number" || !Number.isFinite(value))
+          return invalid;
+        draft[key] = value;
         break;
       case "auto_ocr":
-        draft.auto_ocr =
-          rawVal.toLowerCase() === "off" || rawVal.toLowerCase() === "none"
-            ? "off"
-            : "local";
+        draft.auto_ocr = label === "off" || label === "none" ? "off" : "local";
         break;
       case "output_format":
         draft.output_format =
-          rawVal.toLowerCase() === "json"
-            ? "json"
-            : rawVal.toLowerCase() === "text"
-              ? "text"
-              : "markdown";
+          label === "json" || label === "text" ? label : "markdown";
         break;
-      case "max_budget_usd":
-        draft.max_budget_usd = parseYamlNumber(
-          rawVal,
-          DEFAULT_DROP_INBOX_RULES.max_budget_usd,
-        );
-        break;
-      case "move_to_processed":
-        draft.move_to_processed = parseYamlBoolean(
-          rawVal,
-          DEFAULT_DROP_INBOX_RULES.move_to_processed,
-        );
-        break;
-      default:
-        return {
-          error: "unknown_frontmatter_key",
-          ok: false,
-          rules: DEFAULT_DROP_INBOX_RULES,
-          unknownKey: key,
-        };
     }
   }
-
-  return {
-    ok: true,
-    rules: normalizeDropInboxRules(draft),
-  };
+  return { ok: true, rules: normalizeDropInboxRules(draft) };
 }

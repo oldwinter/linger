@@ -199,10 +199,11 @@ export function StorageAssistantFoldersPanel({
     readonly tenantId: string;
   } | null>(null);
 
-  // Close any open migration confirmation dialog immediately if tenant changes.
+  // Clear assistant dialogs when switching tenants.
   useEffect(() => {
     setFrozenMigrate(null);
     setMigratingInDialog(false);
+    setDropRulesTarget(null);
   }, [tenantId]);
 
   const activeDropRulesTarget =

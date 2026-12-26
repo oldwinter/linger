@@ -687,6 +687,9 @@ importers:
       y-indexeddb:
         specifier: 9.0.12
         version: 9.0.12(yjs@13.6.31)
+      yaml:
+        specifier: 2.9.0
+        version: 2.9.0
       yjs:
         specifier: 13.6.31
         version: 13.6.31

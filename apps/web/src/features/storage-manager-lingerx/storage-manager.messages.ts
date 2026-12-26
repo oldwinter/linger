@@ -400,7 +400,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
   // Living Drop-Folder Autopilot (#45)
   dropInboxRulesAction: "Inbox rules",
   dropInboxDialogTitle: "Inbox rules \u00b7 {name}",
-  dropInboxStatusWatching: "Watching Inbox/",
+  dropInboxStatusUnknown: "Inbox status unavailable",
+  dropInboxStatusWatching: "Inbox enabled (watcher service running)",
   dropInboxStatusPaused: "Enabled in rules (watcher paused)",
   dropInboxStatusOff: "Off (default)",
   dropInboxCounters: "{processed} processed \u00b7 {rejected} skipped",
@@ -415,11 +416,11 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dropInboxLoadError: "Could not load Inbox rules. Try opening again.",
   dropInboxSaveError: "Could not save Inbox rules. Try again.",
   dropInboxFrontmatterError:
-    "YAML frontmatter in _RULES.md is incomplete. Ensure it starts and ends with ---.",
+    "Check the YAML fields, values and --- delimiters in _RULES.md.",
   dropInboxUnknownKeyError:
     'Unknown frontmatter key "{key}" in _RULES.md. Remove or fix the key before saving.',
   dropInboxPartialSyncNotice:
-    "Only the enable switch was synced by the local service; full _RULES.md text write-back is not yet active on this daemon. Edit Inbox/_RULES.md directly or upgrade the daemon.",
+    "The local service confirmed the switch but did not confirm the full text. Your draft is still open. Check Inbox/_RULES.md before closing.",
   dropInboxRulesTooLargeError: "_RULES.md exceeds the 128 KiB limit.",
   dropInboxEnabledToast: "Living Inbox enabled for {name}.",
   dropInboxPausedToast: "Living Inbox paused for {name}.",

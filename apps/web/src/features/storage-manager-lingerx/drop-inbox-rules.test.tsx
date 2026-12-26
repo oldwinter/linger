@@ -9,11 +9,14 @@ import {
   DEFAULT_DROP_INBOX_RULES,
   normalizeDropInboxRules,
   parseDropInboxRulesMarkdown,
+  prepareDropInboxEditorMarkdown,
   renderDropInboxRulesMarkdown,
 } from "./drop-inbox-rules-codec";
+import DropInboxRulesDialog from "./drop-inbox-rules-dialog";
 import { StorageAssistantFoldersPanel } from "./storage-assistant-folders-panel";
 import type {
   DesktopAssistantDropInboxStatus,
+  DesktopAssistantDropInboxUpdateRequest,
   DesktopAssistantWorkspacesSummary,
 } from "./storage-manager-client";
 
@@ -109,6 +112,50 @@ function makeDropStatus(
 }
 
 describe("drop-inbox-rules-codec", () => {
+  it("restores numeric types after visual edits without rewriting instructions", () => {
+    const body = 'debounce_sec: "6"';
+    const text = prepareDropInboxEditorMarkdown(
+      '---\ndebounce_sec: "7" # seconds\nmax_budget_usd: "0.25"\n---\n' + body,
+    );
+    expect(parseDropInboxRulesMarkdown(text).rules).toMatchObject({
+      debounce_sec: 7,
+      max_budget_usd: 0.25,
+      instructions: body,
+    });
+  });
+
+  it("decodes typed YAML and comments without silently substituting defaults", () => {
+    const parsed = parseDropInboxRulesMarkdown(
+      "---\r\nenabled: true # opt in\r\nairgap_only: yes\r\ndebounce_sec: 7 # seconds\r\nmax_budget_usd: 0.125\r\nauto_ocr: 'off'\r\n---\r\nNotes",
+    );
+    expect(parsed.ok).toBe(true);
+    expect(parsed.rules).toMatchObject({
+      enabled: true,
+      airgap_only: true,
+      debounce_sec: 7,
+      max_budget_usd: 0.125,
+      auto_ocr: "off",
+      instructions: "Notes",
+    });
+    for (const invalid of [
+      'enabled: "true"',
+      "enabled: false\nenabled: true",
+      "Enabled: true",
+      "enabled: maybe",
+      "enabled: true\nmissing colon",
+      "airgap_only: [true]",
+      "max_budget_usd: bad",
+      "debounce_sec: later",
+      "instructions: body",
+    ]) {
+      const result = parseDropInboxRulesMarkdown(
+        "---\n" + invalid + "\n---\nNotes",
+      );
+      expect(result.ok, invalid).toBe(false);
+      expect(result.rules.enabled).toBe(false);
+    }
+  });
+
   it("renders and parses YAML frontmatter round-trip with fail-closed clamping", () => {
     const rendered = renderDropInboxRulesMarkdown({
       airgap_only: true,
@@ -164,6 +211,73 @@ describe("drop-inbox-rules-codec", () => {
 });
 
 describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", () => {
+  it("keeps a dirty draft when the parent refreshes its callbacks", async () => {
+    const load = vi.fn(async () => makeDropStatus());
+    const configure = vi.fn(
+      async (request: DesktopAssistantDropInboxUpdateRequest) =>
+        makeDropStatus({
+          rules_markdown: request.rulesMarkdown,
+          rules: { ...DEFAULT_DROP_INBOX_RULES, airgap_only: true },
+        }),
+    );
+    const view = () => (
+      <DropInboxRulesDialog
+        agentId="mgmt-proc-1"
+        displayName="Analyst"
+        effectivePath="/fixture"
+        mode="simple"
+        onClose={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onGetDropInbox={() => load()}
+        onConfigureDropInbox={configure}
+      />
+    );
+    const { rerender } = render(view());
+    fireEvent.click(await screen.findByTestId("md-prop-boolean-airgap_only"));
+    rerender(view());
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("md-editor-discard")).toBeVisible();
+    expect(screen.getByTestId("drop-inbox-toggle-btn")).toBeDisabled();
+    expect(configure).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() =>
+      expect(screen.getByTestId("drop-inbox-toggle-btn")).toBeEnabled(),
+    );
+    expect(configure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rulesMarkdown: expect.stringContaining("airgap_only: true"),
+      }),
+    );
+    expect(screen.queryByTestId("drop-inbox-error")).toBeNull();
+    expect(screen.queryByTestId("md-editor-discard")).toBeNull();
+  });
+
+  it.each(["load failure", "wrong agent"])(
+    "keeps writes unavailable on %s",
+    async (scenario) => {
+      const configure = vi.fn(async () => makeDropStatus());
+      render(
+        <DropInboxRulesDialog
+          agentId="mgmt-proc-1"
+          displayName="Analyst"
+          effectivePath="/fixture"
+          mode="simple"
+          onClose={vi.fn()}
+          onOpenFolder={vi.fn()}
+          onGetDropInbox={async () => {
+            if (scenario === "load failure") throw new Error("offline");
+            return makeDropStatus({ agent_id: "different" });
+          }}
+          onConfigureDropInbox={configure}
+        />,
+      );
+      expect(await screen.findByTestId("drop-inbox-error")).toBeVisible();
+      expect(screen.getByTestId("drop-inbox-toggle-btn")).toBeDisabled();
+      expect(screen.queryByTestId("md-preview-editor")).toBeNull();
+      expect(configure).not.toHaveBeenCalled();
+    },
+  );
+
   it("opens #2000 MarkdownPreviewEditor for _RULES.md, reflects honest off/watching states, and toggles watcher", async () => {
     const getDropInbox = vi.fn(async () => makeDropStatus());
     const configureDropInbox = vi.fn(async (req) =>
@@ -225,8 +339,7 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
     expect(screen.getByTestId("md-prop-row-debounce_sec")).toBeVisible();
 
     // Toggling airgap_only in the #2000 property table and saving calls configureDropInbox with updated _RULES.md.
-    // Because the mock daemon returns default rules without echoing rules_markdown, the dialog honestly recalibrates
-    // from updated.rules and surfaces a partial-sync notice instead of pretending body edits persisted.
+    // This daemon confirms only the switch. Keep the draft until explicitly discarded.
     fireEvent.click(screen.getByTestId("md-prop-boolean-airgap_only"));
     fireEvent.click(screen.getByTestId("md-editor-save"));
     await waitFor(() =>
@@ -238,9 +351,13 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
         }),
       ),
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Only the enable switch was synced by the local service",
+    expect(await screen.findByTestId("drop-inbox-error")).toHaveTextContent(
+      "The local service confirmed the switch but did not confirm the full text",
     );
+
+    expect(screen.getByTestId("drop-inbox-toggle-btn")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("md-editor-discard"));
+    expect(screen.queryByTestId("drop-inbox-error")).toBeNull();
 
     // Enabling calls PUT configureDropInbox with enabled: true and turns live.
     const toggleBtn = screen.getByTestId("drop-inbox-toggle-btn");
@@ -260,7 +377,7 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
       ),
     );
     expect(screen.getByTestId("drop-inbox-status-badge")).toHaveTextContent(
-      "Watching Inbox/",
+      "Inbox enabled (watcher service running)",
     );
     expect(dialog).toHaveTextContent("3 processed · 1 skipped");
   });
@@ -300,7 +417,7 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
 
     const dialog = await screen.findByTestId("drop-inbox-rules-dialog");
     expect(dialog).toHaveTextContent(
-      storageZh.storageManager.dropInboxStatusOff,
+      storageZh.storageManager.dropInboxStatusUnknown,
     );
     expect(
       screen.getByTestId("drop-inbox-bridge-unavailable"),

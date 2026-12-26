@@ -3,7 +3,15 @@ import {
   FolderOpenIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -17,6 +25,7 @@ import { cn } from "@/lib/cn";
 import {
   DEFAULT_DROP_INBOX_RULES,
   parseDropInboxRulesMarkdown,
+  prepareDropInboxEditorMarkdown,
   renderDropInboxRulesMarkdown,
 } from "./drop-inbox-rules-codec";
 import {
@@ -73,38 +82,50 @@ export default function DropInboxRulesDialog({
   );
   const [editorRevision, setEditorRevision] = useState(0);
   const [loading, setLoading] = useState(Boolean(onGetDropInbox));
+  const [dirty, setDirty] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const handleDirtyChange = useCallback((changed: boolean) => {
+    setDirty(changed);
+    if (!changed) setErrorMessage(null);
+  }, []);
+
   const bridgeAvailable = Boolean(onGetDropInbox && onConfigureDropInbox);
 
-  useEffect(() => {
+  const canRead = Boolean(onGetDropInbox);
+  // Parent refreshes recreate bridge callbacks. Only a different resource
+  // should replace the document that owns the current draft.
+  const loadRules = useEffectEvent(async (cancelled: () => boolean) => {
     if (!onGetDropInbox) return;
-    let cancelled = false;
-    void onGetDropInbox({ agentId })
-      .then((fetched) => {
-        if (cancelled) return;
-        setStatus(fetched);
-        setErrorMessage(null);
-        const nextMd =
-          typeof fetched.rules_markdown === "string" &&
-          fetched.rules_markdown.trim().length > 0
-            ? fetched.rules_markdown
-            : renderDropInboxRulesMarkdown(fetched.rules);
-        setMarkdown(nextMd);
-        setEditorRevision((rev) => rev + 1);
-      })
-      .catch(() => {
-        if (cancelled) return;
+    try {
+      const fetched = await onGetDropInbox({ agentId });
+      if (cancelled()) return;
+      if (fetched.agent_id !== agentId) throw new Error("Unexpected assistant");
+      setStatus(fetched);
+      setErrorMessage(null);
+      setMarkdown(
+        fetched.rules_markdown?.trim()
+          ? fetched.rules_markdown
+          : renderDropInboxRulesMarkdown(fetched.rules),
+      );
+    } catch {
+      if (!cancelled()) {
+        setStatus(null);
         setErrorMessage(t(m.dropInboxLoadError));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+      }
+    } finally {
+      if (!cancelled()) setLoading(false);
+    }
+  });
+  useEffect(() => {
+    if (!canRead) return;
+    let cancelled = false;
+    void loadRules(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [agentId, onGetDropInbox, t]);
+  }, [agentId, canRead]);
 
   function requestClose(): void {
     const guard = leaveGuardRef.current;
@@ -116,7 +137,13 @@ export default function DropInboxRulesDialog({
   }
 
   async function handleToggleEnabled(): Promise<void> {
-    if (!onConfigureDropInbox || toggling) return;
+    if (
+      !onConfigureDropInbox ||
+      toggling ||
+      status?.agent_id !== agentId ||
+      leaveGuardRef.current?.hasUnsavedChanges()
+    )
+      return;
     const nextEnabled = !(status?.enabled === true);
     setToggling(true);
     setErrorMessage(null);
@@ -125,7 +152,10 @@ export default function DropInboxRulesDialog({
         agentId,
         enabled: nextEnabled,
       });
+      if (updated.agent_id !== agentId) throw new Error("Unexpected assistant");
       setStatus(updated);
+      if (updated.enabled !== nextEnabled)
+        throw new Error("Switch not applied");
       const nextMd =
         typeof updated.rules_markdown === "string" &&
         updated.rules_markdown.trim().length > 0
@@ -148,7 +178,8 @@ export default function DropInboxRulesDialog({
   }
 
   async function handleSaveRulesMarkdown(nextMarkdown: string): Promise<void> {
-    const parsed = parseDropInboxRulesMarkdown(nextMarkdown);
+    const submitted = prepareDropInboxEditorMarkdown(nextMarkdown);
+    const parsed = parseDropInboxRulesMarkdown(submitted);
     if (!parsed.ok) {
       const msg =
         parsed.error === "too_large"
@@ -159,7 +190,7 @@ export default function DropInboxRulesDialog({
       setErrorMessage(msg);
       throw new Error(msg);
     }
-    if (!onConfigureDropInbox) {
+    if (!onConfigureDropInbox || toggling || status?.agent_id !== agentId) {
       const msg = t(m.dropInboxBridgeUnavailableHint);
       setErrorMessage(msg);
       throw new Error(msg);
@@ -168,24 +199,29 @@ export default function DropInboxRulesDialog({
     const updated = await onConfigureDropInbox({
       agentId,
       enabled: parsed.rules.enabled,
-      rulesMarkdown: nextMarkdown,
+      rulesMarkdown: submitted,
     });
+    if (updated.agent_id !== agentId) {
+      setErrorMessage(t(m.dropInboxSaveError));
+      throw new Error("Unexpected assistant");
+    }
     setStatus(updated);
-    const returnedMarkdown =
-      typeof updated.rules_markdown === "string" &&
-      updated.rules_markdown.trim().length > 0
-        ? updated.rules_markdown
-        : null;
-    const syncedMd =
-      returnedMarkdown ?? renderDropInboxRulesMarkdown(updated.rules);
-    setMarkdown(syncedMd);
-    if (!returnedMarkdown) {
-      setEditorRevision((rev) => rev + 1);
-      const requestedCanonical = renderDropInboxRulesMarkdown(parsed.rules);
-      if (syncedMd !== requestedCanonical) {
-        setErrorMessage(t(m.dropInboxPartialSyncNotice));
-        return;
-      }
+    const confirmed =
+      updated.rules_markdown ?? renderDropInboxRulesMarkdown(updated.rules);
+    // A dirty editor keeps its draft. Discard returns to the latest service state.
+    setMarkdown(confirmed);
+    if (
+      updated.enabled !== parsed.rules.enabled ||
+      !updated.rules_exists ||
+      confirmed !== submitted
+    ) {
+      const msg =
+        updated.enabled === parsed.rules.enabled
+          ? t(m.dropInboxPartialSyncNotice)
+          : t(m.dropInboxSaveError);
+      setErrorMessage(msg);
+      // Reject so the editor keeps the unsaved snapshot and its leave guard.
+      throw new Error(msg);
     }
     showToast({
       message: t(m.dropInboxSavedToast),
@@ -193,7 +229,8 @@ export default function DropInboxRulesDialog({
     });
   }
 
-  const isEnabled = status?.enabled === true;
+  const loaded = canRead && status?.agent_id === agentId;
+  const isEnabled = loaded && status.enabled;
   const isWatching = isEnabled && status?.watcher_running === true;
   const inboxPath =
     status?.inbox_path || joinPreviewPath(effectivePath, "Inbox");
@@ -232,11 +269,13 @@ export default function DropInboxRulesDialog({
                 data-watcher-active={String(isWatching)}
               >
                 {t(
-                  isWatching
-                    ? m.dropInboxStatusWatching
-                    : isEnabled
-                      ? m.dropInboxStatusPaused
-                      : m.dropInboxStatusOff,
+                  !loaded
+                    ? m.dropInboxStatusUnknown
+                    : isWatching
+                      ? m.dropInboxStatusWatching
+                      : isEnabled
+                        ? m.dropInboxStatusPaused
+                        : m.dropInboxStatusOff,
                 )}
               </span>
               {status &&
@@ -255,7 +294,7 @@ export default function DropInboxRulesDialog({
                 <Button
                   data-testid="drop-inbox-toggle-btn"
                   data-voice-risk="confirm"
-                  disabled={loading || toggling}
+                  disabled={!loaded || loading || toggling || dirty}
                   loading={toggling}
                   onClick={() => void handleToggleEnabled()}
                   size="compact"
@@ -324,36 +363,42 @@ export default function DropInboxRulesDialog({
         ) : null}
 
         {/* Reused #2000 Markdown Preview Editor for Inbox/_RULES.md (0 new form pages) */}
-        <div className="min-h-[340px] overflow-hidden rounded-xl border border-border/75 bg-background">
-          {loading ? (
-            <div
-              aria-busy="true"
-              className="space-y-3 p-4"
-              data-testid="drop-inbox-loading"
-            >
-              <Skeleton className="h-9 w-full rounded-lg" />
-              <Skeleton className="h-32 w-full rounded-lg" />
-              <Skeleton className="h-24 w-full rounded-lg" />
-            </div>
-          ) : (
-            <Suspense
-              fallback={
-                <div className="space-y-3 p-4">
-                  <Skeleton className="h-9 w-full rounded-lg" />
-                  <Skeleton className="h-40 w-full rounded-lg" />
-                </div>
-              }
-            >
-              <LazyMarkdownPreviewEditor
-                ariaLabel={t(m.dropInboxEditorAria, { name: displayName })}
-                initialMarkdown={markdown}
-                leaveGuardRef={leaveGuardRef}
-                onSave={handleSaveRulesMarkdown}
-                resetKey={`drop-inbox:${agentId}:${editorRevision}`}
-              />
-            </Suspense>
-          )}
-        </div>
+        {canRead && (loading || loaded) && onConfigureDropInbox ? (
+          <div
+            inert={toggling}
+            className="min-h-[340px] overflow-hidden rounded-xl border border-border/75 bg-background"
+          >
+            {loading ? (
+              <div
+                aria-busy="true"
+                className="space-y-3 p-4"
+                data-testid="drop-inbox-loading"
+              >
+                <Skeleton className="h-9 w-full rounded-lg" />
+                <Skeleton className="h-32 w-full rounded-lg" />
+                <Skeleton className="h-24 w-full rounded-lg" />
+              </div>
+            ) : (
+              <Suspense
+                fallback={
+                  <div className="space-y-3 p-4">
+                    <Skeleton className="h-9 w-full rounded-lg" />
+                    <Skeleton className="h-40 w-full rounded-lg" />
+                  </div>
+                }
+              >
+                <LazyMarkdownPreviewEditor
+                  ariaLabel={t(m.dropInboxEditorAria, { name: displayName })}
+                  initialMarkdown={markdown}
+                  leaveGuardRef={leaveGuardRef}
+                  onDirtyChange={handleDirtyChange}
+                  onSave={handleSaveRulesMarkdown}
+                  resetKey={`drop-inbox:${agentId}:${editorRevision}`}
+                />
+              </Suspense>
+            )}
+          </div>
+        ) : null}
       </div>
     </ModalDialog>
   );

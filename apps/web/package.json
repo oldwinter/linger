@@ -85,6 +85,7 @@
     "world-atlas": "^2.0.2",
     "xlsx": "npm:@e965/xlsx@0.20.3",
     "y-indexeddb": "9.0.12",
+    "yaml": "2.9.0",
     "yjs": "13.6.31"
   },
   "devDependencies": {
