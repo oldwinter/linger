@@ -168,3 +168,59 @@ func TestRemoteMirrorResetsOffsetOnLongerSession(t *testing.T) {
 		t.Fatalf("mirror got %q, want %q, err=%v", got, data, err)
 	}
 }
+
+func TestResumeAgyDelayedNewline(t *testing.T) {
+	const first = `{"type":"user","text":"first"}` + "\n"
+	const second = `{"type":"assistant","text":"second"}`
+	const third = `{"type":"assistant","text":"short","truncated_fields":["text"]}`
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"terminated", []string{second + "\n", third + "\n"}},
+		{"delayed", []string{second, "\n" + third}},
+		{"split_CRLF", []string{second, "\r", "\n" + third[:12], third[12:], "\n"}},
+		{"split_JSON", []string{second[:10], second[10:], "\n", third, "\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ref := SessionRef{Agent: AgentAgy, RootDir: dir, RelPath: "transcript.jsonl",
+				FullPath: filepath.Join(dir, "transcript.jsonl"), AuxFullPath: filepath.Join(dir, "full.jsonl")}
+			writeTestFixture(t, ref.AuxFullPath, []byte(first+second+"\n"+`{"type":"assistant","text":"THIRD"}`+"\n"))
+			writeTestFixture(t, ref.FullPath, []byte(first))
+			opts := EngineOptions{HomeDir: dir, StateDir: t.TempDir()}
+			warm := NewEngine(opts)
+			read := func(eng *Engine) *parserState {
+				t.Helper()
+				state, _, err := eng.loadParsedState(t.Context(), &ref, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return state
+			}
+			var state *parserState
+			for _, chunk := range tc.chunks {
+				file, err := os.OpenFile(ref.FullPath, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = file.WriteString(chunk)
+				if closeErr := file.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				state = read(warm)
+			}
+			if err := warm.ScanKeep().Flush(); err != nil {
+				t.Fatal(err)
+			}
+			for mode, got := range map[string]*parserState{"warm": state, "reload": read(NewEngine(opts))} {
+				if got.lineNum != 3 || len(got.items) != 3 || got.items[2].Text != "THIRD" {
+					t.Errorf("%s lineNum=%d items=%+v", mode, got.lineNum, got.items)
+				}
+			}
+		})
+	}
+}

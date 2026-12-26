@@ -317,21 +317,40 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		return state, plan.PriorState.ParsedOffset, nil
 	}
 
+	var continuing bool
 	if !plan.Reset && plan.PriorState != nil && plan.ReadFrom > 0 {
 		state.seedFromCheckpoint(plan.PriorState)
+		continuing = plan.PriorState.awaitingLF
 	}
 
+	// The scanner trims CR and LF and may report a skipped oversized row
+	// without its bytes. Inspect the actual terminator of this snapshot.
+	var last [1]byte
+	if plan.FileSize > 0 {
+		if _, err := f.ReadAt(last[:], plan.FileSize-1); err != nil {
+			return nil, 0, err
+		}
+	}
 	var scannedBytes int64
 	var scanErr error
 	// A writer may still be appending the last JSON object. Keep the file
 	// fingerprint at physical EOF but resume at the uncommitted record.
 	parsedEnd := plan.FileSize
+	awaitingLF := false
 	feed := func(offset, nextOffset int64, line []byte) bool {
-		if nextOffset == plan.FileSize && int64(len(line)) == nextOffset-offset && !json.Valid(line) {
-			parsedEnd = offset
-			return false
+		continued := continuing && offset == plan.ReadFrom
+		if nextOffset == plan.FileSize && last[0] != '\n' {
+			if !continued && line != nil && !json.Valid(line) {
+				parsedEnd = offset
+				return false
+			}
+			awaitingLF = true
 		}
-		state.feedLine(offset, nextOffset, line)
+		// A complete EOF record was counted on the previous poll. Its
+		// trailing bytes through the first LF belong to that same row.
+		if !continued {
+			state.feedLine(offset, nextOffset, line)
+		}
 		return true
 	}
 	if ref.Agent == AgentAgy && ref.AuxFullPath != "" {
@@ -340,6 +359,9 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		firstTruncLineNum := 0
 		scanLineNum := state.lineNum
 		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
+			if continuing && offset == plan.ReadFrom {
+				return feed(offset, nextOffset, line)
+			}
 			if firstTruncOffset < 0 {
 				if lineNeedsAgyFullBackfill(line) {
 					firstTruncOffset = offset
@@ -393,6 +415,7 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		HeadSHA256:    plan.HeadSHA256,
 		TailSHA256:    plan.TailSHA256,
 		ParsedOffset:  parsedEnd,
+		awaitingLF:    awaitingLF,
 		LineNum:       state.lineNum,
 		Todos:         state.todos,
 		Queued:        state.queued,

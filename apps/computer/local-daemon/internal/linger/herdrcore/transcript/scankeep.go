@@ -43,6 +43,7 @@ type FileCheckpoint struct {
 	// incremental steady-state reads.
 	lastAccess   time.Time
 	pendingAskID string
+	awaitingLF   bool
 	items        []Item
 }
 
