@@ -116,6 +116,35 @@ func TestCuaPipCrossPlatform3FPSCapAndZeroIdleLease(t *testing.T) {
 	}
 }
 
+func TestCuaPipWindowSwitchDropsCachedAndLateFrames(t *testing.T) {
+	m, clockMu, now := newCrossPlatformTestManager(t)
+	op := &operation{manager: m, label: "synthetic-switch"}
+	c := m.cuaPip
+	c.RecordWindow(op, 101, "example.first", "First", 1)
+	if !c.PublishOpportunisticFrame(op, testCuaPipFrame, 800, 600) {
+		t.Fatal("expected initial frame")
+	}
+	clockMu.Lock()
+	*now = now.Add(time.Second)
+	clockMu.Unlock()
+	id := cuaPipSessionIDForOp(op)
+	// Simulate one in-flight capture without scheduling a real capture loop.
+	c.mu.Lock()
+	c.sessions[id].watching = true
+	c.mu.Unlock()
+	c.captureAndPublish(t.Context(), id, op, 101, 1, func(context.Context, *operation, int, uint32) (*openKitchenCapturedFrame, error) {
+		c.RecordWindow(op, 202, "example.second", "Second", 2)
+		if view := c.SessionViews(true, 0)[0]; view.FrameDataURL != "" || view.FrameWidth != 0 || view.FrameSeq <= 1 {
+			t.Error("the prior window frame survived a target switch")
+		}
+		return &openKitchenCapturedFrame{DataURL: testCuaPipFrame, Width: 800, Height: 600}, nil
+	})
+	view := c.SessionViews(true, 0)[0]
+	if view.FrameDataURL != "" || view.AppName != "Second" || view.StepSummary != describeCuaStep("cua_control", "Second") {
+		t.Fatal("late capture or stale status replaced the new target")
+	}
+}
+
 func TestCuaPipInputYield1200msAndWatchdog4s(t *testing.T) {
 	m, clockMu, now := newCrossPlatformTestManager(t)
 

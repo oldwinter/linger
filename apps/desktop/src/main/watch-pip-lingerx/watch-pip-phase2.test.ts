@@ -78,6 +78,7 @@ import {
 } from "./cua-feed.js";
 import {
   WatchPipModule,
+  WATCH_PIP_EXIT_ANIMATION_MS,
   type WatchPipOpenKitchenLike,
   type WatchPipWindowHandle,
 } from "./module.js";
@@ -302,6 +303,7 @@ function makeHarness(options?: {
     mod,
     ctx,
     bus,
+    openKitchen,
     syncedPolicies,
     watchingCalls,
     stopCalls,
@@ -743,6 +745,76 @@ describe("Alma A9 Phase 2: CuaPipFeedGovernor (3fps + 1200ms yield + 4s watchdog
 describe("Alma A9 Phase 2: WatchPipModule sync, anti-overlap, and cross-platform CUA stack", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("invokes the policy method on its bridge receiver", async () => {
+    const h = makeHarness();
+    const send = vi.fn(async () => true);
+    h.openKitchen.syncWatchPipPolicy = send;
+    await h.mod.start(h.ctx);
+    expect(send.mock.contexts[0]).toBe(h.openKitchen);
+    await h.mod.stop();
+  });
+
+  it("does not echo the daemon's paused CUA feed back into the unlock policy", async () => {
+    const h = makeHarness({ platform: "linux" });
+    await h.mod.start(h.ctx);
+    h.bus.emit("pocket-handoff.lock-changed", { locked: true });
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [
+        makeCuaSession({ vaultFillActive: true, feedStatus: "paused" }),
+      ],
+      updatedAt: new Date(h.now()).toISOString(),
+    });
+    h.bus.emit("pocket-handoff.lock-changed", { locked: false });
+    expect(h.mod.windowSnapshot().items[0]?.privacyVeil).toBe(true);
+    expect(h.syncedPolicies.at(-1)).toMatchObject({
+      locked: false,
+      privacyVeil: false,
+    });
+    await h.mod.stop();
+  });
+
+  it("drops completed feed state and reports native avoidance changes on window events", async () => {
+    vi.useFakeTimers();
+    const h = makeHarness({ platform: "win32" });
+    await h.mod.start(h.ctx);
+    const push = (sessions: OpenKitchenSessionView[]) =>
+      h.pushSnapshot({
+        available: true,
+        packInstalled: true,
+        airgapEnabled: false,
+        sessions,
+        updatedAt: new Date(h.now()).toISOString(),
+      });
+    push([makeCuaSession()]);
+    const win = h.window()!;
+    win.triggerReady();
+    push([
+      makeCuaSession({
+        frameSeq: 2,
+        frameDataUrl: undefined,
+        appName: "Second",
+      }),
+    ]);
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+    h.advanceNow(500);
+    push([makeCuaSession({ frameSeq: 3, frameDataUrl: VALID_FRAME_B })]);
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBe(VALID_FRAME_B);
+    win.emit("minimize");
+    expect(h.syncedPolicies.at(-1)?.watchPipVisible).toBe(false);
+    win.emit("restore");
+    expect(h.syncedPolicies.at(-1)?.watchPipVisible).toBe(true);
+    win.emit("closed");
+    expect(h.syncedPolicies.at(-1)?.watchPipVisible).toBe(false);
+    push([]);
+    vi.advanceTimersByTime(WATCH_PIP_EXIT_ANIMATION_MS);
+    push([makeCuaSession({ frameSeq: 0, frameDataUrl: undefined })]);
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+    await h.mod.stop();
   });
 
   it("syncs preferences, screen lock, vault veil, and Flight Mode to daemon policy", async () => {
