@@ -135,6 +135,44 @@ const wrapEnvelope = (refinedPrompt: string) =>
   JSON.stringify({ refined_prompt: refinedPrompt });
 
 describe("sanitizePromptOptimizeOutput", () => {
+  it.each([
+    ["> Reply\n\ncheck notes", "Please check notes.\n\n> Reply"],
+    ["> Reply\n\ncheck notes", "> Reply\nPlease check notes."],
+    ["check release notes", "@everyone Please check release notes."],
+    ["@Alex check notes", "@Alex @Alex Please check notes."],
+    ["@Alex /review ask @Robin", "@Alex ask @Robin /review please."],
+    ["@Alex /review ask @Robin", "@Alex Please ask @Robin."],
+    ["summarize @Plan.md", "Please summarize @Plan.txt."],
+    ["summarize /\u7ffb\u8bd1 notes", "Please summarize these notes."],
+    [
+      "> line one\n> line two\n\ncheck",
+      "> line two\n> line one\n\nPlease check.",
+    ],
+    ["> line one  \n\ncheck", "> line one\n\nPlease check."],
+  ])(
+    "keeps the original when the rewrite changes references in %s",
+    (original, edited) => {
+      expect(sanitizePromptOptimizeOutput(wrapEnvelope(edited), original)).toBe(
+        original,
+      );
+    },
+  );
+
+  it("accepts punctuation after unchanged references and restores a missing leading run only", () => {
+    expect(
+      sanitizePromptOptimizeOutput(
+        wrapEnvelope("Please check @Plan.md."),
+        "@Alex /review check @Plan.md",
+      ),
+    ).toBe("@Alex /review Please check @Plan.md.");
+    expect(
+      sanitizePromptOptimizeOutput(
+        wrapEnvelope("Please check /review."),
+        "check /review",
+      ),
+    ).toBe("Please check /review.");
+  });
+
   it("unwraps outer markdown/text fence only when original has no fence", () => {
     const original = "fix login timeout";
     expect(

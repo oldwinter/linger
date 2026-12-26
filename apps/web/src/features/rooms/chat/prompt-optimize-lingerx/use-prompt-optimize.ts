@@ -11,10 +11,12 @@ import {
 import { showToast } from "@/components/ui/toast-store";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { useRoomPrivacyChannelStatus } from "@/features/local-jury/room-privacy-channel-store";
+import { findEveryoneMentionMatches } from "@/features/teamhub/everyone-mention";
 import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import type { ComposerDraft } from "../use-composer-draft";
 import type { RoomComposerDocumentReference } from "../../room-drafts";
 import {
   isLocalModelUnavailableError,
@@ -30,6 +32,7 @@ export interface PromptOptimizeDraftTarget {
   readonly body: string;
   readonly bodyRef: RefObject<string>;
   readonly pendingCaretRef: MutableRefObject<number | null>;
+  readonly resolveReferences?: ComposerDraft["resolveReferences"];
   readonly selectedDocumentsRef: MutableRefObject<
     RoomComposerDocumentReference[]
   >;
@@ -130,10 +133,18 @@ export function usePromptOptimize({
   const scopeKeyRef = useRef(scopeKey);
   const abortRef = useRef<AbortController | null>(null);
   const sentDraftRef = useRef<string | null>(null);
-  const getSelectionElementRef = useRef(getSelectionElement);
+  const latestDraft = useRef(draft);
+  const selection = useRef<{ body: string; start: number; end: number } | null>(
+    null,
+  );
   useLayoutEffect(() => {
-    getSelectionElementRef.current = getSelectionElement;
-  }, [getSelectionElement]);
+    latestDraft.current = draft;
+    const next = selection.current;
+    if (!next || next.body !== draft.body) return;
+    selection.current = null;
+    const editor = getSelectionElement?.() ?? draft.textareaRef.current;
+    editor?.setSelectionRange(next.start, next.end);
+  }, [draft, getSelectionElement]);
 
   const canRun = Boolean(
     enabled && (runner || (runtime?.client.api && tenantId)),
@@ -157,13 +168,29 @@ export function usePromptOptimize({
       abortRef.current = null;
     }
     setOptimizing(false);
+    setLiveAnnouncement("");
   }, []);
+
+  // Picker, history, paste and imperative resets can bypass onChange.
+  useLayoutEffect(() => {
+    if (
+      sentDraftRef.current !== null &&
+      (sentDraftRef.current !== draft.body || disabled || !canRun)
+    ) {
+      abortInFlight();
+    }
+    if (undoSnapshot && undoSnapshot.appliedBody !== draft.body) {
+      setUndoSnapshot(null);
+      setLiveAnnouncement("");
+    }
+  }, [abortInFlight, canRun, disabled, draft.body, undoSnapshot]);
 
   // Synchronously bind scopeKeyRef and invalidate/abort any in-flight work
   // whenever (tenantId, roomId) changes or on unmount.
   useLayoutEffect(() => {
     scopeKeyRef.current = scopeKey;
     return () => {
+      selection.current = null;
       genRef.current += 1;
       sentDraftRef.current = null;
       abortRef.current?.abort();
@@ -193,21 +220,6 @@ export function usePromptOptimize({
     setUndoSnapshot(null);
   }, [abortInFlight, optimizing]);
 
-  const applySelectionAfterRender = useCallback(
-    (start: number, end: number) => {
-      queueMicrotask(() => {
-        const element =
-          getSelectionElementRef.current?.() ?? draft.textareaRef.current;
-        if (!element) return;
-        const max = element.value.length;
-        const safeStart = Math.max(0, Math.min(start, max));
-        const safeEnd = Math.max(safeStart, Math.min(end, max));
-        element.setSelectionRange(safeStart, safeEnd);
-      });
-    },
-    [draft.textareaRef],
-  );
-
   const undo = useCallback(() => {
     if (
       !activeUndoSnapshot ||
@@ -227,23 +239,15 @@ export function usePromptOptimize({
     draft.selectedSkillsRef.current = activeUndoSnapshot.skillReferences.map(
       (ref) => ({ ...ref }),
     );
-    draft.pendingCaretRef.current = activeUndoSnapshot.selectionEnd;
+    selection.current = {
+      body: activeUndoSnapshot.body,
+      start: activeUndoSnapshot.selectionStart,
+      end: activeUndoSnapshot.selectionEnd,
+    };
     draft.updateBody(activeUndoSnapshot.body);
-    applySelectionAfterRender(
-      activeUndoSnapshot.selectionStart,
-      activeUndoSnapshot.selectionEnd,
-    );
     setUndoSnapshot(null);
     setLiveAnnouncement(t(m.statusRestored));
-  }, [
-    activeUndoSnapshot,
-    applySelectionAfterRender,
-    disabled,
-    draft,
-    optimizing,
-    scopeKey,
-    t,
-  ]);
+  }, [activeUndoSnapshot, disabled, draft, optimizing, scopeKey, t]);
 
   const optimize = useCallback(() => {
     if (optimizing) {
@@ -264,8 +268,7 @@ export function usePromptOptimize({
     }
 
     const requestScopeKey = scopeKey;
-    const activeElement =
-      getSelectionElementRef.current?.() ?? draft.textareaRef.current;
+    const activeElement = getSelectionElement?.() ?? draft.textareaRef.current;
     const selectionStart = activeElement?.selectionStart ?? sentDraft.length;
     const selectionEnd = activeElement?.selectionEnd ?? sentDraft.length;
     const capturedSnapshot: Omit<PromptOptimizeUndoSnapshot, "appliedBody"> = {
@@ -315,6 +318,7 @@ export function usePromptOptimize({
         abortRef.current = null;
         sentDraftRef.current = null;
         setOptimizing(false);
+        setLiveAnnouncement("");
 
         // Guard against any concurrent edit or send while the request was in flight.
         if (draft.bodyRef.current !== sentDraft) {
@@ -327,20 +331,35 @@ export function usePromptOptimize({
           return;
         }
 
-        // Keep structured references attached before applying the refined body so
-        // highlights and reference payloads remain intact without losing metadata.
-        draft.selectedMentionsRef.current = [...capturedSnapshot.mentions];
-        draft.selectedMentionTokensRef.current = {
-          ...capturedSnapshot.mentionTokens,
+        // Only the editor knows full actor names, disambiguated tokens,
+        // document occurrences and which Agent each Skill belongs to.
+        const current = latestDraft.current;
+        const resolved = current.resolveReferences?.(refined);
+        const broadcasts = findEveryoneMentionMatches(sentDraft);
+        const nextBroadcasts = findEveryoneMentionMatches(refined);
+        if (
+          (resolved &&
+            (resolved.selectedMentions.length !==
+              capturedSnapshot.mentions.length ||
+              resolved.documentReferences.length !==
+                capturedSnapshot.documentReferences.length ||
+              resolved.skillReferences.length !==
+                capturedSnapshot.skillReferences.length)) ||
+          broadcasts.length !== nextBroadcasts.length ||
+          broadcasts.some(
+            (match, index) => match.token !== nextBroadcasts[index]?.token,
+          )
+        ) {
+          showToast({ message: t(m.failedToast), tone: "neutral" });
+          return;
+        }
+
+        selection.current = {
+          body: refined,
+          start: refined.length,
+          end: refined.length,
         };
-        draft.selectedDocumentsRef.current =
-          capturedSnapshot.documentReferences.map((ref) => ({ ...ref }));
-        draft.selectedSkillsRef.current = capturedSnapshot.skillReferences.map(
-          (ref) => ({ ...ref }),
-        );
-        draft.pendingCaretRef.current = refined.length;
-        draft.updateBody(refined);
-        applySelectionAfterRender(refined.length, refined.length);
+        current.updateBody(refined);
         setUndoSnapshot({
           ...capturedSnapshot,
           appliedBody: refined,
@@ -354,6 +373,7 @@ export function usePromptOptimize({
         abortRef.current = null;
         sentDraftRef.current = null;
         setOptimizing(false);
+        setLiveAnnouncement("");
 
         if (controller.signal.aborted || isPromptOptimizeAbortError(error)) {
           return;
@@ -374,11 +394,11 @@ export function usePromptOptimize({
     );
   }, [
     airgap.enabled,
-    applySelectionAfterRender,
     canRun,
     cancel,
     disabled,
     draft,
+    getSelectionElement,
     localOnlyForced,
     mode,
     optimizing,

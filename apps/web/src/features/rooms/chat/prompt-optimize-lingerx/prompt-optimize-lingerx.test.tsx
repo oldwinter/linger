@@ -9,7 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactElement, ReactNode } from "react";
+import { createRef, type ReactElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
@@ -23,7 +23,11 @@ import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhPromptShard from "@/i18n/locales/lingerx/prompt-optimize-lingerx.zh-CN.json";
 import type { RoomComposerDocumentReference } from "../../room-drafts";
-import { MessageComposer, type MessageComposition } from "../message-composer";
+import {
+  MessageComposer,
+  type MessageComposerHandle,
+  type MessageComposition,
+} from "../message-composer";
 import type {
   MessageDocumentOption,
   MessageSkillOption,
@@ -209,6 +213,73 @@ describe("Alma A3 composer prompt optimization", () => {
     ).toEqual(["skill-review"]);
   });
 
+  it.each([
+    "@Alex Please review @DesignSpec.md.",
+    "@Alex Chen Please review @DesignSpec.",
+    "@Alex Chen Please review @DesignSpec.md with @everyone.",
+  ])(
+    "keeps the original draft and structured payload for an incompatible rewrite: %s",
+    async (prompt) => {
+      const actor = { ...reviewerAgent, display_name: "Alex Chen" };
+      const body = "@Alex Chen check @DesignSpec.md";
+      const documentReferences = [
+        { documentId: specDocument.documentId, token: "@DesignSpec.md" },
+      ];
+      const onSend = vi.fn();
+      renderComposer(
+        <MessageComposer
+          documentOptions={[specDocument]}
+          historyScope={defaultScope}
+          initialDocumentReferences={documentReferences}
+          initialMentions={[actor]}
+          initialValue={body}
+          mentionOptions={[actor]}
+          onSend={onSend}
+          promptOptimizeRunner={async () => ({ model: "mock", prompt })}
+        />,
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+      });
+      expect(screen.getByRole("textbox")).toHaveValue(body);
+      expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+      expect(onSend).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId("composer-send-button"));
+      expect(onSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body,
+          mentions: [actor],
+          documentReferences,
+        }),
+      );
+    },
+  );
+
+  it("invalidates an outstanding refinement when an imperative clear is followed by identical text", async () => {
+    const ref = createRef<MessageComposerHandle>();
+    const deferred = createDeferred<PromptOptimizeResponse>();
+    const body = "Review the draft";
+    const onSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        ref={ref}
+        historyScope={defaultScope}
+        initialValue={body}
+        onSend={onSend}
+        promptOptimizeRunner={() => deferred.promise}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    act(() => ref.current!.clearDraft());
+    act(() => ref.current!.replaceBody(body));
+    await act(async () =>
+      deferred.resolve({ model: "mock", prompt: "Old response" }),
+    );
+    expect(screen.getByRole("textbox")).toHaveValue(body);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("aborts in-flight optimization on second click without showing an error toast", async () => {
     const deferred = createDeferred<PromptOptimizeResponse>();
     let capturedSignal: AbortSignal | undefined;
@@ -336,6 +407,7 @@ describe("Alma A3 composer prompt optimization", () => {
       "focus-sheet-prompt-optimize-button",
     );
 
+    sheetTextarea.setSelectionRange(3, 7);
     fireEvent.click(sheetOptimize);
     await waitFor(() => {
       expect(sheetTextarea.value).toBe(
@@ -343,12 +415,18 @@ describe("Alma A3 composer prompt optimization", () => {
       );
     });
 
+    expect(sheetTextarea).toHaveFocus();
     const sheetUndo = within(dialog).getByTestId(
       "focus-sheet-prompt-optimize-undo",
     );
     fireEvent.click(sheetUndo);
     await waitFor(() => {
       expect(sheetTextarea.value).toBe("write a spec for this feature");
+      expect(sheetTextarea).toHaveFocus();
+      expect([
+        sheetTextarea.selectionStart,
+        sheetTextarea.selectionEnd,
+      ]).toEqual([3, 7]);
     });
   });
 
