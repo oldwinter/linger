@@ -260,7 +260,7 @@ func BuildImportPlan(candidate ImportCandidate, existing *ExistingAgentState) Im
 		Stays:   make([]string, 0),
 	}
 	if existing == nil {
-		plan.Comes = append(plan.Comes, "agent_profile:"+candidate.Name)
+		plan.Comes = append(plan.Comes, "agent_profile:"+sanitizeDisplayText(candidate.Name))
 		if candidate.CompiledInstructions != "" {
 			plan.Comes = append(plan.Comes, "instructions")
 		}
@@ -268,8 +268,8 @@ func BuildImportPlan(candidate ImportCandidate, existing *ExistingAgentState) Im
 			plan.Comes = append(plan.Comes, "memory")
 		}
 		for _, f := range candidate.Files {
-			if f.Kind == "skill" {
-				plan.Comes = append(plan.Comes, "skill:"+f.RelativePath)
+			if f.Kind == "skill" && isSafeImportedRelativePath(f.RelativePath) {
+				plan.Comes = append(plan.Comes, "skill:"+sanitizePathSegments(f.RelativePath))
 			}
 		}
 		return plan
@@ -315,7 +315,7 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		}
 	}
 	if selected == nil {
-		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, candidateID)
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, sanitizeDisplayText(candidateID))
 	}
 	sanitized := sanitizeCandidateForApply(*selected)
 	plan := BuildImportPlan(sanitized, opts.Existing)
@@ -492,7 +492,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 	}
 	appendSkipped := func(rel string) {
 		if len(candidate.SkippedSensitiveFiles) < maxSkippedPerBot {
-			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, rel)
+			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, sanitizePathSegments(rel))
 		}
 	}
 
@@ -585,9 +585,10 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			if redactedDesc.Text != "" {
 				candidate.Description = redactedDesc.Text
 			}
+			safeRel := sanitizePathSegments(slashRel)
 			summaryText := strings.TrimSpace(redactedName.Text + "\n" + redactedDesc.Text)
 			candidate.Files = append(candidate.Files, ImportedFilePreview{
-				RelativePath:   slashRel,
+				RelativePath:   safeRel,
 				Kind:           kind,
 				CharCount:      utf8.RuneCountInString(summaryText),
 				RedactionCount: redactions,
@@ -601,10 +602,11 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		}
 
 		seenCanonicalPaths[canonKey] = slashRel
+		safeRel := sanitizePathSegments(slashRel)
 		redacted := RedactSecrets(text)
 		chars := utf8.RuneCountInString(redacted.Text)
 		candidate.Files = append(candidate.Files, ImportedFilePreview{
-			RelativePath:   slashRel,
+			RelativePath:   safeRel,
 			Kind:           kind,
 			CharCount:      chars,
 			RedactionCount: redacted.Count,
@@ -628,7 +630,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			}
 		case "skill":
 			if trimmed := strings.TrimSpace(redacted.Text); trimmed != "" {
-				skillSections = append(skillSections, fmt.Sprintf("### Imported Skill (%s)\n\n%s", sanitizeDisplayText(slashRel), trimmed))
+				skillSections = append(skillSections, fmt.Sprintf("### Imported Skill (%s)\n\n%s", safeRel, trimmed))
 			}
 		}
 		return nil

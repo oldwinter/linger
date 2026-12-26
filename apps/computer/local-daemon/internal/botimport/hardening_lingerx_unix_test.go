@@ -1,4 +1,4 @@
-//go:build unix
+//go:build darwin || linux || freebsd || openbsd || netbsd || dragonfly
 
 package botimport
 
@@ -312,4 +312,75 @@ func TestHardeningLingerX_CaseAndUnicodeNFCNFDCollisions(t *testing.T) {
 	if !hasCollisionWarning {
 		t.Errorf("expected collision warning in candidate.Warnings, got %v", cand.Warnings)
 	}
+}
+
+func TestHardeningLingerX_IntermediateDirSymlinkTOCTOUGuard(t *testing.T) {
+	t.Run("openAndVerifyConfinedRegularFile_blocks_intermediate_symlink_to_sensitive_dir", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		writeFixtureFile(t, filepath.Join(botDir, ".ssh", "notes.md"), "SENSITIVE_SSH_MARKER")
+		// Use a relative in-root symlink (os.Root follows relative symlinks staying within root).
+		if err := os.Symlink(".ssh", filepath.Join(botDir, "skills")); err != nil {
+			t.Fatalf("symlink skills -> .ssh: %v", err)
+		}
+
+		// Simulate TOCTOU: skills/notes.md passed lexical checks before skills was swapped to a symlink to .ssh.
+		root, file, _, err := openAndVerifyConfinedRegularFile(botDir, filepath.Join("skills", "notes.md"), MaxImportedFileBytes)
+		if err == nil {
+			_ = file.Close()
+			_ = root.Close()
+			t.Fatalf("openAndVerifyConfinedRegularFile followed intermediate symlink to .ssh, want ErrSymlinkEscapeBlocked")
+		}
+		if !errors.Is(err, ErrSymlinkEscapeBlocked) {
+			t.Fatalf("err = %v, want ErrSymlinkEscapeBlocked", err)
+		}
+	})
+
+	t.Run("SafeReadWithinRoot_allows_legitimate_in_root_symlinks_and_blocks_dangling_ancestor_escapes", func(t *testing.T) {
+		outer := t.TempDir()
+		botDir := filepath.Join(outer, "bot")
+		outsideDir := filepath.Join(outer, "outside")
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, filepath.Join(botDir, "docs", "SOUL.md"), "Safe linked soul.\n")
+		writeFixtureFile(t, filepath.Join(botDir, ".ssh", "id_rsa"), "PRIVATE_SSH_KEY")
+
+		// Legitimate in-root file symlink and in-root dir symlink to non-sensitive target still work.
+		if err := os.Symlink(filepath.Join(botDir, "docs", "SOUL.md"), filepath.Join(botDir, "SOUL.md")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(botDir, "docs"), filepath.Join(botDir, "alias-docs")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := SafeReadWithinRoot(botDir, filepath.Join(botDir, "SOUL.md"), MaxImportedFileBytes)
+		if err != nil || string(got) != "Safe linked soul.\n" {
+			t.Fatalf("legitimate in-root file symlink failed: got=%q err=%v", string(got), err)
+		}
+		got, err = SafeReadWithinRoot(botDir, filepath.Join(botDir, "alias-docs", "SOUL.md"), MaxImportedFileBytes)
+		if err != nil || string(got) != "Safe linked soul.\n" {
+			t.Fatalf("legitimate in-root dir symlink failed: got=%q err=%v", string(got), err)
+		}
+
+		// Ancestor symlink pointing outside root with missing leaf must return ErrSymlinkEscapeBlocked with no host path leak.
+		if err := os.Symlink(outsideDir, filepath.Join(botDir, "alias-outside")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = SafeReadWithinRoot(botDir, filepath.Join(botDir, "alias-outside", "missing.md"), MaxImportedFileBytes)
+		if !errors.Is(err, ErrSymlinkEscapeBlocked) {
+			t.Errorf("ancestor symlink outside with missing leaf err = %v, want ErrSymlinkEscapeBlocked", err)
+		} else if strings.Contains(err.Error(), outsideDir) {
+			t.Errorf("ancestor outside error leaked host path: %q", err.Error())
+		}
+
+		// Ancestor symlink pointing to sensitive .ssh dir with missing leaf must return ErrSensitivePathBlocked with no host path leak.
+		if err := os.Symlink(filepath.Join(botDir, ".ssh"), filepath.Join(botDir, "alias-ssh")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = SafeReadWithinRoot(botDir, filepath.Join(botDir, "alias-ssh", "missing.md"), MaxImportedFileBytes)
+		if !errors.Is(err, ErrSensitivePathBlocked) {
+			t.Errorf("ancestor symlink to .ssh with missing leaf err = %v, want ErrSensitivePathBlocked", err)
+		} else if strings.Contains(err.Error(), botDir) {
+			t.Errorf("ancestor sensitive error leaked host path: %q", err.Error())
+		}
+	})
 }

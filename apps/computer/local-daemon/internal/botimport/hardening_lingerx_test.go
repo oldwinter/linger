@@ -3,11 +3,13 @@ package botimport
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestHardeningLingerX_PathConfinementAndSensitivePathEdgeCases(t *testing.T) {
@@ -538,4 +540,222 @@ func TestHardeningLingerX_DiscoverBudgetHygieneAndConcurrentRace(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+func TestHardeningLingerX_FilenameTokenRedactionAcrossPreviewPlanAndApply(t *testing.T) {
+	home := t.TempDir()
+	botDir := filepath.Join(home, ".orca", "bots", "path-redaction-probe")
+	fakeGH := "ghp" + "_1234567890abcdefghij1234567890"
+	fakeOpenAI := "sk" + "-proj-AbCdEfGhIjKlMnOpQrStUvWx1234"
+
+	writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Safe instructions.\n")
+	writeFixtureFile(t, filepath.Join(botDir, "skills", fakeGH+".md"), "Skill instructions.\n")
+	writeFixtureFile(t, filepath.Join(botDir, "memory", fakeOpenAI+".md"), "- Safe memory note.\n")
+	writeFixtureFile(t, filepath.Join(botDir, fakeOpenAI+".env"), "DUMMY=1\n")
+
+	preview, err := DiscoverAndPreview(PreviewOptions{
+		HomeDir: home,
+		Sources: []SourceKind{SourceOrca},
+	})
+	if err != nil || len(preview.Candidates) != 1 {
+		t.Fatalf("DiscoverAndPreview = %+v, err=%v", preview, err)
+	}
+	cand := preview.Candidates[0]
+
+	for _, f := range cand.Files {
+		if strings.Contains(f.RelativePath, fakeGH) || strings.Contains(f.RelativePath, fakeOpenAI) {
+			t.Errorf("ImportedFilePreview.RelativePath leaked raw token: %q", f.RelativePath)
+		}
+	}
+	for _, skipped := range cand.SkippedSensitiveFiles {
+		if strings.Contains(skipped, fakeOpenAI) || strings.Contains(skipped, fakeGH) {
+			t.Errorf("SkippedSensitiveFiles leaked raw token: %q", skipped)
+		}
+	}
+	plan := BuildImportPlan(cand, nil)
+	for _, item := range plan.Comes {
+		if strings.Contains(item, fakeGH) || strings.Contains(item, fakeOpenAI) {
+			t.Errorf("BuildImportPlan.Comes leaked raw token: %q", item)
+		}
+	}
+
+	// Untrusted ImportPreview with raw tokens in ID and Files passed to ApplyImport.
+	taintedID := "orca-" + fakeGH
+	taintedPreview := ImportPreview{
+		Candidates: []ImportCandidate{
+			{
+				ID:                   taintedID,
+				Source:               SourceOrca,
+				Name:                 "Probe Bot",
+				CompiledInstructions: "Safe body.",
+				Files: []ImportedFilePreview{
+					{RelativePath: "skills/" + fakeOpenAI + ".md", Kind: "skill"},
+				},
+			},
+		},
+	}
+	applied, err := ApplyImport(ApplyOptions{
+		Preview:     taintedPreview,
+		CandidateID: taintedID,
+		Confirm:     true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyImport = %v", err)
+	}
+	if strings.Contains(applied.CandidateID, fakeGH) {
+		t.Errorf("ApplyResult.CandidateID leaked raw token: %q", applied.CandidateID)
+	}
+	for _, item := range applied.Plan.Comes {
+		if strings.Contains(item, fakeOpenAI) || strings.Contains(item, fakeGH) {
+			t.Errorf("ApplyResult.Plan.Comes leaked raw token: %q", item)
+		}
+	}
+	// Missing candidate error must not echo a raw secret token.
+	_, missErr := ApplyImport(ApplyOptions{
+		Preview:     taintedPreview,
+		CandidateID: "missing-" + fakeGH,
+		Confirm:     true,
+	})
+	if !errors.Is(missErr, ErrCandidateNotFound) {
+		t.Fatalf("missing CandidateID err = %v, want ErrCandidateNotFound", missErr)
+	}
+	if strings.Contains(missErr.Error(), fakeGH) {
+		t.Errorf("ErrCandidateNotFound echoed raw token: %q", missErr.Error())
+	}
+}
+
+func TestHardeningLingerX_YAMLSecretsAndZeroProseOrCodeFalsePositives(t *testing.T) {
+	yamlSecrets := []struct {
+		name   string
+		input  string
+		needle string
+	}{
+		{name: "yaml_top_level_token", input: "token: my_yaml_secret_token_1234", needle: "my_yaml_secret_token_1234"},
+		{name: "yaml_top_level_secret", input: "secret: my_yaml_secret_value_5678", needle: "my_yaml_secret_value_5678"},
+		{name: "yaml_indented_double_quoted_token", input: "  token: \"my_quoted_yaml_token_1234\"", needle: "my_quoted_yaml_token_1234"},
+		{name: "yaml_indented_single_quoted_secret", input: "  secret: 'my_single_quoted_secret_99'", needle: "my_single_quoted_secret_99"},
+		{name: "yaml_list_item_token", input: "  - token: s3cr3t-yaml-item-99", needle: "s3cr3t-yaml-item-99"},
+		{name: "yaml_list_item_backtick_secret", input: "  - secret: `backtick_yaml_secret_42`", needle: "backtick_yaml_secret_42"},
+		{name: "yaml_mixed_case_alnum_token", input: "  token: aB3dE6fG9hI2jK5l", needle: "aB3dE6fG9hI2jK5l"},
+		{name: "yaml_multiline_block", input: "auth:\n  token: yaml_block_tok_9988\n  secret: yaml_block_sec_7766\n", needle: "yaml_block_tok_9988"},
+	}
+
+	for _, tc := range yamlSecrets {
+		t.Run(tc.name, func(t *testing.T) {
+			res := RedactSecrets(tc.input)
+			if res.Count < 1 {
+				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1", tc.input, res.Count)
+			}
+			if strings.Contains(res.Text, tc.needle) {
+				t.Errorf("YAML secret %q leaked in %q", tc.needle, res.Text)
+			}
+			again := RedactSecrets(res.Text)
+			if again.Count != 0 || again.Text != res.Text {
+				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
+			}
+		})
+	}
+
+	benignTexts := []string{
+		"Authorization: Token verification is required.",
+		"Authorization: Token authentication failed.",
+		"Authorization: ApiKey validation succeeded.",
+		"token: verification is required",
+		"token: placeholder",
+		"secret: documentation",
+		"const token = getAuthToken()",
+		"const secret = process.env.APP_SECRET",
+		"let token = loadConfig(ctx)",
+		"token: string",
+		"secret: required",
+		"Keep it secret: confidentiality matters for every user.",
+		"Here is a token: explanation of how tokenization works.",
+	}
+	for _, benign := range benignTexts {
+		res := RedactSecrets(benign)
+		if res.Count != 0 || res.Text != benign {
+			t.Errorf("false positive on benign prose/code %q -> %+v", benign, res)
+		}
+	}
+}
+
+func TestHardeningLingerX_MaxInt64LimitNoOverflow(t *testing.T) {
+	botDir := filepath.Join(t.TempDir(), "bot")
+	soulPath := filepath.Join(botDir, "SOUL.md")
+	const body = "Safe instructions within MaxInt64 bound.\n"
+	writeFixtureFile(t, soulPath, body)
+
+	got, err := SafeReadWithinRoot(botDir, soulPath, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("SafeReadWithinRoot(..., math.MaxInt64) err = %v", err)
+	}
+	if string(got) != body {
+		t.Fatalf("SafeReadWithinRoot(..., math.MaxInt64) = %q, want %q", string(got), body)
+	}
+}
+
+func TestHardeningLingerX_ApplyImportMaliciousPreviewBoundaryCleaning(t *testing.T) {
+	badUTF8 := "bad\xff\xfeutf8"
+	preview := ImportPreview{
+		Candidates: []ImportCandidate{
+			{
+				ID:                   "orca-clean\x00" + badUTF8,
+				Source:               SourceOrca,
+				Name:                 "Bot\x00Name" + badUTF8,
+				Description:          "Desc\x00" + badUTF8,
+				CompiledInstructions: "Inst\x00" + badUTF8,
+				MemorySeed:           "- Mem\x00" + badUTF8,
+				Warnings:             []string{"Warn\x00" + badUTF8},
+				Files: []ImportedFilePreview{
+					{RelativePath: "../../etc/passwd", Kind: "skill"},
+					{RelativePath: "/etc/passwd", Kind: "skill"},
+					{RelativePath: `C:\Windows\win.ini`, Kind: "skill"},
+					{RelativePath: "skills/../../evil.md", Kind: "skill"},
+					{RelativePath: "skills/nul\x00.md", Kind: "skill"},
+					{RelativePath: "skills/good.md", Kind: "skill"},
+				},
+			},
+		},
+	}
+
+	res, err := ApplyImport(ApplyOptions{
+		Preview:     preview,
+		CandidateID: "orca-clean\x00" + badUTF8,
+		Confirm:     true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyImport = %v", err)
+	}
+
+	allStrings := []string{
+		res.CandidateID,
+		res.Name,
+		res.Description,
+		res.Instructions,
+		res.Memory,
+	}
+	allStrings = append(allStrings, res.Warnings...)
+	allStrings = append(allStrings, res.Plan.Comes...)
+
+	for _, s := range allStrings {
+		if strings.IndexByte(s, 0) >= 0 {
+			t.Errorf("ApplyResult leaked NUL byte in %q", s)
+		}
+		if !utf8.ValidString(s) {
+			t.Errorf("ApplyResult leaked invalid UTF-8 in %q", s)
+		}
+	}
+
+	hasGoodSkill := false
+	for _, item := range res.Plan.Comes {
+		if strings.Contains(item, "..") || strings.Contains(item, "/etc/passwd") || strings.Contains(item, `C:\Windows`) {
+			t.Errorf("ApplyResult.Plan.Comes retained unsafe traversal/absolute path: %q", item)
+		}
+		if item == "skill:skills/good.md" {
+			hasGoodSkill = true
+		}
+	}
+	if !hasGoodSkill {
+		t.Errorf("expected legitimate skill:skills/good.md in Plan.Comes, got %v", res.Plan.Comes)
+	}
 }

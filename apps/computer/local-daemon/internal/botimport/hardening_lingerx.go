@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -103,14 +105,128 @@ var extraSecretDetectors = []secretDetector{
 		kind:    "inline_secret_assignment",
 		pattern: regexp.MustCompile(`(?i)(?:["'](?:[A-Za-z0-9_-]+[_-])?(?:token|secret)["']\s*[:=]|(?:[A-Za-z0-9_-]+[_-])(?:token|secret)\s*[:=]|\b(?:token|secret)\s*=|["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:encryption[_-]?key|master[_-]?key|signing[_-]?key|passphrase))["']?\s*[:=])\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
 	},
+	{
+		kind:    "inline_secret_assignment",
+		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?$`),
+	},
 }
 
 type guardedSecretDetector struct {
 	secretDetector
 	mayMatch func(string) bool
+	validate func(string) bool
 }
 
 var combinedSecretDetectors = buildCombinedSecretDetectors()
+
+func looksLikeSecretValue(rawVal string, quoted bool) bool {
+	trimmed := strings.TrimSpace(rawVal)
+	if !quoted {
+		if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.ContainsAny(trimmed, "()[]{}<>") {
+			return false
+		}
+		lowerRef := strings.ToLower(trimmed)
+		for _, prefix := range []string{"process.env.", "env.", "os.", "config.", "cfg.", "ctx.", "req.", "opts.", "self.", "this."} {
+			if strings.HasPrefix(lowerRef, prefix) {
+				return false
+			}
+		}
+	}
+	val := trimmed
+	if quoted && len(val) >= 2 {
+		val = val[1 : len(val)-1]
+	}
+	if len(val) < 8 || strings.Contains(val, "[REDACTED:") {
+		return false
+	}
+	var upperCount, lowerCount int
+	var hasDigit, hasSymbol bool
+	for i := range len(val) {
+		c := val[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			lowerCount++
+		case c >= 'A' && c <= 'Z':
+			upperCount++
+		case c > 0x20 && c < 0x7f:
+			hasSymbol = true
+		}
+	}
+	if hasDigit || hasSymbol {
+		return true
+	}
+	return upperCount >= 2 && lowerCount >= 2
+}
+
+func validateAuthHeaderMatch(match string) bool {
+	fields := strings.Fields(match)
+	if len(fields) == 0 {
+		return false
+	}
+	return looksLikeSecretValue(fields[len(fields)-1], false)
+}
+
+func validateAssignmentMatch(match string) bool {
+	idx := strings.IndexAny(match, ":=")
+	if idx < 0 || idx+1 >= len(match) {
+		return false
+	}
+	rhs := strings.TrimSpace(match[idx+1:])
+	if rhs == "" {
+		return false
+	}
+	quote := rhs[0]
+	if quote == '"' || quote == '\'' || quote == '`' {
+		end := strings.IndexByte(rhs[1:], quote)
+		if end < 0 {
+			return false
+		}
+		return looksLikeSecretValue(rhs[:end+2], true)
+	}
+	// Strip optional trailing YAML comment (" # ...").
+	if commentIdx := strings.Index(rhs, " #"); commentIdx >= 0 {
+		rhs = strings.TrimSpace(rhs[:commentIdx])
+	} else if commentIdx := strings.Index(rhs, "\t#"); commentIdx >= 0 {
+		rhs = strings.TrimSpace(rhs[:commentIdx])
+	}
+	return looksLikeSecretValue(rhs, false)
+}
+
+func applySecretDetector(current string, detector guardedSecretDetector) (string, int) {
+	if detector.mayMatch != nil && !detector.mayMatch(current) {
+		return current, 0
+	}
+	matches := detector.pattern.FindAllStringIndex(current, -1)
+	if len(matches) == 0 {
+		return current, 0
+	}
+	replacement := "[REDACTED:" + detector.kind + "]"
+	if detector.validate == nil {
+		return detector.pattern.ReplaceAllString(current, replacement), len(matches)
+	}
+	var b strings.Builder
+	last := 0
+	replaced := 0
+	for _, m := range matches {
+		if !detector.validate(current[m[0]:m[1]]) {
+			continue
+		}
+		if replaced == 0 {
+			b.Grow(len(current))
+		}
+		b.WriteString(current[last:m[0]])
+		b.WriteString(replacement)
+		last = m[1]
+		replaced++
+	}
+	if replaced == 0 {
+		return current, 0
+	}
+	b.WriteString(current[last:])
+	return b.String(), replaced
+}
 
 func containsASCIIFold(s, lowerNeedle string) bool {
 	n := len(lowerNeedle)
@@ -208,24 +324,36 @@ func detectorPrefilter(kind string) func(string) bool {
 }
 
 func buildCombinedSecretDetectors() []guardedSecretDetector {
-	raw := make([]secretDetector, 0, len(secretDetectors)+len(extraSecretDetectors)+1)
-	for _, det := range secretDetectors {
-		if det.kind == "pem_private_key_header" {
-			raw = append(raw, pemEscapedDetector)
-		}
-		if det.kind == "inline_secret_assignment" {
-			raw = append(raw, extraSecretDetectors[:len(extraSecretDetectors)-1]...)
-			raw = append(raw, det, extraSecretDetectors[len(extraSecretDetectors)-1])
-			continue
-		}
-		raw = append(raw, det)
-	}
-	out := make([]guardedSecretDetector, len(raw))
-	for i, det := range raw {
-		out[i] = guardedSecretDetector{
+	extraTokens := extraSecretDetectors[:len(extraSecretDetectors)-2]
+	extraInline := extraSecretDetectors[len(extraSecretDetectors)-2:]
+
+	out := make([]guardedSecretDetector, 0, len(secretDetectors)+len(extraSecretDetectors)+1)
+	appendDetector := func(det secretDetector, validate func(string) bool) {
+		out = append(out, guardedSecretDetector{
 			secretDetector: det,
 			mayMatch:       detectorPrefilter(det.kind),
+			validate:       validate,
+		})
+	}
+	for _, det := range secretDetectors {
+		if det.kind == "pem_private_key_header" {
+			appendDetector(pemEscapedDetector, nil)
 		}
+		if det.kind == "inline_secret_assignment" {
+			for _, extra := range extraTokens {
+				var v func(string) bool
+				if extra.kind == "auth_header_token" {
+					v = validateAuthHeaderMatch
+				}
+				appendDetector(extra, v)
+			}
+			appendDetector(det, nil)
+			for _, extra := range extraInline {
+				appendDetector(extra, validateAssignmentMatch)
+			}
+			continue
+		}
+		appendDetector(det, nil)
 	}
 	return out
 }
@@ -430,7 +558,9 @@ func sanitizeReadError(err error) error {
 		errors.Is(err, ErrFileTooLarge),
 		errors.Is(err, ErrBinaryFile):
 		return err
-	case isSymlinkLoopErr(err) || strings.Contains(strings.ToLower(err.Error()), "too many links"):
+	case isSymlinkLoopErr(err) ||
+		strings.Contains(strings.ToLower(err.Error()), "too many links") ||
+		strings.Contains(strings.ToLower(err.Error()), "path escapes from parent"):
 		return ErrSymlinkEscapeBlocked
 	}
 	var pathErr *fs.PathError
@@ -450,15 +580,71 @@ func sanitizeReadError(err error) error {
 	return err
 }
 
-func pathWithinAnyRoot(roots []string, candidate string) (string, bool) {
+func pathWithinAnyRoot(roots []string, candidate string) (string, string, bool) {
 	cleaned := filepath.Clean(candidate)
 	for _, root := range roots {
 		rel, err := filepath.Rel(root, cleaned)
 		if err == nil && !escapesRoot(rel) {
-			return rel, true
+			return root, rel, true
 		}
 	}
-	return "", false
+	return "", "", false
+}
+
+// inspectFailedAncestorSymlink walks parent components of cur under matchedRoot
+// to detect an ancestor symlink pointing outside root or into a sensitive path
+// when the leaf itself does not exist.
+func inspectFailedAncestorSymlink(roots []string, matchedRoot, rel string, visited map[string]bool) (nextPath string, classified error, resolved bool) {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 {
+		return "", nil, false
+	}
+	prefix := matchedRoot
+	for i := range len(parts) - 1 {
+		prefix = filepath.Join(prefix, parts[i])
+		aInfo, aErr := os.Lstat(prefix)
+		if aErr != nil {
+			return "", nil, false //nolint:nilerr // missing ancestor stops scan so caller handles original error
+		}
+		if aInfo.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if visited[prefix] {
+			return "", ErrSymlinkEscapeBlocked, true
+		}
+		visited[prefix] = true
+		linkTarget, rerr := os.Readlink(prefix)
+		if rerr != nil {
+			return "", sanitizeReadError(rerr), true
+		}
+		var resolvedPrefix string
+		if filepath.IsAbs(linkTarget) {
+			resolvedPrefix = filepath.Clean(linkTarget)
+		} else {
+			resolvedPrefix = filepath.Clean(filepath.Join(filepath.Dir(prefix), linkTarget))
+		}
+		pRel, inside := "", false
+		if _, r, ok := pathWithinAnyRoot(roots, resolvedPrefix); ok {
+			pRel, inside = r, true
+		}
+		if !inside {
+			return "", ErrSymlinkEscapeBlocked, true
+		}
+		if pRel != "." && (IsSensitivePath(pRel) || IsSensitivePath(filepath.Base(resolvedPrefix))) {
+			return "", ErrSensitivePathBlocked, true
+		}
+		remaining := filepath.Join(parts[i+1:]...)
+		next := filepath.Clean(filepath.Join(resolvedPrefix, remaining))
+		_, nextRel, nextInside := pathWithinAnyRoot(roots, next)
+		if !nextInside || nextRel == "." {
+			return "", ErrSymlinkEscapeBlocked, true
+		}
+		if IsSensitivePath(nextRel) || IsSensitivePath(filepath.Base(next)) {
+			return "", ErrSensitivePathBlocked, true
+		}
+		return next, nil, true
+	}
+	return "", nil, false
 }
 
 // classifyFailedSymlinkRead inspects a failed symlink or path resolution under
@@ -478,12 +664,19 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 	for range maxSymlinkResolutionHops {
 		info, lerr := os.Lstat(cur)
 		if lerr != nil {
-			rel, inside := pathWithinAnyRoot(roots, cur)
+			matchedRoot, rel, inside := pathWithinAnyRoot(roots, cur)
 			if !inside || rel == "." {
 				return ErrSymlinkEscapeBlocked
 			}
 			if IsSensitivePath(rel) || IsSensitivePath(filepath.Base(cur)) {
 				return ErrSensitivePathBlocked
+			}
+			if next, classified, ok := inspectFailedAncestorSymlink(roots, matchedRoot, rel, visited); ok {
+				if classified != nil {
+					return classified
+				}
+				cur = next
+				continue
 			}
 			return sanitizeReadError(cause)
 		}
@@ -508,7 +701,7 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 		} else {
 			next = filepath.Clean(filepath.Join(filepath.Dir(cur), linkTarget))
 		}
-		rel, inside := pathWithinAnyRoot(roots, next)
+		_, rel, inside := pathWithinAnyRoot(roots, next)
 		if !inside || rel == "." {
 			return ErrSymlinkEscapeBlocked
 		}
@@ -520,51 +713,111 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 	return ErrSymlinkEscapeBlocked
 }
 
+func boundedReadLimit(maxBytes int64) int64 {
+	if maxBytes == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return maxBytes + 1
+}
+
+// openAndVerifyConfinedRegularFile opens realRel under realRoot by walking
+// every intermediate directory segment individually via os.Root.Lstat +
+// os.Root.OpenRoot + os.SameFile so no TOCTOU swap of an intermediate
+// directory to an in-root symlink can bypass IsSensitivePath.
 func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) (*os.Root, *os.File, os.FileInfo, error) {
-	root, err := os.OpenRoot(realRoot)
+	relSlash := filepath.ToSlash(realRel)
+	segments := strings.Split(relSlash, "/")
+	if len(segments) == 0 {
+		return nil, nil, nil, ErrSymlinkEscapeBlocked
+	}
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, nil, nil, ErrSymlinkEscapeBlocked
+		}
+	}
+
+	curRoot, err := os.OpenRoot(realRoot)
 	if err != nil {
 		return nil, nil, nil, sanitizeReadError(err)
 	}
-	relSlash := filepath.ToSlash(realRel)
 
+	for _, dirSeg := range segments[:len(segments)-1] {
+		segInfo, lerr := curRoot.Lstat(dirSeg)
+		if lerr != nil {
+			_ = curRoot.Close()
+			return nil, nil, nil, sanitizeReadError(lerr)
+		}
+		if segInfo.Mode()&os.ModeSymlink != 0 {
+			_ = curRoot.Close()
+			return nil, nil, nil, ErrSymlinkEscapeBlocked
+		}
+		if !segInfo.IsDir() {
+			_ = curRoot.Close()
+			return nil, nil, nil, ErrSensitivePathBlocked
+		}
+		nextRoot, oerr := curRoot.OpenRoot(dirSeg)
+		if oerr != nil {
+			_ = curRoot.Close()
+			return nil, nil, nil, sanitizeReadError(oerr)
+		}
+		nextInfo, serr := nextRoot.Stat(".")
+		if serr != nil {
+			_ = nextRoot.Close()
+			_ = curRoot.Close()
+			return nil, nil, nil, sanitizeReadError(serr)
+		}
+		if !os.SameFile(segInfo, nextInfo) {
+			_ = nextRoot.Close()
+			_ = curRoot.Close()
+			return nil, nil, nil, ErrSymlinkEscapeBlocked
+		}
+		_ = curRoot.Close()
+		curRoot = nextRoot
+	}
+
+	leaf := segments[len(segments)-1]
 	// Pre-open Lstat rejects FIFOs, sockets, devices, directories, and
 	// race-swapped symlinks without risking a blocking open(2) call.
-	linfo, err := root.Lstat(relSlash)
+	linfo, err := curRoot.Lstat(leaf)
 	if err != nil {
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		_ = curRoot.Close()
+		return nil, nil, nil, ErrSymlinkEscapeBlocked
+	}
 	if !linfo.Mode().IsRegular() {
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
 	if linfo.Size() > maxBytes {
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, ErrFileTooLarge
 	}
 
-	file, err := openRootFileNonBlocking(root, relSlash)
+	file, err := openRootFileNonBlocking(curRoot, leaf)
 	if err != nil {
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
 	info, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		_ = file.Close()
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
 	if info.Size() > maxBytes {
 		_ = file.Close()
-		_ = root.Close()
+		_ = curRoot.Close()
 		return nil, nil, nil, ErrFileTooLarge
 	}
-	return root, file, info, nil
+	return curRoot, file, info, nil
 }
 
 func validateHomeDirectory(rawHome string) (string, error) {
@@ -611,7 +864,62 @@ func canonicalCollisionKey(slashRel string) string {
 }
 
 func sanitizeDisplayText(s string) string {
-	return RedactSecrets(s).Text
+	clean, _ := sanitizeUntrustedText(s)
+	return clean
+}
+
+func sanitizeUntrustedText(s string) (string, int) {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	res := RedactSecrets(s)
+	return res.Text, res.Count
+}
+
+func sanitizePathSegments(slashRel string) string {
+	cleaned := slashRel
+	if strings.IndexByte(cleaned, 0) >= 0 {
+		cleaned = strings.ReplaceAll(cleaned, "\x00", "")
+	}
+	if !utf8.ValidString(cleaned) {
+		cleaned = strings.ToValidUTF8(cleaned, "")
+	}
+	parts := strings.Split(cleaned, "/")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		redacted := RedactSecrets(part)
+		if redacted.Count > 0 {
+			parts[i] = redacted.Text
+			changed = true
+		}
+	}
+	if !changed {
+		return cleaned
+	}
+	return strings.Join(parts, "/")
+}
+
+func isSafeImportedRelativePath(rel string) bool {
+	if rel == "" || hasControlOrNUL(rel) || !utf8.ValidString(rel) {
+		return false
+	}
+	if escapesRoot(rel) || hasWindowsDriveOrUNC(rel) {
+		return false
+	}
+	slashed := strings.ReplaceAll(rel, "\\", "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		normSeg := normalizeSensitiveToken(seg)
+		if normSeg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func appendUniqueBoundedWarning(warnings []string, msg string, limit int) []string {
@@ -625,35 +933,64 @@ func appendUniqueBoundedWarning(warnings []string, msg string, limit int) []stri
 	return append(warnings, clean)
 }
 
-// sanitizeCandidateForApply redacts a local copy of the selected candidate so
-// caller-supplied or round-tripped ImportPreview structs can never smuggle raw
-// secrets past the ApplyImport boundary, without mutating opts.Preview.
+// sanitizeCandidateForApply redacts and cleans a local copy of the selected
+// candidate so caller-supplied or round-tripped ImportPreview structs can never
+// smuggle raw secrets, NUL bytes, invalid UTF-8, or path traversals past the
+// ApplyImport boundary, without mutating opts.Preview.
 func sanitizeCandidateForApply(selected ImportCandidate) ImportCandidate {
 	cand := selected
 	extraRedactions := 0
 
-	rName := RedactSecrets(cand.Name)
-	cand.Name = rName.Text
-	extraRedactions += rName.Count
+	var n int
+	cand.ID, n = sanitizeUntrustedText(cand.ID)
+	extraRedactions += n
 
-	rDesc := RedactSecrets(cand.Description)
-	cand.Description = rDesc.Text
-	extraRedactions += rDesc.Count
+	cand.Name, n = sanitizeUntrustedText(cand.Name)
+	extraRedactions += n
 
-	rInst := RedactSecrets(cand.CompiledInstructions)
-	cand.CompiledInstructions = rInst.Text
-	extraRedactions += rInst.Count
+	cand.Description, n = sanitizeUntrustedText(cand.Description)
+	extraRedactions += n
 
-	rMem := RedactSecrets(cand.MemorySeed)
-	cand.MemorySeed = rMem.Text
-	extraRedactions += rMem.Count
+	cand.CompiledInstructions, n = sanitizeUntrustedText(cand.CompiledInstructions)
+	extraRedactions += n
+
+	cand.MemorySeed, n = sanitizeUntrustedText(cand.MemorySeed)
+	extraRedactions += n
+
+	if len(selected.Files) > 0 {
+		cleanFiles := make([]ImportedFilePreview, 0, len(selected.Files))
+		for _, f := range selected.Files {
+			if !isSafeImportedRelativePath(f.RelativePath) {
+				continue
+			}
+			fCopy := f
+			fCopy.RelativePath = sanitizePathSegments(fCopy.RelativePath)
+			fCopy.PreviewSnippet, n = sanitizeUntrustedText(fCopy.PreviewSnippet)
+			extraRedactions += n
+			fCopy.Content, n = sanitizeUntrustedText(fCopy.Content)
+			extraRedactions += n
+			cleanFiles = append(cleanFiles, fCopy)
+		}
+		cand.Files = cleanFiles
+	} else {
+		cand.Files = slices.Clone(selected.Files)
+	}
+
+	if len(selected.SkippedSensitiveFiles) > 0 {
+		cleanSkipped := make([]string, len(selected.SkippedSensitiveFiles))
+		for i, s := range selected.SkippedSensitiveFiles {
+			cleanSkipped[i] = sanitizePathSegments(s)
+		}
+		cand.SkippedSensitiveFiles = cleanSkipped
+	} else {
+		cand.SkippedSensitiveFiles = slices.Clone(selected.SkippedSensitiveFiles)
+	}
 
 	if len(selected.Warnings) > 0 {
 		warnings := make([]string, len(selected.Warnings))
 		for i, w := range selected.Warnings {
-			rw := RedactSecrets(w)
-			warnings[i] = rw.Text
-			extraRedactions += rw.Count
+			warnings[i], n = sanitizeUntrustedText(w)
+			extraRedactions += n
 		}
 		cand.Warnings = warnings
 	} else {

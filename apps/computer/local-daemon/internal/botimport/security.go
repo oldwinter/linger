@@ -187,7 +187,7 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 	defer root.Close()
 	defer file.Close()
 
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, boundedReadLimit(maxBytes)))
 	if err != nil {
 		return nil, sanitizeReadError(err)
 	}
@@ -300,18 +300,14 @@ func RedactSecrets(input string) RedactionResult {
 	for range maxPasses {
 		passMatches := 0
 		for _, detector := range combinedSecretDetectors {
-			if detector.mayMatch != nil && !detector.mayMatch(current) {
+			next, count := applySecretDetector(current, detector)
+			if count == 0 {
 				continue
 			}
-			matches := detector.pattern.FindAllStringIndex(current, -1)
-			if len(matches) == 0 {
-				continue
-			}
-			passMatches += len(matches)
-			total += len(matches)
+			passMatches += count
+			total += count
 			kindSet[detector.kind] = true
-			replacement := "[REDACTED:" + detector.kind + "]"
-			current = detector.pattern.ReplaceAllString(current, replacement)
+			current = next
 		}
 		if passMatches == 0 {
 			break
