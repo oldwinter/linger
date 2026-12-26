@@ -43,12 +43,14 @@ export function useCuaHumanTakeoverPrefs(): {
   readonly hasDesktopBridge: boolean;
   readonly connectedToDaemon: boolean;
   readonly hasDaemonPrefs: boolean;
+  readonly hintsConnectionKey: string;
   readonly listenerHealth: CuaHumanTakeoverListenerHealth | undefined;
   readonly listenerDegraded: boolean;
   readonly listenerDegradedReason: string | undefined;
 } {
   const { supported, snapshot } = useOpenKitchenSnapshot();
-  const hasDesktopBridge = Boolean(supported && getOpenKitchenBridge());
+  const bridge = getOpenKitchenBridge();
+  const hasDesktopBridge = Boolean(supported && bridge);
   const connectedToDaemon = Boolean(hasDesktopBridge && snapshot?.available);
   const daemonPrefs = connectedToDaemon
     ? snapshot?.humanTakeoverPrefs
@@ -66,6 +68,10 @@ export function useCuaHumanTakeoverPrefs(): {
     hasDesktopBridge,
     connectedToDaemon,
     hasDaemonPrefs: Boolean(daemonPrefs),
+    hintsConnectionKey:
+      !bridge || snapshot?.available === false
+        ? "offline"
+        : (snapshot?.daemonInstanceId ?? "local"),
     listenerHealth,
     listenerDegraded,
     listenerDegradedReason: ht?.listenerDegradedReason,

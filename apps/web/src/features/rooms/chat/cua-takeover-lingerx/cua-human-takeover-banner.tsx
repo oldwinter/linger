@@ -188,6 +188,7 @@ export function CuaHumanTakeoverBanner({
   if (!isVisible && pendingCapsule) {
     return (
       <CuaTakeoverHintCapsuleStrip
+        key={pendingCapsule.capsuleId}
         capsule={pendingCapsule}
         className={className}
         controlsAvailable={controlsAvailable}
@@ -399,6 +400,7 @@ export function CuaHumanTakeoverBanner({
     <>
       {bannerSection}
       <CuaTakeoverHintCapsuleStrip
+        key={pendingCapsule.capsuleId}
         capsule={pendingCapsule}
         className={className}
         controlsAvailable={controlsAvailable}

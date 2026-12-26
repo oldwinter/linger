@@ -36,6 +36,7 @@ export function CuaTakeoverHintsSettingsCard({
     if (!interactive || busyRef.current) return;
     busyRef.current = true;
     setLoading(true);
+    setHints([]);
     setError(null);
     try {
       const res = await listCuaTakeoverHints();
@@ -73,7 +74,9 @@ export function CuaTakeoverHintsSettingsCard({
         setError(t(m.hintsDeleteError));
         return;
       }
-      setHints((prev) => prev.filter((item) => item.id !== hintId));
+      setHints(
+        (prev) => res.hints ?? prev.filter((item) => item.id !== hintId),
+      );
     } catch {
       setError(t(m.hintsDeleteError));
     } finally {
@@ -93,7 +96,7 @@ export function CuaTakeoverHintsSettingsCard({
         setError(t(m.hintsDeleteError));
         return;
       }
-      setHints([]);
+      setHints(res.hints ?? []);
     } catch {
       setError(t(m.hintsDeleteError));
     } finally {
@@ -127,7 +130,7 @@ export function CuaTakeoverHintsSettingsCard({
           aria-expanded={expanded}
           data-testid="cua-takeover-hints-toggle"
           data-voice-close={expanded ? "" : undefined}
-          disabled={!interactive || loading}
+          disabled={!interactive || loading || busyId !== null}
           onClick={handleToggle}
           size="compact"
           tone="secondary"

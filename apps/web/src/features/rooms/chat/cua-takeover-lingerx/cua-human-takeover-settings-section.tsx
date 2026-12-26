@@ -70,6 +70,7 @@ export function CuaHumanTakeoverSettingsSection({
     connectedToDaemon,
     hasDaemonPrefs,
     hasDesktopBridge,
+    hintsConnectionKey,
     listenerDegraded,
     listenerHealth,
     prefs,
@@ -255,7 +256,14 @@ export function CuaHumanTakeoverSettingsSection({
             <span>{t(m.privacyNote)}</span>
           </div>
 
-          <CuaTakeoverHintsSettingsCard interactive={interactive} />
+          <CuaTakeoverHintsSettingsCard
+            key={
+              hostAvailability === "local"
+                ? hintsConnectionKey
+                : hostAvailability
+            }
+            interactive={interactive}
+          />
 
           {saveError ? (
             <p

@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetOpenKitchenStoreForTests } from "@/features/open-kitchen/open-kitchen-store";
@@ -126,6 +132,16 @@ function makeResumedState(
     ...overrides,
   };
 }
+
+const sampleHint: CuaTakeoverHintEntry = {
+  id: "local",
+  appBundleId: "com.example.inventory",
+  windowTitlePattern: "Stock",
+  conciseHint: "Choose warehouse",
+  createdAt: "2026-12-25T11:00:00Z",
+  lastUsedAt: "2026-12-25T11:00:00Z",
+  useCount: 0,
+};
 
 afterEach(async () => {
   delete (window as OpenKitchenWindow).lingerDesktop;
@@ -303,6 +319,111 @@ describe("CUA takeover workaround capsule privacy & room isolation (#44)", () =>
         agentId: "agent-ops",
       },
     });
+  });
+
+  it("isolates action state when the next capsule replaces a pending one", async () => {
+    let finish!: (r: { ok: boolean }) => void;
+    const pending = new Promise<{ ok: boolean }>((resolve) => {
+      finish = resolve;
+    });
+    const banner = (id: string) => (
+      <CuaHumanTakeoverBanner
+        roomId="room-A"
+        onRememberCapsule={() => pending}
+        stateOverride={makeResumedState({
+          pendingCapsule: makeCapsule({ capsuleId: id }),
+        })}
+      />
+    );
+    const { rerender } = render(banner("first"));
+    fireEvent.click(screen.getByTestId("cua-takeover-hint-remember"));
+    expect(screen.getByTestId("cua-takeover-hint-remember")).toBeDisabled();
+    rerender(banner("next"));
+    const next = screen.getByTestId("cua-takeover-hint-remember");
+    expect(next).toBeEnabled();
+    await act(async () => {
+      finish({ ok: false });
+      await pending;
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("drops the local list when the host changes and reloads on demand", async () => {
+    const { sentInputs } = installBridge({ hints: [sampleHint] });
+    const { rerender } = render(
+      <CuaHumanTakeoverSettingsSection hostAvailability="local" />,
+    );
+    const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    const row = "cua-takeover-hint-row-" + sampleHint.id;
+    expect(await screen.findByTestId(row)).toBeVisible();
+    rerender(<CuaHumanTakeoverSettingsSection hostAvailability="remote" />);
+    expect(screen.queryByTestId(row)).toBeNull();
+    rerender(<CuaHumanTakeoverSettingsSection hostAvailability="local" />);
+    expect(screen.queryByTestId(row)).toBeNull();
+    fireEvent.click(screen.getByTestId("cua-takeover-hints-toggle"));
+    expect(await screen.findByTestId(row)).toBeVisible();
+    expect(sentInputs).toHaveLength(2);
+  });
+
+  it.each(["disconnect", "restart"])(
+    "drops a pending list on daemon %s",
+    async (event) => {
+      const { snapshot } = installBridge();
+      const api = (window as OpenKitchenWindow).lingerDesktop!.openKitchen!;
+      let finish!: (result: OpenKitchenActionResult) => void;
+      const pending = new Promise<OpenKitchenActionResult>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(api.sendTakeoverInput).mockReturnValueOnce(pending);
+      render(<CuaHumanTakeoverSettingsSection hostAvailability="local" />);
+      const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+      await waitFor(() => expect(toggle).toBeEnabled());
+      const notify = vi.mocked(api.subscribe).mock.calls.at(-1)![0];
+      act(() =>
+        notify({ ...snapshot, daemonInstanceId: "first", stateSeq: 3 }),
+      );
+      fireEvent.click(screen.getByTestId("cua-takeover-hints-toggle"));
+      expect(screen.getByTestId("cua-takeover-hints-panel")).toBeVisible();
+      if (event === "disconnect") {
+        act(() => notify({ ...snapshot, available: false }));
+        expect(screen.queryByTestId("cua-takeover-hints-panel")).toBeNull();
+        act(() =>
+          notify({ ...snapshot, daemonInstanceId: "first", stateSeq: 4 }),
+        );
+      } else {
+        act(() =>
+          notify({ ...snapshot, daemonInstanceId: "second", stateSeq: 1 }),
+        );
+      }
+      await act(async () => {
+        finish({ ok: true, hints: [sampleHint] });
+        await pending;
+      });
+      expect(screen.queryByTestId("cua-takeover-hints-panel")).toBeNull();
+      expect(screen.getByTestId("cua-takeover-hints-toggle")).toBeEnabled();
+    },
+  );
+
+  it("uses the returned list if a new hint arrives during removal", async () => {
+    installBridge({ hints: [sampleHint] });
+    const api = (window as OpenKitchenWindow).lingerDesktop!.openKitchen!;
+    render(<CuaHumanTakeoverSettingsSection hostAvailability="local" />);
+    const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    const button = await screen.findByTestId(
+      "cua-takeover-hint-delete-" + sampleHint.id,
+    );
+    vi.mocked(api.sendTakeoverInput).mockResolvedValueOnce({
+      ok: true,
+      hints: [{ ...sampleHint, id: "latest" }],
+    });
+    fireEvent.click(button);
+    expect(
+      await screen.findByTestId("cua-takeover-hint-row-latest"),
+    ).toBeVisible();
   });
 
   it("lists, deletes individually, and clears remembered workarounds inside Settings on demand", async () => {

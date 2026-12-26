@@ -58,7 +58,7 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   hintsManageToggleShow: "Manage remembered workarounds",
   hintsManageToggleHide: "Hide remembered workarounds",
   hintsManageDescription:
-    "Window-level workarounds you explicitly saved after stepping in (max 50, local only).",
+    "Window-level workarounds you explicitly saved after stepping in (up to 50 per workspace, local only).",
   hintsLoading: "Loading remembered workarounds\u2026",
   hintsEmpty:
     "No remembered workarounds yet. Nothing is saved unless you choose Remember after taking over.",
