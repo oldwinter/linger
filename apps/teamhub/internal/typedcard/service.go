@@ -62,6 +62,47 @@ type Service struct {
 	backgroundApprovalTTL time.Duration
 	// connectorWriteDraftEditor rewrites editable outbound connector_write drafts on approval.
 	connectorWriteDraftEditor ConnectorWriteDraftEditor
+	// decisionSettledHooks react post-commit after a Human decides a Typed Card.
+	decisionSettledHooks []DecisionSettledHook
+}
+
+// DecisionSettledEvent describes a Human decision committed on a Typed Card.
+type DecisionSettledEvent struct {
+	TenantID           string
+	DecisionID         string
+	Kind               string
+	RoomID             string
+	RequestedByActorID string
+	DeciderActorID     string
+	AlterEgoTaskID     string
+	Decision           string
+	Status             string
+}
+
+// DecisionSettledHook reacts post-commit after a Human decides a Typed Card.
+type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) error
+
+// OnDecisionSettled registers a post-commit hook invoked after a Human commits
+// a decision on a Typed Card.
+func (s *Service) OnDecisionSettled(hook DecisionSettledHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.mu.Lock()
+	s.decisionSettledHooks = append(s.decisionSettledHooks, hook)
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyDecisionSettled(ctx context.Context, event DecisionSettledEvent) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	hooks := append([]DecisionSettledHook(nil), s.decisionSettledHooks...)
+	s.mu.RUnlock()
+	for _, hook := range hooks {
+		_ = hook(ctx, event)
+	}
 }
 
 func New(pool *pgxpool.Pool) *Service {

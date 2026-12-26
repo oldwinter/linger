@@ -6111,3 +6111,47 @@ operations:
     status: exempt
     exemption_reason: binary_or_media_transport
     notes: Redacted Obsidian JSON Canvas 1.0 (.canvas) downloadable attachment export.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires
+    operation_id: listOpsCanvasHandoffWires
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas directed live handoff wire list view.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires
+    operation_id: createOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas live handoff wire creation with DAG cycle and hop safety gates.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}
+    operation_id: updateOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas live handoff wire configuration update and Cut-to-Cancel toggle.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}
+    operation_id: deleteOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Cut-to-Cancel wire deletion.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve
+    operation_id: approveOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: Human-owner-only approval gate for suspended Ops Canvas live handoff wire dispatches; agents must never self-approve.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject
+    operation_id: rejectOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: Human-owner-only rejection gate for suspended Ops Canvas live handoff wire dispatches.

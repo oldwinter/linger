@@ -9385,6 +9385,14 @@ paths:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasLayout'
   /v0/tenants/{tenantId}/ops-canvas/export.canvas:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasExport'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWires'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWire'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireApprove'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireReject'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

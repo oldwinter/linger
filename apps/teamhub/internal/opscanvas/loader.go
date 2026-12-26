@@ -199,6 +199,72 @@ LIMIT 1`, tenantID, rawID).Scan(&status)
 	}
 }
 
+// LatestSettledAgentRun returns the most recent local run observed for
+// agentActorID inside tenantID alongside live active-run flags for both the
+// agent and that run's room, enabling idempotent on_complete handoff triggers.
+func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, agentActorID string) (SettledAgentRun, error) {
+	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
+		return SettledAgentRun{}, nil
+	}
+	var (
+		out         SettledAgentRun
+		agentActive int64
+		roomActive  int64
+	)
+	err := r.pool.QueryRow(ctx, `
+WITH latest AS (
+    SELECT run.run_id,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '')::text AS room_id,
+           coalesce(ctx.task_id, '')::text AS task_id,
+           run.status
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = $1
+      AND ctx.agent_actor_id = $2
+    ORDER BY coalesce(run.finished_at, run.updated_at, run.created_at) DESC, run.run_id DESC
+    LIMIT 1
+)
+SELECT coalesce((SELECT run_id FROM latest), '')::text,
+       coalesce((SELECT room_id FROM latest), '')::text,
+       coalesce((SELECT task_id FROM latest), '')::text,
+       coalesce((SELECT status FROM latest), '')::text,
+       (
+           SELECT count(*)
+           FROM agent_local_runs run
+           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+           WHERE ctx.tenant_id = $1
+             AND ctx.agent_actor_id = $2
+             AND run.status IN ('running', 'queued')
+       )::bigint,
+       CASE
+           WHEN coalesce((SELECT room_id FROM latest), '') = '' THEN 0::bigint
+           ELSE (
+               SELECT count(*)
+               FROM agent_local_runs run
+               JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+               WHERE ctx.tenant_id = $1
+                 AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = (SELECT room_id FROM latest)
+                 AND run.status IN ('running', 'queued')
+           )::bigint
+       END`, tenantID, agentActorID).Scan(
+		&out.RunID,
+		&out.RoomID,
+		&out.TaskID,
+		&out.Status,
+		&agentActive,
+		&roomActive,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SettledAgentRun{}, nil
+	}
+	if err != nil {
+		return SettledAgentRun{}, err
+	}
+	out.AgentHasActiveRuns = agentActive > 0
+	out.RoomHasActiveRuns = roomActive > 0
+	return out, nil
+}
+
 type loadedRunRow struct {
 	RunID           string
 	AgentActorID    string
