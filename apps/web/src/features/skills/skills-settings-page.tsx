@@ -646,13 +646,13 @@ export function SkillsSettingsPage() {
   );
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 pb-8">
-      <div className="flex flex-wrap items-start justify-between gap-4">
+    <div className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-6 pb-8">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
         <SettingsPageHeading
           description={t(m.pageDescription)}
           title={t(m.pageTitle)}
         />
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2">
           <Button
             onClick={() => setUploadDialogMode("upload")}
             size="compact"
@@ -675,7 +675,10 @@ export function SkillsSettingsPage() {
       </div>
 
       {hubStatus ? (
-        <p className="text-xs text-app-ink" role="status">
+        <p
+          className="min-w-0 break-words [overflow-wrap:anywhere] text-xs text-app-ink"
+          role="status"
+        >
           {hubStatus}
         </p>
       ) : null}
@@ -709,9 +712,9 @@ export function SkillsSettingsPage() {
             </Button>
           </div>
         ) : (
-          <div className="grid min-h-[28rem] gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
-            <section className="flex flex-col gap-3">
-              <div className="relative flex items-center">
+          <div className="grid min-h-[28rem] min-w-0 grid-cols-1 gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
+            <section className="flex min-w-0 flex-col gap-3">
+              <div className="relative flex min-w-0 items-center">
                 <Icon
                   className="pointer-events-none absolute left-3 text-app-muted"
                   icon={Search01Icon}
@@ -739,7 +742,7 @@ export function SkillsSettingsPage() {
 
               <div
                 aria-label={t(m.libraryFilterLabel)}
-                className="flex flex-wrap items-center gap-1"
+                className="flex min-w-0 flex-wrap items-center gap-1"
                 role="group"
               >
                 {libraryFilters.map(([filterKey, label]) => {
@@ -777,15 +780,18 @@ export function SkillsSettingsPage() {
               ) : (
                 <ul
                   aria-label={t(m.tabLibrary)}
-                  className="workspace-scrollbar max-h-[42rem] divide-y divide-app-border/70 overflow-y-auto rounded-xl bg-app-surface shadow-outline"
+                  className="workspace-scrollbar max-h-[42rem] min-w-0 divide-y divide-app-border/70 overflow-x-hidden overflow-y-auto rounded-xl bg-app-surface shadow-outline"
                 >
                   {filteredCatalog.map((group) => {
                     const selected = activeSkill?.skillId === group.skillId;
                     return (
-                      <li key={group.skillId}>
+                      <li
+                        className="min-w-0 overflow-hidden"
+                        key={group.skillId}
+                      >
                         <button
                           aria-pressed={selected}
-                          className={`flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                          className={`flex w-full min-w-0 flex-col gap-1 overflow-hidden px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                             selected
                               ? "bg-app-selected"
                               : "hover:bg-app-hover/70"
@@ -799,19 +805,19 @@ export function SkillsSettingsPage() {
                           }}
                           type="button"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate font-mono text-xs font-semibold text-app-ink">
+                          <div className="flex w-full min-w-0 items-center justify-between gap-2">
+                            <span className="min-w-0 flex-1 truncate break-words [overflow-wrap:anywhere] font-mono text-xs font-semibold text-app-ink">
                               /{group.packageName}
                             </span>
-                            <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                            <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
                               {scopeLabel(group)}
                             </span>
                           </div>
-                          <p className="line-clamp-2 text-xs leading-relaxed text-app-muted">
+                          <p className="line-clamp-2 min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-app-muted">
                             {group.description}
                           </p>
-                          <div className="mt-0.5 flex items-center gap-2 text-[11px] tabular-nums text-app-muted">
-                            <span className="font-mono">
+                          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2 text-[11px] tabular-nums text-app-muted">
+                            <span className="min-w-0 max-w-full truncate font-mono">
                               v{group.latestVersion}
                             </span>
                             <span>·</span>
@@ -839,28 +845,28 @@ export function SkillsSettingsPage() {
               )}
             </section>
 
-            <section className="flex min-w-0 flex-col gap-5 rounded-2xl bg-app-surface p-5 shadow-outline">
+            <section className="flex min-w-0 flex-col gap-5 overflow-hidden rounded-2xl bg-app-surface p-5 shadow-outline">
               {activeSkill && activeVersion ? (
                 <>
-                  <header className="flex flex-wrap items-start justify-between gap-3 border-b border-app-border/70 pb-4">
+                  <header className="flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-app-border/70 pb-4">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="font-mono text-base font-semibold text-app-ink">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <h2 className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-mono text-base font-semibold text-app-ink">
                           /{activeSkill.packageName}
                         </h2>
-                        <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-app-muted">
+                        <span className="max-w-full truncate rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-app-muted">
                           {scopeLabel(activeSkill)}
                         </span>
                         {activeVersion.availability === "disabled" ? (
-                          <span className="rounded-md bg-app-status-danger-surface px-2 py-0.5 text-[11px] font-medium text-app-danger">
+                          <span className="max-w-full truncate rounded-md bg-app-status-danger-surface px-2 py-0.5 text-[11px] font-medium text-app-danger">
                             {t(m.availabilityDisabled)}
                           </span>
                         ) : null}
                       </div>
-                      <p className="mt-1.5 text-sm leading-relaxed text-app-muted">
+                      <p className="mt-1.5 min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-sm leading-relaxed text-app-muted">
                         {activeSkill.description}
                       </p>
-                      <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[11px] tabular-nums text-app-muted">
+                      <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-3 text-[11px] tabular-nums text-app-muted">
                         {activeVersion.fileCount > 0 ? (
                           <span>
                             {t(m.filesCount, {
@@ -874,7 +880,7 @@ export function SkillsSettingsPage() {
                           </span>
                         ) : null}
                         {activeVersion.packageSha256 ? (
-                          <span className="font-mono">
+                          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-mono">
                             {t(m.packageShaLabel)}:{" "}
                             {activeVersion.packageSha256.slice(0, 12)}
                           </span>
@@ -882,7 +888,7 @@ export function SkillsSettingsPage() {
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2">
                       {activeSkill.versions.length > 1 ? (
                         <div className="flex shrink-0 items-center gap-1.5 text-xs text-app-muted">
                           <span>{t(m.versionLabel)}</span>
@@ -932,9 +938,12 @@ export function SkillsSettingsPage() {
                     </div>
                   </header>
 
-                  <div className="-mx-1.5 flex flex-col gap-2">
+                  <div className="-mx-1.5 flex min-w-0 flex-col gap-2">
                     {matrixError ? (
-                      <p className="px-3 text-xs text-app-danger" role="alert">
+                      <p
+                        className="min-w-0 break-words [overflow-wrap:anywhere] px-3 text-xs text-app-danger"
+                        role="alert"
+                      >
                         {matrixError}
                       </p>
                     ) : null}
@@ -965,7 +974,7 @@ export function SkillsSettingsPage() {
                           <SettingsRowText muted title={t(m.noOwnedAgents)} />
                         </SettingsRow>
                       ) : (
-                        <ul className="divide-y divide-app-border/70">
+                        <ul className="min-w-0 divide-y divide-app-border/70">
                           {ownedAgents.map((agent) => {
                             const record = bindingsByAgentId.get(
                               agent.actor.id,
@@ -995,7 +1004,10 @@ export function SkillsSettingsPage() {
                                   skill: activeSkill.packageName,
                                 });
                             return (
-                              <li key={agent.actor.id}>
+                              <li
+                                className="min-w-0 overflow-hidden"
+                                key={agent.actor.id}
+                              >
                                 <SettingsRow
                                   icon={
                                     <ActorAvatar
@@ -1008,17 +1020,17 @@ export function SkillsSettingsPage() {
                                 >
                                   <SettingsRowText
                                     description={
-                                      <span className="tabular-nums">
+                                      <span className="min-w-0 break-words [overflow-wrap:anywhere] tabular-nums">
                                         {statusText}
                                       </span>
                                     }
                                     title={
-                                      <span className="inline-flex min-w-0 items-center gap-1.5">
-                                        <span className="truncate">
+                                      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                                        <span className="min-w-0 truncate">
                                           {agent.actor.display_name}
                                         </span>
                                         {runtimeType ? (
-                                          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                                          <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
                                             {formatLocalSkillRuntimeLabel(
                                               runtimeType,
                                             )}
@@ -1090,7 +1102,7 @@ export function SkillsSettingsPage() {
                     </SettingsGroup>
                   </div>
 
-                  <section className="border-t border-app-border/70 pt-4">
+                  <section className="min-w-0 overflow-hidden border-t border-app-border/70 pt-4">
                     <SkillContentViewer
                       allowStandalonePublish={!activeSkill.isDefault}
                       key={JSON.stringify([
@@ -1166,7 +1178,7 @@ export function SkillsSettingsPage() {
       ) : null}
 
       {activeTab === "agents" ? (
-        <div className="flex flex-col gap-5">
+        <div className="flex min-w-0 flex-col gap-5">
           {allAgents.length === 0 ? (
             <p className="text-sm text-app-muted" role="status">
               {t(m.noOwnedAgents)}
@@ -1175,7 +1187,7 @@ export function SkillsSettingsPage() {
             <>
               <div
                 aria-label={t(m.selectAgentTabsLabel)}
-                className="flex flex-wrap items-center gap-2"
+                className="flex min-w-0 flex-wrap items-center gap-2"
                 role="group"
               >
                 {allAgents.map((agent) => {
@@ -1184,7 +1196,7 @@ export function SkillsSettingsPage() {
                   return (
                     <button
                       aria-pressed={selected}
-                      className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      className={`inline-flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                         selected
                           ? "border-app-border-strong bg-app-selected text-app-ink"
                           : "border-app-border bg-app-surface text-app-muted hover:text-app-ink hover:bg-app-hover/70"
@@ -1204,11 +1216,11 @@ export function SkillsSettingsPage() {
                         name={agent.actor.display_name}
                         size="xs"
                       />
-                      <span className="max-w-36 truncate">
+                      <span className="min-w-0 max-w-36 truncate">
                         {agent.actor.display_name}
                       </span>
                       {runtimeType ? (
-                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                        <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
                           {formatLocalSkillRuntimeLabel(runtimeType)}
                         </span>
                       ) : null}
@@ -1217,7 +1229,7 @@ export function SkillsSettingsPage() {
                 })}
               </div>
               {effectiveAgentId ? (
-                <div className="rounded-2xl bg-app-surface p-5 shadow-outline">
+                <div className="min-w-0 overflow-hidden rounded-2xl bg-app-surface p-5 shadow-outline">
                   <AgentSkillsManager
                     agentId={effectiveAgentId}
                     showHubLink={false}
@@ -1231,7 +1243,7 @@ export function SkillsSettingsPage() {
       ) : null}
 
       {activeTab === "local" ? (
-        <div className="rounded-2xl bg-app-surface p-5 shadow-outline">
+        <div className="min-w-0 overflow-hidden rounded-2xl bg-app-surface p-5 shadow-outline">
           <LocalSkillsPanel tenantId={tenantId} />
         </div>
       ) : null}
