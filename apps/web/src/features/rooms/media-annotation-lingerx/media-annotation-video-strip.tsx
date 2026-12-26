@@ -1,16 +1,34 @@
 import {
+  AudioWave01Icon,
   Camera01Icon,
   Cancel01Icon,
+  CpuIcon,
   PauseIcon,
   PlayIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  MAX_ASR_DURATION_SECONDS,
+  filterTranscriptSegments,
+  transcribeVideoUrlLocally,
+  type StudioLocalAsrErrorReason,
+  type StudioLocalAsrResult,
+  type TranscribeVideoLocallyInput,
+  type VideoTranscriptSegment,
+} from "./media-annotation-local-ai";
 import {
   MAX_VIDEO_FRAMES,
   formatTimestamp,
@@ -28,6 +46,10 @@ export interface VideoMomentPickerProps {
   readonly durationSec: number;
   readonly filename: string;
   readonly initialTimestampSec: number;
+  readonly localAsrRunner?: (
+    input: TranscribeVideoLocallyInput,
+  ) => Promise<StudioLocalAsrResult>;
+  readonly localModelsHref?: string | null;
   readonly onBack: () => void;
   readonly onCaptureFrame: (frame: CapturedFrameData) => void;
   readonly onCaptureError: (
@@ -36,15 +58,319 @@ export interface VideoMomentPickerProps {
   readonly videoUrl: string;
 }
 
+interface LocalAsrDrawerState {
+  readonly errorReason: StudioLocalAsrErrorReason | null;
+  readonly progress: { readonly done: number; readonly total: number } | null;
+  readonly query: string;
+  readonly scanning: boolean;
+  readonly segments: readonly VideoTranscriptSegment[];
+}
+
+type LocalAsrDrawerAction =
+  | { readonly type: "start" }
+  | { readonly type: "cancel" }
+  | {
+      readonly type: "progress";
+      readonly done: number;
+      readonly total: number;
+    }
+  | {
+      readonly type: "append_segment";
+      readonly segment: VideoTranscriptSegment;
+    }
+  | {
+      readonly type: "finish";
+      readonly segments: readonly VideoTranscriptSegment[];
+    }
+  | { readonly type: "fail"; readonly reason: StudioLocalAsrErrorReason }
+  | { readonly type: "set_query"; readonly query: string };
+
+const INITIAL_ASR_STATE: LocalAsrDrawerState = {
+  errorReason: null,
+  progress: null,
+  query: "",
+  scanning: false,
+  segments: [],
+};
+
+function localAsrDrawerReducer(
+  state: LocalAsrDrawerState,
+  action: LocalAsrDrawerAction,
+): LocalAsrDrawerState {
+  switch (action.type) {
+    case "start":
+      return {
+        ...state,
+        errorReason: null,
+        progress: { done: 0, total: 1 },
+        scanning: true,
+        segments: [],
+      };
+    case "cancel":
+      return { ...state, progress: null, scanning: false };
+    case "progress":
+      return {
+        ...state,
+        progress: { done: action.done, total: Math.max(1, action.total) },
+      };
+    case "append_segment":
+      return { ...state, segments: [...state.segments, action.segment] };
+    case "finish":
+      return {
+        ...state,
+        errorReason: null,
+        progress: null,
+        scanning: false,
+        segments: action.segments,
+      };
+    case "fail":
+      return {
+        ...state,
+        errorReason: action.reason,
+        progress: null,
+        scanning: false,
+      };
+    case "set_query":
+      return { ...state, query: action.query };
+  }
+}
+
+function VideoLocalAsrDrawer({
+  durationSec,
+  localAsrRunner,
+  localModelsHref,
+  onSeek,
+  videoUrl,
+}: {
+  readonly durationSec?: number;
+  readonly localAsrRunner: (
+    input: TranscribeVideoLocallyInput,
+  ) => Promise<StudioLocalAsrResult>;
+  readonly localModelsHref: string | null;
+  readonly onSeek: (sec: number) => void;
+  readonly videoUrl: string;
+}) {
+  const t = useT();
+  const [asr, dispatch] = useReducer(localAsrDrawerReducer, INITIAL_ASR_STATE);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
+  const durationSecRef = useRef(durationSec);
+
+  useEffect(() => {
+    durationSecRef.current = durationSec;
+  }, [durationSec]);
+
+  const cancelScan = useCallback(() => {
+    seqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    dispatch({ type: "cancel" });
+  }, []);
+
+  const startScan = useCallback(async () => {
+    const seq = seqRef.current + 1;
+    seqRef.current = seq;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    dispatch({ type: "start" });
+
+    let result: StudioLocalAsrResult;
+    try {
+      const knownDuration = durationSecRef.current;
+      result = await localAsrRunner({
+        durationSec:
+          typeof knownDuration === "number" && knownDuration > 0
+            ? knownDuration
+            : undefined,
+        onProgress: (done, total) => {
+          if (seq !== seqRef.current || controller.signal.aborted) return;
+          dispatch({ done, total, type: "progress" });
+        },
+        onSegment: (segment) => {
+          if (seq !== seqRef.current || controller.signal.aborted) return;
+          dispatch({ segment, type: "append_segment" });
+        },
+        signal: controller.signal,
+        videoUrl,
+      });
+    } catch {
+      result = { ok: false, reason: "asr_unavailable" };
+    }
+
+    if (seq !== seqRef.current || controller.signal.aborted) return;
+    if (abortRef.current === controller) abortRef.current = null;
+
+    if (!result.ok) {
+      dispatch(
+        result.reason === "aborted"
+          ? { type: "cancel" }
+          : { reason: result.reason, type: "fail" },
+      );
+      return;
+    }
+    dispatch({ segments: result.segments, type: "finish" });
+  }, [localAsrRunner, videoUrl]);
+
+  useEffect(() => {
+    void startScan();
+    return () => {
+      seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [startScan]);
+
+  const filteredSegments = useMemo(
+    () => filterTranscriptSegments(asr.segments, asr.query),
+    [asr.query, asr.segments],
+  );
+
+  return (
+    <section
+      aria-label={t(m.videoAsrPanelAria)}
+      className="flex w-full max-w-4xl flex-col gap-2 rounded-xl border border-app-border bg-app-surface px-3 py-2.5 shadow-sm"
+      data-testid="media-annotation-video-asr-panel"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1 rounded-md bg-app-surface-soft px-2 py-0.5 text-[11px] font-medium text-app-muted">
+            <Icon icon={CpuIcon} size={12} />
+            <span>{t(m.videoAsrLocalBadge)}</span>
+          </span>
+          {asr.scanning && asr.progress ? (
+            <span
+              className="text-app-muted tabular-nums"
+              data-testid="media-annotation-video-asr-status"
+            >
+              {t(m.videoAsrScanning, {
+                done: asr.progress.done,
+                total: asr.progress.total,
+              })}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {asr.scanning ? (
+            <Button onClick={cancelScan} size="compact" tone="ghost">
+              {t(m.ocrCancel)}
+            </Button>
+          ) : (
+            <Button
+              data-testid="media-annotation-video-asr-rescan"
+              onClick={() => void startScan()}
+              size="compact"
+              tone="ghost"
+            >
+              {t(m.videoAsrStart)}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {asr.errorReason ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft px-2.5 py-2 text-xs text-app-muted"
+          data-testid="media-annotation-video-asr-notice"
+          role="status"
+        >
+          <span>
+            {asr.errorReason === "audio_too_long"
+              ? t(m.videoAsrTooLong, {
+                  minutes: Math.round(MAX_ASR_DURATION_SECONDS / 60),
+                })
+              : t(
+                  asr.errorReason === "cors_restricted"
+                    ? m.videoAsrCorsRestricted
+                    : asr.errorReason === "audio_unsupported"
+                      ? m.videoAsrUnsupported
+                      : asr.errorReason === "no_speech"
+                        ? m.videoAsrNoSpeech
+                        : m.videoAsrUnavailable,
+                )}
+          </span>
+          {asr.errorReason === "asr_unavailable" && localModelsHref ? (
+            <a
+              className="font-medium text-primary underline-offset-2 hover:underline"
+              href={localModelsHref}
+              rel="noopener noreferrer"
+              target="_blank"
+            >
+              {t(m.openLocalModels)}
+            </a>
+          ) : null}
+        </div>
+      ) : null}
+
+      {asr.segments.length > 0 ? (
+        <>
+          <input
+            aria-label={t(m.videoAsrSearchAria)}
+            className="h-8 w-full rounded-lg border border-app-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none"
+            data-testid="media-annotation-video-asr-search"
+            onChange={(event) =>
+              dispatch({ query: event.target.value, type: "set_query" })
+            }
+            placeholder={t(m.videoAsrSearchPlaceholder)}
+            type="search"
+            value={asr.query}
+          />
+          {filteredSegments.length > 0 ? (
+            <ul className="workspace-scrollbar max-h-36 divide-y divide-border/60 overflow-y-auto rounded-lg border border-app-border bg-background">
+              {filteredSegments.map((segment) => {
+                const stamp = formatTimestamp(segment.startSec, {
+                  includeTenths: true,
+                });
+                return (
+                  <li key={segment.id}>
+                    <button
+                      aria-label={t(m.videoAsrJumpAria, {
+                        text: segment.text,
+                        time: stamp,
+                      })}
+                      className="flex w-full items-start gap-2.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-surface-soft focus-visible:bg-muted focus-visible:outline-none"
+                      data-testid={`media-annotation-video-asr-hit-${segment.id}`}
+                      onClick={() => onSeek(segment.startSec)}
+                      type="button"
+                    >
+                      <span className="shrink-0 rounded bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-app-ink">
+                        {stamp}
+                      </span>
+                      <span className="min-w-0 flex-1 text-app-ink">
+                        {segment.text}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p
+              className="text-xs text-app-muted"
+              data-testid="media-annotation-video-asr-empty"
+            >
+              {t(m.videoAsrNoMatches, { query: asr.query.trim() })}
+            </p>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
 /**
  * Inline video timestamp scrubber used to add additional keyframes from the
- * same video during a multi-frame annotation session.
+ * same video during a multi-frame annotation session, enhanced with on-demand
+ * local-only ASR keyword jumping (never uploads audio to the cloud).
  */
 export function VideoMomentPicker({
   canReturnToAnnotate,
   durationSec,
   filename,
   initialTimestampSec,
+  localAsrRunner = transcribeVideoUrlLocally,
+  localModelsHref = null,
   onBack,
   onCaptureError,
   onCaptureFrame,
@@ -58,6 +384,7 @@ export function VideoMomentPicker({
   );
   const [resolvedDuration, setResolvedDuration] = useState(durationSec);
   const [videoReady, setVideoReady] = useState(false);
+  const [asrOpen, setAsrOpen] = useState(false);
   const initializedRef = useRef(false);
 
   useEffect(() => {
@@ -194,6 +521,16 @@ export function VideoMomentPicker({
         />
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            aria-expanded={asrOpen}
+            data-testid="media-annotation-video-asr-toggle"
+            onClick={() => setAsrOpen((current) => !current)}
+            size="compact"
+            tone={asrOpen ? "subtle" : "ghost"}
+          >
+            <Icon icon={AudioWave01Icon} size={14} />
+            <span>{t(m.videoAsrToggle)}</span>
+          </Button>
           {canReturnToAnnotate ? (
             <Button onClick={onBack} size="compact" tone="ghost">
               {t(m.backToAnnotations)}
@@ -211,6 +548,17 @@ export function VideoMomentPicker({
           </Button>
         </div>
       </div>
+
+      {asrOpen ? (
+        <VideoLocalAsrDrawer
+          durationSec={resolvedDuration > 0 ? resolvedDuration : undefined}
+          key={videoUrl}
+          localAsrRunner={localAsrRunner}
+          localModelsHref={localModelsHref}
+          onSeek={handleSeek}
+          videoUrl={videoUrl}
+        />
+      ) : null}
     </div>
   );
 }
