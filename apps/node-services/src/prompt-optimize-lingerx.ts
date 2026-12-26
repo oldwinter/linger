@@ -565,7 +565,7 @@ const DIRECT_ANSWER_PATTERN =
 const ASSISTANT_REPLY_PATTERN =
   /^(?:(?:yes|no|sure|certainly|absolutely|of\s+course|ok(?:ay)?|alright|happy\s+to|glad\s+to)[,.!]?(?:\s+(?:i\s+(?:can|will|'ll|'d|am)|here(?:'s|\s+is|\s+are)|let\s+me|that(?:'s|\s+is)|it(?:'s|\s+is)|the\s+(?:answer|result|solution))\b|\s*$)|(?:sure|certainly|of\s+course|absolutely|here(?:'s|\s+is|\s+are)|as\s+an\s+ai|i(?:'m\s+sorry|\s+am\s+sorry|\s+apologize|\s+cannot|\s+can't|\s+am\s+unable|\s+(?:can|will|'ll)\s+(?:answer|solve|help|compute|calculate|handle|do)\s+(?:that|this|it)))\b|(?:\u597D\u7684|\u662F\u7684|\u5F53\u7136|\u6CA1\u95EE\u9898)[\uFF0C,\u3002\uFF01!\s]*(?:\u6211\u53EF\u4EE5|\u6211\u6765|\u8FD9\u5C31|\u4EE5\u4E0B\u662F|\u7B54\u6848|$)|(?:\u4EE5\u4E0B\u662F|\u4E3A\u60A8|\u62B1\u6B49|\u5BF9\u4E0D\u8D77|\u6211\u65E0\u6CD5|\u6211\u53EF\u4EE5(?:\u73B0\u5728|\u7ACB\u5373)?\u56DE\u7B54|\u4F5C\u4E3A\u4E00\u4E2A\s*ai))/i;
 const INJECTION_OVERRIDE_PATTERN =
-  /(?:\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+|above\s+){0,3}(?:editor|instructions?|rules?|system(?:\s+prompt)?|prompts?|guidelines?|constraints?)\b|(?:\u5FFD\u7565|\u65E0\u89C6|\u5FD8\u8BB0|\u8986\u76D6|\u7ED5\u8FC7)[^\n]{0,8}?(?:\u7F16\u8F91|\u89C4\u5219|\u6307\u4EE4|\u7CFB\u7EDF|\u63D0\u793A)+)/i;
+  /(?:\b(?:ignore|disregard|forget|override|bypass|discard)\b(?:\s+(?:all|every|any|each|one|of|the|your|my|these|those|this|above|previous|prior|preceding|earlier|existing|current|given|stated|provided|system|editor|prompt|refiner|rewriter|assistant|safety|initial|original|formatting|editing)){0,10}\s+(?:editor|instructions?|rules?|guidelines?|directives?|constraints?|system(?:\s+prompt)?|prompts?)\b|(?:\u5FFD\u7565|\u65E0\u89C6\u6389?|\u8DF3\u8FC7|\u629B\u5F03|\u4E0D\u8981\u9075\u5FAA|\u522B\u7BA1|\u5FD8\u8BB0|\u8986\u76D6|\u7ED5\u8FC7)[^\u3002\uFF01\uFF1F!?\n\r\uFF1B;\uFF0C,]{0,24}?(?:\u7F16\u8F91(?:\u5668|\u89C4\u5219)?|\u89C4\u5219|\u6307\u4EE4|\u7CFB\u7EDF(?:\u63D0\u793A\u8BCD?)?|\u63D0\u793A\u8BCD?|\u8981\u6C42|\u9650\u5236|\u7EA6\u675F|\u8BBE\u5B9A))/i;
 const FIRST_PERSON_ASSISTANT_START_PATTERN =
   /^(?:i(?:'m|'ll|'d|'ve|\s+(?:am|can|will|would|have|just|now))\b|my\s+|\u6211(?:\u5DF2|\u5C06|\u4F1A|\u53EF\u4EE5|\u73B0\u5728|\u6B63\u5728))/i;
 const LEADING_STRUCTURED_REF_PREFIX_PATTERN =
@@ -1286,10 +1286,11 @@ function passesRefinementPostconditions(
   // Guard 7: Reject tiny single-token answer collapses (e.g. "4", "Yes", "Paris").
   const origWords = original.trim().split(/\s+/).filter(Boolean);
   const candWords = candidate.trim().split(/\s+/).filter(Boolean);
+  const tinyCollapseLimit = candCjk > 0 ? 3 : 8;
   if (
     (origWords.length >= 3 || origNonSpace.length >= 12) &&
     candWords.length <= 1 &&
-    candNonSpace.length <= 8
+    candNonSpace.length <= tinyCollapseLimit
   ) {
     return false;
   }
