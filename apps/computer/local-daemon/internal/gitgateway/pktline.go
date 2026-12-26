@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // Git object IDs use SHA-1 by specification.
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -433,7 +433,7 @@ func hashGitObject(kind string, payload []byte, oidBytes int) string {
 		_, _ = h.Write(payload)
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	h := sha1.New()
+	h := sha1.New() //nolint:gosec // Git object IDs use SHA-1 by specification.
 	_, _ = h.Write([]byte(header))
 	_, _ = h.Write(payload)
 	return hex.EncodeToString(h.Sum(nil))

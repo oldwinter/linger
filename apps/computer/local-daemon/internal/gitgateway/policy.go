@@ -77,7 +77,7 @@ type Policy struct {
 	ReadOnlyInSweepMode bool `json:"read_only_in_sweep_mode"`
 }
 
-// NormalizedPolicy returns a fail-closed normalized copy of Policy with
+// Normalized returns a fail-closed normalized copy of Policy with
 // mandatory baseline protections (simplexai-labs/* denied, main/master/tags
 // protected, ReadOnlyInSweepMode enforced, AllowPRMerge disabled in Phase-1).
 func (p Policy) Normalized() Policy {

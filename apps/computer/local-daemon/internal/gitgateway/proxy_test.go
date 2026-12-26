@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -373,7 +374,7 @@ func TestDefaultPolicyIsFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	if _, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-disabled"}); err != ErrPolicyDisabled {
+	if _, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-disabled"}); !errors.Is(err, ErrPolicyDisabled) {
 		t.Fatalf("MintLease on disabled policy = %v, want ErrPolicyDisabled", err)
 	}
 }
@@ -426,7 +427,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
 		t.Fatalf("H-01 double-slash /pulls// bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
 	}
@@ -438,7 +439,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
 		t.Fatalf("H-01 cross-owner fork head bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
 	}
@@ -450,7 +451,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
 		t.Fatalf("H-01 non-allowlisted head bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
 	}
@@ -462,7 +463,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || lastUpstreamPath.Load() != "/api/repos/oldwinter/linger/pulls" {
 		t.Fatalf("expected normalized /pulls forward: status=%d path=%v", resp.StatusCode, lastUpstreamPath.Load())
 	}
@@ -486,7 +487,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != hitsBeforeEnc {
 		t.Fatalf("H-02 duplicate Content-Encoding bypassed policy! status=%d hits=%d vs %d", resp.StatusCode, upstreamHits.Load(), hitsBeforeEnc)
 	}
@@ -499,7 +500,7 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || lastContentEncoding.Load() != "" {
 		t.Fatalf("expected decompressed forward with empty Content-Encoding, got status=%d enc=%q", resp.StatusCode, lastContentEncoding.Load())
 	}

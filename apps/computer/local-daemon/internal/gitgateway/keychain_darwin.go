@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // KeychainPATSource reads the Phase-1 Fine-Grained PAT from the host macOS
@@ -47,6 +49,7 @@ func (k *KeychainPATSource) Token(ctx context.Context, _ string) (string, error)
 		account = KeychainDefaultAccount
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w")
+	process.Prepare(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -64,9 +67,12 @@ func (k *KeychainPATSource) Token(ctx context.Context, _ string) (string, error)
 // `/usr/bin/security -i` stdin piping so the secret never appears in process
 // argv (`ps` / `KERN_PROCARGS2`).
 func (k *KeychainPATSource) Store(ctx context.Context, token string) error {
+	if k == nil {
+		return ErrTokenUnavailable
+	}
 	trimmed := strings.TrimSpace(token)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00\"") {
-		return errors.New("token must be non-empty and free of control characters or quotes")
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00\"\\") {
+		return errors.New("token must be non-empty and free of control characters, quotes, or backslashes")
 	}
 	service := strings.TrimSpace(k.Service)
 	if service == "" {
@@ -76,11 +82,12 @@ func (k *KeychainPATSource) Store(ctx context.Context, token string) error {
 	if account == "" {
 		account = KeychainDefaultAccount
 	}
-	if strings.ContainsAny(service, "\r\n\x00\"") || strings.ContainsAny(account, "\r\n\x00\"") {
+	if strings.ContainsAny(service, "\r\n\x00\"\\") || strings.ContainsAny(account, "\r\n\x00\"\\") {
 		return errors.New("keychain service/account contains invalid characters")
 	}
 	script := fmt.Sprintf("add-generic-password -U -s \"%s\" -a \"%s\" -w \"%s\"\n", service, account, trimmed)
 	cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+	process.Prepare(cmd)
 	cmd.Stdin = strings.NewReader(script)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -92,6 +99,9 @@ func (k *KeychainPATSource) Store(ctx context.Context, token string) error {
 
 // Delete removes the Fine-Grained PAT from the host macOS Keychain.
 func (k *KeychainPATSource) Delete(ctx context.Context) error {
+	if k == nil {
+		return ErrTokenUnavailable
+	}
 	service := strings.TrimSpace(k.Service)
 	if service == "" {
 		service = KeychainServiceName
@@ -101,6 +111,7 @@ func (k *KeychainPATSource) Delete(ctx context.Context) error {
 		account = KeychainDefaultAccount
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password", "-s", service, "-a", account)
+	process.Prepare(cmd)
 	if err := cmd.Run(); err != nil {
 		return errors.New("failed to delete token from macOS Keychain")
 	}

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	capabilityTokenPrefix    = "lx_gitcap_"
+	capabilityTokenPrefix    = "lx_gitcap_" //nolint:gosec // Non-secret token prefix for ephemeral operation capability leases.
 	capabilityTokenRandBytes = 32
 	maxActiveLeases          = 2048
 	maxAPIWriteBodyBytes     = 1 << 20 // 1 MiB
