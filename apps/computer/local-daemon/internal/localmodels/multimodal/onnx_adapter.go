@@ -143,6 +143,18 @@ type OCRResult struct {
 	Model     string    `json:"model"`
 }
 
+type onnxWorkerInstance struct {
+	cmd          *exec.Cmd
+	exited       chan struct{}
+	serverURL    string
+	serverToken  string
+	accelEnabled bool
+	loadedModels map[string]bool
+	inFlight     int
+	stale        bool
+	stopping     bool
+}
+
 // ONNXAdapter manages the isolated loopback onnx_server.py worker with lazy
 // start, idle reclamation, per-process Bearer auth, offline inference isolation,
 // hardware acceleration hot-reload, and an authenticated loopback retrieval
@@ -179,6 +191,8 @@ type ONNXAdapter struct {
 	hasRunningAccel bool
 	loadedModels    map[string]bool
 	inFlight        int
+	activeInst      *onnxWorkerInstance
+	draining        map[*onnxWorkerInstance]struct{}
 	idleTimer       *time.Timer
 	stopWg          sync.WaitGroup
 
@@ -579,23 +593,42 @@ func (a *ONNXAdapter) ResidentMemoryBreakdown() ONNXResidentMemoryBreakdown {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.cmd == nil || a.serverURL == "" {
-		return ONNXResidentMemoryBreakdown{}
-	}
 	var out ONNXResidentMemoryBreakdown
-	for modelID, loaded := range a.loadedModels {
-		if !loaded {
-			continue
+	seenActive := make(map[string]struct{})
+	seenRetrieval := make(map[string]struct{})
+	seenNonRetrieval := make(map[string]struct{})
+	addModels := func(models map[string]bool) {
+		for modelID, loaded := range models {
+			if !loaded {
+				continue
+			}
+			bytes := onnxModelEstimatedBytes(modelID)
+			out.TotalBytes += bytes
+			if _, ok := seenActive[modelID]; !ok {
+				seenActive[modelID] = struct{}{}
+				out.ActiveModels = append(out.ActiveModels, modelID)
+			}
+			if isONNXRetrievalModelID(modelID) {
+				out.RetrievalBytes += bytes
+				if _, ok := seenRetrieval[modelID]; !ok {
+					seenRetrieval[modelID] = struct{}{}
+					out.RetrievalModels = append(out.RetrievalModels, modelID)
+				}
+			} else {
+				out.NonRetrievalBytes += bytes
+				if _, ok := seenNonRetrieval[modelID]; !ok {
+					seenNonRetrieval[modelID] = struct{}{}
+					out.NonRetrievalModels = append(out.NonRetrievalModels, modelID)
+				}
+			}
 		}
-		bytes := onnxModelEstimatedBytes(modelID)
-		out.TotalBytes += bytes
-		out.ActiveModels = append(out.ActiveModels, modelID)
-		if isONNXRetrievalModelID(modelID) {
-			out.RetrievalBytes += bytes
-			out.RetrievalModels = append(out.RetrievalModels, modelID)
-		} else {
-			out.NonRetrievalBytes += bytes
-			out.NonRetrievalModels = append(out.NonRetrievalModels, modelID)
+	}
+	if a.cmd != nil && a.serverURL != "" {
+		addModels(a.loadedModels)
+	}
+	for inst := range a.draining {
+		if inst != nil && inst.cmd != nil && inst.serverURL != "" {
+			addModels(inst.loadedModels)
 		}
 	}
 	slices.Sort(out.ActiveModels)
@@ -744,8 +777,8 @@ func (a *ONNXAdapter) RetrievalProxyCredentials() (baseURL, token string) {
 
 // ReloadHardwareAccel notifies the adapter that hardware_accel.json changed.
 // If onnx_server.py is currently running with a different acceleration setting,
-// it is stopped gracefully so the next inference request launches with the new
-// ONNX Runtime Execution Provider.
+// an idle server is stopped immediately while a server with in-flight requests
+// is detached to drain cleanly and exit once its active calls finish.
 func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 	if a == nil {
 		return
@@ -758,16 +791,22 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 		a.mu.Unlock()
 		return
 	}
-	cmd := a.cmd
-	exited := a.exited
-	a.clearServerLocked()
-	a.stopWg.Add(1)
+	stopInst, legacyCmd, legacyExited := a.detachActiveServerLocked(true)
 	a.mu.Unlock()
-	defer a.stopWg.Done()
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-	defer cancel()
-	_ = a.stopProcess(stopCtx, cmd, exited)
+	if stopInst != nil {
+		defer a.stopWg.Done()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		defer cancel()
+		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		return
+	}
+	if legacyCmd != nil {
+		defer a.stopWg.Done()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		defer cancel()
+		_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
+	}
 }
 
 // OCR validates image bytes, ensures local PP-OCRv6 weights and onnx-runtime
@@ -809,7 +848,7 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		return OCRResult{}, fmt.Errorf("%w: download %s in Settings > Models > Local model first", ErrONNXModelNotInstalled, ONNXModelOCRID)
 	}
 
-	baseURL, token, releaseCall, err := a.acquireServer(ctx)
+	baseURL, token, inst, releaseCall, err := a.acquireServer(ctx)
 	if err != nil {
 		return OCRResult{}, err
 	}
@@ -873,20 +912,12 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 	if result.Lines == nil {
 		result.Lines = []OCRLine{}
 	}
-	a.mu.Lock()
-	if a.loadedModels == nil {
-		a.loadedModels = make(map[string]bool)
-	}
-	a.loadedModels[ONNXModelOCRID] = true
-	if strings.TrimSpace(result.Provider) != "" {
-		a.activeProvider = strings.TrimSpace(result.Provider)
-	}
-	a.mu.Unlock()
+	a.recordModelLoaded(inst, ONNXModelOCRID, result.Provider)
 	return result, nil
 }
 
-// Close shuts down the retrieval proxy and terminates any active onnx_server.py
-// child process and process group cleanly.
+// Close shuts down the retrieval proxy and terminates any active or draining
+// onnx_server.py child processes and process groups cleanly.
 func (a *ONNXAdapter) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
@@ -894,6 +925,12 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	type processRef struct {
+		cmd    *exec.Cmd
+		exited chan struct{}
+	}
+	var toStop []processRef
+
 	a.mu.Lock()
 	a.closed = true
 	proxySrv := a.proxyServer
@@ -901,9 +938,22 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	a.proxyListener = nil
 	a.proxyURL = ""
 	a.proxyToken = ""
-	cmd := a.cmd
-	exited := a.exited
+	if a.activeInst != nil {
+		if !a.activeInst.stopping {
+			a.activeInst.stopping = true
+			toStop = append(toStop, processRef{cmd: a.activeInst.cmd, exited: a.activeInst.exited})
+		}
+	} else if a.cmd != nil {
+		toStop = append(toStop, processRef{cmd: a.cmd, exited: a.exited})
+	}
 	a.clearServerLocked()
+	for inst := range a.draining {
+		if inst != nil && !inst.stopping {
+			inst.stopping = true
+			toStop = append(toStop, processRef{cmd: inst.cmd, exited: inst.exited})
+		}
+	}
+	a.draining = nil
 	a.mu.Unlock()
 
 	var errs []error
@@ -912,8 +962,10 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	if err := a.stopProcess(ctx, cmd, exited); err != nil {
-		errs = append(errs, err)
+	for _, ref := range toStop {
+		if err := a.stopProcess(ctx, ref.cmd, ref.exited); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	a.stopWg.Wait()
 	return errors.Join(errs...)
@@ -991,7 +1043,7 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			return
 		}
 
-		baseURL, token, releaseCall, err := a.acquireServer(r.Context())
+		baseURL, token, inst, releaseCall, err := a.acquireServer(r.Context())
 		if err != nil {
 			writeONNXProxyError(w, http.StatusServiceUnavailable, "ONNX_SERVER_UNAVAILABLE", err.Error())
 			return
@@ -1024,15 +1076,11 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			var providerProbe struct {
 				Provider string `json:"provider"`
 			}
-			a.mu.Lock()
-			if a.loadedModels == nil {
-				a.loadedModels = make(map[string]bool)
+			provider := ""
+			if json.Unmarshal(respBody, &providerProbe) == nil {
+				provider = strings.TrimSpace(providerProbe.Provider)
 			}
-			a.loadedModels[requiredModelID] = true
-			if json.Unmarshal(respBody, &providerProbe) == nil && strings.TrimSpace(providerProbe.Provider) != "" {
-				a.activeProvider = strings.TrimSpace(providerProbe.Provider)
-			}
-			a.mu.Unlock()
+			a.recordModelLoaded(inst, requiredModelID, provider)
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1042,21 +1090,74 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 	}
 }
 
-func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string, release func(), err error) {
+func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provider string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if inst != nil {
+		if inst.loadedModels == nil {
+			inst.loadedModels = make(map[string]bool)
+		}
+		inst.loadedModels[modelID] = true
+	}
+	if a.activeInst != inst || a.cmd == nil || a.serverURL == "" {
+		return
+	}
+	if a.loadedModels == nil {
+		a.loadedModels = make(map[string]bool)
+	}
+	a.loadedModels[modelID] = true
+	if trimmed := strings.TrimSpace(provider); trimmed != "" {
+		a.activeProvider = trimmed
+	}
+}
+
+func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnxWorkerInstance, legacyCmd *exec.Cmd, legacyExited chan struct{}) {
+	inst := a.activeInst
+	cmd := a.cmd
+	exited := a.exited
+	a.clearServerLocked()
+	if inst != nil {
+		if drainIfBusy && inst.inFlight > 0 {
+			inst.stale = true
+			if a.draining == nil {
+				a.draining = make(map[*onnxWorkerInstance]struct{})
+			}
+			a.draining[inst] = struct{}{}
+			return nil, nil, nil
+		}
+		if !inst.stopping {
+			inst.stopping = true
+			a.stopWg.Add(1)
+			return inst, nil, nil
+		}
+		return nil, nil, nil
+	}
+	if cmd != nil {
+		a.stopWg.Add(1)
+		return nil, cmd, exited
+	}
+	return nil, nil, nil
+}
+
+func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string, inst *onnxWorkerInstance, release func(), err error) {
 	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
 
 	// Fast path: reuse healthy running child if hardware accel setting matches.
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return "", "", nil, errors.New("onnx adapter is closed")
+		return "", "", nil, nil, errors.New("onnx adapter is closed")
 	}
 	if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel && a.runningAccel == desiredAccel {
+		active := a.activeInst
 		a.inFlight++
+		if active != nil {
+			active.inFlight++
+		}
 		a.stopIdleTimerLocked()
 		u, tok := a.serverURL, a.serverToken
 		a.mu.Unlock()
-		return u, tok, a.releaseCall, nil
+		return u, tok, active, func() { a.releaseCall(active) }, nil
 	}
 	a.mu.Unlock()
 
@@ -1067,55 +1168,77 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return "", "", nil, errors.New("onnx adapter is closed")
+		return "", "", nil, nil, errors.New("onnx adapter is closed")
 	}
 	if a.cmd != nil && a.serverURL != "" {
 		if a.hasRunningAccel && a.runningAccel == desiredAccel {
+			active := a.activeInst
 			a.inFlight++
+			if active != nil {
+				active.inFlight++
+			}
 			a.stopIdleTimerLocked()
 			u, tok := a.serverURL, a.serverToken
 			a.mu.Unlock()
-			return u, tok, a.releaseCall, nil
+			return u, tok, active, func() { a.releaseCall(active) }, nil
 		}
-		// Hardware acceleration preference toggled: restart cleanly.
-		oldCmd := a.cmd
-		oldExited := a.exited
-		a.clearServerLocked()
-		a.stopWg.Add(1)
+		// Hardware acceleration preference toggled: detach current worker to stop
+		// immediately if idle or drain cleanly if requests are still in flight.
+		stopInst, legacyCmd, legacyExited := a.detachActiveServerLocked(true)
 		a.mu.Unlock()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-		_ = a.stopProcess(stopCtx, oldCmd, oldExited)
-		cancel()
-		a.stopWg.Done()
+		if stopInst != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+			_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+			cancel()
+			a.stopWg.Done()
+		} else if legacyCmd != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+			_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
+			cancel()
+			a.stopWg.Done()
+		}
 	} else {
 		a.mu.Unlock()
 	}
 
-	if err := a.startServerLocked(ctx, desiredAccel); err != nil {
-		return "", "", nil, err
+	started, err := a.startServerLocked(ctx, desiredAccel)
+	if err != nil {
+		return "", "", nil, nil, err
 	}
-
-	a.mu.Lock()
-	if a.closed || a.cmd == nil || a.serverURL == "" {
-		a.mu.Unlock()
-		return "", "", nil, fmt.Errorf("%w: server exited before serving request", ErrONNXServerFailed)
-	}
-	a.inFlight++
-	a.stopIdleTimerLocked()
-	u, tok := a.serverURL, a.serverToken
-	a.mu.Unlock()
-	return u, tok, a.releaseCall, nil
+	return started.serverURL, started.serverToken, started, func() { a.releaseCall(started) }, nil
 }
 
-func (a *ONNXAdapter) releaseCall() {
+func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance) {
+	var toStop *onnxWorkerInstance
 	a.mu.Lock()
-	if a.inFlight > 0 {
-		a.inFlight--
+	if inst != nil && inst.inFlight > 0 {
+		inst.inFlight--
 	}
-	if a.inFlight == 0 && !a.closed && a.cmd != nil {
-		a.resetIdleTimerLocked()
+	if a.activeInst == inst {
+		if a.inFlight > 0 {
+			a.inFlight--
+		}
+		if a.inFlight == 0 && !a.closed && a.cmd != nil {
+			a.resetIdleTimerLocked()
+		}
+	} else if inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
+		inst.stopping = true
+		a.stopWg.Add(1)
+		toStop = inst
 	}
 	a.mu.Unlock()
+
+	if toStop != nil {
+		go func() {
+			defer a.stopWg.Done()
+			stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+			_ = a.stopProcess(stopCtx, toStop.cmd, toStop.exited)
+			cancel()
+			a.mu.Lock()
+			delete(a.draining, toStop)
+			a.mu.Unlock()
+		}()
+	}
 }
 
 func (a *ONNXAdapter) stopIdleTimerLocked() {
@@ -1138,20 +1261,26 @@ func (a *ONNXAdapter) resetIdleTimerLocked() {
 
 func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
 	a.mu.Lock()
-	if a.closed || a.cmd != expectedCmd || a.inFlight > 0 {
+	if a.closed || a.cmd != expectedCmd || a.inFlight > 0 || (a.activeInst != nil && a.activeInst.inFlight > 0) {
 		a.mu.Unlock()
 		return
 	}
-	cmd := a.cmd
-	exited := a.exited
-	a.clearServerLocked()
-	a.stopWg.Add(1)
+	stopInst, legacyCmd, legacyExited := a.detachActiveServerLocked(false)
 	a.mu.Unlock()
-	defer a.stopWg.Done()
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-	defer cancel()
-	_ = a.stopProcess(stopCtx, cmd, exited)
+	if stopInst != nil {
+		defer a.stopWg.Done()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		defer cancel()
+		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		return
+	}
+	if legacyCmd != nil {
+		defer a.stopWg.Done()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		defer cancel()
+		_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
+	}
 }
 
 func (a *ONNXAdapter) clearServerLocked() {
@@ -1163,6 +1292,8 @@ func (a *ONNXAdapter) clearServerLocked() {
 	a.activeProvider = ""
 	a.hasRunningAccel = false
 	a.loadedModels = nil
+	a.inFlight = 0
+	a.activeInst = nil
 }
 
 func (a *ONNXAdapter) resolveVenvPython() (string, bool) {
@@ -1219,18 +1350,18 @@ func (a *ONNXAdapter) resolveModuleDir() (string, error) {
 	return a.extractedModuleDir, nil
 }
 
-func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool) error {
+func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool) (*onnxWorkerInstance, error) {
 	py, ok := a.resolveVenvPython()
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrONNXNotInstalled, ONNXInstallHint)
+		return nil, fmt.Errorf("%w: %s", ErrONNXNotInstalled, ONNXInstallHint)
 	}
 	modDir, err := a.resolveModuleDir()
 	if err != nil {
-		return fmt.Errorf("%w: extract multimodal package: %w", ErrONNXServerFailed, err)
+		return nil, fmt.Errorf("%w: extract multimodal package: %w", ErrONNXServerFailed, err)
 	}
 	token, err := randomONNXToken(32)
 	if err != nil {
-		return fmt.Errorf("%w: generate auth token: %w", ErrONNXServerFailed, err)
+		return nil, fmt.Errorf("%w: generate auth token: %w", ErrONNXServerFailed, err)
 	}
 
 	accelMode := "cpu"
@@ -1272,28 +1403,23 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("%w: stdout pipe: %w", ErrONNXServerFailed, err)
+		return nil, fmt.Errorf("%w: stdout pipe: %w", ErrONNXServerFailed, err)
 	}
 	stderrBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd.Stderr = stderrBuf
 
 	if err := process.Start(cmd); err != nil {
-		return fmt.Errorf("%w: start onnx_server: %w", ErrONNXServerFailed, err)
+		return nil, fmt.Errorf("%w: start onnx_server: %w", ErrONNXServerFailed, err)
 	}
 
 	exited := make(chan struct{})
-	go func() {
-		_ = process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
-		a.mu.Lock()
-		if a.cmd == cmd {
-			a.clearServerLocked()
-		}
-		a.mu.Unlock()
-		close(exited)
-	}()
+	inst := &onnxWorkerInstance{
+		cmd:          cmd,
+		exited:       exited,
+		serverToken:  token,
+		accelEnabled: hardwareAccelEnabled,
+		loadedModels: make(map[string]bool),
+	}
 
 	type readyMsg struct {
 		Event    string `json:"event"`
@@ -1303,9 +1429,15 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	}
 	readyCh := make(chan readyMsg, 1)
 	readErrCh := make(chan error, 1)
+
+	// Drain stdoutPipe completely before calling process.Wait(cmd) to satisfy
+	// os/exec.Cmd.StdoutPipe's contract and avoid closing the pipe fd while the
+	// ready scanner is still reading.
 	go func() {
+		defer close(exited)
 		scanner := bufio.NewScanner(stdoutPipe)
 		scanner.Buffer(make([]byte, 1024), 64<<10)
+		sentReady := false
 		for scanner.Scan() {
 			line := bytes.TrimSpace(scanner.Bytes())
 			if len(line) == 0 {
@@ -1313,17 +1445,32 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 			}
 			var msg readyMsg
 			if json.Unmarshal(line, &msg) == nil && msg.Event == "ready" && msg.Port > 0 {
-				readyCh <- msg
-				// Drain remaining stdout so child never blocks on broken pipe.
-				_, _ = io.Copy(io.Discard, stdoutPipe)
-				return
+				if !sentReady {
+					sentReady = true
+					readyCh <- msg
+				}
+				break
 			}
 		}
-		if err := scanner.Err(); err != nil {
-			readErrCh <- err
-			return
+		scanErr := scanner.Err()
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+		_ = process.Wait(cmd)
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
+		if !sentReady {
+			if scanErr != nil {
+				readErrCh <- scanErr
+			} else {
+				readErrCh <- errors.New("onnx_server exited before emitting ready event")
+			}
 		}
-		readErrCh <- errors.New("onnx_server exited before emitting ready event")
+		a.mu.Lock()
+		if a.activeInst == inst || a.cmd == cmd {
+			a.clearServerLocked()
+		}
+		delete(a.draining, inst)
+		a.mu.Unlock()
 	}()
 
 	startCtx, cancel := context.WithTimeout(ctx, a.startupTimeout)
@@ -1336,14 +1483,14 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return fmt.Errorf("%w: %s", ErrONNXServerFailed, formatCLIExitError(readErr, stderrBuf.String()))
+		return nil, fmt.Errorf("%w: %s", ErrONNXServerFailed, formatCLIExitError(readErr, stderrBuf.String()))
 	case <-exited:
-		return fmt.Errorf("%w: exited during startup: %s", ErrONNXServerFailed, sanitizeCLIDiagnostic(stderrBuf.String()))
+		return nil, fmt.Errorf("%w: exited during startup: %s", ErrONNXServerFailed, sanitizeCLIDiagnostic(stderrBuf.String()))
 	case <-startCtx.Done():
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return fmt.Errorf("%w: startup timed out: %w", ErrONNXServerFailed, startCtx.Err())
+		return nil, fmt.Errorf("%w: startup timed out: %w", ErrONNXServerFailed, startCtx.Err())
 	}
 
 	rawURL := fmt.Sprintf("http://127.0.0.1:%d", ready.Port)
@@ -1352,7 +1499,7 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
+		return nil, fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
 	}
 
 	a.mu.Lock()
@@ -1361,8 +1508,16 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return errors.New("onnx adapter closed during startup")
+		return nil, errors.New("onnx adapter closed during startup")
 	}
+	select {
+	case <-exited:
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: server exited before serving request", ErrONNXServerFailed)
+	default:
+	}
+	inst.serverURL = validURL
+	inst.inFlight = 1
 	a.cmd = cmd
 	a.exited = exited
 	a.serverURL = validURL
@@ -1370,8 +1525,12 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	a.activeProvider = strings.TrimSpace(ready.Provider)
 	a.runningAccel = hardwareAccelEnabled
 	a.hasRunningAccel = true
+	a.loadedModels = make(map[string]bool)
+	a.inFlight = 1
+	a.activeInst = inst
+	a.stopIdleTimerLocked()
 	a.mu.Unlock()
-	return nil
+	return inst, nil
 }
 
 func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited chan struct{}) error {
