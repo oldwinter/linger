@@ -56,6 +56,8 @@ function kindIcon(kind: OpsCanvasNodeKind) {
       return Clock01Icon;
     case "approval":
       return Alert02Icon;
+    default:
+      return Task01Icon;
   }
 }
 
@@ -72,6 +74,8 @@ function statusPillTone(
     case "waiting":
       return "info";
     case "done":
+      return "neutral";
+    default:
       return "neutral";
   }
 }
@@ -90,6 +94,8 @@ function kindLabelMessage(kind: OpsCanvasNodeKind, simple: boolean) {
       return m.kindAutomation;
     case "approval":
       return m.kindApproval;
+    default:
+      return m.kindTask;
   }
 }
 
@@ -105,6 +111,8 @@ function statusLabelMessage(status: OpsCanvasNodeStatus) {
       return m.statusDone;
     case "error":
       return m.statusError;
+    default:
+      return m.statusWaiting;
   }
 }
 

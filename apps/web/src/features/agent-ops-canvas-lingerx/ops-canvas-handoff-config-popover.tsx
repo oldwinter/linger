@@ -4,7 +4,7 @@ import {
   Cancel01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -53,6 +53,107 @@ export interface OpsCanvasHandoffConfigPopoverProps {
   readonly onCancel: () => void;
 }
 
+function HandoffTriggerField({
+  onSelect,
+  trigger,
+}: {
+  readonly trigger: OpsCanvasHandoffTrigger;
+  readonly onSelect: (option: OpsCanvasHandoffTrigger) => void;
+}) {
+  const t = useT();
+  return (
+    <div>
+      <span className="block text-xs font-medium text-app-ink">
+        {t(m.handoffTriggerLabel)}
+      </span>
+      <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1">
+        {(["on_complete", "on_approval"] as const).map((option) => {
+          const active = trigger === option;
+          return (
+            <button
+              aria-pressed={active}
+              className={cn(
+                "rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                active
+                  ? "bg-app-surface text-app-ink shadow-xs"
+                  : "text-app-muted hover:text-app-ink",
+              )}
+              data-testid={`ops-canvas-handoff-trigger-${option}`}
+              data-voice-readonly={option === "on_complete" ? "" : undefined}
+              data-voice-risk={option === "on_approval" ? "confirm" : undefined}
+              key={option}
+              onClick={() => onSelect(option)}
+              type="button"
+            >
+              {t(
+                option === "on_complete"
+                  ? m.handoffTriggerOnComplete
+                  : m.handoffTriggerOnApproval,
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function HandoffMaxHopsField({
+  maxHops,
+  onSelect,
+  simple,
+}: {
+  readonly maxHops: number;
+  readonly simple: boolean;
+  readonly onSelect: (hop: number) => void;
+}) {
+  const t = useT();
+  if (simple) {
+    return (
+      <div className="flex items-center gap-1.5 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-2xs text-app-muted">
+        <Icon
+          className="shrink-0 text-app-info"
+          icon={Shield01Icon}
+          size={13}
+        />
+        <span>{t(m.handoffMaxHopsEverydayBadge, { max: maxHops })}</span>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-app-ink">
+          {t(m.handoffMaxHopsLabel)}
+        </span>
+        <span className="text-2xs text-app-muted">
+          {t(m.handoffMaxHopsHint)}
+        </span>
+      </div>
+      <div className="mt-1.5 grid grid-cols-5 gap-1">
+        {MAX_HOPS_OPTIONS.map((hop) => (
+          <button
+            aria-pressed={maxHops === hop}
+            className={cn(
+              "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              maxHops === hop
+                ? "border-app-info bg-app-surface text-app-info"
+                : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
+            )}
+            data-testid={`ops-canvas-handoff-max-hops-${hop}`}
+            data-voice-readonly=""
+            key={hop}
+            onClick={() => onSelect(hop)}
+            type="button"
+          >
+            {hop}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Floating creation dialog for persistent Track B2 live handoff wires.
  * Preserves draft text across validation/409 cycle rejections and rotates the
@@ -85,7 +186,7 @@ export function OpsCanvasHandoffConfigPopover({
   const [maxHops, setMaxHops] = useState(OPS_CANVAS_HANDOFF_DEFAULT_MAX_HOPS);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const operationIdRef = useRef<string>(generateHandoffOperationId());
+  const operationIdRef = useRef<string | null>(null);
 
   const rotateOperationId = () => {
     operationIdRef.current = generateHandoffOperationId();
@@ -94,12 +195,6 @@ export function OpsCanvasHandoffConfigPopover({
       onClearServerError();
     }
   };
-
-  // Reset operationId when draft endpoints change.
-  useEffect(() => {
-    operationIdRef.current = generateHandoffOperationId();
-    setLocalError(null);
-  }, [draft.fromNodeId, draft.toNodeId]);
 
   const codePoints = countCodePoints(prompt);
   const overLimit = codePoints > OPS_CANVAS_HANDOFF_PROMPT_MAX;
@@ -145,11 +240,13 @@ export function OpsCanvasHandoffConfigPopover({
     }
 
     setLocalError(null);
+    const opId = operationIdRef.current ?? generateHandoffOperationId();
+    operationIdRef.current = opId;
     onSubmit({
       enabled: true,
       handoffPromptTemplate: validation.trimmed,
       maxHops: clampMaxHops(maxHops),
-      operationId: operationIdRef.current,
+      operationId: opId,
       requireOwnerApproval,
       source: draft.source,
       target: draft.target,
@@ -158,13 +255,13 @@ export function OpsCanvasHandoffConfigPopover({
   };
 
   return (
-    <div
+    <dialog
       aria-labelledby={titleId}
       aria-modal="false"
-      className="pointer-events-auto absolute left-1/2 top-20 z-40 w-[26rem] max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl border border-app-border-strong bg-app-surface/95 p-4 text-app-ink shadow-xl backdrop-blur-md"
+      className="pointer-events-auto absolute left-1/2 top-20 z-40 m-0 w-[26rem] max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl border border-app-border-strong bg-app-surface/95 p-4 text-app-ink shadow-xl backdrop-blur-md"
       data-testid="ops-canvas-handoff-config-popover"
       data-voice-closable="true"
-      role="dialog"
+      open
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
@@ -223,48 +320,15 @@ export function OpsCanvasHandoffConfigPopover({
       ) : null}
 
       <div className="mt-3 space-y-3">
-        <div>
-          <span className="block text-xs font-medium text-app-ink">
-            {t(m.handoffTriggerLabel)}
-          </span>
-          <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1">
-            {(["on_complete", "on_approval"] as const).map((option) => {
-              const active = trigger === option;
-              return (
-                <button
-                  aria-pressed={active}
-                  className={cn(
-                    "rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    active
-                      ? "bg-app-surface text-app-ink shadow-xs"
-                      : "text-app-muted hover:text-app-ink",
-                  )}
-                  data-testid={`ops-canvas-handoff-trigger-${option}`}
-                  data-voice-risk={
-                    option === "on_approval" ? "confirm" : undefined
-                  }
-                  data-voice-readonly={
-                    option === "on_complete" ? "" : undefined
-                  }
-                  key={option}
-                  onClick={() => {
-                    if (trigger !== option) {
-                      setTrigger(option);
-                      rotateOperationId();
-                    }
-                  }}
-                  type="button"
-                >
-                  {t(
-                    option === "on_complete"
-                      ? m.handoffTriggerOnComplete
-                      : m.handoffTriggerOnApproval,
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        <HandoffTriggerField
+          onSelect={(option) => {
+            if (trigger !== option) {
+              setTrigger(option);
+              rotateOperationId();
+            }
+          }}
+          trigger={trigger}
+        />
 
         <div>
           <div className="flex items-center justify-between gap-2">
@@ -332,52 +396,16 @@ export function OpsCanvasHandoffConfigPopover({
           </p>
         </div>
 
-        {simple ? (
-          <div className="flex items-center gap-1.5 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-2xs text-app-muted">
-            <Icon
-              className="shrink-0 text-app-info"
-              icon={Shield01Icon}
-              size={13}
-            />
-            <span>{t(m.handoffMaxHopsEverydayBadge, { max: maxHops })}</span>
-          </div>
-        ) : (
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-app-ink">
-                {t(m.handoffMaxHopsLabel)}
-              </span>
-              <span className="text-2xs text-app-muted">
-                {t(m.handoffMaxHopsHint)}
-              </span>
-            </div>
-            <div className="mt-1.5 grid grid-cols-5 gap-1">
-              {MAX_HOPS_OPTIONS.map((hop) => (
-                <button
-                  aria-pressed={maxHops === hop}
-                  className={cn(
-                    "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    maxHops === hop
-                      ? "border-app-info bg-app-surface text-app-info"
-                      : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
-                  )}
-                  data-testid={`ops-canvas-handoff-max-hops-${hop}`}
-                  data-voice-readonly=""
-                  key={hop}
-                  onClick={() => {
-                    if (maxHops !== hop) {
-                      setMaxHops(hop);
-                      rotateOperationId();
-                    }
-                  }}
-                  type="button"
-                >
-                  {hop}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <HandoffMaxHopsField
+          maxHops={maxHops}
+          onSelect={(hop) => {
+            if (maxHops !== hop) {
+              setMaxHops(hop);
+              rotateOperationId();
+            }
+          }}
+          simple={simple}
+        />
 
         {displayedError ? (
           <div
@@ -413,6 +441,6 @@ export function OpsCanvasHandoffConfigPopover({
           {submitting ? t(m.handoffCreateSubmitting) : t(m.handoffCreateSubmit)}
         </Button>
       </div>
-    </div>
+    </dialog>
   );
 }

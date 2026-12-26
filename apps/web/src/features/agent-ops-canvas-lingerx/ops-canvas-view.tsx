@@ -440,6 +440,15 @@ function OpsCanvasWorkspace({
   const pendingRemoteSyncRef = useRef(false);
   const initializedLayoutRef = useRef(false);
   const redLightIndexRef = useRef(0);
+  const groupSeqRef = useRef(0);
+  const queueAfterInFlightRef = useRef(false);
+  const cancelQueueInFlightRef = useRef(new Set<string>());
+  const exportInFlightRef = useRef(false);
+  const createHandoffInFlightRef = useRef(false);
+  const toggleWireInFlightRef = useRef(new Set<string>());
+  const saveWireInFlightRef = useRef(new Set<string>());
+  const cutWireInFlightRef = useRef(false);
+  const decisionWireInFlightRef = useRef(false);
   const observedPendingDecisionIdsRef = useRef(new Set<string>());
   const stageSizeRef = useRef(stageSize);
   const geometriesRef = useRef(geometries);
@@ -482,23 +491,82 @@ function OpsCanvasWorkspace({
   );
 
   const nodes = useMemo(
-    () => (Array.isArray(snapshot?.nodes) ? snapshot.nodes : []),
+    () =>
+      Array.isArray(snapshot?.nodes)
+        ? snapshot.nodes.filter((item): item is OpsCanvasNode =>
+            Boolean(
+              item && typeof item === "object" && typeof item.id === "string",
+            ),
+          )
+        : [],
     [snapshot?.nodes],
   );
   const edges = useMemo(
-    () => (Array.isArray(snapshot?.edges) ? snapshot.edges : []),
+    () =>
+      Array.isArray(snapshot?.edges)
+        ? snapshot.edges.filter((item) =>
+            Boolean(
+              item && typeof item === "object" && typeof item.id === "string",
+            ),
+          )
+        : [],
     [snapshot?.edges],
   );
   const conflicts = useMemo(
-    () => (Array.isArray(snapshot?.conflicts) ? snapshot.conflicts : []),
+    () =>
+      Array.isArray(snapshot?.conflicts)
+        ? snapshot.conflicts.filter((item) =>
+            Boolean(
+              item &&
+              typeof item === "object" &&
+              typeof item.conflictId === "string",
+            ),
+          )
+        : [],
     [snapshot?.conflicts],
   );
   const queueRules = useMemo(
-    () => (Array.isArray(snapshot?.queueRules) ? snapshot.queueRules : []),
+    () =>
+      Array.isArray(snapshot?.queueRules)
+        ? snapshot.queueRules.filter((item) =>
+            Boolean(
+              item &&
+              typeof item === "object" &&
+              typeof item.ruleId === "string",
+            ),
+          )
+        : [],
     [snapshot?.queueRules],
   );
   const handoffWires = useMemo(
-    () => (Array.isArray(snapshot?.handoffWires) ? snapshot.handoffWires : []),
+    () =>
+      Array.isArray(snapshot?.handoffWires)
+        ? snapshot.handoffWires
+            .filter((item): item is OpsCanvasHandoffWire =>
+              Boolean(
+                item &&
+                typeof item === "object" &&
+                typeof item.wireId === "string" &&
+                item.source &&
+                typeof item.source === "object" &&
+                item.target &&
+                typeof item.target === "object",
+              ),
+            )
+            .map((item) => ({
+              ...item,
+              pendingRuns: Array.isArray(item.pendingRuns)
+                ? item.pendingRuns.filter(
+                    (run): run is OpsCanvasHandoffRunReceipt =>
+                      Boolean(
+                        run &&
+                        typeof run === "object" &&
+                        typeof run.operationId === "string",
+                      ),
+                  )
+                : [],
+            }))
+        : [],
     [snapshot?.handoffWires],
   );
   const handoffWiresById = useMemo(() => {
@@ -605,9 +673,22 @@ function OpsCanvasWorkspace({
         nextLens,
       );
       setGeometries(merged);
-      setGroups(
-        Array.isArray(snapshot.layout?.groups) ? snapshot.layout.groups : [],
-      );
+      const safeGroups = Array.isArray(snapshot.layout?.groups)
+        ? snapshot.layout.groups
+            .filter((group): group is OpsCanvasGroupGeometry =>
+              Boolean(
+                group &&
+                typeof group === "object" &&
+                typeof group.id === "string",
+              ),
+            )
+            .map((group) => ({
+              ...group,
+              label: typeof group.label === "string" ? group.label : "",
+            }))
+        : [];
+      groupsRef.current = safeGroups;
+      setGroups(safeGroups);
       if (forceInit) {
         setLens(nextLens);
         if (snapshot.layout?.viewport) {
@@ -752,6 +833,7 @@ function OpsCanvasWorkspace({
           return group;
         });
         if (changed) {
+          groupsRef.current = nextGroups;
           setGroups(nextGroups);
         }
       }
@@ -775,11 +857,11 @@ function OpsCanvasWorkspace({
         { readonly x: number; readonly y: number }
       >,
     ) => {
-      setGroups((current) =>
-        current.map((group) =>
-          group.id === groupId ? { ...group, x: groupX, y: groupY } : group,
-        ),
+      const nextGroups = groupsRef.current.map((group) =>
+        group.id === groupId ? { ...group, x: groupX, y: groupY } : group,
       );
+      groupsRef.current = nextGroups;
+      setGroups(nextGroups);
       if (memberPositions.size > 0) {
         setGeometries((current) => {
           const next = new Map(current);
@@ -808,6 +890,7 @@ function OpsCanvasWorkspace({
   const handleCreateGroup = useCallback(() => {
     if (readOnly) return;
     const index = groupsRef.current.length + 1;
+    groupSeqRef.current += 1;
     const cascadeOffset = ((index - 1) % 6) * 28;
     const worldCenterX = clampCoordinate(
       Math.round(
@@ -826,7 +909,7 @@ function OpsCanvasWorkspace({
       ),
     );
     const newGroup: OpsCanvasGroupGeometry = {
-      id: `grp_${Date.now().toString(36)}_${index}`,
+      id: `grp_${Date.now().toString(36)}_${index}_${groupSeqRef.current}`,
       label: t(m.groupDefaultName, { index }),
       x: worldCenterX,
       y: worldCenterY,
@@ -835,6 +918,7 @@ function OpsCanvasWorkspace({
       nodeIds: [],
     };
     const nextGroups = [...groupsRef.current, newGroup];
+    groupsRef.current = nextGroups;
     setGroups(nextGroups);
     persistLayout(
       geometriesRef.current,
@@ -850,6 +934,7 @@ function OpsCanvasWorkspace({
       const nextGroups = groupsRef.current.map((group) =>
         group.id === groupId ? { ...group, label: nextLabel } : group,
       );
+      groupsRef.current = nextGroups;
       setGroups(nextGroups);
       persistLayout(
         geometriesRef.current,
@@ -869,6 +954,7 @@ function OpsCanvasWorkspace({
       const nextGroups = groupsRef.current.filter(
         (group) => group.id !== groupId,
       );
+      groupsRef.current = nextGroups;
       setGroups(nextGroups);
       persistLayout(
         geometriesRef.current,
@@ -1013,7 +1099,7 @@ function OpsCanvasWorkspace({
 
   const submitQueueAfter = useCallback(
     (waitForNodeId: string, queuedNodeId: string) => {
-      if (readOnly) return;
+      if (readOnly || queueAfterInFlightRef.current) return;
       const upstream = projectedById.get(waitForNodeId);
       if (upstream && !isCompletableNodeKind(upstream.node.kind)) {
         reportActionError({ code: "OPS_CANVAS_NON_COMPLETABLE_SOURCE" });
@@ -1044,6 +1130,7 @@ function OpsCanvasWorkspace({
       }
 
       const pairKey = `${waitForNodeId}->${queuedNodeId}`;
+      queueAfterInFlightRef.current = true;
       reportActionError(null);
       setQueuingPairKey(pairKey);
       createQueueMutation.mutate(
@@ -1053,12 +1140,13 @@ function OpsCanvasWorkspace({
             reportActionError(extractOpsCanvasError(err));
           },
           onSettled: () => {
+            queueAfterInFlightRef.current = false;
             setQueuingPairKey((prev) => (prev === pairKey ? null : prev));
           },
           onSuccess: (res) => {
             dispatchOverlay({ type: "close_pending_wire" });
             setStatusNotice(
-              res.rule.status === "dispatched"
+              res?.rule?.status === "dispatched"
                 ? t(m.noticeQueueDispatchedImmediately)
                 : t(m.noticeQueueCreated),
             );
@@ -1151,7 +1239,8 @@ function OpsCanvasWorkspace({
 
   const handleCreateHandoffWire = useCallback(
     (body: CreateOpsCanvasHandoffWireRequest) => {
-      if (readOnly) return;
+      if (readOnly || createHandoffInFlightRef.current) return;
+      createHandoffInFlightRef.current = true;
       const requestedTenantId = tenantId;
       const isStillCurrent = () =>
         mountedRef.current && activeTenantRef.current === requestedTenantId;
@@ -1166,12 +1255,19 @@ function OpsCanvasWorkspace({
               type: "set_handoff_config_error",
             });
           },
+          onSettled: () => {
+            createHandoffInFlightRef.current = false;
+          },
           onSuccess: (res) => {
             if (!isStillCurrent()) return;
-            dispatchOverlay({
-              type: "open_inspector",
-              wireId: res.wire.wireId,
-            });
+            if (res?.wire?.wireId) {
+              dispatchOverlay({
+                type: "open_inspector",
+                wireId: res.wire.wireId,
+              });
+            } else {
+              dispatchOverlay({ type: "close_handoff_draft" });
+            }
             setStatusNotice(t(m.handoffNoticeCreated));
           },
         },
@@ -1182,7 +1278,8 @@ function OpsCanvasWorkspace({
 
   const handleToggleHandoffWireEnabled = useCallback(
     (wire: OpsCanvasHandoffWire, nextEnabled: boolean) => {
-      if (readOnly) return;
+      if (readOnly || toggleWireInFlightRef.current.has(wire.wireId)) return;
+      toggleWireInFlightRef.current.add(wire.wireId);
       const requestedTenantId = tenantId;
       const isStillCurrent = () =>
         mountedRef.current && activeTenantRef.current === requestedTenantId;
@@ -1206,6 +1303,7 @@ function OpsCanvasWorkspace({
             }
           },
           onSettled: () => {
+            toggleWireInFlightRef.current.delete(wire.wireId);
             if (!isStillCurrent()) return;
             setTogglingWireId((prev) => (prev === wire.wireId ? null : prev));
           },
@@ -1214,8 +1312,8 @@ function OpsCanvasWorkspace({
             if (!nextEnabled) {
               setStatusNotice(
                 t(m.handoffNoticePausedHonest, {
-                  cancelled: res.cancelledPendingCount,
-                  running: res.untouchedRunningDownstreamCount,
+                  cancelled: res?.cancelledPendingCount ?? 0,
+                  running: res?.untouchedRunningDownstreamCount ?? 0,
                 }),
               );
             } else {
@@ -1237,7 +1335,8 @@ function OpsCanvasWorkspace({
 
   const handleSaveHandoffWire = useCallback(
     (wireId: string, patch: UpdateOpsCanvasHandoffWireRequest) => {
-      if (readOnly) return;
+      if (readOnly || saveWireInFlightRef.current.has(wireId)) return;
+      saveWireInFlightRef.current.add(wireId);
       const requestedTenantId = tenantId;
       const isStillCurrent = () =>
         mountedRef.current && activeTenantRef.current === requestedTenantId;
@@ -1254,6 +1353,7 @@ function OpsCanvasWorkspace({
             });
           },
           onSettled: () => {
+            saveWireInFlightRef.current.delete(wireId);
             if (!isStillCurrent()) return;
             setSavingWireId((prev) => (prev === wireId ? null : prev));
           },
@@ -1268,7 +1368,8 @@ function OpsCanvasWorkspace({
   );
 
   const handleConfirmCutHandoffWire = useCallback(() => {
-    if (readOnly || !cutConfirmWire) return;
+    if (readOnly || !cutConfirmWire || cutWireInFlightRef.current) return;
+    cutWireInFlightRef.current = true;
     const wire = cutConfirmWire;
     const requestedTenantId = tenantId;
     const isStillCurrent = () =>
@@ -1284,13 +1385,16 @@ function OpsCanvasWorkspace({
             type: "set_cut_confirm_error",
           });
         },
+        onSettled: () => {
+          cutWireInFlightRef.current = false;
+        },
         onSuccess: (res) => {
           if (!isStillCurrent()) return;
           dispatchOverlay({ type: "wire_deleted", wireId: wire.wireId });
           setStatusNotice(
             t(m.handoffNoticeCutHonest, {
-              cancelled: res.cancelledPendingCount,
-              running: res.untouchedRunningDownstreamCount,
+              cancelled: res?.cancelledPendingCount ?? 0,
+              running: res?.untouchedRunningDownstreamCount ?? 0,
             }),
           );
         },
@@ -1300,7 +1404,13 @@ function OpsCanvasWorkspace({
 
   const handleApproveHandoffRun = useCallback(
     (reason?: string) => {
-      if (readOnly || !handoffApprovalSession) return;
+      if (
+        readOnly ||
+        !handoffApprovalSession ||
+        decisionWireInFlightRef.current
+      )
+        return;
+      decisionWireInFlightRef.current = true;
       const { operationId, wireId } = handoffApprovalSession.target;
       const requestedTenantId = tenantId;
       const isStillCurrent = () =>
@@ -1323,6 +1433,9 @@ function OpsCanvasWorkspace({
               type: "set_handoff_approval_error",
             });
           },
+          onSettled: () => {
+            decisionWireInFlightRef.current = false;
+          },
           onSuccess: () => {
             if (!isStillCurrent()) return;
             dispatchOverlay({ type: "close_handoff_approval" });
@@ -1336,7 +1449,13 @@ function OpsCanvasWorkspace({
 
   const handleRejectHandoffRun = useCallback(
     (reason?: string) => {
-      if (readOnly || !handoffApprovalSession) return;
+      if (
+        readOnly ||
+        !handoffApprovalSession ||
+        decisionWireInFlightRef.current
+      )
+        return;
+      decisionWireInFlightRef.current = true;
       const { operationId, wireId } = handoffApprovalSession.target;
       const requestedTenantId = tenantId;
       const isStillCurrent = () =>
@@ -1359,6 +1478,9 @@ function OpsCanvasWorkspace({
               type: "set_handoff_approval_error",
             });
           },
+          onSettled: () => {
+            decisionWireInFlightRef.current = false;
+          },
           onSuccess: () => {
             if (!isStillCurrent()) return;
             dispatchOverlay({ type: "close_handoff_approval" });
@@ -1372,7 +1494,8 @@ function OpsCanvasWorkspace({
 
   const handleCancelQueueRule = useCallback(
     (ruleId: string) => {
-      if (readOnly) return;
+      if (readOnly || cancelQueueInFlightRef.current.has(ruleId)) return;
+      cancelQueueInFlightRef.current.add(ruleId);
       reportActionError(null);
       setCancellingRuleId(ruleId);
       cancelQueueMutation.mutate(ruleId, {
@@ -1380,6 +1503,7 @@ function OpsCanvasWorkspace({
           reportActionError(extractOpsCanvasError(err));
         },
         onSettled: () => {
+          cancelQueueInFlightRef.current.delete(ruleId);
           setCancellingRuleId((prev) => (prev === ruleId ? null : prev));
         },
         onSuccess: () => {
@@ -1391,7 +1515,8 @@ function OpsCanvasWorkspace({
   );
 
   const handleExportCanvas = useCallback(async () => {
-    if (!runtime || readOnly || isExporting) return;
+    if (!runtime || readOnly || exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
     const requestedTenantId = tenantId;
     const isStillCurrent = () =>
       mountedRef.current && activeTenantRef.current === requestedTenantId;
@@ -1411,11 +1536,12 @@ function OpsCanvasWorkspace({
         reportActionError(extractOpsCanvasError(err));
       }
     } finally {
+      exportInFlightRef.current = false;
       if (isStillCurrent()) {
         setIsExporting(false);
       }
     }
-  }, [isExporting, readOnly, reportActionError, runtime, t, tenantId]);
+  }, [readOnly, reportActionError, runtime, t, tenantId]);
 
   const handleZoomBy = useCallback(
     (deltaMultiplier: number) => {
@@ -1796,6 +1922,7 @@ function OpsCanvasWorkspace({
           {handoffDraft ? (
             <OpsCanvasHandoffConfigPopover
               draft={handoffDraft}
+              key={`${handoffDraft.fromNodeId}->${handoffDraft.toNodeId}`}
               nodes={nodes}
               onCancel={() => dispatchOverlay({ type: "close_handoff_draft" })}
               onClearServerError={() =>
@@ -1827,6 +1954,7 @@ function OpsCanvasWorkspace({
 
           {inspectingWire && !handoffApprovalSession && !approvalTarget ? (
             <OpsCanvasHandoffInspector
+              key={`${inspectingWire.wireId}:${inspectingWire.updatedAt}`}
               nodes={nodes}
               onClearServerError={() =>
                 dispatchOverlay({ error: null, type: "set_inspector_error" })

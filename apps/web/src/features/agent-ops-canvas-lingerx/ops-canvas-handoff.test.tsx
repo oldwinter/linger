@@ -1171,4 +1171,233 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
       await screen.findByTestId("ops-canvas-handoff-approval-card"),
     ).toBeInTheDocument();
   });
+
+  it("hardens forward-compatible unknown enums, null snapshot/mutation fields, rapid double-click locks, and synchronous group creation (#2619)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let queuePostCalls = 0;
+    let cancelDeleteCalls = 0;
+    let exportGetCalls = 0;
+    const layoutGroupCounts: number[] = [];
+
+    let resolveQueuePost: (() => void) | null = null;
+    let resolveCancelDelete: (() => void) | null = null;
+    let resolveExportGet: (() => void) | null = null;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        const base = makeHandoffSnapshot({
+          conflicts: [
+            {
+              conflictId: "conf-null-test",
+              nodeA: "task:wi-1",
+              nodeB: "task:wi-2",
+              reasonKind:
+                "unknown_future_conflict" as unknown as "resource_lock",
+              resourceKey: "comp-1:lock-1",
+              severity: "warning",
+            },
+            null as unknown as OpsCanvasSnapshotResponse["conflicts"][number],
+          ],
+          handoffWires: [
+            makeWire({ wireId: "hwire_null_guard" }),
+            null as unknown as OpsCanvasHandoffWire,
+          ],
+          nodes: [
+            ...makeHandoffSnapshot().nodes,
+            null as unknown as OpsCanvasNode,
+            {
+              blockedBy: [],
+              id: "workflow:wf-future-1",
+              kind: "workflow" as unknown as OpsCanvasNode["kind"],
+              status: "paused" as unknown as OpsCanvasNode["status"],
+              summary: "Forward-compatible node",
+              title: "Future Workflow Node",
+              triggers: [],
+              updatedAt: "2026-12-26T10:00:00Z",
+            },
+          ],
+          queueRules: [
+            null as unknown as OpsCanvasSnapshotResponse["queueRules"][number],
+            {
+              createdAt: "2026-12-26T10:00:00Z",
+              operationId: "op_existing_1",
+              queuedNodeId: "task:wi-2",
+              ruleId: "qrule_existing_1",
+              status: "queued",
+              updatedAt: "2026-12-26T10:00:00Z",
+              waitForNodeId: "task:wi-1",
+            },
+          ],
+        });
+        return {
+          ...base,
+          layout: {
+            ...base.layout,
+            groups: [
+              {
+                height: 280,
+                id: "grp_null_label",
+                label: null as unknown as string,
+                nodeIds: [],
+                width: 420,
+                x: -10,
+                y: -20,
+              },
+              null as unknown as OpsCanvasSnapshotResponse["layout"]["groups"][number],
+            ],
+            nodes: {
+              ...base.layout.nodes,
+              "workflow:wf-future-1": {
+                height: 144,
+                width: 300,
+                x: 420,
+                y: 600,
+              },
+            },
+          },
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/queue-after",
+      async () => {
+        queuePostCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveQueuePost = resolve;
+        });
+        // Malformed null rule response must degrade gracefully with zero TypeError
+        return Response.json(
+          { idempotentReplay: false, rule: null },
+          { status: 201 },
+        );
+      },
+    );
+
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}",
+      async ({ params }) => {
+        cancelDeleteCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveCancelDelete = resolve;
+        });
+        return {
+          cancelledAt: "2026-12-26T10:05:00Z",
+          rule: null,
+          ruleId: params.ruleId ?? "qrule_existing_1",
+          status: "cancelled",
+        };
+      },
+    );
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/export.canvas",
+      async () => {
+        exportGetCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveExportGet = resolve;
+        });
+        return { edges: [], nodes: [] };
+      },
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const payload = body as OpsCanvasSnapshotResponse["layout"];
+        layoutGroupCounts.push(payload.groups.length);
+        return {
+          ...payload,
+          updatedAt: "2026-12-26T10:06:00Z",
+          version: 1,
+          viewMode: payload.viewMode ?? "topology",
+        };
+      },
+    );
+
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ops-2619");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+      () => undefined,
+    );
+
+    const { view } = renderStrictCanvas({ runtime, simple: true });
+
+    // 1. Unknown forward-compatible node kind="workflow" & status="paused" renders with zero crash
+    expect(
+      await screen.findByTestId("ops-canvas-node-workflow:wf-future-1"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Future Workflow Node")).toBeInTheDocument();
+
+    // 2. Group with label: null renames + Enter cleanly with zero TypeError
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-group-rename-grp_null_label"),
+    );
+    const renameInput = await screen.findByTestId(
+      "ops-canvas-group-input-grp_null_label",
+    );
+    fireEvent.change(renameInput, { target: { value: "Renamed Group" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(screen.getByText("Renamed Group")).toBeInTheDocument();
+    });
+
+    // 3. Rapid synchronous double-click on New group from 1 existing group -> produces 3 total groups (1 -> 2 -> 3)
+    const newGroupBtn = screen.getByTestId("ops-canvas-new-group");
+    layoutGroupCounts.length = 0;
+    fireEvent.click(newGroupBtn);
+    fireEvent.click(newGroupBtn);
+    await waitFor(() => {
+      expect(
+        view.container.querySelectorAll("[data-ops-group-id]").length,
+      ).toBe(3);
+    });
+    expect(layoutGroupCounts).toEqual([2, 3]);
+
+    // 4. Rapid synchronous double-clicks on submitQueueAfter fire strictly 1 POST + handle { rule: null }
+    const conflictQueueBtn = screen.getByTestId(
+      "ops-canvas-conflict-queue-conf-null-test",
+    );
+    fireEvent.click(conflictQueueBtn);
+    fireEvent.click(conflictQueueBtn);
+    await waitFor(() => {
+      expect(queuePostCalls).toBe(1);
+    });
+    act(() => {
+      resolveQueuePost?.();
+    });
+    expect(
+      await screen.findByTestId("ops-canvas-status-notice"),
+    ).toBeInTheDocument();
+
+    // 5. Rapid synchronous double-clicks on handleCancelQueueRule fire strictly 1 DELETE
+    const cancelQueueBtn = screen.getByTestId(
+      "ops-canvas-cancel-queue-qrule_existing_1",
+    );
+    fireEvent.click(cancelQueueBtn);
+    fireEvent.click(cancelQueueBtn);
+    await waitFor(() => {
+      expect(cancelDeleteCalls).toBe(1);
+    });
+    act(() => {
+      resolveCancelDelete?.();
+    });
+
+    // 6. Rapid synchronous double-clicks on handleExportCanvas fire strictly 1 GET
+    const exportBtn = screen.getByTestId("ops-canvas-export");
+    fireEvent.click(exportBtn);
+    fireEvent.click(exportBtn);
+    await waitFor(() => {
+      expect(exportGetCalls).toBe(1);
+    });
+    act(() => {
+      resolveExportGet?.();
+    });
+  });
 });

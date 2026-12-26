@@ -7,7 +7,7 @@ import {
   Scissor01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -117,6 +117,226 @@ export interface OpsCanvasHandoffInspectorProps {
   readonly onClose: () => void;
 }
 
+function HandoffInspectorReceiptAndPending({
+  isBlockedMaxHops,
+  onOpenApproval,
+  simple,
+  targetNodeId,
+  wire,
+}: {
+  readonly wire: OpsCanvasHandoffWire;
+  readonly simple: boolean;
+  readonly isBlockedMaxHops: boolean;
+  readonly targetNodeId: string;
+  readonly onOpenApproval: (
+    wire: OpsCanvasHandoffWire,
+    run: OpsCanvasHandoffRunReceipt,
+    targetNodeId: string,
+  ) => void;
+}) {
+  const t = useT();
+  return (
+    <>
+      <section className="mt-3 rounded-xl border border-border bg-app-surface-soft p-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
+            {t(m.handoffLatestReceiptTitle)}
+          </h3>
+          {wire.lastRunReceipt ? (
+            <span className="text-2xs tabular-nums text-app-muted">
+              {t(m.handoffHopBadge, {
+                hop: wire.lastRunReceipt.hopCount,
+                max: wire.maxHops,
+              })}
+              {formatShortTimestamp(wire.lastRunReceipt.updatedAt)
+                ? ` · ${formatShortTimestamp(wire.lastRunReceipt.updatedAt)}`
+                : ""}
+            </span>
+          ) : null}
+        </div>
+
+        {wire.lastRunReceipt ? (
+          <div className="mt-2 space-y-1.5 text-xs">
+            <p className="leading-4 text-app-ink">
+              {formatHandoffReasonCode(wire.lastRunReceipt.reasonCode, t)}
+            </p>
+            {isBlockedMaxHops ? (
+              <p
+                className="rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-2xs leading-4 text-(--app-status-warning-text)"
+                data-testid="ops-canvas-handoff-max-hops-hint"
+              >
+                {t(m.handoffMaxHopsRecoveryHint)}
+              </p>
+            ) : null}
+            {!simple ? (
+              <div className="flex flex-wrap gap-1 pt-0.5 font-mono text-2xs text-app-muted">
+                {wire.lastRunReceipt.reasonCode ? (
+                  <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
+                    {wire.lastRunReceipt.reasonCode}
+                  </span>
+                ) : null}
+                {wire.lastRunReceipt.chainId ? (
+                  <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
+                    {truncateCodePoints(wire.lastRunReceipt.chainId, 16)}
+                  </span>
+                ) : null}
+                <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
+                  {truncateCodePoints(wire.lastRunReceipt.operationId, 18)}
+                </span>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <p className="mt-1.5 text-xs text-app-muted">
+            {t(m.handoffNoReceiptYet)}
+          </p>
+        )}
+      </section>
+
+      {wire.pendingRuns.length > 0 ? (
+        <section className="mt-3 space-y-1.5">
+          <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
+            {t(m.handoffPendingRunsTitle, { count: wire.pendingRuns.length })}
+          </h3>
+          <ul className="space-y-1.5">
+            {wire.pendingRuns.map((run) => (
+              <li
+                className="flex items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs"
+                key={run.operationId}
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-medium text-app-ink">
+                    {t(
+                      run.status === "awaiting_approval"
+                        ? m.handoffPendingAwaitingApproval
+                        : m.handoffPendingQueued,
+                    )}
+                  </p>
+                  <p className="text-2xs tabular-nums text-app-muted">
+                    {t(m.handoffHopBadge, {
+                      hop: run.hopCount,
+                      max: wire.maxHops,
+                    })}
+                  </p>
+                </div>
+                {run.status === "awaiting_approval" && run.approvalRequestId ? (
+                  <Button
+                    data-testid={`ops-canvas-handoff-inspector-review-${run.operationId}`}
+                    data-voice-readonly=""
+                    onClick={() => onOpenApproval(wire, run, targetNodeId)}
+                    size="compact"
+                    tone="primary"
+                  >
+                    {t(m.handoffOpenApprovalCard)}
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </>
+  );
+}
+
+function HandoffInspectorTriggerField({
+  onSelect,
+  readOnly,
+  trigger,
+}: {
+  readonly trigger: OpsCanvasHandoffTrigger;
+  readonly readOnly: boolean;
+  readonly onSelect: (option: OpsCanvasHandoffTrigger) => void;
+}) {
+  const t = useT();
+  return (
+    <div>
+      <span className="block text-xs font-medium text-app-ink">
+        {t(m.handoffTriggerLabel)}
+      </span>
+      <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1">
+        {(["on_complete", "on_approval"] as const).map((option) => (
+          <button
+            aria-pressed={trigger === option}
+            className={cn(
+              "rounded-lg px-2 py-1 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              trigger === option
+                ? "bg-app-surface text-app-ink shadow-xs"
+                : "text-app-muted hover:text-app-ink",
+            )}
+            data-voice-readonly={option === "on_complete" ? "" : undefined}
+            data-voice-risk={option === "on_approval" ? "confirm" : undefined}
+            disabled={readOnly}
+            key={option}
+            onClick={() => onSelect(option)}
+            type="button"
+          >
+            {t(
+              option === "on_complete"
+                ? m.handoffTriggerOnComplete
+                : m.handoffTriggerOnApproval,
+            )}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function HandoffInspectorMaxHopsField({
+  maxHops,
+  onSelect,
+  readOnly,
+  showSelector,
+}: {
+  readonly maxHops: number;
+  readonly readOnly: boolean;
+  readonly showSelector: boolean;
+  readonly onSelect: (hop: number) => void;
+}) {
+  const t = useT();
+  if (!showSelector) {
+    return (
+      <div className="flex items-center gap-1.5 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-2xs text-app-muted">
+        <Icon
+          className="shrink-0 text-app-info"
+          icon={Shield01Icon}
+          size={13}
+        />
+        <span>{t(m.handoffMaxHopsEverydayBadge, { max: maxHops })}</span>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <span className="block text-xs font-medium text-app-ink">
+        {t(m.handoffMaxHopsLabel)}
+      </span>
+      <div className="mt-1 grid grid-cols-5 gap-1">
+        {MAX_HOPS_OPTIONS.map((hop) => (
+          <button
+            aria-pressed={maxHops === hop}
+            className={cn(
+              "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              maxHops === hop
+                ? "border-app-info bg-app-surface text-app-info"
+                : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
+            )}
+            data-testid={`ops-canvas-handoff-inspector-max-hops-${hop}`}
+            data-voice-readonly=""
+            disabled={readOnly}
+            key={hop}
+            onClick={() => onSelect(hop)}
+            type="button"
+          >
+            {hop}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Right-side drawer for inspecting and editing a live handoff wire:
  * pause/resume toggle, latest receipt & circuit-breaker recovery guidance,
@@ -152,21 +372,6 @@ export function OpsCanvasHandoffInspector({
   );
   const [maxHops, setMaxHops] = useState(wire.maxHops);
   const [localError, setLocalError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setTrigger(wire.trigger);
-    setPrompt(wire.handoffPromptTemplate);
-    setRequireOwnerApproval(wire.requireOwnerApproval);
-    setMaxHops(wire.maxHops);
-    setLocalError(null);
-  }, [
-    wire.handoffPromptTemplate,
-    wire.maxHops,
-    wire.requireOwnerApproval,
-    wire.trigger,
-    wire.updatedAt,
-    wire.wireId,
-  ]);
 
   const visualState = deriveHandoffWireVisualState(wire);
   const codePoints = countCodePoints(prompt);
@@ -308,138 +513,20 @@ export function OpsCanvasHandoffInspector({
         </div>
       ) : null}
 
-      <section className="mt-3 rounded-xl border border-border bg-app-surface-soft p-3">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
-            {t(m.handoffLatestReceiptTitle)}
-          </h3>
-          {wire.lastRunReceipt ? (
-            <span className="text-2xs tabular-nums text-app-muted">
-              {t(m.handoffHopBadge, {
-                hop: wire.lastRunReceipt.hopCount,
-                max: wire.maxHops,
-              })}
-              {formatShortTimestamp(wire.lastRunReceipt.updatedAt)
-                ? ` · ${formatShortTimestamp(wire.lastRunReceipt.updatedAt)}`
-                : ""}
-            </span>
-          ) : null}
-        </div>
-
-        {wire.lastRunReceipt ? (
-          <div className="mt-2 space-y-1.5 text-xs">
-            <p className="leading-4 text-app-ink">
-              {formatHandoffReasonCode(wire.lastRunReceipt.reasonCode, t)}
-            </p>
-            {isBlockedMaxHops ? (
-              <p
-                className="rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-2xs leading-4 text-(--app-status-warning-text)"
-                data-testid="ops-canvas-handoff-max-hops-hint"
-              >
-                {t(m.handoffMaxHopsRecoveryHint)}
-              </p>
-            ) : null}
-            {!simple ? (
-              <div className="flex flex-wrap gap-1 pt-0.5 font-mono text-2xs text-app-muted">
-                {wire.lastRunReceipt.reasonCode ? (
-                  <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
-                    {wire.lastRunReceipt.reasonCode}
-                  </span>
-                ) : null}
-                {wire.lastRunReceipt.chainId ? (
-                  <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
-                    {truncateCodePoints(wire.lastRunReceipt.chainId, 16)}
-                  </span>
-                ) : null}
-                <span className="rounded border border-border bg-app-surface px-1.5 py-0.5">
-                  {truncateCodePoints(wire.lastRunReceipt.operationId, 18)}
-                </span>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <p className="mt-1.5 text-xs text-app-muted">
-            {t(m.handoffNoReceiptYet)}
-          </p>
-        )}
-      </section>
-
-      {wire.pendingRuns.length > 0 ? (
-        <section className="mt-3 space-y-1.5">
-          <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
-            {t(m.handoffPendingRunsTitle, { count: wire.pendingRuns.length })}
-          </h3>
-          <ul className="space-y-1.5">
-            {wire.pendingRuns.map((run) => (
-              <li
-                className="flex items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs"
-                key={run.operationId}
-              >
-                <div className="min-w-0">
-                  <p className="truncate font-medium text-app-ink">
-                    {t(
-                      run.status === "awaiting_approval"
-                        ? m.handoffPendingAwaitingApproval
-                        : m.handoffPendingQueued,
-                    )}
-                  </p>
-                  <p className="text-2xs tabular-nums text-app-muted">
-                    {t(m.handoffHopBadge, {
-                      hop: run.hopCount,
-                      max: wire.maxHops,
-                    })}
-                  </p>
-                </div>
-                {run.status === "awaiting_approval" && run.approvalRequestId ? (
-                  <Button
-                    data-testid={`ops-canvas-handoff-inspector-review-${run.operationId}`}
-                    data-voice-readonly=""
-                    onClick={() => onOpenApproval(wire, run, targetNodeId)}
-                    size="compact"
-                    tone="primary"
-                  >
-                    {t(m.handoffOpenApprovalCard)}
-                  </Button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
+      <HandoffInspectorReceiptAndPending
+        isBlockedMaxHops={isBlockedMaxHops}
+        onOpenApproval={onOpenApproval}
+        simple={simple}
+        targetNodeId={targetNodeId}
+        wire={wire}
+      />
 
       <div className="mt-3 space-y-3 border-t border-border pt-3">
-        <div>
-          <span className="block text-xs font-medium text-app-ink">
-            {t(m.handoffTriggerLabel)}
-          </span>
-          <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1">
-            {(["on_complete", "on_approval"] as const).map((option) => (
-              <button
-                aria-pressed={trigger === option}
-                className={cn(
-                  "rounded-lg px-2 py-1 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  trigger === option
-                    ? "bg-app-surface text-app-ink shadow-xs"
-                    : "text-app-muted hover:text-app-ink",
-                )}
-                data-voice-risk={
-                  option === "on_approval" ? "confirm" : undefined
-                }
-                data-voice-readonly={option === "on_complete" ? "" : undefined}
-                disabled={readOnly}
-                key={option}
-                onClick={() => setTrigger(option)}
-                type="button"
-              >
-                {t(
-                  option === "on_complete"
-                    ? m.handoffTriggerOnComplete
-                    : m.handoffTriggerOnApproval,
-                )}
-              </button>
-            ))}
-          </div>
-        </div>
+        <HandoffInspectorTriggerField
+          onSelect={setTrigger}
+          readOnly={readOnly}
+          trigger={trigger}
+        />
 
         <div>
           <div className="flex items-center justify-between gap-2">
@@ -496,43 +583,12 @@ export function OpsCanvasHandoffInspector({
           />
         </label>
 
-        {showMaxHopsSelector ? (
-          <div>
-            <span className="block text-xs font-medium text-app-ink">
-              {t(m.handoffMaxHopsLabel)}
-            </span>
-            <div className="mt-1 grid grid-cols-5 gap-1">
-              {MAX_HOPS_OPTIONS.map((hop) => (
-                <button
-                  aria-pressed={maxHops === hop}
-                  className={cn(
-                    "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    maxHops === hop
-                      ? "border-app-info bg-app-surface text-app-info"
-                      : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
-                  )}
-                  data-testid={`ops-canvas-handoff-inspector-max-hops-${hop}`}
-                  data-voice-readonly=""
-                  disabled={readOnly}
-                  key={hop}
-                  onClick={() => setMaxHops(hop)}
-                  type="button"
-                >
-                  {hop}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-center gap-1.5 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-2xs text-app-muted">
-            <Icon
-              className="shrink-0 text-app-info"
-              icon={Shield01Icon}
-              size={13}
-            />
-            <span>{t(m.handoffMaxHopsEverydayBadge, { max: maxHops })}</span>
-          </div>
-        )}
+        <HandoffInspectorMaxHopsField
+          maxHops={maxHops}
+          onSelect={setMaxHops}
+          readOnly={readOnly}
+          showSelector={showMaxHopsSelector}
+        />
 
         {!readOnly ? (
           <Button

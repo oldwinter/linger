@@ -18,12 +18,38 @@ import type {
   UpdateOpsCanvasHandoffWireRequest,
 } from "./ops-canvas-types";
 
+function pruneApprovalNodes(
+  nodes: OpsCanvasSnapshotResponse["nodes"],
+  removedApprovalIds: ReadonlySet<string>,
+): OpsCanvasSnapshotResponse["nodes"] {
+  const next: OpsCanvasSnapshotResponse["nodes"] = [];
+  for (const node of nodes) {
+    if (removedApprovalIds.has(node.id)) continue;
+    if (node.blockedBy.some((id) => removedApprovalIds.has(id))) {
+      next.push({
+        ...node,
+        blockedBy: node.blockedBy.filter((id) => !removedApprovalIds.has(id)),
+      });
+    } else {
+      next.push(node);
+    }
+  }
+  return next;
+}
+
 function upsertWireInSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
-  wire: OpsCanvasHandoffWire,
+  wire: OpsCanvasHandoffWire | null | undefined,
 ): OpsCanvasSnapshotResponse {
+  if (!wire || typeof wire !== "object" || typeof wire.wireId !== "string") {
+    return snapshot;
+  }
   const existing = Array.isArray(snapshot.handoffWires)
-    ? snapshot.handoffWires
+    ? snapshot.handoffWires.filter((item): item is OpsCanvasHandoffWire =>
+        Boolean(
+          item && typeof item === "object" && typeof item.wireId === "string",
+        ),
+      )
     : [];
   const index = existing.findIndex((item) => item.wireId === wire.wireId);
   const nextWires =
@@ -65,18 +91,7 @@ function upsertWireInSnapshot(
         !staleApprovalIds.has(edge.toNodeId),
     ),
     handoffWires: nextWires,
-    nodes: snapshot.nodes
-      .filter((node) => !staleApprovalIds.has(node.id))
-      .map((node) =>
-        node.blockedBy.some((id) => staleApprovalIds.has(id))
-          ? {
-              ...node,
-              blockedBy: node.blockedBy.filter(
-                (id) => !staleApprovalIds.has(id),
-              ),
-            }
-          : node,
-      ),
+    nodes: pruneApprovalNodes(snapshot.nodes, staleApprovalIds),
   };
 }
 
@@ -106,18 +121,7 @@ function removeWireFromSnapshot(
         !removedApprovalNodeIds.has(edge.toNodeId),
     ),
     handoffWires: existing.filter((item) => item.wireId !== wireId),
-    nodes: snapshot.nodes
-      .filter((node) => !removedApprovalNodeIds.has(node.id))
-      .map((node) =>
-        node.blockedBy.some((id) => removedApprovalNodeIds.has(id))
-          ? {
-              ...node,
-              blockedBy: node.blockedBy.filter(
-                (id) => !removedApprovalNodeIds.has(id),
-              ),
-            }
-          : node,
-      ),
+    nodes: pruneApprovalNodes(snapshot.nodes, removedApprovalNodeIds),
   };
 }
 

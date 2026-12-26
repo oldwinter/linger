@@ -681,6 +681,8 @@ export function formatConflictReason(
         return t(m.conflictReasonBranchEveryday);
       case "resource_lock":
         return t(m.conflictReasonResourceEveryday);
+      default:
+        return t(m.conflictReasonResourceEveryday);
     }
   }
   switch (reasonKind) {
@@ -691,6 +693,8 @@ export function formatConflictReason(
     case "branch_overlap":
       return t(m.conflictReasonBranchEngineering);
     case "resource_lock":
+      return t(m.conflictReasonResourceEngineering);
+    default:
       return t(m.conflictReasonResourceEngineering);
   }
 }

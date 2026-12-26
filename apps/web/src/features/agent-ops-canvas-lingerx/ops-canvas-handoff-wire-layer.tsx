@@ -122,6 +122,198 @@ export interface OpsCanvasHandoffWireLayerProps {
   readonly onRequestCutWire: (wire: OpsCanvasHandoffWire) => void;
 }
 
+interface ResolvedWireItem {
+  readonly wire: OpsCanvasHandoffWire;
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+  readonly pairKey: string;
+  readonly curve: ReturnType<typeof computeHandoffWireGeometry>;
+  readonly pendingApprovalRun: OpsCanvasHandoffRunReceipt | null;
+  readonly visualState: HandoffWireVisualState;
+}
+
+function HandoffWirePillsOverlay({
+  compact,
+  onInspectWire,
+  onOpenHandoffApproval,
+  onRequestCutWire,
+  projectedById,
+  readOnly,
+  resolvedItems,
+  selectedWireId,
+}: {
+  readonly resolvedItems: readonly ResolvedWireItem[];
+  readonly projectedById: ReadonlyMap<string, OpsCanvasProjectedNode>;
+  readonly compact: boolean;
+  readonly readOnly: boolean;
+  readonly selectedWireId: string | null;
+  readonly onInspectWire: (wireId: string) => void;
+  readonly onOpenHandoffApproval: (
+    wire: OpsCanvasHandoffWire,
+    run: OpsCanvasHandoffRunReceipt,
+    targetNodeId: string,
+  ) => void;
+  readonly onRequestCutWire: (wire: OpsCanvasHandoffWire) => void;
+}) {
+  const t = useT();
+  return (
+    <div
+      className="pointer-events-none absolute left-0 top-0 z-[15]"
+      data-testid="ops-canvas-handoff-pills"
+    >
+      {resolvedItems.map(
+        ({
+          curve,
+          fromNodeId,
+          pendingApprovalRun,
+          toNodeId,
+          visualState,
+          wire,
+        }) => {
+          const isSelected = selectedWireId === wire.wireId;
+          const sourceTitle = truncateCodePoints(
+            projectedById.get(fromNodeId)?.title ?? wire.source.id,
+            20,
+          );
+          const targetTitle = truncateCodePoints(
+            projectedById.get(toNodeId)?.title ?? wire.target.id,
+            20,
+          );
+
+          if (compact) {
+            return (
+              <button
+                aria-label={t(m.handoffInspectWireAria, {
+                  source: sourceTitle,
+                  target: targetTitle,
+                })}
+                className={cn(
+                  "pointer-events-auto absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  visualStateCompactSurface(visualState),
+                  isSelected ? "ring-2 ring-ring" : undefined,
+                )}
+                data-ops-wire-id={wire.wireId}
+                data-ops-wire-state={visualState}
+                data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
+                data-voice-readonly=""
+                key={wire.wireId}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (pendingApprovalRun) {
+                    onOpenHandoffApproval(wire, pendingApprovalRun, toNodeId);
+                  } else {
+                    onInspectWire(wire.wireId);
+                  }
+                }}
+                style={{
+                  left: `${curve.midX}px`,
+                  top: `${curve.midY}px`,
+                  transform: "translate(-50%, -50%)",
+                }}
+                type="button"
+              >
+                <CalmStatusDot
+                  size="xs"
+                  tone={visualStateCalmTone(visualState)}
+                />
+              </button>
+            );
+          }
+
+          const pillBorderClass =
+            visualState === "awaiting_approval"
+              ? "border-(--app-status-warning-border) bg-app-surface"
+              : visualState === "blocked" || visualState === "failed"
+                ? "border-(--app-status-danger-border) bg-app-surface"
+                : isSelected
+                  ? "border-app-border-interactive bg-app-surface ring-2 ring-ring"
+                  : "border-border bg-app-surface/95";
+
+          return (
+            <div
+              className={cn(
+                "group pointer-events-auto absolute flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm backdrop-blur-sm transition-shadow hover:shadow-md",
+                pillBorderClass,
+              )}
+              data-ops-wire-id={wire.wireId}
+              data-ops-wire-state={visualState}
+              data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
+              key={wire.wireId}
+              style={{
+                left: `${curve.midX}px`,
+                top: `${curve.midY}px`,
+                transform: "translate(-50%, -50%)",
+              }}
+            >
+              <button
+                aria-label={t(m.handoffInspectWireAria, {
+                  source: sourceTitle,
+                  target: targetTitle,
+                })}
+                className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid={`ops-canvas-handoff-pill-body-${wire.wireId}`}
+                data-voice-readonly=""
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onInspectWire(wire.wireId);
+                }}
+                type="button"
+              >
+                <CalmStatusDot
+                  size="xs"
+                  tone={visualStateCalmTone(visualState)}
+                />
+                <span className="whitespace-nowrap">
+                  {t(visualStateLabelMessage(visualState))}
+                </span>
+              </button>
+
+              {visualState === "awaiting_approval" && pendingApprovalRun ? (
+                <button
+                  className="inline-flex h-5 items-center rounded-full bg-primary px-2 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid={`ops-canvas-handoff-review-${wire.wireId}`}
+                  data-voice-readonly=""
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenHandoffApproval(wire, pendingApprovalRun, toNodeId);
+                  }}
+                  type="button"
+                >
+                  {t(m.handoffReviewApproval)}
+                </button>
+              ) : null}
+
+              {!readOnly ? (
+                <button
+                  aria-label={t(m.handoffQuickCutAria, {
+                    source: sourceTitle,
+                    target: targetTitle,
+                  })}
+                  className={cn(
+                    "inline-flex size-5 items-center justify-center rounded-full text-app-muted transition-opacity hover:bg-(--app-status-danger-surface) hover:text-(--app-status-danger-text) focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    isSelected
+                      ? "opacity-100"
+                      : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                  )}
+                  data-testid={`ops-canvas-handoff-quick-cut-${wire.wireId}`}
+                  data-voice-risk="never"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRequestCutWire(wire);
+                  }}
+                  type="button"
+                >
+                  <Icon icon={Scissor01Icon} size={11} />
+                </button>
+              ) : null}
+            </div>
+          );
+        },
+      )}
+    </div>
+  );
+}
+
 /**
  * Interactive SVG + midpoint pill overlay for persistent Track B2 live handoff wires.
  * Uses pure Town CSS variables and strictly gates SVG `<animate>` on tab visibility
@@ -141,7 +333,6 @@ export function OpsCanvasHandoffWireLayer({
   selectedWireId,
   wires,
 }: OpsCanvasHandoffWireLayerProps) {
-  const t = useT();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
 
@@ -331,160 +522,16 @@ export function OpsCanvasHandoffWireLayer({
         })}
       </svg>
 
-      <div
-        className="pointer-events-none absolute left-0 top-0 z-[15]"
-        data-testid="ops-canvas-handoff-pills"
-      >
-        {resolvedItems.map(
-          ({
-            curve,
-            fromNodeId,
-            pendingApprovalRun,
-            toNodeId,
-            visualState,
-            wire,
-          }) => {
-            const isSelected = selectedWireId === wire.wireId;
-            const sourceTitle = truncateCodePoints(
-              projectedById.get(fromNodeId)?.title ?? wire.source.id,
-              20,
-            );
-            const targetTitle = truncateCodePoints(
-              projectedById.get(toNodeId)?.title ?? wire.target.id,
-              20,
-            );
-
-            if (compact) {
-              return (
-                <button
-                  aria-label={t(m.handoffInspectWireAria, {
-                    source: sourceTitle,
-                    target: targetTitle,
-                  })}
-                  className={cn(
-                    "pointer-events-auto absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    visualStateCompactSurface(visualState),
-                    isSelected ? "ring-2 ring-ring" : undefined,
-                  )}
-                  data-ops-wire-id={wire.wireId}
-                  data-ops-wire-state={visualState}
-                  data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
-                  data-voice-readonly=""
-                  key={wire.wireId}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (pendingApprovalRun) {
-                      onOpenHandoffApproval(wire, pendingApprovalRun, toNodeId);
-                    } else {
-                      onInspectWire(wire.wireId);
-                    }
-                  }}
-                  style={{
-                    left: `${curve.midX}px`,
-                    top: `${curve.midY}px`,
-                    transform: "translate(-50%, -50%)",
-                  }}
-                  type="button"
-                >
-                  <CalmStatusDot
-                    size="xs"
-                    tone={visualStateCalmTone(visualState)}
-                  />
-                </button>
-              );
-            }
-
-            const pillBorderClass =
-              visualState === "awaiting_approval"
-                ? "border-(--app-status-warning-border) bg-app-surface"
-                : visualState === "blocked" || visualState === "failed"
-                  ? "border-(--app-status-danger-border) bg-app-surface"
-                  : isSelected
-                    ? "border-app-border-interactive bg-app-surface ring-2 ring-ring"
-                    : "border-border bg-app-surface/95";
-
-            return (
-              <div
-                className={cn(
-                  "group pointer-events-auto absolute flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm backdrop-blur-sm transition-shadow hover:shadow-md",
-                  pillBorderClass,
-                )}
-                data-ops-wire-id={wire.wireId}
-                data-ops-wire-state={visualState}
-                data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
-                key={wire.wireId}
-                style={{
-                  left: `${curve.midX}px`,
-                  top: `${curve.midY}px`,
-                  transform: "translate(-50%, -50%)",
-                }}
-              >
-                <button
-                  aria-label={t(m.handoffInspectWireAria, {
-                    source: sourceTitle,
-                    target: targetTitle,
-                  })}
-                  className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  data-testid={`ops-canvas-handoff-pill-body-${wire.wireId}`}
-                  data-voice-readonly=""
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onInspectWire(wire.wireId);
-                  }}
-                  type="button"
-                >
-                  <CalmStatusDot
-                    size="xs"
-                    tone={visualStateCalmTone(visualState)}
-                  />
-                  <span className="whitespace-nowrap">
-                    {t(visualStateLabelMessage(visualState))}
-                  </span>
-                </button>
-
-                {visualState === "awaiting_approval" && pendingApprovalRun ? (
-                  <button
-                    className="inline-flex h-5 items-center rounded-full bg-primary px-2 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    data-testid={`ops-canvas-handoff-review-${wire.wireId}`}
-                    data-voice-readonly=""
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onOpenHandoffApproval(wire, pendingApprovalRun, toNodeId);
-                    }}
-                    type="button"
-                  >
-                    {t(m.handoffReviewApproval)}
-                  </button>
-                ) : null}
-
-                {!readOnly ? (
-                  <button
-                    aria-label={t(m.handoffQuickCutAria, {
-                      source: sourceTitle,
-                      target: targetTitle,
-                    })}
-                    className={cn(
-                      "inline-flex size-5 items-center justify-center rounded-full text-app-muted transition-opacity hover:bg-(--app-status-danger-surface) hover:text-(--app-status-danger-text) focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      isSelected
-                        ? "opacity-100"
-                        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
-                    )}
-                    data-testid={`ops-canvas-handoff-quick-cut-${wire.wireId}`}
-                    data-voice-risk="never"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onRequestCutWire(wire);
-                    }}
-                    type="button"
-                  >
-                    <Icon icon={Scissor01Icon} size={11} />
-                  </button>
-                ) : null}
-              </div>
-            );
-          },
-        )}
-      </div>
+      <HandoffWirePillsOverlay
+        compact={compact}
+        onInspectWire={onInspectWire}
+        onOpenHandoffApproval={onOpenHandoffApproval}
+        onRequestCutWire={onRequestCutWire}
+        projectedById={projectedById}
+        readOnly={readOnly}
+        resolvedItems={resolvedItems}
+        selectedWireId={selectedWireId}
+      />
     </>
   );
 }
