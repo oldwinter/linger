@@ -11,6 +11,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { setLanguage } from "@/i18n/language";
 import approvalUxZhCnShard from "@/i18n/locales/lingerx/approval-ux-lingerx.zh-CN.json";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { MessageComposer } from "../../chat/message-composer";
 import { RoomMessageCard } from "../room-message-card";
@@ -18,6 +19,7 @@ import type { DecisionMessageCard } from "../room-message-card-contract";
 import { ApprovalKeyboardHost } from "./approval-keyboard-host";
 import {
   APPROVAL_COOLDOWN_MS,
+  getActiveApprovalCard,
   makeApprovalUxScopeKey,
   resetApprovalUxStoreForTest,
 } from "./approval-ux-store";
@@ -1240,5 +1242,514 @@ describe("Pillar 4: Post-rejection composer correction placeholder & cross-room/
     expect(composerB1).not.toHaveAttribute(
       "data-approval-rejection-placeholder",
     );
+  });
+});
+
+describe("Gate Round 1 P1/P2 regressions (StrictMode)", () => {
+  it("P1-1: reschedules cleanly instead of deadlocking when setTimeout fires 1ms early before deadline", async () => {
+    let fakeNow = 10_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    const queuedTimers: { id: number; fn: () => void; delay: number }[] = [];
+    let nextTimerId = 1;
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout").mockImplementation(((
+      fn: TimerHandler,
+      delay?: number,
+    ) => {
+      const id = nextTimerId++;
+      if (typeof fn === "function") {
+        queuedTimers.push({
+          delay: Number(delay ?? 0),
+          fn: () => {
+            fn();
+          },
+          id,
+        });
+      }
+      return id;
+    }) as unknown as typeof window.setTimeout);
+    const clearTimeoutSpy = vi
+      .spyOn(window, "clearTimeout")
+      .mockImplementation((id) => {
+        const idx = queuedTimers.findIndex((entry) => entry.id === Number(id));
+        if (idx >= 0) queuedTimers.splice(idx, 1);
+      });
+
+    try {
+      render(
+        <StrictMode>
+          <ApprovalKeyboardHost roomId="room_early_timer" tenantId="tenant_1">
+            <RoomMessageCard
+              card={makeShortCommandCard({
+                decision_id: "dec_early_timer",
+                expires_at: new Date(fakeNow + 3_600_000).toISOString(),
+              })}
+              currentActorId={sponsor.id}
+              messageId="msg_early"
+              onDecision={vi.fn().mockResolvedValue(undefined)}
+              roomId="room_early_timer"
+              tenantId="tenant_1"
+            />
+          </ApprovalKeyboardHost>
+        </StrictMode>,
+      );
+
+      await flushLazyCard();
+      const approveBtn = screen.getByRole("button", { name: "Allow once" });
+      expect(approveBtn).toBeDisabled();
+      expect(approveBtn).toHaveAttribute("data-approval-cooldown", "active");
+
+      // Simulate browser timer waking 1ms BEFORE deadline (499ms elapsed).
+      const initialTimers = queuedTimers.splice(0, queuedTimers.length);
+      expect(initialTimers.length).toBeGreaterThan(0);
+      fakeNow += APPROVAL_COOLDOWN_MS - 1;
+      await act(async () => {
+        for (const timer of initialTimers) {
+          timer.fn();
+        }
+      });
+
+      // Still locked at deadline - 1ms, AND a follow-up timer MUST be scheduled (no deadlock).
+      expect(approveBtn).toBeDisabled();
+      expect(queuedTimers.length).toBeGreaterThan(0);
+      expect(queuedTimers.some((timer) => timer.delay === 1)).toBe(true);
+
+      // Advance the final 1ms and fire the rescheduled timer -> unlocks cleanly!
+      const followupTimers = queuedTimers.splice(0, queuedTimers.length);
+      fakeNow += 1;
+      await act(async () => {
+        for (const timer of followupTimers) {
+          timer.fn();
+        }
+      });
+      expect(approveBtn).toBeEnabled();
+      expect(approveBtn).not.toHaveAttribute("data-approval-cooldown");
+    } finally {
+      nowSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("P1-2: preserves post-rejection placeholder and keyboard target order across >=2 remaining cards during metadata/cooldown updates", async () => {
+    vi.useFakeTimers();
+    const onDecisionA = vi.fn().mockResolvedValue(undefined);
+    const onDecisionB = vi.fn().mockResolvedValue(undefined);
+    const onDecisionC = vi.fn().mockResolvedValue(undefined);
+
+    function MultiCardRoom() {
+      const [deniedA, setDeniedA] = useState(false);
+      return (
+        <ApprovalKeyboardHost roomId="room_multi" tenantId="tenant_1">
+          {!deniedA ? (
+            <div data-testid="multi-card-a">
+              <RoomMessageCard
+                card={makeShortCommandCard({ decision_id: "dec_multi_a" })}
+                currentActorId={sponsor.id}
+                messageId="msg_multi_a"
+                onDecision={async (d) => {
+                  await onDecisionA(d);
+                  setDeniedA(true);
+                }}
+                roomId="room_multi"
+                tenantId="tenant_1"
+              />
+            </div>
+          ) : null}
+          <div data-testid="multi-card-b">
+            <RoomMessageCard
+              card={makeShortCommandCard({ decision_id: "dec_multi_b" })}
+              currentActorId={sponsor.id}
+              messageId="msg_multi_b"
+              onDecision={onDecisionB}
+              roomId="room_multi"
+              tenantId="tenant_1"
+            />
+          </div>
+          <div data-testid="multi-card-c">
+            <RoomMessageCard
+              card={makeShortCommandCard({ decision_id: "dec_multi_c" })}
+              currentActorId={sponsor.id}
+              messageId="msg_multi_c"
+              onDecision={onDecisionC}
+              roomId="room_multi"
+              tenantId="tenant_1"
+            />
+          </div>
+          <MessageComposer onSend={vi.fn()} placeholder="Message Multi Room" />
+        </ApprovalKeyboardHost>
+      );
+    }
+
+    render(
+      <StrictMode>
+        <MultiCardRoom />
+      </StrictMode>,
+    );
+
+    await flushLazyCard();
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+
+    const scopeKey = makeApprovalUxScopeKey("tenant_1", "room_multi");
+    // Card C was registered last, so it is the active keyboard target.
+    expect(getActiveApprovalCard(scopeKey)?.decisionId).toBe("dec_multi_c");
+
+    const composer =
+      screen.getByPlaceholderText<HTMLTextAreaElement>("Message Multi Room");
+    const cardA = screen.getByTestId("multi-card-a");
+
+    // Reject Card A -> triggers sequential cooldown on Card B and Card C + rejection placeholder.
+    await act(async () => {
+      fireEvent.click(
+        within(cardA).getByRole("button", { name: "Don't allow" }),
+      );
+    });
+
+    // Rejection placeholder MUST remain alive even as Card B & Card C update cooldown metadata!
+    expect(composer.placeholder).toBe(
+      "Tell the helper what to change or try instead\u2026",
+    );
+    expect(composer).toHaveAttribute(
+      "data-approval-rejection-placeholder",
+      "true",
+    );
+
+    // Wait out sequential 500ms cooldown on B and C -> placeholder stays alive and order does NOT invert!
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+    expect(composer.placeholder).toBe(
+      "Tell the helper what to change or try instead\u2026",
+    );
+    expect(getActiveApprovalCard(scopeKey)?.decisionId).toBe("dec_multi_c");
+
+    // Pressing 1 targets Card C (NOT inverted to Card B).
+    composer.focus();
+    fireEvent.keyDown(composer, { key: "1" });
+    expect(onDecisionC).toHaveBeenCalledTimes(1);
+    expect(onDecisionB).not.toHaveBeenCalled();
+  });
+
+  it("P1-3: blocks keyboard deny/secondary while collapsed or during cooldown and blocks shortcuts on disabled textarea", async () => {
+    vi.useFakeTimers();
+    const onDecisionTrunc = vi.fn().mockResolvedValue(undefined);
+    const truncView = render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_p13_trunc" tenantId="tenant_1">
+          <RoomMessageCard
+            card={makeLongOutboundDraftCard({ decision_id: "dec_p13_draft" })}
+            currentActorId={sponsor.id}
+            messageId="msg_p13_draft"
+            onDecision={onDecisionTrunc}
+            roomId="room_p13_trunc"
+            tenantId="tenant_1"
+          />
+          <MessageComposer onSend={vi.fn()} placeholder="Composer P13" />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+
+    await flushLazyCard();
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+    const composer =
+      screen.getByPlaceholderText<HTMLTextAreaElement>("Composer P13");
+    composer.focus();
+
+    // Collapsed / truncated -> digits 1, 2 (Edit body), 3 (Discard) MUST NOT be intercepted
+    // so users can type numbers normally; Enter also MUST NOT approve/discard.
+    for (const key of ["1", "2", "3"]) {
+      const ev = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key,
+      });
+      composer.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(onDecisionTrunc).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("draft-outbound-editor")).toBeNull();
+    // Mouse Discard remains immediately clickable while collapsed.
+    expect(screen.getByRole("button", { name: "Discard" })).toBeEnabled();
+    truncView.unmount();
+
+    // Cooldown active -> 2 (deny) and 3 (deny) MUST NOT fire via keyboard, while mouse Deny still works at 0ms.
+    const onDecisionCool = vi.fn().mockResolvedValue(undefined);
+    const coolView = render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_p13_cool" tenantId="tenant_1">
+          <RoomMessageCard
+            card={makeRememberCard({ decision_id: "dec_p13_cool" })}
+            currentActorId={sponsor.id}
+            messageId="msg_p13_cool"
+            onDecision={onDecisionCool}
+            roomId="room_p13_cool"
+            tenantId="tenant_1"
+          />
+          <MessageComposer onSend={vi.fn()} placeholder="Composer Cool" />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+    await flushLazyCard();
+    const coolComposer =
+      screen.getByPlaceholderText<HTMLTextAreaElement>("Composer Cool");
+    coolComposer.focus();
+    fireEvent.keyDown(coolComposer, { key: "1" });
+    fireEvent.keyDown(coolComposer, { key: "2" });
+    fireEvent.keyDown(coolComposer, { key: "3" });
+    fireEvent.keyDown(coolComposer, { key: "Enter" });
+    expect(onDecisionCool).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Don't allow" })).toBeEnabled();
+    coolView.unmount();
+
+    // Disabled textarea -> shortcuts and `<kbd>` hints MUST NOT activate.
+    const onDecisionDisabled = vi.fn().mockResolvedValue(undefined);
+    render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_p13_dis" tenantId="tenant_1">
+          <RoomMessageCard
+            card={makeShortCommandCard({ decision_id: "dec_p13_dis" })}
+            currentActorId={sponsor.id}
+            messageId="msg_p13_dis"
+            onDecision={onDecisionDisabled}
+            roomId="room_p13_dis"
+            tenantId="tenant_1"
+          />
+          <MessageComposer
+            disabled
+            onSend={vi.fn()}
+            placeholder="Disabled Composer"
+          />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+    await flushLazyCard();
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+    expect(screen.queryByTestId("approval-kbd-1")).toBeNull();
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onDecisionDisabled).not.toHaveBeenCalled();
+  });
+
+  it("P1-4a: never clobbers a newly switched room placeholder or newly switched locale placeholder", async () => {
+    vi.useFakeTimers();
+
+    function LocaleRoomComposer({
+      card,
+      roomId,
+      roomName,
+    }: {
+      card: DecisionMessageCard | null;
+      roomId: string;
+      roomName: string;
+    }) {
+      const { language } = useTranslation();
+      const basePlaceholder =
+        language === "zh-CN" ? `ZH:${roomName}` : `EN:${roomName}`;
+      return (
+        <ApprovalKeyboardHost roomId={roomId} tenantId="tenant_p14">
+          {card ? (
+            <RoomMessageCard
+              card={card}
+              currentActorId={sponsor.id}
+              messageId={`msg_${card.decision_id}`}
+              onDecision={vi.fn().mockResolvedValue(undefined)}
+              roomId={roomId}
+              tenantId="tenant_p14"
+            />
+          ) : null}
+          <MessageComposer onSend={vi.fn()} placeholder={basePlaceholder} />
+        </ApprovalKeyboardHost>
+      );
+    }
+
+    const view = render(
+      <StrictMode>
+        <LocaleRoomComposer
+          card={makeShortCommandCard({ decision_id: "dec_p14_1" })}
+          roomId="room_alpha"
+          roomName="Alpha"
+        />
+      </StrictMode>,
+    );
+    await flushLazyCard();
+    const composer = screen.getByRole<HTMLTextAreaElement>("textbox");
+    expect(composer.placeholder).toBe("EN:Alpha");
+
+    // Reject in Room Alpha -> rejection placeholder activates.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Don't allow" }));
+    });
+    expect(composer.placeholder).toBe(
+      "Tell the helper what to change or try instead\u2026",
+    );
+
+    // Switch locale en -> zh-CN while rejection placeholder is active.
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(composer.placeholder).toBe(
+      approvalUxZhCnShard.approvalUxLingerx.postRejectionPlaceholder,
+    );
+
+    // Clear rejection placeholder by typing and emptying -> restores zh-CN base, NOT stale English!
+    fireEvent.change(composer, { target: { value: "x" } });
+    fireEvent.change(composer, { target: { value: "" } });
+    expect(composer.placeholder).toBe("ZH:Alpha");
+
+    // Reject again in zh-CN, then switch room Alpha -> Beta -> Room Beta keeps its own placeholder!
+    await act(async () => {
+      await setLanguage("en");
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Don't allow" }));
+    });
+    expect(composer.placeholder).toBe(
+      "Tell the helper what to change or try instead\u2026",
+    );
+
+    view.rerender(
+      <StrictMode>
+        <LocaleRoomComposer card={null} roomId="room_beta" roomName="Beta" />
+      </StrictMode>,
+    );
+    expect(composer.placeholder).toBe("EN:Beta");
+    expect(composer).not.toHaveAttribute("data-approval-rejection-placeholder");
+  });
+
+  it("P1-4b: disables GraduatedAutonomyBanner Upgrade to auto-allow during cooldown and truncation and unlocks after expanding", async () => {
+    vi.useFakeTimers();
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const autonomyCard: DecisionMessageCard = {
+      card_type: "personal_notice",
+      decision_id: "dec_grad_1",
+      decision_owner: sponsor,
+      expires_at: futureIso(),
+      intent: "decision_requested",
+      kind: "runtime_permission",
+      requester: agent,
+      runtime_permission: {
+        autonomy: {
+          action_category: "shell.workspace_command",
+          can_remember: true,
+          clean_approval_streak: 3,
+          local_zero_egress: true,
+          required_streak: 3,
+          review_engine: "local_model",
+          risk_tier: "medium",
+          suggest_auto_allow: true,
+        },
+        input: JSON.stringify({
+          command:
+            "rsync -avz --delete ./dist/ deploy@staging-01.internal:/srv/app/current",
+        }),
+        kind: "code",
+        rationale: "Run workspace command.",
+        title: "Deploy staging bundle",
+        tool: "Bash",
+      },
+      status: "pending",
+      title: "Deploy staging bundle",
+      version: 1,
+    };
+
+    render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_grad" tenantId="tenant_1">
+          <RoomMessageCard
+            card={autonomyCard}
+            currentActorId={sponsor.id}
+            messageId="msg_grad_1"
+            onDecision={onDecision}
+            roomId="room_grad"
+            tenantId="tenant_1"
+          />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+
+    await flushLazyCard();
+    const upgradeBtn = screen.getByTestId("graduated-autonomy-upgrade-button");
+
+    // During 500ms cooldown -> disabled with cooldown attribute & title.
+    expect(upgradeBtn).toBeDisabled();
+    expect(upgradeBtn).toHaveAttribute("data-approval-cooldown", "active");
+    expect(upgradeBtn).toHaveAttribute("title", "Ready in a moment\u2026");
+    fireEvent.click(upgradeBtn);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // After 500ms cooldown, payload is still collapsed -> STILL disabled with expand guard tooltip.
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+    expect(upgradeBtn).toBeDisabled();
+    expect(upgradeBtn).toHaveAttribute("data-approval-expand-guard", "active");
+    expect(upgradeBtn).toHaveAttribute(
+      "title",
+      "Expand to review full details before approving",
+    );
+    fireEvent.click(upgradeBtn);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Expand details -> unlocks cleanly and submits remember=true approval.
+    fireEvent.click(screen.getByTestId("approval-expand-to-review-btn"));
+    expect(upgradeBtn).toBeEnabled();
+    expect(upgradeBtn).not.toHaveAttribute("title");
+    fireEvent.click(upgradeBtn);
+    expect(onDecision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        decision: "approve",
+        remember: true,
+        requestId: "dec_grad_1",
+      }),
+    );
+  });
+
+  it("P2-1 & P2-2: skips DOM observers when idle and keeps outbound draft unlocked after editing and returning to preview", async () => {
+    vi.useFakeTimers();
+
+    // P2-1: Zero focusin listeners / MutationObserver when room has no pending approvals.
+    const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+    const addDocListenerSpy = vi.spyOn(document, "addEventListener");
+    const idleView = render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_idle" tenantId="tenant_1">
+          <div data-testid="idle-room">No pending cards</div>
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+    expect(observeSpy).not.toHaveBeenCalled();
+    expect(
+      addDocListenerSpy.mock.calls.filter(([type]) => type === "focusin"),
+    ).toHaveLength(0);
+    idleView.unmount();
+    observeSpy.mockRestore();
+    addDocListenerSpy.mockRestore();
+
+    // P2-2: Editing a long outbound draft marks payload reviewed so returning to preview keeps Send unlocked.
+    render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_p22" tenantId="tenant_1">
+          <RoomMessageCard
+            card={makeLongOutboundDraftCard({ decision_id: "dec_p22" })}
+            currentActorId={sponsor.id}
+            messageId="msg_p22"
+            onDecision={vi.fn().mockResolvedValue(undefined)}
+            roomId="room_p22"
+            tenantId="tenant_1"
+          />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+    await flushLazyCard();
+    await flushTimers(APPROVAL_COOLDOWN_MS + 50);
+
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    expect(sendBtn).toBeDisabled();
+    expect(screen.getByTestId("approval-expand-guard")).toBeVisible();
+
+    // Enter Edit body, then return to Preview draft -> Send stays UNLOCKED without re-locking!
+    fireEvent.click(screen.getByRole("button", { name: "Edit body" }));
+    expect(screen.getByTestId("draft-outbound-editor")).toBeVisible();
+    expect(sendBtn).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview draft" }));
+    expect(screen.queryByTestId("approval-expand-guard")).toBeNull();
+    expect(sendBtn).toBeEnabled();
   });
 });

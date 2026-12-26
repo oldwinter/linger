@@ -9,6 +9,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { Icon } from "@/components/ui/icon";
@@ -134,6 +135,87 @@ interface ExpansionState {
   readonly open: boolean;
   readonly expandedOnce: boolean;
   readonly hasTrigger: boolean;
+}
+
+function useApprovalCardRegistration({
+  actionsRef,
+  actionsSignature,
+  cardDecisionId,
+  cardVersion,
+  containerRef,
+  cooldownActive,
+  denyReasonComposing,
+  draftEditing,
+  guardEnabled,
+  requiresExpandBeforeApprove,
+  scopeKey,
+  secondConfirmOpen,
+}: {
+  readonly actionsRef: RefObject<readonly ApprovalShortcutAction[]>;
+  readonly actionsSignature: string;
+  readonly cardDecisionId: string;
+  readonly cardVersion: number;
+  readonly containerRef: RefObject<HTMLDivElement | null>;
+  readonly cooldownActive: boolean;
+  readonly denyReasonComposing: boolean;
+  readonly draftEditing: boolean;
+  readonly guardEnabled: boolean;
+  readonly requiresExpandBeforeApprove: boolean;
+  readonly scopeKey: string;
+  readonly secondConfirmOpen: boolean;
+}) {
+  // Dedicated lifecycle effect: remove card ONLY on unmount, scope change, or !guardEnabled.
+  useEffect(() => {
+    if (!guardEnabled) {
+      removePendingApprovalCard(scopeKey, cardDecisionId);
+      return;
+    }
+    return () => {
+      removePendingApprovalCard(scopeKey, cardDecisionId);
+    };
+  }, [cardDecisionId, guardEnabled, scopeKey]);
+
+  // High-frequency metadata sync: updates in place without unregistering the card
+  // so existing registration order and room rejection placeholders are preserved.
+  useEffect(() => {
+    if (!guardEnabled) return;
+    const stableActions: ApprovalShortcutAction[] = actionsSignature
+      ? actionsRef.current.map((action, index) => ({
+          disabled: action.disabled,
+          id: action.id,
+          invoke: () => {
+            actionsRef.current[index]?.invoke();
+          },
+          kind: action.kind,
+          opensSecondConfirm: action.opensSecondConfirm,
+        }))
+      : [];
+    upsertPendingApprovalCard({
+      actions: stableActions,
+      cooldownActive,
+      decisionId: cardDecisionId,
+      denyReasonComposing,
+      draftEditing,
+      element: containerRef.current,
+      requiresExpandBeforeApprove,
+      scopeKey,
+      secondConfirmOpen,
+      version: cardVersion,
+    });
+  }, [
+    actionsRef,
+    actionsSignature,
+    cardDecisionId,
+    cardVersion,
+    containerRef,
+    cooldownActive,
+    denyReasonComposing,
+    draftEditing,
+    guardEnabled,
+    requiresExpandBeforeApprove,
+    scopeKey,
+    secondConfirmOpen,
+  ]);
 }
 
 /**
@@ -312,9 +394,24 @@ export function ApprovalUxCardProvider({
     expandTriggerRef.current?.();
   }, []);
 
-  const reportDraftEditing = useCallback((editing: boolean) => {
-    setDraftEditing((prev) => (prev === editing ? prev : editing));
-  }, []);
+  const reportDraftEditing = useCallback(
+    (editing: boolean) => {
+      setDraftEditing((prev) => (prev === editing ? prev : editing));
+      if (editing) {
+        setExpansion((prev) =>
+          prev.key === decisionKey && prev.expandedOnce
+            ? prev
+            : {
+                expandedOnce: true,
+                hasTrigger: prev.key === decisionKey ? prev.hasTrigger : false,
+                key: decisionKey,
+                open: prev.key === decisionKey ? prev.open : false,
+              },
+        );
+      }
+    },
+    [decisionKey],
+  );
 
   const reportSecondConfirmOpen = useCallback((open: boolean) => {
     setSecondConfirmOpen((prev) => (prev === open ? prev : open));
@@ -340,41 +437,12 @@ export function ApprovalUxCardProvider({
     [],
   );
 
-  useEffect(() => {
-    if (!guardEnabled || !actionsSignature) {
-      removePendingApprovalCard(scopeKey, card.decision_id);
-      return;
-    }
-    const stableActions: ApprovalShortcutAction[] = actionsRef.current.map(
-      (action, index) => ({
-        disabled: action.disabled,
-        id: action.id,
-        invoke: () => {
-          actionsRef.current[index]?.invoke();
-        },
-        kind: action.kind,
-        opensSecondConfirm: action.opensSecondConfirm,
-      }),
-    );
-    upsertPendingApprovalCard({
-      actions: stableActions,
-      cooldownActive,
-      decisionId: card.decision_id,
-      denyReasonComposing,
-      draftEditing,
-      element: containerRef.current,
-      requiresExpandBeforeApprove,
-      scopeKey,
-      secondConfirmOpen,
-      version: card.version,
-    });
-    return () => {
-      removePendingApprovalCard(scopeKey, card.decision_id);
-    };
-  }, [
+  useApprovalCardRegistration({
+    actionsRef,
     actionsSignature,
-    card.decision_id,
-    card.version,
+    cardDecisionId: card.decision_id,
+    cardVersion: card.version,
+    containerRef,
     cooldownActive,
     denyReasonComposing,
     draftEditing,
@@ -382,7 +450,7 @@ export function ApprovalUxCardProvider({
     requiresExpandBeforeApprove,
     scopeKey,
     secondConfirmOpen,
-  ]);
+  });
 
   const isKeyboardTarget =
     guardEnabled &&

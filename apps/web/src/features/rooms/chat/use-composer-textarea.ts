@@ -179,7 +179,10 @@ export function useComposerTextarea({
       textarea.dataset.approvalRejectionPlaceholder = "true";
       appliedRejectionPlaceholderRef.current = rejectionPlaceholderText;
     } else if (appliedRejectionPlaceholderRef.current !== null) {
-      if (basePlaceholderRef.current !== null) {
+      if (
+        basePlaceholderRef.current !== null &&
+        textarea.placeholder === appliedRejectionPlaceholderRef.current
+      ) {
         textarea.placeholder = basePlaceholderRef.current;
       }
       delete textarea.dataset.approvalRejectionPlaceholder;
@@ -188,7 +191,10 @@ export function useComposerTextarea({
 
     return () => {
       if (appliedRejectionPlaceholderRef.current !== null) {
-        if (basePlaceholderRef.current !== null) {
+        if (
+          basePlaceholderRef.current !== null &&
+          textarea.placeholder === appliedRejectionPlaceholderRef.current
+        ) {
           textarea.placeholder = basePlaceholderRef.current;
         }
         delete textarea.dataset.approvalRejectionPlaceholder;

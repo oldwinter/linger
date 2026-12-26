@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
+import { useOptionalApprovalUxCard } from "./approval-ux-lingerx/approval-ux-card-context";
+import { approvalUxMessages } from "./approval-ux-lingerx/approval-ux.messages";
 import { graduatedAutonomyMessages as m } from "./graduated-autonomy.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
 
@@ -54,7 +56,15 @@ export function GraduatedAutonomyBanner({
   onUpgradeAutoAllow,
 }: GraduatedAutonomyBannerProps) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
   if (!autonomy || typeof autonomy !== "object") return null;
+  const approveBlocked = Boolean(approvalUx?.approveBlocked);
+  const upgradeDisabled = disabled || approveBlocked;
+  const upgradeGuardTitle = approvalUx?.cooldownActive
+    ? t(approvalUxMessages.cooldownGuardedHint)
+    : approvalUx?.requiresExpandBeforeApprove
+      ? t(approvalUxMessages.expandToReviewHint)
+      : undefined;
   const showSuggestion =
     isPending &&
     canDecide &&
@@ -175,11 +185,20 @@ export function GraduatedAutonomyBanner({
             </span>
           </p>
           <Button
+            data-approval-cooldown={
+              approvalUx?.cooldownActive ? "active" : undefined
+            }
+            data-approval-expand-guard={
+              approvalUx?.requiresExpandBeforeApprove ? "active" : undefined
+            }
             data-testid="graduated-autonomy-upgrade-button"
             data-voice-risk="never"
-            disabled={disabled}
-            onClick={onUpgradeAutoAllow}
+            disabled={upgradeDisabled}
+            onClick={() => {
+              if (!upgradeDisabled) onUpgradeAutoAllow?.();
+            }}
             size="compact"
+            title={upgradeGuardTitle}
             tone="secondary"
           >
             {t(m.upgradeToAutoAllowAction)}

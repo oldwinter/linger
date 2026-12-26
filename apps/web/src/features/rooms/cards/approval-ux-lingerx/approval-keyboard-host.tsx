@@ -140,6 +140,7 @@ function isComposerCleanForShortcut(
 ): boolean {
   if (
     composer.disabled ||
+    Boolean(composer.textareaElement?.disabled) ||
     composer.submitting ||
     composer.voiceModeActive ||
     voiceActive ||
@@ -265,7 +266,12 @@ export function ApprovalKeyboardHost({
   }, [hasSelectedContextMessages, scopeKey, voiceActive]);
 
   // Keep desktop `<kbd>` hint visibility synced with composer, focus, and DOM overlays.
+  // Skip listeners and MutationObserver completely when the room has no pending approval card.
   useEffect(() => {
+    if (!activeCard) {
+      setRoomKeyboardShortcutsEligible(scopeKey, false);
+      return;
+    }
     const syncEligibility = () => {
       setRoomKeyboardShortcutsEligible(scopeKey, computeShortcutsEligible());
     };
@@ -287,6 +293,7 @@ export function ApprovalKeyboardHost({
           "aria-hidden",
           "aria-modal",
           "data-snooze-preset-open",
+          "disabled",
           "hidden",
           "inert",
           "open",
@@ -307,7 +314,7 @@ export function ApprovalKeyboardHost({
 
   // Capture-phase keydown listener enforcing all 8 approval shortcut guardrails.
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !activeCard) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       // Guardrail 2: Never fire during IME composition.
@@ -332,6 +339,21 @@ export function ApprovalKeyboardHost({
         card.denyReasonComposing ||
         card.draftEditing
       ) {
+        return;
+      }
+
+      // Guardrail 7b (strict alignment with hidden `<kbd>` hints):
+      // - While collapsed/truncated, do not intercept 1-4 or Enter at all so typing works normally.
+      // - During 500ms cooldown, block ALL keyboard shortcuts (approve, remember, deny, and secondary)
+      //   so rapid sequential keypresses cannot silently reject or discard while `<kbd>` hints are hidden.
+      if (card.requiresExpandBeforeApprove) {
+        return;
+      }
+      if (card.cooldownActive) {
+        if (isEnter) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
         return;
       }
 
@@ -369,24 +391,7 @@ export function ApprovalKeyboardHost({
       const targetAction = isEnter
         ? card.actions.find((action) => action.kind === "approve")
         : card.actions[digitIndex!];
-      if (!targetAction) return;
-
-      // Guardrail 7b: Block Approve shortcuts during 500ms cooldown or collapsed/truncated payload guard.
-      const isApproveAction =
-        targetAction.kind === "approve" ||
-        targetAction.kind === "approve_remember";
-      if (
-        isApproveAction &&
-        (card.cooldownActive || card.requiresExpandBeforeApprove)
-      ) {
-        if (isEnter || card.cooldownActive) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-        return;
-      }
-
-      if (targetAction.disabled) return;
+      if (!targetAction || targetAction.disabled) return;
 
       event.preventDefault();
       event.stopPropagation();
@@ -397,7 +402,7 @@ export function ApprovalKeyboardHost({
     return () => {
       window.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [hasSelectedContextMessages, scopeKey, voiceActive]);
+  }, [activeCard, hasSelectedContextMessages, scopeKey, voiceActive]);
 
   return (
     <ApprovalUxRoomScopeProvider value={scopeValue}>

@@ -92,20 +92,34 @@ export function useApprovalCooldown({
         mountedRef.current = false;
       };
     }
-    const waitMs = deadline - Date.now();
-    const timer = window.setTimeout(
-      () => {
+
+    let timerId: number | null = null;
+    const scheduleUnlockCheck = () => {
+      const remaining = deadline - Date.now();
+      const delayMs = remaining > 0 ? Math.max(1, Math.ceil(remaining)) : 0;
+      timerId = window.setTimeout(() => {
+        timerId = null;
         if (!mountedRef.current) return;
         const current = Date.now();
+        // Reschedule if the browser timer woke early before deadline.
+        if (current < deadline) {
+          scheduleUnlockCheck();
+          return;
+        }
         setClockState((prev) =>
           prev.now >= current ? prev : { ...prev, now: current },
         );
-      },
-      Math.max(0, waitMs),
-    );
+      }, delayMs);
+    };
+
+    scheduleUnlockCheck();
+
     return () => {
       mountedRef.current = false;
-      window.clearTimeout(timer);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
     };
   }, [active, deadline]);
 
