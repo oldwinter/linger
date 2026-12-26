@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
@@ -33,8 +34,10 @@ import {
   LOCAL_QUEUE_OWNER_KEY,
   localQueueStorageKey,
   type LocalQueueScope,
+  reconcileCommittedLocalQueueItem,
   resetLocalQueueMemoryForReloadTest,
   setLocalQueuePauseReason,
+  tryRemoveLocalQueueItem,
   updateLocalQueueRuntimeState,
 } from "./local-queue-storage";
 import { enqueueDeferredLocalQueue } from "./model-recovery-composer-slot";
@@ -7920,5 +7923,179 @@ describe("LocalQueueBar", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it("clears editingSessionId alongside editingItemId on every LocalQueueBar exit path under React.StrictMode (follow-up #2385)", () => {
+    const first = enqueueLocalQueueItem(SCOPE, { body: "First queued task" });
+    const second = enqueueLocalQueueItem(SCOPE, { body: "Second queued task" });
+    if (!first.ok || !second.ok) throw new Error("expected ok");
+    setLocalQueuePauseReason(SCOPE, "restored_after_reload");
+
+    const send = makeCommittingSendSpy();
+    const { rerender } = render(
+      <StrictMode>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={SCOPE}
+        />
+      </StrictMode>,
+    );
+
+    // 1. Confirm edit via Save button (after retry replacement re-keyed editingItemId !== editingSessionId).
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${first.item.id}`));
+    expect(getLocalQueueRuntimeState(SCOPE)).toMatchObject({
+      editingItemId: first.item.id,
+      editingSessionId: first.item.id,
+    });
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "First task revised" },
+    });
+    act(() => {
+      reconcileCommittedLocalQueueItem(SCOPE, first.item.id);
+    });
+    const rekeyedItemId = getLocalQueueRuntimeState(SCOPE).editingItemId!;
+    expect(rekeyedItemId).not.toBe(first.item.id);
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      first.item.id,
+    );
+
+    fireEvent.click(screen.getByTestId("local-queue-edit-save"));
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // 2. Confirm edit via Enter key.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "First task enter-saved" },
+    });
+    fireEvent.keyDown(screen.getByTestId("local-queue-edit-textarea"), {
+      key: "Enter",
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // 3. Cancel edit via Cancel button.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      rekeyedItemId,
+    );
+    fireEvent.click(screen.getByTestId("local-queue-edit-cancel"));
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // 4. Cancel edit via Escape key.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      rekeyedItemId,
+    );
+    fireEvent.keyDown(screen.getByTestId("local-queue-edit-textarea"), {
+      key: "Escape",
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // 5. Force exit via read-only permission downgrade (`canCompose={false}` -> exitEditingRuntime).
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "Unsaved before read-only" },
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      rekeyedItemId,
+    );
+    rerender(
+      <StrictMode>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose={false}
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={SCOPE}
+        />
+      </StrictMode>,
+    );
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // Restore compose permission.
+    rerender(
+      <StrictMode>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={SCOPE}
+        />
+      </StrictMode>,
+    );
+
+    // 6. Force exit on origin scope when switching to another room (`exitOriginScopeEditingRuntime`).
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "Unsaved before switching rooms" },
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      rekeyedItemId,
+    );
+    const otherScope: LocalQueueScope = {
+      ...SCOPE,
+      roomId: "room-other",
+    };
+    rerender(
+      <StrictMode>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={otherScope}
+        />
+      </StrictMode>,
+    );
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // Return to original scope.
+    rerender(
+      <StrictMode>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={SCOPE}
+        />
+      </StrictMode>,
+    );
+
+    // 7. Delete the item currently being edited -> clears both editingItemId and editingSessionId.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${rekeyedItemId}`));
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      rekeyedItemId,
+    );
+    act(() => {
+      tryRemoveLocalQueueItem(SCOPE, rekeyedItemId);
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
+
+    // 8. Clear the queue while editing the remaining item -> clears both editingItemId and editingSessionId.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${second.item.id}`));
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBe(
+      second.item.id,
+    );
+    fireEvent.click(screen.getByTestId("local-queue-clear"));
+    expect(getLocalQueueSnapshot(SCOPE).items).toEqual([]);
+    expect(getLocalQueueRuntimeState(SCOPE).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE).editingDraft).toBe("");
+    expect(getLocalQueueRuntimeState(SCOPE).editingSessionId).toBeUndefined();
   });
 });

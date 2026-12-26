@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
@@ -26,6 +26,11 @@ describe("Room drafts", () => {
       configurable: true,
       value: createTestStorage(),
     });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearRoomDrafts();
   });
 
   it("isolates drafts by Account, Tenant, Room, and optional Thread", () => {
@@ -392,6 +397,169 @@ describe("Room drafts", () => {
     expect(cleaned.contextMessages?.map((message) => message.id)).toEqual([
       "msg-valid",
     ]);
+  });
+
+  it("clears both storage and pendingDrafts when removeItem succeeds on all keys", () => {
+    const secondRoom = { ...firstRoom, roomId: "room-2" };
+    writeRoomComposerDraft(firstRoom, textDraft("persisted first"));
+    writeRoomComposerDraft(secondRoom, textDraft("persisted second"));
+    const firstKey = window.localStorage.key(0)!;
+    const secondKey = window.localStorage.key(1)!;
+    window.localStorage.setItem("unrelated-key", "stay");
+
+    // Seed an in-tab pending draft override for room-2 via a failed setItem.
+    const setItemSpy = vi
+      .spyOn(window.localStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+    writeRoomComposerDraft(secondRoom, textDraft("pending second"));
+    setItemSpy.mockRestore();
+
+    clearRoomDrafts();
+
+    expect(window.localStorage.getItem(firstKey)).toBeNull();
+    expect(window.localStorage.getItem(secondKey)).toBeNull();
+    expect(window.localStorage.getItem("unrelated-key")).toBe("stay");
+    expect(readRoomComposerDraft(firstRoom).body).toBe("");
+    expect(readRoomComposerDraft(secondRoom).body).toBe("");
+    expect(draftStorageEntries()).toEqual([]);
+    expect(hasRoomDrafts()).toBe(false);
+
+    // Proves pendingDrafts entries were deleted (not left as tombstones):
+    // a direct external write to storage is visible without being shadowed.
+    window.localStorage.setItem(
+      secondKey,
+      JSON.stringify({
+        body: "fresh external draft",
+        documentContexts: [],
+        documentReferences: [],
+        format: "linger-composer-draft-v3",
+        mentions: [],
+        skillReferences: [],
+      }),
+    );
+    expect(readRoomComposerDraft(secondRoom).body).toBe("fresh external draft");
+  });
+
+  it("preserves null tombstones in clearRoomDrafts when removeItem throws on all or partial keys (follow-up #2449)", () => {
+    const secondRoom = { ...firstRoom, roomId: "room-2" };
+    const thirdRoom = { ...firstRoom, roomId: "room-3" };
+    writeRoomComposerDraft(firstRoom, textDraft("stale room 1"));
+    writeRoomComposerDraft(secondRoom, textDraft("stale room 2"));
+    writeRoomComposerDraft(thirdRoom, textDraft("stale room 3"));
+    const key1 = "linger.room-composer-draft:account-1:tenant-1:room-1";
+    const key2 = "linger.room-composer-draft:account-1:tenant-1:room-2";
+    const key3 = "linger.room-composer-draft:account-1:tenant-1:room-3";
+
+    // Also put an unsaved in-tab update on room-2 and an existing null tombstone on room-3.
+    const setItemSpy = vi
+      .spyOn(window.localStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+    writeRoomComposerDraft(secondRoom, textDraft("pending room 2"));
+    setItemSpy.mockRestore();
+
+    const originalRemoveItem = window.localStorage.removeItem.bind(
+      window.localStorage,
+    );
+    const removeSpy = vi
+      .spyOn(window.localStorage, "removeItem")
+      .mockImplementation((key: string) => {
+        if (key === key3) {
+          throw new DOMException("Storage restricted", "SecurityError");
+        }
+        originalRemoveItem(key);
+      });
+    // Establish an existing null tombstone on room-3 while stale value stays in storage.
+    writeRoomComposerDraft(thirdRoom, textDraft(""));
+    expect(readRoomComposerDraft(thirdRoom).body).toBe("");
+    expect(window.localStorage.getItem(key3)).not.toBeNull();
+
+    // Now fail removeItem on key1 (QuotaExceededError) and key3 (SecurityError), while key2 succeeds!
+    removeSpy.mockImplementation((key: string) => {
+      if (key === key1) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      if (key === key3) {
+        throw new DOMException("Storage restricted", "SecurityError");
+      }
+      originalRemoveItem(key);
+    });
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeRoomComposerDrafts(listener);
+    expect(() => clearRoomDrafts()).not.toThrow();
+    unsubscribe();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Failed keys stay on disk, yet null tombstones prevent stale draft resurrection!
+    expect(window.localStorage.getItem(key1)).not.toBeNull();
+    expect(window.localStorage.getItem(key3)).not.toBeNull();
+    expect(readRoomComposerDraft(firstRoom).body).toBe("");
+    expect(readRoomComposerDraft(secondRoom).body).toBe("");
+    expect(readRoomComposerDraft(thirdRoom).body).toBe("");
+    expect(draftStorageEntries()).toEqual([]);
+    expect(hasRoomDrafts()).toBe(false);
+    expect(
+      draftKeysByRoom(
+        draftStorageEntries(),
+        firstRoom.accountId,
+        firstRoom.tenantId,
+      ).size,
+    ).toBe(0);
+
+    // Succeeded key2 was removed from BOTH storage AND pendingDrafts (no lingering tombstone).
+    expect(window.localStorage.getItem(key2)).toBeNull();
+    window.localStorage.setItem(
+      key2,
+      JSON.stringify({
+        body: "external write on cleared room 2",
+        documentContexts: [],
+        documentReferences: [],
+        format: "linger-composer-draft-v3",
+        mentions: [],
+        skillReferences: [],
+      }),
+    );
+    expect(readRoomComposerDraft(secondRoom).body).toBe(
+      "external write on cleared room 2",
+    );
+
+    // Once removeItem recovers, a subsequent clearRoomDrafts removes disk keys and tombstones cleanly.
+    removeSpy.mockRestore();
+    clearRoomDrafts();
+    expect(window.localStorage.getItem(key1)).toBeNull();
+    expect(window.localStorage.getItem(key2)).toBeNull();
+    expect(window.localStorage.getItem(key3)).toBeNull();
+    expect(hasRoomDrafts()).toBe(false);
+  });
+
+  it("keeps null tombstones when localStorage getter throws SecurityError during clearRoomDrafts", () => {
+    const storage = window.localStorage;
+    writeRoomComposerDraft(firstRoom, textDraft("stale on disk"));
+    const setItemSpy = vi.spyOn(storage, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    writeRoomComposerDraft(firstRoom, textDraft("pending in tab"));
+    setItemSpy.mockRestore();
+
+    defineGlobalProperty(window, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("Blocked", "SecurityError");
+      },
+    });
+    expect(() => clearRoomDrafts()).not.toThrow();
+
+    defineGlobalProperty(window, "localStorage", {
+      configurable: true,
+      value: storage,
+    });
+    expect(readRoomComposerDraft(firstRoom).body).toBe("");
+    expect(draftStorageEntries()).toEqual([]);
+    expect(hasRoomDrafts()).toBe(false);
   });
 });
 
