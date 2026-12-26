@@ -733,6 +733,106 @@ describe("PowerAwakeLingerxModule", () => {
     await paused.host.stop("quit");
   });
 
+  it("keeps live herdr work in the source set while manual and low-battery pauses hold", async () => {
+    const h = await createHarness({
+      batteryReading: { supported: true, onBattery: false, percent: 85 },
+      herdrCoreWorkingIds: ["local/active"],
+      herdrCoreWatchOnline: true,
+    });
+    expect(h.blocker.active.size).toBe(1);
+
+    h.guard.setTemporaryPause(true);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      activeRunCount: 1,
+      blocking: false,
+    });
+    expect(h.guard.activeRunIds()).toContain("herdr:local/active");
+    h.host.ctx.bus.emit("power.changed");
+    expect(h.guard.snapshot().effectiveState).toBe("paused_manual");
+    expect(h.guard.activeRunIds()).toContain("herdr:local/active");
+
+    h.guard.setTemporaryPause(false);
+    expect(h.guard.snapshot().effectiveState).toBe("blocking");
+    expect(h.blocker.active.size).toBe(1);
+
+    h.guard.setBatteryReading({
+      supported: true,
+      onBattery: true,
+      percent: 19,
+    });
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_low_battery",
+      activeRunCount: 1,
+      blocking: false,
+    });
+    expect(h.guard.activeRunIds()).toContain("herdr:local/active");
+
+    h.guard.setBatteryReading({
+      supported: true,
+      onBattery: false,
+      percent: 19,
+    });
+    expect(h.guard.snapshot().effectiveState).toBe("blocking");
+    expect(h.blocker.active.size).toBe(1);
+    await h.host.stop("quit");
+  });
+
+  it("keeps manual pause active when a herdr settle placeholder overlaps another source", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = await createHarness({
+      herdrCoreWorkingIds: ["local/settling"],
+      herdrCoreWatchOnline: true,
+    });
+    h.setDaemonCounts(1, 0);
+    await h.guard.reconcileNow();
+    h.setHerdrCore([], true);
+    expect(vi.getTimerCount()).toBe(1);
+
+    h.guard.setTemporaryPause(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      activeRunCount: 1,
+      blocking: false,
+    });
+    expect(h.guard.activeRunIds()).toEqual(["daemon:op:1"]);
+
+    h.host.ctx.bus.emit("power.changed");
+    await h.guard.reconcileNow();
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(h.blocker.active.size).toBe(0);
+    await h.host.stop("quit");
+  });
+
+  it("ignores late herdr activity frames after Gateway Mode has reset the source", async () => {
+    let gateway = false;
+    const h = await createHarness({
+      isGatewayMode: () => gateway,
+      herdrCoreWorkingIds: ["local/before-gateway"],
+      herdrCoreWatchOnline: true,
+    });
+    expect(h.blocker.active.size).toBe(1);
+
+    gateway = true;
+    h.host.ctx.bus.emit("gateway-mode.changed");
+    await h.guard.reconcileNow();
+    expect(h.blocker.active.size).toBe(0);
+    expect(h.guard.activeRunIds()).not.toContain("herdr:local/before-gateway");
+
+    h.setHerdrCore(["local/late-frame"], true);
+    expect(h.blocker.active.size).toBe(0);
+    expect(h.guard.activeRunIds()).not.toContain("herdr:local/late-frame");
+    expect(h.guard.snapshot().activeRunCount).toBe(0);
+    await h.host.stop("quit");
+  });
+
   it("releases immediately when terminal-workspace is disabled and keeps old daemons on pocket fallback", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const disabled = await createHarness({
@@ -768,6 +868,10 @@ describe("PowerAwakeLingerxModule", () => {
     dynamic.host.ctx.bus.emit("core-modules.changed");
     expect(dynamic.blocker.active.size).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+    dynamic.host.ctx.config.update({ coreModules: { disabledIds: [] } });
+    dynamic.host.ctx.bus.emit("core-modules.changed");
+    await dynamic.guard.reconcileNow();
+    expect(dynamic.blocker.active.size).toBe(1);
     await dynamic.host.stop("quit");
   });
 });

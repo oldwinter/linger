@@ -706,6 +706,8 @@ export class PowerAwakeLingerxModule implements Module {
           this.#clearHerdrCoreSettleTimer();
           this.#setSourceRuns("daemon:herdr-core", []);
           this.#evaluate({ immediateRelease: true });
+        } else {
+          void this.reconcileNow();
         }
       }),
     );
@@ -932,11 +934,15 @@ export class PowerAwakeLingerxModule implements Module {
   setTemporaryPause(paused: boolean): PowerAwakeStateSnapshot {
     if (this.#stopped || this.#quitting) return this.snapshot();
     if (paused && this.#herdrCoreSettleTimer) {
+      // A settling Herdr frame is only a stale placeholder. Clear it before
+      // deciding whether manual pause should remain active for other sources.
       this.#clearHerdrCoreSource();
-      this.#temporarilyPaused = false;
-      this.#releaseBlockerNow("temporary_pause");
-      this.#emitIfChanged();
-      return this.snapshot();
+      if (this.#countUniqueActiveRuns() === 0) {
+        this.#temporarilyPaused = false;
+        this.#releaseBlockerNow("temporary_pause");
+        this.#emitIfChanged();
+        return this.snapshot();
+      }
     }
     const activeRunCount = this.#countUniqueActiveRuns();
     if (paused && activeRunCount === 0 && this.#releaseTimer !== undefined) {
@@ -1349,6 +1355,14 @@ export class PowerAwakeLingerxModule implements Module {
     workingIDs: readonly string[],
     watchOnline?: boolean,
   ): void {
+    if (
+      this.#optional<GatewayModeController>(
+        "GatewayModeController",
+      )?.isGatewayMode()
+    ) {
+      this.#clearHerdrCoreSource();
+      return;
+    }
     if (watchOnline === false) {
       if (this.#clearHerdrCoreSource()) {
         this.#evaluate({ immediateRelease: true });
@@ -1828,7 +1842,11 @@ export class PowerAwakeLingerxModule implements Module {
     // Immediate release conditions (zero debounce): off, low-battery pause, or manual pause.
     if (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) {
       this.#clearReleaseTimer();
-      this.#clearHerdrCoreSource();
+      // Preserve a live Herdr source while paused. Only a source accompanied
+      // by the settle timer is a stale 45s placeholder that may be discarded.
+      if (this.#herdrCoreSettleTimer) {
+        this.#clearHerdrCoreSource();
+      }
       this.#releaseBlockerNow(
         mode === "off"
           ? "mode_off"
