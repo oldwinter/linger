@@ -1262,6 +1262,34 @@ describe("bounded chat samples", () => {
     }
   });
 
+  it("counts a planned cancellation by closing the reader before aborting the request", async () => {
+    const events: string[] = [];
+    vi.stubGlobal("fetch", async (_url, { signal }) => {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(delta));
+            signal.addEventListener("abort", () => {
+              events.push("abort");
+              controller.error(signal.reason);
+            });
+          },
+          cancel() {
+            events.push("cancel");
+          },
+        }),
+      );
+    });
+    try {
+      const sample = await runChatProbe(arg[0], "", "llm", true);
+      expect(sample).toMatchObject({ ok: true, cancelled: true });
+      expect(sample.incomplete).toBeUndefined();
+      expect(events).toEqual(["cancel", "abort"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("aborts a keepalive-only body at the sampling boundary", async () => {
     vi.useFakeTimers();
     try {

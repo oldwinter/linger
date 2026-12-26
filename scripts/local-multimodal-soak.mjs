@@ -1618,7 +1618,8 @@ export async function runChatProbe(
         lastContentMs = arrived;
         contentChunks++;
         if (cancelMidStream) {
-          controller.abort();
+          // Returning cancels the reader. Leave the abort to finally so it
+          // cannot error the open stream while the iterator is closing.
           return { ok: true, cancelled: true, ttftMs };
         }
       }
