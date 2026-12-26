@@ -503,10 +503,10 @@ func encodeRFC2047Subject(subject string) string {
 	}
 
 	for _, r := range subject {
-		n := utf8.EncodeRune(runeBuf[:], r)
+		runeBytes := utf8.AppendRune(runeBuf[:0], r)
 		enc := encodedRune[:0]
-		for i := range n {
-			enc = encodeQByte(enc, runeBuf[i])
+		for _, b := range runeBytes {
+			enc = encodeQByte(enc, b)
 		}
 		if len(cur) > 0 && len(cur)+len(enc) > maxPayload {
 			flush()
