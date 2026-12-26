@@ -354,8 +354,8 @@ func (s *PerfRollupStore) Summary(windowDays int) (PerfRollupSummary, error) {
 }
 
 // SummaryWithEngineResolver aggregates per-model performance across windowDays
-// (7 or 30), reclassifying legacy rows stamped with empty/"local" engines
-// without mutating existing SQLite schemas.
+// (7 or 30), reclassifying legacy rows stamped with empty/"local"/"other"
+// engines without mutating existing SQLite schemas.
 func (s *PerfRollupStore) SummaryWithEngineResolver(
 	windowDays int,
 	resolveEngine func(modelID, storedEngine string) string,
@@ -469,7 +469,7 @@ WHERE day >= ?
 		} else {
 			r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
 		}
-		r.legacyProxy = r.resolved == "proxy" && strings.EqualFold(strings.TrimSpace(r.storedEngine), "local")
+		r.legacyProxy = r.resolved == "proxy" && isLegacyLocalDefaultEngine(r.storedEngine)
 		if !r.legacyProxy && isConcreteRollupEngine(r.resolved) {
 			if concreteEngines[r.modelID] == nil {
 				concreteEngines[r.modelID] = make(map[string]struct{})
@@ -496,10 +496,11 @@ WHERE day >= ?
 	rawToMerged := make(map[modelKey]modelKey, len(rawRows))
 	for i := range rawRows {
 		r := &rawRows[i]
-		// If a legacy "local" row fell back to generic "proxy" and the same
-		// model already has a single concrete engine in this window (e.g.
-		// post-upgrade "antigravity" or an uninstalled local model's "omlx"),
-		// fold them cleanly instead of splitting the model into two rows.
+		// If a legacy empty/"local"/"other" row fell back to generic "proxy"
+		// and the same model already has a single concrete engine in this
+		// window (e.g. post-upgrade "antigravity" or an uninstalled local
+		// model's "omlx"), fold them cleanly instead of splitting the model
+		// into two rows.
 		if r.legacyProxy && len(concreteEngines[r.modelID]) == 1 {
 			for onlyEngine := range concreteEngines[r.modelID] {
 				r.resolved = onlyEngine
@@ -823,6 +824,15 @@ func classifyRollupEngineFromClient(client string) string {
 
 func isConcreteRollupEngine(engine string) bool {
 	return CanonicalConcreteEngine(engine) != ""
+}
+
+func isLegacyLocalDefaultEngine(storedEngine string) bool {
+	switch strings.ToLower(strings.TrimSpace(storedEngine)) {
+	case "", "local", "other":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeRollupEngine(modelID, engine, client string) string {
