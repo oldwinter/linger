@@ -213,7 +213,7 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 
 ### 11. 冷启动异常、PostgreSQL 磁盘耗尽与浏览器网站数据受限
 
-- **桌面端冷启动超时或启动中断**：不再停留白屏，会自动呈现独立恢复页（**Local Service Recovery**），完整保留所有对话、设置与本地文件。可等待自动重试倒计时、按 `Enter` 点击 **Restart Local Service**，或展开 **View diagnostic details** 查看脱敏阶段/错误码并点击 **Open Logs** / **Save Diagnostics**；仅在反复重启仍无法启动时再使用 **Set Up Again** 复查配置（绝不删除数据）。
+- **桌面端冷启动超时或启动中断**：不再停留白屏，会自动呈现独立恢复页（**Local Service Recovery**），完整保留所有对话、设置与本地文件。遇到可自动恢复的超时，系统默认最多重试两次，第一次等待 2 秒，第二次等待 5 秒。要手动重试，请按 `Enter` 或点击 **Restart Local Service**。展开 **View diagnostic details** 可查看脱敏阶段和错误码，并可点击 **Open Logs** / **Save Diagnostics**。仅在反复重启仍无法启动时再使用 **Set Up Again** 复查配置（绝不删除数据）。
 - **本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`）**：当系统盘或工作区磁盘剩余空间耗尽导致本地数据库暂停时，启动恢复页会明确显示 **Your disk is full（磁盘空间已满）** 并阻止误触发重置向导。**请保持 LingerX 数据目录原位不动**，将其他大文件移至外部磁盘或清理出足够可用空间后，点击 **Restart Local Service** 即可安全恢复。
 - **浏览器提示“网站数据已被阻止”**：独立浏览器访问 Web 端若禁用了站点 Cookie 或本地存储，登录与文档会话将无法持久化。请在浏览器地址栏/隐私设置中允许该站点使用 Cookie 和网站数据后刷新重试（文档本地存储异常时也会自动尝试安全恢复会话）。
 
