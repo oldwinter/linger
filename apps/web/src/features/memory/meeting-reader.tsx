@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   Fragment,
+  Suspense,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -137,6 +138,13 @@ import { scrollKeepingTheRecording } from "./scroll-keeping-the-recording";
 import { useMeetingActionTrack } from "./use-meeting-action-track";
 import { nameTranscriptSpeakers } from "./name-transcript";
 import { useSpeakerNames } from "@/features/rooms/voice-control/speaker-names";
+import { meetingWorkspaceEntryMessages as mwEntry } from "./meeting-workspace-lingerx/meeting-workspace-entry.messages";
+import {
+  LazyMeetingMemoPanel,
+  LazyMeetingPrivacyShareDialog,
+  LazyMeetingSummaryControls,
+  LazyMeetingTranscriptCorrector,
+} from "./meeting-workspace-lingerx/meeting-workspace-lazy";
 
 const meetingSummaryHiddenSectionTitles = [
   "CRM Evidence Cache",
@@ -152,7 +160,13 @@ function hasNonEmptyId(value: string | null | undefined): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-export type MeetingTab = "summary" | "transcript";
+export type MeetingTab = "summary" | "transcript" | "memo";
+
+const MEETING_TABS: readonly { id: MeetingTab; label: Message<string> }[] = [
+  { id: "summary", label: m.summary },
+  { id: "transcript", label: m.transcript },
+  { id: "memo", label: mwEntry.memoTab },
+];
 
 /**
  * One page per meeting: Summary and Transcript share the reading area as two
@@ -570,10 +584,18 @@ export function MeetingReader({
       resolveLink={resolveLink}
     />
   );
-  const tabs: Array<{ id: MeetingTab; label: Message<string> }> = [
-    { id: "summary", label: m.summary },
-    { id: "transcript", label: m.transcript },
-  ];
+  const [splitMemoOpen, setSplitMemoOpen] = useState(false);
+  const [privacyShareOpen, setPrivacyShareOpen] = useState(false);
+  const [transcriptMode, setTranscriptMode] = useState<
+    "reading" | "correcting"
+  >("reading");
+  const [workspaceEntryId, setWorkspaceEntryId] = useState(entry.id);
+  if (workspaceEntryId !== entry.id) {
+    setWorkspaceEntryId(entry.id);
+    setPrivacyShareOpen(false);
+    setTranscriptMode("reading");
+  }
+  const tabs = MEETING_TABS;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   function handleTabKeyDown(
     event: ReactKeyboardEvent<HTMLButtonElement>,
@@ -713,7 +735,7 @@ export function MeetingReader({
   return (
     <article
       aria-label={t(m.meeting)}
-      className="meeting-document mx-auto w-full max-w-4xl px-5 py-7 md:px-10"
+      className={`meeting-document mx-auto w-full px-5 py-7 md:px-10 ${splitMemoOpen && tab !== "memo" ? "max-w-6xl" : "max-w-4xl"}`}
       data-meeting-surface
       ref={articleRef}
     >
@@ -751,11 +773,20 @@ export function MeetingReader({
             {t(m.copyLink)}
           </Button>
           {meeting.summary_ready ? (
-            <MeetingShareAction
-              entry={entry}
-              key={entry.id}
-              tenantId={tenantId}
-            />
+            <>
+              <Button
+                onClick={() => setPrivacyShareOpen(true)}
+                size="compact"
+                tone="ghost"
+              >
+                {t(mwEntry.shareAction)}
+              </Button>
+              <MeetingShareAction
+                entry={entry}
+                key={entry.id}
+                tenantId={tenantId}
+              />
+            </>
           ) : null}
           {onAskAnotherMe ? (
             <Button onClick={onAskAnotherMe} size="compact" tone="secondary">
@@ -778,7 +809,18 @@ export function MeetingReader({
           tenantId={tenantId}
         />
       ) : null}
-      <div className="flex items-end justify-between gap-4 border-b border-app-border">
+      {privacyShareOpen ? (
+        <Suspense fallback={null}>
+          <LazyMeetingPrivacyShareDialog
+            captureId={meeting.capture_id}
+            onClose={() => setPrivacyShareOpen(false)}
+            summaryMarkdown={summaryMarkdown}
+            tenantId={tenantId}
+            title={heading}
+          />
+        </Suspense>
+      ) : null}
+      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2 border-b border-app-border">
         <div
           aria-label={t(m.views)}
           className="flex items-center gap-5"
@@ -808,8 +850,24 @@ export function MeetingReader({
             </button>
           ))}
         </div>
-        {tab === "summary" && meeting.summary_ready && pageT ? (
-          <div className="pb-1.5">
+        <div className="flex items-center gap-2 pb-1.5">
+          {tab !== "memo" ? (
+            <span className="hidden lg:inline-flex">
+              <Button
+                aria-pressed={splitMemoOpen}
+                onClick={() => setSplitMemoOpen((current) => !current)}
+                size="compact"
+                tone={splitMemoOpen ? "secondary" : "ghost"}
+              >
+                {t(
+                  splitMemoOpen
+                    ? mwEntry.splitViewExit
+                    : mwEntry.splitViewToggle,
+                )}
+              </Button>
+            </span>
+          ) : null}
+          {tab === "summary" && meeting.summary_ready && pageT ? (
             <Button
               size="compact"
               tone="secondary"
@@ -838,15 +896,37 @@ export function MeetingReader({
             >
               {t(m.downloadSummary)}
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
       <div
         aria-labelledby={`meeting-tab-${tab}`}
-        className="pt-5"
+        className={
+          splitMemoOpen && tab !== "memo"
+            ? "relative min-h-96 pt-5 lg:pr-96"
+            : "pt-5"
+        }
         id={`meeting-${tab}`}
         role="tabpanel"
       >
+        {tab === "summary" ? (
+          <Suspense fallback={null}>
+            <LazyMeetingSummaryControls
+              captureId={meeting.capture_id}
+              entryId={entry.id}
+              summaryReady={meeting.summary_ready}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
+        {tab === "memo" ? (
+          <Suspense fallback={null}>
+            <LazyMeetingMemoPanel
+              captureId={meeting.capture_id}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
         {tab === "summary" ? (
           meeting.summary_ready && !pageT ? (
             <DocumentBodySkeleton />
@@ -1036,48 +1116,82 @@ export function MeetingReader({
           </div>
         )}
         {tab === "transcript" ? (
-          transcriptDocumentId && transcriptVersionId ? (
-            <>
-              <MeetingVersionReader
-                key={`${transcriptDocumentId}:${transcriptVersionId}`}
+          <>
+            <Suspense fallback={null}>
+              <LazyMeetingTranscriptCorrector
                 captureId={meeting.capture_id}
-                documentId={transcriptDocumentId}
-                filename="transcript.md"
-                meetingLineUrl={(seconds) =>
-                  new URL(
-                    meetingLineOpenUrl(
-                      meetingPath(tenantId, entry.id),
-                      seconds,
-                    ),
-                    window.location.origin,
-                  ).toString()
-                }
-                onEditTranscript={() =>
-                  setTranscriptEditorOpen((open) => !open)
+                mode={transcriptMode}
+                onModeChange={setTranscriptMode}
+                onSeek={
+                  hasRecording
+                    ? (seconds) =>
+                        setPlayFromState((current) => ({
+                          at: seconds,
+                          entryId: entry.id,
+                          request: (current?.request ?? 0) + 1,
+                        }))
+                    : undefined
                 }
                 spokenSeconds={spokenSeconds}
-                transcriptEditorOpen={transcriptEditorOpen}
-                variant="document"
-                versionId={transcriptVersionId}
+                tenantId={tenantId}
               />
-              {transcriptEditorOpen ? (
-                <MeetingTranscriptEditor
-                  client={client}
-                  recordingDocumentId={
-                    hasRecording ? recordingDocumentId : undefined
-                  }
-                  recordingFilename={recordingFilename}
-                  recordingVersionId={
-                    hasRecording ? recordingVersionId : undefined
-                  }
-                  transcriptDocumentId={transcriptDocumentId}
-                  transcriptVersionId={transcriptVersionId}
-                />
-              ) : null}
-            </>
-          ) : (
-            <p className="text-sm text-app-muted">{t(m.fileUnavailable)}</p>
-          )
+            </Suspense>
+            {transcriptDocumentId && transcriptVersionId ? (
+              <>
+                {transcriptMode === "reading" ? (
+                  <MeetingVersionReader
+                    key={`${transcriptDocumentId}:${transcriptVersionId}`}
+                    captureId={meeting.capture_id}
+                    documentId={transcriptDocumentId}
+                    filename="transcript.md"
+                    meetingLineUrl={(seconds) =>
+                      new URL(
+                        meetingLineOpenUrl(
+                          meetingPath(tenantId, entry.id),
+                          seconds,
+                        ),
+                        window.location.origin,
+                      ).toString()
+                    }
+                    onEditTranscript={() =>
+                      setTranscriptEditorOpen((open) => !open)
+                    }
+                    spokenSeconds={spokenSeconds}
+                    transcriptEditorOpen={transcriptEditorOpen}
+                    variant="document"
+                    versionId={transcriptVersionId}
+                  />
+                ) : null}
+                {transcriptEditorOpen ? (
+                  <MeetingTranscriptEditor
+                    client={client}
+                    recordingDocumentId={
+                      hasRecording ? recordingDocumentId : undefined
+                    }
+                    recordingFilename={recordingFilename}
+                    recordingVersionId={
+                      hasRecording ? recordingVersionId : undefined
+                    }
+                    transcriptDocumentId={transcriptDocumentId}
+                    transcriptVersionId={transcriptVersionId}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <p className="text-sm text-app-muted">{t(m.fileUnavailable)}</p>
+            )}
+          </>
+        ) : null}
+        {splitMemoOpen && tab !== "memo" ? (
+          <div className="hidden lg:absolute lg:top-5 lg:right-0 lg:block lg:w-80">
+            <Suspense fallback={null}>
+              <LazyMeetingMemoPanel
+                captureId={meeting.capture_id}
+                compact
+                tenantId={tenantId}
+              />
+            </Suspense>
+          </div>
         ) : null}
       </div>
     </article>
