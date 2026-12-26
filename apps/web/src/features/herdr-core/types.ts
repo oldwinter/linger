@@ -127,6 +127,86 @@ export type HerdrCorePinsUpdateRequest =
 export type HerdrCoreMutesPinsResponse =
   components["schemas"]["HerdrCoreMutesPinsResponse"];
 
+export type HerdrCoreScheduledSendItem =
+  components["schemas"]["HerdrCoreScheduledSendItem"];
+
+export interface HerdrCoreScheduledSendListQuery {
+  readonly address?: string;
+}
+
+export type HerdrCoreScheduledSendListResponse =
+  components["schemas"]["HerdrCoreScheduledSendListResponse"];
+
+export type HerdrCoreScheduledSendPutRequest =
+  components["schemas"]["HerdrCoreScheduledSendPutRequest"];
+
+export type HerdrCoreScheduledSendPutResponse =
+  components["schemas"]["HerdrCoreScheduledSendPutResponse"];
+
+export interface HerdrCoreScheduledSendDeleteQuery {
+  readonly id?: string;
+  readonly address?: string;
+}
+
+export type HerdrCoreScheduledSendDeleteResponse =
+  components["schemas"]["HerdrCoreScheduledSendDeleteResponse"];
+
+export type HerdrCoreScheduleResumeRequest =
+  components["schemas"]["HerdrCoreScheduleResumeRequest"];
+
+export type HerdrCoreScheduledResumeItem =
+  components["schemas"]["HerdrCoreScheduledResumeItem"];
+
+export type HerdrCoreScheduleResumeResponse =
+  components["schemas"]["HerdrCoreScheduleResumeResponse"];
+
+export type HerdrCoreScheduleResumeDeleteResponse =
+  components["schemas"]["HerdrCoreScheduleResumeDeleteResponse"];
+
+export type HerdrCoreModelOption =
+  components["schemas"]["HerdrCoreModelOption"];
+
+export interface HerdrCoreModelsQuery {
+  readonly agent?: string;
+  readonly cwd?: string;
+  readonly fast?: boolean;
+}
+
+export type HerdrCoreModelsResponse =
+  components["schemas"]["HerdrCoreModelsResponse"];
+
+export type HerdrCorePermissionModeRequest =
+  components["schemas"]["HerdrCorePermissionModeRequest"];
+
+export type HerdrCorePermissionModeResponse =
+  components["schemas"]["HerdrCorePermissionModeResponse"];
+
+export interface HerdrCoreRecapQuery {
+  readonly address: string;
+  readonly away_seconds?: number;
+}
+
+export type HerdrCoreRecapRequest =
+  components["schemas"]["HerdrCoreRecapRequest"];
+
+export type HerdrCoreRecapResponse =
+  components["schemas"]["HerdrCoreRecapResponse"];
+
+export type HerdrCoreRepliesRequest =
+  components["schemas"]["HerdrCoreRepliesRequest"];
+
+export type HerdrCoreRepliesResponse =
+  components["schemas"]["HerdrCoreRepliesResponse"];
+
+export interface HerdrCoreLandedQuery {
+  readonly cwd: string;
+  readonly branch?: string;
+  readonly base?: string;
+}
+
+export type HerdrCoreLandedResponse =
+  components["schemas"]["HerdrCoreLandedResponse"];
+
 export interface HerdrCoreConversationQuery {
   readonly address: string;
   readonly before?: number;

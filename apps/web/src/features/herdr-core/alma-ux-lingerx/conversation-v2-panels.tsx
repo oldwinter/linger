@@ -765,6 +765,8 @@ export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
 export interface ConversationContextPillProps {
   readonly settings?: HerdrCoreConversationSettings;
   readonly simple: boolean;
+  readonly hideModel?: boolean;
+  readonly hidePermission?: boolean;
 }
 
 /**
@@ -776,11 +778,13 @@ export interface ConversationContextPillProps {
 export const ConversationContextPill = memo(function ConversationContextPill({
   settings,
   simple,
+  hideModel = false,
+  hidePermission = false,
 }: ConversationContextPillProps) {
   const t = useT();
   if (!settings) return null;
 
-  const model = settings.model?.trim() || "";
+  const model = hideModel ? "" : settings.model?.trim() || "";
   const hasTokens =
     typeof settings.context_tokens === "number" &&
     Number.isFinite(settings.context_tokens) &&
@@ -791,7 +795,8 @@ export const ConversationContextPill = memo(function ConversationContextPill({
 
   const effort = !simple ? settings.effort?.trim() || "" : "";
   const gitBranch = !simple ? settings.git_branch?.trim() || "" : "";
-  const permissionMode = !simple ? settings.permission_mode?.trim() || "" : "";
+  const permissionMode =
+    !simple && !hidePermission ? settings.permission_mode?.trim() || "" : "";
 
   if (!model && !formattedTokens && !effort && !gitBranch && !permissionMode) {
     return null;
