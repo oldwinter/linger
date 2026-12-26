@@ -114,6 +114,47 @@ describe("Room Message delivery identity", () => {
     expect(result.current.outgoing).toEqual([]);
   });
 
+  it("retries a reviewed interrupted row once with its original file and key", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const joined = "2026-12-24T10:00:00Z";
+    const initial = [{ actor_id: "me", joined_at: joined }];
+    const next = [...initial, { actor_id: "new", joined_at: joined }];
+    const original = {
+      ...persistedIntent(scope, "one", "Shared"),
+      attachmentInputs: [{ clientId: "file", file: new File(["a"], "a.txt") }],
+      expectedMembership: initial,
+      uploadAttempts: [2],
+    };
+    await store.put(original);
+    const send = vi.fn<RoomMessageSender["createMessage"]>().mockResolvedValue({
+      message: committedMessage(),
+      presentation: { attachments: [], mentions: [] },
+    });
+    const { result } = renderStoredDelivery(store, send);
+    await waitFor(() =>
+      expect(result.current.outgoing[0]?.status).toBe("unknown"),
+    );
+    const row = result.current.outgoing[0]!;
+    expect(row.error).toBeTruthy();
+    await act(async () => result.current.retryReviewed({ ...row }, next));
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => {
+      result.current.retryReviewed(row, next);
+      result.current.retryReviewed(row, next);
+    });
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        attachments: original.attachmentInputs,
+        expectedMembership: next,
+        idempotencyKey: original.idempotencyKey,
+        uploadAttempts: [2],
+      }),
+    );
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(await store.list(scope)).toEqual([]);
+  });
+
   it("uses the saved upload attempt and honors another tab's pause before retry", async () => {
     const store = createMemoryRoomMessageOutbox();
     const original = {
@@ -599,6 +640,50 @@ describe("Room Message delivery identity", () => {
     expect(result.current.outgoing).toEqual([]);
     unmount();
     expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a failed message if the room changes during the move to draft", async () => {
+    const outbox = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const saved = {
+      ...persistedIntent(scope, "one", "Rejected"),
+      status: "failed" as const,
+    };
+    await outbox.put(saved);
+    const create = vi.fn<RoomMessageSender["createMessage"]>();
+    const { result, rerender } = renderStoredDelivery(outbox, create);
+    await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+    const remove = outbox.remove.bind(outbox);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = vi
+      .spyOn(outbox, "remove")
+      .mockImplementationOnce(async (...args) => {
+        await wait;
+        await remove(...args);
+      });
+    const restore = vi.fn();
+    const move = () => result.current.cancelMessage(saved.clientId, restore);
+    const first = move();
+    await waitFor(() => expect(pending).toHaveBeenCalledOnce());
+    rerender("room-2");
+    await act(async () => {
+      release();
+      await first;
+    });
+    expect(restore).not.toHaveBeenCalled();
+    expect(result.current.outgoing).toEqual([]);
+    expect(await outbox.list(scope)).toEqual([saved]);
+    rerender("room-1");
+    await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+    await act(async () => {
+      await Promise.all([move(), move()]);
+    });
+    expect(restore).toHaveBeenCalledOnce();
+    expect(await outbox.list(scope)).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("keeps a draft in the Outbox until it can be moved exactly once", async () => {

@@ -872,11 +872,21 @@ export function useRoomMessageDelivery({
     );
   }
 
-  function retryReviewed(current: OutgoingMessage, reviewedAudience: Audience) {
-    if (outgoingRef.current.includes(current)) {
-      void commitOutgoing(current, { reviewedAudience }).catch(() => undefined);
-    }
+  // The stored intents carry reasons; the sentences are made here, so they
+  // follow the language on screen.
+  const shownOutgoing = useMemo(
+    () => outgoing.map((intent) => withFailureText(intent, t)),
+    [outgoing, t],
+  );
+
+  function retryReviewed(row: OutgoingMessage, reviewedAudience: Audience) {
+    // Localized rows can be copies. Accept only the exact row shown for a
+    // still-current intent, never a replacement with the same client ID.
+    const intent = outgoing[shownOutgoing.indexOf(row)];
+    if (!intent || !outgoingRef.current.includes(intent)) return;
+    void commitOutgoing(intent, { reviewedAudience }).catch(() => undefined);
   }
+
   function retryMessage(clientId: string) {
     const current = outgoing.find((item) => item.clientId === clientId);
     if (!current) return;
@@ -931,7 +941,10 @@ export function useRoomMessageDelivery({
     }
   }
 
-  async function cancelMessage(clientId: string, restore?: () => void) {
+  async function cancelMessage(
+    clientId: string,
+    restore?: () => void | boolean,
+  ) {
     const current = outgoing.find((item) => item.clientId === clientId);
     if (!current || removing.current.has(clientId)) return;
     if (
@@ -956,9 +969,15 @@ export function useRoomMessageDelivery({
       await cancelWrite;
       return;
     }
+    const takeDraft = restore
+      ? () =>
+          sameScope(activeScope.current, current.scope) && restore() !== false
+      : undefined;
     removing.current.add(clientId);
     try {
-      if (!unsaved.current.has(clientId)) {
+      if (unsaved.current.has(clientId)) {
+        if (takeDraft && !takeDraft()) return;
+      } else {
         await durableWritesRef.current.get(clientId);
         if (current.status === "sending")
           await outbox.remove(current.scope, clientId);
@@ -970,7 +989,7 @@ export function useRoomMessageDelivery({
               replaceOutgoing(normalizeRestoredIntent(saved));
               return false;
             }
-            await outbox.remove(current.scope, clientId, saved);
+            await outbox.remove(current.scope, clientId, saved, takeDraft);
             return true;
           });
           if (!removed) return;
@@ -985,8 +1004,12 @@ export function useRoomMessageDelivery({
       removing.current.delete(clientId);
     }
     unsaved.current.delete(clientId);
-    if (sameScope(activeScope.current, current.scope)) restore?.();
-    setOutgoing((items) => items.filter((item) => item.clientId !== clientId));
+    setOutgoing((items) =>
+      items.filter(
+        (item) =>
+          item.clientId !== clientId || !sameScope(item.scope, current.scope),
+      ),
+    );
     // Nothing shows a canceled Message's images again.
     for (const { file } of current.attachmentInputs ?? []) {
       releaseLocalImage(file);
@@ -1016,13 +1039,6 @@ export function useRoomMessageDelivery({
       });
     },
     [composition, roomId],
-  );
-
-  // The stored intents carry reasons; the sentences are made here, so they
-  // follow the language on screen.
-  const shownOutgoing = useMemo(
-    () => outgoing.map((intent) => withFailureText(intent, t)),
-    [outgoing, t],
   );
 
   return {

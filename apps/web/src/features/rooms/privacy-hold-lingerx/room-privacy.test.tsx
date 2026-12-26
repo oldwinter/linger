@@ -174,6 +174,51 @@ it("keeps original-chat approval mounted and guards sends across title, rename a
   expect(await screen.findByText("Travel plan")).toBeVisible();
 });
 
+it.each(["document", "reply", "text"])(
+  "only offers editing when the held %s can be restored intact",
+  async (kind) => {
+    const { cache, runtime, posts } = await chat();
+    const body = "Review this draft";
+    await browserRoomMessageOutbox.put({
+      scope,
+      clientId: "pending",
+      idempotencyKey: "original",
+      status: "failed",
+      createdAt: Date.now(),
+      heldByPerson: true,
+      reviewRequired: true,
+      body,
+      wireBody: body,
+      attachmentInputs: [],
+      attachments: [],
+      contextDocumentVersionIds: kind === "document" ? ["version"] : [],
+      contextMessages:
+        kind === "reply" ? [runtime.seed.messagesByRoom.get(roomId)![0]!] : [],
+      documentReferences: [],
+      mentions: [],
+      skillReferences: [],
+    });
+    await renderRoomChat(runtime, cache);
+    const edit = await screen.findByRole("button", {
+      name: "Edit before sending",
+    });
+    if (kind === "text") {
+      fireEvent.click(edit);
+      await waitFor(() =>
+        expect(screen.getByLabelText("Message Room")).toHaveValue(body),
+      );
+      expect(await browserRoomMessageOutbox.list(scope)).toHaveLength(0);
+    } else {
+      expect(edit).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Continue sending" }),
+      ).toBeEnabled();
+      expect(await browserRoomMessageOutbox.list(scope)).toHaveLength(1);
+    }
+    expect(posts()).toHaveLength(0);
+  },
+);
+
 it("releases just the reviewed queue item while the composer is held", async () => {
   const { cache, runtime, posts, members } = await chat();
   expect(
