@@ -103,7 +103,9 @@ import {
   type MessageDocumentOption,
   type MessageSkillOption,
 } from "./message-composer-references";
+import { ActiveGoalBar } from "./runtime-slash-lingerx/active-goal-bar";
 import { RuntimeSlashNoticeBanner } from "./runtime-slash-lingerx/runtime-slash-notice-banner";
+import { useActiveGoalState } from "./runtime-slash-lingerx/use-active-goal-state";
 import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-runtime-slash-commands";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
@@ -1006,6 +1008,25 @@ export function RoomChatComposerSection({
         );
     },
   });
+  const activeGoalState = useActiveGoalState({
+    cancelRoomRun: dock.cancelRoomRun,
+    client,
+    expectedMembership: privacy.audience,
+    roomId,
+    roomKind: room.kind === "direct" ? "direct" : "room",
+    runStatuses: agentStreaming.runStatuses,
+    tenantId,
+  });
+  const showActiveGoalBar = Boolean(
+    activeGoalState.activeGoal || activeGoalState.errorNotice,
+  );
+  const showLiveAirlockBar = Boolean(
+    airlockOverview &&
+    privacyChannel.kind !== "local" &&
+    (privacyChannel.kind === "direct" ||
+      airlockOverview.policy?.mode !== "off") &&
+    deferredDraftBody.length > 0,
+  );
   const commitSend = useCallback(
     (composition: MessageComposition) => {
       window.dispatchEvent(new Event("linger:dl-sent"));
@@ -1810,19 +1831,33 @@ export function RoomChatComposerSection({
             });
           }}
           composerHeaderAddon={
-            airlockOverview &&
-            privacyChannel.kind !== "local" &&
-            (privacyChannel.kind === "direct" ||
-              airlockOverview.policy?.mode !== "off") &&
-            deferredDraftBody.length > 0 ? (
-              <Suspense fallback={null}>
-                <ComposerLiveAirlockBar
-                  channel={privacyChannel}
-                  draftBody={deferredDraftBody}
-                  onMaskInDraft={handleReplaceDraftBody}
-                  overview={airlockOverview}
-                />
-              </Suspense>
+            showActiveGoalBar || showLiveAirlockBar ? (
+              <>
+                {showActiveGoalBar ? (
+                  <ActiveGoalBar
+                    activeGoal={activeGoalState.activeGoal}
+                    errorNotice={activeGoalState.errorNotice}
+                    forceStopEscalated={activeGoalState.forceStopEscalated}
+                    forceStopPending={activeGoalState.forceStopPending}
+                    onDismissError={activeGoalState.dismissErrorNotice}
+                    onDismissTerminal={activeGoalState.dismissTerminalState}
+                    onForceStop={activeGoalState.requestForceStop}
+                    onSoftCancel={activeGoalState.requestSoftCancel}
+                    showForceStop={activeGoalState.showForceStop}
+                    softCancelPending={activeGoalState.softCancelPending}
+                  />
+                ) : null}
+                {showLiveAirlockBar && airlockOverview ? (
+                  <Suspense fallback={null}>
+                    <ComposerLiveAirlockBar
+                      channel={privacyChannel}
+                      draftBody={deferredDraftBody}
+                      onMaskInDraft={handleReplaceDraftBody}
+                      overview={airlockOverview}
+                    />
+                  </Suspense>
+                ) : null}
+              </>
             ) : undefined
           }
           onHasFilesChange={setHasFiles}
