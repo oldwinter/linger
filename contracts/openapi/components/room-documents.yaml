@@ -1147,6 +1147,9 @@ components:
         total_count:
           type: integer
           minimum: 0
+        hidden_count:
+          type: integer
+          minimum: 0
         rooms:
           type: array
           items:
@@ -1167,6 +1170,23 @@ components:
       required: [hidden_count]
       properties:
         hidden_count:
+          type: integer
+          minimum: 0
+    LibraryGalleryRestoreResult:
+      type: object
+      additionalProperties: false
+      required: [document_version_id, restored]
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        restored:
+          type: boolean
+    LibraryGalleryRestoreAllResult:
+      type: object
+      additionalProperties: false
+      required: [restored_count]
+      properties:
+        restored_count:
           type: integer
           minimum: 0
     StorageDocumentScope:
