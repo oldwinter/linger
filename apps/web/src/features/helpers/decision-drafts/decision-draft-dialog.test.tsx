@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
 import { setLanguage } from "@/i18n/language";
 import uxMobile390ZhCn from "@/i18n/locales/lingerx/ux-mobile-390.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -15,7 +16,7 @@ import { DecisionDraftDialog } from "./decision-draft-dialog";
 describe("DecisionDraftDialog", () => {
   beforeEach(() => {
     const values = new Map<string, string>();
-    Object.defineProperty(window, "localStorage", {
+    defineGlobalProperty(window, "localStorage", {
       configurable: true,
       value: {
         clear: () => values.clear(),

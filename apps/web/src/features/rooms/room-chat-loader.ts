@@ -3,6 +3,19 @@ import { createElement, lazy, useState, type ComponentType } from "react";
 const pendingRoomChatLoads = new Set<Promise<void>>();
 let loadedRoomChat: ComponentType | undefined;
 let roomChatModule: Promise<typeof import("./chat/room-chat")> | undefined;
+let roomChatForTest: ComponentType | null = null;
+
+export function setRoomChatComponentForTest(override: ComponentType | null) {
+  roomChatForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    roomChatForTest = null;
+  });
+}
 
 function loadRoomChatModule() {
   if (!roomChatModule) {
@@ -32,6 +45,9 @@ function loadRoomChatModule() {
 
 /** Preloads the Room chat chunk without surfacing rejections to route loaders. */
 export function preloadRoomChat(): Promise<unknown> {
+  if (import.meta.env.MODE === "test" && roomChatForTest !== null) {
+    return Promise.resolve();
+  }
   return loadRoomChatModule().catch(() => {});
 }
 
@@ -52,7 +68,10 @@ const LazyRoomChatFallback = lazy(async () => ({
  */
 export function LazyRoomChat() {
   const [Component] = useState<ComponentType>(
-    () => loadedRoomChat ?? LazyRoomChatFallback,
+    () =>
+      (import.meta.env.MODE === "test" && roomChatForTest) ||
+      loadedRoomChat ||
+      LazyRoomChatFallback,
   );
   return createElement(Component);
 }

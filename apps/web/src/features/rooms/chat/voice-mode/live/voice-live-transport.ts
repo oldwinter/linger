@@ -23,6 +23,7 @@ import type {
   VoiceModeMicrophone,
 } from "../voice-mode-controller";
 import { openVoiceMicrophone } from "@/features/rooms/voice-control/voice-media-connection";
+import { loadLivekitClient } from "@/features/rooms/voice-control/livekit-loader";
 import {
   acquireVoiceMicrophone,
   bounded,
@@ -63,6 +64,22 @@ export type VoiceLiveConnection = VoiceModeConnection & {
  * (so the browser's echo cancellation hears it), and transcripts, subtitles
  * and tool requests arrive as reliable data packets.
  */
+let openVoiceLiveForTest: typeof openVoiceLive | null = null;
+
+export function setOpenVoiceLiveForTest(
+  override: typeof openVoiceLive | null,
+): void {
+  openVoiceLiveForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    openVoiceLiveForTest = null;
+  });
+}
+
 export async function openVoiceLive(input: {
   client: TeamHubClient;
   roomId: string;
@@ -91,10 +108,13 @@ export async function openVoiceLive(input: {
   soundOff: boolean;
   signal: AbortSignal;
 }): Promise<VoiceLiveConnection> {
+  if (import.meta.env.MODE === "test" && openVoiceLiveForTest) {
+    return openVoiceLiveForTest(input);
+  }
   const requests = new VoiceRequestScope();
   const { client, signal } = input;
   signal.throwIfAborted();
-  const livekitModulePromise = import("livekit-client");
+  const livekitModulePromise = loadLivekitClient();
   const release = await acquireVoiceMicrophone(input.acquireMicrophone, signal);
   let session: TeamHubVoiceSession | undefined;
   let creating: Promise<TeamHubVoiceSession> | undefined;

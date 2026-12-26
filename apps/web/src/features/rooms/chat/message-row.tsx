@@ -311,8 +311,31 @@ function MessageQuoteProvider({
   );
 }
 
+let messageRowRenderObserverForTest: ((messageId: string) => void) | null =
+  null;
+
+export function setMessageRowRenderObserverForTest(
+  observer: ((messageId: string) => void) | null,
+) {
+  messageRowRenderObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    messageRowRenderObserverForTest = null;
+  });
+}
+
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const { message } = props;
+  if (
+    import.meta.env.MODE === "test" &&
+    messageRowRenderObserverForTest !== null
+  ) {
+    messageRowRenderObserverForTest(message.id);
+  }
 
   if (message.card_context_message_id) return null;
   if (message.message_kind === "room_notice") {

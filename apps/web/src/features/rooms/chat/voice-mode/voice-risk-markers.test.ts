@@ -1,3 +1,6 @@
+import { globSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
@@ -17,16 +20,83 @@ import {
 const messageModules = import.meta.glob<
   Record<string, Record<string, Message>>
 >("/src/**/*.messages.ts", { eager: true });
-const sourceFiles = import.meta.glob<string>(
-  ["/src/**/*.tsx", "!/src/**/*.test.tsx", "!/src/test/**"],
-  { eager: true, import: "default", query: "?raw" },
+
+const webRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
+const sourceFiles: Record<string, string> = Object.fromEntries(
+  globSync("src/**/*.tsx", { cwd: webRoot })
+    .map((file) => file.replaceAll("\\", "/"))
+    .filter(
+      (file) => !file.endsWith(".test.tsx") && !file.startsWith("src/test/"),
+    )
+    .sort()
+    .map((file) => [`/${file}`, readFileSync(join(webRoot, file), "utf8")]),
 );
 
 /** Messages by their exported group name and their own name. */
 const groups = new Map<string, Record<string, Message>>();
+const riskyPropsByGroup = new Map<string, Set<string>>();
+const needByMessage = new Map<Message, Need>();
 for (const exports of Object.values(messageModules))
-  for (const [name, messages] of Object.entries(exports))
+  for (const [name, messages] of Object.entries(exports)) {
     groups.set(name, messages);
+    for (const [prop, message] of Object.entries(messages)) {
+      if (message && typeof message === "object" && "source" in message) {
+        const need = forms(message).map(needs).find(Boolean);
+        if (need) {
+          needByMessage.set(message, need);
+          let props = riskyPropsByGroup.get(name);
+          if (!props) {
+            props = new Set();
+            riskyPropsByGroup.set(name, props);
+          }
+          props.add(prop);
+        }
+      }
+    }
+  }
+
+const riskyGroupNames = [...riskyPropsByGroup.keys()];
+const messageGroupNamePattern = new RegExp(
+  `\\b(?:${riskyGroupNames.join("|")})\\b`,
+  "g",
+);
+const aliasImportPattern = new RegExp(
+  `\\b(${riskyGroupNames.join("|")})\\s+as\\s+(\\w+)\\b`,
+  "g",
+);
+const aliasConstPattern = new RegExp(
+  `\\bconst\\s+(\\w+)\\s*=\\s*(${riskyGroupNames.join("|")})\\b`,
+  "g",
+);
+
+function mayReferenceRiskyMessage(text: string): boolean {
+  const candidates = new Map<string, string>();
+  messageGroupNamePattern.lastIndex = 0;
+  for (const match of text.matchAll(messageGroupNamePattern)) {
+    candidates.set(match[0], match[0]);
+  }
+  if (candidates.size === 0) return false;
+  for (const match of text.matchAll(aliasImportPattern)) {
+    candidates.set(match[2]!, match[1]!);
+  }
+  for (const match of text.matchAll(aliasConstPattern)) {
+    candidates.set(match[1]!, match[2]!);
+  }
+  for (const [localName, groupName] of candidates) {
+    const props = riskyPropsByGroup.get(groupName);
+    if (!props) continue;
+    const prefix = `${localName}.`;
+    let pos = text.indexOf(prefix);
+    while (pos !== -1) {
+      const start = pos + prefix.length;
+      let end = start;
+      while (end < text.length && /\w/.test(text[end]!)) end += 1;
+      if (props.has(text.slice(start, end))) return true;
+      pos = text.indexOf(prefix, end);
+    }
+  }
+  return false;
+}
 
 /**
  * Controls named by a risky-sounding message that are not that action, by
@@ -220,25 +290,30 @@ const nameAttributes = new Set(["aria-label", "title", "label", "text"]);
 
 type JsxTag = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 
-function attribute(tag: JsxTag, name: string) {
+function fastNameText(node: ts.Node, file: ts.SourceFile): string {
+  return ts.isIdentifier(node) ? node.text : node.getText(file);
+}
+
+function attribute(tag: JsxTag, name: string, file: ts.SourceFile) {
   return tag.attributes.properties.find(
     (property): property is ts.JsxAttribute =>
-      ts.isJsxAttribute(property) && property.name.getText() === name,
+      ts.isJsxAttribute(property) && fastNameText(property.name, file) === name,
   );
 }
 
-function isControl(tag: JsxTag) {
+function isControl(tag: JsxTag, file: ts.SourceFile) {
   return (
-    controlTag.test(tag.tagName.getText()) ||
-    attribute(tag, "onClick") !== undefined ||
-    attribute(tag, "onSelect") !== undefined
+    controlTag.test(fastNameText(tag.tagName, file)) ||
+    attribute(tag, "onClick", file) !== undefined ||
+    attribute(tag, "onSelect", file) !== undefined
   );
 }
 
-function hasMarker(tag: JsxTag, need: Need) {
+function hasMarker(tag: JsxTag, need: Need, file: ts.SourceFile) {
   const marker = attribute(
     tag,
     need === "close" ? "data-voice-close" : "data-voice-risk",
+    file,
   );
   if (!marker) return false;
   if (need === "close") return true;
@@ -254,15 +329,16 @@ function hasMarker(tag: JsxTag, need: Need) {
 }
 
 /** The JSX tag a name inside it names: an attribute's tag or a text's control. */
-function namedTag(node: ts.Node): JsxTag | undefined {
+function namedTag(node: ts.Node, file: ts.SourceFile): JsxTag | undefined {
   for (let current = node.parent; current; current = current.parent) {
     if (ts.isJsxAttribute(current)) {
       const tag = current.parent.parent;
-      return nameAttributes.has(current.name.getText()) && isControl(tag)
+      return nameAttributes.has(fastNameText(current.name, file)) &&
+        isControl(tag, file)
         ? tag
         : undefined;
     }
-    if (ts.isJsxElement(current) && isControl(current.openingElement))
+    if (ts.isJsxElement(current) && isControl(current.openingElement, file))
       return current.openingElement;
     if (
       ts.isFunctionLike(current) ||
@@ -275,10 +351,10 @@ function namedTag(node: ts.Node): JsxTag | undefined {
 }
 
 /** A menu item described as an object: `{ label: t(m.delete), voiceRisk: "never" }`. */
-function namedItem(node: ts.Node) {
+function namedItem(node: ts.Node, file: ts.SourceFile) {
   for (let current = node.parent; current; current = current.parent) {
     if (ts.isPropertyAssignment(current))
-      return current.name.getText() === "label" &&
+      return fastNameText(current.name, file) === "label" &&
         ts.isObjectLiteralExpression(current.parent)
         ? current.parent
         : undefined;
@@ -288,10 +364,14 @@ function namedItem(node: ts.Node) {
   return undefined;
 }
 
-function itemMarker(item: ts.ObjectLiteralExpression, need: Need) {
+function itemMarker(
+  item: ts.ObjectLiteralExpression,
+  need: Need,
+  file: ts.SourceFile,
+) {
   const key = need === "close" ? "voiceClose" : "voiceRisk";
   const property = item.properties.find(
-    (entry) => entry.name?.getText() === key,
+    (entry) => entry.name && fastNameText(entry.name, file) === key,
   );
   if (!property) return false;
   if (need === "close" || !ts.isPropertyAssignment(property)) return true;
@@ -304,25 +384,37 @@ function itemMarker(item: ts.ObjectLiteralExpression, need: Need) {
 }
 
 /** `m` for `import { fooMessages as m }` or `const m = fooMessages`. */
-function aliases(file: ts.SourceFile) {
+function aliases(file: ts.SourceFile, text: string) {
   const names = new Map<string, string>();
-  const visit = (node: ts.Node) => {
+  for (const statement of file.statements) {
     if (
-      ts.isImportSpecifier(node) &&
-      groups.has(node.propertyName?.text ?? node.name.text)
-    )
-      names.set(node.name.text, node.propertyName?.text ?? node.name.text);
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      ts.isIdentifier(node.initializer) &&
-      groups.has(node.initializer.text)
-    )
-      names.set(node.name.text, node.initializer.text);
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
+      ts.isImportDeclaration(statement) &&
+      statement.importClause?.namedBindings &&
+      ts.isNamedImports(statement.importClause.namedBindings)
+    ) {
+      for (const spec of statement.importClause.namedBindings.elements) {
+        const imported = spec.propertyName?.text ?? spec.name.text;
+        if (groups.has(imported)) names.set(spec.name.text, imported);
+      }
+    }
+  }
+  if (aliasConstPattern.test(text)) {
+    aliasConstPattern.lastIndex = 0;
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isIdentifier(node.initializer) &&
+        groups.has(node.initializer.text)
+      )
+        names.set(node.name.text, node.initializer.text);
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+  } else {
+    aliasConstPattern.lastIndex = 0;
+  }
   return names;
 }
 
@@ -377,6 +469,7 @@ function uses(file: ts.SourceFile, name: string) {
 }
 
 function missingMarkers(path: string, text: string): Finding[] {
+  if (!mayReferenceRiskyMessage(text)) return [];
   const file = ts.createSourceFile(
     path,
     text,
@@ -384,15 +477,18 @@ function missingMarkers(path: string, text: string): Finding[] {
     true,
     ts.ScriptKind.TSX,
   );
-  const names = aliases(file);
+  const names = aliases(file, text);
   if (names.size === 0) return [];
   const findings: Finding[] = [];
   const check = (place: ts.Node, message: Message, need: Need) => {
     const key = `${path}: ${message.id}`;
     if (key in notActions) return;
-    const tag = namedTag(place);
-    const item = tag ? undefined : namedItem(place);
-    if ((tag && hasMarker(tag, need)) || (item && itemMarker(item, need)))
+    const tag = namedTag(place, file);
+    const item = tag ? undefined : namedItem(place, file);
+    if (
+      (tag && hasMarker(tag, need, file)) ||
+      (item && itemMarker(item, need, file))
+    )
       return;
     if (!tag && !item) return;
     findings.push({
@@ -400,13 +496,13 @@ function missingMarkers(path: string, text: string): Finding[] {
       message: message.id,
       english: forms(message).join(" / "),
       need,
-      line: file.getLineAndCharacterOfPosition(place.getStart()).line + 1,
+      line: file.getLineAndCharacterOfPosition(place.getStart(file)).line + 1,
     });
   };
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && node.arguments[0]) {
       for (const message of messagesOf(node.arguments[0], names)) {
-        const need = forms(message).map(needs).find(Boolean);
+        const need = needByMessage.get(message);
         if (!need) continue;
         check(node, message, need);
         // `const label = t(m.delete)` shown later as `{label}`.

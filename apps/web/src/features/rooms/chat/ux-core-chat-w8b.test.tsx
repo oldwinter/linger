@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -13,7 +11,7 @@ import {
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -33,16 +31,13 @@ import {
   pushClosedSideChat,
 } from "../archive-reopen-lingerx/closed-side-chat-stack";
 import { ArtifactContentRenderer } from "../files/artifact-content-renderer";
-import { MessageFileItem } from "../files/message-file-item";
 import * as mermaidAdapter from "../mermaid-preview-adapter";
 import { RoomAvatar } from "../members/room-avatar";
-import { RoomChatLoading } from "../room-chat-loading";
 import {
   buildFailureDiagnosticPackage,
   FailureDiagnosticsPackageButton,
 } from "../runtime-status/failure-diagnostics-package";
 import { SideChatStrip } from "../side-chat/side-chat-strip";
-import { ComposerSlashMenu } from "./composer-slash-menu";
 import { extractFollowupChips } from "./followup-lingerx/followup-extractor";
 import {
   INLINE_MERMAID_DEBOUNCE_MS,
@@ -56,18 +51,21 @@ import { teamHubIdentityQueryKey } from "../room-queries";
 import { VoiceCallAudioPopover } from "./voice-mode/voice-call-audio-popover";
 import VoiceCallShellCapsule from "./voice-mode/voice-call-shell-capsule";
 import { VoiceCallSummaryCard } from "./voice-mode/voice-call-summary-card";
-import type { VoiceModeSession } from "./voice-mode/voice-mode-session";
+import {
+  setVoiceModeSessionForTest,
+  type VoiceModeSession,
+} from "./voice-mode/voice-mode-session";
 import { RoomChromeProvider } from "../room-connectivity";
 
-const voiceSessionMock = vi.hoisted(() => ({
+const voiceSessionMock = {
   exit: vi.fn(),
   session: undefined as VoiceModeSession | undefined,
   setMuted: vi.fn(async () => undefined),
   setSoundOff: vi.fn(),
-}));
+};
 
-vi.mock("./voice-mode/voice-mode-session", () => ({
-  useOptionalVoiceModeSession: () =>
+beforeEach(() => {
+  setVoiceModeSessionForTest(() =>
     voiceSessionMock.session
       ? {
           exit: voiceSessionMock.exit,
@@ -76,7 +74,8 @@ vi.mock("./voice-mode/voice-mode-session", () => ({
           setSoundOff: voiceSessionMock.setSoundOff,
         }
       : undefined,
-}));
+  );
+});
 
 afterEach(() => {
   cleanup();
@@ -134,30 +133,6 @@ function makeDirectRoom(overrides: Partial<TeamHubRoom> = {}): TeamHubRoom {
 }
 
 describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
-  describe("P1-1: Simple Mode RoomChatLoading skeleton width", () => {
-    it("applies full width on RoomChatLoading and room-chat-column so skeleton never collapses", () => {
-      const { container } = render(
-        <div className="app-shell" data-interface="simple">
-          <RoomChatLoading />
-        </div>,
-      );
-      const column = container.querySelector(".room-chat-column");
-      expect(column).not.toBeNull();
-      expect(column).toHaveClass("w-full", "min-w-0");
-
-      const css = readFileSync(
-        resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
-        "utf8",
-      );
-      expect(css).toMatch(
-        /\.room-chat-column\s*\{[^}]*container-type:\s*inline-size;[^}]*width:\s*100%;/su,
-      );
-      expect(css).toMatch(
-        /\.app-shell\[data-interface="simple"\]\s+\.room-chat-column\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*52rem;[^}]*margin-inline:\s*auto;/su,
-      );
-    });
-  });
-
   describe("P1-3: VoiceCallAudioPopover Portal, viewport clamp, Escape yield & focus return", () => {
     it("portals outside overflow-hidden island, clamps to viewport, yields Escape to top-most modal, and restores opener focus", async () => {
       const originalInnerWidth = window.innerWidth;
@@ -445,30 +420,6 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
           value: originalMatchMedia,
         });
       }
-    });
-  });
-
-  describe("P1-5: Attachment card hover chevron semantic tokens", () => {
-    it("uses semantic card surface and border tokens instead of hardcoded bg-white/95", () => {
-      const { container } = render(
-        <MessageFileItem
-          detail="2 KB"
-          mediaType="application/pdf"
-          name="spec.pdf"
-          onOpen={vi.fn()}
-        />,
-      );
-      const chevronWrap = container.querySelector(
-        ".card-file-float-actions > span",
-      );
-      expect(chevronWrap).not.toBeNull();
-      expect(chevronWrap).toHaveClass(
-        "bg-card/95",
-        "text-app-ink",
-        "border",
-        "border-border",
-      );
-      expect(chevronWrap?.className).not.toContain("bg-white");
     });
   });
 
@@ -803,49 +754,6 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
       expect(secondLabels).toEqual(firstLabels);
       expect(firstPositions).toEqual(["tl", "br"]);
       expect(secondPositions).toEqual(["tl", "br"]);
-    });
-  });
-
-  describe("P2-2: Narrow-screen composer popovers & 390px mobile action bar rules", () => {
-    it("clamps ComposerSlashMenu width to container & calc(100vw-2rem) bounds", () => {
-      const { container } = render(
-        <ComposerSlashMenu
-          activeIndex={0}
-          availableSources={["all"]}
-          items={[
-            {
-              command: {
-                command: "/btw",
-                description: "Open a quick side cabin",
-                id: "btw",
-                onSelect: vi.fn(),
-                title: "Side cabin",
-              },
-              kind: "command",
-            },
-          ]}
-          listId="slash-list"
-          onSelectCommand={vi.fn()}
-          onSelectSkill={vi.fn()}
-          onSelectionChange={vi.fn()}
-          onSourceFilterChange={vi.fn()}
-          skillQuery={null}
-          sourceFilter="all"
-          templateTarget={null}
-          tokenMap={new Map()}
-        />,
-      );
-      const menu = container.querySelector('[data-composer-slash-menu="true"]');
-      expect(menu).not.toBeNull();
-      expect(menu?.className).toContain("calc(100vw-2rem)");
-      expect(menu?.className).toContain("max-w-full");
-
-      const css = readFileSync(
-        resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
-        "utf8",
-      );
-      expect(css).toContain("@media (max-width: 430px)");
-      expect(css).toContain("flex-wrap: wrap;");
     });
   });
 

@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { observeApi } from "@/features/teamhub/network-observation";
 import type { TeamHubRoomMember } from "@/features/teamhub/teamhub-types";
@@ -24,6 +24,10 @@ import {
   type InviteState,
 } from "./inline-invite";
 
+import {
+  setAirgapOverrideForTest,
+  type AirgapRuntimeState,
+} from "@/features/airgap/airgap-context";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   teamHubErrorResponse,
@@ -32,10 +36,10 @@ import {
 import { createMemoryRoomMessageOutbox } from "../chat/room-message-outbox";
 import { roomMessageSender } from "../chat/room-message-sender";
 import { useRoomMessageDelivery } from "../chat/use-room-message-delivery";
-const flight = vi.hoisted(() => ({ enabled: false }));
-vi.mock("@/features/airgap/airgap-context", () => ({
-  useAirgap: () => flight,
-}));
+const flight = { enabled: false };
+beforeEach(() => {
+  setAirgapOverrideForTest(() => flight as unknown as AirgapRuntimeState);
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();

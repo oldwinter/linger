@@ -195,6 +195,30 @@ function ScopedVoiceMaterialsProvider({
   );
 }
 
+let optionalVoiceMaterialsForTest: (() => VoiceMaterials | undefined) | null =
+  null;
+
+export function setOptionalVoiceMaterialsForTest(
+  override: (() => VoiceMaterials | undefined) | null,
+) {
+  optionalVoiceMaterialsForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    optionalVoiceMaterialsForTest = null;
+  });
+}
+
 export function useOptionalVoiceMaterials() {
-  return useContext(VoiceMaterialsContext);
+  const contextValue = useContext(VoiceMaterialsContext);
+  if (
+    import.meta.env.MODE === "test" &&
+    optionalVoiceMaterialsForTest !== null
+  ) {
+    return optionalVoiceMaterialsForTest();
+  }
+  return contextValue;
 }

@@ -21,10 +21,6 @@ import {
 } from "./room-queries";
 import { RoomShell } from "./room-shell";
 
-vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: () => {},
-}));
-
 describe("RoomShell Live Center state preservation", () => {
   it("preserves middle chat draft and right sidebar unchanged when switching Messages <-> Live Center in Expert mode", async () => {
     const runtime = createTestTeamHubRuntime();

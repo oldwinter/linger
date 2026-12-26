@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
+import { loadLivekitClient } from "@/features/rooms/voice-control/livekit-loader";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { translate } from "@/i18n/language";
 
@@ -58,7 +59,7 @@ export function usePocketDictation({
   useEffect(() => {
     if (!runtime || !roomId) return;
     // Warm what the first click would otherwise wait on.
-    void import("livekit-client").catch(() => undefined);
+    void loadLivekitClient().catch(() => undefined);
   }, [roomId, runtime]);
 
   // The next controller must be ready when the idle control becomes usable.

@@ -5,7 +5,7 @@ import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-feat
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { closeTearOff, openTearOff } from "./tear-off";
-import { TearOffHost } from "./tear-off-host";
+import { setTearOffCardLoaderForTest, TearOffHost } from "./tear-off-host";
 
 it("loads the editor on demand, retries a failed import and keeps the source text out of cache keys", async () => {
   setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
@@ -13,10 +13,10 @@ it("loads the editor on demand, retries a failed import and keeps the source tex
   const tenantId = runtime.seed.tenant.id;
   const client = new QueryClient();
   const open = vi.spyOn(window, "open").mockReturnValue(null);
-  const failedLoad = vi.fn(() => {
+  const failedLoad = vi.fn(async () => {
     throw new Error("Editor unavailable");
   });
-  vi.doMock("./tear-off-card", failedLoad);
+  setTearOffCardLoaderForTest(failedLoad);
   const view = render(
     <QueryClientProvider client={client}>
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -30,7 +30,7 @@ it("loads the editor on demand, retries a failed import and keeps the source tex
     act(() => openTearOff({ tenantId, roomId: "r", messageId: "m", text }));
     const retry = await screen.findByRole("button", { name: "Retry" });
     expect(failedLoad).toHaveBeenCalledTimes(1);
-    vi.doUnmock("./tear-off-card");
+    setTearOffCardLoaderForTest(null);
     fireEvent.click(retry);
     await screen.findByText(/This template needs/);
     expect(
@@ -42,7 +42,7 @@ it("loads the editor on demand, retries a failed import and keeps the source tex
       ),
     ).not.toContain(text);
   } finally {
-    vi.doUnmock("./tear-off-card");
+    setTearOffCardLoaderForTest(null);
     view.unmount();
     closeTearOff();
     client.clear();

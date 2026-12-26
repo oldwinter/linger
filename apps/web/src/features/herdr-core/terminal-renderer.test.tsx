@@ -1,25 +1,25 @@
 import { expect, it, vi } from "vitest";
-import { terminalRenderer } from "./terminal-webgl";
+import type { WebglAddon } from "@xterm/addon-webgl";
+import { setWebglAddonLoaderForTest, terminalRenderer } from "./terminal-webgl";
 import { terminalOutput } from "./terminal-output";
 
-const addons = vi.hoisted(
-  () => [] as { dispose: () => void; lose: () => void }[],
-);
-vi.mock("@xterm/addon-webgl", () => ({
-  WebglAddon: class {
-    dispose = vi.fn();
-    lose = () => {};
-    onContextLoss(fn: () => void) {
-      this.lose = fn;
-    }
-    constructor() {
-      addons.push(this);
-    }
-  },
-}));
+const addons: { dispose: () => void; lose: () => void }[] = [];
+class MockWebglAddon {
+  dispose = vi.fn();
+  lose = () => {};
+  onContextLoss(fn: () => void) {
+    this.lose = fn;
+  }
+  constructor() {
+    addons.push(this);
+  }
+}
 
 it("limits contexts to visible panes, releases slots and recovers a lost renderer", async () => {
   addons.length = 0;
+  setWebglAddonLoaderForTest(async () => ({
+    WebglAddon: MockWebglAddon as unknown as new () => WebglAddon,
+  }));
   vi.useFakeTimers();
   vi.stubGlobal("WebGL2RenderingContext", class {});
   vi.stubGlobal("IntersectionObserver", undefined);

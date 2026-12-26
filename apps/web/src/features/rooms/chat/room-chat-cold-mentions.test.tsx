@@ -6,11 +6,12 @@ import {
   screen,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 
 import { defineGlobalProperty } from "@/test/global-properties";
 import { writeRoomComposerDraft } from "../room-drafts";
 import { roomQueryKey } from "../room-queries";
+import { setRoomChatComposerLoaderForTest } from "./room-chat-impl";
 import {
   createTestStorage,
   createTestTeamHubRuntime,
@@ -18,19 +19,6 @@ import {
   renderRoomChat,
   testQueryClient,
 } from "./room-chat.fixtures";
-
-// Keep the real lazy import pending until the timeline has handled both clicks.
-const gate = vi.hoisted(() => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((open) => {
-    resolve = open;
-  });
-  return { promise, resolve };
-});
-vi.mock("./room-chat-composer-section", async (load) => {
-  await gate.promise;
-  return load();
-});
 
 const scope = {
   accountId: "account-jenny",
@@ -46,9 +34,18 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   configure({ reactStrictMode: false });
+  setRoomChatComposerLoaderForTest(null);
 });
 
 it("replays cold mentions in order under StrictMode and keeps the saved draft and caret", async () => {
+  let releaseComposer!: () => void;
+  const composerGate = new Promise<void>((open) => {
+    releaseComposer = open;
+  });
+  setRoomChatComposerLoaderForTest(async () => {
+    await composerGate;
+    return import("./room-chat-composer-section");
+  });
   configure({ reactStrictMode: true });
   writeRoomComposerDraft(scope, {
     body: "Draft for review",
@@ -70,7 +67,7 @@ it("replays cold mentions in order under StrictMode and keeps the saved draft an
     fireEvent.click(codex);
     expect(screen.queryByLabelText("Message Room")).toBeNull();
   } finally {
-    gate.resolve();
+    releaseComposer();
   }
   const editor =
     await screen.findByLabelText<HTMLTextAreaElement>("Message Room");
@@ -126,7 +123,6 @@ it.each([
 ] as const)(
   "hides composer actions in a Room with %s state and restores them without replay",
   async (_label, overrides) => {
-    gate.resolve();
     const runtime = createTestTeamHubRuntime();
     const client = testQueryClient();
     const room = runtime.seed.rooms.find((r) => r.id === scope.roomId)!;
@@ -186,7 +182,6 @@ it.each([
 );
 
 it("stages a follow-up and offers quoted replies in an active Room", async () => {
-  gate.resolve();
   const runtime = createTestTeamHubRuntime();
   runtime.seed.messagesByRoom.set(scope.roomId, [checklist]);
   await renderRoomChat(runtime, testQueryClient());

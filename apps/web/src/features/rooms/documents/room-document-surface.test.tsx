@@ -19,7 +19,15 @@ import {
   within,
 } from "@testing-library/react";
 import { useLayoutEffect } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import {
@@ -44,7 +52,10 @@ import { WikiGraphPage } from "@/features/memory/wiki-graph-page";
 import { LibraryLayout } from "@/features/library/library-layout";
 import { openLocalDocumentSession } from "@/test/local-document-session";
 
-import * as collaboration from "./room-document-collaboration";
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
+import { setPdfPreviewAdapterForTest } from "@/features/rooms/files/pdf-preview-adapter-loader";
+import { setRoomDocumentBlockNoteEditorForTest } from "./room-document-blocknote-editor-loader";
+import { setOpenRoomDocumentSessionForTest } from "./room-document-collaboration";
 import { UnifiedDocumentPage } from "./room-document-surface";
 
 import type {
@@ -69,142 +80,133 @@ import { commonMessages } from "@/i18n/common.messages";
 import { wikiLivingMessages } from "@/features/wiki/wiki-living.messages";
 import { wikiMessages } from "@/features/wiki/wiki.messages";
 
-// PDF canvas rendering belongs to its adapter tests, not Document controls.
-vi.mock("@/features/rooms/files/pdf-preview-adapter-loader", () => ({
-  PdfPreviewAdapterLoader: () => <div>PDF preview</div>,
-}));
-
-const wikiLink = vi.hoisted(() => ({
+const wikiLink = {
   href: "../projects/project.md#working-preferences",
-}));
+};
 
-const downloadedArtifacts = vi.hoisted(() => ({ trigger: vi.fn() }));
+const downloadedArtifacts = { trigger: vi.fn() };
+const openRoomDocumentSessionMock = vi.fn(openLocalDocumentSession);
 
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: downloadedArtifacts.trigger,
-  }),
-);
-
-vi.mock("./room-document-collaboration", async (importOriginal) => {
-  const { openLocalDocumentSession } =
-    await import("@/test/local-document-session");
-  return {
-    ...(await importOriginal<typeof import("./room-document-collaboration")>()),
-    openRoomDocumentSession: vi.fn(openLocalDocumentSession),
+function MockRoomDocumentBlockNoteEditor({
+  commentsOpen,
+  editable,
+  knowledgeDocumentTitle,
+  surfaceEditorRef,
+  onCanvasSentChange,
+  onCanvasTargetChange,
+  onHeadingsChange,
+}: {
+  commentsOpen?: boolean;
+  editable: boolean;
+  knowledgeDocumentTitle?: string;
+  surfaceEditorRef?: {
+    current: {
+      document: { id: string }[];
+      focus: () => void;
+      replaceBlocks: ReturnType<typeof vi.fn>;
+      setTextCursorPosition: ReturnType<typeof vi.fn>;
+      tryParseMarkdownToBlocks: ReturnType<typeof vi.fn>;
+    } | null;
   };
-});
-
-vi.mock("./room-document-blocknote-editor-loader", () => ({
-  RoomDocumentBlockNoteEditor: ({
-    commentsOpen,
-    editable,
-    knowledgeDocumentTitle,
-    surfaceEditorRef,
-    onCanvasSentChange,
-    onCanvasTargetChange,
-    onHeadingsChange,
-  }: {
-    commentsOpen?: boolean;
-    editable: boolean;
-    knowledgeDocumentTitle?: string;
-    surfaceEditorRef?: {
-      current: {
-        document: { id: string }[];
-        focus: () => void;
-        replaceBlocks: ReturnType<typeof vi.fn>;
-        setTextCursorPosition: ReturnType<typeof vi.fn>;
-        tryParseMarkdownToBlocks: ReturnType<typeof vi.fn>;
-      } | null;
-    };
-    onCanvasSentChange?: (sent: boolean) => void;
-    onCanvasTargetChange?: (target?: string) => void;
-    onHeadingsChange: (headings: unknown[]) => void;
-  }) => {
-    const editor = {
-      document: [{ id: "block-1" }],
-      focus: () =>
-        window.document
-          .querySelector<HTMLElement>("[data-testid='document-body']")
-          ?.focus(),
-      replaceBlocks: vi.fn(),
-      setTextCursorPosition: vi.fn(),
-      tryParseMarkdownToBlocks: vi.fn(() => []),
-    };
-    if (surfaceEditorRef) surfaceEditorRef.current = editor;
-    // Like the real editor, report the body's canvas target once mounted.
-    useLayoutEffect(
-      () => onCanvasTargetChange?.(undefined),
-      [onCanvasTargetChange],
-    );
-    return (
-      <div
-        className="bn-editor"
-        data-editable={String(editable)}
-        data-knowledge-title={knowledgeDocumentTitle}
-        data-testid="document-body"
-        tabIndex={-1}
+  onCanvasSentChange?: (sent: boolean) => void;
+  onCanvasTargetChange?: (target?: string) => void;
+  onHeadingsChange: (headings: unknown[]) => void;
+}) {
+  const editor = {
+    document: [{ id: "block-1" }],
+    focus: () =>
+      window.document
+        .querySelector<HTMLElement>("[data-testid='document-body']")
+        ?.focus(),
+    replaceBlocks: vi.fn(),
+    setTextCursorPosition: vi.fn(),
+    tryParseMarkdownToBlocks: vi.fn(() => []),
+  };
+  if (surfaceEditorRef) surfaceEditorRef.current = editor;
+  // Like the real editor, report the body's canvas target once mounted.
+  useLayoutEffect(
+    () => onCanvasTargetChange?.(undefined),
+    [onCanvasTargetChange],
+  );
+  return (
+    <div
+      className="bn-editor"
+      data-editable={String(editable)}
+      data-knowledge-title={knowledgeDocumentTitle}
+      data-testid="document-body"
+      tabIndex={-1}
+    >
+      Room BlockNote editor
+      {knowledgeDocumentTitle ? (
+        <a href={wikiLink.href}>
+          <span>Open linked Wiki project</span>
+        </a>
+      ) : null}
+      {knowledgeDocumentTitle ? (
+        <>
+          <div
+            className="bn-block-outer"
+            data-id="source-outer"
+            style={{ display: "none" }}
+          >
+            <div data-id="source-outer">
+              <h2>Sources</h2>
+            </div>
+            <div data-id="source-child">
+              <h3>Source details</h3>
+            </div>
+          </div>
+          <div data-id="readable-section">
+            <h2>Working preferences</h2>
+          </div>
+        </>
+      ) : null}
+      {commentsOpen ? (
+        <aside aria-label="All Document comments">
+          <DocumentMentionMessageComposer
+            mentionOptions={[]}
+            onSubmit={async () => undefined}
+          />
+        </aside>
+      ) : null}
+      <button
+        onClick={() =>
+          onHeadingsChange([
+            { id: "heading-1", level: 1, text: "Decision summary" },
+          ])
+        }
+        type="button"
       >
-        Room BlockNote editor
-        {knowledgeDocumentTitle ? (
-          <a href={wikiLink.href}>
-            <span>Open linked Wiki project</span>
-          </a>
-        ) : null}
-        {knowledgeDocumentTitle ? (
-          <>
-            <div
-              className="bn-block-outer"
-              data-id="source-outer"
-              style={{ display: "none" }}
-            >
-              <div data-id="source-outer">
-                <h2>Sources</h2>
-              </div>
-              <div data-id="source-child">
-                <h3>Source details</h3>
-              </div>
-            </div>
-            <div data-id="readable-section">
-              <h2>Working preferences</h2>
-            </div>
-          </>
-        ) : null}
-        {commentsOpen ? (
-          <aside aria-label="All Document comments">
-            <DocumentMentionMessageComposer
-              mentionOptions={[]}
-              onSubmit={async () => undefined}
-            />
-          </aside>
-        ) : null}
-        <button
-          onClick={() =>
-            onHeadingsChange([
-              { id: "heading-1", level: 1, text: "Decision summary" },
-            ])
-          }
-          type="button"
-        >
-          Emit headings
-        </button>
-        <button onClick={() => onCanvasSentChange?.(true)} type="button">
-          Report sent canvas
-        </button>
-        <button onClick={() => onCanvasTargetChange?.("gmail")} type="button">
-          Report mail canvas
-        </button>
-        <button onClick={() => onCanvasTargetChange?.("outlook")} type="button">
-          Report Outlook canvas
-        </button>
-      </div>
-    );
-  },
-}));
+        Emit headings
+      </button>
+      <button onClick={() => onCanvasSentChange?.(true)} type="button">
+        Report sent canvas
+      </button>
+      <button onClick={() => onCanvasTargetChange?.("gmail")} type="button">
+        Report mail canvas
+      </button>
+      <button onClick={() => onCanvasTargetChange?.("outlook")} type="button">
+        Report Outlook canvas
+      </button>
+    </div>
+  );
+}
+
+beforeEach(() => {
+  setPdfPreviewAdapterForTest(() => <div>PDF preview</div>);
+  setArtifactDownloadHandlerForTest(downloadedArtifacts.trigger);
+  openRoomDocumentSessionMock
+    .mockReset()
+    .mockImplementation(openLocalDocumentSession);
+  setOpenRoomDocumentSessionForTest(openRoomDocumentSessionMock);
+  setRoomDocumentBlockNoteEditorForTest((props) => (
+    <MockRoomDocumentBlockNoteEditor
+      {...(props as unknown as Parameters<
+        typeof MockRoomDocumentBlockNoteEditor
+      >[0])}
+    />
+  ));
+});
 
 let hasSavedClipboardDescriptor = false;
 let originalClipboardDescriptor: PropertyDescriptor | undefined;
@@ -243,6 +245,10 @@ afterEach(() => {
 });
 
 describe("Unified Document legacy convergence", () => {
+  beforeAll(async () => {
+    await import("@/components/read-only-blocknote-document");
+  }, 30_000);
+
   beforeEach(() => {
     wikiLink.href = "../projects/project.md#working-preferences";
     window.sessionStorage.clear();
@@ -1333,8 +1339,7 @@ describe("Unified Document page", () => {
         document.draft_capability = "read";
       }
       let destroyFailedSession = vi.fn(async (): Promise<void> => undefined);
-      const openSession = vi
-        .mocked(collaboration.openRoomDocumentSession)
+      const openSession = openRoomDocumentSessionMock
         .mockClear()
         .mockImplementationOnce(async (input) => {
           const session = await openLocalDocumentSession(input);
@@ -2658,8 +2663,7 @@ it.each([
       protocolError,
       status: "Local pending" as const,
     };
-    const openSession = vi
-      .mocked(collaboration.openRoomDocumentSession)
+    const openSession = openRoomDocumentSessionMock
       .mockClear()
       .mockImplementationOnce(async (input) => {
         const session = await openLocalDocumentSession(input);

@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { memo, type ComponentProps, type ComponentType } from "react";
+import { type ComponentProps } from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,29 +11,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
-const rowRenderCounts = vi.hoisted(() => new Map<string, number>());
-
-vi.mock("./message-row", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./message-row")>();
-  type RowProps = ComponentProps<typeof actual.MessageRow>;
-  const InnerMessageRow = (
-    actual.MessageRow as unknown as { type: ComponentType<RowProps> }
-  ).type;
-  const InstrumentedMessageRow = memo(function InstrumentedMessageRow(
-    props: RowProps,
-  ) {
-    rowRenderCounts.set(
-      props.message.id,
-      (rowRenderCounts.get(props.message.id) ?? 0) + 1,
-    );
-    return <InnerMessageRow {...props} />;
-  });
-  return {
-    ...actual,
-    MessageRow: InstrumentedMessageRow,
-  };
-});
-
+import { setMessageRowRenderObserverForTest } from "./message-row";
 import {
   hasAgentStreamingStatusDockEntries,
   MessageTimeline,
@@ -41,6 +19,8 @@ import {
 } from "./message-timeline";
 import { ReplyTelemetryCollector } from "./reply-telemetry-lingerx/reply-telemetry-collector";
 import { purgeMessageReplyTelemetry } from "./reply-telemetry-lingerx/reply-telemetry-store";
+
+const rowRenderCounts = new Map<string, number>();
 
 function makeMessage(
   index: number,
@@ -116,6 +96,9 @@ function makeStreamingEvents(
 describe("MessageTimeline streaming memoization", () => {
   beforeEach(() => {
     rowRenderCounts.clear();
+    setMessageRowRenderObserverForTest((messageId) => {
+      rowRenderCounts.set(messageId, (rowRenderCounts.get(messageId) ?? 0) + 1);
+    });
     purgeMessageReplyTelemetry();
   });
 

@@ -2,11 +2,15 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 import { hugeiconsPerIconImports } from "./vitest.hugeicons-imports";
-import { partitionTestFiles } from "./vitest.isolation";
+import { partitionWebTestFiles } from "./vitest.isolation";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
-const nodeFiles = partitionTestFiles(root, "src/**/*.test.ts");
-const domFiles = partitionTestFiles(root, "src/**/*.test.tsx");
+const { jsdom: domFiles, node: nodeFiles } = partitionWebTestFiles(root);
+const domSharedTsFiles = domFiles.shared.filter((file) => file.endsWith(".ts"));
+const nodeSharedTsxFiles = nodeFiles.shared.filter((file) =>
+  file.endsWith(".tsx"),
+);
+const baseExclude = [...configDefaults.exclude, "src/**/*.build.test.ts"];
 
 export default defineConfig({
   plugins: [react(), hugeiconsPerIconImports()],
@@ -21,10 +25,9 @@ export default defineConfig({
     },
     testTimeout: 15_000,
     hookTimeout: 15_000,
-    retry: 2,
     slowTestThreshold: 300,
     setupFiles: ["src/test/setup.ts"],
-    exclude: [...configDefaults.exclude, "src/**/*.build.test.ts"],
+    exclude: baseExclude,
     // Files sharing a worker must not see each other's stubs, spies, or env.
     unstubGlobals: true,
     unstubEnvs: true,
@@ -33,36 +36,43 @@ export default defineConfig({
     maxWorkers: 4,
     // Threads share one process: about half the system CPU of forks.
     pool: "threads",
-    // Logic tests (.ts) skip the jsdom environment; a .ts file that needs the
-    // DOM opts in with `// @vitest-environment jsdom`.
-    // Creating a jsdom window and importing the app graph costs more than most
-    // files' tests, so files without module mocks share one environment and
-    // module cache per worker. src/test/setup.ts resets the globals they touch.
+    // Logic tests skip jsdom; files with `// @vitest-environment jsdom` are
+    // routed into the jsdom project at config load so every project has a
+    // uniform environment and distinct sequence.groupOrder. That lets Vitest
+    // reuse its 4 warm worker threads and module caches across the entire
+    // shared suite instead of tearing down and respawning workers on every
+    // project/environment boundary.
     projects: [
-      {
-        extends: true,
-        test: {
-          name: "node",
-          environment: "node",
-          include: nodeFiles.shared,
-          isolate: false,
-        },
-      },
-      {
-        extends: true,
-        test: {
-          name: "node-isolated",
-          environment: "node",
-          include: nodeFiles.isolated,
-        },
-      },
       {
         extends: true,
         test: {
           name: "jsdom",
           environment: "jsdom",
-          include: domFiles.shared,
+          include: ["src/**/*.test.tsx", ...domSharedTsFiles],
+          exclude: [
+            ...baseExclude,
+            ...domFiles.isolated,
+            ...nodeFiles.isolated,
+            ...nodeSharedTsxFiles,
+          ],
           isolate: false,
+          sequence: { groupOrder: 0 },
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "node",
+          environment: "node",
+          include: ["src/**/*.test.ts", ...nodeSharedTsxFiles],
+          exclude: [
+            ...baseExclude,
+            ...nodeFiles.isolated,
+            ...domFiles.isolated,
+            ...domSharedTsFiles,
+          ],
+          isolate: false,
+          sequence: { groupOrder: 1 },
         },
       },
       {
@@ -71,6 +81,16 @@ export default defineConfig({
           name: "jsdom-isolated",
           environment: "jsdom",
           include: domFiles.isolated,
+          sequence: { groupOrder: 2 },
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "node-isolated",
+          environment: "node",
+          include: nodeFiles.isolated,
+          sequence: { groupOrder: 2 },
         },
       },
     ],
@@ -78,6 +98,12 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
+      "react/jsx-dev-runtime": fileURLToPath(
+        new URL("./src/test/fast-jsx-runtime.ts", import.meta.url),
+      ),
+      "react/jsx-runtime": fileURLToPath(
+        new URL("./src/test/fast-jsx-runtime.ts", import.meta.url),
+      ),
     },
     dedupe: ["react", "react-dom"],
   },

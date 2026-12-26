@@ -30,6 +30,7 @@ import {
 } from "./speech-text-cleaner";
 
 const SYSTEM_VOICES_WAIT_MS = 250;
+let systemVoicesWaitMsOverride: number | null = null;
 const DEFAULT_VOICE_VOLUME_PERCENT = 100;
 
 const LOW_PRIORITY_SYSTEM_URI_PREFIXES = [
@@ -350,7 +351,9 @@ async function loadSystemVoices(
       const onAbort = () => finish([]);
       const timer = setTimeout(
         () => finish(synth.getVoices()),
-        SYSTEM_VOICES_WAIT_MS,
+        import.meta.env.MODE === "test" && systemVoicesWaitMsOverride !== null
+          ? systemVoicesWaitMsOverride
+          : SYSTEM_VOICES_WAIT_MS,
       );
       synth.addEventListener("voiceschanged", onChanged);
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1286,4 +1289,17 @@ export function setReadAloudLocalEngineLoaderForTest(
   loader: LocalEngineLoader | null,
 ): void {
   localEngineLoaderOverride = loader;
+}
+
+/** Test hook to shorten or skip the voiceschanged fallback wait in jsdom. */
+export function setSystemVoicesWaitMsForTest(ms: number | null): void {
+  systemVoicesWaitMsOverride = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    systemVoicesWaitMsOverride = null;
+  });
 }

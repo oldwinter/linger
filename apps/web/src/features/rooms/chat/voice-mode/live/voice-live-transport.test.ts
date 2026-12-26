@@ -8,6 +8,10 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 import {
+  setLivekitClientForTest,
+  type LiveKitClientModule,
+} from "@/features/rooms/voice-control/livekit-loader";
+import {
   openVoiceLive,
   voiceLiveReplyTrack,
   voiceLiveTopic,
@@ -15,7 +19,7 @@ import {
 
 type Listener = (...args: unknown[]) => void;
 
-const media = vi.hoisted(() => ({
+const media = {
   room: undefined as
     | undefined
     | {
@@ -41,8 +45,8 @@ const media = vi.hoisted(() => ({
     isAgent?: boolean;
     attributes?: Record<string, string>;
   }>,
-}));
-vi.mock("livekit-client", () => ({
+};
+const mockLivekit = {
   RoomEvent: {
     ActiveSpeakersChanged: "active-speakers",
     TrackPublished: "published",
@@ -75,7 +79,7 @@ vi.mock("livekit-client", () => ({
     async connect() {}
     disconnect = media.disconnect;
   },
-}));
+} as unknown as Partial<LiveKitClientModule>;
 
 const publication = (trackName: string) => ({
   trackName,
@@ -145,6 +149,7 @@ function fixture() {
 }
 
 beforeEach(() => {
+  setLivekitClientForTest(mockLivekit);
   vi.clearAllMocks();
   media.present = [];
   vi.stubGlobal("AudioContext", undefined);

@@ -65,7 +65,38 @@ export async function downloadArtifactPreview({
   ).blob;
 }
 
+let artifactDownloadHandlerForTest:
+  | ((blob: Blob, filename: string) => void)
+  | null = null;
+
+export function setArtifactDownloadHandlerForTest(
+  handler: ((blob: Blob, filename: string) => void) | null,
+): void {
+  artifactDownloadHandlerForTest = handler;
+}
+
+let loadArtifactPreviewForTest: typeof loadArtifactPreview | null = null;
+
+export function setLoadArtifactPreviewForTest(
+  handler: typeof loadArtifactPreview | null,
+) {
+  loadArtifactPreviewForTest = handler;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    artifactDownloadHandlerForTest = null;
+    loadArtifactPreviewForTest = null;
+  });
+}
+
 export function triggerArtifactDownload(blob: Blob, filename: string) {
+  if (import.meta.env.MODE === "test" && artifactDownloadHandlerForTest) {
+    artifactDownloadHandlerForTest(blob, filename);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -78,19 +109,17 @@ export function triggerArtifactDownload(blob: Blob, filename: string) {
  * `knownVersion` is immutable metadata already returned by a server read check,
  * such as Document open. It is used only when it names the requested Version.
  */
-export async function loadArtifactPreview({
-  client,
-  documentId,
-  knownVersion,
-  signal,
-  versionId,
-}: {
+export async function loadArtifactPreview(input: {
   client: TeamHubClient;
   documentId: string;
   knownVersion?: TeamHubDocumentVersion;
   signal: AbortSignal;
   versionId: string;
 }): Promise<LoadedArtifactPreview> {
+  if (import.meta.env.MODE === "test" && loadArtifactPreviewForTest !== null) {
+    return loadArtifactPreviewForTest(input);
+  }
+  const { client, documentId, knownVersion, signal, versionId } = input;
   signal.throwIfAborted();
   const revision = artifactPreviewCache.revision;
   try {

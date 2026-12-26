@@ -63,3 +63,9 @@ export function hasComposerAttachmentDraft(draftKey: string) {
 export function resetComposerAttachmentDraftsForTest() {
   keyedStores.clear();
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(resetComposerAttachmentDraftsForTest);
+}

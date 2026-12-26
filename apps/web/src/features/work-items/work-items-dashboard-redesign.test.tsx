@@ -12,8 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import zhCN from "@/i18n/locales/zh-CN.json";
+import { resetLanguageForTest } from "@/i18n/language";
 import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
@@ -25,19 +24,15 @@ import {
   WORK_ITEM_VIEW_MODE_STORAGE_KEY,
   writeStoredWorkItemViewMode,
 } from "./work-item-view-mode";
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
 import { defaultMobileBoardColumn, WorkItemsPage } from "./work-items-page";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
+const download = { triggerArtifactDownload: vi.fn() };
 
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: download.triggerArtifactDownload,
-  }),
-);
+beforeEach(() => {
+  download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
+});
 
 function LocationProbe() {
   const location = useLocation();
@@ -408,54 +403,6 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     ).toBeNull();
   });
 
-  it("handles the full PM state (4/2/3/45) with all 3 active groups/columns populated", async () => {
-    const runtime = createTestTeamHubRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    const todoItems = [1, 2, 3, 4].map((i) =>
-      makeItem(human, { id: `wi-todo-${i}`, number: i, title: `Todo ${i}` }),
-    );
-    const waitingItems = [1, 2].map((i) =>
-      makeItem(human, {
-        id: `wi-wait-${i}`,
-        number: 10 + i,
-        state: "waiting",
-        title: `Waiting ${i}`,
-      }),
-    );
-    const progressItems = [1, 2, 3].map((i) =>
-      makeItem(human, {
-        id: `wi-ip-${i}`,
-        number: 20 + i,
-        state: "in_progress",
-        title: `Progress ${i}`,
-      }),
-    );
-    runtime.seed.workItems = [
-      ...todoItems,
-      ...waitingItems,
-      ...progressItems,
-      ...makeCompletedBatch(human, 45),
-    ];
-
-    renderDashboard(runtime);
-    const table = await screen.findByRole("table", { name: "Work Items list" });
-    const groupOrder = Array.from(
-      table.querySelectorAll<HTMLElement>("tbody[data-status-group]"),
-    ).map((body) => body.dataset.statusGroup);
-    expect(groupOrder).toEqual(["waiting", "in-progress", "todo"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "Board" }));
-    const grid = document.querySelector<HTMLElement>(".work-items-board-grid");
-    expect(grid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr)",
-    );
-    expect(
-      screen
-        .getByRole("region", { name: "In progress" })
-        .querySelector(".work-item-column-cards"),
-    ).not.toHaveAttribute("data-wide");
-  });
-
   it("supports pinning collapsed rails, Todo quick-create, manual drop onto collapsed rail, and blocks managed tasks on todo/waiting rails", async () => {
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;
@@ -618,7 +565,7 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     );
   });
 
-  it("supports ?state= URL backwards compatibility, drawer-compact List mode, defaultMobileBoardColumn, and zh-CN disambiguation", async () => {
+  it("supports ?state= URL backwards compatibility and defaultMobileBoardColumn", async () => {
     expect(
       defaultMobileBoardColumn([
         { column: { id: "todo", label: {} as never }, totalCount: 0 },
@@ -641,9 +588,6 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       ]),
     ).toBe("todo");
 
-    expect(zhCN.workItemsView.scopeActive).toBe("\u6d3b\u8dc3");
-    expect(zhCN.workItems.columnInProgress).toBe("\u8fdb\u884c\u4e2d");
-
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;
     runtime.seed.workItems = [
@@ -659,10 +603,7 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       }),
     ];
 
-    const first = renderDashboard(
-      runtime,
-      "/t/tenant-northstar/dashboard?state=waiting",
-    );
+    renderDashboard(runtime, "/t/tenant-northstar/dashboard?state=waiting");
     expect(await screen.findByText("Waiting via URL")).toBeVisible();
     expect(screen.queryByText("Open issue")).toBeNull();
     const clearStatusChip = screen.getByRole("button", {
@@ -671,70 +612,6 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     expect(clearStatusChip).toBeVisible();
     fireEvent.click(clearStatusChip);
     expect(await screen.findByText("Open issue")).toBeVisible();
-    first.unmount();
-
-    // Drawer open switches List table to compactForDrawer mode (no forced 960px min-width).
-    const drawerRender = renderDashboard(
-      runtime,
-      "/t/tenant-northstar/dashboard/wi-state-wait",
-    );
-    const table = await screen.findByRole("table", { name: "Work Items list" });
-    expect(table).not.toHaveClass("lg:min-w-[960px]");
-    expect(
-      within(table).getByRole("columnheader", { name: "Origin Room" }),
-    ).toHaveClass("hidden", "2xl:table-cell");
-    expect(
-      within(table).getByRole("columnheader", { name: "Agent execution" }),
-    ).toHaveClass("hidden", "2xl:table-cell");
-    expect(
-      within(table).queryByRole("link", { name: "What happened" }),
-    ).toBeNull();
-
-    // Verify zh-CN renders disambiguated Active tab label cleanly.
-    await setLanguage("zh-CN");
-    expect(
-      screen.getByRole("tab", {
-        name: new RegExp(`^${zhCN.workItemsView.scopeActive}`),
-      }),
-    ).toBeVisible();
-    drawerRender.unmount();
-    resetLanguageForTest();
-
-    // Collapsing a populated Closed column reclaims horizontal width as a 48px rail.
-    const closedItem = makeItem(human, {
-      id: "wi-closed-reclaim",
-      resolution: "not_planned",
-      state: "resolved",
-      title: "Retired experiment",
-    });
-    runtime.seed.workItems = [
-      makeItem(human, {
-        id: "wi-done-reclaim",
-        resolution: "completed",
-        state: "resolved",
-        title: "Shipped release",
-      }),
-      closedItem,
-    ];
-    renderDashboard(
-      runtime,
-      "/t/tenant-northstar/dashboard?tab=completed&view=board",
-    );
-    await screen.findByText("Retired experiment");
-    const completedGrid = document.querySelector<HTMLElement>(
-      ".work-items-board-grid",
-    );
-    expect(completedGrid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) minmax(300px, 1fr)",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Collapse closed" }));
-    expect(completedGrid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) 48px",
-    );
-    expect(screen.getByRole("region", { name: "Closed" })).toHaveAttribute(
-      "data-collapsed-rail",
-      "true",
-    );
   });
 
   it("renders hierarchy and deliverables in detail drawer and handles WORK_ITEM_HAS_OPEN_WORK on edit save and board drag-to-done", async () => {

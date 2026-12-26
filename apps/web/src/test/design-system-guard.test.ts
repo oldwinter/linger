@@ -523,18 +523,55 @@ describe("design-system guardrail detectors", () => {
   });
 });
 
+const cachedFilesByRoot = new Map<
+  string,
+  Promise<readonly (readonly [string, string])[]>
+>();
+
+function readProductionFiles(
+  root: string,
+): Promise<readonly (readonly [string, string])[]> {
+  if (root === featuresRoot) {
+    let cached = cachedFilesByRoot.get(root);
+    if (!cached) {
+      cached = readProductionFiles(srcRoot).then((entries) =>
+        entries
+          .filter(([file]) => file.startsWith("features/"))
+          .map(
+            ([file, text]) => [file.slice("features/".length), text] as const,
+          ),
+      );
+      cachedFilesByRoot.set(root, cached);
+    }
+    return cached;
+  }
+  let cached = cachedFilesByRoot.get(root);
+  if (!cached) {
+    cached = productionSourceFiles(root, /\.(?:ts|tsx)$/u).then((files) =>
+      Promise.all(
+        files.map(
+          async (file) =>
+            [file, await readFile(join(root, file), "utf8")] as const,
+        ),
+      ),
+    );
+    cachedFilesByRoot.set(root, cached);
+  }
+  return cached;
+}
+
 async function scanFiles(
   root: string,
   extensionPattern: RegExp,
   check: (relativePath: string, text: string) => string[],
 ): Promise<string[]> {
-  const files = await productionSourceFiles(root, extensionPattern);
-  const results = await Promise.all(
-    files.map(async (file) =>
-      check(file, await readFile(join(root, file), "utf8")),
-    ),
-  );
-  return results.flat().sort();
+  const entries = await readProductionFiles(root);
+  const results: string[] = [];
+  for (const [file, text] of entries) {
+    if (!extensionPattern.test(file)) continue;
+    results.push(...check(file, text));
+  }
+  return results.sort();
 }
 
 async function productionSourceFiles(
@@ -565,6 +602,7 @@ async function productionSourceFiles(
 }
 
 function matchingLines(file: string, text: string, pattern: RegExp): string[] {
+  if (!pattern.test(text)) return [];
   const matches: string[] = [];
   const lines = text.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
@@ -748,10 +786,13 @@ function findUndeclaredAppColorUtilities(
   source: string,
   declared: ReadonlySet<string>,
 ): { line: number; utility: string }[] {
+  if (!source.includes("app-")) return [];
   const violations: { line: number; utility: string }[] = [];
   const lines = source.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
-    for (const match of lines[index]!.matchAll(APP_COLOR_UTILITY)) {
+    const line = lines[index]!;
+    if (!line.includes("app-")) continue;
+    for (const match of line.matchAll(APP_COLOR_UTILITY)) {
       const token = match[1]!;
       if (!declared.has(token)) {
         violations.push({ line: index + 1, utility: match[0] });
@@ -765,10 +806,13 @@ function findUndeclaredSemanticForegroundUtilities(
   source: string,
   declared: ReadonlySet<string>,
 ): { line: number; utility: string }[] {
+  if (!source.includes("-foreground")) return [];
   const violations: { line: number; utility: string }[] = [];
   const lines = source.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
-    for (const match of lines[index]!.matchAll(SEMANTIC_FOREGROUND_UTILITY)) {
+    const line = lines[index]!;
+    if (!line.includes("-foreground")) continue;
+    for (const match of line.matchAll(SEMANTIC_FOREGROUND_UTILITY)) {
       const token = match[1]!;
       if (!declared.has(token)) {
         violations.push({ line: index + 1, utility: match[0] });
@@ -779,6 +823,7 @@ function findUndeclaredSemanticForegroundUtilities(
 }
 
 function findUngatedInfiniteAnimations(source: string): number[] {
+  if (!source.includes("animate-")) return [];
   const violations: number[] = [];
   const lines = source.split("\n");
   for (let index = 0; index < lines.length; index += 1) {

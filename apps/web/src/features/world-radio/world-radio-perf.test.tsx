@@ -1,6 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
-import { memo } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,26 +8,10 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { setWorldRadioAudioEngineFactoryForTest } from "./store";
-import type { WorldRadioGlobeProps } from "./world-radio-globe";
+import { setWorldRadioGlobeRenderObserverForTest } from "./world-radio-globe";
+import { WorldRadioPage } from "./world-radio-page";
 
 let globeRenderCount = 0;
-
-vi.mock("./world-radio-globe", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./world-radio-globe")>();
-  const ActualGlobe = actual.WorldRadioGlobe;
-  const SpyGlobe = memo(function SpyWorldRadioGlobe(
-    props: WorldRadioGlobeProps,
-  ) {
-    globeRenderCount += 1;
-    return <ActualGlobe {...props} />;
-  });
-  return {
-    ...actual,
-    WorldRadioGlobe: SpyGlobe,
-  };
-});
-
-import { WorldRadioPage } from "./world-radio-page";
 
 function setDocumentHidden(hidden: boolean) {
   Object.defineProperty(document, "hidden", {
@@ -43,6 +26,9 @@ describe("WorldRadioPage 1 Hz clock isolation & memoized WorldRadioGlobe (C-26)"
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-21T10:00:00.000Z"));
     globeRenderCount = 0;
+    setWorldRadioGlobeRenderObserverForTest(() => {
+      globeRenderCount += 1;
+    });
     setDocumentHidden(false);
     setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
     setWorldRadioAudioEngineFactoryForTest(
@@ -68,6 +54,7 @@ describe("WorldRadioPage 1 Hz clock isolation & memoized WorldRadioGlobe (C-26)"
   });
 
   afterEach(() => {
+    setWorldRadioGlobeRenderObserverForTest(null);
     setDocumentHidden(false);
     vi.restoreAllMocks();
     vi.useRealTimers();

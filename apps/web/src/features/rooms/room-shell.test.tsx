@@ -15,7 +15,15 @@ import {
   RouterProvider,
   useOutletContext,
 } from "react-router";
-import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
 
 import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
@@ -58,19 +66,17 @@ import {
   voiceSearchResults,
 } from "./chat/voice-mode/voice-ui-bridge";
 
-const mentionNotification = vi.hoisted(() => ({
-  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
-}));
+import { setMentionNotificationOpenObserverForTest } from "./room-mention-notifications";
 
-vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: ({
-    open,
-  }: {
-    open: (roomId: string, messageId?: string) => void;
-  }) => {
+const mentionNotification = {
+  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
+};
+
+beforeEach(() => {
+  setMentionNotificationOpenObserverForTest((open) => {
     mentionNotification.open = open;
-  },
-}));
+  });
+});
 
 afterEach(() => {
   mentionNotification.open = undefined;

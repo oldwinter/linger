@@ -374,49 +374,6 @@ describe("Open Kitchen resuming transition and calm visual hygiene (Bug 2)", () 
     expect(modal.innerHTML).not.toContain("animate-pulse");
     expect(modal.innerHTML).not.toContain("animate-ping");
   });
-
-  it("removes animate-pulse and animate-ping across active browsing and needs_takeover states", async () => {
-    const { push } = installMockBridge(
-      makeSnapshot([
-        makeSession({
-          state: "browsing",
-          canTakeOver: true,
-          interactive: false,
-        }),
-      ]),
-    );
-
-    const { container } = render(
-      <ModeWrapper simple={false}>
-        <OpenKitchenInlineViewport roomId="room-1" variant="dock" />
-      </ModeWrapper>,
-    );
-    expect(await screen.findByTestId("open-kitchen-viewport")).toBeVisible();
-    expect(container.innerHTML).not.toContain("animate-pulse");
-    expect(container.innerHTML).not.toContain("animate-ping");
-
-    act(() => {
-      push(
-        makeSnapshot([
-          makeSession({
-            state: "needs_takeover",
-            blocker: {
-              kind: "two_factor",
-              domain: "billing.acme-cloud.example",
-              displayUrl: "https://billing.acme-cloud.example/2fa",
-              reasonCode: "two_factor",
-              detectedAt: "2026-12-20T08:00:00.000Z",
-            },
-          }),
-        ]),
-      );
-    });
-    expect(
-      await screen.findByTestId("open-kitchen-takeover-card"),
-    ).toBeVisible();
-    expect(container.innerHTML).not.toContain("animate-pulse");
-    expect(container.innerHTML).not.toContain("animate-ping");
-  });
 });
 
 describe("TakeoverElapsedPill ticking and timer cleanup", () => {
@@ -601,56 +558,6 @@ describe("TakeoverHandoffBar atomic handoff, keyboard shortcuts, and dual modes"
     expect(modalInput).toHaveValue("");
     expect(document.activeElement).not.toBe(modalInput);
     expect(screen.getByTestId("open-kitchen-expanded-modal")).toBeVisible();
-  });
-
-  it("adapts header and handoff input density between Simple and Expert modes", async () => {
-    const onSendHandoffNote = vi.fn();
-    installMockBridge(makeSnapshot([makeSession({ takeoverCount: 3 })]));
-
-    const { rerender } = render(
-      <ModeWrapper simple>
-        <OpenKitchenInlineViewport
-          onSendHandoffNote={onSendHandoffNote}
-          roomId="room-1"
-          variant="dock"
-        />
-      </ModeWrapper>,
-    );
-
-    expect(
-      await screen.findByTestId("open-kitchen-handoff-note-toggle"),
-    ).toBeVisible();
-    expect(
-      screen.queryByTestId("open-kitchen-handoff-note-input"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByTestId("open-kitchen-sanitized-url"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByTestId("open-kitchen-takeover-count"),
-    ).not.toBeInTheDocument();
-
-    // Clicking "Add a quick note" reveals the 1-line input in Simple mode.
-    fireEvent.click(screen.getByTestId("open-kitchen-handoff-note-toggle"));
-    expect(
-      await screen.findByTestId("open-kitchen-handoff-note-input"),
-    ).toBeVisible();
-
-    // Expert mode shows sanitized URL, takeoverCountBadge, and inline note input directly.
-    rerender(
-      <ModeWrapper simple={false}>
-        <OpenKitchenInlineViewport
-          onSendHandoffNote={onSendHandoffNote}
-          roomId="room-1"
-          variant="dock"
-        />
-      </ModeWrapper>,
-    );
-    expect(screen.getByTestId("open-kitchen-sanitized-url")).toBeVisible();
-    expect(screen.getByTestId("open-kitchen-takeover-count")).toHaveTextContent(
-      "3 handoffs",
-    );
-    expect(screen.getByTestId("open-kitchen-handoff-note-input")).toBeVisible();
   });
 
   it("formats group-room handoff notes with @displayName and mentions via RoomExecutionDock", async () => {

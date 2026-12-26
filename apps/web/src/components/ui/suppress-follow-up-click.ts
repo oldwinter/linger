@@ -81,3 +81,9 @@ export function suppressFollowUpClick(originEvent: PointerEvent) {
 export function resetSuppressedFollowUpClickForTest() {
   clearSuppressedClick?.();
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(resetSuppressedFollowUpClickForTest);
+}

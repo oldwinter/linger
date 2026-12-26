@@ -16,10 +16,37 @@ export interface TestRouteRequest {
  */
 export type TestRouteHandler = (request: TestRouteRequest) => unknown;
 
+interface CompiledRoutePattern {
+  readonly names: readonly string[];
+  readonly pattern: RegExp;
+}
+
+const compiledRoutePatterns = new Map<string, CompiledRoutePattern>();
+
+function compileRoutePattern(path: string): CompiledRoutePattern {
+  let compiled = compiledRoutePatterns.get(path);
+  if (!compiled) {
+    const names: string[] = [];
+    const source = path
+      .split(/(\{[^}]+\})/u)
+      .map((part) => {
+        const name = /^\{([^}]+)\}$/u.exec(part)?.[1];
+        if (name === undefined)
+          return part.replace(/[.*+?^$()|[\]\\]/gu, "\\$&");
+        names.push(name);
+        return "([^/]+)";
+      })
+      .join("");
+    compiled = { names, pattern: new RegExp(`^${source}$`, "u") };
+    compiledRoutePatterns.set(path, compiled);
+  }
+  return compiled;
+}
+
 interface TestRoute {
   handler: TestRouteHandler;
   method: TestRouteMethod;
-  names: string[];
+  names: readonly string[];
   pattern: RegExp;
 }
 
@@ -59,6 +86,12 @@ export function assertNoUnhandledTestRoutes() {
     throw new Error(`Requests without a test route: ${missing.join(", ")}`);
 }
 
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.assertRegistry")
+  ]?.add(assertNoUnhandledTestRoutes);
+}
+
 /**
  * An in-process TeamHub HTTP boundary for unit tests. Tests declare the
  * responses they depend on with `on`; a later route for the same method and
@@ -87,32 +120,19 @@ export class TeamHubTestServer {
     path: TeamHubApiPath,
     handler: TestRouteHandler,
   ): this {
-    const names: string[] = [];
-    const source = path
-      .split(/(\{[^}]+\})/u)
-      .map((part) => {
-        const name = /^\{([^}]+)\}$/u.exec(part)?.[1];
-        if (name === undefined)
-          return part.replace(/[.*+?^$()|[\]\\]/gu, "\\$&");
-        names.push(name);
-        return "([^/]+)";
-      })
-      .join("");
+    const { names, pattern } = compileRoutePattern(path);
     this.#routes.push({
       handler,
       method,
       names,
-      pattern: new RegExp(`^${source}$`, "u"),
+      pattern,
     });
     return this;
   }
 
   /** Returns every recorded request to one method and path. */
   requestsTo(method: TestRouteMethod, path: TeamHubApiPath) {
-    const pattern = new RegExp(
-      `^${path.replace(/\{[^}]+\}/gu, "[^/]+")}$`,
-      "u",
-    );
+    const { pattern } = compileRoutePattern(path);
     return this.requests.filter(
       (request) =>
         request.method === method &&

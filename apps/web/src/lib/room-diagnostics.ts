@@ -42,3 +42,9 @@ export function setRoomDiagnosticsEnabled(next: boolean): void {
 export function setRoomDiagnosticsEnabledForTest(value: boolean | undefined) {
   enabled = value;
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => setRoomDiagnosticsEnabledForTest(undefined));
+}

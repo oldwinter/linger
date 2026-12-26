@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MotionGlobalConfig } from "motion-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -11,7 +11,12 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { clearRoomDeckPreferences } from "./room-deck/room-deck-preferences";
+import { setSurpriseRiffleDelaysForTest } from "./room-deck/room-deck-stage-motion";
 import { SurpriseRoomPage } from "./surprise-room-page";
+
+beforeEach(() => {
+  setSurpriseRiffleDelaysForTest([1, 1, 1, 1, 1, 1]);
+});
 
 afterEach(() => {
   MotionGlobalConfig.skipAnimations = true;

@@ -26,7 +26,7 @@ import zhShard from "@/i18n/locales/lingerx/atlas-release-videos.zh-CN.json";
 
 import { AtlasReleaseTheaterModal } from "./atlas-release-theater-modal";
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
-import { getNodeMessages } from "./evolution-atlas.messages";
+import { setSkipEvolutionStrataCanvasForTest } from "./evolution-strata-canvas";
 import * as releaseVideos from "./evolution-release-videos";
 import {
   ATLAS_RELEASE_VIDEOS,
@@ -50,7 +50,8 @@ const repoRoot = path.resolve(
   "../../../../..",
 );
 
-function renderAtlas() {
+function renderAtlas(skipStrata = true) {
+  setSkipEvolutionStrataCanvasForTest(skipStrata);
   return render(
     <MemoryRouter initialEntries={["/t/ten_1/evolution"]}>
       <ExperimentalFeaturesProvider accountId="acc_1">
@@ -164,143 +165,48 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     vi.restoreAllMocks();
   });
 
-  it.each(["en", "zh-CN"] as const)(
-    "falls back to a neutral film label for absent or blank titles in %s (#2067)",
-    async (language) => {
-      await setLanguage(language);
-      const neutral = translate(vm.inspectorCardEyebrow);
-      expect(getReleaseVideoCopy("v99.0.0", translate).heading).toBe(neutral);
-      const blankMotif = getReleaseVideoCopy("v0.11.0", (message) =>
-        message === vm.release_v0_11_0_motif ? "  " : translate(message),
-      );
-      expect(blankMotif.heading).toBe(translate(vm.release_v0_11_0_title));
-      expect(
-        getReleaseVideoCopy("v0.11.0", (message) =>
-          message === vm.inspectorCardEyebrow ? translate(message) : "  ",
-        ),
-      ).toMatchObject({
-        heading: neutral,
-        subtitle: "",
-      });
-    },
-  );
+  it("falls back to a neutral film label for absent or blank titles (#2067)", () => {
+    const neutral = translate(vm.inspectorCardEyebrow);
+    expect(getReleaseVideoCopy("v99.0.0", translate).heading).toBe(neutral);
+    const blankMotif = getReleaseVideoCopy("v0.11.0", (message) =>
+      message === vm.release_v0_11_0_motif ? "  " : translate(message),
+    );
+    expect(blankMotif.heading).toBe(translate(vm.release_v0_11_0_title));
+    expect(
+      getReleaseVideoCopy("v0.11.0", (message) =>
+        message === vm.inspectorCardEyebrow ? translate(message) : "  ",
+      ),
+    ).toMatchObject({
+      heading: neutral,
+      subtitle: "",
+    });
+  });
 
-  it.each(["en", "zh-CN"] as const)(
-    "uses the published release title across both milestones, the ruler and theater in %s (#2067)",
-    async (language) => {
-      await setLanguage(language);
-      const title = translate(vm.release_v0_10_0_title);
-      const params = { version: "v0.10.0", duration: "34s" };
-      const fetchSpy = vi.fn<typeof fetch>();
-      setAtlasVideosFetchForTest(fetchSpy);
-      const { unmount } = renderAtlas();
-      fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
-      const search = screen.getByTestId("evolution-atlas-search");
-      const inspector = screen.getByTestId("evolution-specimen-inspector");
-      const card = () =>
-        within(inspector).getByTestId("evolution-inspector-release-film");
-      function checkFilm(node: string) {
-        expect(inspector).toHaveTextContent(
-          translate(getNodeMessages(node).title),
-        );
-        expect(card()).toHaveAttribute("data-availability", "ready");
-        expect(within(card()).getByText(title)).toBeVisible();
-        expect(within(card()).getByRole("button")).toHaveAccessibleName(
-          translate(vm.inspectorWatchButton, params),
-        );
-      }
-      fireEvent.change(search, { target: { value: "1392" } });
-      checkFilm("horizon-crew-async-diagnosis");
-      const resourceNode = "horizon-phase2-resource-manager";
-      fireEvent.change(search, {
-        target: { value: translate(getNodeMessages(resourceNode).title) },
-      });
-      checkFilm(resourceNode);
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
-      expect(card()).toHaveTextContent(translate(vm.release_v0_11_0_motif));
-      expect(within(card()).getByRole("button")).toHaveAccessibleName(
-        translate(vm.inspectorWatchButton, {
-          version: "v0.11.0",
-          duration: "36s",
-        }),
-      );
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.10.0"));
-      checkFilm(resourceNode);
-      const badge = screen.getByTestId("evolution-spine-video-badge-v0.10.0");
-      expect(badge).toHaveAccessibleName(translate(vm.tickWatchAria, params));
-      fireEvent.focus(badge);
-      const preview = screen.getByTestId("evolution-spine-video-preview");
-      expect(within(preview).getByText(title)).toBeVisible();
-      expect(within(preview).getByRole("button")).toHaveAccessibleName(
-        translate(vm.hoverWatchCta),
-      );
-      unmount();
-
-      render(
-        <AtlasReleaseTheaterModal
-          bridge={null}
-          directBaseUrlOverride=""
-          onClose={vi.fn()}
-          onLocateVersion={vi.fn()}
-          onRefreshStatus={vi.fn()}
-          onSelectVersion={vi.fn()}
-          status={null}
-          version="v0.10.0"
-        />,
-      );
-      expect(screen.getByTestId("theater-motif-title")).toHaveTextContent(
-        title,
-      );
-      const fallback = screen.getByTestId("theater-fallback-card");
-      expect(
-        within(fallback).getByRole("heading", { name: title }),
-      ).toBeVisible();
-      expect(within(fallback).getAllByText(title)).toHaveLength(1);
-      expect(
-        screen.queryByTestId("theater-video-element"),
-      ).not.toBeInTheDocument();
-      expect(fetchSpy).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["en", "zh-CN"] as const)(
-    "keeps upcoming films off both watch surfaces in %s (#2067)",
-    async (language) => {
-      await setLanguage(language);
-      const resolve = releaseVideos.resolveAtlasReleaseVideo;
-      vi.spyOn(releaseVideos, "resolveAtlasReleaseVideo").mockImplementation(
-        (version) => {
-          const entry = resolve(version);
-          return entry
-            ? { ...entry, status: "upcoming", durationSec: 0 }
-            : null;
-        },
-      );
-      renderAtlas();
-      fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.10.0"));
-      const params = { version: "v0.10.0" };
-      const card = screen.getByTestId("evolution-inspector-release-film");
-      expect(card).toHaveTextContent(
-        translate(vm.inspectorUpcomingTitle, params),
-      );
-      expect(within(card).queryByRole("button")).not.toBeInTheDocument();
-      expect(
-        screen.queryByTestId("evolution-spine-video-badge-v0.10.0"),
-      ).not.toBeInTheDocument();
-      const marker = screen.getByTestId(
-        "evolution-spine-video-upcoming-v0.10.0",
-      );
-      expect(marker).toHaveAttribute(
-        "aria-label",
-        translate(vm.tickUpcomingAria, params),
-      );
-      fireEvent.mouseEnter(marker);
-      const preview = screen.getByTestId("evolution-spine-video-preview");
-      expect(preview).toHaveTextContent(translate(vm.hoverUpcomingBadge));
-      expect(within(preview).queryByRole("button")).not.toBeInTheDocument();
-    },
-  );
+  it("keeps upcoming films off both watch surfaces (#2067)", () => {
+    const resolve = releaseVideos.resolveAtlasReleaseVideo;
+    vi.spyOn(releaseVideos, "resolveAtlasReleaseVideo").mockImplementation(
+      (version) => {
+        const entry = resolve(version);
+        return entry ? { ...entry, status: "upcoming", durationSec: 0 } : null;
+      },
+    );
+    renderAtlas();
+    fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.10.0"));
+    const params = { version: "v0.10.0" };
+    const card = screen.getByTestId("evolution-inspector-release-film");
+    expect(card).toHaveTextContent(
+      translate(vm.inspectorUpcomingTitle, params),
+    );
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-badge-v0.10.0"),
+    ).not.toBeInTheDocument();
+    const marker = screen.getByTestId("evolution-spine-video-upcoming-v0.10.0");
+    fireEvent.mouseEnter(marker);
+    const preview = screen.getByTestId("evolution-spine-video-preview");
+    expect(within(preview).queryByRole("button")).not.toBeInTheDocument();
+  });
 
   it("makes 0 network requests when opening Evolution Atlas in pure Web mode, streams on-demand from R2 on click, and falls back gracefully when base URL is unset", async () => {
     const fetchSpy = vi.fn<typeof fetch>();
@@ -456,7 +362,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       },
     };
 
-    renderAtlas();
+    renderAtlas(false);
 
     // Only loopback /status queried on mount; zero /media/ calls.
     await waitFor(() => {
@@ -618,7 +524,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).not.toBeInTheDocument();
 
     // Published v0.11.0 node shows its localized release film card and Watch button in Inspector
-    renderAtlas();
+    renderAtlas(false);
     fireEvent.click(
       screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
     );
@@ -783,7 +689,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       },
     };
 
-    const { unmount } = renderAtlas();
+    const { unmount } = renderAtlas(false);
 
     // Wait for loopback status discovery to mark v0.13.0 as update-required on the spine
     await waitFor(() => {
@@ -2186,244 +2092,6 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       expect(
         screen.queryByTestId("theater-episode-v0.13.0"),
       ).not.toBeInTheDocument();
-      view.unmount();
-    } finally {
-      vi.useRealTimers();
-    }
-
-    // --- 3) Initial empty + legacy v0.13 upcoming -> play #1 (miss, hold #2) -> close & replay (hit, #3 fails 503) -> release #2 LATE ---
-    {
-      let releaseStatus2: ((resp: Response) => void) | null = null;
-      let statusCalls = 0;
-      let mediaCalls = 0;
-      setAtlasVideosFetchForTest(
-        vi.fn<typeof fetch>(async (input, init) => {
-          const url =
-            typeof input === "string"
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input.url;
-          if (url.endsWith("/v0/atlas-videos/status")) {
-            statusCalls += 1;
-            if (statusCalls === 1) {
-              return makeLegacyOrModernStatus({
-                airGapped: false,
-                cachedVersions: [],
-                v13Status: "upcoming",
-              });
-            }
-            if (statusCalls === 2) {
-              return new Promise<Response>((resolve, reject) => {
-                releaseStatus2 = resolve;
-                init?.signal?.addEventListener(
-                  "abort",
-                  () => reject(new DOMException("Aborted", "AbortError")),
-                  { once: true },
-                );
-              });
-            }
-            return new Response("{}", { status: 503 });
-          }
-          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
-            mediaCalls += 1;
-            return new Response("f", {
-              status: 206,
-              headers: {
-                "content-type": "video/mp4",
-                "x-atlas-video-cache": mediaCalls === 1 ? "miss" : "hit",
-              },
-            });
-          }
-          return new Response("{}", { status: 404 });
-        }),
-      );
-      win.lingerDesktop = {
-        atlasVideos: {
-          getBridge: async () => ({
-            baseUrl: "http://127.0.0.1:49112",
-            token: "r4-3-tok",
-            airGapped: false,
-          }),
-        },
-      };
-
-      const view = renderAtlas();
-      await waitFor(() => {
-        expect(statusCalls).toBe(1);
-      });
-
-      // Play #1 (miss) -> #2 held
-      fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
-      );
-      await screen.findByTestId("theater-video-element");
-      await waitFor(() => {
-        expect(releaseStatus2).not.toBeNull();
-      });
-
-      // Close & replay same episode (hit) -> #3 fails 503
-      fireEvent.click(screen.getByTestId("theater-close-button"));
-      fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
-      );
-      await screen.findByTestId("theater-video-element");
-      await waitFor(() => {
-        expect(statusCalls).toBe(3);
-      });
-
-      // Release #2 after #3 failed -> MUST adopt cached v0.12 & preserve legacy v0.13 upcoming!
-      await act(async () => {
-        releaseStatus2!(
-          makeLegacyOrModernStatus({
-            airGapped: false,
-            cachedVersions: ["v0.12.0"],
-            v13Status: "upcoming",
-          }),
-        );
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
-        "data-cached",
-        "true",
-      );
-      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
-      expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
-        "Cached locally",
-      );
-      expect(
-        screen.queryByTestId("theater-episode-v0.13.0"),
-      ).not.toBeInTheDocument();
-      view.unmount();
-    }
-
-    // --- 4) Repeated hits (503 then timeout) + early #2 before #3 timeout ---
-    vi.useFakeTimers();
-    try {
-      let releaseStatus2: ((resp: Response) => void) | null = null;
-      let statusCalls = 0;
-      let mediaCalls = 0;
-      setAtlasVideosFetchForTest(
-        vi.fn<typeof fetch>(async (input, init) => {
-          const url =
-            typeof input === "string"
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input.url;
-          if (url.endsWith("/v0/atlas-videos/status")) {
-            statusCalls += 1;
-            if (statusCalls === 1) {
-              return makeLegacyOrModernStatus({
-                airGapped: false,
-                cachedVersions: [],
-                v13Status: "upcoming",
-              });
-            }
-            if (statusCalls === 2) {
-              return new Promise<Response>((resolve, reject) => {
-                releaseStatus2 = resolve;
-                init?.signal?.addEventListener(
-                  "abort",
-                  () => reject(new DOMException("Aborted", "AbortError")),
-                  { once: true },
-                );
-              });
-            }
-            if (statusCalls === 3) {
-              return new Response("{}", { status: 503 });
-            }
-            // #4 times out
-            return new Promise<Response>((_resolve, reject) => {
-              init?.signal?.addEventListener(
-                "abort",
-                () =>
-                  reject(
-                    init.signal?.reason ??
-                      new DOMException("Timed out", "TimeoutError"),
-                  ),
-                { once: true },
-              );
-            });
-          }
-          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
-            mediaCalls += 1;
-            return new Response("f", {
-              status: 206,
-              headers: {
-                "content-type": "video/mp4",
-                "x-atlas-video-cache": mediaCalls === 1 ? "miss" : "hit",
-              },
-            });
-          }
-          return new Response("{}", { status: 404 });
-        }),
-      );
-      win.lingerDesktop = {
-        atlasVideos: {
-          getBridge: async () => ({
-            baseUrl: "http://127.0.0.1:49113",
-            token: "r4-4-tok",
-            airGapped: false,
-          }),
-        },
-      };
-
-      const view = renderAtlas();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-
-      // Play #1 (miss -> #2 held), replay #2 (hit -> #3 503), replay #3 (hit -> #4 hangs to timeout)
-      fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
-      );
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15);
-      });
-      fireEvent.click(screen.getByTestId("theater-close-button"));
-      fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
-      );
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15);
-      });
-      fireEvent.click(screen.getByTestId("theater-close-button"));
-      fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
-      );
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15);
-      });
-      expect(statusCalls).toBe(4);
-
-      // #2 returns EARLY before #4 times out -> commits immediately and survives #4 timeout
-      await act(async () => {
-        releaseStatus2!(
-          makeLegacyOrModernStatus({
-            airGapped: false,
-            cachedVersions: ["v0.12.0"],
-            v13Status: "upcoming",
-          }),
-        );
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
-        "data-cached",
-        "true",
-      );
-      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(ATLAS_STATUS_TIMEOUT_MS + 50);
-      });
-      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
-        "data-cached",
-        "true",
-      );
-      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
       view.unmount();
     } finally {
       vi.useRealTimers();

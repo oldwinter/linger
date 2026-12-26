@@ -13,11 +13,15 @@ import type {
   VoiceEventSubscription,
   VoiceEventTransport,
 } from "@/features/teamhub/voice-event-transport";
+import {
+  setLivekitClientForTest,
+  type LiveKitClientModule,
+} from "@/features/rooms/voice-control/livekit-loader";
 import { openVoiceMode } from "./voice-mode-transport";
 import { VoiceModeFailureError } from "./voice-mode-errors";
 import { smoothVoiceLevel } from "./voice-media-room";
 
-const media = vi.hoisted(() => ({
+const media = {
   createTrack: vi.fn(async (_options: { deviceId?: { exact: string } }) => ({
     mute: media.mute,
     unmute: media.unmute,
@@ -40,8 +44,8 @@ const media = vi.hoisted(() => ({
   hiddenRuntime: false,
   asrLoading: "",
   attributes: undefined as undefined | ((...args: unknown[]) => void),
-}));
-vi.mock("livekit-client", () => ({
+};
+const mockLivekit = {
   RoomEvent: {
     Disconnected: "disconnected",
     MediaDevicesError: "media-error",
@@ -94,7 +98,7 @@ vi.mock("livekit-client", () => ({
     }
     disconnect = media.disconnect;
   },
-}));
+} as unknown as Partial<LiveKitClientModule>;
 
 function fixture() {
   const session = {
@@ -231,6 +235,7 @@ function dictationTurn(id: string): TeamHubVoiceTranscriptEvent {
 }
 
 beforeEach(() => {
+  setLivekitClientForTest(mockLivekit);
   vi.useFakeTimers();
   vi.clearAllMocks();
   media.autoDrain = true;

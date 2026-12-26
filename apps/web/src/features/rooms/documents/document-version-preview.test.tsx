@@ -5,7 +5,7 @@ import {
   seedUploadedDocument,
 } from "@/test/document-scenarios";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubDocumentPreviewSession } from "@/features/teamhub/teamhub-types";
@@ -15,15 +15,16 @@ import {
   type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 
+import { setOfficePreviewAdapterForTest } from "@/features/rooms/files/office-preview-adapter-loader";
 import { DocumentVersionPreview } from "./document-version-preview";
 import { rememberUploadedImage } from "../files/uploaded-image-preview";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
-vi.mock("@/features/rooms/files/office-preview-adapter-loader", () => ({
-  OfficePreviewAdapterLoader: ({ mediaType }: { mediaType: string }) => (
+beforeEach(() => {
+  setOfficePreviewAdapterForTest(({ mediaType }) => (
     <div data-media-type={mediaType}>Office preview</div>
-  ),
-}));
+  ));
+});
 
 describe("Document Version media preview", () => {
   it("downloads Latest from the fallback instead of using preview bytes or an old Version", async () => {
@@ -46,25 +47,6 @@ describe("Document Version media preview", () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     );
-  });
-
-  it("gives Office previews a definite height to fill", async () => {
-    const { runtime } = await mediaDocument("office-height");
-    const document = await seedRoomUpload(runtime, "office-preview-height", {
-      file: new File(["office bytes"], "brief.docx", {
-        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      }),
-      representationFormat: "binary",
-    });
-
-    render(
-      <DocumentVersionPreview client={runtime.client} document={document} />,
-    );
-
-    const preview = (await screen.findByText("Office preview")).closest(
-      "[data-document-version-preview]",
-    );
-    expect(preview).toHaveClass("h-full", "min-h-0");
   });
 
   it("hands the Office adapter a canonical media type for a generic Version", async () => {

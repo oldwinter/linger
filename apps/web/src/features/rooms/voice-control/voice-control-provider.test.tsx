@@ -41,8 +41,14 @@ import {
   teamHubData,
   type TeamHubApiPath,
 } from "@/features/teamhub/teamhub-api";
+import { setVoiceDelayOverrideForTest } from "@/features/teamhub/voice-request-scope";
+import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  setLivekitClientForTest,
+  type LiveKitClientModule,
+} from "./livekit-loader";
 
-const media = vi.hoisted(() => ({
+const media = {
   listeners: new Map<string, (...args: unknown[]) => void>(),
   remoteParticipants: new Map<
     string,
@@ -63,9 +69,9 @@ const media = vi.hoisted(() => ({
   audioTrackFailuresRemaining: 0,
   missingDeviceIds: [] as string[],
   openedDeviceId: "microphone",
-}));
+};
 
-vi.mock("livekit-client", () => ({
+const mockLivekit = {
   RoomEvent: {
     Reconnecting: "reconnecting",
     Reconnected: "reconnected",
@@ -112,7 +118,7 @@ vi.mock("livekit-client", () => ({
       await media.disconnect();
     }
   },
-}));
+} as unknown as Partial<LiveKitClientModule>;
 
 function ListenerState({ autoEnable = true }: { autoEnable?: boolean }) {
   const voice = useVoiceControl();
@@ -168,6 +174,8 @@ function ListenerState({ autoEnable = true }: { autoEnable?: boolean }) {
 }
 
 beforeEach(() => {
+  setLivekitClientForTest(mockLivekit);
+  setVoiceDelayOverrideForTest((ms) => Math.min(ms, 10));
   window.sessionStorage.clear();
   media.listeners.clear();
   media.remoteParticipants.clear();
@@ -178,7 +186,7 @@ beforeEach(() => {
   media.openedDeviceId = "microphone";
   vi.clearAllMocks();
   const values = new Map<string, string>();
-  Object.defineProperty(window, "localStorage", {
+  defineGlobalProperty(window, "localStorage", {
     configurable: true,
     value: {
       getItem: (key: string) => values.get(key) ?? null,
@@ -906,6 +914,7 @@ describe("LiveKit voice input lifecycle", () => {
   });
 
   it("aborts an in-flight active-capture resync when SSE delivers finalizing without duplicating the GET", async () => {
+    setVoiceDelayOverrideForTest(null);
     vi.useFakeTimers();
     const runtime = createTestTeamHubRuntime();
     const accepted = acceptVoice(runtime);
@@ -1015,6 +1024,7 @@ describe("LiveKit voice input lifecycle", () => {
   });
 
   it("runs a single resync read after SSE goes live on an existing Capture and stays idle afterwards", async () => {
+    setVoiceDelayOverrideForTest(null);
     vi.useFakeTimers();
     const runtime = createTestTeamHubRuntime();
     const accepted = acceptVoice(runtime);
@@ -1095,6 +1105,7 @@ describe("LiveKit voice input lifecycle", () => {
   });
 
   it("resyncs a restored finalizing Capture when SSE went live before restore settled", async () => {
+    setVoiceDelayOverrideForTest(null);
     vi.useFakeTimers();
     const runtime = createTestTeamHubRuntime();
     acceptVoice(runtime);
@@ -1841,6 +1852,7 @@ describe("LiveKit voice input lifecycle", () => {
         "linger.voice_asr_loading": "1",
       },
     };
+    setVoiceDelayOverrideForTest(null);
     vi.useFakeTimers();
     const view = render(
       <TeamHubRuntimeProvider runtime={runtime}>

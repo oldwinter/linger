@@ -61,10 +61,41 @@ const LazyDecisionDraftDialog = lazy(async () => ({
     await import("@/features/helpers/decision-drafts/decision-draft-dialog")
   ).DecisionDraftDialog,
 }));
-const LazyRoomChatComposerSection = lazy(async () => ({
-  default: (await import("./room-chat-composer-section"))
-    .RoomChatComposerSection,
-}));
+type RoomChatComposerModule = typeof import("./room-chat-composer-section");
+
+let roomChatComposerLoaderForTest:
+  | (() => Promise<RoomChatComposerModule>)
+  | null = null;
+
+function createLazyRoomChatComposerSection() {
+  return lazy(async () => ({
+    default: (
+      await (import.meta.env.MODE === "test" && roomChatComposerLoaderForTest
+        ? roomChatComposerLoaderForTest()
+        : import("./room-chat-composer-section"))
+    ).RoomChatComposerSection,
+  }));
+}
+
+let LazyRoomChatComposerSection = createLazyRoomChatComposerSection();
+
+export function setRoomChatComposerLoaderForTest(
+  loader: (() => Promise<RoomChatComposerModule>) | null,
+): void {
+  roomChatComposerLoaderForTest = loader;
+  LazyRoomChatComposerSection = createLazyRoomChatComposerSection();
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    if (roomChatComposerLoaderForTest !== null) {
+      roomChatComposerLoaderForTest = null;
+      LazyRoomChatComposerSection = createLazyRoomChatComposerSection();
+    }
+  });
+}
 const LazySimpleChatActionStrip = lazy(() =>
   import("@/features/action-home/action-home-hosts").then((mod) => ({
     default: mod.SimpleChatActionStrip,

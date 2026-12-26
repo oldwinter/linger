@@ -140,3 +140,9 @@ export function subscribeToToasts(listener: () => void): () => void {
     listeners.delete(listener);
   };
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(clearToasts);
+}

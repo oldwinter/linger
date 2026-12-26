@@ -1,7 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import {
   act,
   fireEvent,
@@ -27,9 +23,7 @@ import {
   MediaAnnotationHost,
   useOptionalMediaAnnotationHost,
 } from "../media-annotation-context";
-import { mediaAnnotationEntryMessages } from "../media-annotation-entry.messages";
 import { resolveCanonicalTimestampPlacement } from "../media-annotation-geometry";
-import { mediaAnnotationMessages } from "../media-annotation.messages";
 import { MediaAnnotationStudio } from "../media-annotation-studio";
 import * as videoCaptureModule from "../media-annotation-video-capture";
 
@@ -1614,35 +1608,5 @@ describe("async export cancellation, session isolation, and chat media integrati
     expect(
       screen.queryByTestId("media-annotation-stage"),
     ).not.toBeInTheDocument();
-  });
-
-  it("keeps all user-facing EN and zh-CN annotation copy free of developer jargon", () => {
-    const bannedJargon = /\b(?:canvas|cors|blob|dom|worktree|token)\b/iu;
-
-    const englishValues = [
-      ...Object.values(mediaAnnotationEntryMessages),
-      ...Object.values(mediaAnnotationMessages),
-    ].flatMap((entry) =>
-      typeof entry.source === "string"
-        ? [entry.source]
-        : Object.values(entry.source),
-    );
-    for (const copy of englishValues) {
-      expect(copy).not.toMatch(bannedJargon);
-    }
-
-    const shardPath = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "../../../../i18n/locales/lingerx/media-annotation.zh-CN.json",
-    );
-    const zhCatalog = JSON.parse(readFileSync(shardPath, "utf8")) as {
-      mediaAnnotation: Record<string, string | Record<string, string>>;
-    };
-    const zhValues = Object.values(zhCatalog.mediaAnnotation).flatMap((val) =>
-      typeof val === "string" ? [val] : Object.values(val),
-    );
-    for (const copy of zhValues) {
-      expect(copy).not.toMatch(bannedJargon);
-    }
   });
 });

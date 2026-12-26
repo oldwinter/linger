@@ -6,15 +6,16 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
+import {
+  setDesktopComputerOverrideForTest,
+  type DesktopComputer,
+} from "@/features/local-computer/desktop-computer";
 import { getToastsSnapshot } from "@/components/ui/toast-store";
 import { translate } from "@/i18n/language";
 
-vi.mock("@/features/local-computer/desktop-computer", () => ({
-  useDesktopComputer: vi.fn(),
-}));
+const useDesktopComputer = vi.fn<() => DesktopComputer | undefined>();
 
 import { FORBIDDEN_SIMPLE_JARGON_RE } from "../health-checkup/checkup-rules";
 import { RemoveModelDialog } from "../local-model-dialogs";
@@ -46,9 +47,14 @@ import {
 } from "./model-storage-relocate-panel";
 import { resolveActiveVariantResolution } from "./model-library-filters";
 
+beforeEach(() => {
+  useDesktopComputer.mockReset().mockReturnValue(undefined);
+  setDesktopComputerOverrideForTest(() => useDesktopComputer());
+});
+
 afterEach(() => {
   cleanup();
-  vi.mocked(useDesktopComputer).mockReturnValue(undefined);
+  useDesktopComputer.mockReturnValue(undefined);
 });
 
 function idleEntry(): { entry: ModelEntry; view: ReturnType<typeof labView> } {

@@ -48,10 +48,42 @@ const LazyChecklistDrawer = lazy(async () => ({
   default: (await import("./checklist-drawer")).OnboardingLxChecklistDrawer,
 }));
 
-const LazyQuickPhonePairingModal = lazy(async () => ({
-  default: (await import("./quick-phone-pairing-modal"))
-    .OnboardingLxQuickPhonePairingModal,
-}));
+type QuickPhonePairingModalModule =
+  typeof import("./quick-phone-pairing-modal");
+let quickPhonePairingModalLoaderForTest:
+  | (() => Promise<QuickPhonePairingModalModule>)
+  | null = null;
+
+function createLazyQuickPhonePairingModal() {
+  return lazy(async () => ({
+    default: (
+      await (import.meta.env.MODE === "test" &&
+      quickPhonePairingModalLoaderForTest
+        ? quickPhonePairingModalLoaderForTest()
+        : import("./quick-phone-pairing-modal"))
+    ).OnboardingLxQuickPhonePairingModal,
+  }));
+}
+
+let LazyQuickPhonePairingModal = createLazyQuickPhonePairingModal();
+
+export function setQuickPhonePairingModalLoaderForTest(
+  loader: (() => Promise<QuickPhonePairingModalModule>) | null,
+): void {
+  quickPhonePairingModalLoaderForTest = loader;
+  LazyQuickPhonePairingModal = createLazyQuickPhonePairingModal();
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    if (quickPhonePairingModalLoaderForTest !== null) {
+      quickPhonePairingModalLoaderForTest = null;
+      LazyQuickPhonePairingModal = createLazyQuickPhonePairingModal();
+    }
+  });
+}
 
 export function OnboardingLxProvider({
   accountId,

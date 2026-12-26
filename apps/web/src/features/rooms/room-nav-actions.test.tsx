@@ -13,7 +13,7 @@ import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { chatMessages } from "./chat/chat.messages";
 
-import { writeClipboardText } from "@/lib/clipboard";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
 import { helperOverviewQueryKey } from "@/features/helpers/helper-overview";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
@@ -42,12 +42,16 @@ import {
 } from "./room-nav-actions";
 import { tenantAgentsQueryKey, tenantRoomsQueryKey } from "./room-queries";
 
-vi.mock("@/lib/clipboard", () => ({ writeClipboardText: vi.fn() }));
-
-const copy = vi.mocked(writeClipboardText);
+const copy = vi.fn<(value: string) => Promise<void>>();
 const tenantId = "tenant-a";
 const roomsKey = tenantRoomsQueryKey(tenantId);
 const readStatePath = "/v0/rooms/{roomId}/read-state";
+
+beforeEach(() => {
+  copy.mockReset();
+  copy.mockResolvedValue(undefined);
+  setClipboardWriterForTest(copy);
+});
 
 describe("Copy Room link", () => {
   beforeEach(() => {

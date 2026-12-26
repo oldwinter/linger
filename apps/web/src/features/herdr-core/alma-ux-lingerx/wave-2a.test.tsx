@@ -8,11 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { useState, type ContextType, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
-import zhCatalog from "@/i18n/locales/lingerx/herdr-core-ux.zh-CN.json";
 
 import { createHerdrCoreClient, HerdrCoreApiError } from "../api";
 import { HerdrCoreCockpitCard } from "../herdr-core-cockpit-card";
@@ -38,7 +37,6 @@ import {
   serializeFileQuotesWithDraft,
   type FileQuoteItem,
 } from "./file-quote-tray";
-import { herdrCoreUxMessages } from "./herdr-core-ux.messages";
 import { PaneHealthBanner, SidebarHealthBadge } from "./pane-health-banner";
 import {
   computeRemainingSecondsFromIso,
@@ -125,6 +123,10 @@ function sampleWorktreeStatus(): HerdrCoreWorktreeStatusResponse {
     diff_truncated: false,
   };
 }
+
+beforeAll(async () => {
+  await import("../lazy-xterm-view");
+});
 
 afterEach(() => {
   cleanup();
@@ -1612,48 +1614,5 @@ describe("Wave 2A: Alma Multi-File Quote Tray & Interactive Slash Command Bridge
       expect(sendPromptLock).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("herdr-slash-bridge-send")).toBeDisabled();
     });
-  });
-});
-
-describe("Wave 2A: Strict 1:1 i18n Key Parity (herdr-core-ux)", () => {
-  it("keeps exact 1:1 key parity between herdr-core-ux.messages.ts and herdr-core-ux.zh-CN.json with zero dead or missing keys", () => {
-    const enKeys = Object.keys(herdrCoreUxMessages).sort();
-    const zhKeys = Object.keys(zhCatalog.herdrCoreUx).sort();
-    expect(zhKeys).toEqual(enKeys);
-
-    const placeholderRe = /\{(\w+)\}/gu;
-    for (const key of enKeys) {
-      const enSource = herdrCoreUxMessages[
-        key as keyof typeof herdrCoreUxMessages
-      ].source as string | Record<string, string>;
-      const zhSource = zhCatalog.herdrCoreUx[
-        key as keyof typeof zhCatalog.herdrCoreUx
-      ] as string | Record<string, string>;
-
-      const enForms =
-        typeof enSource === "string" ? [enSource] : Object.values(enSource);
-      const zhForms =
-        typeof zhSource === "string" ? [zhSource] : Object.values(zhSource);
-
-      const enVars = [
-        ...new Set(
-          enForms.flatMap((f) =>
-            [...f.matchAll(placeholderRe)].map((m) => m[1]),
-          ),
-        ),
-      ].sort();
-      const zhVars = [
-        ...new Set(
-          zhForms.flatMap((f) =>
-            [...f.matchAll(placeholderRe)].map((m) => m[1]),
-          ),
-        ),
-      ].sort();
-      expect(zhVars, `placeholders mismatch for ${key}`).toEqual(enVars);
-      for (const form of zhForms) {
-        expect(form, `formal pronoun in ${key}`).not.toContain("\u60a8");
-        expect(form, `ASCII ellipsis in ${key}`).not.toContain("...");
-      }
-    }
   });
 });

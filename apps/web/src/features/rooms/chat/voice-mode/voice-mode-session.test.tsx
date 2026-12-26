@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { useEffect, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -25,28 +25,32 @@ import {
   useOptionalVoiceModeSession,
   VoiceModeSessionProvider,
 } from "./voice-mode-session";
+import { setOpenVoiceLiveForTest } from "./live/voice-live-transport";
+import { setVoiceRoomSenderForTest } from "./voice-mode-room-sender";
+import { setOpenVoiceModeForTest } from "./voice-mode-transport";
 import { voiceModeExitCeilingMs } from "./voice-mode-session-engine";
 
-const transport = vi.hoisted(() => ({
+const transport = {
   receive: undefined as undefined | ((event: VoiceModeEvent) => void),
   close: vi.fn<() => Promise<void>>(async () => undefined),
   open: vi.fn(async () => undefined),
   openLive: vi.fn(async () => undefined),
-}));
-vi.mock("./live/voice-live-transport", () => ({
-  openVoiceLive: async () => {
+};
+const sender = {
+  keepUnsentVoiceText: vi.fn(),
+  sendVoiceTurnToRoom: vi.fn(async () => undefined),
+};
+
+beforeEach(() => {
+  setOpenVoiceLiveForTest((async () => {
     await transport.openLive();
     return {
       close: transport.close,
       commit: async () => undefined,
       setMuted: async () => undefined,
     };
-  },
-}));
-vi.mock("./voice-mode-transport", () => ({
-  openVoiceMode: async (input: {
-    receive: (event: VoiceModeEvent) => void;
-  }) => {
+  }) as unknown as Parameters<typeof setOpenVoiceLiveForTest>[0]);
+  setOpenVoiceModeForTest(async (input) => {
     transport.receive = input.receive;
     await transport.open();
     return {
@@ -54,13 +58,12 @@ vi.mock("./voice-mode-transport", () => ({
       commit: async () => undefined,
       setMuted: async () => undefined,
     };
-  },
-}));
-const sender = vi.hoisted(() => ({
-  keepUnsentVoiceText: vi.fn(),
-  sendVoiceTurnToRoom: vi.fn(async () => undefined),
-}));
-vi.mock("./voice-mode-room-sender", () => sender);
+  });
+  setVoiceRoomSenderForTest({
+    keepUnsentVoiceText: sender.keepUnsentVoiceText,
+    sendVoiceTurnToRoom: sender.sendVoiceTurnToRoom,
+  });
+});
 
 const target = {
   accountId: "account-1",

@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -27,75 +27,73 @@ import {
   createMockClient,
 } from "./terminal-test-fixtures";
 import { LazyXtermView } from "./lazy-xterm-view";
+import { setXtermModulesForTest } from "./xterm-attach-session";
 import type { HerdrCoreStatusResponse, HerdrCoreTerminal } from "./types";
 
-const parseCallbacks = vi.hoisted(() => [] as Array<() => void>);
-const xtermFits = vi.hoisted(() => vi.fn());
-const xtermWrites = vi.hoisted(() => [] as (Uint8Array | string)[]);
-const xtermResizes = vi.hoisted(
-  () => [] as { readonly cols: number; readonly rows: number }[],
-);
-const xtermThemes = vi.hoisted(() => [] as unknown[]);
+const parseCallbacks: Array<() => void> = [];
+const xtermFits = vi.fn();
+const xtermWrites: (Uint8Array | string)[] = [];
+const xtermResizes: { readonly cols: number; readonly rows: number }[] = [];
+const xtermThemes: unknown[] = [];
 let xtermOnDataCb: ((data: string) => void) | null = null;
 
-vi.mock("@xterm/xterm", () => {
-  class MockTerminal {
-    cols: number;
-    rows: number;
-    readonly options: { theme?: unknown };
-    constructor(opts: { cols?: number; rows?: number; theme?: unknown } = {}) {
-      this.cols = opts.cols ?? 80;
-      this.rows = opts.rows ?? 24;
-      let currentTheme = opts.theme;
-      if (currentTheme !== undefined) {
-        xtermThemes.push(currentTheme);
-      }
-      this.options = {
-        get theme() {
-          return currentTheme;
-        },
-        set theme(next: unknown) {
-          currentTheme = next;
-          xtermThemes.push(next);
-        },
-      };
+class MockTerminal {
+  cols: number;
+  rows: number;
+  readonly options: { theme?: unknown };
+  constructor(opts: { cols?: number; rows?: number; theme?: unknown } = {}) {
+    this.cols = opts.cols ?? 80;
+    this.rows = opts.rows ?? 24;
+    let currentTheme = opts.theme;
+    if (currentTheme !== undefined) {
+      xtermThemes.push(currentTheme);
     }
-    open() {}
-    write(data: Uint8Array | string, parsed?: () => void) {
-      if (parsed) parseCallbacks.push(parsed);
-      xtermWrites.push(data);
-    }
-    resize(cols: number, rows: number) {
-      this.cols = cols;
-      this.rows = rows;
-      xtermResizes.push({ cols, rows });
-    }
-    focus() {}
-    loadAddon() {}
-    onData(cb: (data: string) => void) {
-      xtermOnDataCb = cb;
-      return {
-        dispose: () => {
-          if (xtermOnDataCb === cb) xtermOnDataCb = null;
-        },
-      };
-    }
-    dispose() {}
+    this.options = {
+      get theme() {
+        return currentTheme;
+      },
+      set theme(next: unknown) {
+        currentTheme = next;
+        xtermThemes.push(next);
+      },
+    };
   }
-  return { Terminal: MockTerminal };
+  open() {}
+  write(data: Uint8Array | string, parsed?: () => void) {
+    if (parsed) parseCallbacks.push(parsed);
+    xtermWrites.push(data);
+  }
+  resize(cols: number, rows: number) {
+    this.cols = cols;
+    this.rows = rows;
+    xtermResizes.push({ cols, rows });
+  }
+  focus() {}
+  loadAddon() {}
+  onData(cb: (data: string) => void) {
+    xtermOnDataCb = cb;
+    return {
+      dispose: () => {
+        if (xtermOnDataCb === cb) xtermOnDataCb = null;
+      },
+    };
+  }
+  dispose() {}
+}
+
+class MockFitAddon {
+  fit = xtermFits;
+}
+
+class MockWebLinksAddon {}
+
+beforeEach(() => {
+  setXtermModulesForTest({
+    Terminal: MockTerminal,
+    FitAddon: MockFitAddon,
+    WebLinksAddon: MockWebLinksAddon,
+  });
 });
-
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class MockFitAddon {
-    fit = xtermFits;
-  },
-}));
-
-vi.mock("@xterm/addon-web-links", () => ({
-  WebLinksAddon: class MockWebLinksAddon {},
-}));
-
-vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 function renderWithQuery(ui: ReactElement) {
   const queryClient = new QueryClient({
@@ -644,7 +642,7 @@ describe("HerdrCoreWorkbench UI", () => {
         });
       }),
     });
-    Object.defineProperty(window, "innerWidth", {
+    defineGlobalProperty(window, "innerWidth", {
       configurable: true,
       value: 390,
     });

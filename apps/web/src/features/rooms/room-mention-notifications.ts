@@ -231,6 +231,26 @@ function desktopBadge(): DesktopBadge | undefined {
  * a notification raises and focuses the Desktop window (even when hidden to
  * the tray) before opening its Room or Action Center.
  */
+let mentionNotificationOpenObserverForTest:
+  | ((open: (roomId: string, messageId?: string) => void) => void)
+  | null = null;
+
+export function setMentionNotificationOpenObserverForTest(
+  observer:
+    | ((open: (roomId: string, messageId?: string) => void) => void)
+    | null,
+): void {
+  mentionNotificationOpenObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    mentionNotificationOpenObserverForTest = null;
+  });
+}
+
 export function useRoomMentionNotifications({
   accountId,
   needsYouInbox,
@@ -246,6 +266,9 @@ export function useRoomMentionNotifications({
   roomId: string | undefined;
   rooms: readonly TeamHubRoomListItem[] | undefined;
 }) {
+  if (import.meta.env.MODE === "test") {
+    mentionNotificationOpenObserverForTest?.(open);
+  }
   // undefined until the first reading, which is the baseline.
   const seen = useRef<RoomMentionMessages | undefined>(undefined);
   const seenNeedsYou = useRef<Set<string> | undefined>(undefined);

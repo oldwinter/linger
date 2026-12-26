@@ -30,7 +30,29 @@ function publish(next: RecordingWindowState) {
   for (const listener of listeners) listener();
 }
 
+let openRecordingWindowForTest:
+  | ((options?: { autoStart?: boolean }) => void)
+  | null = null;
+
+export function setOpenRecordingWindowForTest(
+  handler: ((options?: { autoStart?: boolean }) => void) | null,
+): void {
+  openRecordingWindowForTest = handler;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    openRecordingWindowForTest = null;
+  });
+}
+
 export function openRecordingWindow({ autoStart = false } = {}) {
+  if (import.meta.env.MODE === "test" && openRecordingWindowForTest) {
+    openRecordingWindowForTest({ autoStart });
+    return;
+  }
   publish({ open: true, minimized: false, autoStart, ending: false });
 }
 
@@ -86,4 +108,10 @@ export function isRecordingWindowOpen() {
 export function resetRecordingWindowForTest() {
   state = closed;
   listeners.clear();
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(resetRecordingWindowForTest);
 }

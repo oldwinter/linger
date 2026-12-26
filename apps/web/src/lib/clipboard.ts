@@ -1,4 +1,23 @@
+let clipboardWriterForTest: ((value: string) => Promise<void>) | null = null;
+
+export function setClipboardWriterForTest(
+  writer: ((value: string) => Promise<void>) | null,
+): void {
+  clipboardWriterForTest = writer;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    clipboardWriterForTest = null;
+  });
+}
+
 export async function writeClipboardText(value: string): Promise<void> {
+  if (import.meta.env.MODE === "test" && clipboardWriterForTest) {
+    return clipboardWriterForTest(value);
+  }
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(value);

@@ -33,6 +33,23 @@ export interface RoomDocumentCollaborationSession {
   user: RoomDocumentCollaborationUser;
 }
 
+let openRoomDocumentSessionForTest: typeof openRoomDocumentSession | null =
+  null;
+
+export function setOpenRoomDocumentSessionForTest(
+  override: typeof openRoomDocumentSession | null,
+) {
+  openRoomDocumentSessionForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    openRoomDocumentSessionForTest = null;
+  });
+}
+
 export async function openRoomDocumentSession(input: {
   actorId: string;
   collaborationCredential: string;
@@ -48,6 +65,12 @@ export async function openRoomDocumentSession(input: {
   stateHashVersion: number;
   user: RoomDocumentCollaborationUser;
 }): Promise<RoomDocumentCollaborationSession> {
+  if (
+    import.meta.env.MODE === "test" &&
+    openRoomDocumentSessionForTest !== null
+  ) {
+    return openRoomDocumentSessionForTest(input);
+  }
   input.signal?.throwIfAborted();
   const document = new Y.Doc({ gc: true });
   const tracker = new RoomDocumentSaveTracker({

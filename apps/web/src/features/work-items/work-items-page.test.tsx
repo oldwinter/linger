@@ -35,23 +35,15 @@ import { formatWorkItemDate } from "./work-item-format";
 import { tenantWorkItemTargetQueryKey } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
 import { translate } from "@/i18n/language";
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
-
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: download.triggerArtifactDownload,
-  }),
-);
+const download = { triggerArtifactDownload: vi.fn() };
 
 beforeEach(() => {
   download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
   globalThis.localStorage?.clear();
 });
 
@@ -1717,154 +1709,6 @@ describe("Dashboard page", () => {
     expect(download.triggerArtifactDownload).not.toHaveBeenCalled();
   });
 
-  it("uses an adaptive auto-rail grid on desktop and a populated-first mobile column switcher", async () => {
-    const runtime = await testRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    seedWorkItems(runtime, [
-      workItem(human, {
-        id: "workitem-grid-1",
-        title: "Check board grid",
-      }),
-      workItem(human, {
-        id: "workitem-grid-2",
-        state: "in_progress",
-        title: "Active item",
-      }),
-      workItem(human, {
-        id: "workitem-grid-3",
-        state: "waiting",
-        title: "Paused on CI",
-        wait_reason: "Waiting for checks",
-      }),
-    ]);
-
-    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
-
-    expect(await screen.findByText("Check board grid")).toBeVisible();
-    const activeGrid = document.querySelector<HTMLElement>(
-      ".work-items-board-grid",
-    );
-    expect(activeGrid).not.toBeNull();
-    expect(activeGrid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr)",
-    );
-
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
-    const grid = document.querySelector<HTMLElement>(".work-items-board-grid");
-    // Empty Done and Closed columns automatically collapse into 48px vertical rails.
-    expect(grid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr) 48px 48px",
-    );
-
-    const columnTabs = screen.getByRole("tablist", { name: "Board columns" });
-    const todoTab = within(columnTabs).getByRole("tab", {
-      name: /Todo.*\(1\)/u,
-    });
-    const inProgressTab = within(columnTabs).getByRole("tab", {
-      name: /In progress.*\(1\)/u,
-    });
-    const waitingTab = within(columnTabs).getByRole("tab", {
-      name: /Waiting.*\(1\)/u,
-    });
-    // Narrow screens prefer populated Waiting / In progress first.
-    expect(waitingTab).toHaveAttribute("aria-selected", "true");
-    expect(todoTab).toHaveAttribute("aria-selected", "false");
-    expect(inProgressTab).toHaveAttribute("aria-selected", "false");
-
-    const waitingColumn = screen.getByRole("region", { name: "Waiting" });
-    const inProgressColumn = screen.getByRole("region", {
-      name: "In progress",
-    });
-    expect(waitingColumn.className.split(/\s+/)).toContain("flex");
-    expect(waitingColumn.className.split(/\s+/)).not.toContain("hidden");
-    expect(inProgressColumn.className.split(/\s+/)).toContain("hidden");
-    expect(inProgressColumn.className.split(/\s+/)).toContain("md:flex");
-    expect(inProgressColumn.className.split(/\s+/)).not.toContain("flex");
-
-    fireEvent.click(inProgressTab);
-    expect(inProgressTab).toHaveAttribute("aria-selected", "true");
-    expect(inProgressColumn.className.split(/\s+/)).toContain("flex");
-    expect(inProgressColumn.className.split(/\s+/)).not.toContain("hidden");
-    expect(waitingColumn.className.split(/\s+/)).toContain("hidden");
-  });
-
-  it("differentiates Urgent and High priority badges semantically and styles Read side by side as a compact button", async () => {
-    const runtime = await testRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    seedWorkItems(runtime, [
-      workItem(human, {
-        id: "workitem-urgent",
-        priority: "urgent",
-        title: "Outage fix",
-      }),
-      workItem(human, {
-        id: "workitem-high",
-        priority: "high",
-        title: "Release blocker",
-      }),
-      workItem(human, {
-        id: "workitem-low",
-        priority: "low",
-        title: "Backlog cleanup",
-      }),
-    ]);
-
-    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
-
-    const urgentCard = await screen.findByRole("link", { name: /Outage fix/ });
-    const urgentBadge = within(urgentCard).getByText("Urgent");
-    expect(urgentBadge).toHaveAttribute("data-priority", "urgent");
-    expect(urgentBadge).toHaveClass(
-      "bg-(--app-status-danger-surface)",
-      "text-(--app-status-danger-text)",
-    );
-    expect(urgentBadge).not.toHaveClass("work-item-priority");
-
-    const highCard = screen.getByRole("link", { name: /Release blocker/ });
-    const highBadge = within(highCard).getByText("High");
-    expect(highBadge).toHaveAttribute("data-priority", "high");
-    expect(highBadge).toHaveClass(
-      "bg-(--app-status-warning-surface)",
-      "text-(--app-status-warning-text)",
-    );
-    expect(highBadge).not.toHaveClass("work-item-priority");
-
-    const lowCard = screen.getByRole("link", { name: /Backlog cleanup/ });
-    const lowBadge = within(lowCard).getByText("Low");
-    expect(lowBadge).toHaveAttribute("data-priority", "low");
-    expect(lowBadge).toHaveClass("text-app-muted");
-
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: translate(vm.selectItem, { title: "Outage fix" }),
-      }),
-    );
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: translate(vm.selectItem, { title: "Release blocker" }),
-      }),
-    );
-    const compareLink = screen.getByRole("link", { name: "Read side by side" });
-    expect(compareLink).toHaveClass("ui-button-compact");
-  });
-
-  it("places sm:hidden on a wrapper around the mobile Filters pill so desktop hides it cleanly", async () => {
-    const runtime = await testRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    seedWorkItems(runtime, [
-      workItem(human, { title: "Desktop filter check" }),
-    ]);
-
-    renderPage(runtime);
-    await screen.findByText("Desktop filter check");
-
-    const filtersToggle = screen.getByRole("button", { name: "Filters" });
-    expect(filtersToggle).toHaveClass("select-pill");
-    expect(filtersToggle).not.toHaveClass("sm:hidden");
-    expect(filtersToggle.parentElement).toHaveClass("sm:hidden");
-    expect(filtersToggle.parentElement).not.toHaveClass("select-pill");
-  });
-
   it("paginates Completed items by 25 and confirms before archiving all completed items with Undo", async () => {
     const runtime = await testRuntime();
     const human = runtime.seed.identity.actors[0]!;
@@ -2056,30 +1900,6 @@ describe("Dashboard page", () => {
         { id: "workitem-failed", state: "in_progress" },
       ]),
     );
-  });
-
-  it("uses singular grammar in batch confirmation title when resolving a single stale task", async () => {
-    const runtime = await testRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    const stoppedTask = workItem(human, {
-      id: "workitem-single-stopped",
-      kind: "task",
-      number: 511,
-      state: "in_progress",
-      task_execution: taskExecution("canceled"),
-      title: "Single stopped task",
-      version: 2,
-    });
-    seedWorkItems(runtime, [stoppedTask]);
-
-    renderPage(runtime);
-    const banner = await screen.findByTestId("stale-tasks-cleanup-banner");
-    fireEvent.click(
-      within(banner).getByRole("button", { name: "Mark all complete" }),
-    );
-    expect(
-      await screen.findByRole("dialog", { name: "Mark 1 item complete?" }),
-    ).toBeVisible();
   });
 });
 

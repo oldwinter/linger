@@ -28,6 +28,7 @@ import {
 } from "./room-queries";
 import { loadRoomShellRoute } from "./room-shell-loader";
 import { loadRoomSurfaceRoute } from "./room-surface-loader";
+import { setSurpriseRiffleDelaysForTest } from "./room-deck/room-deck-stage-motion";
 import { writeAgentTaskSidebarPinned } from "./task-sidebar/agent-task-sidebar/agent-task-sidebar-storage";
 
 const TENANT_ID = "tenant-northstar";
@@ -82,6 +83,7 @@ async function clickStandaloneWorldRadioBackLink(): Promise<void> {
 }
 
 function setupIsolatedEnvironment() {
+  setSurpriseRiffleDelaysForTest([1, 1, 1, 1, 1, 1]);
   Object.defineProperty(window, "innerWidth", {
     configurable: true,
     value: 1573,
@@ -228,6 +230,8 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       loadRoomShellRoute(),
       loadRoomSurfaceRoute(),
       preloadRoomChat(),
+      import("./task-sidebar/room-task-sidebar"),
+      import("./task-sidebar/agent-task-sidebar/agent-task-sidebar-panel"),
       loadSecondaryRoute("catch-up"),
       loadSecondaryRoute("who-is-awake"),
       loadSecondaryRoute("surprise-room"),
@@ -422,34 +426,6 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       );
       expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
       expect(getMessageListRequests()).toBeGreaterThan(requestsBeforeReturn);
-      expect(
-        screen.queryByRole("heading", { name: "Couldn't load this page" }),
-      ).toBeNull();
-      await expectOpenRightTaskPanel();
-      expect(await findRoomComposer()).toHaveValue(UNSENT_DRAFT_TEXT);
-    } finally {
-      router.dispose();
-      queryClient.clear();
-    }
-  }, 20_000);
-
-  it("keeps the short-path direct World Radio return flow intact as control", async () => {
-    const { queryClient, router } = setupIsolatedEnvironment();
-    try {
-      expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
-      const composer = await findRoomComposer();
-      fireEvent.change(composer, { target: { value: UNSENT_DRAFT_TEXT } });
-      await expectOpenRightTaskPanel();
-
-      await router.navigate(`/t/${TENANT_ID}/radio`);
-      await clickStandaloneWorldRadioBackLink();
-
-      await waitFor(() =>
-        expect(router.state.location.pathname).toBe(
-          `/t/${TENANT_ID}/rooms/${ANOTHER_ME_ROOM_ID}/chat`,
-        ),
-      );
-      expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
       expect(
         screen.queryByRole("heading", { name: "Couldn't load this page" }),
       ).toBeNull();

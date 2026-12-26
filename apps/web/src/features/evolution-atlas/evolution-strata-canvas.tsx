@@ -87,7 +87,28 @@ const DESKTOP_FOCUSED_COLUMNS = {
   gridTemplateColumns: "128px minmax(0, 1fr)",
 } as const;
 
-export function EvolutionStrataCanvas({
+let skipEvolutionStrataCanvasForTest = false;
+
+export function setSkipEvolutionStrataCanvasForTest(skip: boolean) {
+  skipEvolutionStrataCanvasForTest = skip;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    skipEvolutionStrataCanvasForTest = false;
+  });
+}
+
+export function EvolutionStrataCanvas(props: EvolutionStrataCanvasProps) {
+  if (import.meta.env.MODE === "test" && skipEvolutionStrataCanvasForTest) {
+    return null;
+  }
+  return <EvolutionStrataCanvasInner {...props} />;
+}
+
+function EvolutionStrataCanvasInner({
   visibleNodes,
   selectedNodeId,
   focusedPulseNodeId = null,

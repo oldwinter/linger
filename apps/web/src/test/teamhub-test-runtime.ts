@@ -24,7 +24,10 @@ import type {
   TeamHubVoiceTranscriptEventPage,
 } from "@/features/teamhub/teamhub-types";
 import type { VoiceEventTransport } from "@/features/teamhub/voice-event-transport";
-import { VoiceRequestScope } from "@/features/teamhub/voice-request-scope";
+import {
+  resolveVoiceDelayMs,
+  VoiceRequestScope,
+} from "@/features/teamhub/voice-request-scope";
 import { voicePollRetryDelay } from "@/features/rooms/voice-control/voice-poll-retry";
 
 import { installLocalVaultSeedRoutes } from "./local-vault-test-routes";
@@ -641,12 +644,18 @@ function createPollingVoiceEventTransport(
           (page) => {
             if (controller.signal.aborted) return;
             failures = 0;
-            timer = setTimeout(poll, page.items.length === 100 ? 0 : 500);
+            timer = setTimeout(
+              poll,
+              page.items.length === 100 ? 0 : resolveVoiceDelayMs(500),
+            );
           },
           () => {
             if (controller.signal.aborted) return;
             input.onMode("recovering");
-            timer = setTimeout(poll, voicePollRetryDelay(++failures));
+            timer = setTimeout(
+              poll,
+              resolveVoiceDelayMs(voicePollRetryDelay(++failures)),
+            );
           },
         );
       };

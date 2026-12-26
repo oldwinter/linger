@@ -13,6 +13,10 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
+import {
+  setArtifactDownloadHandlerForTest,
+  setLoadArtifactPreviewForTest,
+} from "@/features/rooms/files/artifact-preview-loader";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/bootstrap-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -25,45 +29,35 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LibraryGalleryView } from "./gallery-page";
 
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => {
-    const actual =
-      await importOriginal<
-        typeof import("@/features/rooms/files/artifact-preview-loader")
-      >();
-    return {
-      ...actual,
-      loadArtifactPreview: vi.fn(
-        async ({ versionId }: { versionId: string }) => ({
-          blob: new Blob(["png-bytes"], { type: "image/png" }),
-          decision: { kind: "image" as const },
-          dispose: vi.fn(),
-          objectUrl: `blob:gallery-${versionId}`,
-          version: {
-            created_at: "2026-12-25T10:00:00Z",
-            created_by: {
-              display_name: "Linger",
-              id: "agent-1",
-              kind: "agent" as const,
-              tenant_id: "tenant-northstar",
-            },
-            document_id: `doc-${versionId}`,
-            filename: `${versionId}.png`,
-            id: versionId,
-            media_type: "image/png",
-            representation_format: "binary",
-            sha256: "a".repeat(64),
-            size_bytes: 9,
-            source: "agent_publication" as const,
-            version_number: 1,
-          },
-        }),
-      ),
-      triggerArtifactDownload: vi.fn(),
-    };
-  },
-);
+beforeEach(() => {
+  setLoadArtifactPreviewForTest(
+    vi.fn(async ({ versionId }: { versionId: string }) => ({
+      blob: new Blob(["png-bytes"], { type: "image/png" }),
+      decision: { kind: "image" as const },
+      dispose: vi.fn(),
+      objectUrl: `blob:gallery-${versionId}`,
+      version: {
+        created_at: "2026-12-25T10:00:00Z",
+        created_by: {
+          display_name: "Linger",
+          id: "agent-1",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        document_id: `doc-${versionId}`,
+        filename: `${versionId}.png`,
+        id: versionId,
+        media_type: "image/png",
+        representation_format: "binary",
+        sha256: "a".repeat(64),
+        size_bytes: 9,
+        source: "agent_publication" as const,
+        version_number: 1,
+      },
+    })),
+  );
+  setArtifactDownloadHandlerForTest(vi.fn());
+});
 
 function makeGalleryItem(
   index: number,

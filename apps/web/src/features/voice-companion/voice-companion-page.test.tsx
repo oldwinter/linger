@@ -1321,7 +1321,7 @@ describe("VoiceCompanionPage", () => {
       fireEvent.click(screen.getByRole("button", { name: "Pin ARR to notes" }));
 
       expect(await screen.findAllByText("Simulated 500")).not.toHaveLength(0);
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
@@ -2231,7 +2231,7 @@ describe("VoiceCompanionPage", () => {
           expect(postClickGetCompleted).toBe(true);
         });
         await act(async () => {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         });
 
         expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
@@ -2448,7 +2448,7 @@ describe("VoiceCompanionPage", () => {
         }
 
         await act(async () => {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         });
 
         expect(postCount).toBe(0);
@@ -2645,7 +2645,7 @@ describe("VoiceCompanionPage", () => {
         expect(get2Completed).toBe(true);
       });
       await act(async () => {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       });
 
       expect(postCount).toBe(0);
@@ -2843,7 +2843,7 @@ describe("VoiceCompanionPage", () => {
           expect(get2Completed).toBe(true);
         });
         await act(async () => {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         });
 
         expect(postCount).toBe(1);
@@ -2990,7 +2990,7 @@ describe("VoiceCompanionPage", () => {
         expect(get2Completed).toBe(true);
       });
       await act(async () => {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       });
 
       expect(postCount).toBe(0);

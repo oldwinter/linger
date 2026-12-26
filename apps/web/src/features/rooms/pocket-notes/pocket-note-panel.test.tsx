@@ -19,33 +19,32 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { translate } from "@/i18n/language";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import PocketNotePanel from "./pocket-note-panel";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
+import { setArtifactDownloadHandlerForTest } from "../files/artifact-preview-loader";
+import PocketNotePanel, {
+  setPocketNoteTimingsForTest,
+} from "./pocket-note-panel";
 import { pocketNotesMessages as m } from "./pocket-notes.messages";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
-const clipboard = vi.hoisted(() => ({ writeClipboardText: vi.fn() }));
-
-vi.mock("../files/artifact-preview-loader", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("../files/artifact-preview-loader")
-  >()),
-  triggerArtifactDownload: download.triggerArtifactDownload,
-}));
-
-vi.mock("@/lib/clipboard", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/clipboard")>()),
-  writeClipboardText: clipboard.writeClipboardText,
-}));
+const download = { triggerArtifactDownload: vi.fn() };
+const clipboard = { writeClipboardText: vi.fn() };
 
 beforeEach(() => {
+  setPocketNoteTimingsForTest({
+    autosaveDelayMs: 15,
+    copiedFeedbackMs: 15,
+    todayMarkMs: 15,
+  });
   // JSDOM has no text-range layout; browser coverage exercises the editor.
   Object.defineProperties(Range.prototype, {
     getClientRects: { configurable: true, value: () => [] },
     getBoundingClientRect: { configurable: true, value: () => new DOMRect() },
   });
   download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
   clipboard.writeClipboardText.mockReset();
   clipboard.writeClipboardText.mockResolvedValue(undefined);
+  setClipboardWriterForTest(clipboard.writeClipboardText);
 });
 
 afterEach(() => {
@@ -1073,6 +1072,7 @@ describe("PocketNotePanel responsive viewports", () => {
       });
       const dialog = screen.getByRole("dialog", { name: "Pocket notes" });
 
+      setPocketNoteTimingsForTest(null);
       vi.useFakeTimers();
       pasteText(editor, "Draft kept across narrow resizes");
 

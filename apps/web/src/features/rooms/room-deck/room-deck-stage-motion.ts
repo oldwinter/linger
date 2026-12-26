@@ -33,6 +33,28 @@ export const INSTANT_TRANSITION: Transition = { duration: 0 };
 /** Non-linear decelerating intervals (ms) for Surprise me index riffle (~750ms total). */
 export const SURPRISE_RIFFLE_DELAYS_MS = [55, 70, 95, 130, 175, 225] as const;
 
+let surpriseRiffleDelaysForTest: readonly number[] | null = null;
+
+export function getSurpriseRiffleDelaysMs(): readonly number[] {
+  return import.meta.env.MODE === "test" && surpriseRiffleDelaysForTest !== null
+    ? surpriseRiffleDelaysForTest
+    : SURPRISE_RIFFLE_DELAYS_MS;
+}
+
+export function setSurpriseRiffleDelaysForTest(
+  delays: readonly number[] | null,
+) {
+  surpriseRiffleDelaysForTest = delays;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    surpriseRiffleDelaysForTest = null;
+  });
+}
+
 export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&

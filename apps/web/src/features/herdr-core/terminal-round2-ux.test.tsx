@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -32,6 +32,7 @@ import {
 import { terminalIdentity } from "./terminal-project";
 import * as fonts from "./terminal-fonts";
 import { TerminalWorkspace } from "./terminal-workspace";
+import { setXtermModulesForTest } from "./xterm-attach-session";
 import { XTERM_FONT_FAMILY } from "./xterm-theme";
 
 const mockTerminalState = {
@@ -55,128 +56,124 @@ const mockTerminalState = {
     | null,
 };
 
-vi.mock("@xterm/xterm", () => {
-  class MockTerminal {
-    cols: number;
-    rows: number;
-    textarea: HTMLTextAreaElement | undefined;
-    options: { fontSize?: number; fontFamily?: string; theme?: unknown };
-    unicode = { activeVersion: "6" };
-    selection = "";
-    cleared = 0;
-    selectedAll = 0;
-    pasted: string[] = [];
-    customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+class MockTerminal {
+  cols: number;
+  rows: number;
+  textarea: HTMLTextAreaElement | undefined;
+  options: { fontSize?: number; fontFamily?: string; theme?: unknown };
+  unicode = { activeVersion: "6" };
+  selection = "";
+  cleared = 0;
+  selectedAll = 0;
+  pasted: string[] = [];
+  customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
 
-    constructor(
-      opts: {
-        cols?: number;
-        rows?: number;
-        fontSize?: number;
-        fontFamily?: string;
-        theme?: unknown;
-      } = {},
-    ) {
-      this.cols = opts.cols ?? 80;
-      this.rows = opts.rows ?? 24;
-      this.options = {
-        fontSize: opts.fontSize,
-        fontFamily: opts.fontFamily,
-        theme: opts.theme,
-      };
-      mockTerminalState.instances.push(this);
-    }
-
-    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
-      this.customKeyHandler = handler;
-    }
-    hasSelection() {
-      return this.selection.length > 0;
-    }
-    getSelection() {
-      return this.selection;
-    }
-    selectAll() {
-      this.selectedAll += 1;
-    }
-    clear() {
-      this.cleared += 1;
-    }
-    clearTextureAtlas() {}
-    paste(text: string) {
-      this.pasted.push(text);
-    }
-    open(container: HTMLElement) {
-      const root = document.createElement("div");
-      root.className = "xterm";
-      const ta = document.createElement("textarea");
-      ta.className = "xterm-helper-textarea";
-      ta.addEventListener("keydown", (event) => {
-        this.customKeyHandler?.(event);
-      });
-      root.appendChild(ta);
-      container.appendChild(root);
-      this.textarea = ta;
-    }
-    write() {}
-    resize() {}
-    focus() {
-      this.textarea?.focus();
-    }
-    loadAddon() {}
-    onData() {
-      return { dispose: () => {} };
-    }
-    dispose() {}
+  constructor(
+    opts: {
+      cols?: number;
+      rows?: number;
+      fontSize?: number;
+      fontFamily?: string;
+      theme?: unknown;
+    } = {},
+  ) {
+    this.cols = opts.cols ?? 80;
+    this.rows = opts.rows ?? 24;
+    this.options = {
+      fontSize: opts.fontSize,
+      fontFamily: opts.fontFamily,
+      theme: opts.theme,
+    };
+    mockTerminalState.instances.push(this);
   }
-  return { Terminal: MockTerminal };
+
+  attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
+    this.customKeyHandler = handler;
+  }
+  hasSelection() {
+    return this.selection.length > 0;
+  }
+  getSelection() {
+    return this.selection;
+  }
+  selectAll() {
+    this.selectedAll += 1;
+  }
+  clear() {
+    this.cleared += 1;
+  }
+  clearTextureAtlas() {}
+  paste(text: string) {
+    this.pasted.push(text);
+  }
+  open(container: HTMLElement) {
+    const root = document.createElement("div");
+    root.className = "xterm";
+    const ta = document.createElement("textarea");
+    ta.className = "xterm-helper-textarea";
+    ta.addEventListener("keydown", (event) => {
+      this.customKeyHandler?.(event);
+    });
+    root.appendChild(ta);
+    container.appendChild(root);
+    this.textarea = ta;
+  }
+  write() {}
+  resize() {}
+  focus() {
+    this.textarea?.focus();
+  }
+  loadAddon() {}
+  onData() {
+    return { dispose: () => {} };
+  }
+  dispose() {}
+}
+
+class MockFitAddon {
+  fit() {}
+}
+
+class MockWebLinksAddon {}
+
+class MockSearchAddon {
+  findNext(term: string, opts?: Record<string, unknown>) {
+    mockTerminalState.searchCalls.push({ dir: "next", term, opts });
+    mockTerminalState.resultListener?.({ resultIndex: 0, resultCount: 3 });
+    return true;
+  }
+  findPrevious(term: string, opts?: Record<string, unknown>) {
+    mockTerminalState.searchCalls.push({ dir: "prev", term, opts });
+    mockTerminalState.resultListener?.({ resultIndex: 2, resultCount: 3 });
+    return true;
+  }
+  clearDecorations() {
+    mockTerminalState.searchCleared += 1;
+  }
+  onDidChangeResults(
+    cb: (event: { resultIndex: number; resultCount: number }) => void,
+  ) {
+    mockTerminalState.resultListener = cb;
+    return {
+      dispose: () => {
+        mockTerminalState.resultListener = null;
+      },
+    };
+  }
+  dispose() {}
+}
+
+class MockUnicode11Addon {}
+
+beforeEach(() => {
+  setXtermModulesForTest({
+    Terminal: MockTerminal,
+    FitAddon: MockFitAddon,
+    WebLinksAddon: MockWebLinksAddon,
+    SearchAddon: MockSearchAddon,
+    Unicode11Addon: MockUnicode11Addon,
+  });
 });
-
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class MockFitAddon {
-    fit() {}
-  },
-}));
-
-vi.mock("@xterm/addon-web-links", () => ({
-  WebLinksAddon: class MockWebLinksAddon {},
-}));
-
-vi.mock("@xterm/addon-search", () => ({
-  SearchAddon: class MockSearchAddon {
-    findNext(term: string, opts?: Record<string, unknown>) {
-      mockTerminalState.searchCalls.push({ dir: "next", term, opts });
-      mockTerminalState.resultListener?.({ resultIndex: 0, resultCount: 3 });
-      return true;
-    }
-    findPrevious(term: string, opts?: Record<string, unknown>) {
-      mockTerminalState.searchCalls.push({ dir: "prev", term, opts });
-      mockTerminalState.resultListener?.({ resultIndex: 2, resultCount: 3 });
-      return true;
-    }
-    clearDecorations() {
-      mockTerminalState.searchCleared += 1;
-    }
-    onDidChangeResults(
-      cb: (event: { resultIndex: number; resultCount: number }) => void,
-    ) {
-      mockTerminalState.resultListener = cb;
-      return {
-        dispose: () => {
-          mockTerminalState.resultListener = null;
-        },
-      };
-    }
-    dispose() {}
-  },
-}));
-
-vi.mock("@xterm/addon-unicode11", () => ({
-  Unicode11Addon: class MockUnicode11Addon {},
-}));
-
-vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
-vi.mock("@fontsource-variable/jetbrains-mono", () => ({}));
 
 afterEach(() => {
   cleanup();

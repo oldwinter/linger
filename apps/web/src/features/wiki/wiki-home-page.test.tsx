@@ -8,7 +8,8 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setReadOnlyBlockNoteDocumentForTest } from "@/components/read-only-blocknote-document-loader";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
@@ -27,11 +28,11 @@ import {
   wikiDocument,
 } from "./wiki.test-support";
 
-vi.mock("@/components/read-only-blocknote-document-loader", () => ({
-  ReadOnlyBlockNoteDocumentLoader: ({ markdown }: { markdown: string }) => (
+beforeEach(() => {
+  setReadOnlyBlockNoteDocumentForTest(({ markdown }) => (
     <article>{markdown}</article>
-  ),
-}));
+  ));
+});
 
 afterEach(() => {
   clearAllRecentWikiPages();

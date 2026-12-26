@@ -2,16 +2,9 @@ import { render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { IslandWave } from "./voice-mode-mini-window";
+import { setVoiceModeSessionForTest } from "./voice-mode-session";
 
 let mockVoiceLevel = 0.6;
-
-vi.mock("./voice-mode-session", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./voice-mode-session")>();
-  return {
-    ...actual,
-    useVoiceModeLevel: () => mockVoiceLevel,
-  };
-});
 
 describe("IslandWave GPU transforms and rAF discipline (C-26)", () => {
   let reducedMotion = false;
@@ -22,6 +15,7 @@ describe("IslandWave GPU transforms and rAF discipline (C-26)", () => {
 
   beforeEach(() => {
     mockVoiceLevel = 0.6;
+    setVoiceModeSessionForTest(null, () => mockVoiceLevel);
     reducedMotion = false;
     nextFrameId = 1;
     scheduledFrames = new Map();

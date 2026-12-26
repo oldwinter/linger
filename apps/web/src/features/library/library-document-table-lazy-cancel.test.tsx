@@ -12,22 +12,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentTestRuntime } from "@/test/document-scenarios";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { LibraryDocumentsPage } from "./library-documents-page";
-
-const deferredDocumentTable = vi.hoisted(() => {
-  let resolve!: (module: { default: unknown }) => void;
-  const module = new Promise<{ default: unknown }>((nextResolve) => {
-    resolve = nextResolve;
-  });
-  return { module, resolve };
-});
-
-vi.mock(
-  "./document-table/document-table-dialog",
-  () => deferredDocumentTable.module,
-);
+import {
+  LibraryDocumentsPage,
+  setDocumentTableDialogLoaderForTest,
+} from "./library-documents-page";
 
 afterEach(() => {
+  setDocumentTableDialogLoaderForTest(null);
   vi.clearAllMocks();
 });
 
@@ -51,6 +42,15 @@ function renderPage(runtime: ReturnType<typeof createDocumentTestRuntime>) {
 
 describe("Library document table lazy loading", () => {
   it("keeps Escape cancellation after the dialog module resolves", async () => {
+    let resolveDialog!: (module: {
+      default: typeof DeferredDocumentTableDialog;
+    }) => void;
+    const dialogModule = new Promise<{
+      default: typeof DeferredDocumentTableDialog;
+    }>((nextResolve) => {
+      resolveDialog = nextResolve;
+    });
+    setDocumentTableDialogLoaderForTest(() => dialogModule);
     const runtime = createDocumentTestRuntime();
     renderPage(runtime);
 
@@ -69,11 +69,11 @@ describe("Library document table lazy loading", () => {
         { key: "Escape" },
       );
     });
-    deferredDocumentTable.resolve({ default: DeferredDocumentTableDialog });
+    resolveDialog({ default: DeferredDocumentTableDialog });
     await act(async () => {
       await Promise.resolve();
     });
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    await new Promise((resolve) => setTimeout(resolve, 30));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });

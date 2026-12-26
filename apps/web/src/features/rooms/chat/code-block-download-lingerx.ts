@@ -80,7 +80,29 @@ export function codeBlockFilename(language?: string): string {
   return `snippet.${extensions.get(key) ?? "txt"}`;
 }
 
+let downloadCodeBlockForTest:
+  | ((code: string, language?: string) => void)
+  | null = null;
+
+export function setDownloadCodeBlockForTest(
+  override: ((code: string, language?: string) => void) | null,
+) {
+  downloadCodeBlockForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    downloadCodeBlockForTest = null;
+  });
+}
+
 export function downloadCodeBlock(code: string, language?: string): void {
+  if (import.meta.env.MODE === "test" && downloadCodeBlockForTest !== null) {
+    downloadCodeBlockForTest(code, language);
+    return;
+  }
   const link = document.createElement("a");
   link.hidden = true;
   link.download = codeBlockFilename(language);

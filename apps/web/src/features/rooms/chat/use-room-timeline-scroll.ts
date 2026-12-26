@@ -26,6 +26,12 @@ export function resetRoomTimelineReadingPositionsForTest() {
   readingPositions.clear();
 }
 
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(resetRoomTimelineReadingPositionsForTest);
+}
+
 /** Content changes this soon after the reader's own input are theirs to keep. */
 const INPUT_SETTLE_MS = 1_000;
 
