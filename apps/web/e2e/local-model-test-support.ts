@@ -1,5 +1,13 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { expect, type ConsoleMessage, type Page } from "@playwright/test";
+import {
+  expect,
+  type APIResponse,
+  type ConsoleMessage,
+  type Page,
+  type Request,
+  type Response,
+  type Route,
+} from "@playwright/test";
 
 type Schemas = components["schemas"];
 
@@ -81,65 +89,253 @@ export async function installComputerProbes(page: Page, tenantId: string) {
   }
 }
 
+const ENTERPRISE_STATUS_OR_POLICY_RE =
+  /^\/v0\/tenants\/[^/]+\/enterprise\/(status|security-policy)$/;
+
+export interface ParsedErrorCode {
+  code: string;
+  detail?: string;
+}
+
+interface ObservedRejection {
+  code: string;
+  detail?: string;
+  expected: string;
+  url: string;
+}
+
+export function parseErrorCodeFromBody(bodyText: string): ParsedErrorCode {
+  if (!bodyText.trim()) {
+    return { code: "empty_body", detail: "empty response body" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch (error) {
+    return {
+      code: "invalid_json",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const code = (parsed as { error?: { code?: unknown } } | null)?.error?.code;
+  if (typeof code !== "string" || code.length === 0) {
+    return {
+      code: "missing_error_code",
+      detail: `unexpected body: ${bodyText.slice(0, 200)}`,
+    };
+  }
+  return { code };
+}
+
+function isObservedRealEndpoint(url: URL): boolean {
+  return (
+    url.pathname === "/v0/session" ||
+    ENTERPRISE_STATUS_OR_POLICY_RE.test(url.pathname)
+  );
+}
+
 // Chromium logs HTTP rejections as console errors with no JS arguments.
 // Reconcile each with an actual response and a typed error code. An app
 // console.error, an extra rejection or a server failure must still fail.
-export function observeModelErrors(page: Page, { drift = false } = {}) {
+//
+// Transparent pass-through observation via page.route + route.fetch buffers the
+// real TeamHub response body in Node before forwarding it unmodified to
+// Chromium. Full-page navigations (page.goto / page.reload) or SPA query aborts
+// therefore cannot evict Chromium's CDP Network.getResponseBody cache before
+// the real server status and error code are verified.
+export async function observeModelErrors(page: Page, { drift = false } = {}) {
   const errors: ConsoleMessage[] = [];
-  const rejections: Promise<{ url: string; code: string; expected: string }>[] =
-    [];
+  const rejections: Promise<ObservedRejection>[] = [];
+  const inFlightRoutes = new Set<Promise<void>>();
+  const observedByRoute = new WeakSet<Request>();
   let login = true;
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message);
-  });
-  page.on("response", (response) => {
-    const url = response.url();
-    const path = new URL(url).pathname;
-    const method = response.request().method();
-    if (path === "/v0/session" && response.ok()) login = false;
-    let expected: string;
-    if (
-      login &&
-      method === "GET" &&
-      path === "/v0/session" &&
-      response.status() === 401
-    ) {
+  let settled = false;
+
+  const classifyExpected = (
+    method: string,
+    path: string,
+    status: number,
+    ok: boolean,
+  ): string | undefined => {
+    if (path === "/v0/session" && ok) {
       login = false;
-      expected = "UNAUTHENTICATED";
-    } else if (
+      return undefined;
+    }
+    if (login && method === "GET" && path === "/v0/session" && status === 401) {
+      login = false;
+      return "UNAUTHENTICATED";
+    }
+    if (
       method === "GET" &&
-      /^\/v0\/tenants\/[^/]+\/enterprise\/(status|security-policy)$/.test(
-        path,
-      ) &&
-      response.status() === 404
+      ENTERPRISE_STATUS_OR_POLICY_RE.test(path) &&
+      status === 404
     ) {
-      expected = "ENTERPRISE_MODE_DISABLED";
-    } else if (
+      return "ENTERPRISE_MODE_DISABLED";
+    }
+    if (
       drift &&
       method === "POST" &&
       path.endsWith("/local-health/rollback") &&
-      response.status() === 409
+      status === 409
     ) {
       drift = false;
-      expected = "MANUAL_DRIFT_DETECTED";
-    } else return;
+      return "MANUAL_DRIFT_DETECTED";
+    }
+    return undefined;
+  };
+
+  const onConsole = (message: ConsoleMessage) => {
+    if (message.type() === "error") errors.push(message);
+  };
+
+  const onRoute = async (route: Route) => {
+    const request = route.request();
+    const url = request.url();
+    const path = new URL(url).pathname;
+    const method = request.method();
+    if (settled || method !== "GET" || (path === "/v0/session" && !login)) {
+      await route.fallback();
+      return;
+    }
+
+    observedByRoute.add(request);
+    const task = (async () => {
+      let response: APIResponse;
+      try {
+        response = await route.fetch();
+      } catch (error) {
+        if (!settled) {
+          const expected =
+            path === "/v0/session"
+              ? "UNAUTHENTICATED"
+              : "ENTERPRISE_MODE_DISABLED";
+          rejections.push(
+            Promise.resolve({
+              url,
+              expected,
+              code: "fetch_failed",
+              detail: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          await route.abort().catch(() => undefined);
+        }
+        return;
+      }
+
+      const status = response.status();
+      const expected = classifyExpected(method, path, status, response.ok());
+      if (expected !== undefined) {
+        const parsed = await response
+          .text()
+          .then(parseErrorCodeFromBody)
+          .catch((error: unknown) => ({
+            code: "unreadable",
+            detail: error instanceof Error ? error.message : String(error),
+          }));
+        // Record before fulfilling so Chromium cannot emit a matching 401/404
+        // console error ahead of the rejection entry.
+        rejections.push(Promise.resolve({ url, expected, ...parsed }));
+      } else if (status >= 400) {
+        const parsed = await response
+          .text()
+          .then(parseErrorCodeFromBody)
+          .catch((error: unknown) => ({
+            code: "unreadable",
+            detail: error instanceof Error ? error.message : String(error),
+          }));
+        const expectedCode =
+          path === "/v0/session"
+            ? "OK_OR_INITIAL_UNAUTHENTICATED"
+            : "ENTERPRISE_MODE_DISABLED";
+        rejections.push(
+          Promise.resolve({
+            url,
+            expected: expectedCode,
+            code: `HTTP_${status}:${parsed.code}`,
+            detail: parsed.detail,
+          }),
+        );
+      }
+      await route.fulfill({ response }).catch(() => undefined);
+    })();
+
+    inFlightRoutes.add(task);
+    try {
+      await task;
+    } finally {
+      inFlightRoutes.delete(task);
+    }
+  };
+
+  const onResponse = (response: Response) => {
+    if (observedByRoute.has(response.request())) return;
+    const url = response.url();
+    const path = new URL(url).pathname;
+    const method = response.request().method();
+    const expected = classifyExpected(
+      method,
+      path,
+      response.status(),
+      response.ok(),
+    );
+    if (expected === undefined) return;
     rejections.push(
       response
-        .json()
-        .then((body) => ({ url, expected, code: body.error.code }))
-        .catch(() => ({ url, expected, code: "unreadable" })),
+        .text()
+        .then((bodyText) => ({
+          url,
+          expected,
+          ...parseErrorCodeFromBody(bodyText),
+        }))
+        .catch((error: unknown) => ({
+          url,
+          expected,
+          code: "unreadable",
+          detail: error instanceof Error ? error.message : String(error),
+        })),
     );
-  });
+  };
+
+  page.on("console", onConsole);
+  page.on("response", onResponse);
+  await page.route(isObservedRealEndpoint, onRoute);
+
   return async () => {
-    for (const { url, code, expected } of await Promise.all(rejections)) {
-      expect(code, new URL(url).pathname).toBe(expected);
-      const index = errors.findIndex(
-        (message) =>
-          message.location().url === url && message.args().length === 0,
-      );
-      if (index !== -1) errors.splice(index, 1);
+    try {
+      const settledRejections: ObservedRejection[] = [];
+      let processed = 0;
+      while (inFlightRoutes.size > 0 || processed < rejections.length) {
+        if (inFlightRoutes.size > 0) {
+          await Promise.all([...inFlightRoutes]);
+        }
+        if (processed < rejections.length) {
+          const batch = rejections.slice(processed);
+          processed = rejections.length;
+          settledRejections.push(...(await Promise.all(batch)));
+        }
+      }
+
+      for (const { url, code, expected, detail } of settledRejections) {
+        const message = detail
+          ? `${new URL(url).pathname} (${detail})`
+          : new URL(url).pathname;
+        expect(code, message).toBe(expected);
+        const index = errors.findIndex(
+          (consoleMessage) =>
+            consoleMessage.location().url === url &&
+            consoleMessage.args().length === 0,
+        );
+        if (index !== -1) errors.splice(index, 1);
+      }
+      expect(drift, "Expected a manual drift rollback rejection").toBe(false);
+      expect(errors.map((message) => message.text())).toEqual([]);
+    } finally {
+      settled = true;
+      page.off("console", onConsole);
+      page.off("response", onResponse);
+      await page
+        .unroute(isObservedRealEndpoint, onRoute)
+        .catch(() => undefined);
     }
-    expect(drift, "Expected a manual drift rollback rejection").toBe(false);
-    expect(errors.map((message) => message.text())).toEqual([]);
   };
 }

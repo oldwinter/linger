@@ -140,7 +140,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
   const fixture = await harness.reset();
   const tenantId = fixture.tenant_id;
   const pageErrors: string[] = [];
-  const checkConsole = observeModelErrors(page);
+  const checkConsole = await observeModelErrors(page);
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
   let originalRuntime: TenantAgentRecord["runtime"] | undefined;

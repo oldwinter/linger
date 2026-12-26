@@ -1161,7 +1161,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   await blockGoogleFonts(page);
 
   const pageErrors: string[] = [];
-  const checkConsole = observeModelErrors(page, { drift: true });
+  const checkConsole = await observeModelErrors(page, { drift: true });
 
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
