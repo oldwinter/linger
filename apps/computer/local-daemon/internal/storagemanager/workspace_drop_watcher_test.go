@@ -267,7 +267,10 @@ func TestDropInboxHTTPControlRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	watcher := NewWorkspaceDropWatcher(DropWatcherOptions{PollInterval: 50 * time.Millisecond})
+	watcher := NewWorkspaceDropWatcher(DropWatcherOptions{
+		PollInterval: 50 * time.Millisecond,
+		OnBatch:      func(context.Context, DropBatchEvent) error { return nil },
+	})
 	watcher.Start(context.Background())
 	defer watcher.Stop()
 
@@ -307,6 +310,32 @@ func TestDropInboxHTTPControlRoutes(t *testing.T) {
 	handler.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("GET drop-inbox status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &status); err != nil || !status.WatcherRunning {
+		t.Fatalf("GET after registration: %+v, %v", status, err)
+	}
+	watcher.Unregister(status.AgentID)
+	status, err := svc.AssistantDropInboxStatus(t.Context(), status.AgentID)
+	if err != nil || !status.Enabled || status.WatcherRunning {
+		t.Fatalf("unregistered target reported running: %+v, %v", status, err)
+	}
+}
+
+func TestDropInboxEnabledWithoutDispatcherIsOnlyConfigured(t *testing.T) {
+	w := NewWorkspaceDropWatcher(DropWatcherOptions{PollInterval: time.Hour})
+	w.Start(t.Context())
+	t.Cleanup(w.Stop)
+	for _, watcher := range []*WorkspaceDropWatcher{nil, w} {
+		s := NewService(Dependencies{StateDirectory: t.TempDir(), HomeDirectory: t.TempDir(), DropWatcher: watcher})
+		enabled := true
+		status, err := s.ConfigureAssistantDropInbox(t.Context(), DropInboxConfigUpdateRequest{AgentID: "agent", Enabled: &enabled})
+		if err != nil || !status.Enabled || !status.RulesExists || status.WatcherRunning {
+			t.Fatalf("configuration must not imply delivery: %+v, %v", status, err)
+		}
+		got, err := s.AssistantDropInboxStatus(t.Context(), "agent")
+		if err != nil || !got.Enabled || got.WatcherRunning || got.ProcessedCount != 0 || got.LastBatchAtMs != 0 {
+			t.Fatalf("unexpected delivery status: %+v, %v", got, err)
+		}
 	}
 }
 
@@ -563,6 +592,7 @@ func newDropTestWatcher(t *testing.T, move bool, dispatch DropBatchDispatcher) (
 		DedupeCapacity: 1,
 		OnBatch:        dispatch,
 	})
+	t.Cleanup(w.Stop)
 	if err := w.Register(target); err != nil {
 		t.Fatal(err)
 	}
@@ -618,6 +648,91 @@ func TestWorkspaceDropWatcherDrainsLargeInboxInBoundedBatches(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(target.WorkspaceDir, DropInboxDirName))
 	if err != nil || batches != 1 || len(entries) != maxInboxDirScanEntries+3-DefaultDropMaxBatchFiles {
 		t.Fatalf("batches = %d, entries = %d, err = %v", batches, len(entries), err)
+	}
+}
+
+func TestWorkspaceDropWatcherAdvancesPastRetainedPage(t *testing.T) {
+	var dispatched []string
+	w, target, scan := newDropTestWatcher(t, false, func(_ context.Context, batch DropBatchEvent) error {
+		for _, file := range batch.Files {
+			dispatched = append(dispatched, file.Name)
+		}
+		return nil
+	})
+	for i := range maxInboxDirScanEntries + 1 {
+		name := fmt.Sprintf("retained-%04d.txt", i)
+		writeDropTestFile(t, target, name, name)
+	}
+	// Seed the retained-file cache in filesystem order, leaving one new drop
+	// outside the first page regardless of the platform's directory ordering.
+	inbox, err := os.Open(filepath.Join(target.WorkspaceDir, DropInboxDirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inbox.Close()
+	files, err := inbox.Readdir(-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := w.targets[target.AgentID]
+	var last string
+	for _, file := range files {
+		if shouldIgnoreDropEntryName(file.Name()) {
+			continue
+		}
+		if len(st.processedFileStats) == maxInboxDirScanEntries {
+			last = file.Name()
+			continue
+		}
+		st.processedFileStats[file.Name()] = processedFileStat{info: file}
+	}
+	if last == "" {
+		t.Fatal("fixture missing a second page")
+	}
+	scan()
+	if len(st.pending) != 0 || len(dispatched) != 0 {
+		t.Fatal("first scan exceeded the directory page limit")
+	}
+	cursor := st.cursor
+	if cursor == nil {
+		t.Fatal("full page did not keep a continuation")
+	}
+	for range 9 {
+		scan()
+	}
+	if len(dispatched) != 1 || dispatched[0] != last || w.hashCount.Load() != 1 {
+		t.Fatalf("want only %q once, got %d dispatches and %d hashes", last, len(dispatched), w.hashCount.Load())
+	}
+	if _, err := cursor.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("directory still open after a completed sweep: %v", err)
+	}
+
+	// Manual scans also own resources when no background loop was started.
+	for _, release := range []struct {
+		name string
+		fn   func()
+	}{
+		{"stop", w.Stop},
+		{"disable", func() {
+			if _, _, err := WriteDropRulesEnabled(target.WorkspaceDir, false); err != nil {
+				t.Fatal(err)
+			}
+			scan()
+			if _, _, err := WriteDropRulesEnabled(target.WorkspaceDir, true); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unregister", func() { w.Unregister(target.AgentID) }},
+	} {
+		scan()
+		parked := st.cursor
+		if parked == nil {
+			t.Fatalf("%s: no directory cursor", release.name)
+		}
+		release.fn()
+		if _, err := parked.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("%s did not close directory: %v", release.name, err)
+		}
 	}
 }
 

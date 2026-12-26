@@ -131,8 +131,11 @@ func sameDropFile(a, b fs.FileInfo) bool {
 type watchedAssistantState struct {
 	workspaceDir       string
 	pending            map[string]*pendingFileObservation
-	scanning           atomic.Bool
+	scanning           bool     // protected by w.mu
+	cursor             *os.File // owned by the current scan or parked under w.mu
 	processedFileStats map[string]processedFileStat
+	seenProcessed      map[string]processedFileStat
+	seenRejected       map[string]string
 	batchDirtyAt       time.Time
 	processedOrder     []string
 	processedSet       map[string]struct{}
@@ -164,8 +167,9 @@ type WorkspaceDropWatcher struct {
 	targets          map[string]*watchedAssistantState
 	hashCount        atomic.Int64
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel      context.CancelFunc
+	done        chan struct{}
+	cursorEpoch uint64
 }
 
 // NewWorkspaceDropWatcher constructs a stopped WorkspaceDropWatcher.
@@ -227,8 +231,11 @@ func (w *WorkspaceDropWatcher) Register(target DropTarget) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if existing := w.targets[agentID]; existing != nil && existing.workspaceDir == dir {
-		return nil
+	if existing := w.targets[agentID]; existing != nil {
+		if existing.workspaceDir == dir {
+			return nil
+		}
+		existing.closeCursor()
 	}
 	// A new registration has its own identity, even if a previous path is reused.
 	w.targets[agentID] = &watchedAssistantState{
@@ -244,8 +251,26 @@ func (w *WorkspaceDropWatcher) Register(target DropTarget) error {
 // Unregister removes an assistant workspace from watching.
 func (w *WorkspaceDropWatcher) Unregister(agentID string) {
 	w.mu.Lock()
-	delete(w.targets, strings.TrimSpace(agentID))
+	id := strings.TrimSpace(agentID)
+	if st := w.targets[id]; st != nil {
+		st.closeCursor()
+		delete(w.targets, id)
+	}
 	w.mu.Unlock()
+}
+
+func (st *watchedAssistantState) closeCursor() {
+	if st.cursor != nil {
+		_ = st.cursor.Close()
+		st.cursor = nil
+	}
+}
+
+func (w *WorkspaceDropWatcher) closeCursorsLocked() {
+	w.cursorEpoch++ // in-progress manual scans must not park a cursor after Stop
+	for _, st := range w.targets {
+		st.closeCursor()
+	}
 }
 
 // Start launches the background polling loop until Stop or ctx cancellation.
@@ -268,6 +293,7 @@ func (w *WorkspaceDropWatcher) Start(ctx context.Context) {
 			w.mu.Lock()
 			w.cancel = nil
 			w.done = nil
+			w.closeCursorsLocked()
 			close(done)
 			w.mu.Unlock()
 		}()
@@ -284,10 +310,14 @@ func (w *WorkspaceDropWatcher) Start(ctx context.Context) {
 	}()
 }
 
-// Stop stops the background polling loop and waits for exit.
+// Stop waits for the polling loop to exit and releases directory cursors,
+// including those retained by manual ScanOnce calls.
 func (w *WorkspaceDropWatcher) Stop() {
 	w.mu.Lock()
 	cancel, done := w.cancel, w.done
+	if cancel == nil {
+		w.closeCursorsLocked()
+	}
 	w.mu.Unlock()
 
 	if cancel != nil {
@@ -318,6 +348,7 @@ func (w *WorkspaceDropWatcher) Stats(agentID string) (processed int, rejected in
 // (useful both in the background ticker and in deterministic unit/race tests).
 func (w *WorkspaceDropWatcher) ScanOnce(ctx context.Context) {
 	w.mu.Lock()
+	epoch := w.cursorEpoch
 	agentIDs := make([]string, 0, len(w.targets))
 	for id := range w.targets {
 		agentIDs = append(agentIDs, id)
@@ -329,20 +360,36 @@ func (w *WorkspaceDropWatcher) ScanOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		w.scanAssistant(ctx, id)
+		w.scanAssistant(ctx, id, epoch)
 	}
 }
 
-func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string) {
+func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string, epoch uint64) {
 	w.mu.Lock()
 	st := w.targets[agentID]
-	w.mu.Unlock()
 	// A scan owns its registration's observations through dispatch and archival.
 	// Concurrent scans may still service other assistants.
-	if st == nil || !st.scanning.CompareAndSwap(false, true) {
+	if st == nil || st.scanning || epoch != w.cursorEpoch {
+		w.mu.Unlock()
 		return
 	}
-	defer st.scanning.Store(false)
+	st.scanning = true
+	cursor := st.cursor
+	st.cursor = nil
+	w.mu.Unlock()
+	more := false
+	defer func() {
+		w.mu.Lock()
+		if more && ctx.Err() == nil && w.targets[agentID] == st && epoch == w.cursorEpoch {
+			st.cursor = cursor
+			cursor = nil
+		}
+		st.scanning = false
+		w.mu.Unlock()
+		if cursor != nil {
+			_ = cursor.Close()
+		}
+	}()
 	wsDir := st.workspaceDir
 
 	// Read the rules and scan files through the same pinned Inbox.
@@ -361,20 +408,54 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		return
 	}
 
-	inboxFS, err := inboxRoot.Open(".")
-	if err != nil {
-		return
-	}
-	entries, readErr := inboxFS.ReadDir(maxInboxDirScanEntries)
-	_ = inboxFS.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return
-	}
-
 	now := w.now()
 	debounce := time.Duration(rules.DebounceSec) * time.Second
 	if w.overrideDebounce > 0 {
 		debounce = w.overrideDebounce
+	}
+
+	// Continue a large Inbox in filesystem order. A cursor is valid only for
+	// the Inbox whose current rules were read above.
+	if cursor != nil {
+		dir, statErr := cursor.Stat()
+		current, rootErr := inboxRoot.Stat(".")
+		if statErr != nil || rootErr != nil || !os.SameFile(dir, current) {
+			return
+		}
+	}
+	var page []string
+	recheck := cursor != nil && len(st.pending) > 0 && w.onBatch != nil
+	if recheck {
+		// Recheck only this page's pending names, without restarting ReadDir.
+		more = true
+		if now.Sub(st.batchDirtyAt) < debounce {
+			return
+		}
+		page = make([]string, 0, len(st.pending))
+		for name := range st.pending {
+			page = append(page, name)
+		}
+	} else {
+		continuing := cursor != nil
+		if cursor == nil {
+			// An interrupted sweep must not keep stale entries in the next one.
+			st.seenProcessed, st.seenRejected = nil, nil
+			cursor, err = inboxRoot.Open(".")
+			if err != nil {
+				return
+			}
+		}
+		entries, readErr := cursor.ReadDir(maxInboxDirScanEntries)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return
+		}
+		more = len(entries) == maxInboxDirScanEntries || (continuing && len(entries) != 0)
+		page = make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if !shouldIgnoreDropEntryName(entry.Name()) {
+				page = append(page, entry.Name())
+			}
+		}
 	}
 
 	var batchToDispatch *DropBatchEvent
@@ -383,22 +464,18 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	var toArchive []fs.FileInfo
 	var rejectedNow []RejectedDropFile
 
-	seenNames := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
+	seenNames := make(map[string]struct{}, len(page))
+	for _, name := range page {
 		if ctx.Err() != nil {
 			return
 		}
-		name := entry.Name()
-		if shouldIgnoreDropEntryName(name) {
-			continue
-		}
-		seenNames[name] = struct{}{}
 
 		// Lstat via os.Root guarantees symlink detection without following links.
 		info, statErr := inboxRoot.Lstat(name)
 		if statErr != nil {
 			continue
 		}
+		seenNames[name] = struct{}{}
 		if info.Mode()&fs.ModeSymlink != 0 {
 			if st.rejectedCache[name] != "symlink_rejected" {
 				st.rejectedCache[name] = "symlink_rejected"
@@ -448,6 +525,12 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 
 		obs, exists := st.pending[name]
 		if !exists || !sameDropFile(obs.info, info) {
+			if recheck {
+				// Observe changing files afresh on the next sweep. They must
+				// not indefinitely hold up later pages.
+				delete(st.pending, name)
+				continue
+			}
 			st.pending[name] = &pendingFileObservation{info: info}
 			st.batchDirtyAt = now
 		} else {
@@ -455,23 +538,14 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		}
 	}
 
-	// Prune vanished files from pending/rejected/stat maps (processedSet digest
-	// cache is preserved so re-dropping identical content stays idempotent).
+	// Pending observations belong to this page. Retained stats and rejections
+	// belong to the entire sweep, including pages we have not yet revisited.
 	for name := range st.pending {
 		if _, alive := seenNames[name]; !alive {
 			delete(st.pending, name)
 		}
 	}
-	for name := range st.rejectedCache {
-		if _, alive := seenNames[name]; !alive {
-			delete(st.rejectedCache, name)
-		}
-	}
-	for name := range st.processedFileStats {
-		if _, alive := seenNames[name]; !alive {
-			delete(st.processedFileStats, name)
-		}
-	}
+	defer st.finishPage(seenNames, more)
 
 	// Check if pending batch has quieted past debounce window and every pending
 	// file has passed at least one stability observation.
@@ -620,6 +694,27 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		if moveErr != nil {
 			w.logger.Warn("drop_watcher.move_processed_failed", "agent_id", agentID, "error", moveErr)
 		}
+	}
+}
+
+// Build the next cache one bounded page at a time. At EOF, swapping maps
+// discards vanished files without walking the entire Inbox in one tick.
+func (st *watchedAssistantState) finishPage(seen map[string]struct{}, more bool) {
+	if st.seenProcessed == nil {
+		st.seenProcessed = make(map[string]processedFileStat)
+		st.seenRejected = make(map[string]string)
+	}
+	for name := range seen {
+		if stat, ok := st.processedFileStats[name]; ok {
+			st.seenProcessed[name] = stat
+		}
+		if reason, ok := st.rejectedCache[name]; ok {
+			st.seenRejected[name] = reason
+		}
+	}
+	if !more {
+		st.processedFileStats, st.seenProcessed = st.seenProcessed, nil
+		st.rejectedCache, st.seenRejected = st.seenRejected, nil
 	}
 }
 
@@ -825,9 +920,6 @@ func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) 
 			Enabled:     false,
 			Rules:       DefaultDropRules(),
 		}
-		if s.dropWatcher != nil {
-			status.WatcherRunning = s.dropWatcher.IsRunning()
-		}
 		return status, nil
 	}
 	rules, exists, err := ReadDropRulesFromWorkspace(wsPath)
@@ -844,16 +936,29 @@ func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) 
 		Enabled:       exists && rules.Enabled,
 		Rules:         rules,
 	}
-	if s.dropWatcher != nil {
-		status.WatcherRunning = s.dropWatcher.IsRunning()
-		processed, rejected, lastAt := s.dropWatcher.Stats(trimmed)
-		status.ProcessedCount = processed
-		status.RejectedCount = rejected
-		if !lastAt.IsZero() {
-			status.LastBatchAtMs = lastAt.UnixMilli()
-		}
-	}
+	s.attachDropWatcherStatus(&status)
 	return status, nil
+}
+
+// Enabled reflects the persisted rule. Only a live dispatcher registered for
+// this exact workspace can report that its Inbox is being watched.
+func (s *Service) attachDropWatcherStatus(status *DropInboxStatus) {
+	w := s.dropWatcher
+	if !status.Enabled || w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := w.targets[status.AgentID]
+	if st == nil || st.workspaceDir != status.WorkspacePath {
+		return
+	}
+	status.WatcherRunning = w.done != nil && w.onBatch != nil
+	status.ProcessedCount = st.processedCount
+	status.RejectedCount = st.rejectedCount
+	if !st.lastBatchAt.IsZero() {
+		status.LastBatchAtMs = st.lastBatchAt.UnixMilli()
+	}
 }
 
 // ConfigureAssistantDropInbox scaffolds Inbox/, Outbox/, and Inbox/_RULES.md
@@ -886,6 +991,7 @@ func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInbox
 			if err := s.dropWatcher.Register(DropTarget{AgentID: trimmed, WorkspaceDir: status.WorkspacePath}); err != nil {
 				return DropInboxStatus{}, err
 			}
+			s.attachDropWatcherStatus(&status)
 		} else {
 			s.dropWatcher.Unregister(trimmed)
 		}
