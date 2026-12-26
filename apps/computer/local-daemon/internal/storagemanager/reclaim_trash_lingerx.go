@@ -63,7 +63,7 @@ func moveToTrashOrQuarantine(
 	if err := ctx.Err(); err != nil {
 		return TrashMoveOutcome{}, err
 	}
-	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
+	cleaned := filepath.Clean(targetPath)
 	if cleaned == "" || !filepath.IsAbs(cleaned) || cleaned == filepath.Dir(cleaned) {
 		return TrashMoveOutcome{}, fmt.Errorf("%w: %q", errHistoryTrashInvalidPath, targetPath)
 	}
@@ -73,6 +73,20 @@ func moveToTrashOrQuarantine(
 	}
 	if isSymlinkOrReparse(info) {
 		return TrashMoveOutcome{}, fmt.Errorf("%w: refusing to move symlink/reparse point: %q", errHistoryTrashInvalidPath, targetPath)
+	}
+
+	// Moving a read-only directory across parents can require permission
+	// to update its parent entry. Restore the mode through the same handle
+	// after rename or on failure, without modifying any descendants.
+	if info.IsDir() && info.Mode().Perm()&0o200 == 0 {
+		dir, openErr := os.Open(cleaned)
+		if openErr != nil {
+			return TrashMoveOutcome{}, openErr
+		}
+		defer func() { _ = dir.Close() }()
+		if dir.Chmod(info.Mode().Perm()|0o200) == nil {
+			defer func() { _ = dir.Chmod(info.Mode().Perm()) }()
+		}
 	}
 
 	dest, err := moveToOSTrashPlatform(ctx, cleaned, homeDir, now)
@@ -126,19 +140,30 @@ func moveToSoftQuarantine(stateDir, targetPath string, now time.Time) (string, e
 		return "", errors.New("could not allocate unique quarantine slot")
 	}
 
-	dest := filepath.Join(slotDir, filepath.Base(targetPath))
-	if err := os.Rename(targetPath, dest); err != nil {
-		_ = os.Remove(slotDir)
-		return "", err
+	// Reserve the recovery record's name, including on case-insensitive volumes.
+	name := filepath.Base(targetPath)
+	if strings.EqualFold(name, quarantineManifestFileName) {
+		name = "payload"
 	}
+	dest := filepath.Join(slotDir, name)
+	record := filepath.Join(slotDir, quarantineManifestFileName)
 	manifest := quarantineManifest{
 		OriginalPath:  targetPath,
-		ItemName:      filepath.Base(targetPath),
+		ItemName:      name,
 		QuarantinedAt: now.UnixMilli(),
 		ExpiresAt:     now.Add(quarantineRetentionDays * 24 * time.Hour).UnixMilli(),
 	}
-	if encoded, mErr := json.MarshalIndent(manifest, "", "  "); mErr == nil {
-		_ = privatefs.WriteFile(filepath.Join(slotDir, quarantineManifestFileName), encoded, false)
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err == nil {
+		err = privatefs.WriteFile(record, encoded, false)
+	}
+	if err == nil {
+		err = os.Rename(targetPath, dest)
+	}
+	if err != nil {
+		_ = os.Remove(record)
+		_ = os.Remove(slotDir)
+		return "", err
 	}
 	return dest, nil
 }
