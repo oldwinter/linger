@@ -105,7 +105,7 @@ export function RoomTaskSidebarImpl({
 }: RoomTaskSidebarImplProps) {
   const { client } = useTeamHubRuntime();
   const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
-  const recordPanelOpen = useRecordPanelDocumentOpen();
+  const recordPanelOpen = useRecordPanelDocumentOpen(tenantId);
   const openMessage = useOpenRoomMessage(tenantId);
   const scope: PanelTabScope = useMemo(
     () => ({ accountId, roomId, tenantId, temporary }),
