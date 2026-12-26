@@ -22,6 +22,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { canStartCanvasWire } from "./ops-canvas-handoff-model";
 import {
   isNodeNeedingAttention,
   statusToCalmTone,
@@ -438,9 +439,11 @@ export function OpsCanvasNodeCard({
           ) : null}
         </div>
 
-        {projected.completable && !readOnly ? (
+        {canStartCanvasWire(node.kind) && !readOnly ? (
           <button
-            aria-label={t(m.dragWirePortAria, { title: projected.title })}
+            aria-label={t(m.dragWirePortUnifiedAria, {
+              title: projected.title,
+            })}
             className="inline-flex size-6 shrink-0 cursor-crosshair items-center justify-center rounded-full border border-app-border-strong bg-app-surface-soft text-app-muted transition-colors hover:border-border-hover hover:bg-app-hover hover:text-app-info focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-ops-port-out={node.id}
             data-testid={`ops-canvas-port-${node.id}`}
@@ -449,7 +452,7 @@ export function OpsCanvasNodeCard({
               event.stopPropagation();
               onPortPointerDown(node.id, event);
             }}
-            title={t(m.dragWireHint)}
+            title={t(m.dragWirePortUnifiedHint)}
             type="button"
           >
             <Icon icon={Route01Icon} size={12} />

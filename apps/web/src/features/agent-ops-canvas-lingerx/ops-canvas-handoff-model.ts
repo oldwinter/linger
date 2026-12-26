@@ -1,0 +1,739 @@
+import type { Message } from "@/i18n/messages";
+
+import { isCompletableNodeKind } from "./ops-canvas-model";
+import { opsCanvasMessages as m } from "./ops-canvas.messages";
+import type {
+  OpsCanvasActionError,
+  OpsCanvasConflictReasonKind,
+  OpsCanvasHandoffRunReceipt,
+  OpsCanvasHandoffSource,
+  OpsCanvasHandoffTarget,
+  OpsCanvasHandoffWire,
+  OpsCanvasNode,
+  OpsCanvasNodeGeometry,
+  OpsCanvasNodeKind,
+} from "./ops-canvas-types";
+
+export type OpsCanvasTranslator = (
+  message: Message,
+  values?: Record<string, number | string>,
+) => string;
+
+export const OPS_CANVAS_HANDOFF_PROMPT_MIN = 1;
+export const OPS_CANVAS_HANDOFF_PROMPT_MAX = 2_000;
+export const OPS_CANVAS_HANDOFF_MAX_HOPS_MIN = 1;
+export const OPS_CANVAS_HANDOFF_MAX_HOPS_MAX = 5;
+export const OPS_CANVAS_HANDOFF_DEFAULT_MAX_HOPS = 5;
+
+export type WireDropPairClassification =
+  | "handoff_only"
+  | "handoff_or_queue"
+  | "queue_only"
+  | "unsupported";
+
+export type HandoffWireVisualState =
+  | "awaiting_approval"
+  | "blocked"
+  | "failed"
+  | "active"
+  | "dispatched"
+  | "paused";
+
+export type LocalHandoffCycleResult =
+  | { readonly kind: "self"; readonly path: readonly string[] }
+  | { readonly kind: "cycle"; readonly path: readonly string[] }
+  | null;
+
+export interface HandoffWireCurveGeometry {
+  readonly wireId: string;
+  readonly d: string;
+  readonly midX: number;
+  readonly midY: number;
+  readonly fromX: number;
+  readonly fromY: number;
+  readonly toX: number;
+  readonly toY: number;
+}
+
+export interface PendingHandoffMatch {
+  readonly wire: OpsCanvasHandoffWire;
+  readonly run: OpsCanvasHandoffRunReceipt;
+}
+
+export interface HandoffPromptValidationResult {
+  readonly ok: boolean;
+  readonly trimmed: string;
+  readonly codePoints: number;
+  readonly error?: "empty" | "too_long";
+}
+
+let handoffOpSeq = 0;
+
+function stripNodePrefix(nodeId: string, prefix: string): string {
+  const trimmed = nodeId.trim();
+  if (trimmed.startsWith(prefix)) {
+    return trimmed.slice(prefix.length).trim();
+  }
+  return trimmed;
+}
+
+/** Converts a canvas node to an unprefixed Track B2 handoff source, or null if unsupported. */
+export function nodeToHandoffSource(
+  node: OpsCanvasNode,
+): OpsCanvasHandoffSource | null {
+  switch (node.kind) {
+    case "room": {
+      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      return id ? { id, kind: "room" } : null;
+    }
+    case "side_chat": {
+      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      return id ? { id, kind: "room" } : null;
+    }
+    case "agent": {
+      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      return id ? { id, kind: "agent" } : null;
+    }
+    case "task": {
+      const id = (node.taskId || stripNodePrefix(node.id, "task:")).trim();
+      return id ? { id, kind: "task" } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** Converts a canvas node to an unprefixed Track B2 handoff target, or null if unsupported. */
+export function nodeToHandoffTarget(
+  node: OpsCanvasNode,
+): OpsCanvasHandoffTarget | null {
+  switch (node.kind) {
+    case "room": {
+      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      return id ? { id, kind: "room" } : null;
+    }
+    case "side_chat": {
+      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      return id ? { id, kind: "room" } : null;
+    }
+    case "agent": {
+      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      return id ? { id, kind: "agent" } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Resolves a Track B2 wire endpoint (`{ kind, id }`) back to a live canvas node ID.
+ * For `kind === "room"`, checks `room:<id>`, then `side_chat:<id>`, then falls back
+ * to matching `node.roomId === id` so Side Chat endpoints render accurately.
+ */
+export function resolveWireEndpointNodeId(
+  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget,
+  geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
+  nodes: readonly OpsCanvasNode[],
+): string | null {
+  const id = endpoint.id.trim();
+  if (!id) return null;
+
+  if (endpoint.kind === "room") {
+    const roomKey = `room:${id}`;
+    if (geometries.has(roomKey)) return roomKey;
+    const sideChatKey = `side_chat:${id}`;
+    if (geometries.has(sideChatKey)) return sideChatKey;
+    for (const node of nodes) {
+      if (
+        (node.kind === "room" || node.kind === "side_chat") &&
+        node.roomId === id &&
+        geometries.has(node.id)
+      ) {
+        return node.id;
+      }
+    }
+    return null;
+  }
+
+  if (endpoint.kind === "agent") {
+    const agentKey = `agent:${id}`;
+    if (geometries.has(agentKey)) return agentKey;
+    for (const node of nodes) {
+      if (
+        node.kind === "agent" &&
+        node.agentId === id &&
+        geometries.has(node.id)
+      ) {
+        return node.id;
+      }
+    }
+    return null;
+  }
+
+  const taskKey = `task:${id}`;
+  if (geometries.has(taskKey)) return taskKey;
+  for (const node of nodes) {
+    if (node.kind === "task" && node.taskId === id && geometries.has(node.id)) {
+      return node.id;
+    }
+  }
+  return null;
+}
+
+/** All canvas node kinds except `approval` expose the right drag-wire port. */
+export function canStartCanvasWire(kind: OpsCanvasNodeKind): boolean {
+  return kind !== "approval";
+}
+
+export function isHandoffSourceKind(kind: OpsCanvasNodeKind): boolean {
+  return (
+    kind === "room" ||
+    kind === "side_chat" ||
+    kind === "agent" ||
+    kind === "task"
+  );
+}
+
+export function isHandoffTargetKind(kind: OpsCanvasNodeKind): boolean {
+  return kind === "room" || kind === "side_chat" || kind === "agent";
+}
+
+/** Classifies a canvas wire drop pair into handoff, queue-after, both, or unsupported. */
+export function classifyWireDropPair(
+  sourceNode: OpsCanvasNode | null | undefined,
+  targetNode: OpsCanvasNode | null | undefined,
+): WireDropPairClassification {
+  if (!sourceNode || !targetNode) return "unsupported";
+  if (sourceNode.kind === "approval" || targetNode.kind === "approval") {
+    return "unsupported";
+  }
+  const canHandoff = Boolean(
+    nodeToHandoffSource(sourceNode) && nodeToHandoffTarget(targetNode),
+  );
+  const canQueue = isCompletableNodeKind(sourceNode.kind);
+  if (canHandoff && canQueue) return "handoff_or_queue";
+  if (canHandoff) return "handoff_only";
+  if (canQueue) return "queue_only";
+  return "unsupported";
+}
+
+function canonicalEndpointKey(
+  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget,
+): string {
+  const id = endpoint.id.trim();
+  return id ? `${endpoint.kind}:${id}` : "";
+}
+
+/**
+ * Mirrors TeamHub Track B2 `buildTargetCompletionAliases`:
+ * direct rooms (with `node.agentId`) and their side chats alias to `agent:<agentId>`,
+ * and top-level direct rooms also alias from `agent:<agentId>` back to `room:<roomId>`.
+ */
+function buildTargetCompletionAliases(
+  nodes: readonly OpsCanvasNode[],
+): Map<string, string[]> {
+  const aliases = new Map<string, Set<string>>();
+  const addAlias = (from: string, to: string) => {
+    if (!from || !to || from === to) return;
+    let set = aliases.get(from);
+    if (!set) {
+      set = new Set<string>();
+      aliases.set(from, set);
+    }
+    set.add(to);
+  };
+
+  const parentDirectAgent = new Map<string, string>();
+  for (const node of nodes) {
+    if (node.kind === "room" && node.agentId?.trim()) {
+      const roomId = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      if (roomId) {
+        parentDirectAgent.set(roomId, node.agentId.trim());
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (node.kind !== "room" && node.kind !== "side_chat") continue;
+    const roomId = (
+      node.roomId || stripNodePrefix(node.id, `${node.kind}:`)
+    ).trim();
+    if (!roomId) continue;
+
+    let directAgent = node.agentId?.trim() ?? "";
+    const parentRoomId = node.parentRoomId?.trim() ?? "";
+    if (!directAgent && parentRoomId) {
+      directAgent = parentDirectAgent.get(parentRoomId) ?? "";
+    }
+    if (!directAgent) continue;
+
+    const roomKey = `room:${roomId}`;
+    const agentKey = `agent:${directAgent}`;
+    addAlias(roomKey, agentKey);
+    if (!parentRoomId) {
+      addAlias(agentKey, roomKey);
+    }
+  }
+
+  const sorted = new Map<string, string[]>();
+  for (const [key, set] of aliases.entries()) {
+    sorted.set(key, [...set].sort());
+  }
+  return sorted;
+}
+
+/**
+ * O(V + E) alias-aware BFS cycle pre-check over `enabled === true` handoff wires.
+ * Mirrors Track B2 `findWireCyclePath`, handling self-loops, direct room <-> agent
+ * execution aliases, multi-hop cycles, and excluding `excludeWireId` during edits.
+ */
+export function detectLocalHandoffCycle(
+  wires: readonly OpsCanvasHandoffWire[],
+  nodes: readonly OpsCanvasNode[],
+  candidateSource: OpsCanvasHandoffSource,
+  candidateTarget: OpsCanvasHandoffTarget,
+  excludeWireId?: string,
+): LocalHandoffCycleResult {
+  const fromNode = canonicalEndpointKey(candidateSource);
+  const toNode = canonicalEndpointKey(candidateTarget);
+  if (!fromNode || !toNode) return null;
+
+  if (fromNode === toNode) {
+    return { kind: "self", path: [fromNode, toNode] };
+  }
+
+  const aliases = buildTargetCompletionAliases(nodes);
+  const toAliases = aliases.get(toNode);
+  if (toAliases?.includes(fromNode)) {
+    return { kind: "self", path: [fromNode, toNode, fromNode] };
+  }
+
+  const adjacency = new Map<string, string[]>();
+  for (const wire of wires) {
+    if (!wire.enabled) continue;
+    if (excludeWireId && wire.wireId === excludeWireId) continue;
+    const u = canonicalEndpointKey(wire.source);
+    const v = canonicalEndpointKey(wire.target);
+    if (!u || !v) continue;
+    let neighbors = adjacency.get(u);
+    if (!neighbors) {
+      neighbors = [];
+      adjacency.set(u, neighbors);
+    }
+    neighbors.push(v);
+  }
+
+  const parent = new Map<string, string>();
+  parent.set(toNode, "");
+  const queue: string[] = [toNode];
+
+  if (toAliases) {
+    for (const alias of toAliases) {
+      if (!alias || alias === toNode || parent.has(alias)) continue;
+      parent.set(alias, toNode);
+      queue.push(alias);
+    }
+  }
+
+  const reconstructPath = (hitNode: string): string[] => {
+    const chain: string[] = [hitNode];
+    let cursor = parent.get(hitNode) ?? "";
+    while (cursor) {
+      chain.push(cursor);
+      cursor = parent.get(cursor) ?? "";
+    }
+    chain.reverse();
+    return [fromNode, ...chain];
+  };
+
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head]!;
+    head += 1;
+    const neighbors = adjacency.get(current);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (next === fromNode) {
+        parent.set(next, current);
+        return { kind: "cycle", path: reconstructPath(next) };
+      }
+      const nextAliases = aliases.get(next);
+      if (nextAliases?.includes(fromNode)) {
+        if (!parent.has(next)) {
+          parent.set(next, current);
+        }
+        parent.set(fromNode, next);
+        return { kind: "cycle", path: reconstructPath(fromNode) };
+      }
+      if (!parent.has(next)) {
+        parent.set(next, current);
+        queue.push(next);
+      }
+      if (nextAliases) {
+        for (const alias of nextAliases) {
+          if (!alias || parent.has(alias)) continue;
+          parent.set(alias, next);
+          queue.push(alias);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes a cubic Bezier path and exact `t = 0.5` midpoint for a handoff wire,
+ * offsetting parallel wires between the same unordered node pair by
+ * `(laneIndex - (laneCount - 1) / 2) * 28`.
+ */
+export function computeHandoffWireGeometry(
+  wire: Pick<OpsCanvasHandoffWire, "wireId">,
+  fromGeom: OpsCanvasNodeGeometry,
+  toGeom: OpsCanvasNodeGeometry,
+  cardWidth: number,
+  cardHeight: number,
+  laneIndex: number,
+  laneCount: number,
+): HandoffWireCurveGeometry {
+  const safeCount = Math.max(1, laneCount);
+  const laneOffset = (laneIndex - (safeCount - 1) / 2) * 28;
+  const sameColumn = Math.abs(fromGeom.x - toGeom.x) < cardWidth * 0.6;
+
+  let p0x: number;
+  let p0y: number;
+  let p1x: number;
+  let p1y: number;
+  let p2x: number;
+  let p2y: number;
+  let p3x: number;
+  let p3y: number;
+
+  if (sameColumn) {
+    const topToBottom = fromGeom.y <= toGeom.y;
+    p0x = fromGeom.x + cardWidth / 2;
+    p0y = topToBottom ? fromGeom.y + cardHeight : fromGeom.y;
+    p3x = toGeom.x + cardWidth / 2;
+    p3y = topToBottom ? toGeom.y : toGeom.y + cardHeight;
+    const dirY = topToBottom ? 1 : -1;
+    const dy = Math.max(40, Math.abs(p3y - p0y) * 0.45) * dirY;
+    p1x = p0x + laneOffset;
+    p1y = p0y + dy;
+    p2x = p3x + laneOffset;
+    p2y = p3y - dy;
+  } else {
+    const leftToRight = fromGeom.x <= toGeom.x;
+    p0x = leftToRight ? fromGeom.x + cardWidth : fromGeom.x;
+    p0y = fromGeom.y + cardHeight / 2;
+    p3x = leftToRight ? toGeom.x : toGeom.x + cardWidth;
+    p3y = toGeom.y + cardHeight / 2;
+    const dirX = leftToRight ? 1 : -1;
+    const dx = Math.max(56, Math.abs(p3x - p0x) * 0.42) * dirX;
+    p1x = p0x + dx;
+    p1y = p0y + laneOffset;
+    p2x = p3x - dx;
+    p2y = p3y + laneOffset;
+  }
+
+  const midX = 0.125 * p0x + 0.375 * p1x + 0.375 * p2x + 0.125 * p3x;
+  const midY = 0.125 * p0y + 0.375 * p1y + 0.375 * p2y + 0.125 * p3y;
+
+  return {
+    d: `M ${p0x} ${p0y} C ${p1x} ${p1y}, ${p2x} ${p2y}, ${p3x} ${p3y}`,
+    fromX: p0x,
+    fromY: p0y,
+    midX,
+    midY,
+    toX: p3x,
+    toY: p3y,
+    wireId: wire.wireId,
+  };
+}
+
+/** Derives the semantic visual state of a handoff wire for SVG and pill styling. */
+export function deriveHandoffWireVisualState(
+  wire: OpsCanvasHandoffWire,
+): HandoffWireVisualState {
+  if (!wire.enabled) return "paused";
+  if (wire.pendingRuns.some((run) => run.status === "awaiting_approval")) {
+    return "awaiting_approval";
+  }
+  const receiptStatus = wire.lastRunReceipt?.status;
+  if (
+    receiptStatus === "blocked_max_hops" ||
+    receiptStatus === "blocked_cycle"
+  ) {
+    return "blocked";
+  }
+  if (receiptStatus === "failed") {
+    return "failed";
+  }
+  if (receiptStatus === "dispatched") {
+    return "dispatched";
+  }
+  return "active";
+}
+
+/** Finds a pending `awaiting_approval` handoff run by its `approvalRequestId` (`hwapr_...`). */
+export function findPendingHandoffByApprovalId(
+  wires: readonly OpsCanvasHandoffWire[],
+  approvalId: string | null | undefined,
+): PendingHandoffMatch | null {
+  const trimmed = approvalId?.trim();
+  if (!trimmed) return null;
+  for (const wire of wires) {
+    for (const run of wire.pendingRuns) {
+      if (
+        run.status === "awaiting_approval" &&
+        run.approvalRequestId === trimmed
+      ) {
+        return { run, wire };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the first pending `awaiting_approval` handoff run associated with a canvas node,
+ * matching either an `approval:hwapr_...` node directly, `node.blockedBy`, or target endpoint.
+ */
+export function findPendingHandoffForNode(
+  wires: readonly OpsCanvasHandoffWire[],
+  node: OpsCanvasNode,
+): PendingHandoffMatch | null {
+  if (node.approvalId) {
+    const direct = findPendingHandoffByApprovalId(wires, node.approvalId);
+    if (direct) return direct;
+  }
+  if (node.id.startsWith("approval:")) {
+    const direct = findPendingHandoffByApprovalId(
+      wires,
+      node.id.slice("approval:".length),
+    );
+    if (direct) return direct;
+  }
+  for (const blockerId of node.blockedBy ?? []) {
+    if (blockerId.startsWith("approval:")) {
+      const fromBlocker = findPendingHandoffByApprovalId(
+        wires,
+        blockerId.slice("approval:".length),
+      );
+      if (fromBlocker) return fromBlocker;
+    }
+  }
+  const target = nodeToHandoffTarget(node);
+  if (target) {
+    for (const wire of wires) {
+      if (wire.target.kind === target.kind && wire.target.id === target.id) {
+        const pending = wire.pendingRuns.find(
+          (run) =>
+            run.status === "awaiting_approval" &&
+            Boolean(run.approvalRequestId),
+        );
+        if (pending) {
+          return { run: pending, wire };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Single-pass O(n) UTF-16 surrogate-pair-safe Unicode codepoint counter. */
+export function countCodePoints(raw: string): number {
+  let count = 0;
+  for (const _ch of raw) {
+    count += 1;
+  }
+  return count;
+}
+
+/** Validates a handoff prompt template against Track B2's `1..2000` Unicode codepoint bounds. */
+export function validateHandoffPrompt(
+  raw: string,
+): HandoffPromptValidationResult {
+  const trimmed = raw.trim();
+  const codePoints = countCodePoints(trimmed);
+  if (codePoints < OPS_CANVAS_HANDOFF_PROMPT_MIN) {
+    return { codePoints, error: "empty", ok: false, trimmed };
+  }
+  if (codePoints > OPS_CANVAS_HANDOFF_PROMPT_MAX) {
+    return { codePoints, error: "too_long", ok: false, trimmed };
+  }
+  return { codePoints, ok: true, trimmed };
+}
+
+/** Clamps a user or server maxHops value strictly into `[1, 5]`. */
+export function clampMaxHops(value: number): number {
+  if (!Number.isFinite(value)) return OPS_CANVAS_HANDOFF_DEFAULT_MAX_HOPS;
+  const rounded = Math.round(value);
+  if (rounded < OPS_CANVAS_HANDOFF_MAX_HOPS_MIN) {
+    return OPS_CANVAS_HANDOFF_MAX_HOPS_MIN;
+  }
+  if (rounded > OPS_CANVAS_HANDOFF_MAX_HOPS_MAX) {
+    return OPS_CANVAS_HANDOFF_MAX_HOPS_MAX;
+  }
+  return rounded;
+}
+
+/** Generates an OpenAPI-compliant operationId matching `^[A-Za-z0-9][A-Za-z0-9._:-]*$`. */
+export function generateHandoffOperationId(): string {
+  handoffOpSeq += 1;
+  const ts = Date.now().toString(36);
+  const rand = Math.floor(Math.random() * 0xfffff)
+    .toString(36)
+    .padStart(4, "0");
+  return `hwui_${ts}_${handoffOpSeq}_${rand}`;
+}
+
+/** Maps all Track B1 and Track B2 error codes strictly by `error.code`. */
+export function formatOpsCanvasError(
+  error: OpsCanvasActionError,
+  t: OpsCanvasTranslator,
+  simple = true,
+): string {
+  switch (error.code) {
+    case "OPS_CANVAS_UNSUPPORTED_PAIR":
+      return t(m.handoffUnsupportedPair);
+    case "OPS_CANVAS_NON_COMPLETABLE_SOURCE":
+      return t(
+        simple
+          ? m.noticeNonCompletableSourceEveryday
+          : m.noticeNonCompletableSourceEngineering,
+      );
+    case "OPS_CANVAS_SELF_DEPENDENCY":
+      return t(m.errSelfDependency);
+    case "OPS_CANVAS_DEPENDENCY_CYCLE":
+      return error.detailReason
+        ? t(m.errDependencyCycleWithDetail, { detail: error.detailReason })
+        : t(m.errDependencyCycle);
+    case "OPS_CANVAS_WIRE_CYCLE_DETECTED":
+      return error.detailReason
+        ? t(m.errWireCycleDetectedWithDetail, { detail: error.detailReason })
+        : t(m.errWireCycleDetected);
+    case "OPS_CANVAS_WIRE_NOT_FOUND":
+      return t(m.errWireNotFound);
+    case "OPS_CANVAS_DUPLICATE_HANDOFF_WIRE":
+      return t(m.errDuplicateHandoffWire);
+    case "OPS_CANVAS_WIRE_LIMIT_EXCEEDED":
+      return t(m.errWireLimitExceeded);
+    case "OPS_CANVAS_WIRE_DISABLED":
+      return t(m.errWireDisabled);
+    case "OPS_CANVAS_WIRE_CUT":
+      return t(m.errWireCut);
+    case "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND":
+      return t(m.errHandoffRunNotFound);
+    case "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL":
+      return t(m.errHandoffRunNotAwaitingApproval);
+    case "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED":
+      return t(m.errHandoffRunAlreadyDispatched);
+    case "OPS_CANVAS_HANDOFF_RUN_IN_FLIGHT":
+      return t(m.errHandoffRunInFlight);
+    case "OPS_CANVAS_MAX_HOPS_EXCEEDED":
+      return t(m.errMaxHopsExceeded);
+    case "OPS_CANVAS_TARGET_UNAUTHORIZED":
+      return t(m.errTargetUnauthorized);
+    case "OPS_CANVAS_TARGET_UNAVAILABLE":
+      return t(m.errTargetUnavailable);
+    case "IDEMPOTENCY_KEY_REUSED":
+      return t(m.errIdempotencyKeyReused);
+    case "OPS_CANVAS_DUPLICATE_QUEUE_RULE":
+      return t(m.errDuplicateQueueRule);
+    case "OPS_CANVAS_RULE_ALREADY_DISPATCHED":
+      return t(m.errRuleAlreadyDispatched);
+    case "OPS_CANVAS_QUEUE_LIMIT_EXCEEDED":
+      return t(m.errQueueLimitExceeded);
+    case "OPS_CANVAS_NODE_NOT_FOUND":
+      return t(m.errNodeNotFound);
+    case "OPS_CANVAS_RULE_NOT_FOUND":
+      return t(m.errRuleNotFound);
+    case "OPS_CANVAS_PAYLOAD_TOO_LARGE":
+      return t(m.errPayloadTooLarge);
+    case "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED":
+      return t(m.errLayoutLimitExceeded);
+    case "INVALID_REQUEST":
+      return t(m.errInvalidRequest);
+    case "UNAUTHENTICATED":
+      return t(m.errUnauthenticated);
+    case "NOT_FOUND":
+      return t(m.errNotFound);
+    case "OPS_CANVAS_UNAVAILABLE":
+      return t(m.errUnavailable);
+    default:
+      return t(m.errGeneric);
+  }
+}
+
+/** Localizes conflict overlap reasons for Everyday vs Engineering modes. */
+export function formatConflictReason(
+  reasonKind: OpsCanvasConflictReasonKind,
+  simple: boolean,
+  t: OpsCanvasTranslator,
+): string {
+  if (simple) {
+    switch (reasonKind) {
+      case "workspace_overlap":
+        return t(m.conflictReasonWorkspaceEveryday);
+      case "worktree_overlap":
+        return t(m.conflictReasonWorktreeEveryday);
+      case "branch_overlap":
+        return t(m.conflictReasonBranchEveryday);
+      case "resource_lock":
+        return t(m.conflictReasonResourceEveryday);
+    }
+  }
+  switch (reasonKind) {
+    case "workspace_overlap":
+      return t(m.conflictReasonWorkspaceEngineering);
+    case "worktree_overlap":
+      return t(m.conflictReasonWorktreeEngineering);
+    case "branch_overlap":
+      return t(m.conflictReasonBranchEngineering);
+    case "resource_lock":
+      return t(m.conflictReasonResourceEngineering);
+  }
+}
+
+/** Localizes all Track B2 `reasonCode` values without matching English prose. */
+export function formatHandoffReasonCode(
+  reasonCode: string | undefined,
+  t: OpsCanvasTranslator,
+): string {
+  switch (reasonCode) {
+    case "owner_approval_required":
+      return t(m.handoffReasonOwnerApprovalRequired);
+    case "external_channel_target":
+      return t(m.handoffReasonExternalChannelTarget);
+    case "cross_trust_domain":
+      return t(m.handoffReasonCrossTrustDomain);
+    case "external_egress_risk":
+      return t(m.handoffReasonExternalEgressRisk);
+    case "policy_approval_required":
+      return t(m.handoffReasonPolicyApprovalRequired);
+    case "policy_evaluation_failed":
+      return t(m.handoffReasonPolicyEvaluationFailed);
+    case "risk_evaluation_failed":
+      return t(m.handoffReasonRiskEvaluationFailed);
+    case "owner_approved":
+      return t(m.handoffReasonOwnerApproved);
+    case "owner_rejected":
+      return t(m.handoffReasonOwnerRejected);
+    case "wire_cut":
+      return t(m.handoffReasonWireCut);
+    case "max_hops_exceeded":
+      return t(m.handoffReasonMaxHopsExceeded);
+    case "runtime_cycle_detected":
+      return t(m.handoffReasonRuntimeCycleDetected);
+    case "target_unauthorized":
+      return t(m.handoffReasonTargetUnauthorized);
+    case "target_unavailable":
+      return t(m.handoffReasonTargetUnavailable);
+    case "dispatcher_unavailable":
+      return t(m.handoffReasonDispatcherUnavailable);
+    case "dispatch_failed":
+      return t(m.handoffReasonDispatchFailed);
+    default:
+      return t(m.handoffReasonOwnerApprovalRequired);
+  }
+}

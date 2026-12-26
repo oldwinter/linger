@@ -1,0 +1,1174 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { StrictMode, type ComponentProps } from "react";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { StudioApprovalDrawer } from "@/features/live-studio/studio-approval-drawer";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
+
+import {
+  canStartCanvasWire,
+  clampMaxHops,
+  classifyWireDropPair,
+  computeHandoffWireGeometry,
+  countCodePoints,
+  deriveHandoffWireVisualState,
+  detectLocalHandoffCycle,
+  findPendingHandoffByApprovalId,
+  findPendingHandoffForNode,
+  formatHandoffReasonCode,
+  formatOpsCanvasError,
+  generateHandoffOperationId,
+  isHandoffSourceKind,
+  isHandoffTargetKind,
+  nodeToHandoffSource,
+  nodeToHandoffTarget,
+  resolveWireEndpointNodeId,
+  validateHandoffPrompt,
+} from "./ops-canvas-handoff-model";
+import type {
+  OpsCanvasErrorCode,
+  OpsCanvasHandoffWire,
+  OpsCanvasNode,
+  OpsCanvasSnapshotResponse,
+} from "./ops-canvas-types";
+import OpsCanvasView from "./ops-canvas-view";
+
+let visibilityStateValue: DocumentVisibilityState = "visible";
+let mobileMatchMedia = false;
+let reducedMotionMatchMedia = false;
+
+function mockMediaQueries(options: {
+  mobile?: boolean;
+  reducedMotion?: boolean;
+}) {
+  mobileMatchMedia = options.mobile ?? false;
+  reducedMotionMatchMedia = options.reducedMotion ?? false;
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      addEventListener: vi.fn(),
+      addListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      matches: query.includes("max-width: 767.98px")
+        ? mobileMatchMedia
+        : query.includes("prefers-reduced-motion")
+          ? reducedMotionMatchMedia
+          : false,
+      media: query,
+      onchange: null,
+      removeEventListener: vi.fn(),
+      removeListener: vi.fn(),
+    })),
+  });
+}
+
+function makeWire(
+  overrides: Partial<OpsCanvasHandoffWire> = {},
+): OpsCanvasHandoffWire {
+  return {
+    createdAt: "2026-12-26T10:00:00Z",
+    enabled: true,
+    handoffPromptTemplate: "Summarize release checks and hand off to QA.",
+    lastRunReceipt: null,
+    maxHops: 5,
+    operationId: "hwui_seed_1",
+    pendingRuns: [],
+    requireOwnerApproval: true,
+    source: { id: "room-1", kind: "room" },
+    target: { id: "agent-1", kind: "agent" },
+    trigger: "on_complete",
+    updatedAt: "2026-12-26T10:00:00Z",
+    wireId: "hwire_01",
+    ...overrides,
+  };
+}
+
+function makeHandoffSnapshot(
+  overrides: Partial<OpsCanvasSnapshotResponse> = {},
+): OpsCanvasSnapshotResponse {
+  return {
+    conflicts: [],
+    edges: [
+      {
+        fromNodeId: "room:room-1",
+        id: "edge:handoff_wire:hwire_01",
+        kind: "handoff_wire",
+        toNodeId: "agent:agent-1",
+      },
+      {
+        fromNodeId: "approval:dec-1",
+        id: "edge:approval_for:dec-1->task-2",
+        kind: "approval_for",
+        toNodeId: "task:wi-2",
+      },
+    ],
+    generatedAt: "2026-12-26T10:00:00Z",
+    handoffWires: [makeWire()],
+    layout: {
+      groups: [],
+      nodes: {
+        "agent:agent-1": { height: 144, width: 300, x: 420, y: 0 },
+        "agent:agent-2": { height: 144, width: 300, x: 840, y: 0 },
+        "approval:dec-1": { height: 144, width: 300, x: 840, y: 220 },
+        "room:room-1": { height: 144, width: 300, x: 0, y: 0 },
+        "side_chat:side-1": { height: 144, width: 300, x: 0, y: 220 },
+        "task:wi-1": { height: 144, width: 300, x: 420, y: 220 },
+        "task:wi-2": { height: 144, width: 300, x: 420, y: 420 },
+      },
+      updatedAt: "2026-12-26T10:00:00Z",
+      version: 1,
+      viewMode: "topology",
+      viewport: { x: 40, y: 40, zoom: 1 },
+    },
+    nodes: [
+      {
+        blockedBy: [],
+        id: "room:room-1",
+        kind: "room",
+        roomId: "room-1",
+        status: "working",
+        summary: "Release room active",
+        title: "Release Room",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        blockedBy: [],
+        id: "side_chat:side-1",
+        kind: "side_chat",
+        parentRoomId: "room-1",
+        roomId: "side-1",
+        status: "waiting",
+        summary: "Hotfix discussion",
+        title: "Hotfix Side Chat",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        agentId: "agent-1",
+        blockedBy: [],
+        id: "agent:agent-1",
+        kind: "agent",
+        roomId: "room-1",
+        status: "working",
+        summary: "Reviewing build",
+        title: "QA Reviewer",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        agentId: "agent-2",
+        blockedBy: [],
+        id: "agent:agent-2",
+        kind: "agent",
+        status: "waiting",
+        summary: "Ready for release notes",
+        title: "Release Writer",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        agentId: "agent-1",
+        blockedBy: [],
+        id: "task:wi-1",
+        kind: "task",
+        roomId: "room-1",
+        status: "working",
+        summary: "Run smoke suite",
+        taskId: "wi-1",
+        title: "Run Smoke Suite",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        agentId: "agent-1",
+        approvalId: "dec-1",
+        blockedBy: ["approval:dec-1"],
+        id: "task:wi-2",
+        kind: "task",
+        roomId: "room-1",
+        status: "needs_you",
+        summary: "Waiting for standard decision",
+        taskId: "wi-2",
+        title: "Publish Changelog",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        agentId: "agent-1",
+        approvalId: "dec-1",
+        blockedBy: [],
+        id: "approval:dec-1",
+        kind: "approval",
+        roomId: "room-1",
+        status: "needs_you",
+        summary: "Confirm changelog publish",
+        taskId: "wi-2",
+        title: "Changelog Confirmation",
+        triggers: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+    ],
+    queueRules: [],
+    revision: "rev_a2a_01",
+    ...overrides,
+  };
+}
+
+function StubApprovalDrawer({
+  agent,
+  onClose,
+  onDecisionResolved,
+}: ComponentProps<typeof StudioApprovalDrawer>) {
+  return (
+    <div data-testid="stub-standard-approval-drawer" role="dialog">
+      <span>
+        {agent.display_name} · {agent.decision_id}
+      </span>
+      <button
+        onClick={() => onDecisionResolved(agent.display_name)}
+        type="button"
+      >
+        Approve standard decision
+      </button>
+      <button onClick={onClose} type="button">
+        Close standard decision
+      </button>
+    </div>
+  );
+}
+
+function renderStrictCanvas(options?: {
+  runtime?: ReturnType<typeof createTestTeamHubRuntime>;
+  simple?: boolean;
+  initialEntry?: string;
+}) {
+  const runtime = options?.runtime ?? createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const initialEntry = options?.initialEntry ?? `/t/${tenantId}/studio#canvas`;
+  const simple = options?.simple ?? true;
+
+  const view = render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              {
+                simple,
+              } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[initialEntry]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/t/:tenantId/studio"
+                />
+                <Route
+                  element={<div data-testid="room-chat">Room Chat</div>}
+                  path="/t/:tenantId/rooms/:roomId/chat"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </StrictMode>,
+  );
+
+  return { queryClient, runtime, tenantId, view };
+}
+
+function dragWire(
+  stage: HTMLElement,
+  sourceNodeId: string,
+  targetNodeId: string,
+  pointerId = 11,
+) {
+  const port = screen.getByTestId(`ops-canvas-port-${sourceNodeId}`);
+  const targetCard = screen.getByTestId(`ops-canvas-node-${targetNodeId}`);
+  const originalElementsFromPoint = document.elementsFromPoint;
+  Object.defineProperty(document, "elementsFromPoint", {
+    configurable: true,
+    value: () => [targetCard],
+  });
+  try {
+    fireEvent.pointerDown(port, {
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      pointerId,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 460,
+      clientY: 100,
+      pointerId,
+    });
+    fireEvent.pointerUp(stage, {
+      clientX: 460,
+      clientY: 100,
+      pointerId,
+    });
+  } finally {
+    Object.defineProperty(document, "elementsFromPoint", {
+      configurable: true,
+      value: originalElementsFromPoint,
+    });
+  }
+}
+
+describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
+  beforeEach(() => {
+    visibilityStateValue = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityStateValue,
+    });
+    mockMediaQueries({ mobile: false, reducedMotion: false });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("verifies pure model mapping, drop classification, alias-aware DAG cycles, parallel Bezier lanes, Emoji codepoints, and error/reason localization", () => {
+    const roomNode: OpsCanvasNode = {
+      agentId: "agent-dm",
+      blockedBy: [],
+      id: "room:dm-1",
+      kind: "room",
+      roomId: "dm-1",
+      status: "working",
+      summary: "",
+      title: "DM Room",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+    const sideChatNode: OpsCanvasNode = {
+      blockedBy: [],
+      id: "side_chat:sc-1",
+      kind: "side_chat",
+      parentRoomId: "dm-1",
+      roomId: "sc-1",
+      status: "waiting",
+      summary: "",
+      title: "Side Chat",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+    const agentNode: OpsCanvasNode = {
+      agentId: "agent-dm",
+      blockedBy: [],
+      id: "agent:agent-dm",
+      kind: "agent",
+      status: "working",
+      summary: "",
+      title: "DM Agent",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+    const taskNode: OpsCanvasNode = {
+      blockedBy: [],
+      id: "task:t-1",
+      kind: "task",
+      status: "working",
+      summary: "",
+      taskId: "t-1",
+      title: "Task 1",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+    const autoNode: OpsCanvasNode = {
+      automationId: "auto-1",
+      blockedBy: [],
+      id: "automation:auto-1",
+      kind: "automation",
+      status: "waiting",
+      summary: "",
+      title: "Auto",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+    const approvalNode: OpsCanvasNode = {
+      approvalId: "hwapr_1",
+      blockedBy: [],
+      id: "approval:hwapr_1",
+      kind: "approval",
+      status: "needs_you",
+      summary: "",
+      title: "Approval",
+      triggers: [],
+      updatedAt: "2026-12-26T10:00:00Z",
+    };
+
+    // 1. Endpoint mapping including side_chat <-> kind:"room"
+    expect(nodeToHandoffSource(sideChatNode)).toEqual({
+      id: "sc-1",
+      kind: "room",
+    });
+    expect(nodeToHandoffTarget(sideChatNode)).toEqual({
+      id: "sc-1",
+      kind: "room",
+    });
+    expect(nodeToHandoffSource(taskNode)).toEqual({ id: "t-1", kind: "task" });
+    expect(nodeToHandoffTarget(taskNode)).toBeNull();
+
+    const geomMap = new Map([
+      ["room:dm-1", { height: 144, width: 300, x: 0, y: 0 }],
+      ["side_chat:sc-1", { height: 144, width: 300, x: 0, y: 200 }],
+      ["agent:agent-dm", { height: 144, width: 300, x: 400, y: 0 }],
+    ]);
+    expect(
+      resolveWireEndpointNodeId({ id: "sc-1", kind: "room" }, geomMap, [
+        roomNode,
+        sideChatNode,
+        agentNode,
+      ]),
+    ).toBe("side_chat:sc-1");
+
+    // 2. Capability & drop classification matrix
+    expect(canStartCanvasWire("room")).toBe(true);
+    expect(canStartCanvasWire("side_chat")).toBe(true);
+    expect(canStartCanvasWire("approval")).toBe(false);
+    expect(isHandoffSourceKind("task")).toBe(true);
+    expect(isHandoffTargetKind("task")).toBe(false);
+    expect(classifyWireDropPair(roomNode, agentNode)).toBe("handoff_only");
+    expect(classifyWireDropPair(taskNode, agentNode)).toBe("handoff_or_queue");
+    expect(classifyWireDropPair(taskNode, taskNode)).toBe("queue_only");
+    expect(classifyWireDropPair(autoNode, agentNode)).toBe("queue_only");
+    expect(classifyWireDropPair(roomNode, taskNode)).toBe("unsupported");
+    expect(classifyWireDropPair(roomNode, approvalNode)).toBe("unsupported");
+
+    // 3. Alias-aware local DAG cycle pre-check (enabled:false ignored, excludeWireId supported)
+    const nodes = [roomNode, sideChatNode, agentNode];
+    // Direct DM room <-> direct agent alias self-loop
+    expect(
+      detectLocalHandoffCycle(
+        [],
+        nodes,
+        { id: "dm-1", kind: "room" },
+        { id: "agent-dm", kind: "agent" },
+      )?.kind,
+    ).toBe("self");
+
+    // Multi-hop cycle through enabled wire + direct room alias
+    const existingWires: OpsCanvasHandoffWire[] = [
+      makeWire({
+        enabled: true,
+        source: { id: "agent-dm", kind: "agent" },
+        target: { id: "agent-b", kind: "agent" },
+        wireId: "w-1",
+      }),
+      makeWire({
+        enabled: false,
+        source: { id: "agent-b", kind: "agent" },
+        target: { id: "room-x", kind: "room" },
+        wireId: "w-disabled",
+      }),
+    ];
+    // Adding agent-b -> dm-1 closes agent-dm -> agent-b -> dm-1 (alias of agent-dm)!
+    expect(
+      detectLocalHandoffCycle(
+        existingWires,
+        nodes,
+        { id: "agent-b", kind: "agent" },
+        { id: "dm-1", kind: "room" },
+      )?.kind,
+    ).toBe("cycle");
+    // Excluding w-1 breaks the cycle
+    expect(
+      detectLocalHandoffCycle(
+        existingWires,
+        nodes,
+        { id: "agent-b", kind: "agent" },
+        { id: "dm-1", kind: "room" },
+        "w-1",
+      ),
+    ).toBeNull();
+    // Disabled wire w-disabled is ignored when testing room-x -> agent-b
+    expect(
+      detectLocalHandoffCycle(
+        existingWires,
+        nodes,
+        { id: "room-x", kind: "room" },
+        { id: "agent-b", kind: "agent" },
+      ),
+    ).toBeNull();
+
+    // 4. Parallel multi-wire Bezier geometry lane separation
+    const fromG = { height: 144, width: 300, x: 0, y: 0 };
+    const toG = { height: 144, width: 300, x: 420, y: 0 };
+    const lane0 = computeHandoffWireGeometry(
+      { wireId: "w0" },
+      fromG,
+      toG,
+      300,
+      144,
+      0,
+      2,
+    );
+    const lane1 = computeHandoffWireGeometry(
+      { wireId: "w1" },
+      fromG,
+      toG,
+      300,
+      144,
+      1,
+      2,
+    );
+    expect(lane0.d).not.toBe(lane1.d);
+    expect(lane1.midY).toBeGreaterThan(lane0.midY);
+
+    // 5. Emoji codepoint counting, prompt bounds, maxHops clamping, operationId regex
+    const emojiStr = "\u{1F680}".repeat(2000);
+    expect(countCodePoints(emojiStr)).toBe(2000);
+    expect(validateHandoffPrompt(emojiStr).ok).toBe(true);
+    expect(validateHandoffPrompt(`${emojiStr}\u{1F680}`)).toMatchObject({
+      codePoints: 2001,
+      error: "too_long",
+      ok: false,
+    });
+    expect(validateHandoffPrompt("   ")).toMatchObject({
+      error: "empty",
+      ok: false,
+    });
+    expect(clampMaxHops(0)).toBe(1);
+    expect(clampMaxHops(99)).toBe(5);
+    expect(generateHandoffOperationId()).toMatch(
+      /^[A-Za-z0-9][A-Za-z0-9._:-]*$/,
+    );
+
+    // 6. Visual state & approval lookup helpers
+    const pendingWire = makeWire({
+      pendingRuns: [
+        {
+          approvalRequestId: "hwapr_1",
+          hopCount: 1,
+          operationId: "op_1",
+          reasonCode: "cross_trust_domain",
+          status: "awaiting_approval",
+          updatedAt: "2026-12-26T10:01:00Z",
+        },
+      ],
+    });
+    expect(deriveHandoffWireVisualState(pendingWire)).toBe("awaiting_approval");
+    expect(
+      findPendingHandoffByApprovalId([pendingWire], "hwapr_1")?.wire.wireId,
+    ).toBe("hwire_01");
+    expect(
+      findPendingHandoffForNode([pendingWire], approvalNode)?.run.operationId,
+    ).toBe("op_1");
+
+    // 7. All 16 Track B2 error codes & all 16 reason codes localize without raw code leaks
+    const b2Codes: OpsCanvasErrorCode[] = [
+      "OPS_CANVAS_WIRE_CYCLE_DETECTED",
+      "OPS_CANVAS_WIRE_NOT_FOUND",
+      "OPS_CANVAS_DUPLICATE_HANDOFF_WIRE",
+      "OPS_CANVAS_WIRE_LIMIT_EXCEEDED",
+      "OPS_CANVAS_WIRE_DISABLED",
+      "OPS_CANVAS_WIRE_CUT",
+      "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND",
+      "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL",
+      "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED",
+      "OPS_CANVAS_HANDOFF_RUN_IN_FLIGHT",
+      "OPS_CANVAS_MAX_HOPS_EXCEEDED",
+      "OPS_CANVAS_TARGET_UNAUTHORIZED",
+      "OPS_CANVAS_TARGET_UNAVAILABLE",
+      "IDEMPOTENCY_KEY_REUSED",
+      "OPS_CANVAS_NODE_NOT_FOUND",
+      "INVALID_REQUEST",
+    ];
+    for (const code of b2Codes) {
+      const text = formatOpsCanvasError(
+        { code, detailReason: "Cycle path: [restricted-node]" },
+        translate,
+      );
+      expect(text.length).toBeGreaterThan(8);
+      expect(text).not.toContain(code);
+    }
+
+    const reasonCodes = [
+      "owner_approval_required",
+      "external_channel_target",
+      "cross_trust_domain",
+      "external_egress_risk",
+      "policy_approval_required",
+      "policy_evaluation_failed",
+      "risk_evaluation_failed",
+      "owner_approved",
+      "owner_rejected",
+      "wire_cut",
+      "max_hops_exceeded",
+      "runtime_cycle_detected",
+      "target_unauthorized",
+      "target_unavailable",
+      "dispatcher_unavailable",
+      "dispatch_failed",
+    ];
+    for (const reason of reasonCodes) {
+      const text = formatHandoffReasonCode(reason, translate);
+      expect(text.length).toBeGreaterThan(8);
+      expect(text).not.toContain(reason);
+    }
+  });
+
+  it("creates persistent handoff wires with unprefixed payload + Idempotency-Key, supports handoff_or_queue switching, and preserves queue_only fallback", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let wires: OpsCanvasHandoffWire[] = [];
+    const createdPayloads: {
+      body: Record<string, unknown>;
+      idempotencyKey: string | null;
+    }[] = [];
+    const queuedPayloads: Record<string, unknown>[] = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({ edges: [], handoffWires: wires }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires",
+      ({ body, request }) => {
+        const req = body as Record<string, unknown>;
+        createdPayloads.push({
+          body: req,
+          idempotencyKey: request.headers.get("Idempotency-Key"),
+        });
+        const wire = makeWire({
+          handoffPromptTemplate: String(req.handoffPromptTemplate),
+          maxHops: Number(req.maxHops),
+          operationId: String(req.operationId),
+          requireOwnerApproval: Boolean(req.requireOwnerApproval),
+          source: req.source as OpsCanvasHandoffWire["source"],
+          target: req.target as OpsCanvasHandoffWire["target"],
+          trigger: req.trigger as OpsCanvasHandoffWire["trigger"],
+          wireId: "hwire_created_1",
+        });
+        wires = [...wires, wire];
+        return Response.json(
+          { idempotentReplay: false, wire },
+          { status: 201 },
+        );
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/queue-after",
+      ({ body }) => {
+        const req = body as Record<string, unknown>;
+        queuedPayloads.push(req);
+        return Response.json(
+          {
+            idempotentReplay: false,
+            rule: {
+              createdAt: "2026-12-26T10:05:00Z",
+              operationId: String(req.operationId),
+              queuedNodeId: String(req.queuedNodeId),
+              ruleId: "qrule_a2a_1",
+              status: "queued",
+              updatedAt: "2026-12-26T10:05:00Z",
+              waitForNodeId: String(req.waitForNodeId),
+            },
+          },
+          { status: 201 },
+        );
+      },
+    );
+
+    renderStrictCanvas({ runtime, simple: true });
+    const stage = await screen.findByTestId("ops-canvas-stage");
+
+    // 1. room:room-1 -> agent:agent-1 (handoff_only)
+    dragWire(stage, "room:room-1", "agent:agent-1", 10);
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-config-popover"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("ops-canvas-handoff-mode-queue")).toBeNull();
+    expect(
+      screen.getByTestId("ops-canvas-handoff-require-approval"),
+    ).toBeChecked();
+
+    fireEvent.change(screen.getByTestId("ops-canvas-handoff-prompt-input"), {
+      target: { value: "Verify release checklist and summarize gaps." },
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-config-submit"));
+
+    await waitFor(() => {
+      expect(createdPayloads).toHaveLength(1);
+    });
+    expect(createdPayloads[0]!.body).toMatchObject({
+      enabled: true,
+      handoffPromptTemplate: "Verify release checklist and summarize gaps.",
+      maxHops: 5,
+      requireOwnerApproval: true,
+      source: { id: "room-1", kind: "room" },
+      target: { id: "agent-1", kind: "agent" },
+      trigger: "on_complete",
+    });
+    expect(createdPayloads[0]!.idempotencyKey).toBe(
+      createdPayloads[0]!.body.operationId,
+    );
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-pill-hwire_created_1"),
+    ).toBeInTheDocument();
+
+    // 2. task:wi-1 -> agent:agent-2 (handoff_or_queue) -> switch to One-Time Queue After
+    dragWire(stage, "task:wi-1", "agent:agent-2", 11);
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-mode-queue"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-mode-queue"));
+    expect(
+      await screen.findByTestId("ops-canvas-wire-confirm"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ops-canvas-wire-confirm-submit"));
+    await waitFor(() => {
+      expect(queuedPayloads).toHaveLength(1);
+    });
+    expect(queuedPayloads[0]).toMatchObject({
+      queuedNodeId: "agent:agent-2",
+      waitForNodeId: "task:wi-1",
+    });
+
+    // 3. task:wi-1 -> task:wi-2 (queue_only) opens Wave A1 wire confirm directly
+    dragWire(stage, "task:wi-1", "task:wi-2", 12);
+    expect(
+      await screen.findByTestId("ops-canvas-wire-confirm"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("ops-canvas-handoff-config-popover"),
+    ).toBeNull();
+  });
+
+  it("preserves draft text on server 409 OPS_CANVAS_WIRE_CYCLE_DETECTED with [restricted-node] and guides recovery on blocked_max_hops", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const blockedWire = makeWire({
+      lastRunReceipt: {
+        chainId: "hchain_maxhop",
+        hopCount: 3,
+        operationId: "hwop_maxhop",
+        reasonCode: "max_hops_exceeded",
+        status: "blocked_max_hops",
+        updatedAt: "2026-12-26T10:02:00Z",
+      },
+      maxHops: 3,
+      wireId: "hwire_blocked",
+    });
+    let patchedMaxHops: number | null = null;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({ handoffWires: [blockedWire] }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires",
+      () =>
+        Response.json(
+          {
+            error: {
+              code: "OPS_CANVAS_WIRE_CYCLE_DETECTED",
+              details: [
+                {
+                  code: "wire_cycle",
+                  field: "target",
+                  reason:
+                    "Cycle path: agent:agent-2 -> [restricted-node] -> agent:agent-2",
+                },
+              ],
+              message: "Cycle detected",
+              request_id: "test-cycle",
+            },
+          },
+          { status: 409 },
+        ),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ body }) => {
+        const req = body as { maxHops?: number };
+        patchedMaxHops = req.maxHops ?? null;
+        return {
+          cancelledPendingCount: 0,
+          untouchedRunningDownstreamCount: 0,
+          wire: { ...blockedWire, maxHops: req.maxHops ?? blockedWire.maxHops },
+        };
+      },
+    );
+
+    renderStrictCanvas({ runtime, simple: false });
+    const stage = await screen.findByTestId("ops-canvas-stage");
+
+    // 1. Server 409 cycle rejection preserves user's prompt draft verbatim
+    dragWire(stage, "agent:agent-2", "room:room-1", 15);
+    const promptInput = await screen.findByTestId(
+      "ops-canvas-handoff-prompt-input",
+    );
+    fireEvent.change(promptInput, {
+      target: { value: "Keep this exact draft text intact!" },
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-config-submit"));
+
+    const errorBanner = await screen.findByTestId(
+      "ops-canvas-handoff-config-error",
+    );
+    expect(errorBanner).toHaveTextContent("[restricted-node]");
+    expect(promptInput).toHaveValue("Keep this exact draft text intact!");
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-config-cancel"));
+
+    // 2. Inspect blocked_max_hops wire -> recovery hint & raise maxHops to 5
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handoff-pill-body-hwire_blocked"),
+    );
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-max-hops-hint"),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handoff-inspector-max-hops-5"),
+    );
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-inspector-save"));
+    await waitFor(() => {
+      expect(patchedMaxHops).toBe(5);
+    });
+  });
+
+  it("routes approval:hwapr_... to OpsCanvasHandoffApprovalCard with data-voice-risk=never while keeping approval:dec_... on StudioApprovalDrawer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let approved = false;
+    let currentWire = makeWire({
+      pendingRuns: [
+        {
+          approvalRequestId: "hwapr_cross_1",
+          hopCount: 2,
+          operationId: "hwop_cross_1",
+          reasonCode: "cross_trust_domain",
+          status: "awaiting_approval",
+          updatedAt: "2026-12-26T10:03:00Z",
+        },
+      ],
+      wireId: "hwire_needs_approval",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({
+        handoffWires: [currentWire],
+        nodes: [
+          ...makeHandoffSnapshot().nodes,
+          {
+            agentId: "agent-1",
+            approvalId: "hwapr_cross_1",
+            blockedBy: [],
+            id: "approval:hwapr_cross_1",
+            kind: "approval",
+            roomId: "room-1",
+            status: "needs_you",
+            summary: "Awaiting owner approval for live handoff",
+            title: "Handoff approval required",
+            triggers: [],
+            updatedAt: "2026-12-26T10:03:00Z",
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve",
+      ({ body }) => {
+        approved = true;
+        const req = body as { operationId: string };
+        const receipt = {
+          approvalRequestId: "hwapr_cross_1",
+          hopCount: 2,
+          operationId: req.operationId,
+          reasonCode: "owner_approved",
+          status: "dispatched" as const,
+          updatedAt: "2026-12-26T10:04:00Z",
+        };
+        currentWire = {
+          ...currentWire,
+          lastRunReceipt: receipt,
+          pendingRuns: [],
+        };
+        return {
+          idempotentReplay: false,
+          receipt,
+          wire: currentWire,
+        };
+      },
+    );
+
+    renderStrictCanvas({ runtime });
+    await screen.findByTestId("ops-canvas-stage");
+
+    // 1. Standard approval:dec-1 STILL routes to StudioApprovalDrawer
+    fireEvent.click(screen.getByTestId("ops-canvas-handle-approval:dec-1"));
+    expect(
+      await screen.findByTestId("stub-standard-approval-drawer"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("ops-canvas-handoff-approval-card")).toBeNull();
+
+    // 2. Handoff approval:hwapr_cross_1 routes to OpsCanvasHandoffApprovalCard
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handle-approval:hwapr_cross_1"),
+    );
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-approval-card"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("stub-standard-approval-drawer")).toBeNull();
+
+    const approveBtn = screen.getByTestId("ops-canvas-handoff-approve-btn");
+    const rejectBtn = screen.getByTestId("ops-canvas-handoff-reject-btn");
+    expect(approveBtn).toHaveAttribute("data-voice-risk", "never");
+    expect(rejectBtn).toHaveAttribute("data-voice-risk", "never");
+
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(approved).toBe(true);
+      expect(
+        screen.queryByTestId("ops-canvas-handoff-approval-card"),
+      ).toBeNull();
+    });
+  });
+
+  it("handles Cut-to-Cancel via ConfirmDialog DELETE and PATCH enabled=false with honest pending/running counts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let wires = [makeWire({ wireId: "hwire_cut_me" })];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({ handoffWires: wires }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      () => {
+        wires = wires.map((w) => ({ ...w, enabled: false }));
+        return {
+          cancelledPendingCount: 2,
+          untouchedRunningDownstreamCount: 1,
+          wire: wires[0]!,
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ params }) => {
+        wires = wires.filter((w) => w.wireId !== params.wireId);
+        return {
+          cancelledPendingCount: 3,
+          deleted: true,
+          untouchedRunningDownstreamCount: 2,
+          wireId: params.wireId ?? "hwire_cut_me",
+        };
+      },
+    );
+
+    renderStrictCanvas({ runtime });
+    await screen.findByTestId("ops-canvas-handoff-pill-hwire_cut_me");
+
+    // 1. Pause wire via Inspector -> PATCH enabled:false shows honest counts
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handoff-pill-body-hwire_cut_me"),
+    );
+    const toggleBtn = await screen.findByTestId(
+      "ops-canvas-handoff-toggle-enabled",
+    );
+    expect(toggleBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(toggleBtn);
+    const pauseNotice = await screen.findByTestId("ops-canvas-status-notice");
+    expect(pauseNotice).toHaveTextContent("2");
+    expect(pauseNotice).toHaveTextContent("1");
+
+    // 2. Cut & delete via ConfirmDialog -> DELETE removes wire & shows honest counts
+    const cutBtn = screen.getByTestId("ops-canvas-handoff-inspector-cut");
+    expect(cutBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(cutBtn);
+
+    const confirmCutBtn = await screen.findByRole("button", {
+      name: "Cut & delete",
+    });
+    expect(confirmCutBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(confirmCutBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("ops-canvas-handoff-pill-hwire_cut_me"),
+      ).toBeNull();
+    });
+    const cutNotice = await screen.findByTestId("ops-canvas-status-notice");
+    expect(cutNotice).toHaveTextContent("3");
+    expect(cutNotice).toHaveTextContent("2");
+  });
+
+  it("gates SVG <animate> strictly on visibility and prefers-reduced-motion, with zero animate-pulse or animate-ping", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({
+        handoffWires: [makeWire({ wireId: "hwire_anim" })],
+      }),
+    );
+
+    // 1. Visible + normal motion -> renders SVG <animate>, 0 animate-pulse/ping
+    const normalView = renderStrictCanvas({ runtime });
+    await screen.findByTestId("ops-canvas-handoff-wires-svg");
+    expect(normalView.view.container.querySelectorAll("animate").length).toBe(
+      1,
+    );
+    expect(
+      normalView.view.container.querySelectorAll(
+        ".animate-pulse, .animate-ping",
+      ).length,
+    ).toBe(0);
+
+    // 2. Hidden tab -> 0 <animate> elements
+    visibilityStateValue = "hidden";
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => {
+      expect(normalView.view.container.querySelectorAll("animate").length).toBe(
+        0,
+      );
+    });
+    normalView.view.unmount();
+
+    // 3. prefers-reduced-motion: reduce -> 0 <animate> elements even while visible
+    visibilityStateValue = "visible";
+    mockMediaQueries({ mobile: false, reducedMotion: true });
+    const reducedView = renderStrictCanvas({ runtime });
+    await screen.findByTestId("ops-canvas-handoff-wires-svg");
+    expect(reducedView.view.container.querySelectorAll("animate").length).toBe(
+      0,
+    );
+  });
+
+  it("isolates tenant switches, hides write controls in readOnly fallback, and renders Mobile Auto-handoffs at 390px", async () => {
+    // 1. Cross-tenant switch clears open inspector state
+    const multiRuntime = createTestTeamHubRuntime();
+    multiRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      ({ params }) =>
+        makeHandoffSnapshot({
+          handoffWires: [makeWire({ wireId: `hwire_${params.tenantId}` })],
+        }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const switchView = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={multiRuntime}>
+            <MemoryRouter initialEntries={["/t/ten-1/studio#canvas"]}>
+              <Routes>
+                <Route
+                  element={
+                    <>
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                      <Link data-testid="go-ten-2" to="/t/ten-2/studio#canvas">
+                        Tenant 2
+                      </Link>
+                    </>
+                  }
+                  path="/t/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-handoff-pill-body-hwire_ten-1"),
+    );
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-inspector"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("go-ten-2"));
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-pill-hwire_ten-2"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("ops-canvas-handoff-inspector")).toBeNull();
+    switchView.unmount();
+
+    // 2. Read-only fallback hides wire ports and quick-cut controls
+    const roRuntime = createTestTeamHubRuntime();
+    roRuntime.server.allowUnhandledRoutes();
+    roRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => teamHubErrorResponse(503, "OPS_CANVAS_UNAVAILABLE", "Unavailable"),
+    );
+    const roView = renderStrictCanvas({ runtime: roRuntime });
+    expect(
+      await screen.findByTestId("ops-canvas-fallback-banner"),
+    ).toBeInTheDocument();
+    expect(
+      roView.view.container.querySelectorAll("[data-ops-port-out]").length,
+    ).toBe(0);
+    roView.view.unmount();
+
+    // 3. Mobile 390px outline renders Auto-handoffs with approve, pause/resume, and cut
+    mockMediaQueries({ mobile: true, reducedMotion: false });
+    const mobileRuntime = createTestTeamHubRuntime();
+    const mobileWire = makeWire({
+      pendingRuns: [
+        {
+          approvalRequestId: "hwapr_mob_1",
+          hopCount: 1,
+          operationId: "hwop_mob_1",
+          reasonCode: "owner_approval_required",
+          status: "awaiting_approval",
+          updatedAt: "2026-12-26T10:00:00Z",
+        },
+      ],
+      wireId: "hwire_mob_1",
+    });
+    mobileRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => makeHandoffSnapshot({ handoffWires: [mobileWire] }),
+    );
+    renderStrictCanvas({ runtime: mobileRuntime });
+    expect(
+      await screen.findByTestId("ops-canvas-mobile-handoffs"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("ops-canvas-mobile-handoff-toggle-hwire_mob_1"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("ops-canvas-mobile-handoff-cut-hwire_mob_1"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-mobile-handoff-approve-hwire_mob_1"),
+    );
+    expect(
+      await screen.findByTestId("ops-canvas-handoff-approval-card"),
+    ).toBeInTheDocument();
+  });
+});
