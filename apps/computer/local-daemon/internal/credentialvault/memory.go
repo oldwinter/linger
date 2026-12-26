@@ -302,45 +302,6 @@ var encodedEcho = regexp.MustCompile(`%[[:xdigit:]]{2}` +
 
 var encodedQueryEcho = regexp.MustCompile(encodedEcho.String() + `|\+`)
 
-func decodeEncodedEchoPart(part string) string {
-	switch part[0] {
-	case '&':
-		return html.UnescapeString(part)
-	case '\\':
-		// Nested JSON/JS strings can retain escapes after the outer transport
-		// is decoded, including \/, \', \", \xHH, \uXXXX, and ES6 \u{...}.
-		switch part[1] {
-		case '/', '\'', '"', '\\':
-			return part[1:2]
-		case 'x':
-			if value, err := strconv.ParseUint(part[2:], 16, 8); err == nil {
-				return string(rune(value))
-			}
-			return ""
-		case 'u':
-			if len(part) >= 5 && part[2] == '{' && part[len(part)-1] == '}' {
-				hexDigits := strings.TrimLeft(part[3:len(part)-1], "0")
-				if hexDigits == "" {
-					return "\x00"
-				}
-				if value, err := strconv.ParseUint(hexDigits, 16, 32); err == nil &&
-					value <= unicode.MaxRune && !utf16.IsSurrogate(rune(value)) {
-					return string(rune(value))
-				}
-				return ""
-			}
-			var decoded string
-			_ = json.Unmarshal([]byte(`"`+part+`"`), &decoded)
-			return decoded
-		default:
-			return ""
-		}
-	default:
-		decoded, _ := url.QueryUnescape(part)
-		return decoded
-	}
-}
-
 // Decode only for comparison. Map matches back to the original text so
 // surrounding JSON, URLs, markup and even malformed escapes stay byte-exact,
 // while expanding matches that land inside multi-character escapes (such as
@@ -376,7 +337,37 @@ func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) st
 			nextStarts = append(nextStarts, starts[read:start]...)
 			nextEnds = append(nextEnds, ends[read:start]...)
 			part := string(buf[start:end])
-			decoded := decodeEncodedEchoPart(part)
+			var decoded string
+			switch part[0] {
+			case '&':
+				decoded = html.UnescapeString(part)
+			case '\\':
+				// Nested JSON/JS strings can retain escapes after the outer
+				// transport is decoded, including \/, \', \", \xHH, \uXXXX,
+				// and ES6 \u{...}.
+				switch part[1] {
+				case '/', '\'', '"', '\\':
+					decoded = part[1:2]
+				case 'x':
+					if value, err := strconv.ParseUint(part[2:], 16, 8); err == nil {
+						decoded = string(rune(value))
+					}
+				case 'u':
+					if len(part) >= 5 && part[2] == '{' && part[len(part)-1] == '}' {
+						hexDigits := strings.TrimLeft(part[3:len(part)-1], "0")
+						if hexDigits == "" {
+							decoded = "\x00"
+						} else if value, err := strconv.ParseUint(hexDigits, 16, 32); err == nil &&
+							value <= unicode.MaxRune && !utf16.IsSurrogate(rune(value)) {
+							decoded = string(rune(value))
+						}
+					} else {
+						_ = json.Unmarshal([]byte(`"`+part+`"`), &decoded)
+					}
+				}
+			default:
+				decoded, _ = url.QueryUnescape(part)
+			}
 			if decoded == part || decoded == "" {
 				nextBuf = append(nextBuf, buf[start:end]...)
 				nextStarts = append(nextStarts, starts[start:end]...)
