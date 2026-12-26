@@ -94,8 +94,8 @@ import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
 import { matchStaticMetricsForModel } from "./local-model-performance";
 import {
-  localModelsStaticMetricsQueryKey,
   localModelsStaticMetricsQueryOptions,
+  refreshLocalModelsStaticMetrics,
 } from "./local-models-static-metrics-queries";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
@@ -801,9 +801,7 @@ function ComputerModels({
     },
     onSuccess: (_data, options) => {
       if (!options?.automatic) {
-        void queryClient.invalidateQueries({
-          queryKey: localModelsStaticMetricsQueryKey(tenantId, computerId),
-        });
+        void refreshLocalModelsStaticMetrics(queryClient, tenantId, computerId);
       }
       if (options?.reconnected && hasOwnedSource) {
         void queryClient.invalidateQueries({
