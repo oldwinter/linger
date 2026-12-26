@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { type ContextType, type ReactNode } from "react";
+import { type ContextType, type ReactNode, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
@@ -38,6 +38,7 @@ import type {
   HerdrCoreSearchResponse,
   HerdrCoreSleepSettings,
   HerdrCoreStatusResponse,
+  HerdrCoreTerminalsResponse,
 } from "../types";
 import { ArchiveSessionsDrawer } from "./archive-sessions-drawer";
 import { areTerminalPaneFieldsEqual } from "./conversation-stability";
@@ -1341,5 +1342,771 @@ describe("Wave 3A: Strict 1:1 i18n key & placeholder parity", () => {
         `Placeholder mismatch for ${key}`,
       ).toEqual(extractPlaceholders(enMsg.source));
     }
+  });
+});
+
+describe("Wave 3A Gate Round 2 Regressions (P0, P1-1..P1-3, P2-1..P2-4)", () => {
+  it("[P0] classifies manual archive search hits carrying BOTH archive_id and address as archive entries and routes click/Enter to Archive drawer", async () => {
+    const manualArchiveEntry = sampleArchiveEntry({
+      id: "arch-manual",
+      address: "t-closed-9",
+      title: "Manual Archived Cache Session",
+    });
+    const searchSessions = vi.fn(
+      async (): Promise<HerdrCoreSearchResponse> => ({
+        query: "cache",
+        hits: [
+          {
+            session_key: "archive:arch-manual",
+            archive_id: "arch-manual",
+            address: "t-closed-9",
+            title: "Manual Archived Cache Session",
+            snippet: "cache eviction note from archived session",
+            score: 95,
+          },
+        ],
+      }),
+    );
+
+    const client = createMockClient({
+      getStatus: vi.fn().mockResolvedValue(makeStatus()),
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [sampleTerminal({ address: "t1", name: "alpha" })],
+        machines: [],
+      }),
+      searchSessions,
+      listArchive: vi.fn().mockResolvedValue({
+        entries: [manualArchiveEntry],
+      }),
+      getArchiveConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+    });
+
+    renderWithProviders(
+      <HerdrCoreWorkbench client={client} computerId="comp-p0-arch" />,
+      { simple: true },
+    );
+
+    await screen.findAllByText("alpha");
+    const searchInput = screen.getByRole("searchbox");
+    fireEvent.change(searchInput, { target: { value: "cache" } });
+
+    const hitRow = await screen.findByTestId("herdr-search-hit-0");
+    // Must render Archive/Past badge (NOT Live) even though hit.address is set!
+    expect(hitRow.textContent).not.toMatch(/\bLive\b/i);
+    expect(hitRow.textContent).toMatch(/Archive|Past/i);
+
+    // Click routes to Archive drawer focused on arch-manual (not closed terminal t-closed-9)
+    fireEvent.click(hitRow);
+    await screen.findByTestId("herdr-archive-drawer");
+    await screen.findByTestId("herdr-archive-entry-arch-manual");
+
+    // Close drawer, then verify Enter routes identically
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByTestId("herdr-archive-drawer")).toBeNull(),
+    );
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    await screen.findByTestId("herdr-archive-drawer");
+  });
+
+  it("[P0] clears search filters and selects/attaches a body-only live terminal hit in both Workbench and directOpen Workspace modes", async () => {
+    const tAlpha = sampleTerminal({ address: "t1", name: "alpha" });
+    const tBeta = sampleTerminal({ address: "t2", name: "beta" });
+
+    const makeBodySearchClient = (computerId: string) =>
+      createMockClient({
+        computerId,
+        getStatus: vi.fn().mockResolvedValue(makeStatus()),
+        listTerminals: vi.fn().mockResolvedValue({
+          terminals: [tAlpha, tBeta],
+          machines: [],
+        }),
+        getConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+        searchSessions: vi.fn(
+          async (): Promise<HerdrCoreSearchResponse> => ({
+            query: "cache",
+            hits: [
+              {
+                session_key: "live:t2",
+                address: "t2",
+                title: "beta",
+                snippet: "updated cache layer in beta body",
+                score: 100,
+              },
+            ],
+          }),
+        ),
+      });
+
+    // 1. Workbench mode
+    const wbClient = makeBodySearchClient("comp-p0-wb");
+    const wbView = renderWithProviders(
+      <HerdrCoreWorkbench client={wbClient} computerId="comp-p0-wb" />,
+      { simple: true },
+    );
+    await screen.findAllByText("alpha");
+    const wbSearch = screen.getByRole<HTMLInputElement>("searchbox");
+    fireEvent.change(wbSearch, { target: { value: "cache" } });
+
+    const wbHit = await screen.findByTestId("herdr-search-hit-0");
+    expect(wbHit.textContent).toMatch(/beta/i);
+    fireEvent.click(wbHit);
+
+    await waitFor(() => expect(wbSearch.value).toBe(""));
+    await waitFor(() =>
+      expect(wbClient.getConversation).toHaveBeenCalledWith(
+        expect.objectContaining({ address: "t2" }),
+        expect.any(AbortSignal),
+      ),
+    );
+    wbView.unmount();
+
+    // 2. directOpen Workspace mode
+    const wsClient = makeBodySearchClient("comp-p0-ws");
+    renderWithProviders(
+      <HerdrCoreWorkbench
+        client={wsClient}
+        computerId="comp-p0-ws"
+        directOpen
+      />,
+      { simple: true },
+    );
+
+    const toolbar = await screen.findByTestId("terminal-workspace-toolbar");
+    const toggleListBtn = toolbar.querySelector("button")!;
+    fireEvent.click(toggleListBtn);
+    await screen.findByTestId("terminal-workspace-list-panel");
+
+    const wsSearch = screen.getByRole<HTMLInputElement>("searchbox");
+    fireEvent.change(wsSearch, { target: { value: "cache" } });
+
+    const wsHit = await screen.findByTestId("herdr-search-hit-0");
+    fireEvent.click(wsHit);
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("terminal-workspace-tabs").textContent,
+      ).toContain("beta"),
+    );
+    expect(screen.queryByTestId("terminal-workspace-list-panel")).toBeNull();
+  });
+
+  it("[P1-1] restores focus to trigger element under conditional unmount across all 4 dialogs/drawers and preserves explicit focus moves", async () => {
+    const client = createMockClient({
+      listArchive: vi.fn().mockResolvedValue({ entries: [] }),
+      previewRewind: vi.fn().mockResolvedValue({
+        checkpoint_id: "cp-1",
+        message_id: "u1",
+        affected_files: 1,
+        lines_added: 1,
+        lines_removed: 0,
+        files: ["a.ts"],
+      }),
+      getSleepSettings: vi.fn().mockResolvedValue({
+        auto_sleep_enabled: false,
+        pty_emergency_archive_enabled: false,
+        idle_timeout_seconds: 1800,
+        rest_shell_timeout_seconds: 3600,
+      }),
+    });
+
+    type ModalKind = "archive" | "rewind" | "branch" | "sleep";
+
+    function Harness({
+      kind,
+      moveFocusToComposerOnClose = false,
+    }: {
+      readonly kind: ModalKind;
+      readonly moveFocusToComposerOnClose?: boolean;
+    }) {
+      const [open, setOpen] = useState(false);
+      const triggerRef = useRef<HTMLButtonElement>(null);
+      const composerRef = useRef<HTMLInputElement>(null);
+
+      const handleClose = () => {
+        if (moveFocusToComposerOnClose) {
+          composerRef.current?.focus();
+        }
+        setOpen(false);
+      };
+
+      return (
+        <div>
+          <button
+            ref={triggerRef}
+            data-testid={`trigger-${kind}`}
+            onClick={() => setOpen(true)}
+            type="button"
+          >
+            Open {kind}
+          </button>
+          <input
+            ref={composerRef}
+            aria-label="composer"
+            data-testid={`composer-${kind}`}
+            type="text"
+          />
+          {open && kind === "archive" ? (
+            <ArchiveSessionsDrawer
+              client={client}
+              onClose={handleClose}
+              onReopened={vi.fn()}
+              open
+              simple
+              triggerEl={triggerRef.current}
+            />
+          ) : null}
+          {open && kind === "rewind" ? (
+            <RewindConfirmDialog
+              address="t1"
+              client={client}
+              messageId="u1"
+              onClose={handleClose}
+              onRewound={vi.fn()}
+              open
+              promptText="hi"
+              simple
+              triggerEl={triggerRef.current}
+            />
+          ) : null}
+          {open && kind === "branch" ? (
+            <BranchSessionDialog
+              address="t1"
+              client={client}
+              messageId="u1"
+              onBranched={vi.fn()}
+              onClose={handleClose}
+              open
+              promptText="hi"
+              simple
+              triggerEl={triggerRef.current}
+            />
+          ) : null}
+          {open && kind === "sleep" ? (
+            <SleepSettingsPanel
+              client={client}
+              onClose={handleClose}
+              open
+              simple
+              triggerEl={triggerRef.current}
+            />
+          ) : null}
+        </div>
+      );
+    }
+
+    for (const kind of ["archive", "rewind", "branch", "sleep"] as const) {
+      const view = renderWithProviders(<Harness kind={kind} />, {
+        simple: true,
+      });
+      const trigger = screen.getByTestId(`trigger-${kind}`);
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+
+      fireEvent.click(trigger);
+      // Dialog mounts and moves focus inside dialog
+      await waitFor(() => expect(document.activeElement).not.toBe(trigger));
+
+      // Closing conditionally unmounts dialog -> microtask restores focus to trigger
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+      view.unmount();
+    }
+
+    // Explicit focus move (e.g. focusing composer after Rewind) must NOT be stolen back
+    const explicitView = renderWithProviders(
+      <Harness kind="rewind" moveFocusToComposerOnClose />,
+      { simple: true },
+    );
+    const trigger = screen.getByTestId("trigger-rewind");
+    const composer = screen.getByTestId("composer-rewind");
+    trigger.focus();
+    fireEvent.click(trigger);
+    await waitFor(() => expect(document.activeElement).not.toBe(trigger));
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(composer);
+    explicitView.unmount();
+  });
+
+  it("[P1-2] gates Rewind confirm during previewLoading and previewError for both/code while allowing conversation-only and Retry preview", async () => {
+    const firstPreview = rejectableDeferred<HerdrCoreRewindPreviewResponse>();
+    const previewRewind = vi
+      .fn()
+      .mockImplementationOnce(() => firstPreview.promise)
+      .mockResolvedValueOnce({
+        checkpoint_id: "cp-retry",
+        message_id: "u1",
+        affected_files: 2,
+        lines_added: 7,
+        lines_removed: 3,
+        files: ["src/a.ts", "src/b.ts"],
+      });
+
+    const client = createMockClient({ previewRewind });
+
+    renderWithProviders(
+      <RewindConfirmDialog
+        address="t1"
+        client={client}
+        messageId="u1"
+        onClose={vi.fn()}
+        onRewound={vi.fn()}
+        open
+        promptText="Retry test"
+        simple
+      />,
+      { simple: true },
+    );
+
+    const confirmBtn = screen.getByTestId<HTMLButtonElement>(
+      "herdr-rewind-confirm-btn",
+    );
+    // Disabled while preview is loading
+    await waitFor(() => expect(confirmBtn.disabled).toBe(true));
+
+    // Preview fails -> still disabled for "both" and "code"
+    await act(async () => {
+      firstPreview.reject(new Error("shadow repo unavailable"));
+    });
+    const retryBtn = await screen.findByTestId("herdr-rewind-preview-retry");
+    // Read-only retry must omit data-voice-risk="never"
+    expect(retryBtn.getAttribute("data-voice-risk")).toBeNull();
+    expect(confirmBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("herdr-rewind-mode-code"));
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Switching to conversation-only allows rewinding even without code preview
+    fireEvent.click(screen.getByTestId("herdr-rewind-mode-conversation"));
+    expect(confirmBtn.disabled).toBe(false);
+
+    // Back to "both" -> disabled again until Retry succeeds
+    fireEvent.click(screen.getByTestId("herdr-rewind-mode-both"));
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Clicking Retry refetches preview and re-enables "both"
+    fireEvent.click(retryBtn);
+    const stats = await screen.findByTestId("herdr-rewind-diff-stats");
+    expect(stats.textContent).toContain("+7");
+    expect(stats.textContent).toContain("−3");
+    expect(confirmBtn.disabled).toBe(false);
+    expect(previewRewind).toHaveBeenCalledTimes(2);
+  });
+
+  it("[P1-2] disables Sleep Settings Save on GET error and reloads real host settings via read-only Retry", async () => {
+    const getSleepSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon sleep RPC timeout"))
+      .mockResolvedValueOnce({
+        auto_sleep_enabled: true,
+        pty_emergency_archive_enabled: false,
+        idle_timeout_seconds: 900,
+        rest_shell_timeout_seconds: 3600,
+      } satisfies HerdrCoreSleepSettings);
+    const updateSleepSettings = vi.fn();
+
+    const client = createMockClient({
+      getSleepSettings,
+      updateSleepSettings,
+    });
+
+    renderWithProviders(
+      <SleepSettingsPanel client={client} onClose={vi.fn()} open simple />,
+      { simple: true },
+    );
+
+    const errBanner = await screen.findByTestId("herdr-sleep-load-error");
+    expect(errBanner.textContent).not.toMatch(/daemon|RPC/i);
+
+    const saveBtn = screen.getByTestId<HTMLButtonElement>(
+      "herdr-sleep-save-btn",
+    );
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(updateSleepSettings).not.toHaveBeenCalled();
+
+    const retryBtn = screen.getByTestId("herdr-sleep-load-retry");
+    // Read-only retry must omit data-voice-risk="never"
+    expect(retryBtn.getAttribute("data-voice-risk")).toBeNull();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId("herdr-sleep-auto-toggle")
+          .getAttribute("aria-checked"),
+      ).toBe("true"),
+    );
+    expect(saveBtn.disabled).toBe(false);
+    expect(getSleepSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("[P1-3] renders actionNotice and actionError banners in directOpen TerminalWorkspace mode", async () => {
+    const t1 = sampleTerminal({ address: "t1", name: "direct-pane" });
+    const createArchive = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("herdr-core archive failed"))
+      .mockResolvedValueOnce({
+        entry: sampleArchiveEntry({ id: "arch-direct", address: "t1" }),
+      });
+
+    const client = createMockClient({
+      getStatus: vi.fn().mockResolvedValue(makeStatus()),
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [t1],
+        machines: [],
+      }),
+      createArchive,
+    });
+
+    renderWithProviders(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-direct"
+        directOpen
+      />,
+      { simple: true },
+    );
+
+    const toolbar = await screen.findByTestId("terminal-workspace-toolbar");
+    fireEvent.click(toolbar.querySelector("button")!);
+    const archiveBtn = await screen.findByTestId("herdr-sidebar-archive-t1");
+
+    // 1. Archive failure -> actionError visible in directOpen mode
+    fireEvent.click(archiveBtn);
+    const errBanner = await screen.findByTestId("herdr-action-error");
+    expect(errBanner.textContent).not.toMatch(/herdr-core/i);
+
+    // 2. Archive success -> actionNotice visible in directOpen mode
+    fireEvent.click(archiveBtn);
+    await screen.findByTestId("herdr-action-notice");
+  });
+
+  it("[P1-3] performs surgical rollback on Mute and Pin failures without clobbering concurrent SSE updates", async () => {
+    const muteDeferred = rejectableDeferred<HerdrCoreMutesPinsResponse>();
+    const pinDeferred = rejectableDeferred<HerdrCoreMutesPinsResponse>();
+
+    const t1 = sampleTerminal({
+      address: "t1",
+      name: "pane-one",
+      muted: false,
+      pinned: false,
+    });
+    const t2 = sampleTerminal({
+      address: "t2",
+      name: "pane-two",
+      muted: false,
+      pinned: false,
+      sleeping: false,
+    });
+
+    const client = createMockClient({
+      computerId: "comp-sse-rb",
+      getStatus: vi.fn().mockResolvedValue(makeStatus()),
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [t1, t2],
+        machines: [],
+      }),
+      updateMutes: vi.fn(() => muteDeferred.promise),
+      updatePins: vi.fn(() => pinDeferred.promise),
+    });
+
+    const { queryClient } = renderWithProviders(
+      <HerdrCoreWorkbench client={client} computerId="comp-sse-rb" />,
+      { simple: true },
+    );
+
+    await screen.findAllByText("pane-one");
+    const terminalsKey = [
+      "herdr-core",
+      "terminals",
+      "comp-sse-rb",
+      "teamhub_relay",
+      false,
+    ];
+
+    // 1. Trigger Mute on t1 -> optimistic muted: true
+    fireEvent.click(screen.getByTestId("herdr-sidebar-mute-t1"));
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId("herdr-sidebar-mute-t1")
+          .getAttribute("aria-pressed"),
+      ).toBe("true"),
+    );
+
+    // Concurrent SSE update arrives while PUT /mutes is in-flight:
+    // t2 transitions to sleeping: true, and a brand-new pane t3 is added!
+    act(() => {
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsKey,
+        (curr) => ({
+          machines: curr?.machines ?? [],
+          terminals: [
+            ...(curr?.terminals ?? []).map((item) =>
+              item.address === "t2" ? { ...item, sleeping: true } : item,
+            ),
+            sampleTerminal({ address: "t3", name: "gamma-sse" }),
+          ],
+        }),
+      );
+    });
+    await screen.findByText("gamma-sse");
+
+    // Reject PUT /mutes -> rolls back ONLY t1.muted, keeping t2.sleeping & t3!
+    await act(async () => {
+      muteDeferred.reject(new Error("mute failed"));
+    });
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId("herdr-sidebar-mute-t1")
+          .getAttribute("aria-pressed"),
+      ).toBe("false"),
+    );
+    expect(screen.getByText("gamma-sse")).toBeTruthy();
+    const afterMuteCache =
+      queryClient.getQueryData<HerdrCoreTerminalsResponse>(terminalsKey);
+    expect(
+      afterMuteCache?.terminals.find((t) => t.address === "t2")?.sleeping,
+    ).toBe(true);
+    expect(
+      afterMuteCache?.terminals.find((t) => t.address === "t3")?.name,
+    ).toBe("gamma-sse");
+
+    // 2. Trigger Pin on t1 -> optimistic pinned: true
+    fireEvent.click(screen.getByTestId("herdr-sidebar-pin-t1"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("herdr-sidebar-pin-t1").getAttribute("aria-pressed"),
+      ).toBe("true"),
+    );
+
+    // Concurrent SSE update arrives while PUT /pins is in-flight:
+    // t2 becomes muted: true, and t4 is added!
+    act(() => {
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsKey,
+        (curr) => ({
+          machines: curr?.machines ?? [],
+          terminals: [
+            ...(curr?.terminals ?? []).map((item) =>
+              item.address === "t2" ? { ...item, muted: true } : item,
+            ),
+            sampleTerminal({ address: "t4", name: "delta-sse" }),
+          ],
+        }),
+      );
+    });
+    await screen.findByText("delta-sse");
+
+    // Reject PUT /pins -> rolls back ONLY t1.pinned, keeping t2.muted & t4!
+    await act(async () => {
+      pinDeferred.reject(new Error("pin failed"));
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("herdr-sidebar-pin-t1").getAttribute("aria-pressed"),
+      ).toBe("false"),
+    );
+    const afterPinCache =
+      queryClient.getQueryData<HerdrCoreTerminalsResponse>(terminalsKey);
+    expect(
+      afterPinCache?.terminals.find((t) => t.address === "t2")?.muted,
+    ).toBe(true);
+    expect(afterPinCache?.terminals.find((t) => t.address === "t4")?.name).toBe(
+      "delta-sse",
+    );
+  });
+
+  it("[P2-1] shows ArchiveSessionsDrawer loading placeholder for initialEntryId while listLoading and aborts reopen on computerId change", async () => {
+    const listDef = deferred<HerdrCoreArchiveListResponse>();
+    const reopenDef = rejectableDeferred<HerdrCoreArchiveReopenResponse>();
+    const reopenSignals: AbortSignal[] = [];
+
+    const clientA = createMockClient({
+      computerId: "comp-p2-a",
+      listArchive: vi.fn(() => listDef.promise),
+      getArchiveConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+      reopenArchive: vi.fn((_body, signal) => {
+        if (signal) reopenSignals.push(signal);
+        return reopenDef.promise;
+      }),
+    });
+    const clientB = createMockClient({
+      computerId: "comp-p2-b",
+      listArchive: vi.fn().mockResolvedValue({ entries: [] }),
+    });
+
+    const { rerender } = renderWithProviders(
+      <ArchiveSessionsDrawer
+        client={clientA}
+        initialEntryId="arch-init"
+        onClose={vi.fn()}
+        onReopened={vi.fn()}
+        open
+        simple
+      />,
+      { simple: true },
+    );
+
+    // Calm loading spinner shown instead of empty-selection hint while initialEntryId is loading
+    await screen.findByTestId("herdr-archive-preview-loading");
+
+    await act(async () => {
+      listDef.resolve({
+        entries: [
+          sampleArchiveEntry({ id: "arch-init", title: "Initial Entry" }),
+        ],
+      });
+    });
+
+    const reopenBtn = await screen.findByTestId("herdr-archive-reopen-btn");
+    fireEvent.click(reopenBtn);
+    await waitFor(() => expect(reopenSignals.length).toBe(1));
+    expect(reopenSignals[0]!.aborted).toBe(false);
+
+    // Switching computerId aborts in-flight reopen immediately
+    rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <InterfaceContext.Provider
+          value={
+            {
+              simple: true,
+              completed: vi.fn(),
+            } as unknown as ContextType<typeof InterfaceContext>
+          }
+        >
+          <ArchiveSessionsDrawer
+            client={clientB}
+            onClose={vi.fn()}
+            onReopened={vi.fn()}
+            open
+            simple
+          />
+        </InterfaceContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(reopenSignals[0]!.aborted).toBe(true));
+  });
+
+  it("[P2-2] attaches newly branched terminal via pendingAttachAddress in TerminalWorkspace once refreshed terminals include it", async () => {
+    const t1 = sampleTerminal({
+      address: "t1",
+      name: "source-pane",
+      cwd: "/workspace/demo",
+    });
+    const tBranched = sampleTerminal({
+      address: "t-branch-new",
+      name: "branched-pane",
+      cwd: "/workspace/demo",
+    });
+
+    let includeBranched = false;
+    const listTerminals = vi.fn(async () => ({
+      terminals: includeBranched ? [t1, tBranched] : [t1],
+      machines: [],
+    }));
+    const branchSession = vi.fn(
+      async (): Promise<HerdrCoreBranchResponse> => ({
+        branch_id: "br-race",
+        source_address: "t1",
+        new_address: "t-branch-new",
+        message_id: "u1",
+        mode: "after",
+        seed_item_count: 2,
+        created_at: "2026-12-26T02:20:00Z",
+      }),
+    );
+
+    const client = createMockClient({
+      computerId: "comp-p2-branch",
+      getStatus: vi.fn().mockResolvedValue(makeStatus()),
+      listTerminals,
+      getConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+      listRewindPoints: vi.fn().mockResolvedValue({
+        address: "t1",
+        points: [
+          {
+            id: "cp-u1",
+            address: "t1",
+            message_id: "u1",
+            commit_oid: "aaa",
+            tree_oid: "bbb",
+            repo_root: "/workspace/demo",
+            created_at: "2026-12-26T01:00:00Z",
+            captured_file_count: 1,
+          },
+        ],
+      }),
+      branchSession,
+    });
+
+    renderWithProviders(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-p2-branch"
+        directOpen
+        initialAddress="t1"
+      />,
+      { simple: true },
+    );
+
+    // Wait for t1 tab to attach, then switch pane to Conversation view
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("terminal-workspace-tabs").textContent,
+      ).toContain("source-pane"),
+    );
+    const conversationToggle = await screen.findByRole("button", {
+      name: /Conversation|Transcript/i,
+    });
+    fireEvent.click(conversationToggle);
+
+    // Wait for t1's light view + branch action button
+    const branchBtn = await screen.findByTestId("herdr-turn-branch-u1");
+    fireEvent.click(branchBtn);
+    const confirmBranch = await screen.findByTestId("herdr-branch-confirm-btn");
+    fireEvent.click(confirmBranch);
+
+    const jumpBtn = await screen.findByTestId("herdr-branch-jump-btn");
+    // Backend listTerminals still didn't have t-branch-new until the jump triggers refresh()
+    includeBranched = true;
+    fireEvent.click(jumpBtn);
+
+    // pendingAttachAddress attaches t-branch-new as soon as refreshed terminals arrive
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("terminal-workspace-tabs").textContent,
+      ).toContain("branched-pane"),
+    );
+  });
+
+  it("[P2-4] normalizes missing rest_shell_timeout_seconds fallback to 3600 matching B3 backend", async () => {
+    const teamHubApi = {
+      GET: vi.fn(async () => ({
+        data: {
+          auto_sleep_enabled: false,
+          pty_emergency_archive_enabled: false,
+          idle_timeout_seconds: 1800,
+        },
+      })),
+    } as unknown as TeamHubApi;
+
+    const relayClient = createHerdrCoreClient({
+      computerId: "comp-p2-timeout",
+      teamHubApi,
+    });
+    const settings = await relayClient.getSleepSettings?.();
+    expect(settings?.rest_shell_timeout_seconds).toBe(3_600);
   });
 });

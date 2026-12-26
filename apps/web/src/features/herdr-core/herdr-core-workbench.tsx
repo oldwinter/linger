@@ -1372,9 +1372,8 @@ export function HerdrCoreWorkbench({
         return;
       }
       const epoch = targetEpochRef.current;
-      const nextMuted = !terminal.muted;
-      const prevData =
-        queryClient.getQueryData<HerdrCoreTerminalsResponse>(terminalsQueryKey);
+      const prevMuted = Boolean(terminal.muted);
+      const nextMuted = !prevMuted;
 
       muteBusyRef.current = true;
       muteAbortRef.current?.abort();
@@ -1383,20 +1382,21 @@ export function HerdrCoreWorkbench({
       setMutatingMuteAddress(terminal.address);
       setActionError(null);
 
-      // Optimistic cache update
-      if (prevData) {
-        queryClient.setQueryData<HerdrCoreTerminalsResponse>(
-          terminalsQueryKey,
-          {
-            ...prevData,
-            terminals: prevData.terminals.map((item) =>
-              item.address === terminal.address
-                ? { ...item, muted: nextMuted }
-                : item,
-            ),
-          },
-        );
-      }
+      // Surgical optimistic cache update (preserves concurrent SSE mutations)
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsQueryKey,
+        (curr) =>
+          curr
+            ? {
+                ...curr,
+                terminals: curr.terminals.map((item) =>
+                  item.address === terminal.address
+                    ? { ...item, muted: nextMuted }
+                    : item,
+                ),
+              }
+            : curr,
+      );
 
       try {
         const snap = await client.updateMutes(
@@ -1422,9 +1422,20 @@ export function HerdrCoreWorkbench({
       } catch (error: unknown) {
         if (isAbortError(error)) return;
         if (isEpochCurrent(epoch)) {
-          if (prevData) {
-            queryClient.setQueryData(terminalsQueryKey, prevData);
-          }
+          queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+            terminalsQueryKey,
+            (curr) =>
+              curr
+                ? {
+                    ...curr,
+                    terminals: curr.terminals.map((item) =>
+                      item.address === terminal.address
+                        ? { ...item, muted: prevMuted }
+                        : item,
+                    ),
+                  }
+                : curr,
+          );
           setActionError(
             formatSafeUserError(error, simple, t(ux.paneMuteError)),
           );
@@ -1458,9 +1469,8 @@ export function HerdrCoreWorkbench({
         return;
       }
       const epoch = targetEpochRef.current;
-      const nextPinned = !terminal.pinned;
-      const prevData =
-        queryClient.getQueryData<HerdrCoreTerminalsResponse>(terminalsQueryKey);
+      const prevPinned = Boolean(terminal.pinned);
+      const nextPinned = !prevPinned;
 
       pinBusyRef.current = true;
       pinAbortRef.current?.abort();
@@ -1469,20 +1479,21 @@ export function HerdrCoreWorkbench({
       setMutatingPinAddress(terminal.address);
       setActionError(null);
 
-      // Optimistic cache update
-      if (prevData) {
-        queryClient.setQueryData<HerdrCoreTerminalsResponse>(
-          terminalsQueryKey,
-          {
-            ...prevData,
-            terminals: prevData.terminals.map((item) =>
-              item.address === terminal.address
-                ? { ...item, pinned: nextPinned }
-                : item,
-            ),
-          },
-        );
-      }
+      // Surgical optimistic cache update (preserves concurrent SSE mutations)
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsQueryKey,
+        (curr) =>
+          curr
+            ? {
+                ...curr,
+                terminals: curr.terminals.map((item) =>
+                  item.address === terminal.address
+                    ? { ...item, pinned: nextPinned }
+                    : item,
+                ),
+              }
+            : curr,
+      );
 
       try {
         const snap = await client.updatePins(
@@ -1508,9 +1519,20 @@ export function HerdrCoreWorkbench({
       } catch (error: unknown) {
         if (isAbortError(error)) return;
         if (isEpochCurrent(epoch)) {
-          if (prevData) {
-            queryClient.setQueryData(terminalsQueryKey, prevData);
-          }
+          queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+            terminalsQueryKey,
+            (curr) =>
+              curr
+                ? {
+                    ...curr,
+                    terminals: curr.terminals.map((item) =>
+                      item.address === terminal.address
+                        ? { ...item, pinned: prevPinned }
+                        : item,
+                    ),
+                  }
+                : curr,
+          );
           setActionError(
             formatSafeUserError(error, simple, t(ux.panePinError)),
           );
@@ -1884,6 +1906,48 @@ export function HerdrCoreWorkbench({
     </>
   );
 
+  const actionFeedbackBanners = (
+    <>
+      {actionNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-1.5 text-xs text-[var(--app-status-success-text)]"
+          data-testid="herdr-action-notice"
+          role="status"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionNotice}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close=""
+            onClick={() => setActionNotice(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+          data-testid="herdr-action-error"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close=""
+            onClick={() => setActionError(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+
   if (directOpen && isAvailable) {
     if (
       !terminalsQuery.isFetchedAfterMount ||
@@ -1905,6 +1969,7 @@ export function HerdrCoreWorkbench({
     return wrapFullscreen(
       <div className="flex h-full min-h-0 flex-1 flex-col">
         {reconnectingBanner}
+        {actionFeedbackBanners}
         <div className="min-h-0 flex-1">
           <TerminalWorkspace
             key={JSON.stringify([projectKey, coreId])}
@@ -2105,42 +2170,7 @@ export function HerdrCoreWorkbench({
         </>
       ) : null}
 
-      {actionNotice ? (
-        <div
-          className="flex items-center justify-between gap-2 border-b border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-1.5 text-xs text-[var(--app-status-success-text)]"
-          data-testid="herdr-action-notice"
-          role="status"
-        >
-          <span className="min-w-0 flex-1 break-words">{actionNotice}</span>
-          <Button
-            aria-label={t(m.dismissNotice)}
-            data-voice-close=""
-            onClick={() => setActionNotice(null)}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </Button>
-        </div>
-      ) : null}
-
-      {actionError ? (
-        <div
-          className="flex items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
-          role="alert"
-        >
-          <span className="min-w-0 flex-1 break-words">{actionError}</span>
-          <Button
-            aria-label={t(m.dismissNotice)}
-            data-voice-close
-            onClick={() => setActionError(null)}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </Button>
-        </div>
-      ) : null}
+      {actionFeedbackBanners}
 
       {/* Initial loading skeleton (zero layout jump) */}
       {statusQuery.isLoading ? (

@@ -5,25 +5,31 @@ import {
   InformationCircleIcon,
   Moon02Icon,
   PinIcon,
+  RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { HerdrCoreClient } from "../api";
 import type { HerdrCoreSleepSettings } from "../types";
 import { herdrCoreUxMessages as ux } from "./herdr-core-ux.messages";
-import { formatSafeUserError, isAbortError } from "./wave-3a-capabilities";
+import {
+  formatSafeUserError,
+  isAbortError,
+  restoreFocusIfUnclaimed,
+} from "./wave-3a-capabilities";
 
 const DEFAULT_SLEEP_SETTINGS: HerdrCoreSleepSettings = {
   auto_sleep_enabled: false,
   pty_emergency_archive_enabled: false,
   idle_timeout_seconds: 1_800,
-  rest_shell_timeout_seconds: 7_200,
+  rest_shell_timeout_seconds: 3_600,
 };
 
 /**
@@ -109,31 +115,27 @@ export function SleepSettingsPanel({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const returnFocusElRef = useRef<HTMLElement | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadEpochRef = useRef(0);
   const saveAbortRef = useRef<AbortController | null>(null);
   const saveBusyRef = useRef(false);
 
   useEffect(() => {
-    if (!open) {
-      const target = returnFocusElRef.current;
-      returnFocusElRef.current = null;
-      if (target && target.isConnected) {
-        target.focus();
-      }
-      return;
-    }
-    returnFocusElRef.current =
+    if (!open) return;
+    const returnTarget =
       triggerEl ??
       (document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null);
     closeButtonRef.current?.focus();
+    return () => {
+      restoreFocusIfUnclaimed(returnTarget);
+    };
   }, [open, triggerEl]);
 
   useEffect(() => {
@@ -239,11 +241,20 @@ export function SleepSettingsPanel({
       saveBusyRef.current = false;
       setSaving(false);
     };
-  }, [client, client.computerId, client.transportMode, open, simple, t]);
+  }, [
+    client,
+    client.computerId,
+    client.transportMode,
+    loadRetryNonce,
+    open,
+    simple,
+    t,
+  ]);
 
   const handleSave = useCallback(async () => {
     if (
       saveBusyRef.current ||
+      Boolean(loadError) ||
       typeof client.updateSleepSettings !== "function"
     ) {
       return;
@@ -291,7 +302,7 @@ export function SleepSettingsPanel({
         setSaving(false);
       }
     }
-  }, [client, idleMinutesInput, settings, simple, t]);
+  }, [client, idleMinutesInput, loadError, settings, simple, t]);
 
   if (!open) return null;
 
@@ -358,12 +369,24 @@ export function SleepSettingsPanel({
           ) : (
             <>
               {loadError ? (
-                <p
-                  className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                  data-testid="herdr-sleep-load-error"
                   role="alert"
                 >
-                  {loadError}
-                </p>
+                  <span className="min-w-0 flex-1">{loadError}</span>
+                  <Button
+                    data-testid="herdr-sleep-load-retry"
+                    disabled={loading}
+                    onClick={() => setLoadRetryNonce((n) => n + 1)}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={RefreshIcon} size={12} />
+                    <span>{t(commonMessages.retry)}</span>
+                  </Button>
+                </div>
               ) : null}
 
               {/* Auto-sleep switch */}
@@ -525,7 +548,7 @@ export function SleepSettingsPanel({
           <Button
             data-testid="herdr-sleep-save-btn"
             data-voice-risk="never"
-            disabled={loading || saving}
+            disabled={loading || saving || Boolean(loadError)}
             loading={saving}
             onClick={() => void handleSave()}
             size="compact"

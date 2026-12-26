@@ -466,6 +466,14 @@ export function TerminalWorkspace({
     terminals,
   ]);
 
+  const [pendingAttachAddress, setPendingAttachAddress] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    setPendingAttachAddress(null);
+  }, [client.computerId, client.transportMode]);
+
   // Attach newly reopened terminal from Archive drawer
   useEffect(() => {
     if (!pendingAttachTerminal) return;
@@ -478,6 +486,23 @@ export function TerminalWorkspace({
     setLayout((prev) => addPane(prev, pane));
     onConsumedPendingAttach?.();
   }, [coreId, onConsumedPendingAttach, onLaunchOpen, pendingAttachTerminal]);
+
+  // Attach newly branched terminal once refreshed terminals include its address
+  useEffect(() => {
+    if (!pendingAttachAddress) return;
+    const match = terminals.find(
+      (item) => item.address === pendingAttachAddress,
+    );
+    if (!match) return;
+    setPendingAttachAddress(null);
+    setList(false);
+    onLaunchOpen(false);
+    const pane = paneFor(coreId, match, true);
+    setPaneWriteGrants((prev) =>
+      prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+    );
+    setLayout((prev) => addPane(prev, pane));
+  }, [coreId, onLaunchOpen, pendingAttachAddress, terminals]);
 
   // Layered Escape stack so pressing Esc inside Vim/Claude Code/Codex or while
   // dismissing inner controls never destroys running PTY sessions.
@@ -1045,7 +1070,9 @@ export function TerminalWorkspace({
           >
             {renderList({
               onSelect: (address) => {
-                const term = visible.find((item) => item.address === address);
+                const term =
+                  visible.find((item) => item.address === address) ??
+                  terminals.find((item) => item.address === address);
                 if (term) attach(term);
               },
               selectedAddress: current?.address ?? null,
@@ -1746,6 +1773,7 @@ export function TerminalWorkspace({
                                 if (match) {
                                   attach(match, true);
                                 } else {
+                                  setPendingAttachAddress(nextAddress);
                                   refresh();
                                 }
                               }}
