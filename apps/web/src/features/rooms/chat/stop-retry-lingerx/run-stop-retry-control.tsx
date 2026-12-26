@@ -119,6 +119,7 @@ export function RunStopRetryControl({
         type="button"
         tone={retryRequired ? "danger" : "ghost"}
         size="compact"
+        data-voice-risk="never"
         className={
           retryRequired
             ? "h-7 rounded-md px-2 text-[12px] font-medium focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
