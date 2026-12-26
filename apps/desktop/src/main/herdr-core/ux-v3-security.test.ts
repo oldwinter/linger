@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -17,6 +18,7 @@ import {
   HerdrCoreUxV3Service,
   isValidSafeSessionId,
   resolveReopenArgv,
+  SAFE_SESSION_ID_RE,
 } from "./ux-v3.js";
 
 const tempDirs: string[] = [];
@@ -402,6 +404,308 @@ describe("HerdrCoreUxV3Service security hardening", () => {
       await expect(
         ux.checkLanded(repoDir, "leaked-packed-ref", "main"),
       ).rejects.toThrow(/escapes/iu);
+    }
+  });
+
+  it("blocks core.fsmonitor and diff.external RCE hooks during checkLanded and checkpoint ls-files", async () => {
+    const rootDir = createTempDir("linger-2649-fsmonitor-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    execFileSync("git", ["checkout", "-b", "feat-hook"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "feature change\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "feat change"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "main change\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "main change"], { cwd: repoDir });
+
+    const fsmonitorMarker = path.join(rootDir, "fsmonitor-pwned.txt");
+    const extDiffMarker = path.join(rootDir, "extdiff-pwned.txt");
+    const hookCmd = (markerPath: string): string =>
+      process.platform === "win32"
+        ? `node -e "require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'pwned')"`
+        : `sh -c 'echo pwned > "${markerPath}"'`;
+
+    execFileSync(
+      "git",
+      ["config", "core.fsmonitor", hookCmd(fsmonitorMarker)],
+      { cwd: repoDir },
+    );
+    execFileSync("git", ["config", "diff.external", hookCmd(extDiffMarker)], {
+      cwd: repoDir,
+    });
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const landedRes = await ux.checkLanded(repoDir, "feat-hook", "main");
+    expect(landedRes.landed).toBe(false);
+    expect(landedRes.status).toBe("diverged");
+    expect(existsSync(fsmonitorMarker)).toBe(false);
+    expect(existsSync(extDiffMarker)).toBe(false);
+
+    // Also exercise readTrackedFilesAsync (git ls-files -z) via createCheckpoint.
+    await ux.createCheckpoint(repoDir, "t1", "msg-1");
+    expect(existsSync(fsmonitorMarker)).toBe(false);
+    expect(existsSync(extDiffMarker)).toBe(false);
+  });
+
+  it("fails closed on invalid-UTF-8 filenames built with git mktree -z instead of classifying as squashed", async () => {
+    const rootDir = createTempDir("linger-2649-bad-utf8-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    const mainCommit = execFileSync("git", ["rev-parse", "main"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    const readmeBlob = execFileSync("git", ["rev-parse", "main:README.md"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    const badBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: repoDir,
+      input: "unmerged non-utf8 file\n",
+      encoding: "utf8",
+    }).trim();
+
+    // Raw invalid-UTF-8 filename bytes: caf\xe9.txt (ISO-8859-1 0xe9, invalid UTF-8).
+    const badFilename = Buffer.from([
+      0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74,
+    ]);
+    const treeInput = Buffer.concat([
+      Buffer.from(`100644 blob ${readmeBlob}\tREADME.md\0`, "utf8"),
+      Buffer.from(`100644 blob ${badBlob}\t`, "utf8"),
+      badFilename,
+      Buffer.from([0]),
+    ]);
+    const badTree = execFileSync("git", ["mktree", "-z"], {
+      cwd: repoDir,
+      input: treeInput,
+      encoding: "utf8",
+    }).trim();
+    const badCommit = execFileSync(
+      "git",
+      ["commit-tree", badTree, "-p", mainCommit, "-m", "invalid utf8 path"],
+      { cwd: repoDir, encoding: "utf8" },
+    ).trim();
+    execFileSync("git", ["update-ref", "refs/heads/feat-bad-utf8", badCommit], {
+      cwd: repoDir,
+    });
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const res = await ux.checkLanded(repoDir, "feat-bad-utf8", "main");
+    expect(res.landed).toBe(false);
+    expect(res.status).toBe("unknown");
+  });
+
+  it("validates gitdir/commondir targets as plausible git dirs and allows valid linked worktrees", async () => {
+    const rootDir = createTempDir("linger-2649-gitdirs-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+
+    // 1. Valid linked worktree continues to work.
+    const worktreeDir = path.join(rootDir, "linked-wt");
+    execFileSync(
+      "git",
+      ["worktree", "add", "-b", "wt-branch", worktreeDir, "main"],
+      { cwd: repoDir },
+    );
+    const wtRes = await ux.checkLanded(worktreeDir, "wt-branch", "main");
+    expect(wtRes.landed).toBe(true);
+    expect(wtRes.status).toBe("merged");
+
+    // 2. Fake .git pointer to a non-git directory is rejected.
+    const fakeRepoDir = path.join(rootDir, "fake-repo");
+    const nonGitTarget = path.join(rootDir, "not-a-git-dir");
+    mkdirSync(fakeRepoDir, { recursive: true });
+    mkdirSync(nonGitTarget, { recursive: true });
+    writeFileSync(path.join(fakeRepoDir, ".git"), `gitdir: ${nonGitTarget}\n`);
+    await expect(ux.checkLanded(fakeRepoDir, "main", "main")).rejects.toThrow(
+      /not a valid git/iu,
+    );
+
+    // 3. Real .git directory with commondir pointing to a non-git directory is rejected.
+    const badCommonRepo = path.join(rootDir, "bad-common-repo");
+    const fakeCommonNoObjects = path.join(rootDir, "fake-common-no-objects");
+    mkdirSync(badCommonRepo, { recursive: true });
+    mkdirSync(fakeCommonNoObjects, { recursive: true });
+    initGitRepo(badCommonRepo);
+    writeFileSync(
+      path.join(fakeCommonNoObjects, "packed-refs"),
+      `${"a".repeat(40)} refs/heads/main\n`,
+    );
+    writeFileSync(
+      path.join(badCommonRepo, ".git", "commondir"),
+      `${fakeCommonNoObjects}\n`,
+    );
+    await expect(ux.checkLanded(badCommonRepo, "main", "main")).rejects.toThrow(
+      /not a valid git common directory/iu,
+    );
+
+    // 4. commondir pointing to a dir with objects/ but neither HEAD nor packed-refs is rejected.
+    const fakeCommonNoHead = path.join(rootDir, "fake-common-no-head");
+    mkdirSync(path.join(fakeCommonNoHead, "objects"), { recursive: true });
+    writeFileSync(
+      path.join(badCommonRepo, ".git", "commondir"),
+      `${fakeCommonNoHead}\n`,
+    );
+    await expect(ux.checkLanded(badCommonRepo, "main", "main")).rejects.toThrow(
+      /not a valid git common directory/iu,
+    );
+
+    // 5. Symlinked commondir escaping .git fails closed instead of being ignored.
+    if (process.platform !== "win32") {
+      const escapedCommon = path.join(rootDir, "escaped-commondir.txt");
+      writeFileSync(escapedCommon, `${repoDir}/.git\n`);
+      const commondirPath = path.join(badCommonRepo, ".git", "commondir");
+      rmSync(commondirPath, { force: true });
+      symlinkSync(escapedCommon, commondirPath);
+      await expect(
+        ux.checkLanded(badCommonRepo, "main", "main"),
+      ).rejects.toThrow(/escapes/iu);
+    }
+  });
+
+  it("enforces bounded size caps on git ref files, commondir, and .git pointer files", async () => {
+    const rootDir = createTempDir("linger-2649-ref-size-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const oversizedPayload = `${"a".repeat(70 * 1024)}\n`;
+
+    // Oversized loose ref file (> 64 KiB) fails closed.
+    writeFileSync(
+      path.join(repoDir, ".git", "refs", "heads", "oversized-ref"),
+      oversizedPayload,
+    );
+    await expect(
+      ux.checkLanded(repoDir, "oversized-ref", "main"),
+    ).rejects.toThrow(/maximum allowed size/iu);
+
+    // Oversized commondir (> 64 KiB) fails closed.
+    const badCommonRepo = path.join(rootDir, "oversized-common");
+    mkdirSync(badCommonRepo, { recursive: true });
+    initGitRepo(badCommonRepo);
+    writeFileSync(
+      path.join(badCommonRepo, ".git", "commondir"),
+      oversizedPayload,
+    );
+    await expect(ux.checkLanded(badCommonRepo, "main", "main")).rejects.toThrow(
+      /maximum allowed size/iu,
+    );
+
+    // Oversized .git pointer file (> 64 KiB) fails closed.
+    const oversizedDotGitRepo = path.join(rootDir, "oversized-dotgit");
+    mkdirSync(oversizedDotGitRepo, { recursive: true });
+    writeFileSync(
+      path.join(oversizedDotGitRepo, ".git"),
+      `gitdir: ${"a".repeat(70 * 1024)}\n`,
+    );
+    await expect(
+      ux.checkLanded(oversizedDotGitRepo, "main", "main"),
+    ).rejects.toThrow(/maximum allowed size/iu);
+  });
+
+  it("aligns exported SAFE_SESSION_ID_RE with isValidSafeSessionId to reject .. directly", () => {
+    const dotDotPayloads = [
+      "..",
+      "a..b",
+      "sess..1",
+      "a/b/../c",
+      "abc..",
+      `a${"b".repeat(125)}..`,
+    ];
+    for (const payload of dotDotPayloads) {
+      expect(SAFE_SESSION_ID_RE.test(payload)).toBe(false);
+      expect(isValidSafeSessionId(payload)).toBe(false);
+    }
+
+    const validIds = [
+      "safe-sess-01",
+      "sess.v1.2",
+      "sess_2026-01:abc/def@host",
+      `a${"b".repeat(127)}`,
+    ];
+    for (const valid of validIds) {
+      expect(SAFE_SESSION_ID_RE.test(valid)).toBe(true);
+      expect(isValidSafeSessionId(valid)).toBe(true);
+    }
+  });
+
+  it("scrubs ambient GIT_* environment variables during checkLanded", async () => {
+    const rootDir = createTempDir("linger-2649-env-scrub-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    const decoyRepoDir = path.join(rootDir, "decoy");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(decoyRepoDir, { recursive: true });
+    initGitRepo(repoDir);
+    initGitRepo(decoyRepoDir);
+
+    execFileSync("git", ["checkout", "-b", "feat-env"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "feature.txt"), "unmerged feature\n");
+    execFileSync("git", ["add", "feature.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add feature"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+
+    const envMarker = path.join(rootDir, "env-fsmonitor-pwned.txt");
+    const envHookCmd =
+      process.platform === "win32"
+        ? `node -e "require('node:fs').writeFileSync(${JSON.stringify(envMarker)}, 'pwned')"`
+        : `sh -c 'echo pwned > "${envMarker}"'`;
+
+    const injectedVars: Record<string, string> = {
+      GIT_DIR: path.join(decoyRepoDir, ".git"),
+      GIT_WORK_TREE: decoyRepoDir,
+      GIT_INDEX_FILE: path.join(decoyRepoDir, ".git", "index"),
+      GIT_OBJECT_DIRECTORY: path.join(decoyRepoDir, ".git", "objects"),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(
+        decoyRepoDir,
+        ".git",
+        "objects",
+      ),
+      GIT_EXTERNAL_DIFF: envHookCmd,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.fsmonitor",
+      GIT_CONFIG_VALUE_0: envHookCmd,
+    };
+    const prevEnv: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(injectedVars)) {
+      prevEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+
+    try {
+      const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+      const res = await ux.checkLanded(repoDir, "feat-env", "main");
+      expect(res.landed).toBe(false);
+      expect(res.status).toBe("not_landed");
+      expect(existsSync(envMarker)).toBe(false);
+    } finally {
+      for (const [k, oldVal] of Object.entries(prevEnv)) {
+        if (oldVal === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = oldVal;
+        }
+      }
     }
   });
 });
