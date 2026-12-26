@@ -149,6 +149,8 @@ function mergeIncomingSnapshot(
     const prior = prevById.get(session.sessionId);
     if (
       prior?.frameDataUrl &&
+      prior.browserEnvId === session.browserEnvId &&
+      prior.isolated === session.isolated &&
       prior.frameSeq > 0 &&
       prior.frameSeq === session.frameSeq
     ) {

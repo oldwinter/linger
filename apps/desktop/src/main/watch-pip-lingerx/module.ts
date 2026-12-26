@@ -782,6 +782,17 @@ export class WatchPipModule implements Module {
       this.#airgapPaused = false;
     }
 
+    // A browser operation can switch environments without changing its session ID or frame sequence.
+    for (const session of snapshot.sessions) {
+      const prior = this.#knownSessions.get(session.sessionId);
+      if (
+        prior &&
+        (prior.browserEnvId !== session.browserEnvId ||
+          prior.isolated !== session.isolated)
+      ) {
+        this.#lastSafeFrames.delete(session.sessionId);
+      }
+    }
     this.#knownSessions.clear();
     const activeIncoming = new Map<string, OpenKitchenSessionView>();
     let hasAirgapBlocked = false;
