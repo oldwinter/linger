@@ -1082,10 +1082,61 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     expect(hTimeout.activeListenerCount()).toBe(0);
     expect(hTimeout.offCalls).toHaveLength(hTimeout.onCalls.length);
   });
+
+  it("waits for staggered 1st and 2nd security-policy GETs on local chat room navigation (requirePolicy: true)", async () => {
+    const startUrl = "http://127.0.0.1:3008/t/tenant_acme/rooms";
+    const roomUrl = "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat";
+    const h = createFakePage({ initialUrl: startUrl });
+
+    let done = false;
+    const navPromise = navigateAndAwaitEnterprise(
+      h.page,
+      "tenant_acme",
+      roomUrl,
+      {
+        requirePolicy: true,
+        settleObservedRequests: async () => undefined,
+        timeoutMs: 1_000,
+      },
+      async () => undefined,
+    ).then(() => {
+      done = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const navReq = makeRequest(roomUrl, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq);
+    h.emitFrameNavigated(roomUrl);
+
+    // 1st security-policy (AirgapProvider) arrives -> must stay pending for 2nd (ComposerPrivacyShield).
+    const airgapReq = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(airgapReq);
+    h.emitResponse(
+      makeResponse(airgapReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // Staggered 2nd security-policy (ComposerPrivacyShield) arrives on a later tick -> resolves cleanly.
+    const composerReq = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(composerReq);
+    h.emitResponse(
+      makeResponse(composerReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+
+    await navPromise;
+    expect(done).toBe(true);
+    expect(h.activeListenerCount()).toBe(0);
+    expect(h.offCalls).toHaveLength(h.onCalls.length);
+  });
 });
 
 describe("runAndAwaitResponse (cancellable response wait)", () => {
-  it("resolves on matching response during or after action, times out cleanly, and detaches on action error", async () => {
+  it("resolves on matching response during or after action, waits for staggered count=2, times out cleanly, and detaches on action error", async () => {
     // 1. Resolves when response arrives during action.
     const hDuring = createFakePage();
     const duringReq = makeRequest(SECURITY_POLICY_URL);
@@ -1105,32 +1156,47 @@ describe("runAndAwaitResponse (cancellable response wait)", () => {
       },
       { description: "security-policy", timeoutMs: 200 },
     );
-    expect(matchedDuring).toBe(duringRes);
+    expect(matchedDuring).toEqual([duringRes]);
     expect(hDuring.activeListenerCount()).toBe(0);
     expect(hDuring.offCalls).toHaveLength(hDuring.onCalls.length);
 
-    // 2. Resolves when response arrives asynchronously after action returns.
-    const hAfter = createFakePage();
-    const afterReq = makeRequest(SECURITY_POLICY_URL);
-    const afterRes = makeResponse(
-      afterReq,
+    // 2. Staggered 1st + 2nd security-policy responses with count=2 stay pending until 2nd arrives.
+    const hStaggered = createFakePage();
+    const res1 = makeResponse(
+      makeRequest(SECURITY_POLICY_URL),
       404,
       jsonError("ENTERPRISE_MODE_DISABLED"),
     );
-    const afterPromise = runAndAwaitResponse(
-      hAfter.page,
+    const res2 = makeResponse(
+      makeRequest(SECURITY_POLICY_URL),
+      404,
+      jsonError("ENTERPRISE_MODE_DISABLED"),
+    );
+    let staggeredDone = false;
+    const staggeredPromise = runAndAwaitResponse(
+      hStaggered.page,
       (res) =>
         res.request().method() === "GET" &&
         new URL(res.url()).pathname ===
           "/v0/tenants/tenant_acme/enterprise/security-policy",
-      async () => undefined,
-      { description: "security-policy", timeoutMs: 500 },
-    );
-    setTimeout(() => hAfter.emitResponse(afterRes), 10);
-    expect(await afterPromise).toBe(afterRes);
-    expect(hAfter.activeListenerCount()).toBe(0);
+      async () => {
+        hStaggered.emitResponse(res1);
+      },
+      { count: 2, description: "security-policy", timeoutMs: 500 },
+    ).then((responses) => {
+      staggeredDone = true;
+      return responses;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(staggeredDone).toBe(false);
 
-    // 3. Times out cleanly with description and detaches listener.
+    hStaggered.emitResponse(res2);
+    expect(await staggeredPromise).toEqual([res1, res2]);
+    expect(staggeredDone).toBe(true);
+    expect(hStaggered.activeListenerCount()).toBe(0);
+    expect(hStaggered.offCalls).toHaveLength(hStaggered.onCalls.length);
+
+    // 3. Times out cleanly with description + progress count and detaches listener.
     const hTimeout = createFakePage();
     await expect(
       runAndAwaitResponse(
@@ -1139,7 +1205,7 @@ describe("runAndAwaitResponse (cancellable response wait)", () => {
         async () => undefined,
         { description: "local-models", timeoutMs: 25 },
       ),
-    ).rejects.toThrow(/Timed out after 25ms waiting for local-models/);
+    ).rejects.toThrow(/Timed out after 25ms waiting for local-models \(0\/1\)/);
     expect(hTimeout.activeListenerCount()).toBe(0);
     expect(hTimeout.offCalls).toHaveLength(hTimeout.onCalls.length);
 

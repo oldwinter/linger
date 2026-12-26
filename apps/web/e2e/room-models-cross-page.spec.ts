@@ -7,6 +7,7 @@ import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client
 import {
   buildMetrics,
   installComputerProbes,
+  navigateAndAwaitEnterprise,
   runAndAwaitResponse,
   runWithModelErrorObservation,
 } from "./local-model-test-support";
@@ -58,23 +59,23 @@ async function signIn(page: Page, tenantId: string) {
   const isLocalOrigin = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
     new URL(page.url()).hostname,
   );
-  const doLogin = async () => {
-    await page.getByRole("button", { name: "Log in", exact: true }).click();
-    await expect(page).toHaveURL(/\/t\/[^/]+\//);
-  };
-  if (isLocalOrigin) {
-    await runAndAwaitResponse(
-      page,
-      (response) =>
-        response.request().method() === "GET" &&
-        new URL(response.url()).pathname ===
-          `/v0/tenants/${tenantId}/enterprise/security-policy`,
-      doLogin,
-      { description: `/v0/tenants/${tenantId}/enterprise/security-policy` },
-    );
-  } else {
-    await doLogin();
-  }
+  // Seeded chat room landing mounts both AirgapProvider (local hosts) and
+  // lazy ComposerPrivacyShield (all hosts), each issuing security-policy.
+  await runAndAwaitResponse(
+    page,
+    (response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname ===
+        `/v0/tenants/${tenantId}/enterprise/security-policy`,
+    async () => {
+      await page.getByRole("button", { name: "Log in", exact: true }).click();
+      await expect(page).toHaveURL(/\/t\/[^/]+\//);
+    },
+    {
+      count: isLocalOrigin ? 2 : 1,
+      description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
+    },
+  );
 }
 
 function absentFirstLocalModelsSnapshot(
@@ -365,8 +366,13 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
       const expectedPillTitle = `${expectedModelLabel} · Thinking: Extra`;
 
       await test.step("Open the non-Pi Agent direct Room and record the baseline model pill", async () => {
-        await settleObservedRequests();
-        await page.goto(directRoomPath);
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          directRoomPath,
+          { requirePolicy: true, settleObservedRequests },
+          () => page.goto(directRoomPath),
+        );
         await expect(
           page.getByRole("textbox", { name: "Message Room", exact: true }),
         ).toBeVisible();

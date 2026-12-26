@@ -325,11 +325,13 @@ export async function navigateAndAwaitEnterprise(
   targetUrl: string,
   {
     includeStatus = false,
+    policyCount,
     requirePolicy = false,
     settleObservedRequests,
     timeoutMs = 15_000,
   }: {
     includeStatus?: boolean;
+    policyCount?: number;
     requirePolicy?: boolean;
     settleObservedRequests: () => Promise<void>;
     timeoutMs?: number;
@@ -340,13 +342,20 @@ export async function navigateAndAwaitEnterprise(
   const beforeNoHash = stripHash(page.url());
   const resolvedTarget = new URL(targetUrl, page.url());
   const targetNoHash = stripHash(resolvedTarget.href);
-  const remaining = new Set<string>();
+  const remaining = new Map<string, number>();
+  const addExpected = (path: string, count: number) => {
+    if (count > 0) remaining.set(path, (remaining.get(path) ?? 0) + count);
+  };
   if (includeStatus) {
-    remaining.add(`/v0/tenants/${tenantId}/enterprise/status`);
+    addExpected(`/v0/tenants/${tenantId}/enterprise/status`, 1);
   }
-  if (requirePolicy || isLocalHost(resolvedTarget.hostname)) {
-    remaining.add(`/v0/tenants/${tenantId}/enterprise/security-policy`);
-  }
+  const expectedPolicyCount =
+    policyCount ??
+    (isLocalHost(resolvedTarget.hostname) ? 1 : 0) + (requirePolicy ? 1 : 0);
+  addExpected(
+    `/v0/tenants/${tenantId}/enterprise/security-policy`,
+    expectedPolicyCount,
+  );
   if (remaining.size === 0) {
     await navigate();
     return;
@@ -417,7 +426,11 @@ export async function navigateAndAwaitEnterprise(
       }
     }
     if (!postCommitRequests.has(req) || req.method() !== "GET") return;
-    if (!remaining.delete(pathOf(res.url()))) return;
+    const p = pathOf(res.url());
+    const left = remaining.get(p);
+    if (left === undefined) return;
+    if (left <= 1) remaining.delete(p);
+    else remaining.set(p, left - 1);
     if (remaining.size === 0) resolveMatched();
   };
 
@@ -436,8 +449,11 @@ export async function navigateAndAwaitEnterprise(
         }),
       ]);
       if (timedOut) {
+        const missing = [...remaining.entries()]
+          .map(([p, n]) => (n > 1 ? `${p} (x${n})` : p))
+          .join(", ");
         throw new Error(
-          `Timed out after ${timeoutMs}ms waiting for post-commit enterprise responses: ${[...remaining].join(", ")}`,
+          `Timed out after ${timeoutMs}ms waiting for post-commit enterprise responses: ${missing}`,
         );
       }
     }
@@ -455,30 +471,35 @@ export async function runAndAwaitResponse(
   predicate: (response: Response) => boolean,
   action: () => Promise<unknown>,
   {
+    count = 1,
     description = "matching response",
     timeoutMs = 15_000,
-  }: { description?: string; timeoutMs?: number } = {},
-): Promise<Response> {
-  let matched: Response | undefined;
-  let resolveMatched!: (res: Response) => void;
-  const matchedPromise = new Promise<Response>((resolve) => {
+  }: { count?: number; description?: string; timeoutMs?: number } = {},
+): Promise<Response[]> {
+  if (count <= 0) {
+    await action();
+    return [];
+  }
+  const matched: Response[] = [];
+  let resolveMatched!: (responses: Response[]) => void;
+  const matchedPromise = new Promise<Response[]>((resolve) => {
     resolveMatched = resolve;
   });
   const onResponse = (res: Response) => {
-    if (matched) return;
+    if (matched.length >= count) return;
     try {
       if (!predicate(res)) return;
     } catch {
       return;
     }
-    matched = res;
-    resolveMatched(res);
+    matched.push(res);
+    if (matched.length === count) resolveMatched(matched);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     page.on("response", onResponse);
     await action();
-    if (matched) return matched;
+    if (matched.length >= count) return matched;
     const result = await Promise.race([
       matchedPromise,
       new Promise<typeof TIMED_OUT>((resolve) => {
@@ -487,7 +508,7 @@ export async function runAndAwaitResponse(
     ]);
     if (result === TIMED_OUT) {
       throw new Error(
-        `Timed out after ${timeoutMs}ms waiting for ${description}`,
+        `Timed out after ${timeoutMs}ms waiting for ${description} (${matched.length}/${count})`,
       );
     }
     return result;
