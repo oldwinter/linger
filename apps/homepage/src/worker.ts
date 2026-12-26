@@ -316,42 +316,55 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
       },
     };
 
-    const settledFetches = await Promise.allSettled([
-      fetchUpstreamWithRetry(
-        fetchImpl,
-        manifestUrl,
-        requestInit,
-        upstreamRetryOptions,
-      ),
-      fetchUpstreamWithRetry(
-        fetchImpl,
-        sigUrl,
-        requestInit,
-        upstreamRetryOptions,
-      ),
-      fetchUpstreamWithRetry(
-        fetchImpl,
-        sumsUrl,
-        requestInit,
-        upstreamRetryOptions,
-      ),
-    ]);
-    const failedFetch = settledFetches.find(
-      (result): result is PromiseRejectedResult => result.status === "rejected",
-    );
-    if (failedFetch) {
-      await Promise.all(
-        settledFetches.map((result) =>
-          result.status === "fulfilled"
-            ? cancelResponseBody(result.value)
-            : Promise.resolve(),
+    const fetchedResponses = new Set<Response>();
+    let fetchFailed = false;
+    const trackFetchedResponse = (fetchPromise: Promise<Response>) =>
+      fetchPromise.then(async (response) => {
+        if (fetchFailed) {
+          await cancelResponseBody(response);
+        } else {
+          fetchedResponses.add(response);
+        }
+        return response;
+      });
+
+    let manifestRes: Response;
+    let sigRes: Response;
+    let sumsRes: Response;
+    try {
+      [manifestRes, sigRes, sumsRes] = await Promise.all([
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            manifestUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
         ),
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            sigUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
+        ),
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            sumsUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
+        ),
+      ]);
+    } catch (error) {
+      fetchFailed = true;
+      await Promise.all(
+        [...fetchedResponses].map((response) => cancelResponseBody(response)),
       );
-      throw failedFetch.reason;
+      throw error;
     }
-    const [manifestRes, sigRes, sumsRes] = settledFetches.map(
-      (result) => (result as PromiseFulfilledResult<Response>).value,
-    ) as [Response, Response, Response];
 
     const settledReads = await Promise.allSettled([
       readBoundedBytes(manifestRes, MAX_MANIFEST_BYTES, "manifest.json"),

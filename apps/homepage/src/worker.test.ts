@@ -1274,4 +1274,61 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(siblingSig.isCancelled()).toBe(true);
     expect(siblingSums.isCancelled()).toBe(true);
   });
+
+  it("fails fast when one asset fetch rejects while a sibling is still pending", async () => {
+    let releaseSignature!: (response: Response) => void;
+    const pendingSignature = new Promise<Response>((resolve) => {
+      releaseSignature = resolve;
+    });
+    let lateSignatureCancelled = false;
+    const lateSignature = new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          lateSignatureCancelled = true;
+        },
+      }),
+      { status: 200 },
+    );
+
+    const worker = createHomepageWorker({
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/releases/latest")) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location:
+                "https://github.com/oldwinter/linger/releases/tag/v0.14.9",
+            },
+          });
+        }
+        if (url.endsWith("/manifest.json")) {
+          throw new TypeError("manifest connection reset");
+        }
+        if (url.endsWith("/manifest.json.sig")) return pendingSignature;
+        return new Response("checksums", { status: 200 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 0,
+    });
+
+    const pendingResult = worker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    const result = await Promise.race([
+      pendingResult.then((response) => response.status),
+      new Promise<number>((resolve) => setTimeout(() => resolve(599), 250)),
+    ]);
+    expect(result).toBe(503);
+
+    releaseSignature(lateSignature);
+    await pendingResult;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(lateSignatureCancelled).toBe(true);
+  });
 });
