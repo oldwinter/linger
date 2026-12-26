@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
+import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
 import type { OpenKitchenSnapshot } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
@@ -1115,6 +1116,427 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
         fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
       }
     }
+  });
+
+  it("normalizes pending takeover hint capsules fail-closed and forwards hint actions over IPC", async () => {
+    const cleanSnap = normalizeOpenKitchenSnapshot({
+      available: true,
+      updated_at: "2026-12-25T14:00:00Z",
+      sessions: [],
+      human_takeover: {
+        status: "monitoring",
+        paused: false,
+        manual_hold: false,
+        remaining_ms: 0,
+        resume_delay_ms: 3000,
+        active_operations: 1,
+        updated_at: "2026-12-25T14:00:00Z",
+        pending_capsule: {
+          capsule_id: "cap-1",
+          pause_id: "pause-1",
+          room_id: "room-bi",
+          app_bundle_id: "com.acme.bi",
+          app_name: "BI Studio",
+          window_title_pattern: "Quarterly*",
+          summary: "In BI Studio: opened Last Month",
+          sensitive_skipped: false,
+        },
+        last_capsule_outcome: {
+          pause_id: "pause-1",
+          room_id: "room-bi",
+          sensitive_skipped: false,
+          has_capsule: true,
+        },
+      },
+    });
+    expect(cleanSnap.humanTakeover?.pendingCapsule).toMatchObject({
+      capsuleId: "cap-1",
+      roomId: "room-bi",
+      appBundleId: "com.acme.bi",
+      summary: "In BI Studio: opened Last Month",
+      sensitiveSkipped: false,
+    });
+
+    // Fail-closed: if daemon marks sensitive_skipped=true, pendingCapsule is dropped.
+    const sensitiveSnap = normalizeOpenKitchenSnapshot({
+      available: true,
+      updated_at: "2026-12-25T14:00:00Z",
+      sessions: [],
+      human_takeover: {
+        status: "monitoring",
+        paused: false,
+        manual_hold: false,
+        remaining_ms: 0,
+        resume_delay_ms: 3000,
+        active_operations: 1,
+        updated_at: "2026-12-25T14:00:00Z",
+        pending_capsule: {
+          capsule_id: "cap-secret",
+          summary: "Should never pass",
+          sensitive_skipped: true,
+        },
+        last_capsule_outcome: {
+          pause_id: "pause-2",
+          room_id: "room-sec",
+          sensitive_skipped: true,
+          has_capsule: false,
+        },
+      },
+    });
+    expect(sensitiveSnap.humanTakeover?.pendingCapsule).toBeUndefined();
+    expect(
+      sensitiveSnap.humanTakeover?.lastCapsuleOutcome?.sensitiveSkipped,
+    ).toBe(true);
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              hint: {
+                id: "hint-1",
+                app_bundle_id: "com.acme.bi",
+                window_title_pattern: "Quarterly*",
+                concise_hint: "In BI Studio: opened Last Month",
+                created_at: "2026-12-25T14:00:00Z",
+                last_used_at: "2026-12-25T14:00:00Z",
+                use_count: 1,
+              },
+              snapshot: {
+                available: true,
+                updated_at: "2026-12-25T14:00:01Z",
+                sessions: [],
+              },
+            },
+          },
+        };
+      },
+    });
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+    );
+    try {
+      const sendInput = handlers.get(IPC.openKitchenSendInput);
+      expect(sendInput).toBeDefined();
+      const res = (await sendInput!({
+        sessionId: "cua:human-takeover",
+        input: {
+          type: "human_takeover_hint_action",
+          action: "remember",
+          capsuleId: "cap-1",
+          roomId: "room-bi",
+        },
+      })) as { ok: boolean; hint?: { id: string } };
+      expect(res.ok).toBe(true);
+      expect(res.hint?.id).toBe("hint-1");
+      expect(calls).toEqual([
+        {
+          method: "POST",
+          path: "/open-kitchen/human-takeover/hints/remember",
+          body: { capsule_id: "cap-1", room_id: "room-bi" },
+        },
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("reapplies the original rules when edits are reverted during a pending sync", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sending = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const writes: unknown[] = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (_method, _path, body) => {
+        writes.push(body);
+        if (writes.length === 2) {
+          started();
+          await pending;
+        }
+        return { status: 200, body: { ok: true } };
+      },
+    });
+    const initial = [
+      { id: "one", pattern: "com.example.mail", policy: "block_all" },
+    ] as const;
+    await bridge.syncPrivacyExclusions(initial);
+    const clearing = bridge.syncPrivacyExclusions([]);
+    await sending;
+    const reverted = bridge.syncPrivacyExclusions(initial);
+    release();
+    await Promise.all([clearing, reverted]);
+    expect(writes).toEqual([
+      { exclusions: initial },
+      { exclusions: [] },
+      { exclusions: initial },
+    ]);
+  });
+
+  it("drops a delayed hint list from a previous daemon", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let daemon = "first";
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (_method, path) => {
+        if (path.endsWith("/hints")) {
+          await pending;
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                hints: [
+                  {
+                    id: "old",
+                    app_bundle_id: "com.example.mail",
+                    concise_hint: "Open folder",
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: daemon,
+              state_seq: 1,
+              sessions: [],
+            },
+          },
+        };
+      },
+    });
+    await bridge.getState();
+    const result = bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "list",
+    });
+    daemon = "second";
+    await bridge.getState();
+    release();
+    expect(await result).toEqual({ ok: false, code: "DAEMON_REPLACED" });
+  });
+
+  it("syncs #1952 Point & Chat Privacy Shield exclusions on startup, live edits, failure retry, and daemon restart", async () => {
+    let rules: PointChatPrivacyExclusion[] = [
+      { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+    ];
+    let daemonInstanceId = "ht-daemon-1";
+    let stateSeq = 1;
+    let failNextPut = false;
+    const putPayloads: unknown[] = [];
+
+    const bridge = new OpenKitchenBridge({
+      getPrivacyExclusions: () => rules,
+      requestDaemon: async (method, reqPath, body) => {
+        if (
+          method === "PUT" &&
+          reqPath === "/open-kitchen/human-takeover/privacy-exclusions"
+        ) {
+          if (failNextPut) {
+            failNextPut = false;
+            throw new Error("daemon restarting");
+          }
+          putPayloads.push(body);
+          return {
+            status: 200,
+            body: { ok: true, data: { count: rules.length } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: daemonInstanceId,
+              state_seq: stateSeq++,
+              sessions: [],
+              updated_at: "2026-12-25T14:10:00Z",
+            },
+          },
+        };
+      },
+    });
+
+    // 1. Initial getState triggers automatic startup sync to daemon.
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toEqual([
+      {
+        exclusions: [
+          { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        ],
+      },
+    ]);
+
+    // 2. Repeated getState with unchanged rules is deduplicated.
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toHaveLength(1);
+
+    // 3. Transient failure does not poison cache and retries cleanly.
+    rules = [
+      { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+      { id: "r2", pattern: "*Salary*", policy: "no_screenshot" },
+    ];
+    failNextPut = true;
+    expect(await bridge.syncPrivacyExclusions()).toBe(false);
+    expect(putPayloads).toHaveLength(1);
+
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toHaveLength(2);
+    expect(putPayloads[1]).toEqual({
+      exclusions: [
+        { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        { id: "r2", pattern: "*Salary*", policy: "no_screenshot" },
+      ],
+    });
+
+    // 4. Daemon restart (new daemonInstanceId) invalidates cached sync and
+    // re-pushes active Privacy Shield rules automatically.
+    daemonInstanceId = "ht-daemon-2";
+    stateSeq = 1;
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toHaveLength(3);
+    expect(putPayloads[2]).toEqual(putPayloads[1]);
+
+    // 5. Clearing all exclusions pushes an empty list so daemon drops stale rules.
+    rules = [];
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toHaveLength(4);
+    expect(putPayloads[3]).toEqual({ exclusions: [] });
+  });
+
+  it("forwards roomId for list, delete, and clear_all takeover hint actions (P2-4)", async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return { status: 200, body: { ok: true, data: { hints: [] } } };
+      },
+    });
+
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "list",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "list",
+      agentId: "agent-1",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "delete",
+      hintId: "hint-42",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "clear_all",
+      roomId: "room-A",
+    });
+
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        path: "/open-kitchen/human-takeover/hints?room_id=room-A",
+        body: undefined,
+      },
+      {
+        method: "GET",
+        path: "/open-kitchen/human-takeover/hints?agent_id=agent-1&room_id=room-A",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        path: "/open-kitchen/human-takeover/hints/delete",
+        body: { hint_id: "hint-42", room_id: "room-A" },
+      },
+      {
+        method: "POST",
+        path: "/open-kitchen/human-takeover/hints/delete",
+        body: { clear_all: true, room_id: "room-A" },
+      },
+    ]);
+  });
+
+  it("syncs explicit fail_closed=true when Point & Chat privacyExclusions config is corrupted (P2-5)", async () => {
+    let corrupted = true;
+    let rules: PointChatPrivacyExclusion[] = [];
+    const putPayloads: unknown[] = [];
+
+    const bridge = new OpenKitchenBridge({
+      getPrivacyExclusions: () => rules,
+      isPrivacyExclusionsCorrupted: () => corrupted,
+      requestDaemon: async (method, reqPath, body) => {
+        if (
+          method === "PUT" &&
+          reqPath === "/open-kitchen/human-takeover/privacy-exclusions"
+        ) {
+          putPayloads.push(body);
+          return {
+            status: 200,
+            body: { ok: true, data: { count: 0, fail_closed: corrupted } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: "ht-corrupt-1",
+              state_seq: 1,
+              sessions: [],
+              updated_at: "2026-12-26T14:00:00Z",
+            },
+          },
+        };
+      },
+    });
+
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toEqual([{ exclusions: [], fail_closed: true }]);
+
+    // Once user saves a clean exclusion list and corruption clears, bridge
+    // re-syncs normal exclusions without fail_closed.
+    corrupted = false;
+    rules = [{ id: "r1", pattern: "com.corp.payroll", policy: "block_all" }];
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toEqual([
+      { exclusions: [], fail_closed: true },
+      {
+        exclusions: [
+          { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        ],
+      },
+    ]);
   });
 
   it("rejects stop_control without pauseId at IPC unless reason is listener_unavailable with faultStopToken (P1-09)", async () => {

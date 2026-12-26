@@ -190,6 +190,22 @@ const takeoverInputSchema = z
             }
           }
         }),
+      z
+        .object({
+          type: z.literal("human_takeover_hint_action"),
+          action: z.enum([
+            "remember",
+            "dismiss",
+            "list",
+            "delete",
+            "clear_all",
+          ]),
+          capsuleId: z.string().trim().min(1).max(160).optional(),
+          hintId: z.string().trim().min(1).max(160).optional(),
+          roomId: z.string().trim().min(1).max(160).optional(),
+          agentId: z.string().trim().min(1).max(160).optional(),
+        })
+        .strict(),
     ]),
   })
   .strict();
