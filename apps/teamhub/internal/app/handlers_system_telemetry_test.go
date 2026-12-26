@@ -1,18 +1,25 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -126,4 +133,371 @@ func TestWriteSystemTelemetryFailureMapping(t *testing.T) {
 	if status != http.StatusBadGateway || body.Error.Code != "SYSTEM_TELEMETRY_FAILED" {
 		t.Fatalf("failed -> status=%d code=%s", status, body.Error.Code)
 	}
+}
+
+func TestSystemTelemetryFailureCancellationAndMapping(t *testing.T) {
+	wrappedProbeCancel := fmt.Errorf("system telemetry probe: %w", &url.Error{
+		Op:  "Get",
+		URL: "http://agent-service/v1/tenants/tenant_1/owners/actor_owner/local-computers/computer_1/system-telemetry",
+		Err: context.Canceled,
+	})
+	wrappedProbeTimeout := fmt.Errorf("system telemetry probe: %w", &url.Error{
+		Op:  "Get",
+		URL: "http://agent-service/v1/tenants/tenant_1/owners/actor_owner/local-computers/computer_1/system-telemetry",
+		Err: context.DeadlineExceeded,
+	})
+
+	for _, tc := range []struct {
+		name            string
+		requestCanceled bool
+		requestDeadline bool
+		err             error
+		wantCanceled    bool
+		wantStatus      int
+		wantCode        string
+		wantLogLevel    string
+		wantLogMsg      string
+	}{
+		{
+			name:            "client canceled bare error",
+			requestCanceled: true,
+			err:             context.Canceled,
+			wantCanceled:    true,
+			wantLogLevel:    "INFO",
+			wantLogMsg:      "system_telemetry.canceled",
+		},
+		{
+			name:            "client canceled wrapped probe url error",
+			requestCanceled: true,
+			err:             wrappedProbeCancel,
+			wantCanceled:    true,
+			wantLogLevel:    "INFO",
+			wantLogMsg:      "system_telemetry.canceled",
+		},
+		{
+			name:            "client canceled joined cancellations",
+			requestCanceled: true,
+			err:             errors.Join(context.Canceled, fmt.Errorf("probe: %w", context.Canceled)),
+			wantCanceled:    true,
+			wantLogLevel:    "INFO",
+			wantLogMsg:      "system_telemetry.canceled",
+		},
+		{
+			name:         "upstream canceled while request live",
+			err:          context.Canceled,
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:         "upstream wrapped cancel while request live",
+			err:          wrappedProbeCancel,
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:            "mixed failure during client cancel stays visible",
+			requestCanceled: true,
+			err:             errors.Join(context.Canceled, errors.New("probe boom")),
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:         "real probe failure",
+			err:          errors.New("probe boom"),
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.failed",
+		},
+		{
+			name:            "real probe failure during client cancel stays visible",
+			requestCanceled: true,
+			err:             errors.New("probe boom"),
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.failed",
+		},
+		{
+			name:         "refusal failure",
+			err:          &roomagent.SystemTelemetryError{Code: "SYSTEM_TELEMETRY_FAILED", Message: "probe err"},
+			wantStatus:   http.StatusBadGateway,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeFailed),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.refused",
+		},
+		{
+			name:         "probe deadline exceeded",
+			err:          wrappedProbeTimeout,
+			wantStatus:   http.StatusGatewayTimeout,
+			wantCode:     string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel: "WARN",
+			wantLogMsg:   "system_telemetry.timeout",
+		},
+		{
+			name:            "request deadline exceeded",
+			requestDeadline: true,
+			err:             context.DeadlineExceeded,
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+		{
+			name:            "deadline exceeded while request canceled still maps 504",
+			requestCanceled: true,
+			err:             context.DeadlineExceeded,
+			wantStatus:      http.StatusGatewayTimeout,
+			wantCode:        string(httpapi.SystemTelemetryErrorCodeTimeout),
+			wantLogLevel:    "WARN",
+			wantLogMsg:      "system_telemetry.timeout",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.requestCanceled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			} else if tc.requestDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+
+			var logs bytes.Buffer
+			application := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v0/tenants/tenant_1/local-computers/computer_1/system-telemetry", nil).WithContext(ctx)
+			c.Set("request_id", "req_tel_test")
+
+			application.writeSystemTelemetryFailure(c, "computer_1", tc.err)
+
+			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+			if len(lines) != 1 || lines[0] == "" {
+				t.Fatalf("expected 1 log entry, got %d: %s", len(lines), logs.String())
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+				t.Fatalf("decode log %q: %v", lines[0], err)
+			}
+			if entry["level"] != tc.wantLogLevel || entry["msg"] != tc.wantLogMsg {
+				t.Fatalf("log = (level=%v msg=%v), want (level=%s msg=%s); full=%s", entry["level"], entry["msg"], tc.wantLogLevel, tc.wantLogMsg, logs.String())
+			}
+
+			if tc.wantCanceled {
+				if c.Writer.Written() || recorder.Body.Len() != 0 {
+					t.Fatalf("canceled request wrote response: status=%d body=%s", recorder.Code, recorder.Body.String())
+				}
+				if !c.IsAborted() || !c.GetBool("request_canceled") {
+					t.Fatalf("canceled request not marked aborted/request_canceled: aborted=%v canceled=%v", c.IsAborted(), c.GetBool("request_canceled"))
+				}
+				if entry["outcome"] != "request_canceled" || entry["request_id"] != "req_tel_test" || entry["computer_id"] != "computer_1" {
+					t.Fatalf("unexpected cancellation log fields: %v", entry)
+				}
+				if strings.Contains(logs.String(), `"level":"WARN"`) || strings.Contains(logs.String(), "system_telemetry.failed") {
+					t.Fatalf("client cancellation emitted failure warning: %s", logs.String())
+				}
+				return
+			}
+
+			if c.GetBool("request_canceled") {
+				t.Fatalf("non-client-cancel error unexpectedly marked request_canceled: logs=%s", logs.String())
+			}
+			if recorder.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tc.wantStatus, recorder.Body.String())
+			}
+			var body httpapi.ErrorResponse
+			if decErr := json.Unmarshal(recorder.Body.Bytes(), &body); decErr != nil {
+				t.Fatalf("decode response %s: %v", recorder.Body.String(), decErr)
+			}
+			if body.Error.Code != tc.wantCode {
+				t.Fatalf("error code = %s, want %s", body.Error.Code, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestSystemTelemetryClientCancellationHTTPRequestLog(t *testing.T) {
+	now := time.Now().UTC()
+	onlineComputer := agentruntimestate.LocalComputer{
+		ComputerID:  "computer_1",
+		DisplayName: "Mac mini M6",
+		Status:      "online",
+		LastSeenAt:  &now,
+		Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_1", OwnerActorID: "actor_owner"},
+	}
+
+	newEngine := func(application *App) *gin.Engine {
+		engine := gin.New()
+		engine.Use(application.requestContext())
+		engine.Use(func(c *gin.Context) {
+			c.Set(principalKey, principal{
+				Session: store.GetActiveSessionRow{
+					AccountID:     "acct_owner",
+					HumanTenantID: "tenant_1",
+					HumanActorID:  "actor_owner",
+				},
+			})
+			c.Next()
+		})
+		engine.GET("/v0/tenants/:tenantId/local-computers/:computerId/system-telemetry", application.getLocalComputerSystemTelemetry)
+		return engine
+	}
+
+	parseLogEntries := func(t *testing.T, raw string) []map[string]any {
+		t.Helper()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		lines := strings.Split(trimmed, "\n")
+		entries := make([]map[string]any, 0, len(lines))
+		for _, line := range lines {
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("decode log line %q: %v", line, err)
+			}
+			entries = append(entries, entry)
+		}
+		return entries
+	}
+
+	t.Run("client cancels in-flight HTTP gateway probe", func(t *testing.T) {
+		probeStarted := make(chan struct{})
+		releaseUpstream := make(chan struct{})
+		var startOnce sync.Once
+		upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			startOnce.Do(func() { close(probeStarted) })
+			select {
+			case <-r.Context().Done():
+			case <-releaseUpstream:
+			}
+		}))
+		defer upstream.Close()
+		defer close(releaseUpstream)
+
+		gateway, err := roomagent.NewHTTPGateway(upstream.URL, "secret-token", upstream.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var logs bytes.Buffer
+		application := &App{
+			logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
+			localComputers: gateway,
+			localComputerGetter: func(_ context.Context, _ string) (agentruntimestate.LocalComputer, error) {
+				return onlineComputer, nil
+			},
+		}
+		engine := newEngine(application)
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v0/tenants/tenant_1/local-computers/computer_1/system-telemetry", nil).WithContext(reqCtx)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			engine.ServeHTTP(recorder, req)
+		}()
+
+		select {
+		case <-probeStarted:
+			cancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for system telemetry probe to start")
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled handler to return")
+		}
+
+		if recorder.Body.Len() != 0 {
+			t.Fatalf("canceled request wrote body: %s", recorder.Body.String())
+		}
+
+		entries := parseLogEntries(t, logs.String())
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 log entries (handler + http request), got %d: %s", len(entries), logs.String())
+		}
+		var sawHandlerCancel, sawHTTPRequestCancel bool
+		for _, entry := range entries {
+			if entry["level"] != "INFO" {
+				t.Fatalf("unexpected non-INFO log on client cancel: %v", entry)
+			}
+			if entry["msg"] == "system_telemetry.failed" {
+				t.Fatalf("unexpected system_telemetry.failed log: %v", entry)
+			}
+			if _, hasStatus := entry["status"]; hasStatus {
+				t.Fatalf("canceled request logged HTTP status (must not log 502 or 200): %v", entry)
+			}
+			if entry["msg"] == "system_telemetry.canceled" && entry["outcome"] == "request_canceled" {
+				sawHandlerCancel = true
+			}
+			if entry["msg"] == "http request" && entry["outcome"] == "request_canceled" {
+				sawHTTPRequestCancel = true
+			}
+		}
+		if !sawHandlerCancel || !sawHTTPRequestCancel {
+			t.Fatalf("missing expected cancellation log entries: %s", logs.String())
+		}
+	})
+
+	t.Run("upstream cancel while client request stays active still returns 502 and warns", func(t *testing.T) {
+		var logs bytes.Buffer
+		application := &App{
+			logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			localComputers: &fakeSystemTelemetryManagement{
+				err: fmt.Errorf("system telemetry probe: %w", &url.Error{
+					Op:  "Get",
+					URL: "http://agent-service/system-telemetry",
+					Err: context.Canceled,
+				}),
+			},
+			localComputerGetter: func(_ context.Context, _ string) (agentruntimestate.LocalComputer, error) {
+				return onlineComputer, nil
+			},
+		}
+		engine := newEngine(application)
+
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v0/tenants/tenant_1/local-computers/computer_1/system-telemetry", nil)
+		engine.ServeHTTP(recorder, req)
+
+		if recorder.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502; body=%s", recorder.Code, recorder.Body.String())
+		}
+		var body httpapi.ErrorResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response %s: %v", recorder.Body.String(), err)
+		}
+		if body.Error.Code != string(httpapi.SystemTelemetryErrorCodeFailed) {
+			t.Fatalf("error code = %s, want SYSTEM_TELEMETRY_FAILED", body.Error.Code)
+		}
+
+		entries := parseLogEntries(t, logs.String())
+		var sawWarn, sawHTTP502 bool
+		for _, entry := range entries {
+			if entry["level"] == "WARN" && entry["msg"] == "system_telemetry.failed" {
+				sawWarn = true
+			}
+			if entry["msg"] == "http request" && entry["status"] == float64(http.StatusBadGateway) {
+				sawHTTP502 = true
+			}
+		}
+		if !sawWarn || !sawHTTP502 {
+			t.Fatalf("expected WARN system_telemetry.failed and HTTP 502 log, got: %s", logs.String())
+		}
+	})
 }

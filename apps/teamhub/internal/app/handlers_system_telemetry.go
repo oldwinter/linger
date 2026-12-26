@@ -229,10 +229,22 @@ func (a *App) sampleSystemTelemetryView(ctx context.Context, computer agentrunti
 }
 
 func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err error) {
+	// A client disconnect is expected only if the HTTP request itself was
+	// canceled and every error cause is cancellation. Keep upstream/internal
+	// cancellations on live requests and mixed failures visible.
+	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) && onlyRuntimeCancellation(err) {
+		a.log().Info("system_telemetry.canceled",
+			"request_id", c.GetString("request_id"),
+			"computer_id", computerID,
+			"outcome", "request_canceled")
+		c.Set("request_canceled", true)
+		c.Abort()
+		return
+	}
 	var refusal *roomagent.SystemTelemetryError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		a.logger.Warn("system_telemetry.timeout", "computer_id", computerID)
+		a.log().Warn("system_telemetry.timeout", "computer_id", computerID)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
 	case errors.As(err, &refusal):
 		switch refusal.Code {
@@ -243,11 +255,11 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 		case string(httpapi.SystemTelemetryErrorCodeServiceUnavailable):
 			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeServiceUnavailable)
 		default:
-			a.logger.Warn("system_telemetry.refused", "computer_id", computerID, "refusal_code", refusal.Code)
+			a.log().Warn("system_telemetry.refused", "computer_id", computerID, "refusal_code", refusal.Code)
 			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
 		}
 	default:
-		a.logger.Warn("system_telemetry.failed", "computer_id", computerID, "error", err)
+		a.log().Warn("system_telemetry.failed", "computer_id", computerID, "error", err)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
 	}
 }
