@@ -594,6 +594,7 @@ export const standaloneDaemonConfig = (
       config.displayName || options.defaultDisplayName || "LingerX Gateway",
     standalone_gateway_only: true,
     state_directory: platformPath.join(options.directory, "state"),
+    desktop: {},
     ...(localModels ? { local_models: localModelsConfig(localModels) } : {}),
   };
 };
@@ -1612,6 +1613,25 @@ export class ComputerDaemonModule implements Module {
   }
 
   /**
+   * Stops and terminates an un-enrolled standalone gateway daemon process so a
+   * failed or timed-out standalone startup never leaves an orphan process
+   * holding the state instance lease.
+   */
+  async stopStandaloneGateway(reason = "standalone_rollback"): Promise<void> {
+    clearTimeout(this.#retry);
+    this.#restartPending = false;
+    const config = this.#ctx?.config.get();
+    if (config?.computerId) {
+      return;
+    }
+    this.#launchGeneration += 1;
+    if (this.#child) {
+      await this.#terminate({ shutdownReason: reason });
+    }
+    this.#setState("stopped");
+  }
+
+  /**
    * Ensures the Go daemon is running in zero-DB standalone gateway mode and
    * waits boundedly for the bridge to become ready. Used when entering
    * Standalone Gateway from Setup or cold-booting standalone mode.
@@ -1635,11 +1655,34 @@ export class ComputerDaemonModule implements Module {
     this.#failures = 0;
     this.#startFailures = 0;
     this.#setFailure(undefined);
-    if (!this.#child) {
-      await this.#launch({ allowAttach: true, throwOnFailure: true });
+    let launchedHere = false;
+    try {
+      if (!this.#child) {
+        launchedHere = true;
+        await this.#launch({ allowAttach: true, throwOnFailure: true });
+      }
+      if (this.#state === "ready" && this.#child) return true;
+      const ready = await this.waitUntilReady(timeoutMs);
+      if (!ready) {
+        if (
+          launchedHere ||
+          (this.#child && !this.#ctx.config.get().computerId)
+        ) {
+          await this.stopStandaloneGateway("standalone_start_timeout").catch(
+            () => undefined,
+          );
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (launchedHere || (this.#child && !this.#ctx.config.get().computerId)) {
+        await this.stopStandaloneGateway("standalone_start_failed").catch(
+          () => undefined,
+        );
+      }
+      throw error;
     }
-    if (this.#state === "ready" && this.#child) return true;
-    return this.waitUntilReady(timeoutMs);
   }
 
   async #tryEarlyStartupAttach(

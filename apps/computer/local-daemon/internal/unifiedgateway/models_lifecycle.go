@@ -4,11 +4,21 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
+
+// libraryModelIDPattern matches localmodels.ValidModelID so control-plane
+// download/cancel/remove commands never pass flags (e.g. --help) or path
+// traversal segments into the Python localmodels CLI.
+var libraryModelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`)
+
+func isValidLibraryModelID(id string) bool {
+	return libraryModelIDPattern.MatchString(id)
+}
 
 type ocrLifecycleController interface {
 	LoadModel(ctx context.Context, modelID string) error
@@ -121,8 +131,10 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 // standalone Gateway Console management.
 func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
 	cfg := s.Config()
+	airgapBlocked := s.isAirgapActive()
 	if s.libraryManager != nil {
 		snap := s.libraryManager.CatalogSnapshot(ctx, refresh)
+		snap.AirgapBlocked = airgapBlocked
 		for i := range snap.Models {
 			snap.Models[i].Exposed = cfg.IsModelExposed(snap.Models[i].ID)
 		}
@@ -155,8 +167,9 @@ func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
 		})
 	}
 	return CatalogSnapshot{
-		Available: true,
-		Models:    entries,
+		Available:     true,
+		AirgapBlocked: airgapBlocked,
+		Models:        entries,
 	}
 }
 
@@ -164,7 +177,7 @@ func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
 // TeamHub dependency, honoring Air-Gapped Mode and networkactivity accounting.
 func (s *Service) DownloadModel(ctx context.Context, modelID string) error {
 	id := strings.TrimSpace(modelID)
-	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+	if !isValidLibraryModelID(id) {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
 	if s.isAirgapActive() {
@@ -184,7 +197,7 @@ func (s *Service) DownloadModel(ctx context.Context, modelID string) error {
 // CancelModelDownload cancels an in-progress local model download over control.sock.
 func (s *Service) CancelModelDownload(ctx context.Context, modelID string) error {
 	id := strings.TrimSpace(modelID)
-	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+	if !isValidLibraryModelID(id) {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
 	if s.libraryManager == nil {
@@ -196,8 +209,15 @@ func (s *Service) CancelModelDownload(ctx context.Context, modelID string) error
 // RemoveModel deletes an installed local model from disk over control.sock.
 func (s *Service) RemoveModel(ctx context.Context, modelID string) error {
 	id := strings.TrimSpace(modelID)
-	if id == "" || len(id) > maxModelIDBytes || strings.ContainsAny(id, "\x00\r\n") {
+	if !isValidLibraryModelID(id) {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	if s.limiter != nil && s.limiter.ActiveFor(id) > 0 {
+		return &GatewayError{
+			Code:    "MODEL_BUSY",
+			Message: "Model has active inference requests and cannot be removed right now.",
+			Status:  http.StatusConflict,
+		}
 	}
 	if s.libraryManager == nil {
 		return &GatewayError{Code: "LIBRARY_UNAVAILABLE", Message: "Local model download manager is unavailable.", Status: 503}

@@ -361,6 +361,14 @@ function mapMetrics(raw: RawMetrics | undefined): DesktopUnifiedGatewayMetrics {
   };
 }
 
+interface RawCatalogModelDownload {
+  readonly step?: unknown;
+  readonly done_bytes?: unknown;
+  readonly total_bytes?: unknown;
+  readonly bytes_per_second?: unknown;
+  readonly percent?: unknown;
+}
+
 interface RawCatalogModel {
   readonly id?: unknown;
   readonly name?: unknown;
@@ -372,9 +380,13 @@ interface RawCatalogModel {
   readonly download_bytes?: unknown;
   readonly memory_bytes?: unknown;
   readonly fits?: unknown;
+  readonly fit?: unknown;
+  readonly fits_now?: unknown;
+  readonly best_for_host?: unknown;
   readonly recommended?: unknown;
   readonly installed?: unknown;
   readonly state?: unknown;
+  readonly download?: unknown;
   readonly download_percent?: unknown;
   readonly downloaded_bytes?: unknown;
   readonly total_bytes?: unknown;
@@ -385,8 +397,53 @@ interface RawCatalogModel {
 interface RawCatalogSnapshot {
   readonly available?: unknown;
   readonly airgap_blocked?: unknown;
+  readonly unavailable_reason?: unknown;
   readonly reason?: unknown;
   readonly models?: unknown;
+}
+
+function resolveCatalogModelFits(raw: RawCatalogModel): boolean {
+  if (typeof raw.fits === "boolean") return raw.fits;
+  if (typeof raw.fit === "string") {
+    const normalized = raw.fit.trim().toLowerCase();
+    if (
+      normalized === "gpu" ||
+      normalized === "unified" ||
+      normalized === "system" ||
+      normalized === "fits_comfortably" ||
+      normalized === "tight_fit"
+    ) {
+      return true;
+    }
+    if (normalized === "none" || normalized === "exceeds_budget") {
+      return false;
+    }
+  }
+  if (typeof raw.fits_now === "boolean") return raw.fits_now;
+  return asBool(raw.best_for_host);
+}
+
+function extractCatalogModelError(rawError: unknown): string {
+  if (typeof rawError === "string") return rawError.trim();
+  if (rawError && typeof rawError === "object") {
+    const obj = rawError as Record<string, unknown>;
+    const detail = asString(obj.detail) || asString(obj.message);
+    if (detail) return detail;
+    const code = asString(obj.code);
+    if (code) return code;
+  }
+  return "";
+}
+
+function unwrapCatalogSnapshotPayload(
+  data: unknown,
+): RawCatalogSnapshot | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const record = data as Record<string, unknown>;
+  if (record.catalog && typeof record.catalog === "object") {
+    return record.catalog;
+  }
+  return record;
 }
 
 function mapCatalogModel(
@@ -399,15 +456,24 @@ function mapCatalogModel(
   const contextTokens = asNumber(raw.context_tokens, 0);
   const downloadBytes = asNumber(raw.download_bytes, 0);
   const memoryBytes = asNumber(raw.memory_bytes, 0);
-  const downloadPercent =
-    typeof raw.download_percent === "number" &&
-    Number.isFinite(raw.download_percent)
-      ? raw.download_percent
+  const downloadObj =
+    raw.download && typeof raw.download === "object"
+      ? (raw.download as RawCatalogModelDownload)
       : undefined;
-  const downloadedBytes = asNumber(raw.downloaded_bytes, 0);
-  const totalBytes = asNumber(raw.total_bytes, 0);
-  const speedBps = asNumber(raw.speed_bps, 0);
-  const error = asString(raw.error);
+  const downloadedBytes = asNumber(
+    downloadObj?.done_bytes ?? raw.downloaded_bytes,
+    0,
+  );
+  const totalBytes = asNumber(downloadObj?.total_bytes ?? raw.total_bytes, 0);
+  const speedBps = asNumber(downloadObj?.bytes_per_second ?? raw.speed_bps, 0);
+  const rawPercent = downloadObj?.percent ?? raw.download_percent;
+  const downloadPercent =
+    typeof rawPercent === "number" && Number.isFinite(rawPercent)
+      ? rawPercent
+      : totalBytes > 0 && downloadedBytes > 0
+        ? Math.min(100, Math.round((downloadedBytes * 100) / totalBytes))
+        : undefined;
+  const error = extractCatalogModelError(raw.error);
   return {
     id: asString(raw.id),
     name: asString(raw.name, asString(raw.id)),
@@ -418,7 +484,7 @@ function mapCatalogModel(
     ...(contextTokens > 0 ? { contextTokens } : {}),
     ...(downloadBytes > 0 ? { downloadBytes } : {}),
     ...(memoryBytes > 0 ? { memoryBytes } : {}),
-    fits: asBool(raw.fits),
+    fits: resolveCatalogModelFits(raw),
     recommended: asBool(raw.recommended),
     installed: asBool(raw.installed),
     state: asString(raw.state, "available"),
@@ -436,7 +502,7 @@ function mapCatalogSnapshot(
   if (!raw || typeof raw !== "object") {
     return { available: false, airgapBlocked: false, models: [] };
   }
-  const reason = asString(raw.reason);
+  const reason = asString(raw.unavailable_reason) || asString(raw.reason);
   const modelsRaw = Array.isArray(raw.models)
     ? (raw.models as RawCatalogModel[])
     : [];
@@ -769,10 +835,15 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
         { model_id: modelId },
         { timeoutMs: 30_000 },
       );
-      const env = res.body as ControlEnvelope<RawCatalogSnapshot> | null;
+      const env = res.body as ControlEnvelope<
+        RawCatalogSnapshot | { readonly catalog?: RawCatalogSnapshot }
+      > | null;
       if (res.status >= 200 && res.status < 300 && env?.ok === true) {
         this.#emitActivityChange();
-        return { ok: true, data: mapCatalogSnapshot(env.data) };
+        return {
+          ok: true,
+          data: mapCatalogSnapshot(unwrapCatalogSnapshotPayload(env.data)),
+        };
       }
       const err = extractError(env, "Failed to start local model download.");
       return { ok: false, ...err };
@@ -800,10 +871,15 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
         { model_id: modelId },
         { timeoutMs: 15_000 },
       );
-      const env = res.body as ControlEnvelope<RawCatalogSnapshot> | null;
+      const env = res.body as ControlEnvelope<
+        RawCatalogSnapshot | { readonly catalog?: RawCatalogSnapshot }
+      > | null;
       if (res.status >= 200 && res.status < 300 && env?.ok === true) {
         this.#emitActivityChange();
-        return { ok: true, data: mapCatalogSnapshot(env.data) };
+        return {
+          ok: true,
+          data: mapCatalogSnapshot(unwrapCatalogSnapshotPayload(env.data)),
+        };
       }
       const err = extractError(env, "Failed to cancel local model download.");
       return { ok: false, ...err };

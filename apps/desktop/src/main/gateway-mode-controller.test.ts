@@ -2029,6 +2029,7 @@ describe("GatewayModeController", () => {
     const fake = createFakeTargets();
     let daemonReady = false;
     const ensureStandalone = vi.fn(async () => daemonReady);
+    const stopStandalone = vi.fn(async () => undefined);
     const openForStandaloneUpgrade = vi.fn();
 
     const ctrl = new GatewayModeController({
@@ -2037,6 +2038,7 @@ describe("GatewayModeController", () => {
         daemon: {
           ...fake.targets.daemon!,
           ensureStandaloneGatewayStarted: ensureStandalone,
+          stopStandaloneGateway: stopStandalone,
         },
         setupWindow: { openForStandaloneUpgrade },
       }),
@@ -2044,11 +2046,12 @@ describe("GatewayModeController", () => {
     });
     await ctrl.start(ctx);
 
-    // Failure rolls back standaloneGatewaySetup and appMode cleanly.
+    // Failure rolls back standaloneGatewaySetup, appMode, AND stops spawned standalone daemon (P2-2).
     const failed = await ctrl.enterStandaloneGateway();
     expect(failed.ok).toBe(false);
     expect(config.get().appMode).toBe("full");
     expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_enter_rollback");
 
     // Success transitions cleanly to standalone zero-DB gateway.
     daemonReady = true;
@@ -2071,7 +2074,19 @@ describe("GatewayModeController", () => {
     expect(config.get().standaloneGatewaySetup).toBe(true);
     expect(config.get().appMode).toBe("gateway");
 
-    // completeStandaloneUpgrade flips to full, restores modules, and exits console.
+    // P2-4: If restoring coreModules fails during completeStandaloneUpgrade,
+    // config and state MUST stay cleanly in standalone gateway (no premature commit).
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockRejectedValueOnce(new Error("core module resume failed"));
+    const failedUpgrade = await ctrl.completeStandaloneUpgrade();
+    expect(failedUpgrade.ok).toBe(false);
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+
+    // completeStandaloneUpgrade restores modules and exits console BEFORE committing config.
     const completed = await ctrl.completeStandaloneUpgrade();
     expect(completed.ok).toBe(true);
     expect(config.get().standaloneGatewaySetup).toBe(false);

@@ -4,7 +4,11 @@ import { UNIFIED_GATEWAY_IPC } from "../shared/unified-gateway-api.js";
 import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 const MAX_MODEL_ID_BYTES = 160;
+const LIBRARY_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 
+// General gateway model IDs (exposure, load/unload) permit oMLX slash IDs such
+// as "mlx-community/Qwen3-8B-4bit" while still rejecting leading dashes,
+// traversal segments, backslashes, and control characters.
 const safeModelIdSchema = z
   .string()
   .trim()
@@ -13,7 +17,27 @@ const safeModelIdSchema = z
     (v) => Buffer.byteLength(v, "utf8") <= MAX_MODEL_ID_BYTES,
     "Model ID exceeds 160 bytes",
   )
-  .refine((v) => !v.includes("\0") && !/[\r\n]/.test(v), "Invalid model ID");
+  .refine(
+    (v) =>
+      !v.startsWith("-") &&
+      !v.includes("..") &&
+      !v.includes("\\") &&
+      !v.includes("\0") &&
+      !/[\r\n]/.test(v),
+    "Invalid model ID",
+  );
+
+// Local library mutation IDs (download, cancel-download, remove) match Go's
+// localmodels.ValidModelID strictly so flags and path segments can never enter
+// Python localmodels CLI argv.
+const libraryModelIdSchema = z
+  .string()
+  .trim()
+  .regex(LIBRARY_MODEL_ID_PATTERN, "Invalid local model ID");
+
+export function parseUnifiedGatewayLibraryModelId(input: unknown): string {
+  return libraryModelIdSchema.parse(input);
+}
 
 const configPatchSchema = z
   .object({
@@ -73,13 +97,13 @@ export function registerUnifiedGatewayIpcHandlers(
     bridge.getCatalog(z.boolean().optional().parse(refresh) ?? false),
   );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayDownloadModel, (modelId) =>
-    bridge.downloadModel(safeModelIdSchema.parse(modelId)),
+    bridge.downloadModel(libraryModelIdSchema.parse(modelId)),
   );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayCancelDownload, (modelId) =>
-    bridge.cancelModelDownload(safeModelIdSchema.parse(modelId)),
+    bridge.cancelModelDownload(libraryModelIdSchema.parse(modelId)),
   );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayRemoveModel, (modelId) =>
-    bridge.removeModel(safeModelIdSchema.parse(modelId)),
+    bridge.removeModel(libraryModelIdSchema.parse(modelId)),
   );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayMetrics, () =>
     bridge.getMetrics(),

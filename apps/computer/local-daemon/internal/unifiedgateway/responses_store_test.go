@@ -447,3 +447,291 @@ func TestResponsesStoreConcurrentRaceStress(t *testing.T) {
 		t.Fatalf("corrupted bounds after concurrent stress: len=%d bytes=%d", store.Len(), store.TotalBytes())
 	}
 }
+
+// TestResponsesRejectsDuplicateAndNonCanonicalReservedKeys guards against P1-3:
+// duplicate keys (exact or case-folding) and non-canonical reserved keys must
+// fail closed with 400 and never bypass store:false to populate responsesStore.
+func TestResponsesRejectsDuplicateAndNonCanonicalReservedKeys(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"should not run"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{{
+			ID:             "qwen3.5-9b",
+			Name:           "Qwen 3.5 9B",
+			PiModel:        "local/qwen3.5-9b",
+			State:          "loaded",
+			Engine:         "omlx",
+			BaseURL:        upstream.URL,
+			ServedModel:    "qwen3.5-9b",
+			MaxConcurrency: 4,
+			Installed:      true,
+		}},
+	}
+	svc, err := NewService(Options{
+		StateDirectory: t.TempDir(),
+		Catalog:        cat,
+		AirgapEnabled:  func() bool { return false },
+		DiscoverLANIPs: func() []string { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	port := freeLoopbackPort(t)
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	snap, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	key, _ := svc.SecretAPIKey()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "duplicate_exact_store_key",
+			raw:  `{"model":"qwen3.5-9b","input":"hi","store":false,"store":true}`,
+		},
+		{
+			name: "duplicate_case_folded_store_key",
+			raw:  `{"model":"qwen3.5-9b","input":"hi","store":false,"Store":true}`,
+		},
+		{
+			name: "non_canonical_Store_key",
+			raw:  `{"model":"qwen3.5-9b","input":"hi","Store":false}`,
+		},
+		{
+			name: "non_canonical_Previous_Response_Id",
+			raw:  `{"model":"qwen3.5-9b","input":"hi","Previous_Response_Id":"resp_123"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, snap.Endpoints.OpenAIResponses, strings.NewReader(tc.raw))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("POST /v1/responses: %v", doErr)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s: expected HTTP 400, got %d: %s", tc.name, resp.StatusCode, body)
+			}
+			if svc.responsesStore.Len() != 0 {
+				t.Fatalf("%s: expected responsesStore.Len()==0, got %d", tc.name, svc.responsesStore.Len())
+			}
+		})
+	}
+}
+
+// TestResponsesInFlightLoopbackBlockedFromRepopulatingAfterAirgapClear guards
+// against P2-1: when Airgap clears the cache while a loopback request is in
+// flight, the completing response must NOT write back into responsesStore even
+// if Airgap is toggled back off before completion.
+func TestResponsesInFlightLoopbackBlockedFromRepopulatingAfterAirgapClear(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-race","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"late reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`))
+	}))
+	defer upstream.Close()
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{{
+			ID:             "qwen3.5-9b",
+			Name:           "Qwen 3.5 9B",
+			PiModel:        "local/qwen3.5-9b",
+			State:          "loaded",
+			Engine:         "omlx",
+			BaseURL:        upstream.URL,
+			ServedModel:    "qwen3.5-9b",
+			MaxConcurrency: 4,
+			Installed:      true,
+		}},
+	}
+	svc, err := NewService(Options{
+		StateDirectory: t.TempDir(),
+		Catalog:        cat,
+		AirgapEnabled:  func() bool { return false },
+		DiscoverLANIPs: func() []string { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	port := freeLoopbackPort(t)
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	snap, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	key, _ := svc.SecretAPIKey()
+
+	type callRes struct {
+		status int
+		err    error
+	}
+	done := make(chan callRes, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, snap.Endpoints.OpenAIResponses, strings.NewReader(`{"model":"qwen3.5-9b","input":"in flight"}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			done <- callRes{err: doErr}
+			return
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		done <- callRes{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for in-flight /v1/responses request to reach upstream")
+	}
+
+	// Activate Airgap while the loopback request is suspended -> Clear() bumps gen.
+	svc.SetAirgapEnabled(true)
+	// Also toggle Airgap off again before releasing to prove generation fence alone blocks stale writeback!
+	svc.SetAirgapEnabled(false)
+	close(release)
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("in-flight /v1/responses failed: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", res.status)
+	}
+	if svc.responsesStore.Len() != 0 {
+		t.Fatalf("expected responsesStore.Len()==0 after mid-flight Airgap Clear, got %d", svc.responsesStore.Len())
+	}
+}
+
+type fakeLibraryManager struct {
+	mu          sync.Mutex
+	downloadIDs []string
+	cancelIDs   []string
+	removeIDs   []string
+	catalogSnap CatalogSnapshot
+}
+
+func (f *fakeLibraryManager) CatalogSnapshot(_ context.Context, _ bool) CatalogSnapshot {
+	return f.catalogSnap
+}
+
+func (f *fakeLibraryManager) DownloadModel(_ context.Context, id string) error {
+	f.mu.Lock()
+	f.downloadIDs = append(f.downloadIDs, id)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeLibraryManager) CancelModelDownload(_ context.Context, id string) error {
+	f.mu.Lock()
+	f.cancelIDs = append(f.cancelIDs, id)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeLibraryManager) RemoveModel(_ context.Context, id string) error {
+	f.mu.Lock()
+	f.removeIDs = append(f.removeIDs, id)
+	f.mu.Unlock()
+	return nil
+}
+
+// TestCatalogAirgapFlagValidationAndActiveRemoveBusy guards P1-1 (airgap_blocked),
+// P1-2 (Service-level active slot busy check), and P1-4 (strict ValidModelID).
+func TestCatalogAirgapFlagValidationAndActiveRemoveBusy(t *testing.T) {
+	mgr := &fakeLibraryManager{
+		catalogSnap: CatalogSnapshot{
+			Available: true,
+			Models: []CatalogModelEntry{{
+				ID:        "qwen3.5-9b:4bit",
+				Name:      "Qwen 3.5 9B",
+				Fit:       "unified",
+				State:     "absent",
+				Installed: false,
+			}},
+		},
+	}
+	svc, err := NewService(Options{
+		StateDirectory: t.TempDir(),
+		LibraryManager: mgr,
+		AirgapEnabled:  func() bool { return false },
+		DiscoverLANIPs: func() []string { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	// P1-1: CatalogSnapshot carries live airgap_blocked flag.
+	if snap := svc.Catalog(context.Background(), false); snap.AirgapBlocked {
+		t.Fatal("expected airgap_blocked=false when airgap is disabled")
+	}
+	svc.SetAirgapEnabled(true)
+	if snap := svc.Catalog(context.Background(), false); !snap.AirgapBlocked {
+		t.Fatal("expected airgap_blocked=true when airgap is active")
+	}
+	svc.SetAirgapEnabled(false)
+
+	// P1-4: reject flag-like and path-traversal model IDs before touching LibraryManager.
+	badIDs := []string{"", "--help", "-v", "../etc/passwd", "a/b", "qwen 3.5", ".hidden"}
+	for _, bad := range badIDs {
+		for _, fn := range []struct {
+			op string
+			do func(string) error
+		}{
+			{"download", func(id string) error { return svc.DownloadModel(context.Background(), id) }},
+			{"cancel", func(id string) error { return svc.CancelModelDownload(context.Background(), id) }},
+			{"remove", func(id string) error { return svc.RemoveModel(context.Background(), id) }},
+		} {
+			callErr := fn.do(bad)
+			var gErr *GatewayError
+			if !errors.As(callErr, &gErr) || gErr.Status != http.StatusBadRequest || gErr.Code != "INVALID_MODEL_ID" {
+				t.Fatalf("%s(%q): want 400 INVALID_MODEL_ID, got %v", fn.op, bad, callErr)
+			}
+		}
+	}
+	if len(mgr.downloadIDs) != 0 || len(mgr.cancelIDs) != 0 || len(mgr.removeIDs) != 0 {
+		t.Fatalf("invalid model IDs must never reach LibraryManager: %+v %+v %+v", mgr.downloadIDs, mgr.cancelIDs, mgr.removeIDs)
+	}
+
+	// P1-2: Service.RemoveModel refuses when gateway limiter holds an active slot.
+	releaseSlot, acqErr := svc.limiter.Acquire(context.Background(), "qwen3.5-9b:4bit", 1)
+	if acqErr != nil {
+		t.Fatalf("limiter.Acquire: %v", acqErr)
+	}
+	remErr := svc.RemoveModel(context.Background(), "qwen3.5-9b:4bit")
+	releaseSlot()
+	var gErr *GatewayError
+	if !errors.As(remErr, &gErr) || gErr.Status != http.StatusConflict || gErr.Code != "MODEL_BUSY" {
+		t.Fatalf("RemoveModel during active gateway slot: want 409 MODEL_BUSY, got %v", remErr)
+	}
+	if len(mgr.removeIDs) != 0 {
+		t.Fatalf("RemoveModel must not delegate while active slot held: %+v", mgr.removeIDs)
+	}
+}

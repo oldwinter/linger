@@ -23,6 +23,7 @@ import { GatewayModeController } from "../main/gateway-mode-controller.js";
 import { EventBus, type ModuleContext } from "../main/modules.js";
 import { ResourceManagerBridge } from "../main/resource-manager.js";
 import { IPC } from "../shared/api.js";
+import { UnifiedGatewayBridge } from "../main/unified-gateway.js";
 import { gatewayMessages } from "./gateway.messages.js";
 
 const shellDir = import.meta.dirname;
@@ -2322,7 +2323,16 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     )!;
     expect(installBtn).toBeDefined();
     await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 10));
     expect(downloadModel).toHaveBeenCalledWith("qwen3.5-9b:4bit");
+    // Catalog must remain populated with downloading progress after clicking Install (P1-1).
+    const afterInstallText = collectText(catalogList);
+    expect(afterInstallText).toContain("Qwen 3.5 9B");
+    expect(afterInstallText).toContain("42%");
+    expect(afterInstallText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(afterInstallText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
 
     // Topbar button opens upgrade confirmation modal; confirming invokes upgradeStandaloneToFull.
     await mounted.byId.get("btn-return-full")!.dispatch("click");
@@ -2334,5 +2344,191 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       mounted.byId.get("upgrade-full-modal")!.classList.contains("hidden"),
     ).toBe(true);
+  });
+
+  it("renders real Go control.sock catalog JSON through UnifiedGatewayBridge across install and cancel without clearing catalog (P1-1)", async () => {
+    const goCatalogIdle = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          id: "qwen3.5-9b:4bit",
+          name: "Qwen 3.5 9B",
+          kind: "llm",
+          capabilities: ["chat", "reasoning"],
+          state: "absent",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          context_tokens: 32768,
+          download_bytes: 5_800_000_000,
+          memory_bytes: 7_400_000_000,
+          fit: "unified",
+          downloadable: true,
+          recommended: true,
+          best_for_host: true,
+          exposed: true,
+        },
+        {
+          id: "giant-72b:4bit",
+          name: "Giant 72B",
+          kind: "llm",
+          capabilities: ["chat"],
+          state: "failed",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          fit: "none",
+          downloadable: true,
+          recommended: false,
+          best_for_host: false,
+          exposed: true,
+          error: {
+            code: "DOWNLOAD_FAILED",
+            detail: "Mirror timeout during weight download",
+          },
+        },
+      ],
+    };
+    const goCatalogDownloading = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          ...goCatalogIdle.models[0],
+          state: "downloading",
+          download: {
+            step: "downloading",
+            done_bytes: 2_900_000_000,
+            total_bytes: 5_800_000_000,
+            bytes_per_second: 84_000_000,
+            percent: 50,
+          },
+        },
+        goCatalogIdle.models[1],
+      ],
+    };
+
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (
+          method === "GET" &&
+          reqPath.startsWith("/v1/unified-gateway/catalog")
+        ) {
+          return { status: 200, body: { ok: true, data: goCatalogIdle } };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogDownloading,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/cancel-download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogIdle,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected daemon request ${method} ${reqPath}`);
+      },
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      catalogSnapshot: () => bridge.getCatalog(false),
+      downloadModel: (id) => bridge.downloadModel(id),
+      cancelModelDownload: (id) => bridge.cancelModelDownload(id),
+    });
+
+    await mounted.navItems.get("models")!.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const catalogList = mounted.byId.get("catalog-models-list")!;
+    const initialText = collectText(catalogList);
+    expect(initialText).toContain("Qwen 3.5 9B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(initialText).toContain("Giant 72B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogTight);
+    expect(initialText).toContain("Mirror timeout during weight download");
+    expect(initialText).not.toContain("[object Object]");
+
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const installBtn = findByTestId(
+      catalogList,
+      "install-catalog-model-qwen3.5-9b:4bit",
+    )!;
+    await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const downloadingText = collectText(catalogList);
+    expect(downloadingText).toContain("Qwen 3.5 9B");
+    expect(downloadingText).toContain("50%");
+    expect(downloadingText).toContain(zhCN.gatewayConsole.actionCancelDownload);
+    expect(downloadingText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
+
+    const cancelBtn = findButtonByText(
+      catalogList,
+      zhCN.gatewayConsole.actionCancelDownload,
+    )!;
+    expect(cancelBtn).toBeDefined();
+    await cancelBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const cancelledText = collectText(catalogList);
+    expect(cancelledText).toContain("Qwen 3.5 9B");
+    expect(cancelledText).toContain(zhCN.gatewayConsole.actionInstallModel);
+    expect(cancelledText).not.toContain(zhCN.gatewayConsole.catalogUnavailable);
   });
 });

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -445,8 +444,16 @@ func (a *localModelsCatalogAdapter) CatalogSnapshot(ctx context.Context, refresh
 }
 
 func (a *localModelsCatalogAdapter) DownloadModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if !localmodels.ValidModelID(id) {
+		return &unifiedgateway.GatewayError{
+			Code:    "INVALID_MODEL_ID",
+			Message: "Invalid model ID.",
+			Status:  http.StatusBadRequest,
+		}
+	}
 	if airgap.Enabled() {
-		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "download", modelID)
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "download", id)
 		return &unifiedgateway.GatewayError{
 			Code:    "AIRGAP_BLOCKED",
 			Message: "Air-Gapped Mode is active: downloading local models from the internet is blocked.",
@@ -466,7 +473,7 @@ func (a *localModelsCatalogAdapter) DownloadModel(ctx context.Context, modelID s
 	}
 	refusal, answered := a.library.Act(ctx, localmodels.Action{
 		Name:  localmodels.ActionDownload,
-		Model: modelID,
+		Model: id,
 	}, deadline)
 	if !answered {
 		return &unifiedgateway.GatewayError{
@@ -478,21 +485,18 @@ func (a *localModelsCatalogAdapter) DownloadModel(ctx context.Context, modelID s
 	if refusal != nil {
 		return mapLibraryRefusalError(refusal)
 	}
-	host := resolveModelDownloadHost(a.library.Snapshot(), modelID)
-	networkactivity.Device.RecordTransfer(
-		networkactivity.Scope{},
-		networkactivity.SourceModel,
-		"download",
-		host,
-		0,
-		0,
-		true,
-		"partial",
-	)
 	return nil
 }
 
 func (a *localModelsCatalogAdapter) CancelModelDownload(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if !localmodels.ValidModelID(id) {
+		return &unifiedgateway.GatewayError{
+			Code:    "INVALID_MODEL_ID",
+			Message: "Invalid model ID.",
+			Status:  http.StatusBadRequest,
+		}
+	}
 	if a == nil || a.library == nil {
 		return &unifiedgateway.GatewayError{
 			Code:    "LIBRARY_UNAVAILABLE",
@@ -506,7 +510,7 @@ func (a *localModelsCatalogAdapter) CancelModelDownload(ctx context.Context, mod
 	}
 	refusal, answered := a.library.Act(ctx, localmodels.Action{
 		Name:  localmodels.ActionCancel,
-		Model: modelID,
+		Model: id,
 	}, deadline)
 	if !answered {
 		return &unifiedgateway.GatewayError{
@@ -522,6 +526,14 @@ func (a *localModelsCatalogAdapter) CancelModelDownload(ctx context.Context, mod
 }
 
 func (a *localModelsCatalogAdapter) RemoveModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if !localmodels.ValidModelID(id) {
+		return &unifiedgateway.GatewayError{
+			Code:    "INVALID_MODEL_ID",
+			Message: "Invalid model ID.",
+			Status:  http.StatusBadRequest,
+		}
+	}
 	if a == nil || a.library == nil {
 		return &unifiedgateway.GatewayError{
 			Code:    "LIBRARY_UNAVAILABLE",
@@ -533,10 +545,7 @@ func (a *localModelsCatalogAdapter) RemoveModel(ctx context.Context, modelID str
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	refusal, answered := a.library.Act(ctx, localmodels.Action{
-		Name:  localmodels.ActionRemove,
-		Model: modelID,
-	}, deadline)
+	refusal, answered := a.library.RemoveModelIfIdle(ctx, id, deadline)
 	if !answered {
 		return &unifiedgateway.GatewayError{
 			Code:    "REMOVE_TIMEOUT",
@@ -567,23 +576,6 @@ func mapLibraryRefusalError(refusal *wire.LocalModelActionRefusal) error {
 		Message: msg,
 		Status:  status,
 	}
-}
-
-func resolveModelDownloadHost(snap *wire.LocalModelsSnapshot, modelID string) string {
-	if snap != nil {
-		for _, m := range snap.Models {
-			if strings.TrimSpace(m.ID) == modelID {
-				if parsed, err := url.Parse(strings.TrimSpace(m.SourceURL)); err == nil && parsed.Hostname() != "" {
-					return parsed.Hostname()
-				}
-				if m.Download != nil && strings.EqualFold(strings.TrimSpace(m.Download.Source), "modelscope") {
-					return "modelscope.cn"
-				}
-				break
-			}
-		}
-	}
-	return "huggingface.co"
 }
 
 type speechGatewayAdapter struct {

@@ -16,23 +16,41 @@ func TestLoadStandaloneGatewayOnlyConfig(t *testing.T) {
 	stateDir := filepath.Join(root, "state")
 	configPath := filepath.Join(root, "standalone-config.json")
 
-	// 1. Valid standalone_gateway_only: true without gateway URL or token loads cleanly.
-	valid := fmt.Sprintf(`{"runner_id":"standalone-gateway","display_name":"LingerX Gateway","standalone_gateway_only":true,"state_directory":%q,"workspace_grants":[]}`, stateDir)
-	if err := os.WriteFile(configPath, []byte(valid), 0o600); err != nil {
+	// 1. Valid standalone_gateway_only: true with desktop: {} (matching Desktop's
+	// standaloneDaemonConfig) without gateway URL or token loads with Desktop != nil
+	// so main.go starts desktopBridgeServer (--desktop-socket).
+	validWithDesktop := fmt.Sprintf(`{"runner_id":"standalone-gateway","display_name":"LingerX Gateway","standalone_gateway_only":true,"state_directory":%q,"desktop":{},"workspace_grants":[]}`, stateDir)
+	if err := os.WriteFile(configPath, []byte(validWithDesktop), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := Load(configPath, nil)
 	if err != nil {
-		t.Fatalf("Load valid standalone config: %v", err)
+		t.Fatalf("Load valid standalone config with desktop: %v", err)
 	}
 	if !cfg.StandaloneGatewayOnly {
 		t.Fatalf("expected StandaloneGatewayOnly=true")
+	}
+	if cfg.Desktop == nil {
+		t.Fatalf("expected cfg.Desktop != nil when desktop: {} is present so --desktop-socket starts desktopBridgeServer")
 	}
 	if cfg.GatewayURL != "" || cfg.GatewayToken != "" || len(cfg.Owners) != 0 {
 		t.Fatalf("expected empty gateway fields in standalone mode, got url=%q token=%q owners=%v", cfg.GatewayURL, cfg.GatewayToken, cfg.Owners)
 	}
 	if cfg.ComputerID != "standalone-gateway" || cfg.StateDirectory != stateDir {
 		t.Fatalf("unexpected identity/state: %+v", cfg)
+	}
+
+	// Headless standalone config without desktop section still loads with Desktop == nil.
+	validHeadless := fmt.Sprintf(`{"runner_id":"standalone-gateway","display_name":"LingerX Gateway","standalone_gateway_only":true,"state_directory":%q,"workspace_grants":[]}`, stateDir)
+	if err := os.WriteFile(configPath, []byte(validHeadless), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	headlessCfg, err := Load(configPath, nil)
+	if err != nil {
+		t.Fatalf("Load valid headless standalone config: %v", err)
+	}
+	if !headlessCfg.StandaloneGatewayOnly || headlessCfg.Desktop != nil {
+		t.Fatalf("expected headless standalone config with Desktop==nil, got standalone=%v desktop=%+v", headlessCfg.StandaloneGatewayOnly, headlessCfg.Desktop)
 	}
 
 	// 2. Default (standalone_gateway_only omitted / false) without gateway MUST still fail closed.

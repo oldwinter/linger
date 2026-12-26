@@ -328,6 +328,7 @@ type CatalogModelEntry struct {
 // standalone Gateway Console over control.sock with zero TeamHub dependency.
 type CatalogSnapshot struct {
 	Available         bool                `json:"available"`
+	AirgapBlocked     bool                `json:"airgap_blocked"`
 	UnavailableReason string              `json:"unavailable_reason,omitempty"`
 	Models            []CatalogModelEntry `json:"models"`
 }

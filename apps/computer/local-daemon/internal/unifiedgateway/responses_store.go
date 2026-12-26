@@ -69,6 +69,7 @@ type responseCacheSnapshot struct {
 //   - Enforces hard caps on entry count, per-entry bytes, total bytes, TTL, and chain depth.
 type responsesStore struct {
 	mu            sync.Mutex
+	gen           uint64
 	maxEntries    int
 	maxEntryBytes int
 	maxTotalBytes int
@@ -192,10 +193,54 @@ func (s *responsesStore) Lookup(
 	}, nil
 }
 
+// Generation returns the monotonic cache epoch incremented on every Clear().
+// Request handlers capture it at request entry and pass it to PutIfGen so an
+// in-flight response can never repopulate the cache after Airgap, Stop, Close,
+// or key rotation cleared it.
+func (s *responsesStore) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
 // Put stores one completed conversation snapshot in bounded RAM. Entries that
 // exceed per-entry byte, total byte, message count, or chain depth limits are
 // safely skipped without failing the user's response.
 func (s *responsesStore) Put(
+	id string,
+	keyVersion uint64,
+	boundary string,
+	canonicalModelID string,
+	messages []map[string]any,
+	hasImages bool,
+	depth int,
+	now time.Time,
+) bool {
+	return s.putInternal(false, 0, id, keyVersion, boundary, canonicalModelID, messages, hasImages, depth, now)
+}
+
+// PutIfGen stores one completed conversation snapshot ONLY if no Clear() has
+// occurred since expectedGen was observed.
+func (s *responsesStore) PutIfGen(
+	expectedGen uint64,
+	id string,
+	keyVersion uint64,
+	boundary string,
+	canonicalModelID string,
+	messages []map[string]any,
+	hasImages bool,
+	depth int,
+	now time.Time,
+) bool {
+	return s.putInternal(true, expectedGen, id, keyVersion, boundary, canonicalModelID, messages, hasImages, depth, now)
+}
+
+func (s *responsesStore) putInternal(
+	checkGen bool,
+	expectedGen uint64,
 	id string,
 	keyVersion uint64,
 	boundary string,
@@ -231,6 +276,9 @@ func (s *responsesStore) Put(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if checkGen && s.gen != expectedGen {
+		return false
+	}
 	s.evictExpiredLocked(now)
 	if existing, exists := s.entries[trimmedID]; exists {
 		s.removeEntryLocked(existing)
@@ -268,13 +316,15 @@ func (s *responsesStore) Put(
 	return true
 }
 
-// Clear immediately wipes every cached response from memory.
+// Clear immediately wipes every cached response from memory and advances the
+// monotonic generation counter to block any stale in-flight writebacks.
 func (s *responsesStore) Clear() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gen++
 	for k, e := range s.entries {
 		e.messages = nil
 		delete(s.entries, k)

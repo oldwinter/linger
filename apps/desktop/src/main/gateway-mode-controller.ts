@@ -67,6 +67,7 @@ export interface GatewayModeTargets {
     }>;
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
     ensureStandaloneGatewayStarted?(timeoutMs?: number): Promise<boolean>;
+    stopStandaloneGateway?(reason?: string): Promise<void>;
   };
   readonly localServer?: {
     suspendRecovery(reason?: string): Promise<() => void>;
@@ -1514,6 +1515,7 @@ export class GatewayModeController implements Module {
     const prevAppMode = current.appMode;
     const prevStandalone = current.standaloneGatewaySetup;
     let configCommitted = false;
+    let daemonStartAttempted = false;
     let modulesSuspended = false;
 
     try {
@@ -1541,6 +1543,7 @@ export class GatewayModeController implements Module {
       }
 
       if (targets.daemon?.ensureStandaloneGatewayStarted) {
+        daemonStartAttempted = true;
         const started = await targets.daemon.ensureStandaloneGatewayStarted();
         if (!started) {
           throw new Error(
@@ -1599,6 +1602,11 @@ export class GatewayModeController implements Module {
           // Best-effort rollback of standalone flags.
         }
       }
+      if (daemonStartAttempted && targets.daemon?.stopStandaloneGateway) {
+        await targets.daemon
+          .stopStandaloneGateway("standalone_enter_rollback")
+          .catch(() => undefined);
+      }
       this.#setState({
         appMode: "full",
         phase: "full",
@@ -1655,18 +1663,29 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
+    const prevConfig = ctx.config.get();
+    const prevState = this.#state;
+    const wasModulesSuspended =
+      targets.coreModules?.isGatewayModeSuspended?.() ?? true;
+    let restoredModules = false;
+    let exitedConsole = false;
+    let configCommitted = false;
     try {
+      if (targets.coreModules) {
+        await targets.coreModules.setGatewayModeSuspended(false);
+        restoredModules = true;
+      }
+      targets.windows?.exitGatewayConsole();
+      exitedConsole = true;
+
       const cur = ctx.config.get();
       if (cur.standaloneGatewaySetup || cur.appMode !== "full") {
         ctx.config.update({
           standaloneGatewaySetup: false,
           appMode: "full",
         });
+        configCommitted = true;
       }
-      if (targets.coreModules) {
-        await targets.coreModules.setGatewayModeSuspended(false);
-      }
-      targets.windows?.exitGatewayConsole();
       this.#degradedFullRecoveryPending = false;
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
@@ -1687,6 +1706,33 @@ export class GatewayModeController implements Module {
       const message = error instanceof Error ? error.message : String(error);
       ctx.log.error("gateway_mode.standalone_upgrade_complete_failed", {
         error: message,
+      });
+      if (configCommitted) {
+        try {
+          ctx.config.update({
+            standaloneGatewaySetup: prevConfig.standaloneGatewaySetup,
+            appMode: prevConfig.appMode,
+          });
+        } catch {
+          // Best-effort rollback of config flags.
+        }
+      }
+      if (exitedConsole) {
+        try {
+          targets.windows?.showGatewayConsole();
+        } catch {
+          // Best-effort restore of standalone console window.
+        }
+      }
+      if (restoredModules && wasModulesSuspended && targets.coreModules) {
+        await targets.coreModules
+          .setGatewayModeSuspended(true)
+          .catch(() => undefined);
+      }
+      this.#setState({
+        ...prevState,
+        lastError: message,
+        updatedAt: this.#now(),
       });
       return {
         ok: false,

@@ -352,6 +352,27 @@ func TestCatalogAdapterDownloadHonorsAirgap(t *testing.T) {
 	}
 }
 
+func TestCatalogAdapterRejectsInvalidModelIDs(t *testing.T) {
+	adapter := &localModelsCatalogAdapter{}
+	badIDs := []string{"", "--help", "-v", "../etc/passwd", "org/model", "bad model"}
+	for _, bad := range badIDs {
+		for _, tc := range []struct {
+			name string
+			fn   func(string) error
+		}{
+			{"DownloadModel", func(id string) error { return adapter.DownloadModel(context.Background(), id) }},
+			{"CancelModelDownload", func(id string) error { return adapter.CancelModelDownload(context.Background(), id) }},
+			{"RemoveModel", func(id string) error { return adapter.RemoveModel(context.Background(), id) }},
+		} {
+			err := tc.fn(bad)
+			var gErr *unifiedgateway.GatewayError
+			if !errors.As(err, &gErr) || gErr.Status != http.StatusBadRequest || gErr.Code != "INVALID_MODEL_ID" {
+				t.Fatalf("%s(%q): want 400 INVALID_MODEL_ID, got %v", tc.name, bad, err)
+			}
+		}
+	}
+}
+
 type countingRoundTripper struct {
 	base  http.RoundTripper
 	calls atomic.Int32

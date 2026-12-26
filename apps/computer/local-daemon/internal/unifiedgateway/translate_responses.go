@@ -45,6 +45,47 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		return
 	}
 
+	if err := validateStrictUpstreamJSONObject(rawBody); err != nil {
+		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body contains malformed or duplicate JSON keys.")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		return
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawBody, &rawMap); err != nil || rawMap == nil {
+		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		return
+	}
+	if err := rejectNonCanonicalReservedKeys(
+		rawMap,
+		"model",
+		"instructions",
+		"input",
+		"tools",
+		"tool_choice",
+		"stream",
+		"max_output_tokens",
+		"temperature",
+		"top_p",
+		"previous_response_id",
+		"store",
+		"reasoning",
+		"text",
+		"metadata",
+		"user",
+		"parallel_tool_calls",
+		"truncation",
+		"include",
+		"service_tier",
+		"prompt_cache_key",
+		"max_tool_calls",
+		"background",
+	); err != nil {
+		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Request body contains non-canonical reserved JSON keys.")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		return
+	}
+
 	var req responsesRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
@@ -55,6 +96,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	prevID := strings.TrimSpace(req.PreviousResponseID)
 	shouldStore := req.Store == nil || *req.Store
 	requestKeyVersion := s.currentKeyVersion()
+	startStoreGen := s.responsesStore.Generation()
 
 	// Validate input structure before waking any cold model.
 	var (
@@ -303,6 +345,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 					s.cacheCompletedResponse(
 						respID,
 						requestKeyVersion,
+						startStoreGen,
 						boundary,
 						model.ID,
 						messages,
@@ -327,6 +370,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
 		shouldStore:        shouldStore,
 		keyVersion:         requestKeyVersion,
+		storeGen:           startStoreGen,
 		previousResponseID: prevID,
 		baseMessages:       messages,
 		hasImages:          hasImages,
@@ -337,6 +381,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 type responsesStreamCacheCtx struct {
 	shouldStore        bool
 	keyVersion         uint64
+	storeGen           uint64
 	previousResponseID string
 	baseMessages       []map[string]any
 	hasImages          bool
@@ -413,6 +458,7 @@ func appendResponsesOutputMessages(base []map[string]any, output []map[string]an
 func (s *Service) cacheCompletedResponse(
 	respID string,
 	requestKeyVersion uint64,
+	startStoreGen uint64,
 	boundary string,
 	canonicalModelID string,
 	baseMessages []map[string]any,
@@ -420,20 +466,21 @@ func (s *Service) cacheCompletedResponse(
 	hasImages bool,
 	chainDepth int,
 ) {
-	// Re-verify key version, airgap LAN policy, and model exposure immediately
-	// before inserting so concurrent key rotations, Airgap activations, or model
-	// hiding never repopulate stale state into a freshly cleared cache.
+	// Re-verify key version, airgap policy, cache generation, and model
+	// exposure immediately before inserting so concurrent key rotations,
+	// Airgap activations, Stop/Close clears, or model hiding never repopulate
+	// stale state into a freshly cleared cache.
 	if s.currentKeyVersion() != requestKeyVersion {
 		return
 	}
-	if boundary == listenerBoundaryLAN && s.isAirgapActive() {
+	if s.isAirgapActive() {
 		return
 	}
 	if !s.Config().IsModelExposed(canonicalModelID) {
 		return
 	}
 	fullHistory := appendResponsesOutputMessages(baseMessages, outputItems)
-	s.responsesStore.Put(respID, requestKeyVersion, boundary, canonicalModelID, fullHistory, hasImages, chainDepth, s.now())
+	s.responsesStore.PutIfGen(startStoreGen, respID, requestKeyVersion, boundary, canonicalModelID, fullHistory, hasImages, chainDepth, s.now())
 }
 
 func convertResponsesInputToMessages(instructions string, rawInput json.RawMessage) ([]map[string]any, bool, error) {
@@ -1443,6 +1490,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		s.cacheCompletedResponse(
 			respID,
 			cacheCtx.keyVersion,
+			cacheCtx.storeGen,
 			boundary,
 			modelID,
 			cacheCtx.baseMessages,

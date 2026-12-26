@@ -761,23 +761,32 @@ export class SetupWindowModule implements Module {
       }
       case "finish": {
         const wasStandaloneUpgrade = this.#standaloneUpgrade;
-        this.#standaloneUpgrade = false;
-        this.#window?.close();
         let controller: GatewayModeController | undefined;
         try {
           controller = ctx.get<GatewayModeController>("GatewayModeController");
         } catch {
           controller = undefined;
         }
-        if (
+        const shouldCompleteStandaloneUpgrade = Boolean(
           controller &&
           (wasStandaloneUpgrade ||
-            controller.getState().phase === "gateway" ||
-            controller.getState().installKind === "standalone")
-        ) {
-          await controller.completeStandaloneUpgrade();
+            controller.getState().installKind === "standalone"),
+        );
+        if (shouldCompleteStandaloneUpgrade && controller) {
+          const res = await controller.completeStandaloneUpgrade();
+          if (!res.ok) {
+            ctx.log.warn("setup.standalone_upgrade_complete_failed", {
+              code: res.code,
+              message: res.message,
+            });
+            throw new Error(res.message);
+          }
+          this.#standaloneUpgrade = false;
+          this.#window?.close();
           return;
         }
+        this.#standaloneUpgrade = false;
+        this.#window?.close();
         await windows.openFromSetup();
         return;
       }
