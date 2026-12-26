@@ -60,6 +60,19 @@ type browserCallTiming struct {
 	inlineSkippedDisk bool
 }
 
+// clearUserChromeState detaches any cached everyday-Chrome connection when an
+// Operation switches into (or runs inside) a named isolated browser
+// environment so Open Kitchen step-start metadata and pre-call error paths
+// immediately observe isolated=true and the target environment instead of
+// waiting for resolveUserChrome.
+func (op *operation) clearUserChromeState() {
+	op.connectMu.Lock()
+	op.setUserChrome(nil)
+	op.userChromeVerified = false
+	op.connectMu.Unlock()
+	op.releaseChromeProfile()
+}
+
 // ensureBrowserEnvForCallLocked validates and switches the Operation's active
 // browser environment while holding op.holdBrowserCalls. Both explicit
 // browser_env requests and parameterless follow-up calls reusing a sticky
@@ -95,10 +108,11 @@ func (op *operation) ensureBrowserEnvForCallLocked(ctx context.Context, requeste
 		if resolveErr != nil {
 			// Clear stale sticky environment state and drop any orphaned
 			// handle, then hard-fail without falling back to default.
-			if op.getNativeBrowser() != nil || op.browser != nil {
+			if op.getNativeBrowser() != nil || op.browser != nil || op.userChromeSession != nil {
 				_ = op.dropBrowserSession()
 				op.setNativeBrowser(nil)
 			}
+			op.clearUserChromeState()
 			op.pages.forgetBeforeReturn()
 			op.clearLastBrowserURL()
 			op.resetBrowserEnvID()
@@ -116,15 +130,28 @@ func (op *operation) ensureBrowserEnvForCallLocked(ctx context.Context, requeste
 		if resuming {
 			return fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab in its original environment first: %w", errNotSent)
 		}
-		if op.getNativeBrowser() != nil || op.browser != nil {
+		if op.getNativeBrowser() != nil || op.browser != nil || op.userChromeSession != nil {
 			if err := op.dropBrowserSession(); err != nil {
 				return err
 			}
 			op.setNativeBrowser(nil)
 		}
+		if resolvedEnv.ID != DefaultBrowserEnvironmentID {
+			op.clearUserChromeState()
+		}
 		op.pages.forgetBeforeReturn()
 		op.clearLastBrowserURL()
 		op.setBrowserEnvID(resolvedEnv.ID)
+	} else if resolvedEnv.ID != DefaultBrowserEnvironmentID && (op.getUserChrome() != nil || op.userChromeSession != nil) {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("browser environment switch cancelled (%w): %w", err, errNotSent)
+		}
+		if op.userChromeSession != nil {
+			if err := op.dropBrowserSession(); err != nil {
+				return err
+			}
+		}
+		op.clearUserChromeState()
 	}
 	return nil
 }

@@ -1124,6 +1124,51 @@ export class OpenKitchenBridge {
         error: "The default browser environment cannot be deleted",
       };
     }
+    // Verify the environment exists in the daemon before touching Electron
+    // preview views or partitions, then wipe the Electron partition BEFORE
+    // deleting the daemon registry entry. If Electron partition cleanup fails,
+    // the daemon entry stays registered so the user can retry from the list;
+    // if daemon deletion fails afterward, partition cleanup is idempotent.
+    try {
+      const listRes = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/environments",
+      );
+      const listEnv = asRecord(listRes.body) as RawEnvelope | null;
+      if (listRes.status < 200 || listRes.status >= 300 || !listEnv?.ok) {
+        const err = extractError(listRes);
+        return { ok: false, code: err.code, error: err.message };
+      }
+      const currentSnapshot = normalizeBrowserEnvironmentsSnapshot(
+        listEnv.data,
+      );
+      if (!currentSnapshot.environments.some((item) => item.id === envId)) {
+        return {
+          ok: false,
+          code: "BROWSER_ENV_NOT_FOUND",
+          error: `Browser environment "${envId}" not found`,
+          snapshot: currentSnapshot,
+        };
+      }
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    closePreviewViewsForEnv(envId);
+    try {
+      await clearPreviewPartitionForEnv(envId, { allowDefault: false });
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "PREVIEW_PARTITION_CLEAR_FAILED",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
     try {
       const res = await this.#options.requestDaemon(
         "POST",
@@ -1133,17 +1178,6 @@ export class OpenKitchenBridge {
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
         const snapshot = normalizeBrowserEnvironmentsSnapshot(env.data);
-        closePreviewViewsForEnv(envId);
-        try {
-          await clearPreviewPartitionForEnv(envId, { allowDefault: false });
-        } catch (cause) {
-          return {
-            ok: false,
-            code: "PREVIEW_PARTITION_CLEAR_FAILED",
-            error: cause instanceof Error ? cause.message : String(cause),
-            snapshot,
-          };
-        }
         return {
           ok: true,
           snapshot,
