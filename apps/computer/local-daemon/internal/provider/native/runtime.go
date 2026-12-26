@@ -186,10 +186,13 @@ type RunSpec struct {
 	AssignSessionID string
 	ResumeRequired  bool
 	PrepareOnly     bool
-	WarmMCP         bool
-	MCPReady        func(context.Context) error
-	Title           string
-	SystemPrompt    string
+	// PrepareRunCommunicationShape allows a Room provider prepare to install
+	// the same resident MCP shape as its later run without starting a bridge.
+	PrepareRunCommunicationShape bool
+	WarmMCP                      bool
+	MCPReady                     func(context.Context) error
+	Title                        string
+	SystemPrompt                 string
 	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
 	// skill index (aligned with a warmed prefix), so piEffectiveSystemPrompt
 	// must not append a duplicate <skills> block.
@@ -203,11 +206,15 @@ type RunSpec struct {
 	HumanInteraction      *HumanInteractionBridge
 	WaitingForHuman       func() bool
 	PermissionReviewer    *permission.Reviewer
-	StopHook              StopHookFunc
-	CodexPermissionHook   *permission.CodexHook
-	RuntimeHome           string
-	SharedTaskLink        permission.CodexTaskLink
-	ClaudePolicy          *ClaudeToolPolicy
+	// RunCommunicationBridgeActive marks the exact runtime spec that has an
+	// active loopback run-communication bridge. Runtime adapters use it to
+	// bypass their outer MCP review for the four bridge tools only.
+	RunCommunicationBridgeActive bool
+	StopHook                     StopHookFunc
+	CodexPermissionHook          *permission.CodexHook
+	RuntimeHome                  string
+	SharedTaskLink               permission.CodexTaskLink
+	ClaudePolicy                 *ClaudeToolPolicy
 	// ShellTextHook is the Daemon executable that Codex and the managed Pi
 	// extension run as shell-text-hook before a shell command, to refuse a
 	// TeamHub command whose text the shell would rewrite. Claude checks the

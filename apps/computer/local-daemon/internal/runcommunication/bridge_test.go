@@ -213,3 +213,75 @@ func TestBridgeMCPHandshakeToolsListCallTamperAndLatches(t *testing.T) {
 		t.Fatalf("expected Denied after Close, got %+v", afterClose)
 	}
 }
+
+func TestBridgeReviewerRefusalsLatchAndEmitTypedAudit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		decision ReviewDecision
+		needs    bool
+	}{
+		{name: "deny", decision: ReviewDeny},
+		{name: "needs approval", decision: ReviewNeedsApproval, needs: true},
+		{name: "unknown timeout", decision: ReviewUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				upstreamHits.Add(1)
+			}))
+			defer upstream.Close()
+			var audits []BridgeAuditEvent
+			bridge, err := StartBridge(BridgeOptions{
+				Runtime: "claude", Client: newTestRunClient(t, upstream.URL),
+				Reviewer: func(context.Context, string, Request) (ReviewDecision, string) {
+					return tc.decision, "review refused"
+				},
+				OnAudit: func(event BridgeAuditEvent) { audits = append(audits, event) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bridge.Close()
+			first := bridge.ExecuteToolCall(context.Background(), "teamhub_run_reply", json.RawMessage(`{"text":"hello"}`))
+			if first.State != Denied || first.NeedsApproval != tc.needs {
+				t.Fatalf("first result=%+v, want denied needs=%v", first, tc.needs)
+			}
+			second := bridge.ExecuteToolCall(context.Background(), "teamhub_run_reply", json.RawMessage(`{"text":"again"}`))
+			if second.State != Denied || upstreamHits.Load() != 0 {
+				t.Fatalf("second result=%+v hits=%d, want latched denied and no upstream call", second, upstreamHits.Load())
+			}
+			if len(audits) != 2 || audits[0].State != Denied || audits[0].NeedsApproval != tc.needs {
+				t.Fatalf("audits=%+v, want two denied typed receipts", audits)
+			}
+		})
+	}
+}
+
+func TestBridgeNotificationsAreAcceptedWithoutExecutingWrites(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		upstreamHits.Add(1)
+	}))
+	defer upstream.Close()
+	bridge, err := StartBridge(BridgeOptions{Runtime: "pi", Client: newTestRunClient(t, upstream.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"notifications/unknown"}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"teamhub_run_reply","arguments":{"text":"ignored"}}}`,
+	} {
+		request := httptest.NewRequest(http.MethodPost, bridge.URL(), bytes.NewBufferString(body))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		bridge.ServeHTTP(response, request)
+		if response.Code != http.StatusAccepted || response.Body.Len() != 0 {
+			t.Fatalf("notification response code=%d body=%q, want 202 empty", response.Code, response.Body.String())
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("notification tools/call reached upstream %d times", upstreamHits.Load())
+	}
+}

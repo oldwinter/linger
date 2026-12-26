@@ -38,8 +38,11 @@ const reasoningFlushDelay = 1500 * time.Millisecond
 
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
-	Communication                 *runcommunication.Client `json:"-"`
-	OnAntigravityCredentialPinned func(string)             `json:"-"`
+	Communication *runcommunication.Client `json:"-"`
+	// PrepareRunCommunicationShape marks a Room provider prepare whose eventual
+	// run.start is eligible for the managed run-communication MCP shape.
+	PrepareRunCommunicationShape  bool         `json:"-"`
+	OnAntigravityCredentialPinned func(string) `json:"-"`
 
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
@@ -454,6 +457,13 @@ func (e Executor) PrepareProvider(ctx context.Context, spec OperationSpec) (Resu
 	spec.WaitingForHuman = nil
 	spec.ResolveComputerTarget = nil
 	spec.RegisterToolReviewer = nil
+	// The daemon marks only Room prepares that will carry run communication.
+	// Re-apply the runtime and policy gates here before passing the signal to
+	// the native adapter so ordinary provider prepares remain unmodified.
+	prepareRunCommunicationShape := spec.PrepareRunCommunicationShape &&
+		native.RuntimeSupportsRunCommunication(spec.Provider) &&
+		permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeDefault
+	spec.PrepareRunCommunicationShape = prepareRunCommunicationShape
 	execution, err := e.Start(ctx, spec, func(context.Context, protocol.Event) error { return nil })
 	if err != nil {
 		return Result{}, err
@@ -1359,7 +1369,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		var communicationSeq atomic.Uint64
 		runSpec := native.RunSpec{
-			Communication: spec.Communication,
+			Communication:                spec.Communication,
+			PrepareRunCommunicationShape: spec.PrepareRunCommunicationShape,
 			ObserveCommunication: func(a runcommunication.BridgeAuditEvent) {
 				// Runtime-specific MCP events lack the typed receipt marker that
 				// suppresses another send after an uncertain or refused write.

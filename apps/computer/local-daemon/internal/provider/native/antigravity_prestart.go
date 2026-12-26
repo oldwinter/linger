@@ -38,7 +38,8 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 	if hookEP != nil {
 		hookDir = hookEP.Dir()
 	}
-	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, "", false)
+	mcpShape, _, mcpEligible := residentMCPShape(spec.MCPServers)
+	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, mcpShape, mcpEligible)
 
 	live, fields := antigravityResidents.peek(key, antigravityMismatch(wantShape, spec))
 	if live && len(fields) == 0 {

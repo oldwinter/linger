@@ -11,20 +11,19 @@ import (
 )
 
 // prestart spawns the CLI ahead of a Room-presence run and parks it for the
-// Run to adopt. A prepare carries no Run, so its MCP set is empty and it
-// writes no instruction marker: a discarded pre-start leaves no Claude state
-// behind.
+// Run to adopt. A shaped prepare carries the placeholder MCP targets through a
+// resident front so adoption can rebind them without restarting Claude.
 func (r *claudeRuntime) prestart(ctx context.Context, spec RunSpec, resolved, root, identity string, logger *slog.Logger) (*Run, error) {
 	if root == "" || identity == "" || !claudeResidents.enabled() {
 		return nil, errors.New("Claude provider prepare is not eligible")
 	}
 	fence := captureReleaseFence(r.profile)
-	mcpShape, _, _ := residentMCPShape(spec.MCPServers)
+	mcpShape, targets, _ := residentMCPShape(spec.MCPServers)
 	shaped, launchArgs := claudeBuildArgv(logger, spec)
 	initialize := claudeInitializeFrame(spec)
 	launch := claudeLaunch{
 		resolved: resolved, launchArgs: launchArgs, initialize: initialize,
-		mcp: spec.MCPServers, root: root, fence: fence,
+		mcp: spec.MCPServers, targets: targets, root: root, fence: fence,
 		shape: &claudeShape{
 			execPath: resolved, cwd: spec.Dir, args: shaped,
 			env:        claudeShapeEnv(childEnvironment(ClaudeEnvironment(r.profile.Env))),
@@ -51,7 +50,15 @@ func (r *claudeRuntime) prestart(ctx context.Context, spec RunSpec, resolved, ro
 		return nil, err
 	}
 
-	proc, err := r.launchProcess(spec, launch, nil, spec.MCPServers, logger)
+	var front *mcpFront
+	config := []byte(spec.MCPServers)
+	if len(targets) > 0 {
+		front, config, err = claudeOpenFront(launch)
+		if err != nil {
+			return nil, err
+		}
+	}
+	proc, err := r.launchProcess(spec, launch, front, config, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +91,8 @@ type claudeMCPChange struct {
 }
 
 // attach gives a taken process the Run's attachments without a new
-// session: a changed MCP set is connected through a new front, and an
-// adopted pre-start gets the instruction marker. The process is out of the
+// session: a changed MCP set is connected through a new front, while an
+// unchanged shaped resident rebinds its existing front to the live targets. The process is out of the
 // table while this runs.
 func (r *claudeRuntime) attach(ctx context.Context, p *claudeProcess, spec RunSpec, launch claudeLaunch, adopted bool) (err error) {
 	p.mu.Lock()
@@ -95,6 +102,11 @@ func (r *claudeRuntime) attach(ctx context.Context, p *claudeProcess, spec RunSp
 	}
 	p.mu.Unlock()
 	front, changed := previous, current != launch.shape.mcp
+	if !changed && front != nil && len(launch.targets) > 0 {
+		if err = front.Bind(launch.targets); err != nil {
+			return err
+		}
+	}
 	if changed {
 		front = nil
 		config := []byte(launch.mcp)

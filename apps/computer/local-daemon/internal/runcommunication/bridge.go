@@ -231,6 +231,7 @@ func StartBridge(opts BridgeOptions) (*Bridge, error) {
 	b.server = &http.Server{
 		Handler:           b,
 		ReadHeaderTimeout: bridgeReadHeaderTimeout,
+		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
 		_ = b.server.Serve(listener)
@@ -324,12 +325,16 @@ func (b *Bridge) executeLocked(ctx context.Context, toolName string, rawArgs jso
 			b.deniedLatch.Store(true)
 			return BridgeCallResult{State: Denied, Message: msg}
 		case ReviewNeedsApproval:
+			// A review that cannot authorize this call must permanently stop
+			// subsequent writes in this Operation. The audit event below remains
+			// the typed receipt for the refusal.
+			b.deniedLatch.Store(true)
 			return BridgeCallResult{State: Denied, Message: msg, NeedsApproval: true}
 		default:
-			if req.Action != "status" {
-				b.writeUncertain.Store(true)
-			}
-			return BridgeCallResult{State: Unknown, Message: msg}
+			// Unavailable and timed-out permission reviews are refusals before any
+			// TeamHub write, so apply the same #1941 denied latch.
+			b.deniedLatch.Store(true)
+			return BridgeCallResult{State: Denied, Message: msg}
 		}
 	}
 	if b.closed.Load() || b.deniedLatch.Load() || ctx.Err() != nil {
@@ -377,6 +382,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rpc jsonRPCRequest
 	if err := json.Unmarshal(body, &rpc); err != nil || rpc.JSONRPC != "2.0" || strings.TrimSpace(rpc.Method) == "" {
 		writeJSONRPCError(w, nil, -32600, "invalid JSON-RPC 2.0 request")
+		return
+	}
+	// JSON-RPC notifications have no id and must never execute a write-capable
+	// tools/call. Unknown notifications are accepted with an empty 202 response.
+	if len(bytes.TrimSpace(rpc.ID)) == 0 || bytes.Equal(bytes.TrimSpace(rpc.ID), []byte("null")) {
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 

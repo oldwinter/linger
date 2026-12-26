@@ -38,18 +38,23 @@ func RuntimeSupportsRunCommunication(kind string) bool {
 	}
 }
 
-// runCommunicationEnabled reports whether a non-Codex runtime Operation is
-// authorized to mount the ephemeral th_run_* loopback MCP bridge.
-// Fails closed on PrepareOnly, ReadOnlySweep, missing Client, missing Pi
-// managed MCP extension, or non-Standard runs without an active default-mode
-// PermissionReviewer.
-func runCommunicationEnabled(kind string, profile Profile, spec RunSpec) bool {
+// runCommunicationShapeEnabled reports whether a non-Codex runtime Operation
+// carries the managed run-communication MCP shape. It never starts a listener.
+// PrepareOnly uses the explicit prepare-shape signal and does not require a
+// Client. runCommunicationEnabled adds the active-run and reviewer requester
+// checks for real runs. Both fail closed on ReadOnlySweep or a missing Pi
+// extension.
+func runCommunicationShapeEnabled(kind string, profile Profile, spec RunSpec) bool {
 	switch strings.TrimSpace(kind) {
 	case "claude", "antigravity", "pi", "dsh":
 	default:
 		return false
 	}
-	if spec.Communication == nil || spec.PrepareOnly {
+	if spec.PrepareOnly {
+		if !spec.PrepareRunCommunicationShape {
+			return false
+		}
+	} else if spec.Communication == nil {
 		return false
 	}
 	if kind == "claude" && spec.ClaudePolicy != nil && spec.ClaudePolicy.ReadOnlySweep {
@@ -58,11 +63,36 @@ func runCommunicationEnabled(kind string, profile Profile, spec RunSpec) bool {
 	if kind == "pi" && strings.TrimSpace(profile.ManagedMCPExtension) == "" {
 		return false
 	}
+	return spec.PermissionReviewer == nil || spec.PermissionReviewer.PolicyMode() == permission.PolicyModeDefault
+}
+
+func runCommunicationEnabled(kind string, profile Profile, spec RunSpec) bool {
+	if spec.PrepareOnly || !runCommunicationShapeEnabled(kind, profile, spec) {
+		return false
+	}
 	r := spec.PermissionReviewer
 	if r == nil {
 		return spec.Communication.Standard()
 	}
 	return r.Requester != nil && r.PolicyMode() == permission.PolicyModeDefault
+}
+
+const runCommunicationPlaceholderURL = "http://127.0.0.1:0"
+
+// isActiveRunCommunicationTool recognizes only the four qualified MCP names
+// mounted by a live bridge. The runtime hook must continue reviewing every
+// other MCP tool, including near-miss names and other servers.
+func isQualifiedRunCommunicationTool(tool string) bool {
+	for _, name := range runcommunication.ToolNames {
+		if tool == "mcp__"+RunCommunicationMCPServerName+"__"+name {
+			return true
+		}
+	}
+	return false
+}
+
+func isActiveRunCommunicationTool(spec RunSpec, tool string) bool {
+	return spec.RunCommunicationBridgeActive && isQualifiedRunCommunicationTool(tool)
 }
 
 // StartRunCommunicationBridgeForSpec launches an ephemeral per-Operation
@@ -120,6 +150,7 @@ func StartRunCommunicationBridgeForSpec(kind string, profile Profile, spec RunSp
 		bridge.Close()
 		return nil, spec, false, err
 	}
+	augmented.RunCommunicationBridgeActive = true
 	return bridge, augmented, true, nil
 }
 
@@ -209,6 +240,15 @@ func wrapRunCommunicationRuntime(kind string, profile Profile, inner Runtime) Ru
 }
 
 func (r *runCommunicationRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
+	if spec.PrepareOnly && runCommunicationShapeEnabled(r.kind, r.profile, spec) {
+		// Shape augmentation is deliberately listener-free. The real Run replaces
+		// this placeholder with the bridge URL when it adopts the resident.
+		shaped, err := augmentSpecWithRunCommunicationBridge(r.kind, spec, runCommunicationPlaceholderURL)
+		if err != nil {
+			return nil, err
+		}
+		return r.inner.Start(ctx, prompt, shaped)
+	}
 	bridge, augmented, enabled, err := StartRunCommunicationBridgeForSpec(r.kind, r.profile, spec)
 	if err != nil {
 		return nil, err

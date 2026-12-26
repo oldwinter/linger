@@ -334,3 +334,97 @@ func runtimeProfileForTest(rt Runtime) Profile {
 		panic("unexpected native.Runtime type in test")
 	}
 }
+
+func TestRunCommunicationPrepareShapeMatchesRunWithoutStartingBridge(t *testing.T) {
+	for _, kind := range []string{"claude", "pi", "antigravity"} {
+		t.Run(kind, func(t *testing.T) {
+			profile := Profile{ManagedMCPExtension: "/abs/pi-managed-mcp-ext.mjs"}
+			var upstreamHits atomic.Int32
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"state":"confirmed"}`))
+			}))
+			defer hub.Close()
+			base := RunSpec{
+				PrepareRunCommunicationShape: true,
+				Communication:                nil,
+				SystemPrompt:                 "resident instructions",
+				MCPServers:                   json.RawMessage(`{"mcpServers":{"existing":{"type":"http","url":"http://127.0.0.1:9/existing"}}}`),
+			}
+			if kind == "claude" {
+				base.ClaudePolicy = &ClaudeToolPolicy{Workspace: t.TempDir()}
+			}
+
+			preparedInner := &stubInnerRuntime{outcome: make(chan Outcome, 1)}
+			prepared := base
+			prepared.PrepareOnly = true
+			if _, err := wrapRunCommunicationRuntime(kind, profile, preparedInner).Start(t.Context(), "", prepared); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			if preparedInner.seenSpec.RunCommunicationBridgeActive {
+				t.Fatal("prepare unexpectedly marked bridge active")
+			}
+
+			runInner := &stubInnerRuntime{outcome: make(chan Outcome, 1)}
+			runSpec := base
+			runSpec.Communication = newParityRunClient(t, hub.URL, true)
+			run, err := wrapRunCommunicationRuntime(kind, profile, runInner).Start(t.Context(), "hello", runSpec)
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			_, servers, ok := decodeMCPDocument(runInner.seenSpec.MCPServers)
+			if !ok {
+				t.Fatal("run MCP config is invalid")
+			}
+			bridgeURL := servers[RunCommunicationMCPServerName].(map[string]any)["url"].(string)
+			payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "teamhub_run_reply", "arguments": map[string]any{"text": "hello"}}})
+			response, postErr := http.Post(bridgeURL, "application/json", bytes.NewReader(payload))
+			if postErr != nil {
+				t.Fatal(postErr)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK || upstreamHits.Load() != 1 {
+				t.Fatalf("bridge call status=%d upstreamHits=%d, want 200 and 1", response.StatusCode, upstreamHits.Load())
+			}
+			runInner.outcome <- Outcome{Status: statusCompleted}
+			select {
+			case <-run.Outcome:
+			case <-time.After(time.Second):
+				t.Fatal("run bridge did not close")
+			}
+
+			preparedShape, _, preparedOK := residentMCPShape(preparedInner.seenSpec.MCPServers)
+			runShape, _, runOK := residentMCPShape(runInner.seenSpec.MCPServers)
+			if !preparedOK || !runOK || preparedShape != runShape {
+				t.Fatalf("resident shape mismatch: prepare=(%v,%q) run=(%v,%q)", preparedOK, preparedShape, runOK, runShape)
+			}
+			if preparedInner.seenSpec.SystemPrompt != runInner.seenSpec.SystemPrompt {
+				t.Fatalf("system prompt mismatch: prepare=%q run=%q", preparedInner.seenSpec.SystemPrompt, runInner.seenSpec.SystemPrompt)
+			}
+		})
+	}
+}
+
+func TestActiveRunCommunicationToolNamesAreExact(t *testing.T) {
+	spec := RunSpec{RunCommunicationBridgeActive: true}
+	for _, name := range runcommunication.ToolNames {
+		qualified := "mcp__" + RunCommunicationMCPServerName + "__" + name
+		if !isActiveRunCommunicationTool(spec, qualified) {
+			t.Fatalf("%q was not recognized", qualified)
+		}
+	}
+	for _, name := range []string{
+		"mcp__linger_run_comm__teamhub_run_reply_extra",
+		"mcp__linger_run_com__teamhub_run_reply",
+		"mcp__other__teamhub_run_reply",
+		"teamhub_run_reply",
+	} {
+		if isActiveRunCommunicationTool(spec, name) {
+			t.Fatalf("near-miss %q was auto-allowed", name)
+		}
+	}
+	if isActiveRunCommunicationTool(RunSpec{}, "mcp__linger_run_comm__teamhub_run_reply") {
+		t.Fatal("inactive bridge tool was auto-allowed")
+	}
+}
