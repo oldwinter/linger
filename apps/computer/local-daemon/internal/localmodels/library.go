@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // Defaults for Options left zero.
@@ -4766,13 +4767,26 @@ func (l *Library) isAdoptedJobLocked(model *wire.LocalModel) bool {
 type LocalModelLoadError struct {
 	Code    string
 	ModelID string
+	// Cause preserves the underlying error (such as airgap.ErrBlocked) for errors.Is/As.
+	Cause error
 }
 
 func (e *LocalModelLoadError) Error() string {
+	if e.Code == airgap.ErrorCodeCloudModelBlocked {
+		return "Air-Gapped Mode is active: remote Kit endpoints are blocked. Switch to a local loopback model to continue."
+	}
 	if e.Code == CodeModelNotDownloaded {
 		return fmt.Sprintf("local model %s is not downloaded on this Computer", e.ModelID)
 	}
 	return fmt.Sprintf("local model %s could not be loaded on this Computer (%s)", e.ModelID, e.Code)
+}
+
+// Unwrap returns the underlying cause error for errors.Is and errors.As checks.
+func (e *LocalModelLoadError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 // EnsureLoaded codes that are not the tool's own.

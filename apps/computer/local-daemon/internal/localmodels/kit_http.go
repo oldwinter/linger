@@ -12,6 +12,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // KitClient is scoped to one configured Model Runtime origin. The Kit owns
@@ -37,13 +41,40 @@ func NewKitClient(origin, token string) (*KitClient, error) {
 		(u.Scheme != "https" && validatedLoopbackURL(origin) == "") || !kitToken.MatchString(token) {
 		return nil, errors.New("invalid Kit connection")
 	}
+	normalizedOrigin := u.Scheme + "://" + u.Host
+	if airgap.Enabled() && airgap.CheckURL(normalizedOrigin) != nil {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "remote_kit", u.Hostname())
+		return nil, airgap.ErrBlocked
+	}
+	transport := &http.Transport{
+		Proxy:                  nil,
+		DialContext:            netguard.DialContext(false, 15*time.Second),
+		IdleConnTimeout:        10 * time.Second,
+		MaxResponseHeaderBytes: 16 << 10,
+	}
+	airgap.RegisterTransport(transport)
 	return &KitClient{
-		origin: u.Scheme + "://" + u.Host, token: token,
+		origin: normalizedOrigin, token: token,
 		http: &http.Client{
-			Transport:     &http.Transport{IdleConnTimeout: 10 * time.Second, MaxResponseHeaderBytes: 16 << 10},
+			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+func (c *KitClient) checkAirgap() error {
+	if !airgap.Enabled() {
+		return nil
+	}
+	if err := airgap.CheckURL(c.origin); err != nil {
+		host := ""
+		if parsed, parseErr := url.Parse(c.origin); parseErr == nil {
+			host = parsed.Hostname()
+		}
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "remote_kit", host)
+		return airgap.ErrBlocked
+	}
+	return nil
 }
 
 // Close releases idle connections without stopping an independent deployment.
@@ -54,6 +85,9 @@ func (c *KitClient) get(ctx context.Context, path, instance string, limit int64)
 }
 
 func (c *KitClient) request(ctx context.Context, method, path, instance string, body []byte, limit int64) ([]byte, error) {
+	if err := c.checkAirgap(); err != nil {
+		return nil, err
+	}
 	token := c.token
 	if c.privateStatus && strings.HasPrefix(path, "/v1/library/") {
 		token = c.management

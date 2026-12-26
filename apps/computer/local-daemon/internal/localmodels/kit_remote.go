@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +17,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // The dot is outside the alphabet used for local deployment slugs.
@@ -148,10 +151,22 @@ func (m *ModelSource) saveRemoteLocked(spec DirectPiModelSpec, paths map[string]
 	return status, err
 }
 
+func isRemoteKitOriginAllowedByAirgap(origin string) bool {
+	return !airgap.Enabled() || airgap.CheckURL(origin) == nil
+}
+
 func (l *Library) remoteClient(selector string, prior *remoteLoad) (*KitClient, error) {
 	conn, err := readRemoteConnection(l.stateDirectory, selector)
 	if err != nil {
 		return nil, err
+	}
+	if airgap.Enabled() && airgap.CheckURL(conn.Origin) != nil {
+		host := ""
+		if parsed, parseErr := url.Parse(conn.Origin); parseErr == nil {
+			host = parsed.Hostname()
+		}
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "remote_kit", host)
+		return nil, airgap.ErrBlocked
 	}
 	if prior != nil && prior.spec.kit.origin == conn.Origin && prior.spec.kit.token == conn.Token {
 		return prior.spec.kit, nil
@@ -199,6 +214,21 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 	prior := l.remoteFor(selector)
 	c, err := l.remoteClient(selector, prior)
 	if err != nil {
+		if prior != nil {
+			l.mu.Lock()
+			delete(l.remote, selector)
+			l.cancelPrefixWarmupLocked(selector)
+			l.mu.Unlock()
+			prior.spec.kit.Close()
+			l.runtimeChanged()
+		}
+		if errors.Is(err, airgap.ErrBlocked) {
+			return &LocalModelLoadError{
+				Code:    airgap.ErrorCodeCloudModelBlocked,
+				ModelID: id,
+				Cause:   airgap.ErrBlocked,
+			}
+		}
 		return failed
 	}
 	spec, err := c.remoteSpec(probe, id, false, false)
@@ -219,6 +249,13 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 				prior.spec.kit.Close()
 			}
 			l.runtimeChanged()
+		}
+		if errors.Is(err, airgap.ErrBlocked) {
+			return &LocalModelLoadError{
+				Code:    airgap.ErrorCodeCloudModelBlocked,
+				ModelID: id,
+				Cause:   airgap.ErrBlocked,
+			}
 		}
 		return failed
 	}

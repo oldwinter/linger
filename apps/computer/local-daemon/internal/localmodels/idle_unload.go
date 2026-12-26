@@ -336,6 +336,17 @@ func (l *Library) hasActiveLeasesLocked(modelID string) bool {
 	return act != nil && act.activeLeases > 0
 }
 
+func (l *Library) remoteOriginAllowedLocked(norm string) (loaded bool, configured bool, allowed bool) {
+	if load := l.remote[norm]; load != nil {
+		return true, true, isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin)
+	}
+	conn, err := readRemoteConnection(l.stateDirectory, norm)
+	if err != nil {
+		return false, false, false
+	}
+	return false, true, isRemoteKitOriginAllowedByAirgap(conn.Origin)
+}
+
 // CanWakeModel reports whether piModel refers to a local library model that is
 // already loaded or can be loaded on demand (via the localmodels tool or a
 // pluggable LoadableBackend).
@@ -356,12 +367,8 @@ func (l *Library) CanWakeModel(piModel string) bool {
 		return false
 	}
 	if IsRemoteKitModel(trimmed) {
-		norm := NormalizeLocalPiModel(trimmed)
-		if l.remote[norm] != nil {
-			return true
-		}
-		_, err := readRemoteConnection(l.stateDirectory, norm)
-		return err == nil
+		_, configured, allowed := l.remoteOriginAllowedLocked(NormalizeLocalPiModel(trimmed))
+		return configured && allowed
 	}
 	if row := l.rowByPiModelLocked(trimmed); row != nil {
 		if row.State == "loaded" {
@@ -399,8 +406,10 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	leasedPiModel := ""
 	if IsRemoteKitModel(trimmed) {
 		norm := NormalizeLocalPiModel(trimmed)
-		ids = []string{norm}
-		leasedPiModel = norm
+		if loaded, _, allowed := l.remoteOriginAllowedLocked(norm); loaded && allowed {
+			ids = []string{norm}
+			leasedPiModel = norm
+		}
 	} else if isDefaultPiSelector(trimmed) {
 		// Never grant a partial default-model lease while any local model is
 		// reserved for unloading or engine restart; callers wait for the
@@ -471,7 +480,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			continue
 		}
-		if !IsRemoteKitModel(id) && l.current != nil {
+		if IsRemoteKitModel(id) {
+			if loaded, _, allowed := l.remoteOriginAllowedLocked(id); !loaded || !allowed {
+				continue
+			}
+		} else if l.current != nil {
 			if !l.current.Available {
 				continue
 			}
@@ -573,9 +586,9 @@ func (l *Library) IsModelLoadedReady(piModelOrID string) bool {
 		return false
 	}
 	if IsRemoteKitModel(trimmed) {
-		ready := l.remote[NormalizeLocalPiModel(trimmed)] != nil
+		loaded, _, allowed := l.remoteOriginAllowedLocked(NormalizeLocalPiModel(trimmed))
 		l.mu.Unlock()
-		return ready
+		return loaded && allowed
 	}
 	if l.current != nil {
 		if !l.current.Available {

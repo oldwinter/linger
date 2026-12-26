@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // serviceFeatureLocalModels in runner.welcome's service_features says the
@@ -353,6 +354,9 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 	}
 	if err == nil || ctx.Err() != nil {
 		return "", err
+	}
+	if errors.Is(err, airgap.ErrBlocked) {
+		return airgap.FailureCodeCloudModelBlocked, err
 	}
 	var loadErr *localmodels.LocalModelLoadError
 	if !errors.As(err, &loadErr) {

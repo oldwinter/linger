@@ -127,7 +127,7 @@ func (l *Library) ResolvePiModel(piModel string) PiModelBinding {
 	}
 	if IsRemoteKitModel(norm) {
 		b := PiModelBinding{Directory: ManagedPiDir(l.stateDirectory)}
-		if load := l.remoteFor(norm); load != nil {
+		if load := l.remoteFor(norm); load != nil && isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin) {
 			s := load.spec
 			b.PiCapabilities = s.PiCapabilities()
 			b.applyObservation(s, s.runtime)

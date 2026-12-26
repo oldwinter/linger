@@ -203,6 +203,9 @@ type audioDialFailure struct{ error }
 func (e *audioDialFailure) Unwrap() error { return e.error }
 
 func (c *KitClient) postAudio(ctx context.Context, path, media string, data []byte, stream bool, asrFinal *bool) (*http.Response, error) {
+	if err := c.checkAirgap(); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err

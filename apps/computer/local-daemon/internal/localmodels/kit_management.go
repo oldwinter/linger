@@ -78,6 +78,9 @@ func (c *KitClient) startJob(ctx context.Context, path string, action any) (*kit
 }
 
 func (c *KitClient) manage(ctx context.Context, method, path, id string, data []byte) (*http.Response, error) {
+	if err := c.checkAirgap(); err != nil {
+		return nil, err
+	}
 	req, err := c.newRequest(ctx, method, path, c.management, data)
 	if err != nil {
 		return nil, err

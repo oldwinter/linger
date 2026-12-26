@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // modelInvokeLogReasonLimit keeps a failed call's log line short; the full
@@ -264,7 +265,11 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
 		} else if leasedModel, releaseLocalModel, failureCode, err := d.ensureAndAcquireLocalModelUse(ctx, command.RuntimeType, request.Model); err != nil {
 			result = localModelInvokeFailure(ctx, failureCode, err)
-			invokeFailureCode = localModelLoadFailureCode(ctx)
+			if failureCode == airgap.FailureCodeCloudModelBlocked {
+				invokeFailureCode = failureCode
+			} else {
+				invokeFailureCode = localModelLoadFailureCode(ctx)
+			}
 		} else {
 			effectiveModel := request.Model
 			if leasedModel != "" {
@@ -512,6 +517,12 @@ func (d *Daemon) sendModelInvokeDelta(ctx context.Context, stream transport.Stre
 func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.ModelInvokeResult {
 	if ctx.Err() != nil {
 		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+	}
+	if errors.Is(err, airgap.ErrBlocked) {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeFailed,
+			Reason:  airgap.ErrorCodeCloudModelBlocked + ": " + err.Error(),
+		}
 	}
 	if errors.Is(err, errLocalModelLeaseUnavailable) {
 		return provider.ModelInvokeResult{
