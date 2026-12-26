@@ -21,7 +21,8 @@ export function meetingReadingTab(
   file: string | null,
   summaryReady: boolean,
   content: string | null | undefined,
-): "summary" | "transcript" {
+): "summary" | "transcript" | "memo" {
+  if (file === "memo") return "memo";
   if (file === "summary" || file === "transcript") return file;
   if (summaryReady && !meetingEndedWithoutDecision(content)) return "summary";
   return "transcript";
@@ -36,6 +37,7 @@ export function meetingOpensOnLastWords(
   return (
     file !== "summary" &&
     file !== "transcript" &&
+    file !== "memo" &&
     summaryReady &&
     meetingEndedWithoutDecision(content)
   );

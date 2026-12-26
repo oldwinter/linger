@@ -176,16 +176,19 @@ describe("the meeting reader in the language of the summary", () => {
     expect(zhCN.meetings.shapeOfToday).toBe(zhCN.memorySubpages.tabDayShape);
   });
 
-  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Summary/Transcript tablist", async () => {
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Summary/Transcript/Memo tablist", async () => {
     renderMeeting();
 
     const summaryTab = await screen.findByRole("tab", { name: "Summary" });
     const transcriptTab = screen.getByRole("tab", { name: "Transcript" });
+    const memoTab = screen.getByRole("tab", { name: "Memo" });
 
     expect(summaryTab).toHaveAttribute("aria-selected", "true");
     expect(summaryTab).toHaveAttribute("tabindex", "0");
     expect(transcriptTab).toHaveAttribute("aria-selected", "false");
     expect(transcriptTab).toHaveAttribute("tabindex", "-1");
+    expect(memoTab).toHaveAttribute("aria-selected", "false");
+    expect(memoTab).toHaveAttribute("tabindex", "-1");
 
     summaryTab.focus();
     fireEvent.keyDown(summaryTab, { key: "ArrowRight" });
@@ -195,19 +198,24 @@ describe("the meeting reader in the language of the summary", () => {
     expect(transcriptTab).toHaveFocus();
 
     fireEvent.keyDown(transcriptTab, { key: "ArrowRight" });
+    expect(memoTab).toHaveAttribute("aria-selected", "true");
+    expect(memoTab).toHaveAttribute("tabindex", "0");
+    expect(memoTab).toHaveFocus();
+
+    fireEvent.keyDown(memoTab, { key: "ArrowRight" });
     expect(summaryTab).toHaveAttribute("aria-selected", "true");
     expect(summaryTab).toHaveFocus();
 
     fireEvent.keyDown(summaryTab, { key: "ArrowLeft" });
-    expect(transcriptTab).toHaveAttribute("aria-selected", "true");
-    expect(transcriptTab).toHaveFocus();
+    expect(memoTab).toHaveAttribute("aria-selected", "true");
+    expect(memoTab).toHaveFocus();
 
-    fireEvent.keyDown(transcriptTab, { key: "Home" });
+    fireEvent.keyDown(memoTab, { key: "Home" });
     expect(summaryTab).toHaveAttribute("aria-selected", "true");
     expect(summaryTab).toHaveFocus();
 
     fireEvent.keyDown(summaryTab, { key: "End" });
-    expect(transcriptTab).toHaveAttribute("aria-selected", "true");
-    expect(transcriptTab).toHaveFocus();
+    expect(memoTab).toHaveAttribute("aria-selected", "true");
+    expect(memoTab).toHaveFocus();
   });
 });

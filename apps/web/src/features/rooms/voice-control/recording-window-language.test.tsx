@@ -12,6 +12,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubVoiceCaptureQuestion } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import meetingWorkspaceZhCN from "@/i18n/locales/lingerx/meeting-workspace.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { resetVoicePipForTest } from "../chat/voice-mode/voice-pip";
 import RecordingWindow from "./recording-window";
@@ -145,6 +146,7 @@ describe("Recording window in the language on screen", () => {
 
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       zh.transcriptTab,
+      meetingWorkspaceZhCN.meetingWorkspace.memoTab,
       zh.askTab,
       zh.coachTab,
     ]);
