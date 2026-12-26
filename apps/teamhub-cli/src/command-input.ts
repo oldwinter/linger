@@ -106,10 +106,22 @@ function stdinTwice(name: string): CliError {
     inputIssue(name, "conflict", "give - to only one file flag."),
   ]);
 }
+function lookupOptionDefinition(
+  name: string,
+  definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
+): CommandOption | undefined {
+  if (Object.hasOwn(definitions, name)) return definitions[name];
+  if (globalDefinitions && Object.hasOwn(globalDefinitions, name)) {
+    return globalDefinitions[name];
+  }
+  return undefined;
+}
 function hasRemainingPositional(
   args: readonly string[],
   startIndex: number,
   definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
 ): boolean {
   for (let index = startIndex; index < args.length; index++) {
     const token = args[index]!;
@@ -117,9 +129,11 @@ function hasRemainingPositional(
     if (!token.startsWith("-")) return true;
     const separator = token.indexOf("=");
     if (separator >= 0) continue;
-    const definition = Object.hasOwn(definitions, token)
-      ? definitions[token]
-      : undefined;
+    const definition = lookupOptionDefinition(
+      token,
+      definitions,
+      globalDefinitions,
+    );
     if (!definition || definition.boolean) continue;
     const next = args[index + 1];
     if (next === undefined) continue;
@@ -140,6 +154,7 @@ function hasRemainingPositional(
 export function parseArguments(
   args: readonly string[],
   definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
 ): CommandArguments {
   const options: Record<string, string[]> = Object.create(null);
   const bareFlags = new Set<string>();
@@ -159,9 +174,11 @@ export function parseArguments(
     }
     const separator = token.indexOf("=");
     const name = separator < 0 ? token : token.slice(0, separator);
-    const definition = Object.hasOwn(definitions, name)
-      ? definitions[name]
-      : undefined;
+    const definition = lookupOptionDefinition(
+      name,
+      definitions,
+      globalDefinitions,
+    );
     if (!definition)
       throw usageError(`Unknown flag ${name}.`, [
         inputIssue(
@@ -192,7 +209,12 @@ export function parseArguments(
         (definition.optionalValueMatches !== undefined &&
           !definition.optionalValueMatches(next) &&
           positionals.length === 0 &&
-          !hasRemainingPositional(args, index + 2, definitions));
+          !hasRemainingPositional(
+            args,
+            index + 2,
+            definitions,
+            globalDefinitions,
+          ));
       if (treatAsBare) {
         if (bareFlags.has(name)) throw repeatedFlag(name);
         bareFlags.add(name);

@@ -832,6 +832,45 @@ func (s *Service) CountComputerAgents(ctx context.Context, tenantID, computerID 
 	})
 }
 
+// IsLocalComputerOnlineFresh reports whether a Local Computer status and
+// last_seen_at timestamp satisfy the online freshness window at now.
+func IsLocalComputerOnlineFresh(status string, lastSeenAt *time.Time, now time.Time) bool {
+	return status == "online" && lastSeenAt != nil &&
+		!lastSeenAt.After(now) && now.Sub(*lastSeenAt) <= LocalComputerObservationFreshness
+}
+
+// ProjectLocalSandboxPassportForRuntime extracts and sanitizes the
+// LocalSandboxPassport for runtimeType from a Computer's stored
+// RuntimeDiagnostics. It fails closed to nil when runtimeType is unsupported,
+// absent, not ready, or its sandbox_passport is missing or malformed.
+func ProjectLocalSandboxPassportForRuntime(rawDiagnostics []byte, runtimeType string) *httpapi.LocalSandboxPassport {
+	rt := strings.TrimSpace(runtimeType)
+	if !agentruntimestate.IsSupportedLocalRuntimeType(rt) {
+		return nil
+	}
+	active, err := agentruntimestate.ActiveLocalRuntimeDiagnostics(rawDiagnostics)
+	if err != nil {
+		return nil
+	}
+	var diagnostics []storedRuntimeDiagnostic
+	if err := json.Unmarshal(active, &diagnostics); err != nil {
+		return nil
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type != rt {
+			continue
+		}
+		if httpapi.LocalRuntimeDiagnosticStatus(diagnostic.Status) != httpapi.LocalRuntimeDiagnosticStatusReady {
+			return nil
+		}
+		if diagnostic.Health == nil {
+			return nil
+		}
+		return projectStoredSandboxPassport(diagnostic.Health.SandboxPassport)
+	}
+	return nil
+}
+
 // LocalComputerPlacement returns the Computer an Agent runs on and its
 // owner, while the Agent's Sponsor still owns it. It reports pgx.ErrNoRows
 // for an Agent that does not run on a Local Computer.

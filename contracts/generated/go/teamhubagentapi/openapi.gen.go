@@ -1921,19 +1921,19 @@ func (e AgentPersonalProfileWriteRequestLanguage) Valid() bool {
 
 // Defines values for AgentPresentationSequencePause.
 const (
-	Brief   AgentPresentationSequencePause = "brief"
-	Natural AgentPresentationSequencePause = "natural"
-	None    AgentPresentationSequencePause = "none"
+	AgentPresentationSequencePauseBrief   AgentPresentationSequencePause = "brief"
+	AgentPresentationSequencePauseNatural AgentPresentationSequencePause = "natural"
+	AgentPresentationSequencePauseNone    AgentPresentationSequencePause = "none"
 )
 
 // Valid indicates whether the value is a known member of the AgentPresentationSequencePause enum.
 func (e AgentPresentationSequencePause) Valid() bool {
 	switch e {
-	case Brief:
+	case AgentPresentationSequencePauseBrief:
 		return true
-	case Natural:
+	case AgentPresentationSequencePauseNatural:
 		return true
-	case None:
+	case AgentPresentationSequencePauseNone:
 		return true
 	default:
 		return false
@@ -3104,6 +3104,120 @@ func (e AgentWebhookCheckResponseMode) Valid() bool {
 	case Deliveries:
 		return true
 	case Sample:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiActionTier.
+const (
+	AgentWhoamiActionTierA      AgentWhoamiActionTier = "tier_a"
+	AgentWhoamiActionTierB      AgentWhoamiActionTier = "tier_b"
+	AgentWhoamiActionTierC      AgentWhoamiActionTier = "tier_c"
+	AgentWhoamiActionTierLegacy AgentWhoamiActionTier = "legacy"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiActionTier enum.
+func (e AgentWhoamiActionTier) Valid() bool {
+	switch e {
+	case AgentWhoamiActionTierA:
+		return true
+	case AgentWhoamiActionTierB:
+		return true
+	case AgentWhoamiActionTierC:
+		return true
+	case AgentWhoamiActionTierLegacy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiActorKind.
+const (
+	AgentWhoamiActorKindAnotherme AgentWhoamiActorKind = "anotherme"
+	AgentWhoamiActorKindGeneral   AgentWhoamiActorKind = "general"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiActorKind enum.
+func (e AgentWhoamiActorKind) Valid() bool {
+	switch e {
+	case AgentWhoamiActorKindAnotherme:
+		return true
+	case AgentWhoamiActorKindGeneral:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiOutputControlFlag.
+const (
+	AgentWhoamiOutputControlFlagCompact   AgentWhoamiOutputControlFlag = "compact"
+	AgentWhoamiOutputControlFlagFields    AgentWhoamiOutputControlFlag = "fields"
+	AgentWhoamiOutputControlFlagMaxTokens AgentWhoamiOutputControlFlag = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiOutputControlFlag enum.
+func (e AgentWhoamiOutputControlFlag) Valid() bool {
+	switch e {
+	case AgentWhoamiOutputControlFlagCompact:
+		return true
+	case AgentWhoamiOutputControlFlagFields:
+		return true
+	case AgentWhoamiOutputControlFlagMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiPolicyMode.
+const (
+	AgentWhoamiPolicyModeDefault       AgentWhoamiPolicyMode = "default"
+	AgentWhoamiPolicyModeReadOnlySweep AgentWhoamiPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiPolicyMode enum.
+func (e AgentWhoamiPolicyMode) Valid() bool {
+	switch e {
+	case AgentWhoamiPolicyModeDefault:
+		return true
+	case AgentWhoamiPolicyModeReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiRestrictedReason.
+const (
+	AgentWhoamiRestrictedReasonDocumentContext   AgentWhoamiRestrictedReason = "document_context"
+	AgentWhoamiRestrictedReasonExternalTaint     AgentWhoamiRestrictedReason = "external_taint"
+	AgentWhoamiRestrictedReasonGeneralAgent      AgentWhoamiRestrictedReason = "general_agent"
+	AgentWhoamiRestrictedReasonReadOnlySweep     AgentWhoamiRestrictedReason = "read_only_sweep"
+	AgentWhoamiRestrictedReasonTaskContext       AgentWhoamiRestrictedReason = "task_context"
+	AgentWhoamiRestrictedReasonUnboundHumanOwner AgentWhoamiRestrictedReason = "unbound_human_owner"
+	AgentWhoamiRestrictedReasonUnboundSponsor    AgentWhoamiRestrictedReason = "unbound_sponsor"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiRestrictedReason enum.
+func (e AgentWhoamiRestrictedReason) Valid() bool {
+	switch e {
+	case AgentWhoamiRestrictedReasonDocumentContext:
+		return true
+	case AgentWhoamiRestrictedReasonExternalTaint:
+		return true
+	case AgentWhoamiRestrictedReasonGeneralAgent:
+		return true
+	case AgentWhoamiRestrictedReasonReadOnlySweep:
+		return true
+	case AgentWhoamiRestrictedReasonTaskContext:
+		return true
+	case AgentWhoamiRestrictedReasonUnboundHumanOwner:
+		return true
+	case AgentWhoamiRestrictedReasonUnboundSponsor:
 		return true
 	default:
 		return false
@@ -4685,6 +4799,84 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeOpencode:
 		return true
 	case LocalRuntimeTypePi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportBackend.
+const (
+	LocalSandboxPassportBackendBubblewrap     LocalSandboxPassportBackend = "bubblewrap"
+	LocalSandboxPassportBackendLandlock       LocalSandboxPassportBackend = "landlock"
+	LocalSandboxPassportBackendNone           LocalSandboxPassportBackend = "none"
+	LocalSandboxPassportBackendSeatbelt       LocalSandboxPassportBackend = "seatbelt"
+	LocalSandboxPassportBackendWindowsDaclJob LocalSandboxPassportBackend = "windows-dacl-job"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportBackend enum.
+func (e LocalSandboxPassportBackend) Valid() bool {
+	switch e {
+	case LocalSandboxPassportBackendBubblewrap:
+		return true
+	case LocalSandboxPassportBackendLandlock:
+		return true
+	case LocalSandboxPassportBackendNone:
+		return true
+	case LocalSandboxPassportBackendSeatbelt:
+		return true
+	case LocalSandboxPassportBackendWindowsDaclJob:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportDegradedReason.
+const (
+	EnforcementUnverified LocalSandboxPassportDegradedReason = "enforcement_unverified"
+	HelperMissing         LocalSandboxPassportDegradedReason = "helper_missing"
+	NestedSandbox         LocalSandboxPassportDegradedReason = "nested_sandbox"
+	SandboxUnavailable    LocalSandboxPassportDegradedReason = "sandbox_unavailable"
+	UnsupportedKernel     LocalSandboxPassportDegradedReason = "unsupported_kernel"
+	UnsupportedOs         LocalSandboxPassportDegradedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportDegradedReason enum.
+func (e LocalSandboxPassportDegradedReason) Valid() bool {
+	switch e {
+	case EnforcementUnverified:
+		return true
+	case HelperMissing:
+		return true
+	case NestedSandbox:
+		return true
+	case SandboxUnavailable:
+		return true
+	case UnsupportedKernel:
+		return true
+	case UnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportNetworkMode.
+const (
+	AirgapBlocked   LocalSandboxPassportNetworkMode = "airgap_blocked"
+	LoopbackOnly    LocalSandboxPassportNetworkMode = "loopback_only"
+	OutboundAllowed LocalSandboxPassportNetworkMode = "outbound_allowed"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportNetworkMode enum.
+func (e LocalSandboxPassportNetworkMode) Valid() bool {
+	switch e {
+	case AirgapBlocked:
+		return true
+	case LoopbackOnly:
+		return true
+	case OutboundAllowed:
 		return true
 	default:
 		return false
@@ -11784,6 +11976,68 @@ type AgentWebhookUpdateRequest struct {
 	WebhookId WebhookId `json:"webhook_id"`
 }
 
+// AgentWhoamiActionTier defines model for AgentWhoamiActionTier.
+type AgentWhoamiActionTier string
+
+// AgentWhoamiActor defines model for AgentWhoamiActor.
+type AgentWhoamiActor struct {
+	AgentId      string               `json:"agent_id"`
+	Kind         AgentWhoamiActorKind `json:"kind"`
+	RoomId       *string              `json:"room_id,omitempty"`
+	SponsorBound bool                 `json:"sponsor_bound"`
+	TaskContext  bool                 `json:"task_context"`
+	TenantId     string               `json:"tenant_id"`
+}
+
+// AgentWhoamiActorKind defines model for AgentWhoamiActorKind.
+type AgentWhoamiActorKind string
+
+// AgentWhoamiCapabilitiesResponse Sanitized self-introspection snapshot for the authenticated Agent identity, dynamically derived from current server authorization policy and local SandboxPassport state.
+type AgentWhoamiCapabilitiesResponse struct {
+	Actor          AgentWhoamiActor          `json:"actor"`
+	OutputControls AgentWhoamiOutputControls `json:"output_controls"`
+	Policy         AgentWhoamiPolicy         `json:"policy"`
+
+	// SandboxPassport Sanitized LocalSandboxPassport when the authenticated Agent has an active local placement on an online/ready Local Computer; fails closed to null otherwise.
+	SandboxPassport *AgentWhoamiSandboxPassport `json:"sandbox_passport"`
+}
+
+// AgentWhoamiSandboxPassport Sanitized LocalSandboxPassport when the authenticated Agent has an active local placement on an online/ready Local Computer; fails closed to null otherwise.
+type AgentWhoamiSandboxPassport struct {
+	Backend             LocalSandboxPassportBackend         `json:"backend"`
+	DegradedReason      *LocalSandboxPassportDegradedReason `json:"degraded_reason,omitempty"`
+	DeniedCategories    []LocalSandboxPassportSymbol        `json:"denied_categories"`
+	Enforced            bool                                `json:"enforced"`
+	GitGatewayRepos     []string                            `json:"git_gateway_repos"`
+	NetworkMode         LocalSandboxPassportNetworkMode     `json:"network_mode"`
+	ReadOnlySweep       bool                                `json:"read_only_sweep"`
+	WritableScopeLabels []LocalSandboxPassportSymbol        `json:"writable_scope_labels"`
+}
+
+// AgentWhoamiOutputControlFlag defines model for AgentWhoamiOutputControlFlag.
+type AgentWhoamiOutputControlFlag string
+
+// AgentWhoamiOutputControls defines model for AgentWhoamiOutputControls.
+type AgentWhoamiOutputControls struct {
+	SupportedFlags []AgentWhoamiOutputControlFlag `json:"supported_flags"`
+}
+
+// AgentWhoamiPolicy defines model for AgentWhoamiPolicy.
+type AgentWhoamiPolicy struct {
+	AllowedActionCount int                           `json:"allowed_action_count"`
+	AllowedTiers       []AgentWhoamiActionTier       `json:"allowed_tiers"`
+	ExternalTaint      bool                          `json:"external_taint"`
+	Mode               AgentWhoamiPolicyMode         `json:"mode"`
+	ReadOnlySweep      bool                          `json:"read_only_sweep"`
+	RestrictedReasons  []AgentWhoamiRestrictedReason `json:"restricted_reasons"`
+}
+
+// AgentWhoamiPolicyMode defines model for AgentWhoamiPolicyMode.
+type AgentWhoamiPolicyMode string
+
+// AgentWhoamiRestrictedReason defines model for AgentWhoamiRestrictedReason.
+type AgentWhoamiRestrictedReason string
+
 // AgentWidgetBriefingConfig defines model for AgentWidgetBriefingConfig.
 type AgentWidgetBriefingConfig struct {
 	Days    int      `json:"days"`
@@ -13399,6 +13653,18 @@ type JuryVoteStance string
 
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
+
+// LocalSandboxPassportBackend defines model for LocalSandboxPassportBackend.
+type LocalSandboxPassportBackend string
+
+// LocalSandboxPassportDegradedReason defines model for LocalSandboxPassportDegradedReason.
+type LocalSandboxPassportDegradedReason string
+
+// LocalSandboxPassportNetworkMode defines model for LocalSandboxPassportNetworkMode.
+type LocalSandboxPassportNetworkMode string
+
+// LocalSandboxPassportSymbol defines model for LocalSandboxPassportSymbol.
+type LocalSandboxPassportSymbol = string
 
 // LookAroundCadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
 type LookAroundCadencePreset string
