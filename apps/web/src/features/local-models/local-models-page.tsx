@@ -518,6 +518,11 @@ function ComputerModels({
   // Only the owner switches sources, and only their own Computers carry a
   // display name here.
   const hasOwnedSource = displayName !== undefined;
+  const moveViewer = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: false,
+    select: (identity) => identity.account.id,
+  });
   const source = useQuery({
     ...modelSourceQueryOptions(client, tenantId, computerId),
     enabled: hasOwnedSource,
@@ -1021,6 +1026,23 @@ function ComputerModels({
                   <ModelSourceTabs
                     active={status.mode}
                     computerId={computerId}
+                    moveDetailsScope={{
+                      id: JSON.stringify([
+                        tenantId,
+                        moveViewer.data,
+                        status.mode,
+                        shownTab,
+                      ]),
+                      allowed: Boolean(
+                        moveViewer.isSuccess &&
+                        moveViewer.data &&
+                        hasOwnedSource &&
+                        view?.viewer_is_owner &&
+                        !offline &&
+                        !query.isError &&
+                        !source.isError,
+                      ),
+                    }}
                     isLocalDesktop={isLocalDesktop}
                     activeSummary={
                       resolvedSubscription?.activeRuntimeReady
