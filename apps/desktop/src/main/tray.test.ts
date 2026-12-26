@@ -455,6 +455,32 @@ describe("TrayModule availability", () => {
     Object.defineProperty(process, "platform", originalPlatform);
   });
 
+  it.each(["headless", "destroyed", "late registration"])(
+    "polls only while a native tray exists (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const { host, tray } = createTrayHost();
+      try {
+        const headless = scenario === "headless";
+        state.setHeadless(headless);
+        const getHealth = vi.fn(async () => undefined);
+        const bridge = { getCachedHealth: () => undefined, getHealth };
+        if (scenario !== "late registration")
+          tray.setResourceManager(bridge as never);
+        await host.start();
+        if (scenario === "late registration")
+          tray.setResourceManager(bridge as never);
+        expect(getHealth).toHaveBeenCalledTimes(headless ? 0 : 1);
+        if (!headless) state.trays.at(-1)!.destroy();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(getHealth).toHaveBeenCalledTimes(headless ? 0 : 1);
+      } finally {
+        await host.stop("quit");
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("reports unavailable when Tray construction fails or ozone is headless", async () => {
     state.setHeadless(true);
     const headlessHost = createTrayHost();
