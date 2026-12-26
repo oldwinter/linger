@@ -2573,6 +2573,7 @@ export function HerdrCoreWorkbench({
                   <WorktreeDiffStepInView
                     client={client}
                     desktopApi={desktopApi}
+                    status={statusQuery.data}
                     focusTarget={
                       diffFocusTarget &&
                       diffFocusTarget.terminalKey ===
