@@ -178,6 +178,10 @@ func available(dir *os.Root, name string) bool {
 func key(name string) string { return strings.ToLower(norm.NFC.String(name)) }
 
 func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, error) {
+	return previewWithPolicy(root, id, rules, exclude, detectNamePolicy(root))
+}
+
+func previewWithPolicy(root *os.Root, id string, rules []rule, exclude []string, policy namePolicy) (*plan, error) {
 	if !validRules(rules) {
 		return nil, errInvalid
 	}
@@ -217,8 +221,8 @@ func preview(root *os.Root, id string, rules []rule, exclude []string) (*plan, e
 		} else if !leaf(it.Name) {
 			it.Issue = "invalid"
 		} else {
-			fk := key(it.Folder)
-			k := fk + "/" + key(it.Name)
+			fk := policy.fold(it.Folder)
+			k := fk + "/" + policy.fold(it.Name)
 			sub, dirID, openErr := child(root, r.Folder)
 			if sub != nil {
 				it.DirID = dirID

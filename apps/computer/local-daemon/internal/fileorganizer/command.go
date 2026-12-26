@@ -1,7 +1,6 @@
 package fileorganizer
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,30 +33,14 @@ type result struct {
 	More    bool    `json:"more"`
 }
 
-var batchName = regexp.MustCompile(`^[0-9]{13}-[0-9a-f-]{36}$`)
+var batchName = regexp.MustCompile(`^[0-9]{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-func load(path string, v any) error {
-	data, err := statefs.ReadFile(path, 2<<20)
-	if err != nil {
-		return err
-	}
-	return unmarshalNonNull(data, v)
-}
-func write(path string, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return statefs.WriteFile(path, data, false)
-}
-
-func (r request) execute(root *os.Root, id, dir string, res *result) error {
-	rulesPath := filepath.Join(r.Storage, "rules.json")
+func (r request) execute(root *os.Root, id string, storageRoot, stateRoot *os.Root, res *result) error {
 	switch r.Action {
 	case "pick", "preview", "save":
 		if r.Action == "pick" {
 			r.Rules = defaults()
-			if err := load(rulesPath, &r.Rules); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := loadFromRoot(storageRoot, "rules.json", &r.Rules); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -67,7 +49,7 @@ func (r request) execute(root *os.Root, id, dir string, res *result) error {
 			return err
 		}
 		if r.Action == "save" {
-			if err := write(rulesPath, r.Rules); err != nil {
+			if err := writeToRoot(storageRoot, "rules.json", r.Rules); err != nil {
 				return err
 			}
 		}
@@ -99,7 +81,7 @@ func (r request) execute(root *os.Root, id, dir string, res *result) error {
 			if r.Expected == nil || !batchName.MatchString(r.Expected.ID) {
 				return errInvalid
 			}
-			if err := readBatch(root, dir, id, r.Expected.ID, &b); err != nil {
+			if err := readBatch(root, stateRoot, id, r.Expected.ID, &b); err != nil {
 				return err
 			}
 			// A second app instance may have resumed or undone this batch
@@ -108,8 +90,7 @@ func (r request) execute(root *os.Root, id, dir string, res *result) error {
 				return errChanged
 			}
 		}
-		path := filepath.Join(dir, b.ID)
-		save := func() error { return write(path, b) }
+		save := func() error { return writeToRoot(stateRoot, b.ID, b) }
 		err := b.apply(root, r.Action == "undo", save)
 		// A failed resume preflight must retire the stale forward plan.
 		// A new preview can still organize the files left at the top level.
@@ -125,14 +106,14 @@ func (r request) execute(root *os.Root, id, dir string, res *result) error {
 	}
 }
 
-func readBatch(root *os.Root, dir, id, name string, b *batch) error {
-	if err := load(filepath.Join(dir, name), b); err != nil {
+func readBatch(root, stateRoot *os.Root, id, name string, b *batch) error {
+	if err := loadFromRoot(stateRoot, name, b); err != nil {
 		return err
 	}
 	if b.ID != name || b.RootID != id {
 		return errInvalid
 	}
-	if err := validateBatch(b, true); err != nil {
+	if err := validateBatchWithPolicy(b, true, detectNamePolicy(root)); err != nil {
 		return err
 	}
 	for i := range b.Items {
@@ -170,14 +151,13 @@ func dispatch(r request) (result, error) {
 	if err != nil || (r.Action != "pick" && r.RootID != id) {
 		return res, errChanged
 	}
-	if err := statefs.EnsureDir(r.Storage); err != nil {
+	storageRoot, stateRoot, err := openPinnedStorage(canonical, id, r.Storage)
+	if err != nil {
 		return res, err
 	}
-	dir := filepath.Join(r.Storage, fmt.Sprintf("%x", sha256.Sum256([]byte(canonical+"\x00"+id))))
-	if err := statefs.EnsureDir(dir); err != nil {
-		return res, err
-	}
-	lock, held, err := statefs.AcquireLock(filepath.Join(dir, "lock"))
+	defer storageRoot.Close()
+	defer stateRoot.Close()
+	lock, held, err := acquireRootLock(stateRoot)
 	if err != nil {
 		return res, err
 	}
@@ -185,18 +165,17 @@ func dispatch(r request) (result, error) {
 		return res, errBusy
 	}
 	defer statefs.ReleaseLock(lock)
-	actionErr := r.execute(root, id, dir, &res)
-	entries, err := os.ReadDir(dir)
+	actionErr := r.execute(root, id, storageRoot, stateRoot, &res)
+	names, err := listRootEntries(stateRoot)
 	if err != nil {
 		if actionErr != nil {
 			return res, actionErr
 		}
 		return res, err
 	}
-	slices.Reverse(entries)
 	skip := r.Page * 10
-	for _, entry := range entries {
-		if !batchName.MatchString(entry.Name()) {
+	for _, name := range names {
+		if !batchName.MatchString(name) {
 			continue
 		}
 		if skip > 0 {
@@ -208,7 +187,7 @@ func dispatch(r request) (result, error) {
 			break
 		}
 		var b batch
-		if err := readBatch(root, dir, id, entry.Name(), &b); err != nil {
+		if err := readBatch(root, stateRoot, id, name, &b); err != nil {
 			if actionErr != nil {
 				return res, actionErr
 			}

@@ -38,3 +38,111 @@ func TestHardeningSpecialFilesAndSymlinksSkippedWithoutBlocking(t *testing.T) {
 	contents(t, filepath.Join(root, "Documents", "ok.txt"), "ok.txt")
 	contents(t, filepath.Join(outside, "secret.txt"), "secret")
 }
+
+func TestHardeningStorageSymlinkRejection(t *testing.T) {
+	t.Run("symlinked_storage_dir_rejected", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		outside := t.TempDir()
+		linkStorage := filepath.Join(t.TempDir(), "storage-link")
+		must(t, os.Symlink(outside, linkStorage))
+
+		req := request{Action: "pick", Root: r.Root, Storage: linkStorage}
+		if _, err := dispatch(req); err == nil {
+			t.Fatal("expected symlinked storage dir to be rejected")
+		}
+		entries, err := os.ReadDir(outside)
+		must(t, err)
+		if len(entries) != 0 {
+			t.Fatalf("symlinked storage target was mutated: %v", entries)
+		}
+	})
+
+	t.Run("symlinked_state_subdir_rejected", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		entries, err := os.ReadDir(r.Storage)
+		must(t, err)
+		var stateSub string
+		for _, e := range entries {
+			if e.IsDir() {
+				stateSub = filepath.Join(r.Storage, e.Name())
+				break
+			}
+		}
+		outside := t.TempDir()
+		must(t, os.RemoveAll(stateSub))
+		must(t, os.Symlink(outside, stateSub))
+
+		if _, err := dispatch(r); err == nil {
+			t.Fatal("expected symlinked state subdir to be rejected")
+		}
+		outEntries, err := os.ReadDir(outside)
+		must(t, err)
+		if len(outEntries) != 0 {
+			t.Fatalf("symlinked state subdir target was mutated: %v", outEntries)
+		}
+	})
+
+	t.Run("symlinked_rules_and_lock_rejected", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "victim.json")
+		must(t, os.WriteFile(outsideFile, []byte("keep"), 0o600))
+
+		rulesPath := filepath.Join(r.Storage, "rules.json")
+		must(t, os.Symlink(outsideFile, rulesPath))
+		saveReq := request{Action: "save", Root: r.Root, RootID: r.RootID, Storage: r.Storage, Rules: r.Rules}
+		if _, err := dispatch(saveReq); err == nil {
+			t.Fatal("expected symlinked rules.json to be rejected on save")
+		}
+		contents(t, outsideFile, "keep")
+		must(t, os.Remove(rulesPath))
+
+		entries, err := os.ReadDir(r.Storage)
+		must(t, err)
+		var stateSub string
+		for _, e := range entries {
+			if e.IsDir() {
+				stateSub = filepath.Join(r.Storage, e.Name())
+				break
+			}
+		}
+		lockPath := filepath.Join(stateSub, "lock")
+		must(t, os.Remove(lockPath))
+		must(t, os.Symlink(outsideFile, lockPath))
+		if _, err := dispatch(r); err == nil {
+			t.Fatal("expected symlinked lock file to be rejected")
+		}
+		contents(t, outsideFile, "keep")
+	})
+
+	t.Run("in_flight_storage_symlink_swap_confined_to_pinned_root", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		storageRoot, stateRoot, err := openPinnedStorage(r.Root, r.RootID, r.Storage)
+		must(t, err)
+		defer storageRoot.Close()
+		defer stateRoot.Close()
+
+		// Swap the storage path on disk with a symlink to an outside directory
+		// after pinning. All pinned operations must remain confined to the
+		// original directory and never touch the symlink target.
+		movedOrig := filepath.Join(t.TempDir(), "orig-storage")
+		outside := t.TempDir()
+		must(t, os.Rename(r.Storage, movedOrig))
+		must(t, os.Symlink(outside, r.Storage))
+
+		rules := defaults()
+		rules[0].Folder = "PinnedPhotos"
+		must(t, writeToRoot(storageRoot, "rules.json", rules))
+		var loaded []rule
+		must(t, loadFromRoot(storageRoot, "rules.json", &loaded))
+		if len(loaded) != len(rules) || loaded[0].Folder != "PinnedPhotos" {
+			t.Fatalf("unexpected rules loaded from pinned storageRoot: %+v", loaded)
+		}
+
+		outEntries, err := os.ReadDir(outside)
+		must(t, err)
+		if len(outEntries) != 0 {
+			t.Fatalf("in-flight symlink swap escaped pinned storageRoot: %v", outEntries)
+		}
+	})
+}
