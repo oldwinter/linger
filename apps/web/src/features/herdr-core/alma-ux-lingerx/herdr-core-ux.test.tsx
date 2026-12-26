@@ -697,31 +697,36 @@ describe("Alma herdr-core UX trio & #2164 / #2168 / #2170 regressions", () => {
   });
 
   it("groups sidebar terminals by Status (Needs you pinned on top) and by relative Time buckets", () => {
-    const now = Date.now();
+    const nowDate = new Date();
+    const startOfToday = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+    ).getTime();
     const dayMs = 86_400_000;
     const blocked = sampleTerminal({
       address: "t-blocked",
       name: "needs-approval",
       status: { state: "blocked", msg: "Confirm?" },
-      created_ms: now - 3 * dayMs,
+      created_ms: startOfToday - 3 * dayMs + 3_600_000,
     });
     const working = sampleTerminal({
       address: "t-working",
       name: "building",
       status: { state: "working", msg: "Running" },
-      created_ms: now - 60_000,
+      created_ms: startOfToday + 1_000,
     });
     const done = sampleTerminal({
       address: "t-done",
       name: "completed",
       state: "finished",
-      created_ms: now - 10 * dayMs,
+      created_ms: startOfToday - 10 * dayMs,
     });
     const yesterday = sampleTerminal({
       address: "t-yest",
       name: "yesterday-run",
       status: { state: "idle" },
-      created_ms: now - dayMs - 3_600_000,
+      created_ms: startOfToday - 3_600_000,
     });
 
     render(

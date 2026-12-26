@@ -81,6 +81,7 @@ export function ArchiveSessionsDrawer({
 }: ArchiveSessionsDrawerProps) {
   const t = useT();
   const [entries, setEntries] = useState<readonly HerdrCoreArchiveEntry[]>([]);
+  const entriesRef = useRef<readonly HerdrCoreArchiveEntry[]>(entries);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [filterTab, setFilterTab] = useState<ArchiveFilterTab>("all");
@@ -198,6 +199,7 @@ export function ArchiveSessionsDrawer({
       .then((res) => {
         if (listEpochRef.current !== epoch || controller.signal.aborted) return;
         const nextEntries = Array.isArray(res?.entries) ? res.entries : [];
+        entriesRef.current = nextEntries;
         setEntries(nextEntries);
         setSelectedId((prev) => {
           if (prev && nextEntries.some((item) => item.id === prev)) return prev;
@@ -507,13 +509,14 @@ export function ArchiveSessionsDrawer({
       await client.deleteArchive(targetId, controller.signal);
       if (listEpochRef.current !== epoch || controller.signal.aborted) return;
       setConfirmDeleteEntry(null);
-      setEntries((prev) => {
-        const next = prev.filter((item) => item.id !== targetId);
-        setSelectedId((curr) =>
-          curr === targetId ? (next[0]?.id ?? null) : curr,
-        );
-        return next;
-      });
+      const remaining = entriesRef.current.filter(
+        (item) => item.id !== targetId,
+      );
+      entriesRef.current = remaining;
+      setEntries(remaining);
+      setSelectedId((curr) =>
+        curr === targetId ? (remaining[0]?.id ?? null) : curr,
+      );
     } catch (error: unknown) {
       if (isAbortError(error)) return;
       if (listEpochRef.current === epoch) {
