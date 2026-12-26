@@ -944,3 +944,235 @@ func TestHardeningLingerX_R3NULAdjacentTokenRedactionAndSourceClean(t *testing.T
 		}
 	})
 }
+
+func TestHardeningLingerX_Issue2611SecretRedactionGaps(t *testing.T) {
+	ghpCore := "ghp" + "_1234567890abcdefghij1234567890abcdef"
+	ghoCore := "gho" + "_1234567890abcdefghij1234567890abcdef"
+	ghuCore := "ghu" + "_1234567890abcdefghij1234567890abcdef"
+	ghsCore := "ghs" + "_1234567890abcdefghij1234567890abcdef"
+	ghrCore := "ghr" + "_1234567890abcdefghij1234567890abcdef"
+	oaiCore := "sk" + "-proj-AbCdEfGhIjKlMnOpQrStUvWx1234"
+	hfCore := "hf" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	groqCore := "gsk" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	npmCore := "npm" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	linCore := "lin_api" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	awsCore := "AK" + "IAIOSFODNN7EXAMPLE"
+	whsecB64 := "wh" + "sec_AbCdEfGhIjKlMnOpQrStUvWx+12345/=="
+	whsecMidB64 := "wh" + "sec_Ab+Cd/EfGhIjKlMnOp=="
+	whsecURLSafe := "wh" + "sec_AbCdEfGhIjKlMn-OpQrStUv_WxYz=="
+
+	mustRedact := []struct {
+		name    string
+		input   string
+		needles []string
+	}{
+		{
+			name:    "bracketed_yaml_token",
+			input:   "token: [AbCdEfGh1234567890SecretValue]",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "bracketed_yaml_secret",
+			input:   "secret: [AbCdEfGh1234567890SecretValue]",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "bracketed_yaml_quoted_token",
+			input:   "  token: [\"AbCdEfGh1234567890SecretValue\"]",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "bracketed_yaml_flow_list_multiple",
+			input:   "token: [firstSecret12345, secondSecret67890]",
+			needles: []string{"firstSecret12345", "secondSecret67890"},
+		},
+		{
+			name:    "bracketed_inline_token_in_prose",
+			input:   "Use token: [AbCdEfGh1234567890SecretValue] for auth.",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "bracketed_prefixed_env_token",
+			input:   "GITHUB_TOKEN=[AbCdEfGh1234567890SecretValue]",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "bracketed_api_key_quoted_list",
+			input:   "api_key: [\"AbCdEfGh1234567890SecretValue\"]",
+			needles: []string{"AbCdEfGh1234567890SecretValue"},
+		},
+		{
+			name:    "ghp_trailing_underscore",
+			input:   ghpCore + "_extra",
+			needles: []string{ghpCore, "1234567890abcdefghij1234567890abcdef"},
+		},
+		{
+			name:    "gho_trailing_underscore",
+			input:   ghoCore + "_suffix",
+			needles: []string{ghoCore},
+		},
+		{
+			name:    "ghu_trailing_underscore",
+			input:   ghuCore + "_v2",
+			needles: []string{ghuCore},
+		},
+		{
+			name:    "ghs_trailing_underscore",
+			input:   ghsCore + "_ci",
+			needles: []string{ghsCore},
+		},
+		{
+			name:    "ghr_trailing_underscore",
+			input:   ghrCore + "_rot",
+			needles: []string{ghrCore},
+		},
+		{
+			name:    "ghp_leading_underscore",
+			input:   "prefix_" + ghpCore,
+			needles: []string{ghpCore},
+		},
+		{
+			name:    "openai_leading_and_trailing_underscore",
+			input:   "prefix_" + oaiCore + "_extra",
+			needles: []string{oaiCore},
+		},
+		{
+			name:    "huggingface_trailing_underscore",
+			input:   hfCore + "_extra",
+			needles: []string{hfCore},
+		},
+		{
+			name:    "groq_trailing_underscore",
+			input:   groqCore + "_extra",
+			needles: []string{groqCore},
+		},
+		{
+			name:    "npm_trailing_underscore",
+			input:   npmCore + "_extra",
+			needles: []string{npmCore},
+		},
+		{
+			name:    "linear_trailing_underscore",
+			input:   linCore + "_extra",
+			needles: []string{linCore},
+		},
+		{
+			name:    "aws_key_trailing_underscore",
+			input:   awsCore + "_prod",
+			needles: []string{awsCore},
+		},
+		{
+			name:    "whsec_base64_tail_with_plus_slash_equals",
+			input:   "webhook=" + whsecB64,
+			needles: []string{whsecB64, "+12345/==", "12345/=="},
+		},
+		{
+			name:    "whsec_base64_early_plus_slash",
+			input:   "secret " + whsecMidB64,
+			needles: []string{whsecMidB64, "Ab+Cd/EfGhIjKlMnOp=="},
+		},
+		{
+			name:    "whsec_base64url_dash_underscore_padding",
+			input:   "webhook=" + whsecURLSafe,
+			needles: []string{whsecURLSafe, "-OpQrStUv_WxYz=="},
+		},
+		{
+			name:    "whsec_leading_underscore",
+			input:   "prefix_" + whsecB64,
+			needles: []string{whsecB64, "+12345/=="},
+		},
+	}
+
+	for _, tc := range mustRedact {
+		t.Run(tc.name, func(t *testing.T) {
+			res := RedactSecrets(tc.input)
+			if res.Count < 1 {
+				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1 (out=%q)", tc.input, res.Count, res.Text)
+			}
+			for _, needle := range tc.needles {
+				if strings.Contains(res.Text, needle) {
+					t.Errorf("secret fragment %q leaked in output %q", needle, res.Text)
+				}
+			}
+			again := RedactSecrets(res.Text)
+			if again.Count != 0 || again.Text != res.Text {
+				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
+			}
+		})
+	}
+
+	mustNotRedact := []string{
+		"token: [placeholder]",
+		"token: [MySecretToken]",
+		"token: [verification]",
+		"token: []",
+		"See token: [documentation](https://example.com)",
+		"See token: [AbCdEfGh1234567890](https://example.com)",
+		"const token = items[0]",
+		"const token = config[selectedIndex]",
+		"ASIAPACIFICREGIONOFFICE",
+	}
+	for _, benign := range mustNotRedact {
+		res := RedactSecrets(benign)
+		if res.Count != 0 || res.Text != benign {
+			t.Errorf("benign input %q was falsely redacted: %+v", benign, res)
+		}
+	}
+}
+
+func TestHardeningLingerX_Issue2611WindowsReservedDeviceNames(t *testing.T) {
+	mustBlockDeviceNames := []string{
+		"con.md",
+		"con .md",
+		"NUL  .txt",
+		"com1 .json",
+		"CON   ",
+		"aux..txt",
+		"aux ..txt",
+		"lpt1 .md",
+		"PRN . .md",
+		"COM9   .tar.gz",
+		"LPT9 .",
+		"COM\u00b9.md",
+		"COM\u00b2 .txt",
+		"COM\u00b3",
+		"LPT\u00b9 .md",
+		"LPT\u00b2.md",
+		"LPT\u00b3..txt",
+		"con :$DATA",
+	}
+	for _, name := range mustBlockDeviceNames {
+		t.Run("isWindowsReservedDeviceName_blocks_"+name, func(t *testing.T) {
+			if !isWindowsReservedDeviceName(name) {
+				t.Errorf("isWindowsReservedDeviceName(%q) = false, want true", name)
+			}
+			if !IsSensitivePath(name) {
+				t.Errorf("IsSensitivePath(%q) = false, want true", name)
+			}
+		})
+	}
+
+	for _, relPath := range []string{"skills/con .md", "memory/NUL  .txt", "con .d/SOUL.md", "skills/com1 .json"} {
+		if !IsSensitivePath(relPath) {
+			t.Errorf("IsSensitivePath(%q) = false, want true", relPath)
+		}
+	}
+
+	mustAllowNames := []string{
+		"console.md",
+		"config.json",
+		"context.md",
+		"auxiliary.md",
+		"nullify.md",
+		"com10.md",
+		"SOUL.md",
+	}
+	for _, name := range mustAllowNames {
+		if isWindowsReservedDeviceName(name) {
+			t.Errorf("isWindowsReservedDeviceName(%q) = true, want false", name)
+		}
+		if IsSensitivePath(name) {
+			t.Errorf("IsSensitivePath(%q) = true, want false", name)
+		}
+	}
+}

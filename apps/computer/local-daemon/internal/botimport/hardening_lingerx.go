@@ -51,6 +51,8 @@ var windowsReservedDeviceNames = map[string]bool{
 	"lpt9": true,
 }
 
+const bracketedSecretValuePattern = `\[[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})(?:[ \t]*,[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,}))*[ \t]*\]`
+
 var pemEscapedDetector = secretDetector{
 	kind:    "pem_private_key_escaped",
 	pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r)?\\n[A-Za-z0-9+/= \t:,.-]{4,})+`),
@@ -103,18 +105,95 @@ var extraSecretDetectors = []secretDetector{
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)(?:["'](?:[A-Za-z0-9_-]+[_-])?(?:token|secret)["']\s*[:=]|(?:[A-Za-z0-9_-]+[_-])(?:token|secret)\s*[:=]|\b(?:token|secret)\s*=|["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:encryption[_-]?key|master[_-]?key|signing[_-]?key|passphrase))["']?\s*[:=])\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
+		pattern: regexp.MustCompile(`(?i)(?:["'](?:[A-Za-z0-9_-]+[_-])?(?:token|secret)["']\s*[:=]|(?:[A-Za-z0-9_-]+[_-])(?:token|secret)\s*[:=]|\b(?:token|secret)\s*=|["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:encryption[_-]?key|master[_-]?key|signing[_-]?key|passphrase))["']?\s*[:=])\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|` + bracketedSecretValuePattern + `|[^\s"'\x60,;]{8,})`),
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?\r?$`),
+		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|` + bracketedSecretValuePattern + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?\r?$`),
+	},
+	{
+		kind:    "inline_secret_assignment",
+		pattern: regexp.MustCompile(`(?i)\b["']?(?:token|secret)["']?[ \t]*:[ \t]*` + bracketedSecretValuePattern),
+	},
+}
+
+// underscoreAdjacentSecretDetectors catch prefixed tokens preceded or followed
+// by underscores or other non-alphanumeric separators where regex \b fails
+// because '_' is a word character. They run after inline_secret_assignment so
+// adjacent inline assignments are redacted first without fragmenting keys.
+var underscoreAdjacentSecretDetectors = []secretDetector{
+	{
+		kind:    "anthropic_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(sk-ant-[A-Za-z0-9_-]{12,})`),
+	},
+	{
+		kind:    "openai_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(sk-(?:proj-)?[A-Za-z0-9_-]{16,})`),
+	},
+	{
+		kind:    "stripe_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:sk_live_|rk_live_)[A-Za-z0-9_]{12,}|whsec_(?:[A-Za-z0-9_+/-]{12,}=*|[A-Za-z0-9_+/-]{10,11}={1,2}))`),
+	},
+	{
+		kind:    "github_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`),
+	},
+	{
+		kind:    "gitlab_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{16,})`),
+	},
+	{
+		kind:    "slack_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:xox[bpeaors]|xapp)-[A-Za-z0-9-]{10,})`),
+	},
+	{
+		kind:    "aws_access_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?:$|[^A-Za-z0-9])`),
+	},
+	{
+		kind:    "google_api_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})`),
+	},
+	{
+		kind:    "huggingface_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(hf_[A-Za-z0-9]{20,})`),
+	},
+	{
+		kind:    "groq_api_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(gsk_[A-Za-z0-9]{20,})`),
+	},
+	{
+		kind:    "perplexity_api_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(pplx-[A-Za-z0-9]{20,})`),
+	},
+	{
+		kind:    "npm_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,})`),
+	},
+	{
+		kind:    "pypi_token",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(pypi-[A-Za-z0-9_-]{20,})`),
+	},
+	{
+		kind:    "sendgrid_api_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})`),
+	},
+	{
+		kind:    "linear_api_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(lin_api_[A-Za-z0-9]{20,})`),
+	},
+	{
+		kind:    "age_secret_key",
+		pattern: regexp.MustCompile(`(?:^|[^A-Za-z0-9])(AGE-SECRET-KEY-1[A-Z0-9]{40,})`),
 	},
 }
 
 type guardedSecretDetector struct {
 	secretDetector
-	mayMatch func(string) bool
-	validate func(string) bool
+	mayMatch         func(string) bool
+	validate         func(string) bool
+	replaceGroup1    bool
+	skipMarkdownLink bool
 }
 
 var combinedSecretDetectors = buildCombinedSecretDetectors()
@@ -251,9 +330,91 @@ func isPascalCasePlaceholder(val string) bool {
 	return true
 }
 
+func findClosingBracket(s string) int {
+	if len(s) == 0 || s[0] != '[' {
+		return -1
+	}
+	var quote byte
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == ']' {
+			return i
+		}
+	}
+	return -1
+}
+
+func splitBracketedItems(trimmed string) ([]string, bool) {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return nil, false
+	}
+	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if inner == "" {
+		return nil, true
+	}
+	var items []string
+	var quote byte
+	start := 0
+	for i := range len(inner) {
+		c := inner[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == ',' {
+			if part := strings.TrimSpace(inner[start:i]); part != "" {
+				items = append(items, part)
+			}
+			start = i + 1
+		}
+	}
+	if part := strings.TrimSpace(inner[start:]); part != "" {
+		items = append(items, part)
+	}
+	return items, true
+}
+
+func isQuotedScalar(raw string) bool {
+	if len(raw) < 2 {
+		return false
+	}
+	q := raw[0]
+	return (q == '"' || q == '\'' || q == '`') && raw[len(raw)-1] == q
+}
+
 func isPlaceholderOrNonSecretValue(rawVal string, quoted bool) bool {
 	trimmed := strings.TrimSpace(rawVal)
+	if strings.Contains(trimmed, "[REDACTED:") {
+		return true
+	}
 	if !quoted {
+		if items, ok := splitBracketedItems(trimmed); ok {
+			if len(items) == 0 {
+				return true
+			}
+			for _, item := range items {
+				if !isPlaceholderOrNonSecretValue(item, isQuotedScalar(item)) {
+					return false
+				}
+			}
+			return true
+		}
 		if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.ContainsAny(trimmed, "()[]{}<>") {
 			return true
 		}
@@ -342,6 +503,11 @@ func extractAssignmentValue(match string) (val string, quoted bool, ok bool) {
 		}
 		return rhs[:end+2], true, true
 	}
+	if quote == '[' {
+		if end := findClosingBracket(rhs); end >= 0 {
+			return rhs[:end+1], false, true
+		}
+	}
 	if commentIdx := strings.Index(rhs, " #"); commentIdx >= 0 {
 		rhs = strings.TrimSpace(rhs[:commentIdx])
 	} else if commentIdx := strings.Index(rhs, "\t#"); commentIdx >= 0 {
@@ -366,8 +532,23 @@ func validateYAMLAssignmentMatch(match string) bool {
 	if isPlaceholderOrNonSecretValue(val, quoted) {
 		return false
 	}
-	if !quoted && yamlDocSchemaWords[strings.ToLower(val)] {
-		return false
+	if !quoted {
+		if items, ok := splitBracketedItems(strings.TrimSpace(val)); ok {
+			for _, item := range items {
+				itemQuoted := isQuotedScalar(item)
+				if isPlaceholderOrNonSecretValue(item, itemQuoted) {
+					continue
+				}
+				if !itemQuoted && yamlDocSchemaWords[strings.ToLower(item)] {
+					continue
+				}
+				return true
+			}
+			return false
+		}
+		if yamlDocSchemaWords[strings.ToLower(val)] {
+			return false
+		}
 	}
 	return true
 }
@@ -376,27 +557,38 @@ func applySecretDetector(current string, detector guardedSecretDetector) (string
 	if detector.mayMatch != nil && !detector.mayMatch(current) {
 		return current, 0
 	}
-	matches := detector.pattern.FindAllStringIndex(current, -1)
-	if len(matches) == 0 {
-		return current, 0
-	}
 	replacement := "[REDACTED:" + detector.kind + "]"
-	if detector.validate == nil {
+	if !detector.replaceGroup1 && detector.validate == nil && !detector.skipMarkdownLink {
+		matches := detector.pattern.FindAllStringIndex(current, -1)
+		if len(matches) == 0 {
+			return current, 0
+		}
 		return detector.pattern.ReplaceAllString(current, replacement), len(matches)
+	}
+	submatches := detector.pattern.FindAllStringSubmatchIndex(current, -1)
+	if len(submatches) == 0 {
+		return current, 0
 	}
 	var b strings.Builder
 	last := 0
 	replaced := 0
-	for _, m := range matches {
-		if !detector.validate(current[m[0]:m[1]]) {
+	for _, m := range submatches {
+		start, end := m[0], m[1]
+		if detector.replaceGroup1 && len(m) >= 4 && m[2] >= 0 && m[3] >= 0 {
+			start, end = m[2], m[3]
+		}
+		if detector.skipMarkdownLink && end < len(current) && current[end] == '(' {
+			continue
+		}
+		if detector.validate != nil && !detector.validate(current[start:end]) {
 			continue
 		}
 		if replaced == 0 {
 			b.Grow(len(current))
 		}
-		b.WriteString(current[last:m[0]])
+		b.WriteString(current[last:start])
 		b.WriteString(replacement)
-		last = m[1]
+		last = end
 		replaced++
 	}
 	if replaced == 0 {
@@ -502,10 +694,10 @@ func detectorPrefilter(kind string) func(string) bool {
 }
 
 func buildCombinedSecretDetectors() []guardedSecretDetector {
-	extraTokens := extraSecretDetectors[:len(extraSecretDetectors)-2]
-	extraInline := extraSecretDetectors[len(extraSecretDetectors)-2:]
+	extraTokens := extraSecretDetectors[:len(extraSecretDetectors)-3]
+	extraInline := extraSecretDetectors[len(extraSecretDetectors)-3:]
 
-	out := make([]guardedSecretDetector, 0, len(secretDetectors)+len(extraSecretDetectors)+1)
+	out := make([]guardedSecretDetector, 0, len(secretDetectors)+len(extraSecretDetectors)+len(underscoreAdjacentSecretDetectors)+1)
 	appendDetector := func(det secretDetector, validate func(string) bool) {
 		out = append(out, guardedSecretDetector{
 			secretDetector: det,
@@ -528,9 +720,22 @@ func buildCombinedSecretDetectors() []guardedSecretDetector {
 			appendDetector(det, nil)
 			appendDetector(extraInline[0], validateHighConfidenceAssignmentMatch)
 			appendDetector(extraInline[1], validateYAMLAssignmentMatch)
+			out = append(out, guardedSecretDetector{
+				secretDetector:   extraInline[2],
+				mayMatch:         detectorPrefilter(extraInline[2].kind),
+				validate:         validateYAMLAssignmentMatch,
+				skipMarkdownLink: true,
+			})
 			continue
 		}
 		appendDetector(det, nil)
+	}
+	for _, det := range underscoreAdjacentSecretDetectors {
+		out = append(out, guardedSecretDetector{
+			secretDetector: det,
+			mayMatch:       detectorPrefilter(det.kind),
+			replaceGroup1:  true,
+		})
 	}
 	return out
 }
@@ -604,10 +809,17 @@ func isWindowsReservedDeviceName(seg string) bool {
 	if seg == "" {
 		return false
 	}
-	stem := seg
+	stem := normalizeSensitiveToken(seg)
+	if stem == "" {
+		return false
+	}
+	if idx := strings.IndexByte(stem, ':'); idx >= 0 {
+		stem = stem[:idx]
+	}
 	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
 		stem = stem[:dot]
 	}
+	stem = strings.TrimRight(stem, " .")
 	return windowsReservedDeviceNames[stem]
 }
 
@@ -732,6 +944,7 @@ func sanitizeReadError(err error) error {
 	switch {
 	case errors.Is(err, ErrSensitivePathBlocked),
 		errors.Is(err, ErrSymlinkEscapeBlocked),
+		errors.Is(err, ErrHardlinkBlocked),
 		errors.Is(err, ErrFileTooLarge),
 		errors.Is(err, ErrBinaryFile):
 		return err
@@ -971,6 +1184,10 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
+	if hasMultipleHardLinks(linfo) {
+		_ = curRoot.Close()
+		return nil, nil, nil, ErrHardlinkBlocked
+	}
 	if linfo.Size() > maxBytes {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrFileTooLarge
@@ -991,6 +1208,11 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = file.Close()
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
+	}
+	if hasMultipleHardLinks(info) {
+		_ = file.Close()
+		_ = curRoot.Close()
+		return nil, nil, nil, ErrHardlinkBlocked
 	}
 	if info.Size() > maxBytes {
 		_ = file.Close()

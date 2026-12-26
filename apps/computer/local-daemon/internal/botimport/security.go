@@ -28,6 +28,9 @@ var (
 	// ErrSymlinkEscapeBlocked reports that a symlink resolved outside the
 	// discovered Bot root directory.
 	ErrSymlinkEscapeBlocked = errors.New("symlink resolves outside bot root")
+	// ErrHardlinkBlocked reports that a regular file has multiple hard links
+	// (nlink > 1) and could alias a file outside the bot root or a sensitive path.
+	ErrHardlinkBlocked = errors.New("hardlinked file is blocked from import")
 	// ErrFileTooLarge reports that a file exceeded MaxImportedFileBytes.
 	ErrFileTooLarge = errors.New("file exceeds maximum import size")
 	// ErrBinaryFile reports that a file contains binary NUL bytes.
@@ -236,7 +239,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "stripe_key",
-		pattern: regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`),
+		pattern: regexp.MustCompile(`\b(?:(?:sk_live_|rk_live_)[A-Za-z0-9_]{12,}|whsec_(?:[A-Za-z0-9_+/-]{12,}=*|[A-Za-z0-9_+/-]{10,11}={1,2}))`),
 	},
 	{
 		kind:    "github_token",
@@ -276,7 +279,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
+		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|` + bracketedSecretValuePattern + `|[^\s"'\x60,;]{8,})`),
 	},
 }
 

@@ -562,7 +562,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		if readErr != nil {
 			cleanErr := sanitizeReadError(readErr)
 			switch {
-			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked):
+			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked), errors.Is(readErr, ErrHardlinkBlocked):
 				appendSkipped(slashRel)
 				appendWarning(fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, cleanErr))
 			default:

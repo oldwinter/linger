@@ -459,3 +459,116 @@ func TestHardeningLingerX_R3FortyHopDanglingSymlinkBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestHardeningLingerX_Issue2611BlocksHardlinkEscape(t *testing.T) {
+	t.Run("SafeReadWithinRoot_rejects_hardlink_to_outside_file", func(t *testing.T) {
+		outer := t.TempDir()
+		botDir := filepath.Join(outer, "bot")
+		outsideDir := filepath.Join(outer, "outside")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideSecret := filepath.Join(outsideDir, "secret_notes.txt")
+		writeFixtureFile(t, outsideSecret, "OUTSIDE_SECRET_CONTENT")
+
+		linkedSoul := filepath.Join(botDir, "SOUL.md")
+		if err := os.Link(outsideSecret, linkedSoul); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
+
+		got, err := SafeReadWithinRoot(botDir, linkedSoul, MaxImportedFileBytes)
+		if !errors.Is(err, ErrHardlinkBlocked) {
+			t.Fatalf("SafeReadWithinRoot(hardlink outside) err = %v, got = %q, want ErrHardlinkBlocked", err, string(got))
+		}
+		if strings.Contains(err.Error(), outer) {
+			t.Errorf("hardlink error leaked host path %q: %q", outer, err.Error())
+		}
+	})
+
+	t.Run("SafeReadWithinRoot_rejects_hardlink_to_in_root_sensitive_file", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		envFile := filepath.Join(botDir, ".env")
+		writeFixtureFile(t, envFile, "IN_ROOT_ENV_SECRET")
+
+		linkedMemory := filepath.Join(botDir, "MEMORY.md")
+		if err := os.Link(envFile, linkedMemory); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
+
+		got, err := SafeReadWithinRoot(botDir, linkedMemory, MaxImportedFileBytes)
+		if !errors.Is(err, ErrHardlinkBlocked) {
+			t.Fatalf("SafeReadWithinRoot(hardlink to .env) err = %v, got = %q, want ErrHardlinkBlocked", err, string(got))
+		}
+	})
+
+	t.Run("SafeReadWithinRoot_rejects_in_root_symlink_to_hardlinked_file", func(t *testing.T) {
+		outer := t.TempDir()
+		botDir := filepath.Join(outer, "bot")
+		outsideSecret := filepath.Join(outer, "outside", "secret_notes.txt")
+		writeFixtureFile(t, outsideSecret, "OUTSIDE_SECRET_VIA_SYMLINK_TO_HARDLINK")
+
+		linkedDoc := filepath.Join(botDir, "docs", "linked.md")
+		if err := os.MkdirAll(filepath.Dir(linkedDoc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(outsideSecret, linkedDoc); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
+		symAgents := filepath.Join(botDir, "AGENTS.md")
+		if err := os.Symlink(linkedDoc, symAgents); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+
+		got, err := SafeReadWithinRoot(botDir, symAgents, MaxImportedFileBytes)
+		if !errors.Is(err, ErrHardlinkBlocked) {
+			t.Fatalf("SafeReadWithinRoot(symlink->hardlink) err = %v, got = %q, want ErrHardlinkBlocked", err, string(got))
+		}
+	})
+
+	t.Run("DiscoverAndPreview_blocks_hardlinked_file_without_leaking_content_or_host_path", func(t *testing.T) {
+		outer := t.TempDir()
+		home := filepath.Join(outer, "home")
+		outsideSecret := filepath.Join(outer, "outside", "secret_notes.txt")
+		writeFixtureFile(t, outsideSecret, "OUTSIDE_DISCOVER_HARDLINK_SECRET")
+
+		botDir := filepath.Join(home, ".orca", "bots", "hardlink-bot")
+		writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Legitimate single-link soul.\n")
+		if err := os.Link(outsideSecret, filepath.Join(botDir, "MEMORY.md")); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
+
+		preview, err := DiscoverAndPreview(PreviewOptions{
+			HomeDir: home,
+			Sources: []SourceKind{SourceOrca},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAndPreview = %v", err)
+		}
+		if len(preview.Candidates) != 1 {
+			t.Fatalf("Candidates = %d, want 1", len(preview.Candidates))
+		}
+		cand := preview.Candidates[0]
+		if len(cand.Files) != 1 || cand.Files[0].RelativePath != "SOUL.md" {
+			t.Fatalf("expected only SOUL.md, got %+v", cand.Files)
+		}
+		if strings.Contains(cand.MemorySeed, "OUTSIDE_DISCOVER_HARDLINK_SECRET") ||
+			strings.Contains(cand.CompiledInstructions, "OUTSIDE_DISCOVER_HARDLINK_SECRET") {
+			t.Fatalf("hardlinked outside secret leaked into candidate: %+v", cand)
+		}
+		foundSkipped := false
+		for _, s := range cand.SkippedSensitiveFiles {
+			if s == "MEMORY.md" {
+				foundSkipped = true
+				break
+			}
+		}
+		if !foundSkipped {
+			t.Errorf("expected MEMORY.md in SkippedSensitiveFiles, got %v", cand.SkippedSensitiveFiles)
+		}
+		for _, w := range cand.Warnings {
+			if strings.Contains(w, outer) {
+				t.Errorf("candidate warning leaked host path %q: %q", outer, w)
+			}
+		}
+	})
+}
