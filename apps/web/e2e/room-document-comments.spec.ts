@@ -192,7 +192,9 @@ test("persists an anchored comment and delivers the Thread to another session ov
     await commentRow.hover();
     await expect(editComment).toBeVisible();
     await editComment.click();
-    const edit = alice.surface.getByLabel("Edit comment by alice");
+    const edit = alice.surface.getByRole("textbox", {
+      name: "Edit comment by alice",
+    });
     await edit.fill("Updated again");
     await edit.press("Enter");
     await expect(otherSession.surface.getByText("Updated again")).toBeVisible();
