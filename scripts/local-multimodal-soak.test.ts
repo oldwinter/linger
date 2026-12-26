@@ -810,6 +810,7 @@ describe("managed worker lifecycle", () => {
   function harness({
     start = "ready",
     listenError = false,
+    unrelated503 = false,
     fallback = false,
     rss = 1024,
   } = {}) {
@@ -854,6 +855,7 @@ describe("managed worker lifecycle", () => {
       const server = Object.assign(new EventEmitter(), {
         listening: false,
         listen: (_port, _host, cb) => {
+          if (start === "stuck") return;
           if (listenError) server.emit("error", new Error("listen failed"));
           else {
             server.listening = true;
@@ -871,6 +873,8 @@ describe("managed worker lifecycle", () => {
     const request = vi.fn(async (url, init) => {
       expect(init.redirect).toBe("error");
       const { port, pathname } = new URL(url);
+      if (port === "9000" && unrelated503)
+        return new Response(null, { status: 503 });
       if (port !== "9000") {
         const epoch = Number(port) - 8000;
         return Response.json(
@@ -920,6 +924,38 @@ describe("managed worker lifecycle", () => {
       }
     },
   );
+
+  it("reaps the ready child when proxy startup never completes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const fixture = harness({ start: "stuck" });
+      const failed = vi.fn();
+      const pending = fixture.launch().catch(failed);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(failed).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Mock proxy startup timed out" }),
+      );
+      await pending;
+      expect(fixture.handles[0].disconnect).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives no fencing credit for a 503 outside the epoch check", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const gateway = await harness({ unrelated503: true }).launch();
+      const event = gateway.injectSigkill();
+      await vi.advanceTimersByTimeAsync(120);
+      expect(await event).toMatchObject({ killed: true, fenced: false });
+      expect(gateway.getRecoverySummary().staleEpochRejections).toBe(0);
+      await gateway.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("never signals an already exited replacement, including reused PID labels", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

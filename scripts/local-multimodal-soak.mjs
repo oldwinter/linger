@@ -1310,9 +1310,13 @@ export async function startSupervisedMockGateway({
         res.end();
       });
     });
-    await new Promise((resolve, reject) => {
+    const listening = new Promise((resolve, reject) => {
       proxyServer.once("error", reject);
       proxyServer.listen(0, "127.0.0.1", () => {
+        if (closing) {
+          if (proxyServer.listening) proxyServer.close();
+          return;
+        }
         proxyServer.off("error", reject);
         proxyServer.on("error", () => {
           void close();
@@ -1320,6 +1324,7 @@ export async function startSupervisedMockGateway({
         resolve();
       });
     });
+    await within(listening, 10_000, "Mock proxy startup timed out");
     baseUrl = `http://127.0.0.1:${proxyServer.address().port}`;
   } catch (err) {
     await close();
