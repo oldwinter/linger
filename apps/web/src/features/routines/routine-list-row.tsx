@@ -947,6 +947,7 @@ export function RoutineListRow({
       routine.event_upgrade_suggestion ? (
         <div className="px-4 pb-3">
           <EventUpgradeAdvisorCard
+            actionTarget={target}
             client={client}
             compact
             routine={routine}
@@ -958,6 +959,7 @@ export function RoutineListRow({
       {client && !archived && routine.event_upgrade_rollback_available ? (
         <div className="px-4 pb-3">
           <EventUpgradeRollbackStrip
+            actionTarget={target}
             client={client}
             routine={routine}
             tenantId={tenantId}
