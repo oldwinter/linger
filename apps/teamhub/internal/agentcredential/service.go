@@ -106,11 +106,22 @@ func activeEnterpriseMembershipSQL(regAlias string) string {
 )`
 }
 
-// RevalidateInTx checks the durable credential again at the business commit,
-// after computations or uploads that ran outside the transaction.
+// RevalidateInTx checks the durable credential or short-lived Run Token again
+// at the business commit, after computations or uploads that ran outside the
+// transaction.
 func RevalidateInTx(ctx context.Context, tx interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, principal Principal) error {
+	_, err := RevalidatePrincipalInTx(ctx, tx, principal)
+	return err
+}
+
+// RevalidatePrincipalInTx checks the durable credential or short-lived Run
+// Token again at the business commit and returns the verified Principal with
+// authoritative Run Token claims hydrated from PostgreSQL.
+func RevalidatePrincipalInTx(ctx context.Context, tx interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, principal Principal) (Principal, error) {
 	if principal.RunToken != nil || strings.HasPrefix(principal.CredentialID, runTokenIDPrefix) {
 		return revalidateRunTokenInTx(ctx, tx, principal)
 	}
@@ -123,9 +134,12 @@ func RevalidateInTx(ctx context.Context, tx interface {
  AND `+LiveSQL+` AND `+activeEnterpriseMembershipSQL("registration")+` AND ($5::bytea IS NULL OR credential.token_hash=$5)
  FOR SHARE OF credential,registration`, principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, principal.tokenHash).Scan(&valid)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrInvalid
+		return Principal{}, ErrInvalid
 	}
-	return err
+	if err != nil {
+		return Principal{}, err
+	}
+	return principal, nil
 }
 
 type Issued struct {

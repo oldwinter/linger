@@ -136,3 +136,91 @@ func TestValidateSemanticOperationAcceptsAReplacementThatFitsInCharacters(t *tes
 		t.Fatalf("a replacement of one character more was accepted: %v", err)
 	}
 }
+
+func TestPrincipalSemanticScopeAllowed(t *testing.T) {
+	t.Parallel()
+
+	basePrincipal := func() *agentcredential.Principal {
+		return &agentcredential.Principal{
+			CredentialID: "run_token_scope_test",
+			TenantID:     "tenant_1",
+			AgentActorID: "actor_agent_1",
+			AgentID:      "agent_1",
+			RunToken: &agentcredential.RunTokenClaims{
+				JTI:          "run_token_scope_test",
+				TenantID:     "tenant_1",
+				AgentActorID: "actor_agent_1",
+				AgentID:      "agent_1",
+				RunID:        "run_1",
+				ContextKind:  agentcredential.ContextKindRoom,
+				ContextID:    "room_1",
+				PolicyMode:   agentcredential.PolicyModeDefault,
+			},
+		}
+	}
+
+	durable := &agentcredential.Principal{
+		CredentialID: "agent_credential_1",
+		TenantID:     "tenant_1",
+		AgentActorID: "actor_agent_1",
+		AgentID:      "agent_1",
+	}
+	if !principalSemanticScopeAllowed(durable, "doc_1") {
+		t.Fatal("durable credential rejected")
+	}
+
+	roomRun := basePrincipal()
+	if !principalSemanticScopeAllowed(roomRun, "doc_1") {
+		t.Fatal("room run token rejected")
+	}
+
+	taskRun := basePrincipal()
+	taskRun.RunToken.ContextKind = agentcredential.ContextKindTask
+	taskRun.RunToken.ContextID = "task_1"
+	taskRun.RunToken.ParticipantTaskID = "task_1"
+	if !principalSemanticScopeAllowed(taskRun, "doc_1") {
+		t.Fatal("task run token rejected")
+	}
+
+	docRun := basePrincipal()
+	docRun.RunToken.ContextKind = agentcredential.ContextKindDocument
+	docRun.RunToken.ContextID = "doc_1"
+	if !principalSemanticScopeAllowed(docRun, "doc_1") {
+		t.Fatal("matching document run token rejected")
+	}
+	if principalSemanticScopeAllowed(docRun, "doc_other") {
+		t.Fatal("cross-document run token unexpectedly allowed")
+	}
+
+	sweepRun := basePrincipal()
+	sweepRun.RunToken.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+	if principalSemanticScopeAllowed(sweepRun, "doc_1") {
+		t.Fatal("read_only_sweep run token unexpectedly allowed")
+	}
+
+	lookAroundRun := basePrincipal()
+	lookAroundRun.RunToken.ContextKind = agentcredential.ContextKindLookAround
+	lookAroundRun.RunToken.ContextID = "la_1"
+	if principalSemanticScopeAllowed(lookAroundRun, "doc_1") {
+		t.Fatal("look_around run token unexpectedly allowed")
+	}
+
+	mismatchedAgent := basePrincipal()
+	mismatchedAgent.RunToken.AgentID = "agent_other"
+	if principalSemanticScopeAllowed(mismatchedAgent, "doc_1") {
+		t.Fatal("mismatched run token agent unexpectedly allowed")
+	}
+
+	unknownPolicy := basePrincipal()
+	unknownPolicy.RunToken.PolicyMode = "unexpected_mode"
+	if principalSemanticScopeAllowed(unknownPolicy, "doc_1") {
+		t.Fatal("unknown run token policy unexpectedly allowed")
+	}
+
+	if principalSemanticScopeAllowed(nil, "doc_1") {
+		t.Fatal("nil principal unexpectedly allowed")
+	}
+	if principalSemanticScopeAllowed(roomRun, "") {
+		t.Fatal("empty document ID unexpectedly allowed")
+	}
+}
