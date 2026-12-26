@@ -14,6 +14,13 @@ import (
 // persisted queue-after rules, and persisted layout into a redacted
 // OpsCanvas Snapshot with zero nil slices or maps.
 func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout) Snapshot {
+	return BuildSnapshotWithWires(now, raw, rules, nil, layout)
+}
+
+// BuildSnapshotWithWires deterministically projects authorized raw tenant state,
+// persisted queue-after rules, live handoff wires, and persisted layout into a
+// redacted OpsCanvas Snapshot with zero nil slices or maps.
+func BuildSnapshotWithWires(now time.Time, raw RawState, rules []QueueRule, wires []HandoffWire, layout Layout) Snapshot {
 	nowUTC := now.UTC()
 	normalizedLayout := normalizeStoredLayout(layout, nowUTC)
 
@@ -575,6 +582,68 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 	}
 	sortQueueRules(cleanRules)
 
+	// 7b. Apply account-owned live handoff wires onto edges and project any
+	// awaiting_approval runs as red needs_you approval nodes blocking the target.
+	cleanWires := make([]HandoffWire, 0, len(wires))
+	for _, wire := range wires {
+		srcNode, hasSrc := resolveVisibleEndpointNode(nodesByID, wire.Source)
+		if !hasSrc {
+			continue
+		}
+		dstNode, hasDst := resolveVisibleEndpointNode(nodesByID, wire.Target)
+		if !hasDst {
+			continue
+		}
+		copied := cloneHandoffWire(wire)
+		copied.HandoffPromptTemplate = SanitizeMultiline(copied.HandoffPromptTemplate, MaxHandoffPromptRunes)
+		cleanWires = append(cleanWires, copied)
+
+		edgeLabel := "handoff (" + string(copied.Trigger) + ")"
+		if !copied.Enabled {
+			edgeLabel = "handoff (paused)"
+		}
+		if srcNode.ID != dstNode.ID {
+			edgeKey := string(EdgeKindHandoffWire) + "\x00" + copied.WireID
+			edgesByKey[edgeKey] = Edge{
+				ID:         fmt.Sprintf("edge:%s:%s", EdgeKindHandoffWire, copied.WireID),
+				FromNodeID: srcNode.ID,
+				ToNodeID:   dstNode.ID,
+				Kind:       EdgeKindHandoffWire,
+				Label:      SanitizeSingleLine(edgeLabel, MaxLabelRunes),
+			}
+		}
+
+		for _, pending := range copied.PendingRuns {
+			if pending.Status != HandoffRunStatusAwaitingApproval || strings.TrimSpace(pending.ApprovalRequestID) == "" {
+				continue
+			}
+			apNodeID := ApprovalNodeID(pending.ApprovalRequestID)
+			apNode := Node{
+				ID:         apNodeID,
+				Kind:       NodeKindApproval,
+				Title:      "Handoff approval required",
+				Status:     NodeStatusNeedsYou,
+				Summary:    "Awaiting owner approval for live handoff",
+				RoomID:     dstNode.RoomID,
+				AgentID:    dstNode.AgentID,
+				ApprovalID: pending.ApprovalRequestID,
+				BlockedBy:  []string{},
+				Triggers:   []Trigger{},
+				UpdatedAt:  nonZeroUTC(pending.UpdatedAt, nowUTC),
+			}
+			nodesByID[apNodeID] = apNode
+
+			targetNode := nodesByID[dstNode.ID]
+			targetNode.BlockedBy = sortUnique(append(targetNode.BlockedBy, apNodeID))
+			targetNode.Status = NodeStatusNeedsYou
+			nodesByID[dstNode.ID] = targetNode
+
+			addEdge(EdgeKindApprovalFor, apNodeID, dstNode.ID, "approval required")
+			addEdge(EdgeKindBlocks, apNodeID, dstNode.ID, "blocks")
+		}
+	}
+	sortHandoffWires(cleanWires)
+
 	// 8. Honest Conflict Radar: strictly active overlapping signals only.
 	filteredOccupancy := make([]OccupancySignal, 0, len(occupancy))
 	for _, sig := range occupancy {
@@ -619,16 +688,17 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 		return edges[i].ID < edges[j].ID
 	})
 
-	revision := computeSnapshotRevision(nodes, edges, conflicts, cleanRules, normalizedLayout)
+	revision := computeSnapshotRevision(nodes, edges, conflicts, cleanRules, cleanWires, normalizedLayout)
 
 	return Snapshot{
-		GeneratedAt: nowUTC,
-		Revision:    revision,
-		Nodes:       nodes,
-		Edges:       edges,
-		Conflicts:   conflicts,
-		QueueRules:  cleanRules,
-		Layout:      normalizedLayout,
+		GeneratedAt:  nowUTC,
+		Revision:     revision,
+		Nodes:        nodes,
+		Edges:        edges,
+		Conflicts:    conflicts,
+		QueueRules:   cleanRules,
+		HandoffWires: cleanWires,
+		Layout:       normalizedLayout,
 	}
 }
 
@@ -753,19 +823,21 @@ func deriveAutomationDeliveryTarget(auto AutomationRecord) string {
 	}
 }
 
-func computeSnapshotRevision(nodes []Node, edges []Edge, conflicts []Conflict, rules []QueueRule, layout Layout) string {
+func computeSnapshotRevision(nodes []Node, edges []Edge, conflicts []Conflict, rules []QueueRule, wires []HandoffWire, layout Layout) string {
 	payload := struct {
-		Nodes      []Node      `json:"nodes"`
-		Edges      []Edge      `json:"edges"`
-		Conflicts  []Conflict  `json:"conflicts"`
-		QueueRules []QueueRule `json:"queueRules"`
-		Layout     Layout      `json:"layout"`
+		Nodes        []Node        `json:"nodes"`
+		Edges        []Edge        `json:"edges"`
+		Conflicts    []Conflict    `json:"conflicts"`
+		QueueRules   []QueueRule   `json:"queueRules"`
+		HandoffWires []HandoffWire `json:"handoffWires"`
+		Layout       Layout        `json:"layout"`
 	}{
-		Nodes:      nodes,
-		Edges:      edges,
-		Conflicts:  conflicts,
-		QueueRules: rules,
-		Layout:     layout,
+		Nodes:        nodes,
+		Edges:        edges,
+		Conflicts:    conflicts,
+		QueueRules:   rules,
+		HandoffWires: wires,
+		Layout:       layout,
 	}
 	encoded, _ := json.Marshal(payload)
 	sum := sha256.Sum256(encoded)

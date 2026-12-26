@@ -50,4 +50,41 @@ export const guardrailsLingerxMessages = defineMessages("guardrailsLingerx", {
   manageAllRulesLink: "Manage all rules",
   openRecoveryLink: "Time Machine",
   loadingDetails: "Loading guardrails\u2026",
+  sectionSandboxTitle: "Current runtime sandbox",
+  sandboxEnforcedStatus: "{backend} available",
+  sandboxUnverifiedStatus: "Enforcement unverified",
+  sandboxDegradedUnverified:
+    "The current runtime has not verified sandbox enforcement.",
+  sandboxDegradedStatus: "Not enforced (degraded)",
+  sandboxBackendNone: "None",
+  sandboxNetworkAirgap: "Air-Gap blocked",
+  sandboxNetworkLoopback: "Loopback only",
+  sandboxNetworkOutbound: "Outbound allowed",
+  sandboxReadOnlySweepBadge: "Read-only sweep",
+  sandboxWritableLabel: "Writable scopes",
+  sandboxDeniedLabel: "Configured restrictions",
+  sandboxGitReposLabel: "Controlled Git repos",
+  sandboxDegradedHelperMissing:
+    "The sandbox helper is missing on this computer.",
+  sandboxDegradedNested:
+    "The OS sandbox could not attach inside an existing sandbox.",
+  sandboxDegradedUnavailable:
+    "OS sandbox is currently unavailable on this computer.",
+  sandboxDegradedUnsupportedKernel:
+    "Kernel version does not support this OS sandbox backend.",
+  sandboxDegradedUnsupportedOs:
+    "Current operating system does not support kernel sandboxing.",
+  sandboxScopeWorkspace: "Workspace",
+  sandboxScopeTemp: "Temp scratch",
+  sandboxScopePlayground: "Playground",
+  sandboxScopeRuntimeHome: "Runtime home",
+  sandboxDeniedSsh: "SSH keys",
+  sandboxDeniedGpg: "GPG keys",
+  sandboxDeniedKeychain: "System Keychain",
+  sandboxDeniedCloudCredentials: "Cloud credentials",
+  sandboxDeniedContainerCredentials: "Container credentials",
+  sandboxDeniedCredentials: "Credentials",
+  sandboxDeniedSecrets: "Secrets & tokens",
+  sandboxDeniedDesktopBridge: "Desktop bridge",
+  sandboxDeniedBrowserProfiles: "Browser profiles",
 });

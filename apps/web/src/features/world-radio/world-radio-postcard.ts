@@ -1,5 +1,7 @@
 import { geoCircle, geoGraticule10, geoOrthographic, geoPath } from "d3-geo";
 
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
+
 import {
   computeSubsolarPoint,
   formatCoordinates,
@@ -322,14 +324,16 @@ function truncateCanvasText(
   maxWidth: number,
 ): string {
   if (ctx.measureText(text).width <= maxWidth) return text;
-  let clipped = text;
-  while (
-    clipped.length > 2 &&
-    ctx.measureText(`${clipped}\u2026`).width > maxWidth
-  ) {
-    clipped = clipped.slice(0, -1);
+  // Search by whole graphemes. UTF-16 length is an upper bound on their count.
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const prefix = sliceUnicodeCodePoints(text, mid);
+    if (ctx.measureText(`${prefix}\u2026`).width <= maxWidth) low = mid;
+    else high = mid - 1;
   }
-  return `${clipped}\u2026`;
+  return `${sliceUnicodeCodePoints(text, low)}\u2026`;
 }
 
 /**
