@@ -126,6 +126,7 @@ export function CuaTakeoverHintsSettingsCard({
         <Button
           aria-expanded={expanded}
           data-testid="cua-takeover-hints-toggle"
+          data-voice-close={expanded ? "" : undefined}
           disabled={!interactive || loading}
           onClick={handleToggle}
           size="compact"
@@ -196,6 +197,7 @@ export function CuaTakeoverHintsSettingsCard({
                       })}
                       className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       data-testid={`cua-takeover-hint-delete-${entry.id}`}
+                      data-voice-risk="never"
                       disabled={busyId !== null}
                       onClick={() => void handleDelete(entry.id)}
                       type="button"
