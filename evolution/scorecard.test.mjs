@@ -15,10 +15,13 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  aggregateFormalReports,
   collectScorecard,
   computeReworkRateFromGitLog,
+  extractFormalMetrics,
   measureWebManifest,
   measureGitDriftAndRework,
+  parseCollectArgs,
 } from "./collect-scorecard.mjs";
 import {
   EXIT_CODE_BLOCKED,
@@ -913,6 +916,466 @@ describe("evolution/collect-scorecard.mjs", () => {
         dogfood: dogfoodPath,
       });
       assert.equal(validateScorecard(directCard).valid, true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts formal-gate (TLC, TLA-ts, PR #2631 fields) and Tear reports fail-closed", () => {
+    const passingFormalGate = {
+      schemaVersion: 1,
+      startedAt: "2026-12-27T00:00:00.000Z",
+      models: [
+        {
+          id: "document-durability",
+          skill: ".agents/skills/document-durability",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          verdict: "PASS",
+          leftOnQueue: 0,
+          states: { distinct: 438, generated: 1021, left: 0 },
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          states: { generated: 37, distinct: 26, left: 0 },
+        },
+      ],
+      mutationChecks: [
+        {
+          id: "document-durability",
+          expectedMutations: 3,
+          killedMutations: 3,
+          verdict: "PASS",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(passingFormalGate), {
+      tla_violations: 0,
+    });
+
+    // exitCode !== 0
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], exitCode: 1 }],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // coverage !== "complete"
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        tlaTsModels: [
+          { ...passingFormalGate.tlaTsModels[0], coverage: "incomplete" },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // errors.length > 0
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [
+          {
+            ...passingFormalGate.models[0],
+            errors: ["missing PASS results: CommittedEditsPreserved"],
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // PR #2631 incremental fields: verdict !== "PASS", leftOnQueue > 0, states.left > 0, mutationChecks (array & object)
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], verdict: "COUNTEREXAMPLE" }],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], leftOnQueue: 5 }],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        tlaTsModels: [
+          {
+            ...passingFormalGate.tlaTsModels[0],
+            states: { generated: 37, distinct: 26, left: 2 },
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: [
+          {
+            id: "document-durability",
+            expectedMutations: 3,
+            killedMutations: 2,
+            verdict: "FAIL",
+            errors: ["only 2/3 mutations were killed"],
+            exitCode: 1,
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: { ok: false },
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: { ok: true, failed: 2 },
+      }),
+      { tla_violations: 2 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [
+          {
+            ...passingFormalGate.models[0],
+            mutationChecks: { ok: false, failed: 1 },
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // Empty arrays and invalid field types fail closed (return {}, never forge 0)
+    assert.deepEqual(extractFormalMetrics({ models: [], tlaTsModels: [] }), {});
+    assert.deepEqual(
+      extractFormalMetrics({ models: "invalid", tlaTsModels: [] }),
+      {},
+    );
+    assert.deepEqual(
+      extractFormalMetrics({ models: [], tlaTsModels: 123 }),
+      {},
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: "invalid",
+      }),
+      {},
+    );
+
+    // Top-level ok: false fallback produces at least 1 violation even when models are empty or all green
+    assert.deepEqual(
+      extractFormalMetrics({ ok: false, models: [], tlaTsModels: [] }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({ ...passingFormalGate, ok: false }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(extractFormalMetrics({ ok: false }), {
+      tla_violations: 1,
+    });
+
+    // Tear --formal-out passing and failing (including stale top-level tla_violations: 0)
+    const tearPass = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 2,
+      executed_models: 2,
+      passed_models: 2,
+      failed_models: 0,
+      masked_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+        {
+          id: "download",
+          target: "packages/local-installation/src/download.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(tearPass), { tla_violations: 0 });
+
+    const tearStaleTopZeroWithFailedEntry = {
+      ...tearPass,
+      tla_violations: 0,
+      results: [
+        tearPass.results[0],
+        {
+          ...tearPass.results[1],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          failure_name: "checksum-matches",
+          failure_message: "mismatch",
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(tearStaleTopZeroWithFailedEntry), {
+      tla_violations: 1,
+    });
+
+    // Incomplete Tear execution fails closed
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...tearPass,
+        discovered_models: 3,
+        executed_models: 2,
+      }),
+      { tla_violations: 1 },
+    );
+
+    // Single Tear result object
+    assert.deepEqual(
+      extractFormalMetrics({
+        id: "model-queue",
+        status: "violated",
+        passed: false,
+        failed_runs: 1,
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        id: "model-queue",
+        status: "pass",
+        passed: true,
+        failed_runs: 0,
+      }),
+      { tla_violations: 0 },
+    );
+  });
+
+  it("supports repeatable --formal flags, order-independent aggregation, and backward-compatible API calls", () => {
+    assert.deepEqual(parseCollectArgs(["--formal", "a.json"]).formal, [
+      "a.json",
+    ]);
+    assert.deepEqual(
+      parseCollectArgs(["--formal", "a.json", "--formal", "b.json"]).formal,
+      ["a.json", "b.json"],
+    );
+    assert.throws(
+      () => parseCollectArgs(["--formal"]),
+      /--formal requires a value/,
+    );
+    assert.throws(
+      () => parseCollectArgs(["--formal", "--offline"]),
+      /--formal requires a value/,
+    );
+
+    const greenGate = {
+      schemaVersion: 1,
+      models: [
+        {
+          id: "document-durability",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          states: { generated: 37, distinct: 26, left: 0 },
+        },
+      ],
+    };
+    const redGate = {
+      ...greenGate,
+      models: [
+        {
+          id: "document-durability",
+          coverage: "incomplete",
+          errors: ["CommittedEditsPreserved violated"],
+          exitCode: 1,
+        },
+      ],
+    };
+    const greenTear = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 1,
+      executed_models: 1,
+      passed_models: 1,
+      failed_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+      ],
+    };
+    const redTear = {
+      ...greenTear,
+      passed_models: 0,
+      failed_models: 1,
+      tla_violations: 1,
+      results: [
+        {
+          ...greenTear.results[0],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+      ],
+    };
+
+    // Pure aggregation order invariance
+    assert.deepEqual(aggregateFormalReports([greenGate, greenTear]), {
+      tla_violations: 0,
+    });
+    assert.deepEqual(aggregateFormalReports([greenGate, redTear]), {
+      tla_violations: 1,
+    });
+    assert.deepEqual(aggregateFormalReports([redTear, greenGate]), {
+      tla_violations: 1,
+    });
+    assert.deepEqual(aggregateFormalReports([redGate, redTear]), {
+      tla_violations: 2,
+    });
+    // Green must not mask empty/unknown report; red must not be masked by empty/unknown report
+    assert.deepEqual(
+      aggregateFormalReports([greenGate, { models: [], tlaTsModels: [] }]),
+      {},
+    );
+    assert.deepEqual(
+      aggregateFormalReports([redGate, { models: [], tlaTsModels: [] }]),
+      { tla_violations: 1 },
+    );
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-formal-multi-"));
+    try {
+      const greenGatePath = path.join(tmpDir, "green-gate.json");
+      const redGatePath = path.join(tmpDir, "red-gate.json");
+      const greenTearPath = path.join(tmpDir, "green-tear.json");
+      const redTearPath = path.join(tmpDir, "red-tear.json");
+      const corruptPath = path.join(tmpDir, "corrupt.json");
+      writeFileSync(greenGatePath, JSON.stringify(greenGate), "utf8");
+      writeFileSync(redGatePath, JSON.stringify(redGate), "utf8");
+      writeFileSync(greenTearPath, JSON.stringify(greenTear), "utf8");
+      writeFileSync(redTearPath, JSON.stringify(redTear), "utf8");
+      writeFileSync(corruptPath, "{ not-json", "utf8");
+
+      // Backward-compatible string API call
+      const singleApiCard = collectScorecard({
+        repoRoot: REPO_ROOT,
+        offline: true,
+        formal: greenGatePath,
+      });
+      assert.equal(
+        singleApiCard.pillars.capabilities.metrics.tla_violations,
+        0,
+      );
+      assert.equal(
+        singleApiCard.hard_invariants.checks.tla_violations.status,
+        "pass",
+      );
+
+      // Array API call: green + red => fail hard invariants
+      const mixedApiCard = collectScorecard({
+        repoRoot: REPO_ROOT,
+        offline: true,
+        formal: [greenGatePath, redTearPath],
+      });
+      assert.equal(mixedApiCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(
+        mixedApiCard.hard_invariants.checks.tla_violations.status,
+        "fail",
+      );
+      assert.equal(mixedApiCard.hard_invariants.passed, false);
+
+      // CLI repeatable --formal in both orders (green+red and red+green) and green+green
+      const ggCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        greenGatePath,
+        "--formal",
+        greenTearPath,
+      ]);
+      assert.equal(ggCli.status, 0, ggCli.stderr);
+      const ggCard = JSON.parse(ggCli.stdout);
+      assert.equal(ggCard.pillars.capabilities.metrics.tla_violations, 0);
+      assert.equal(ggCard.hard_invariants.passed, true);
+
+      const grCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        greenGatePath,
+        "--formal",
+        redTearPath,
+      ]);
+      assert.equal(grCli.status, 0, grCli.stderr);
+      const grCard = JSON.parse(grCli.stdout);
+      assert.equal(grCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(grCard.hard_invariants.passed, false);
+
+      const rgCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        redGatePath,
+        "--formal",
+        greenTearPath,
+      ]);
+      assert.equal(rgCli.status, 0, rgCli.stderr);
+      const rgCard = JSON.parse(rgCli.stdout);
+      assert.equal(rgCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(rgCard.hard_invariants.passed, false);
+
+      // Fail-closed on missing or corrupt --formal path
+      const missingCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        path.join(tmpDir, "does-not-exist.json"),
+      ]);
+      assert.equal(missingCli.status, 1);
+      const corruptCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        corruptPath,
+      ]);
+      assert.equal(corruptCli.status, 1);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

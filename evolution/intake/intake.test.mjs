@@ -24,8 +24,10 @@ import {
   validateFinding,
 } from "./finding-schema.mjs";
 import {
+  adaptFormalVerificationBatch,
   adaptFormalVerificationResult,
   ingestFindings,
+  parseArguments,
   parseFindingsInput,
 } from "./ingest-findings.mjs";
 
@@ -395,6 +397,398 @@ describe("ingest-findings", () => {
     });
     assert.equal(nonBug.adapted, false);
     assert.equal(nonBug.skipped, true);
+  });
+
+  it("adapts formal-gate (TLC, TLA-ts, PR #2631 fields) and Tear batches into deterministic p0 formal-verify findings", () => {
+    const now = "2026-12-27T00:00:00.000Z";
+    const passingFormalGate = {
+      schemaVersion: 1,
+      startedAt: "2026-12-27T00:00:00.000Z",
+      models: [
+        {
+          id: "document-durability",
+          skill: ".agents/skills/document-durability",
+          command: ["/opt/homebrew/bin/node", "/abs/path/check.mjs"],
+          states: { distinct: 438, generated: 1021 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+        {
+          id: "runner-operation-lifecycle",
+          skill: ".agents/skills/runner-operation-lifecycle",
+          states: { distinct: 87114, generated: 601484 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+          states: { generated: 37, distinct: 26, left: 0 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+
+    const greenGateBatch = adaptFormalVerificationBatch(passingFormalGate, {
+      now,
+    });
+    assert.deepEqual(greenGateBatch.errors, []);
+    assert.equal(greenGateBatch.findings.length, 0);
+    assert.equal(greenGateBatch.skippedNonBugCount, 3);
+
+    // Mixed formal-gate failures including PR #2631 verdict, leftOnQueue, and mutationChecks (array + object)
+    const failingFormalGate = {
+      ...passingFormalGate,
+      models: [
+        {
+          ...passingFormalGate.models[0],
+          exitCode: 1,
+          coverage: "incomplete",
+          verdict: "COUNTEREXAMPLE",
+          leftOnQueue: 4,
+          errors: ["missing PASS results: CommittedEditsPreserved"],
+        },
+        passingFormalGate.models[1],
+      ],
+      tlaTsModels: [
+        {
+          ...passingFormalGate.tlaTsModels[0],
+          states: { generated: 37, distinct: 26, left: 3 },
+          errors: ["state queue is not empty: 3"],
+          exitCode: 1,
+          coverage: "incomplete",
+        },
+      ],
+      mutationChecks: [
+        {
+          id: "document-durability",
+          mutationsManifest:
+            ".agents/skills/document-durability/mutations.json",
+          expectedMutations: 3,
+          killedMutations: 2,
+          verdict: "FAIL",
+          errors: ["only 2/3 mutations were killed"],
+          exitCode: 1,
+        },
+        {
+          id: "runner-operation-lifecycle",
+          expectedMutations: 2,
+          killedMutations: 2,
+          verdict: "PASS",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+
+    const gateBatch = adaptFormalVerificationBatch(failingFormalGate, { now });
+    assert.deepEqual(gateBatch.errors, []);
+    assert.equal(gateBatch.findings.length, 3);
+    assert.equal(gateBatch.skippedNonBugCount, 2);
+
+    for (const finding of gateBatch.findings) {
+      assert.equal(validateFinding(finding, { now }).valid, true);
+      assert.equal(finding.schema_version, SCHEMA_VERSION);
+      assert.equal(finding.severity, "p0");
+      assert.equal(finding.source, "formal-verify");
+      assert.equal(finding.autonomy_tier, "green");
+      assert.match(finding.id, /^[a-f0-9]{16}$/);
+      assert.ok(
+        !finding.repro_command.includes("/opt/homebrew"),
+        "repro_command must stay repo-relative and machine-independent",
+      );
+      assert.deepEqual(findingLabels(finding), [
+        "evolution:intake",
+        "severity:p0",
+        "tier:green",
+        "owner:evolver",
+        "source:formal-verify",
+      ]);
+    }
+    assert.match(gateBatch.findings[0].title, /document-durability/);
+    assert.match(gateBatch.findings[0].summary, /COUNTEREXAMPLE/);
+    assert.match(gateBatch.findings[0].summary, /leftOnQueue=4/);
+    assert.match(gateBatch.findings[1].title, /pressure-cooldown/);
+    assert.match(gateBatch.findings[2].title, /mutation check failed/);
+
+    // Deterministic fingerprint: rerunning with different state counts/error prose produces the same finding ID
+    const gateBatchRepeat = adaptFormalVerificationBatch(
+      {
+        ...failingFormalGate,
+        models: [
+          {
+            ...failingFormalGate.models[0],
+            states: { distinct: 999, generated: 2000 },
+            errors: ["different trace detail"],
+          },
+          passingFormalGate.models[1],
+        ],
+      },
+      { now: "2026-12-28T00:00:00.000Z" },
+    );
+    assert.equal(gateBatchRepeat.findings[0].id, gateBatch.findings[0].id);
+
+    // Top-level ok: false fallback with zero failing entries
+    const okFalseFallback = adaptFormalVerificationBatch(
+      { ok: false, models: [], tlaTsModels: [] },
+      { now },
+    );
+    assert.deepEqual(okFalseFallback.errors, []);
+    assert.equal(okFalseFallback.findings.length, 1);
+    assert.equal(okFalseFallback.findings[0].severity, "p0");
+    assert.equal(okFalseFallback.findings[0].source, "formal-verify");
+
+    // Top-level object mutationChecks failure
+    const objMutationFail = adaptFormalVerificationBatch(
+      { ...passingFormalGate, mutationChecks: { ok: false, failed: 2 } },
+      { now },
+    );
+    assert.deepEqual(objMutationFail.errors, []);
+    assert.equal(objMutationFail.findings.length, 1);
+    assert.equal(objMutationFail.skippedNonBugCount, 3);
+    assert.match(objMutationFail.findings[0].summary, /failed=2/);
+
+    // Empty formal-gate without ok:false fails closed with an error
+    const emptyGate = adaptFormalVerificationBatch(
+      { models: [], tlaTsModels: [] },
+      { now },
+    );
+    assert.equal(emptyGate.findings.length, 0);
+    assert.ok(emptyGate.errors.length > 0);
+
+    // Tear --formal-out passing, failing, mixed, and single-entry payloads
+    const tearSuitePass = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 2,
+      executed_models: 2,
+      passed_models: 2,
+      failed_models: 0,
+      masked_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 200,
+          failed_runs: 0,
+        },
+        {
+          id: "savings-ledger",
+          target: "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 200,
+          failed_runs: 0,
+        },
+      ],
+    };
+    const tearGreen = adaptFormalVerificationBatch(tearSuitePass, { now });
+    assert.deepEqual(tearGreen.errors, []);
+    assert.equal(tearGreen.findings.length, 0);
+    assert.equal(tearGreen.skippedNonBugCount, 2);
+
+    const tearSuiteMixed = {
+      ...tearSuitePass,
+      passed_models: 1,
+      failed_models: 1,
+      tla_violations: 1,
+      results: [
+        tearSuitePass.results[0],
+        {
+          ...tearSuitePass.results[1],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          replay_token: "tpbt1_run_a",
+          failure_name: "disk-ref-model-matches-memory",
+          failure_message: "expected claude, observed gpt-5",
+        },
+      ],
+    };
+    const tearMixedBatch = adaptFormalVerificationBatch(tearSuiteMixed, {
+      now,
+    });
+    assert.deepEqual(tearMixedBatch.errors, []);
+    assert.equal(tearMixedBatch.findings.length, 1);
+    assert.equal(tearMixedBatch.skippedNonBugCount, 1);
+    assert.equal(tearMixedBatch.findings[0].severity, "p0");
+    assert.equal(tearMixedBatch.findings[0].source, "formal-verify");
+    assert.equal(tearMixedBatch.findings[0].autonomy_tier, "green");
+    assert.match(tearMixedBatch.findings[0].title, /tear\/savings-ledger/);
+    assert.match(
+      tearMixedBatch.findings[0].title,
+      /disk-ref-model-matches-memory/,
+    );
+    assert.deepEqual(tearMixedBatch.findings[0].evidence_paths, [
+      "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+    ]);
+
+    // Same Tear model/assertion with a different replay_token produces identical dedupe ID
+    const singleTearFail = adaptFormalVerificationBatch(
+      {
+        id: "savings-ledger",
+        target: "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+        status: "violated",
+        passed: false,
+        runs: 50,
+        failed_runs: 2,
+        replay_token: "tpbt1_run_b",
+        failure_name: "disk-ref-model-matches-memory",
+        failure_message: "different seed failure",
+      },
+      { now },
+    );
+    assert.deepEqual(singleTearFail.errors, []);
+    assert.equal(singleTearFail.findings.length, 1);
+    assert.equal(singleTearFail.findings[0].id, tearMixedBatch.findings[0].id);
+
+    // Mixed array containing formal-gate + Tear + legacy updated_bug + legacy pass
+    const combinedBatch = adaptFormalVerificationBatch(
+      [
+        passingFormalGate,
+        tearSuiteMixed,
+        {
+          suite: "document-durability",
+          status: "updated_bug",
+          invariant: "CommittedEditsPreserved",
+          repro_command:
+            "node .agents/skills/document-durability/scripts/check.mjs",
+        },
+        {
+          suite: "runner-operation-lifecycle",
+          status: "pass",
+          invariant: "ProbeIsolation",
+        },
+      ],
+      { now },
+    );
+    assert.deepEqual(combinedBatch.errors, []);
+    assert.equal(combinedBatch.findings.length, 2);
+    assert.equal(combinedBatch.skippedNonBugCount, 5);
+  });
+
+  it("supports repeatable --from-formal-result CLI flags for combined formal-gate and Tear reports", () => {
+    const parsed = parseArguments([
+      "--from-formal-result",
+      "gate.json",
+      "--from-formal-result",
+      "tear.json",
+      "--dry-run",
+      "--json",
+    ]);
+    assert.deepEqual(parsed.fromFormalResults, ["gate.json", "tear.json"]);
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lingerx-formal-cli-"));
+    try {
+      const existingIssuesPath = path.join(tmpDir, "empty-issues.json");
+      const gatePath = path.join(tmpDir, "formal-gate.json");
+      const tearPath = path.join(tmpDir, "tear-formal.json");
+      writeFileSync(existingIssuesPath, "[]", "utf8");
+      writeFileSync(
+        gatePath,
+        JSON.stringify({
+          schemaVersion: 1,
+          startedAt: "2026-12-27T00:00:00.000Z",
+          models: [
+            {
+              id: "document-durability",
+              skill: ".agents/skills/document-durability",
+              coverage: "incomplete",
+              errors: ["CommittedEditsPreserved violated"],
+              exitCode: 1,
+            },
+          ],
+          tlaTsModels: [
+            {
+              id: "pressure-cooldown",
+              script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+              states: { generated: 37, distinct: 26, left: 0 },
+              coverage: "complete",
+              errors: [],
+              exitCode: 0,
+            },
+          ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        tearPath,
+        JSON.stringify({
+          schema_version: 1,
+          runner: "evolution/guards/run-tear-suite.mjs",
+          discovered_models: 2,
+          executed_models: 2,
+          passed_models: 1,
+          failed_models: 1,
+          tla_violations: 1,
+          results: [
+            {
+              id: "model-queue",
+              target:
+                "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+              status: "pass",
+              passed: true,
+              runs: 20,
+              failed_runs: 0,
+            },
+            {
+              id: "download",
+              target: "packages/local-installation/src/download.tear.ts",
+              status: "violated",
+              passed: false,
+              runs: 20,
+              failed_runs: 1,
+              failure_name: "checksum-invariant",
+              failure_message: "digest mismatch",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          INGEST_CLI,
+          "--from-formal-result",
+          gatePath,
+          "--from-formal-result",
+          tearPath,
+          "--existing-issues",
+          existingIssuesPath,
+          "--dry-run",
+          "--json",
+          "--now",
+          "2026-12-27T00:00:00.000Z",
+        ],
+        { encoding: "utf8" },
+      );
+      const report = JSON.parse(stdout);
+      assert.equal(report.counts.total, 2);
+      assert.equal(report.counts.planned_create, 2);
+      assert.equal(report.counts.skipped_non_bug, 2);
+      assert.equal(report.counts.invalid, 0);
+      assert.ok(
+        report.results.every(
+          (item) =>
+            item.severity === "p0" &&
+            item.source === "formal-verify" &&
+            item.autonomy_tier === "green",
+        ),
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("ignores closed issues when deduplicating, supports Markdown-only bodies, and queries gh issue list when offline issues are omitted", () => {
