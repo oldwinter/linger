@@ -15,25 +15,202 @@ import { editDecision } from "./contracts.mjs";
 
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
-const root = git("rev-parse", "--show-toplevel").trim();
+const gitStatus = (...args) =>
+  spawnSync("git", args, { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
+
+const [rawRoot, rawGitDir, rawIsBare, rawHeadLogPath] = git(
+  "rev-parse",
+  "--show-toplevel",
+  "--absolute-git-dir",
+  "--is-bare-repository",
+  "--git-path",
+  "logs/HEAD",
+)
+  .trimEnd()
+  .split(/\r?\n/);
+const root = rawRoot.trim();
+const gitDir = resolve(rawGitDir.trim());
+const isBareRepo = rawIsBare.trim() === "true";
+const headLogPath = resolve(rawHeadLogPath.trim());
 process.chdir(root);
 
-function reflogCount() {
-  const count = Number(git("rev-list", "-g", "--count", "HEAD").trim());
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+const HEAD_REFLOG_LINE_RE =
+  /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [^\t\r\n]+(?:\t([^\r\n]*))?$/;
+
+function readReflogConfig() {
+  if (isBareRepo) return { reflogEnabled: false, reflogFormat: "files" };
+  const result = gitStatus(
+    "config",
+    "--null",
+    "--get-regexp",
+    "^(core\\.logallrefupdates|extensions\\.refstorage)$",
+  );
+  if (result.status !== 0 && result.status !== 1) {
+    return { reflogEnabled: false, reflogFormat: "files" };
+  }
+  let logUpdates = { seen: false, hasValue: false, value: "" };
+  let configuredRefFormat = "files";
+  for (const record of result.stdout.split("\0")) {
+    if (!record) continue;
+    const newline = record.indexOf("\n");
+    const key = (newline === -1 ? record : record.slice(0, newline)).trim();
+    const hasValue = newline !== -1;
+    const value = hasValue ? record.slice(newline + 1) : "";
+    if (key === "core.logallrefupdates") {
+      logUpdates = { seen: true, hasValue, value };
+    } else if (key === "extensions.refstorage" && hasValue && value.trim()) {
+      configuredRefFormat = value.trim().toLowerCase();
+    }
+  }
+  let reflogFormat = "files";
+  if (configuredRefFormat !== "files") {
+    const actual = gitStatus("rev-parse", "--show-ref-format");
+    reflogFormat = actual.status === 0 ? actual.stdout.trim() : "files";
+  }
+  if (!logUpdates.seen || !logUpdates.hasValue) {
+    return { reflogEnabled: true, reflogFormat };
+  }
+  const normalized = logUpdates.value.trim().toLowerCase();
+  if (
+    normalized === "always" ||
+    normalized === "true" ||
+    normalized === "yes" ||
+    normalized === "on" ||
+    normalized === "1"
+  ) {
+    return { reflogEnabled: true, reflogFormat };
+  }
+  if (
+    normalized === "" ||
+    normalized === "false" ||
+    normalized === "no" ||
+    normalized === "off" ||
+    normalized === "0"
+  ) {
+    return { reflogEnabled: false, reflogFormat };
+  }
+  const parsed = gitStatus(
+    "config",
+    "--type=bool",
+    "--get",
+    "core.logAllRefUpdates",
+  );
+  return {
+    reflogEnabled: parsed.status === 0 && parsed.stdout.trim() === "true",
+    reflogFormat,
+  };
 }
 
-function parseReflogEntries(raw) {
+function parseHeadLogLine(line) {
+  const match = HEAD_REFLOG_LINE_RE.exec(line);
+  if (!match) return null;
+  return {
+    oldHead: match[1],
+    head: match[2],
+    subject: match[3] ?? "",
+    raw: line,
+  };
+}
+
+function readFilesHeadReflog() {
+  if (!existsSync(headLogPath) || !lstatSync(headLogPath).isFile()) return null;
+  const content = readFileSync(headLogPath, "utf8");
+  if (!content) return null;
+  const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (!lines.length) return null;
+  const entries = [];
+  for (const line of lines) {
+    const parsed = parseHeadLogLine(line);
+    if (!parsed) return null;
+    entries.push(parsed);
+  }
+  return entries;
+}
+
+function hashReflogPrefix(entries, count) {
+  const hash = createHash("sha256");
+  for (let i = 0; i < count; i += 1) {
+    hash.update(entries[i].raw).update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function parseGitLogReflogEntries(raw) {
   return raw
     .split("\0")
     .filter(Boolean)
     .map((entry) => {
-      const tab = entry.indexOf("\t");
+      const firstTab = entry.indexOf("\t");
+      const secondTab =
+        firstTab === -1 ? -1 : entry.indexOf("\t", firstTab + 1);
       return {
-        head: tab === -1 ? entry : entry.slice(0, tab),
-        subject: tab === -1 ? "" : entry.slice(tab + 1),
+        raw: entry,
+        head: firstTab === -1 ? entry : entry.slice(0, firstTab),
+        subject: secondTab === -1 ? "" : entry.slice(secondTab + 1),
       };
     });
+}
+
+function reflogSnapshot(head) {
+  const { reflogEnabled, reflogFormat } = readReflogConfig();
+  if (reflogFormat === "files") {
+    const entries = readFilesHeadReflog();
+    if (!entries?.length) {
+      return {
+        reflogEnabled,
+        reflogFormat,
+        reflogCount: 0,
+        reflogTop: "",
+        reflogDigest: "",
+      };
+    }
+    const top = entries[entries.length - 1];
+    return {
+      reflogEnabled,
+      reflogFormat,
+      reflogCount: entries.length,
+      reflogTop: top.raw,
+      reflogDigest: hashReflogPrefix(entries, entries.length),
+    };
+  }
+  if (gitStatus("reflog", "exists", "HEAD").status !== 0) {
+    return {
+      reflogEnabled,
+      reflogFormat,
+      reflogCount: 0,
+      reflogTop: "",
+      reflogDigest: "",
+    };
+  }
+  const count = Number(git("rev-list", "-g", "--count", "HEAD").trim());
+  if (!Number.isSafeInteger(count) || count < 1) {
+    return {
+      reflogEnabled,
+      reflogFormat,
+      reflogCount: 0,
+      reflogTop: "",
+      reflogDigest: "",
+    };
+  }
+  const top = parseGitLogReflogEntries(
+    git(
+      "log",
+      "-z",
+      "-g",
+      "-n",
+      "1",
+      "--date=raw",
+      "--format=%H%x09%gd%x09%gs",
+      "HEAD",
+    ),
+  )[0];
+  return {
+    reflogEnabled,
+    reflogFormat,
+    reflogCount: count,
+    reflogTop: top?.head === head ? top.raw : "",
+    reflogDigest: "",
+  };
 }
 
 function isReadOnlyReflogAction(subject) {
@@ -45,40 +222,112 @@ function isReadOnlyReflogAction(subject) {
 }
 
 function isReadOnlyHeadMove(initial, current) {
-  if ("reflogCount" in initial) {
-    if (!Number.isSafeInteger(initial.reflogCount) || initial.reflogCount < 0)
+  if (!initial || typeof initial !== "object") return false;
+  if (initial.dirty !== false || current.dirty !== false) return false;
+  if (initial.reflogEnabled !== true || current.reflogEnabled !== true)
+    return false;
+  if (
+    typeof initial.head !== "string" ||
+    !initial.head ||
+    typeof current.head !== "string" ||
+    !current.head
+  )
+    return false;
+  if (
+    !Number.isSafeInteger(initial.reflogCount) ||
+    initial.reflogCount < 1 ||
+    !Number.isSafeInteger(current.reflogCount) ||
+    current.reflogCount < 1
+  )
+    return false;
+  if (
+    typeof initial.reflogTop !== "string" ||
+    !initial.reflogTop ||
+    typeof current.reflogTop !== "string" ||
+    !current.reflogTop
+  )
+    return false;
+  if (
+    typeof initial.reflogFormat !== "string" ||
+    initial.reflogFormat !== current.reflogFormat
+  )
+    return false;
+  const delta = current.reflogCount - initial.reflogCount;
+  if (delta < 0) return false;
+
+  if (current.reflogFormat === "files") {
+    if (
+      typeof initial.reflogDigest !== "string" ||
+      !initial.reflogDigest ||
+      typeof current.reflogDigest !== "string" ||
+      !current.reflogDigest
+    )
       return false;
-    const delta = current.reflogCount - initial.reflogCount;
-    if (delta === 0) return current.head === initial.head;
-    if (delta < 0) return false;
-    const limit = initial.reflogCount > 0 ? delta + 1 : delta;
-    const entries = parseReflogEntries(
-      git("log", "-z", "-g", "-n", String(limit), "--format=%H%x09%gs", "HEAD"),
-    );
-    if (entries.length !== limit || entries[0].head !== current.head)
+    const initialTop = parseHeadLogLine(initial.reflogTop);
+    const currentTop = parseHeadLogLine(current.reflogTop);
+    if (initialTop?.head !== initial.head || currentTop?.head !== current.head)
       return false;
-    if (initial.reflogCount > 0 && entries[delta].head !== initial.head)
+    if (delta === 0) {
+      return (
+        current.head === initial.head &&
+        current.digest === initial.digest &&
+        current.reflogTop === initial.reflogTop &&
+        current.reflogDigest === initial.reflogDigest
+      );
+    }
+    const entries = readFilesHeadReflog();
+    if (!entries || entries.length !== current.reflogCount) return false;
+    if (entries[entries.length - 1].raw !== current.reflogTop) return false;
+    if (entries[initial.reflogCount - 1].raw !== initial.reflogTop)
       return false;
-    return entries
-      .slice(0, delta)
-      .every((entry) => isReadOnlyReflogAction(entry.subject));
+    if (hashReflogPrefix(entries, initial.reflogCount) !== initial.reflogDigest)
+      return false;
+    for (let i = initial.reflogCount; i < entries.length; i += 1) {
+      if (entries[i].oldHead !== entries[i - 1].head) return false;
+      if (!isReadOnlyReflogAction(entries[i].subject)) return false;
+    }
+    return true;
   }
-  // Support state files persisted before reflogCount was recorded.
-  if (current.head === initial.head) return true;
-  const entries = parseReflogEntries(
-    git("log", "-z", "-g", "-n", "64", "--format=%H%x09%gs", "HEAD"),
+
+  if (
+    !initial.reflogTop.startsWith(initial.head + "\t") ||
+    !current.reflogTop.startsWith(current.head + "\t")
+  )
+    return false;
+  if (delta === 0) {
+    return (
+      current.head === initial.head &&
+      current.digest === initial.digest &&
+      current.reflogTop === initial.reflogTop
+    );
+  }
+  const limit = delta + 1;
+  const entries = parseGitLogReflogEntries(
+    git(
+      "log",
+      "-z",
+      "-g",
+      "-n",
+      String(limit),
+      "--date=raw",
+      "--format=%H%x09%gd%x09%gs",
+      "HEAD",
+    ),
   );
-  if (entries[0]?.head !== current.head) return false;
-  const anchor = entries.findIndex(
-    (entry, index) => index > 0 && entry.head === initial.head,
-  );
-  if (anchor < 1) return false;
+  if (entries.length !== limit) return false;
+  if (entries[0].raw !== current.reflogTop || entries[0].head !== current.head)
+    return false;
+  if (
+    entries[delta].raw !== initial.reflogTop ||
+    entries[delta].head !== initial.head
+  )
+    return false;
   return entries
-    .slice(0, anchor)
+    .slice(0, delta)
     .every((entry) => isReadOnlyReflogAction(entry.subject));
 }
 
-function snapshot() {
+function snapshot(includeReflog = false) {
   const head = git("rev-parse", "HEAD").trim();
   const diff = git(
     "diff",
@@ -111,21 +360,19 @@ function snapshot() {
       stat.isSymbolicLink() ? readlinkSync(file) : readFileSync(file),
     );
   }
+  const dirty = Boolean(diff || staged || files.length);
   return {
     head,
-    dirty: Boolean(diff || staged || files.length),
+    dirty,
     digest: hash.digest("hex"),
-    reflogCount: reflogCount(),
+    ...(includeReflog && !dirty ? reflogSnapshot(head) : {}),
   };
 }
 
 function stop(event) {
   if (process.env.LINGER_VERIFY_ACTIVE === "1") return {};
   const key = createHash("sha256").update(event.session_id).digest("hex");
-  const path = join(
-    resolve(git("rev-parse", "--absolute-git-dir").trim()),
-    "linger-verify-" + key,
-  );
+  const path = join(gitDir, "linger-verify-" + key);
   const busy = () =>
     event.stop_hook_active
       ? {}
@@ -157,7 +404,6 @@ function stop(event) {
         unlinkSync(lock);
       }
     }
-    const before = snapshot();
     const previous = existsSync(path)
       ? JSON.parse(readFileSync(path, "utf8"))
       : {};
@@ -166,9 +412,10 @@ function stop(event) {
       renameSync(path + ".tmp", path);
     };
     if (event.hook_event_name === "SessionStart") {
-      if (!existsSync(path)) save({ initial: before });
+      if (!existsSync(path)) save({ initial: snapshot(true) });
       return {};
     }
+    const before = snapshot(!previous.attempt);
     if (!before.dirty && !previous.attempt) {
       if (!previous.initial) {
         save({ initial: before });

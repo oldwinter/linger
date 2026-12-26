@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -437,10 +438,16 @@ it(
   () => {
     const root = mkdtempSync(join(tmpdir(), "linger-hook-missing-state-"));
     try {
-      const { calls, repo, run } = isolatedHookFixture(
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
         root,
         '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\nif [ ! -d node_modules ]; then\n  echo "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\n  exit 1\nfi\n',
       );
+      git(repo, "checkout", "-qb", "pr-review");
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'pr';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "pr change");
+      git(repo, "checkout", "-q", "main");
+
       expect(existsSync(join(repo, "node_modules"))).toBe(false);
       expect(
         readdirSync(join(repo, ".git")).some((file) =>
@@ -452,6 +459,41 @@ it(
       expect(existsSync(calls)).toBe(false);
       expect(existsSync(join(repo, "node_modules"))).toBe(false);
 
+      // Clean linked worktree without node_modules and without SessionStart state:
+      // first Stop establishes baseline, subsequent read-only switches stay unblocked,
+      // and a later commit+reset in the same session is caught.
+      const worktree = join(root, "review-missing-start-wt");
+      git(repo, "worktree", "add", "-q", "--detach", worktree, "main");
+      expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+      expect(
+        run({ session_id: "wt-no-start", hook_event_name: "Stop" }, worktree),
+      ).toEqual({});
+      git(worktree, "checkout", "-q", "pr-review");
+      expect(
+        run({ session_id: "wt-no-start", hook_event_name: "Stop" }, worktree),
+      ).toEqual({});
+      git(worktree, "switch", "-q", "--detach", "main");
+      expect(
+        run({ session_id: "wt-no-start", hook_event_name: "Stop" }, worktree),
+      ).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+
+      writeFileSync(
+        join(worktree, "src/app.ts"),
+        "export const value = 'wt-commit';\n",
+      );
+      git(worktree, "add", "src/app.ts");
+      commit(worktree, "wt unverified commit");
+      git(worktree, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "wt-no-start", hook_event_name: "Stop" }, worktree),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n");
+
       // A subsequent real source edit in the same session must still be gated.
       writeFileSync(
         join(repo, "src/app.ts"),
@@ -461,7 +503,7 @@ it(
         decision: "block",
         reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
       });
-      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n");
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(2));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -519,20 +561,15 @@ it(
       expect(existsSync(calls)).toBe(false);
       expect(existsSync(join(repo, "node_modules"))).toBe(false);
 
-      // Backward compatibility: a legacy state file without reflogCount also allows clean checkout.
-      const gitDir = git(worktree, "rev-parse", "--absolute-git-dir").trim();
-      const stateFile = readdirSync(gitDir).find((file) =>
-        /^linger-verify-[a-f0-9]+$/.test(file),
-      )!;
-      const legacyHead = git(worktree, "rev-parse", "pr-review").trim();
-      writeFileSync(
-        join(gitDir, stateFile),
-        JSON.stringify({
-          initial: { head: legacyHead, dirty: false, digest: "legacy-digest" },
-        }),
-      );
-      git(worktree, "checkout", "-q", "--detach", "main");
-      expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
+      // core.logAllRefUpdates=always and fast-forward merge keep clean worktrees unblocked.
+      git(repo, "config", "core.logAllRefUpdates", "always");
+      expect(
+        run({ session_id: "ff-merge-main", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      git(repo, "merge", "--ff-only", "-q", "pr-review");
+      expect(
+        run({ session_id: "ff-merge-main", hook_event_name: "Stop" }),
+      ).toEqual({});
       expect(existsSync(calls)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -721,6 +758,378 @@ it(
       });
 
       expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(3));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "blocks Stop when legacy or tampered state lacks a valid HEAD reflog anchor",
+  { timeout: 25000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-reflog-anchors-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+      git(repo, "checkout", "-qb", "pr-review");
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'pr';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "pr change");
+      git(repo, "checkout", "-q", "main");
+
+      const gitDir = git(repo, "rev-parse", "--absolute-git-dir").trim();
+      const statePathFor = (sessionId: string) =>
+        join(
+          gitDir,
+          "linger-verify-" +
+            createHash("sha256").update(sessionId).digest("hex"),
+        );
+
+      const mainHead = git(repo, "rev-parse", "HEAD").trim();
+      let expectedBlocks = 0;
+
+      // 1. Probe D (same-HEAD): legacy state missing reflogCount + commit -> reset --hard HEAD~1.
+      writeFileSync(
+        statePathFor("legacy-same-head"),
+        JSON.stringify({
+          initial: { head: mainHead, dirty: false, digest: "legacy-digest" },
+        }),
+      );
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'd1';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "probe d1");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "legacy-same-head", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 2. Legacy state missing reflogCount must also fail closed on a read-only checkout.
+      writeFileSync(
+        statePathFor("legacy-checkout"),
+        JSON.stringify({
+          initial: { head: mainHead, dirty: false, digest: "legacy-digest" },
+        }),
+      );
+      git(repo, "checkout", "-q", "--detach", "pr-review");
+      expect(
+        run({ session_id: "legacy-checkout", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+      git(repo, "checkout", "-q", "main");
+
+      // 3. Probe D variant: legacy state + commit -> reset to initial -> checkout other commit.
+      writeFileSync(
+        statePathFor("legacy-commit-reset-checkout"),
+        JSON.stringify({
+          initial: { head: mainHead, dirty: false, digest: "legacy-digest" },
+        }),
+      );
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'd3';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "probe d3");
+      git(repo, "reset", "-q", "--hard", mainHead);
+      git(repo, "checkout", "-q", "--detach", "pr-review");
+      expect(
+        run({
+          session_id: "legacy-commit-reset-checkout",
+          hook_event_name: "Stop",
+        }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+      git(repo, "checkout", "-q", "main");
+
+      // 4. Partial state with reflogCount but no reflogTop/reflogDigest must fail closed.
+      expect(
+        run({
+          session_id: "partial-reflog-anchor",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const partialAnchorPath = statePathFor("partial-reflog-anchor");
+      const partialState = JSON.parse(
+        readFileSync(partialAnchorPath, "utf8"),
+      ) as {
+        initial: {
+          head: string;
+          dirty: boolean;
+          digest: string;
+          reflogCount: number;
+        };
+      };
+      writeFileSync(
+        partialAnchorPath,
+        JSON.stringify({
+          initial: {
+            head: partialState.initial.head,
+            dirty: false,
+            digest: partialState.initial.digest,
+            reflogCount: partialState.initial.reflogCount,
+          },
+        }),
+      );
+      expect(
+        run({ session_id: "partial-reflog-anchor", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 5. Reflog tampering keeping the exact same reflogCount and HEAD must fail closed.
+      expect(
+        run({
+          session_id: "tampered-same-count",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const headLogPath = resolve(
+        repo,
+        git(repo, "rev-parse", "--git-path", "logs/HEAD").trim(),
+      );
+      const countBefore = readFileSync(headLogPath, "utf8")
+        .trimEnd()
+        .split(/\r?\n/).length;
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'tamper';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "tamper commit");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      const linesAfter = readFileSync(headLogPath, "utf8")
+        .trimEnd()
+        .split(/\r?\n/);
+      // Drop the oldest two entries so the total count equals countBefore while HEAD matches.
+      writeFileSync(
+        headLogPath,
+        linesAfter.slice(linesAfter.length - countBefore).join("\n") + "\n",
+      );
+      expect(
+        run({ session_id: "tampered-same-count", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 6. Expiring only HEAD reflog (while branch reflog still exists) must fail closed.
+      expect(
+        run({
+          session_id: "expired-head-only",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "checkout", "-q", "--detach", "HEAD");
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'expired-head';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "expired head commit");
+      git(repo, "checkout", "-q", "main");
+      git(repo, "reflog", "expire", "--expire=now", "HEAD");
+      expect(
+        run({ session_id: "expired-head-only", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // Restore a normal HEAD reflog entry and verify spoofed commit subjects fail closed.
+      git(repo, "checkout", "-q", "pr-review");
+      git(repo, "checkout", "-q", "main");
+      expect(
+        run({
+          session_id: "spoofed-commit-subject",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'spoofed';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "checkout: moving from main to pr-review");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "spoofed-commit-subject", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      expect(readFileSync(calls, "utf8")).toBe(
+        "verify:quick\n".repeat(expectedBlocks),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "blocks Stop when reflog logging is disabled or initial worktree was dirty",
+  { timeout: 25000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-reflog-disabled-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+      let expectedBlocks = 0;
+
+      // 1. Probe E-1: core.logAllRefUpdates=false with deleted/empty reflog + commit -> reset.
+      const disabledEmptyWorktree = join(root, "disabled-empty-wt");
+      git(repo, "config", "core.logAllRefUpdates", "false");
+      git(
+        repo,
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        disabledEmptyWorktree,
+        "main",
+      );
+      expect(
+        run(
+          {
+            session_id: "probe-e-empty-reflog",
+            hook_event_name: "SessionStart",
+          },
+          disabledEmptyWorktree,
+        ),
+      ).toEqual({});
+      writeFileSync(
+        join(disabledEmptyWorktree, "src/app.ts"),
+        "export const value = 'probe-e-empty';\n",
+      );
+      git(disabledEmptyWorktree, "add", "src/app.ts");
+      commit(disabledEmptyWorktree, "probe e empty");
+      git(disabledEmptyWorktree, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run(
+          { session_id: "probe-e-empty-reflog", hook_event_name: "Stop" },
+          disabledEmptyWorktree,
+        ),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 2. Probe E-2: core.logAllRefUpdates=false with pre-existing reflog + commit -> reset.
+      expect(
+        run({
+          session_id: "probe-e-existing-reflog",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'probe-e-existing';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "probe e existing");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "probe-e-existing-reflog", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 3. Probe E-3: core.logAllRefUpdates=false fails closed even on same-HEAD Stop.
+      expect(
+        run({
+          session_id: "probe-e-disabled-noop",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      expect(
+        run({ session_id: "probe-e-disabled-noop", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 4. Probe E-4: disabling core.logAllRefUpdates mid-session fails closed.
+      git(repo, "config", "core.logAllRefUpdates", "true");
+      expect(
+        run({
+          session_id: "probe-e-mid-session-disable",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "config", "core.logAllRefUpdates", "false");
+      expect(
+        run({
+          session_id: "probe-e-mid-session-disable",
+          hook_event_name: "Stop",
+        }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 5. Probe E-5: empty core.logAllRefUpdates ("") disables reflog in Git and fails closed.
+      git(repo, "config", "core.logAllRefUpdates", "");
+      expect(
+        run({
+          session_id: "probe-e-empty-config",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      expect(
+        run({ session_id: "probe-e-empty-config", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 6. Dirty initial state restored to clean without moving HEAD must fail closed.
+      git(repo, "config", "core.logAllRefUpdates", "true");
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'dirty-start';\n",
+      );
+      expect(
+        run({
+          session_id: "dirty-start-cleaned",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "restore", "src/app.ts");
+      expect(
+        run({ session_id: "dirty-start-cleaned", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      expect(readFileSync(calls, "utf8")).toBe(
+        "verify:quick\n".repeat(expectedBlocks),
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
