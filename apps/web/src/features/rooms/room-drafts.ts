@@ -101,6 +101,9 @@ interface DraftChange {
 
 type DraftListener = (change?: DraftChange) => void;
 const draftListeners = new Set<DraftListener>();
+// A failed write may leave a readable older draft. Keep the serialized
+// replacement local to this tab until the next successful write or clear.
+const pendingDrafts = new Map<string, string | null>();
 
 /** Calls `listener` after any Room composer draft in this tab changes. */
 export function subscribeRoomComposerDrafts(listener: DraftListener) {
@@ -118,10 +121,23 @@ export function readRoomComposerDraft(
   scope: RoomDraftScope,
 ): RoomComposerDraft {
   try {
-    const stored = resolveLocalStorage()?.getItem(roomComposerDraftKey(scope));
+    const key = roomComposerDraftKey(scope);
+    const stored = pendingDrafts.has(key)
+      ? pendingDrafts.get(key)
+      : resolveLocalStorage()?.getItem(key);
     return stored ? parseComposerDraft(stored) : emptyComposerDraft();
   } catch {
     return emptyComposerDraft();
+  }
+}
+
+function storeDraft(key: string, value: string | null) {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+    pendingDrafts.delete(key);
+  } catch {
+    pendingDrafts.set(key, value);
   }
 }
 
@@ -131,7 +147,7 @@ export function writeRoomComposerDraft(
 ) {
   let change: DraftChange | undefined;
   try {
-    const storage = resolveLocalStorage();
+    if (typeof window === "undefined") return;
     const key = roomComposerDraftKey(scope);
     const contextMessages = draft.contextMessages
       ?.filter(isDraftContextMessage)
@@ -144,11 +160,11 @@ export function writeRoomComposerDraft(
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
     ) {
-      storage?.removeItem(key);
+      storeDraft(key, null);
     } else {
       const { contextMessages: _discarded, ...rest } = draft;
       void _discarded;
-      storage?.setItem(
+      storeDraft(
         key,
         JSON.stringify({
           ...rest,
@@ -157,7 +173,7 @@ export function writeRoomComposerDraft(
         }),
       );
     }
-    if (storage) change = { scope, key, hasText: Boolean(draft.body.trim()) };
+    change = { scope, key, hasText: Boolean(draft.body.trim()) };
   } catch {
     // The composer remains usable in memory when browser storage is unavailable.
   }
@@ -178,6 +194,7 @@ function removeStorageMatching(predicate: (key: string) => boolean) {
 }
 
 export function clearRoomDrafts() {
+  pendingDrafts.clear();
   removeStorageMatching(
     (key) =>
       key.startsWith(roomComposerDraftPrefix) ||
@@ -322,20 +339,23 @@ export function resolveQueuedSubmissionRoute(
 /** One snapshot of this tab's saved composer drafts, one entry per storage
  * key. Reading storage can fail in privacy-restricted contexts. */
 export function draftStorageEntries(): [string, string][] {
+  const entries: [string, string][] = [];
   try {
     const storage = resolveLocalStorage();
-    if (!storage) return [];
-    const entries: [string, string][] = [];
-    for (let index = 0; index < storage.length; index += 1) {
+    for (let index = 0; storage && index < storage.length; index += 1) {
       const key = storage.key(index);
-      if (!key || !isRoomComposerDraftKey(key)) continue;
+      if (!key || !isRoomComposerDraftKey(key) || pendingDrafts.has(key))
+        continue;
       const value = storage.getItem(key);
       if (value !== null) entries.push([key, value]);
     }
-    return entries;
   } catch {
-    return [];
+    // Failed writes can still be recovered within this tab.
   }
+  for (const [key, value] of pendingDrafts) {
+    if (value !== null) entries.push([key, value]);
+  }
+  return entries;
 }
 
 /** Sent messages in this scope, oldest first. */
