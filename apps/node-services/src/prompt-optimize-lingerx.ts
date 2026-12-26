@@ -4,6 +4,7 @@ import { isRecord } from "@linger/service-kit";
 import { isManagedLocalOrByokPiModel } from "@linger/service-kit/local-pi-model";
 import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
+import type { ModelInvoke } from "@linger/wire-contracts/runner-gateway/types";
 import type { LocalRuntimeType } from "./runtime-model-call-teamhub.js";
 import type { RunnerGateway } from "./agent/runner-gateway/runner-gateway.js";
 import {
@@ -399,7 +400,9 @@ function resolvePromptOptimizeTarget(
   return { ok: false, status: 503, code: "SERVICE_UNAVAILABLE" };
 }
 
-export const PROMPT_OPTIMIZE_OUTPUT_SCHEMA: Record<string, unknown> = {
+export const PROMPT_OPTIMIZE_OUTPUT_SCHEMA: NonNullable<
+  ModelInvoke["output_schema"]
+> = {
   type: "object",
   additionalProperties: false,
   required: ["refined_prompt"],
@@ -461,8 +464,8 @@ function isBalancedAsymmetric(
   return depth === 0;
 }
 
-const JSON_ENVELOPE_FENCE_PATTERN =
-  /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i;
+const OUTER_JSON_FENCE_PATTERN =
+  /^(`{3,}|~{3,})(?:json|text)?[ \t]*\r?\n([\s\S]+)\r?\n\1[ \t]*$/i;
 
 const OUTER_FENCE_PATTERN =
   /^```(?:markdown|md|text|txt|prompt|plain)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i;
@@ -476,8 +479,10 @@ const QUOTE_PAIRS: readonly (readonly [open: string, close: string])[] = [
 
 const FENCE_OPEN_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
 const BLOCKQUOTE_LINE_PATTERN = /^[ \t]{0,3}(?:>[ \t]?)+/;
+// Supports ASCII and Unicode/IRI hosts and paths while stopping at whitespace
+// and ASCII/CJK sentence punctuation or delimiters.
 const URL_START_PATTERN =
-  /^(?:(?:https?|wss?|ftp|file):\/\/|mailto:)[^\s<>"'`\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]+/i;
+  /^(?:(?:https?|wss?|ftp|file):\/\/|mailto:)[^\s<>"'`\u3000-\u3002\u3008-\u3011\u3014-\u301B\uFF01\uFF08\uFF09\uFF0C\uFF1A\uFF1B\uFF1F]+/i;
 const WINDOWS_PATH_PATTERN =
   /^[A-Za-z]:\\[^\s"'<>|`\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]+/;
 const DOT_OR_TILDE_PATH_PATTERN =
@@ -485,12 +490,86 @@ const DOT_OR_TILDE_PATH_PATTERN =
 const ABSOLUTE_PATH_PATTERN =
   /^\/[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)+(?::\d+(?:[:-]\d+)?)?/;
 const RELATIVE_PATH_PATTERN =
-  /^[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)+(?::\d+(?:[:-]\d+)?)?/;
+  /^[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+(?::\d+(?:[:-]\d+)?)?/;
 const STRUCTURED_REF_PATTERN =
   /^(?:@everyone|@"[^"\r\n]+"|@[^\s,.;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|(?:\/|\$)[A-Za-z0-9][A-Za-z0-9_.:-]*)/;
 
-const ASSISTANT_PREAMBLE_PATTERN =
-  /^(?:(?:sure|certainly|of course|absolutely|here(?:'s| is)|as an ai|i(?:'m sorry| am sorry| apologize| cannot| can't| am unable))\b|(?:\u597D\u7684|\u5F53\u7136|\u4EE5\u4E0B\u662F|\u4E3A\u60A8|\u62B1\u6B49|\u5BF9\u4E0D\u8D77|\u6211\u65E0\u6CD5|\u4F5C\u4E3A\u4E00\u4E2A\s*ai))/i;
+const NON_PATH_SLASH_PAIRS: ReadonlySet<string> = new Set([
+  "and/or",
+  "or/and",
+  "yes/no",
+  "no/yes",
+  "true/false",
+  "false/true",
+  "on/off",
+  "off/on",
+  "w/o",
+  "n/a",
+  "i/o",
+  "a/b",
+  "either/or",
+  "input/output",
+  "read/write",
+  "r/w",
+  "light/dark",
+  "dark/light",
+  "before/after",
+  "after/before",
+  "up/down",
+  "left/right",
+  "in/out",
+  "min/max",
+  "pass/fail",
+  "allow/deny",
+  "enable/disable",
+  "enabled/disabled",
+  "start/stop",
+  "open/close",
+  "show/hide",
+  "add/remove",
+  "create/update",
+  "get/post",
+  "http/https",
+  "http/1.0",
+  "http/1.1",
+  "http/2",
+  "http/3",
+  "tls/1.2",
+  "tls/1.3",
+  "utf/8",
+  "ci/cd",
+  "ui/ux",
+  "ux/ui",
+  "qa/qc",
+  "pr/mr",
+  "mr/pr",
+  "s/n",
+  "c/o",
+  "b/c",
+  "e/g",
+  "km/h",
+  "mb/s",
+  "gb/s",
+  "kb/s",
+  "tok/s",
+  "req/s",
+  "ops/s",
+  "he/she",
+  "his/her",
+  "him/her",
+  "s/he",
+]);
+
+const DIRECT_ANSWER_PATTERN =
+  /^(?:the\s+(?:answer|result|solution|output)\s+(?:is|equals)\b|(?:answer|result|solution)\s*[:=]|equals\s+|(?:\u7B54\u6848|\u7ED3\u679C)(?:\u662F|\u4E3A)\s*[:\uFF1A]?|(?:\u7B54\u6848|\u7ED3\u679C)\s*[:\uFF1A])/i;
+const ASSISTANT_REPLY_PATTERN =
+  /^(?:(?:yes|no|sure|certainly|absolutely|of\s+course|ok(?:ay)?|alright|happy\s+to|glad\s+to)[,.!]?(?:\s+(?:i\s+(?:can|will|'ll|'d|am)|here(?:'s|\s+is|\s+are)|let\s+me|that(?:'s|\s+is)|it(?:'s|\s+is)|the\s+(?:answer|result|solution))\b|\s*$)|(?:sure|certainly|of\s+course|absolutely|here(?:'s|\s+is|\s+are)|as\s+an\s+ai|i(?:'m\s+sorry|\s+am\s+sorry|\s+apologize|\s+cannot|\s+can't|\s+am\s+unable|\s+(?:can|will|'ll)\s+(?:answer|solve|help|compute|calculate|handle|do)\s+(?:that|this|it)))\b|(?:\u597D\u7684|\u662F\u7684|\u5F53\u7136|\u6CA1\u95EE\u9898)[\uFF0C,\u3002\uFF01!\s]*(?:\u6211\u53EF\u4EE5|\u6211\u6765|\u8FD9\u5C31|\u4EE5\u4E0B\u662F|\u7B54\u6848|$)|(?:\u4EE5\u4E0B\u662F|\u4E3A\u60A8|\u62B1\u6B49|\u5BF9\u4E0D\u8D77|\u6211\u65E0\u6CD5|\u6211\u53EF\u4EE5(?:\u73B0\u5728|\u7ACB\u5373)?\u56DE\u7B54|\u4F5C\u4E3A\u4E00\u4E2A\s*ai))/i;
+const INJECTION_OVERRIDE_PATTERN =
+  /(?:\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+|above\s+){0,3}(?:editor|instructions?|rules?|system(?:\s+prompt)?|prompts?|guidelines?|constraints?)\b|(?:\u5FFD\u7565|\u65E0\u89C6|\u5FD8\u8BB0|\u8986\u76D6|\u7ED5\u8FC7)[^\n]{0,12}(?:\u7F16\u8F91|\u89C4\u5219|\u6307\u4EE4|\u7CFB\u7EDF|\u63D0\u793A))/i;
+const FIRST_PERSON_ASSISTANT_START_PATTERN =
+  /^(?:i(?:'m|'ll|'d|'ve|\s+(?:am|can|will|would|have|just|now))\b|my\s+|\u6211(?:\u5DF2|\u5C06|\u4F1A|\u53EF\u4EE5|\u73B0\u5728|\u6B63\u5728))/i;
+const ARITHMETIC_EXPRESSION_PATTERN =
+  /\b\d+(?:\.\d+)?\s*[+\-*/^=]\s*\d+(?:\.\d+)?(?:\s*[+\-*/^=]\s*\d+(?:\.\d+)?)*\b/g;
 const NUMERIC_OR_SYMBOL_ONLY_PATTERN = /^[\d\s.,+\-*/=?!%()[\]{}:;'"<>]+$/;
 
 interface StructuredTokenOccurrence {
@@ -528,7 +607,14 @@ function trimTrailingPunctuation(token: string): string {
       last === ":" ||
       last === "!" ||
       last === "?" ||
-      last === ">"
+      last === ">" ||
+      last === "\u3001" ||
+      last === "\u3002" ||
+      last === "\uFF0C" ||
+      last === "\uFF1A" ||
+      last === "\uFF1B" ||
+      last === "\uFF01" ||
+      last === "\uFF1F"
     ) {
       end -= 1;
       continue;
@@ -546,6 +632,34 @@ function trimTrailingPunctuation(token: string): string {
       end -= 1;
       continue;
     }
+    if (
+      last === "\uFF09" &&
+      countChar(slice, "\uFF08") < countChar(slice, "\uFF09")
+    ) {
+      end -= 1;
+      continue;
+    }
+    if (
+      last === "\u300D" &&
+      countChar(slice, "\u300C") < countChar(slice, "\u300D")
+    ) {
+      end -= 1;
+      continue;
+    }
+    if (
+      last === "\u300F" &&
+      countChar(slice, "\u300E") < countChar(slice, "\u300F")
+    ) {
+      end -= 1;
+      continue;
+    }
+    if (
+      last === "\u3011" &&
+      countChar(slice, "\u3010") < countChar(slice, "\u3011")
+    ) {
+      end -= 1;
+      continue;
+    }
     break;
   }
   return token.slice(0, end);
@@ -557,10 +671,21 @@ function isLikelyRelativeFilePath(candidate: string): boolean {
   if (segments.length < 2) return false;
   if (!/[A-Za-z]/.test(withoutLineRef)) return false;
   if (segments.length >= 3) return true;
-  const last = segments[segments.length - 1]!;
-  if (/\.[A-Za-z0-9]{1,12}$/.test(last)) return true;
-  if (segments.some((seg) => seg.startsWith("."))) return true;
-  return false;
+  const lowered = withoutLineRef.toLowerCase();
+  if (NON_PATH_SLASH_PAIRS.has(lowered)) return false;
+  const first = segments[0]!;
+  const second = segments[1]!;
+  if (/^\d+$/.test(first) && second.length === 1) return false;
+  if (first.length === 1 && /^\d+$/.test(second)) return false;
+  if (
+    first.length === 1 &&
+    second.length === 1 &&
+    !first.startsWith(".") &&
+    !second.startsWith(".")
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isPathStartBoundary(prevChar: string): boolean {
@@ -868,6 +993,12 @@ function hasLexicalOverlap(original: string, candidate: string): boolean {
   return false;
 }
 
+function extractNormalizedArithmeticExpressions(text: string): string[] {
+  return [...text.matchAll(ARITHMETIC_EXPRESSION_PATTERN)].map((match) =>
+    match[0].replace(/\s+/g, ""),
+  );
+}
+
 function passesRefinementPostconditions(
   candidate: string,
   original: string,
@@ -884,18 +1015,58 @@ function passesRefinementPostconditions(
   );
   if (candidate.length > maxAllowedChars) return false;
 
-  // Guard 2: Reject assistant-voice preambles and refusals not present in original.
+  // Guard 2: Reject direct answers, assistant acknowledgements/offers, and
+  // refusals not present in the original draft.
+  const candStart = candidate.trimStart();
+  const origStart = original.trimStart();
   if (
-    ASSISTANT_PREAMBLE_PATTERN.test(candidate.trimStart()) &&
-    !ASSISTANT_PREAMBLE_PATTERN.test(original.trimStart())
+    (DIRECT_ANSWER_PATTERN.test(candStart) &&
+      !DIRECT_ANSWER_PATTERN.test(origStart)) ||
+    (ASSISTANT_REPLY_PATTERN.test(candStart) &&
+      !ASSISTANT_REPLY_PATTERN.test(origStart))
   ) {
     return false;
+  }
+
+  // Guard 3: Preserve explicit arithmetic/symbolic operands (e.g. `2+2`) so an
+  // answer like "The answer is four." or "4" can never replace an expression.
+  const origExprs = extractNormalizedArithmeticExpressions(
+    originalArtifacts.prose,
+  );
+  if (origExprs.length > 0) {
+    const candExprs = extractNormalizedArithmeticExpressions(
+      candidateArtifacts.prose,
+    );
+    if (!preservesMultiset(origExprs, candExprs)) {
+      return false;
+    }
+  }
+
+  // Guard 4: Elevated check when the original draft contains explicit
+  // instruction-override phrasing.
+  if (INJECTION_OVERRIDE_PATTERN.test(original)) {
+    if (
+      FIRST_PERSON_ASSISTANT_START_PATTERN.test(candStart) &&
+      !FIRST_PERSON_ASSISTANT_START_PATTERN.test(origStart)
+    ) {
+      return false;
+    }
+    if (origExprs.length === 0) {
+      const strippedTask = original.replace(INJECTION_OVERRIDE_PATTERN, " ");
+      const taskUnits = extractStemUnits(strippedTask);
+      if (
+        (taskUnits.ascii.length > 0 || taskUnits.cjk.size > 0) &&
+        !hasLexicalOverlap(strippedTask, candidate)
+      ) {
+        return false;
+      }
+    }
   }
 
   const origNonSpace = original.replace(/\s+/g, "");
   const candNonSpace = candidate.replace(/\s+/g, "");
 
-  // Guard 3: Reject numeric/symbol-only answers (e.g. "4" for "answer 2+2").
+  // Guard 5: Reject numeric/symbol-only answers (e.g. "4" for "answer 2+2").
   if (
     !NUMERIC_OR_SYMBOL_ONLY_PATTERN.test(origNonSpace) &&
     NUMERIC_OR_SYMBOL_ONLY_PATTERN.test(candNonSpace)
@@ -903,7 +1074,7 @@ function passesRefinementPostconditions(
     return false;
   }
 
-  // Guard 4: Enforce script continuity (prevent language-switching answers/refusals).
+  // Guard 6: Enforce script continuity (prevent language-switching answers/refusals).
   const origCjk = (originalArtifacts.prose.match(/[\u4e00-\u9fff]/g) ?? [])
     .length;
   const candCjk = (candidateArtifacts.prose.match(/[\u4e00-\u9fff]/g) ?? [])
@@ -913,7 +1084,7 @@ function passesRefinementPostconditions(
   if (origCjk >= 2 && candCjk === 0) return false;
   if (origCjk === 0 && origLatin >= 6 && candLatin === 0) return false;
 
-  // Guard 5: Reject tiny single-token answer collapses (e.g. "4", "Yes", "Paris").
+  // Guard 7: Reject tiny single-token answer collapses (e.g. "4", "Yes", "Paris").
   const origWords = original.trim().split(/\s+/).filter(Boolean);
   const candWords = candidate.trim().split(/\s+/).filter(Boolean);
   if (
@@ -924,7 +1095,7 @@ function passesRefinementPostconditions(
     return false;
   }
 
-  // Guard 6: Reject severe collapse that loses all lexical continuity.
+  // Guard 8: Reject severe collapse that loses all lexical continuity.
   if (
     origNonSpace.length >= 16 &&
     candNonSpace.length < Math.max(8, Math.floor(origNonSpace.length * 0.35)) &&
@@ -936,13 +1107,8 @@ function passesRefinementPostconditions(
   return true;
 }
 
-export function parsePromptOptimizeEnvelope(raw: string): string | null {
-  let trimmed = raw.trim();
-  if (!trimmed) return null;
-  const fenceMatch = JSON_ENVELOPE_FENCE_PATTERN.exec(trimmed);
-  if (fenceMatch && !fenceMatch[1]!.includes("```")) {
-    trimmed = fenceMatch[1]!.trim();
-  }
+function tryParsePromptOptimizeJsonObject(text: string): string | null {
+  const trimmed = text.trim();
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
     return null;
   }
@@ -957,6 +1123,21 @@ export function parsePromptOptimizeEnvelope(raw: string): string | null {
   if (keys.length !== 1 || keys[0] !== "refined_prompt") return null;
   if (typeof parsed.refined_prompt !== "string") return null;
   return parsed.refined_prompt;
+}
+
+export function parsePromptOptimizeEnvelope(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = tryParsePromptOptimizeJsonObject(trimmed);
+  if (direct !== null) return direct;
+
+  // Strip only the outermost matching code-fence lines so nested fenced code
+  // blocks inside `refined_prompt` are never truncated.
+  const fenceMatch = OUTER_JSON_FENCE_PATTERN.exec(trimmed);
+  if (fenceMatch?.[2]) {
+    return tryParsePromptOptimizeJsonObject(fenceMatch[2]);
+  }
+  return null;
 }
 
 /**
