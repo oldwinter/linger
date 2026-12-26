@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import {
   AlertCircleIcon,
   ArrowDown01Icon,

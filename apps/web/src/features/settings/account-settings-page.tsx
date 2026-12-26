@@ -568,7 +568,7 @@ function LiveAtmosphereSettingRow() {
         <div
           aria-label={t(liveAtmosphereMessages.previewLabel)}
           className={cn(
-            "relative mt-3 overflow-hidden rounded-xl border transition-[border-color,background-color] duration-300 motion-reduce:transition-none",
+            "relative mt-3 overflow-hidden rounded-xl border transition-colors duration-300 motion-reduce:transition-none",
             previewState === "active"
               ? "border-border/85 bg-card"
               : "border-border/65 bg-muted/45",
