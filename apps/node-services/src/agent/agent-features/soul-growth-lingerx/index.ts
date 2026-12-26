@@ -1,6 +1,10 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 
 export {
+  createSoulGrowthAuthorizationResolver,
+  type CreateSoulGrowthAuthorizationResolverOptions,
+} from "./authorization-resolver.js";
+export {
   SOUL_GROWTH_FEATURE_ID,
   canonicalSoulGrowthAgentId,
   createSoulGrowthFeature,
@@ -31,12 +35,16 @@ export {
   SOUL_GROWTH_TICK_EVERY_MS,
   SoulGrowthService,
   type CachedInjectionSnapshot,
+  type SoulGrowthAuthorizationResolver,
   type SoulGrowthAuthorizationResult,
   type SoulGrowthDueCheck,
   type SoulGrowthDueSkipReason,
   type SoulGrowthRegisteredAgent,
+  type SoulGrowthResolvedAgentMetadata,
   type SoulGrowthRunNowOutcome,
   type SoulGrowthRunNowResult,
+  type SoulGrowthScopeOwnershipCheck,
+  type SoulGrowthScopeOwnershipDecision,
   type SoulGrowthServiceOptions,
   type SoulGrowthTickResult,
 } from "./service.js";
@@ -51,15 +59,19 @@ export {
   SoulGrowthStore,
   SoulGrowthSymlinkError,
   clampSoulGrowthEveryDays,
+  type ParsedSoulGrowthRegistryResult,
   type SoulGrowthAgentScope,
   type SoulGrowthAgentState,
   type SoulGrowthConfig,
   type SoulGrowthConfigPatch,
   type SoulGrowthDirectMessage,
   type SoulGrowthOutcome,
+  type SoulGrowthPersistedAgentRegistration,
+  type SoulGrowthRegistryFile,
   type SoulGrowthStateFile,
   type SoulGrowthStatusSnapshot,
   type SoulGrowthStoreOptions,
+  type UpsertRegisteredAgentOptions,
 } from "./store.js";
 export {
   EVOLVED_TRAITS_HEADING,
