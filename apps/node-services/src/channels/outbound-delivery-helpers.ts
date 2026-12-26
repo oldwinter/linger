@@ -480,6 +480,8 @@ export function isConfirmedNotSentOutcome(
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
     outcome.errorCode === "FEISHU_RATE_LIMITED" ||
     outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
+    outcome.errorCode === "MATRIX_RATE_LIMITED" ||
+    outcome.errorCode === "MATTERMOST_RATE_LIMITED" ||
     outcome.errorCode === "WECHAT_SESSION_COOLDOWN" ||
     outcome.errorCode === "DISCORD_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||

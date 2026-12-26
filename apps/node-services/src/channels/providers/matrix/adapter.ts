@@ -617,6 +617,9 @@ export class MatrixAdapter implements ChannelAdapter {
       this.#markEventCompleted(externalId);
       return true;
     } catch (error) {
+      // Thrown onInbound errors represent transient TeamHub/upload failures
+      // where the adapter MUST hold its sync cursor and retry with backoff
+      // rather than silently dropping the event after a fixed attempt cap.
       this.#logger.log("warn", "channels.matrix_inbound_failed", {
         binding_id: this.#bindingId,
         error_code:
@@ -624,13 +627,6 @@ export class MatrixAdapter implements ChannelAdapter {
             ? `HTTP_${String(error.httpStatus)}`
             : "MATRIX_INBOUND_ERROR",
       });
-      if (this.#transientEventResult(externalId, true)) {
-        this.#logger.log("warn", "channels.matrix_inbound_dropped", {
-          binding_id: this.#bindingId,
-          reason: "inbound_error",
-        });
-        return true;
-      }
       return false;
     } finally {
       this.#inFlight.delete(externalId);
@@ -791,6 +787,10 @@ export class MatrixAdapter implements ChannelAdapter {
         error.httpStatus !== 408 &&
         error.httpStatus !== 409 &&
         error.httpStatus !== 429;
+      const rateLimited =
+        !error.ambiguousDelivery &&
+        !error.intentCasConflict &&
+        error.httpStatus === 429;
       return {
         ok: false,
         retryable: error.retryable,
@@ -802,7 +802,9 @@ export class MatrixAdapter implements ChannelAdapter {
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
           : error.intentCasConflict
             ? "CHANNEL_INTENT_CAS_CONFLICT"
-            : `MATRIX_HTTP_${String(error.httpStatus)}`,
+            : rateLimited
+              ? "MATRIX_RATE_LIMITED"
+              : `MATRIX_HTTP_${String(error.httpStatus)}`,
       };
     }
     if (error instanceof MatrixPermanentError)

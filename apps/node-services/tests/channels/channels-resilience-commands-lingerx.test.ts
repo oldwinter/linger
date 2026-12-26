@@ -24,12 +24,14 @@ import {
 } from "../../src/channels/inbound-delivery.js";
 import { deliverChannelEvent } from "../../src/channels/outbound-delivery.js";
 import {
+  isConfirmedNotSentOutcome,
   isPermanentSendRejection,
   type OutboundRunnerState,
 } from "../../src/channels/outbound-delivery-helpers.js";
 import { DingTalkAdapter } from "../../src/channels/providers/dingtalk/adapter.js";
 import type { DingTalkWebSocketLike } from "../../src/channels/providers/dingtalk/stream-client.js";
 import { splitDingTalkPlainText } from "../../src/channels/providers/dingtalk/markdown.js";
+import { sendDingTalkOutboundMedia } from "../../src/channels/providers/dingtalk/rest.js";
 import { splitFeishuPlainText } from "../../src/channels/providers/feishu/markdown.js";
 import {
   FeishuApiError,
@@ -48,6 +50,7 @@ import { MattermostAdapter } from "../../src/channels/providers/mattermost/adapt
 import { createDefaultChannelProviderRegistry } from "../../src/channels/providers/registry.js";
 import { SlackAdapter } from "../../src/channels/providers/slack/adapter.js";
 import { splitSlackPlainText } from "../../src/channels/providers/slack/markdown.js";
+import { sendSlackOutboundMedia } from "../../src/channels/providers/slack/rest.js";
 import {
   SlackSocketClient,
   type SlackWebSocketLike,
@@ -2199,4 +2202,473 @@ describe("R2 audit regressions: all 11 findings (P1-1, P2-1..P2-5, P3-1..P3-5)",
       expect(runner.activeOutboundRateLimitCooldownUntil).toBe(futureCooldown);
     }
   });
+});
+
+describe("R3 surgical regressions: remaining 1 P1 + 3 P3 residuals", () => {
+  it("R3-P1-1: MatrixAdapter never drops thrown transient onInbound errors across >3 attempts and delivers once recovered (both steady-state and initial sync)", async () => {
+    const publicLookup = async () => [
+      { address: "8.8.8.8", family: 4 as const },
+    ];
+
+    // Part A: Steady-state inner sync loop (with initial sync_since) across 4 transient throws -> attempt 5 succeeds.
+    const steadyController = new AbortController();
+    const steadySleeps: number[] = [];
+    const steadySince: Array<string | null> = [];
+    const steadyDelivered: string[] = [];
+    let steadyAttempts = 0;
+
+    const steadyAdapter = new MatrixAdapter({
+      bindingId: "mx-transient-steady",
+      homeserverUrl: "https://matrix.example.test",
+      accessToken: "mx-token",
+      remoteUserId: "@owner:example.test",
+      initialState: { room_id: "!room:example.test", sync_since: "batch-0" },
+      logger: silentLogger(),
+      lookupImpl: publicLookup,
+      sleepImpl: async (ms) => {
+        steadySleeps.push(ms);
+      },
+      randomImpl: () => 0.5,
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.includes("/account/whoami")) {
+          return Response.json({ user_id: "@bot:example.test" });
+        }
+        if (url.includes("/_matrix/client/v3/sync")) {
+          const since = new URL(url).searchParams.get("since");
+          steadySince.push(since);
+          if (since === "batch-0") {
+            return Response.json({
+              next_batch: "batch-1",
+              account_data: {
+                events: [
+                  {
+                    type: "m.direct",
+                    content: { "@owner:example.test": ["!room:example.test"] },
+                  },
+                ],
+              },
+              rooms: {
+                join: {
+                  "!room:example.test": {
+                    timeline: {
+                      events: [
+                        {
+                          type: "m.room.message",
+                          event_id: "$ev-outage",
+                          sender: "@owner:example.test",
+                          origin_server_ts: NOW_MS,
+                          content: {
+                            msgtype: "m.text",
+                            body: "must survive teamhub restart",
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          steadyController.abort();
+          return Response.json({ next_batch: "batch-2" });
+        }
+        throw new Error(`unexpected URL ${url}`);
+      },
+    });
+
+    await steadyAdapter.start({
+      signal: steadyController.signal,
+      onInbound: async (msg) => {
+        steadyAttempts += 1;
+        if (steadyAttempts <= 4) {
+          throw new Error("TeamHub 503 restarting");
+        }
+        steadyDelivered.push(msg.text);
+        return true;
+      },
+      onStatus: async () => true,
+    });
+
+    expect(steadyAttempts).toBe(5);
+    expect(steadySince.slice(0, 5)).toEqual([
+      "batch-0",
+      "batch-0",
+      "batch-0",
+      "batch-0",
+      "batch-0",
+    ]);
+    expect(steadySince[5]).toBe("batch-1");
+    expect(steadySleeps).toEqual([1_000, 2_000, 4_000, 8_000]);
+    expect(steadyDelivered).toEqual(["must survive teamhub restart"]);
+
+    // Part B: Initial sync path (no sync_since) also preserves thrown transient errors across 4 throws -> attempt 5 succeeds.
+    const initController = new AbortController();
+    const initSleeps: number[] = [];
+    const initSince: Array<string | null> = [];
+    const initDelivered: string[] = [];
+    let initAttempts = 0;
+
+    const initAdapter = new MatrixAdapter({
+      bindingId: "mx-transient-init",
+      homeserverUrl: "https://matrix.example.test",
+      accessToken: "mx-token",
+      remoteUserId: "@owner:example.test",
+      logger: silentLogger(),
+      lookupImpl: publicLookup,
+      sleepImpl: async (ms) => {
+        initSleeps.push(ms);
+      },
+      randomImpl: () => 0.5,
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.includes("/account/whoami")) {
+          return Response.json({ user_id: "@bot:example.test" });
+        }
+        if (url.includes("/_matrix/client/v3/sync")) {
+          const since = new URL(url).searchParams.get("since");
+          initSince.push(since);
+          if (since === null) {
+            return Response.json({
+              next_batch: "batch-init",
+              account_data: {
+                events: [
+                  {
+                    type: "m.direct",
+                    content: { "@owner:example.test": ["!room:example.test"] },
+                  },
+                ],
+              },
+              rooms: {
+                join: {
+                  "!room:example.test": {
+                    timeline: {
+                      events: [
+                        {
+                          type: "m.room.message",
+                          event_id: "$ev-init-outage",
+                          sender: "@owner:example.test",
+                          origin_server_ts: NOW_MS,
+                          content: {
+                            msgtype: "m.text",
+                            body: "initial sync preserved",
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          initController.abort();
+          return Response.json({ next_batch: "batch-init-2" });
+        }
+        throw new Error(`unexpected URL ${url}`);
+      },
+    });
+
+    await initAdapter.start({
+      signal: initController.signal,
+      onInbound: async (msg) => {
+        initAttempts += 1;
+        if (initAttempts <= 4) {
+          throw new Error("TeamHub 503 during initial sync");
+        }
+        initDelivered.push(msg.text);
+        return true;
+      },
+      onStatus: async () => true,
+    });
+
+    expect(initAttempts).toBe(5);
+    expect(initSince.slice(0, 5)).toEqual([null, null, null, null, null]);
+    expect(initSince[5]).toBe("batch-init");
+    expect(initSleeps).toEqual([1_000, 2_000, 4_000, 8_000]);
+    expect(initDelivered).toEqual(["initial sync preserved"]);
+  });
+
+  it("R3-P3-1: sendDingTalkOutboundMedia and sendSlackOutboundMedia enforce 408 and permanent 4xx parity", async () => {
+    const dt408 = await sendDingTalkOutboundMedia({
+      accessToken: "dt-token-0123456789",
+      clientId: "cid",
+      userId: "u1",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "timeout" }), { status: 408 }),
+    });
+    expect(dt408).toMatchObject({
+      ok: false,
+      retryable: true,
+      errorCode: "DINGTALK_MEDIA_SEND_FAILED",
+    });
+    if (!dt408.ok) {
+      expect(isPermanentSendRejection(dt408)).toBe(false);
+    }
+
+    const dt400 = await sendDingTalkOutboundMedia({
+      accessToken: "dt-token-0123456789",
+      clientId: "cid",
+      userId: "u1",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "bad param" }), { status: 400 }),
+    });
+    expect(dt400).toMatchObject({
+      ok: false,
+      retryable: false,
+      permanentRejection: true,
+      errorCode: "DINGTALK_MEDIA_SEND_FAILED",
+    });
+    if (!dt400.ok) {
+      expect(isPermanentSendRejection(dt400)).toBe(true);
+    }
+
+    const dt401 = await sendDingTalkOutboundMedia({
+      accessToken: "dt-token-0123456789",
+      clientId: "cid",
+      userId: "u1",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "unauthorized" }), {
+          status: 401,
+        }),
+    });
+    expect(dt401.ok).toBe(false);
+    if (!dt401.ok) {
+      expect(isPermanentSendRejection(dt401)).toBe(false);
+    }
+
+    const slackMedia400 = await sendSlackOutboundMedia({
+      botToken: TEST_SLACK_BOT_TOKEN,
+      channel: "D123",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async () =>
+        Response.json(
+          { ok: false, error: "invalid_arguments" },
+          { status: 400 },
+        ),
+    });
+    expect(slackMedia400).toMatchObject({
+      ok: false,
+      retryable: false,
+      permanentRejection: true,
+      errorCode: "SLACK_MEDIA_UPLOAD_FAILED",
+    });
+    if (!slackMedia400.ok) {
+      expect(isPermanentSendRejection(slackMedia400)).toBe(true);
+    }
+
+    const slackMedia408 = await sendSlackOutboundMedia({
+      botToken: TEST_SLACK_BOT_TOKEN,
+      channel: "D123",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.includes("files.getUploadURLExternal")) {
+          return Response.json({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/v1/mock",
+            file_id: "F123",
+          });
+        }
+        if (url.includes("files.slack.com/upload")) {
+          return new Response("ok", { status: 200 });
+        }
+        return new Response("Request Timeout", { status: 408 });
+      },
+    });
+    expect(slackMedia408).toMatchObject({
+      ok: false,
+      retryable: false,
+      ambiguousDelivery: true,
+      errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
+    });
+    if (!slackMedia408.ok) {
+      expect(isPermanentSendRejection(slackMedia408)).toBe(false);
+    }
+
+    const slackMedia401 = await sendSlackOutboundMedia({
+      botToken: TEST_SLACK_BOT_TOKEN,
+      channel: "D123",
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      fetchImpl: async () =>
+        Response.json({ ok: false, error: "invalid_auth" }, { status: 401 }),
+    });
+    expect(slackMedia401.ok).toBe(false);
+    if (!slackMedia401.ok) {
+      expect(isPermanentSendRejection(slackMedia401)).toBe(false);
+    }
+  });
+
+  it("R3-P3-2: isConfirmedNotSentOutcome recognizes MATRIX_RATE_LIMITED and MATTERMOST_RATE_LIMITED and adapters emit them on HTTP 429", async () => {
+    expect(
+      isConfirmedNotSentOutcome({ errorCode: "MATRIX_RATE_LIMITED" }),
+    ).toBe(true);
+    expect(
+      isConfirmedNotSentOutcome({ errorCode: "MATTERMOST_RATE_LIMITED" }),
+    ).toBe(true);
+
+    const publicLookup = async () => [
+      { address: "8.8.8.8", family: 4 as const },
+    ];
+    const matrix = new MatrixAdapter({
+      bindingId: "mx-429",
+      homeserverUrl: "https://matrix.example.test",
+      accessToken: "mx-token",
+      remoteUserId: "@owner:example.test",
+      initialState: { room_id: "!room:example.test" },
+      logger: silentLogger(),
+      lookupImpl: publicLookup,
+      fetchImpl: async () =>
+        Response.json(
+          { errcode: "M_LIMIT_EXCEEDED", error: "Too Many Requests" },
+          { status: 429 },
+        ),
+    });
+    const mxOutcome = await matrix.sendText({ text: "hello", roomSeq: 1 });
+    expect(mxOutcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      errorCode: "MATRIX_RATE_LIMITED",
+    });
+    if (!mxOutcome.ok) {
+      expect(isPermanentSendRejection(mxOutcome)).toBe(false);
+    }
+
+    const mattermost = new MattermostAdapter({
+      bindingId: "mm-429",
+      serverUrl: "https://mattermost.example.test",
+      accessToken: "mm-token",
+      remoteUserId: "owner-1",
+      initialState: { channel_id: "dm-1" },
+      logger: silentLogger(),
+      lookupImpl: publicLookup,
+      fetchImpl: async () =>
+        Response.json({ message: "rate limited" }, { status: 429 }),
+    });
+    const mmOutcome = await mattermost.sendText({ text: "hello", roomSeq: 1 });
+    expect(mmOutcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      errorCode: "MATTERMOST_RATE_LIMITED",
+    });
+    if (!mmOutcome.ok) {
+      expect(isPermanentSendRejection(mmOutcome)).toBe(false);
+    }
+  });
+
+  it.each([401, 403])(
+    "R3-P3-3: MattermostAdapter mid-run token revocation (HTTP %i) transitions directly from connected to auth_expired without network-error flap or backoff sleep",
+    async (revokeStatus) => {
+      const publicLookup = async () => [
+        { address: "8.8.8.8", family: 4 as const },
+      ];
+      const controller = new AbortController();
+      const statuses: AdapterStatusUpdate[] = [];
+      const sleeps: number[] = [];
+      let whoAmICalls = 0;
+      let fakeNow = NOW_MS;
+      const sockets: Array<{
+        readonly emit: (type: string, event?: { data?: unknown }) => void;
+      }> = [];
+
+      const adapter = new MattermostAdapter({
+        bindingId: `mm-direct-revoke-${String(revokeStatus)}`,
+        serverUrl: "https://mattermost.example.test",
+        accessToken: "mm-token",
+        remoteUserId: "owner-1",
+        initialState: { channel_id: "dm-1" },
+        logger: silentLogger(),
+        lookupImpl: publicLookup,
+        nowMs: () => fakeNow,
+        healthyDwellMs: 5_000,
+        sleepImpl: async (ms) => {
+          sleeps.push(ms);
+        },
+        fetchImpl: async (input) => {
+          const url = requestUrl(input);
+          if (url.includes("/users/me")) {
+            whoAmICalls += 1;
+            if (whoAmICalls === 1) return Response.json({ id: "bot-1" });
+            return Response.json(
+              { message: "revoked" },
+              { status: revokeStatus },
+            );
+          }
+          if (url.includes("/channels/direct")) {
+            return Response.json({ id: "dm-1", type: "D" });
+          }
+          throw new Error(`unexpected URL ${url}`);
+        },
+        webSocketFactory: () => {
+          const listeners = new Map<
+            string,
+            (event: { data?: unknown }) => void
+          >();
+          sockets.push({
+            emit: (type, event = {}) => listeners.get(type)?.(event),
+          });
+          return {
+            send: vi.fn(),
+            close: vi.fn(),
+            addEventListener: (
+              type: string,
+              listener: (event: { data?: unknown }) => void,
+            ) => {
+              listeners.set(type, listener);
+            },
+            removeEventListener: (type: string) => {
+              listeners.delete(type);
+            },
+          };
+        },
+      });
+
+      const run = adapter.start({
+        signal: controller.signal,
+        onInbound: async () => true,
+        onStatus: async (update) => {
+          statuses.push(update);
+          if (update.errorCode === "MATTERMOST_AUTH_EXPIRED") {
+            controller.abort();
+          }
+          return true;
+        },
+      });
+
+      while (sockets.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      sockets[0]!.emit("open");
+      sockets[0]!.emit("message", {
+        data: JSON.stringify({ status: "OK", seq_reply: 1 }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fakeNow += 6_000;
+      sockets[0]!.emit("close");
+      await run;
+
+      expect(whoAmICalls).toBe(2);
+      expect(sockets).toHaveLength(1);
+      expect(sleeps).toHaveLength(0);
+      expect(
+        statuses.map((s) => `${s.runtimeStatus}:${s.errorCode ?? "null"}`),
+      ).toEqual(["connected:null", "auth_expired:MATTERMOST_AUTH_EXPIRED"]);
+    },
+  );
 });

@@ -140,6 +140,32 @@ export class MattermostAdapter implements ChannelAdapter {
     return splitMattermostMarkdown(text, MATTERMOST_MAX_TEXT_CHARS);
   }
 
+  async #verifyWhoAmI(signal: AbortSignal): Promise<string> {
+    try {
+      const me = await mattermostWhoAmI({
+        serverUrl: this.#serverUrl,
+        accessToken: this.#accessToken,
+        allowPrivateNetwork: this.#allowPrivateNetwork,
+        abortSignal: signal,
+        fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+      });
+      this.#botId = me.id;
+      return me.id;
+    } catch (error) {
+      if (
+        error instanceof MattermostPermanentError &&
+        error.errorCode === "MATTERMOST_FORBIDDEN"
+      ) {
+        throw new MattermostPermanentError(
+          "MATTERMOST_AUTH_EXPIRED",
+          error.message,
+        );
+      }
+      throw error;
+    }
+  }
+
   async start(ctx: AdapterRunContext): Promise<void> {
     this.#runSignal = ctx.signal;
     let consecutiveFailures = 0;
@@ -150,21 +176,13 @@ export class MattermostAdapter implements ChannelAdapter {
           authenticatedAtMs !== undefined &&
           this.#nowMs() - authenticatedAtMs >= this.#healthyDwellMs;
         try {
-          const me = await mattermostWhoAmI({
-            serverUrl: this.#serverUrl,
-            accessToken: this.#accessToken,
-            allowPrivateNetwork: this.#allowPrivateNetwork,
-            abortSignal: ctx.signal,
-            fetchImpl: this.#fetchImpl,
-            ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-          });
-          this.#botId = me.id;
+          const botId = await this.#verifyWhoAmI(ctx.signal);
           if (this.#remoteUserId && !this.#verifiedDirectChannels.size) {
             const channel = await mattermostGetDirectChannel({
               serverUrl: this.#serverUrl,
               accessToken: this.#accessToken,
               allowPrivateNetwork: this.#allowPrivateNetwork,
-              botId: this.#botId,
+              botId,
               ownerId: this.#remoteUserId,
               abortSignal: ctx.signal,
               fetchImpl: this.#fetchImpl,
@@ -209,6 +227,9 @@ export class MattermostAdapter implements ChannelAdapter {
           this.#ws.close();
           this.#ws = undefined;
           if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
+          // Probe token validity BEFORE reporting a network error or sleeping
+          // so mid-run revocation transitions directly to auth_expired.
+          await this.#verifyWhoAmI(ctx.signal);
           consecutiveFailures = isHealthySession()
             ? 1
             : consecutiveFailures + 1;
@@ -630,6 +651,10 @@ export class MattermostAdapter implements ChannelAdapter {
         error.httpStatus !== 408 &&
         error.httpStatus !== 409 &&
         error.httpStatus !== 429;
+      const rateLimited =
+        !error.ambiguousDelivery &&
+        !error.intentCasConflict &&
+        error.httpStatus === 429;
       return {
         ok: false,
         retryable: error.retryable,
@@ -641,7 +666,9 @@ export class MattermostAdapter implements ChannelAdapter {
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
           : error.intentCasConflict
             ? "CHANNEL_INTENT_CAS_CONFLICT"
-            : `MATTERMOST_HTTP_${String(error.httpStatus)}`,
+            : rateLimited
+              ? "MATTERMOST_RATE_LIMITED"
+              : `MATTERMOST_HTTP_${String(error.httpStatus)}`,
       };
     }
     if (error instanceof MattermostPermanentError)
