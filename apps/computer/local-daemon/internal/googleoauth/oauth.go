@@ -91,12 +91,13 @@ func WithRefreshSkew(skew time.Duration) ManagerOption {
 // Manager coordinates local Direct Google OAuth credential storage, loopback
 // PKCE authorization, deduplicated token refresh rotation, and revocation.
 type Manager struct {
-	store       Store
-	endpoints   Endpoints
-	httpClient  *http.Client
-	now         func() time.Time
-	refreshSkew time.Duration
-	tokenMu     sync.Mutex
+	store         Store
+	endpoints     Endpoints
+	httpClient    *http.Client
+	now           func() time.Time
+	refreshSkew   time.Duration
+	tokenLockOnce sync.Once
+	tokenLock     chan struct{}
 }
 
 // NewManager creates a validated Direct Google OAuth manager backed by store.
@@ -131,16 +132,18 @@ func (m *Manager) Endpoints() Endpoints {
 // credentials and selected scopes. Passing an empty clientSecret preserves any
 // already-stored secret.
 func (m *Manager) SaveClientCredentials(ctx context.Context, clientID, clientSecret string, scopes []string) (StatusReport, error) {
-	m.tokenMu.Lock()
-	defer m.tokenMu.Unlock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return StatusReport{}, err
+	}
+	defer m.releaseTokenLock()
 
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 	if err := validateClientID(clientID); err != nil {
 		return StatusReport{}, err
 	}
-	if len(clientSecret) > 512 || strings.ContainsAny(clientSecret, "\r\n\x00") {
-		return StatusReport{}, fmt.Errorf("%w: invalid client secret", ErrInvalidInput)
+	if err := validateClientSecret(clientSecret); err != nil {
+		return StatusReport{}, err
 	}
 	if len(scopes) == 0 {
 		scopes = DefaultScopes()
@@ -157,14 +160,21 @@ func (m *Manager) SaveClientCredentials(ctx context.Context, clientID, clientSec
 	if !found {
 		existing = Record{Version: recordVersion}
 	}
-	if clientSecret == "" {
+	sameClient := found && sameOAuthClient(existing.Credentials.ClientID, clientID)
+	if clientSecret == "" && sameClient {
 		clientSecret = existing.Credentials.ClientSecret
+	}
+	accountEmail := ""
+	if sameClient {
+		accountEmail = existing.Credentials.AccountEmail
+	} else {
+		existing.Token = TokenSet{}
 	}
 	existing.Credentials = Credentials{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		Scopes:       ScopeKeys(normalized),
-		AccountEmail: existing.Credentials.AccountEmail,
+		AccountEmail: accountEmail,
 		UpdatedAt:    m.now().UTC(),
 	}
 	if err := m.store.Save(ctx, existing); err != nil {
@@ -200,9 +210,11 @@ type callbackResult struct {
 // StartLoopbackSession prepares an RFC 7636 S256 PKCE + single-use state
 // authorization URL backed by an ephemeral 127.0.0.1 loopback listener.
 func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions) (*LoopbackSession, error) {
-	m.tokenMu.Lock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return nil, err
+	}
 	existing, found, err := m.store.Load(ctx)
-	m.tokenMu.Unlock()
+	m.releaseTokenLock()
 	if err != nil {
 		return nil, err
 	}
@@ -214,8 +226,11 @@ func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions)
 		return nil, err
 	}
 	clientSecret := strings.TrimSpace(opts.ClientSecret)
-	if clientSecret == "" && found {
+	if clientSecret == "" && found && sameOAuthClient(existing.Credentials.ClientID, clientID) {
 		clientSecret = strings.TrimSpace(existing.Credentials.ClientSecret)
+	}
+	if err := validateClientSecret(clientSecret); err != nil {
+		return nil, err
 	}
 	rawScopes := opts.Scopes
 	if len(rawScopes) == 0 && found && len(existing.Credentials.Scopes) > 0 {
@@ -297,9 +312,7 @@ func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions)
 }
 
 func (s *LoopbackSession) handleCallback(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	setLoopbackSecurityHeaders(w)
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		_, _ = io.WriteString(w, "Method not allowed")
@@ -310,9 +323,12 @@ func (s *LoopbackSession) handleCallback(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, callbackErrorHTML("Authorization state was invalid or expired. Return to LingerX and try again."))
+		if errors.Is(err, ErrStateExpired) {
+			s.deliver(callbackResult{err: ErrStateExpired})
+		}
 		return
 	}
-	if errCode := strings.TrimSpace(query.Get("error")); errCode != "" {
+	if errCode := sanitizeErrorCode(query.Get("error")); errCode != "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, callbackErrorHTML("Google authorization was cancelled or denied. You may close this window."))
@@ -352,6 +368,9 @@ func (s *LoopbackSession) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		shutdownErr = s.server.Shutdown(ctx)
+		if shutdownErr != nil {
+			_ = s.server.Close()
+		}
 	})
 	return shutdownErr
 }
@@ -392,45 +411,53 @@ func (m *Manager) exchangeAndSave(ctx context.Context, clientID, clientSecret, c
 	if len(token.Scopes) == 0 {
 		token.Scopes = requestedScopes
 	}
-	m.tokenMu.Lock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return StatusReport{}, err
+	}
 	existing, found, loadErr := m.store.Load(ctx)
 	if loadErr != nil {
-		m.tokenMu.Unlock()
+		m.releaseTokenLock()
 		return StatusReport{}, loadErr
 	}
 	if !found {
 		existing = Record{Version: recordVersion}
 	}
-	if token.RefreshToken == "" && existing.Token.RefreshToken != "" {
+	sameClient := found && sameOAuthClient(existing.Credentials.ClientID, clientID)
+	if token.RefreshToken == "" && sameClient && existing.Token.RefreshToken != "" {
 		token.RefreshToken = existing.Token.RefreshToken
+	}
+	accountEmail := ""
+	if sameClient {
+		accountEmail = existing.Credentials.AccountEmail
 	}
 	now := m.now().UTC()
 	existing.Credentials = Credentials{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		Scopes:       token.Scopes,
-		AccountEmail: existing.Credentials.AccountEmail,
+		AccountEmail: accountEmail,
 		UpdatedAt:    now,
 	}
 	token.UpdatedAt = now
 	existing.Token = token
 	if err := m.store.Save(ctx, existing); err != nil {
-		m.tokenMu.Unlock()
+		m.releaseTokenLock()
 		return StatusReport{}, err
 	}
-	m.tokenMu.Unlock()
+	m.releaseTokenLock()
 
 	// Best-effort account email lookup when Gmail read scope was granted.
 	if hasScope(token.Scopes, ScopeGmailReadonly) {
 		if profile, profErr := NewGmailClient(m).GetProfile(ctx); profErr == nil && strings.TrimSpace(profile.EmailAddress) != "" {
-			m.tokenMu.Lock()
-			if updated, ok, err := m.store.Load(ctx); err == nil && ok {
-				updated.Credentials.AccountEmail = strings.TrimSpace(profile.EmailAddress)
-				updated.Credentials.UpdatedAt = m.now().UTC()
-				_ = m.store.Save(ctx, updated)
-				existing = updated
+			if lockErr := m.acquireTokenLock(ctx); lockErr == nil {
+				if updated, ok, err := m.store.Load(ctx); err == nil && ok {
+					updated.Credentials.AccountEmail = strings.TrimSpace(profile.EmailAddress)
+					updated.Credentials.UpdatedAt = m.now().UTC()
+					_ = m.store.Save(ctx, updated)
+					existing = updated
+				}
+				m.releaseTokenLock()
 			}
-			m.tokenMu.Unlock()
 		}
 	}
 	return m.buildStatus(existing, true), nil
@@ -452,8 +479,10 @@ func (m *Manager) ForceRefresh(ctx context.Context, failedToken string) (string,
 }
 
 func (m *Manager) accessToken(ctx context.Context, forceIfEquals string) (string, error) {
-	m.tokenMu.Lock()
-	defer m.tokenMu.Unlock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return "", err
+	}
+	defer m.releaseTokenLock()
 
 	record, found, err := m.store.Load(ctx)
 	if err != nil {
@@ -575,8 +604,10 @@ func (m *Manager) requestToken(ctx context.Context, form url.Values) (TokenSet, 
 // Disconnect optionally revokes the token with Google's revocation endpoint and
 // always removes the locally persisted encrypted credentials and tokens.
 func (m *Manager) Disconnect(ctx context.Context, revokeRemote bool) (DisconnectResult, error) {
-	m.tokenMu.Lock()
-	defer m.tokenMu.Unlock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return DisconnectResult{}, err
+	}
+	defer m.releaseTokenLock()
 
 	record, found, err := m.store.Load(ctx)
 	if err != nil {
@@ -632,8 +663,10 @@ func (m *Manager) revokeToken(ctx context.Context, token string) error {
 // Status returns a secret-free health and configuration report for local Direct
 // Google OAuth mode.
 func (m *Manager) Status(ctx context.Context) (StatusReport, error) {
-	m.tokenMu.Lock()
-	defer m.tokenMu.Unlock()
+	if err := m.acquireTokenLock(ctx); err != nil {
+		return StatusReport{}, err
+	}
+	defer m.releaseTokenLock()
 	record, found, err := m.store.Load(ctx)
 	if err != nil {
 		return StatusReport{}, err

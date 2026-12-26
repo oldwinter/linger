@@ -285,7 +285,7 @@ func buildRFC2822Draft(input GmailDraftInput) (string, error) {
 		return "", fmt.Errorf("%w: draft requires at least one recipient", ErrInvalidInput)
 	}
 	subject := strings.TrimSpace(input.Subject)
-	if strings.ContainsAny(subject, "\r\n\x00") {
+	if len(subject) > maxEmailSubjectBytes || hasASCIIControl(subject) {
 		return "", fmt.Errorf("%w: draft subject must not contain control or newline characters", ErrInvalidInput)
 	}
 	var b strings.Builder
@@ -299,7 +299,7 @@ func buildRFC2822Draft(input GmailDraftInput) (string, error) {
 		b.WriteString("Bcc: " + strings.Join(bccList, ", ") + "\r\n")
 	}
 	if subject != "" {
-		b.WriteString("Subject: " + subject + "\r\n")
+		b.WriteString("Subject: " + encodeRFC2047Subject(subject) + "\r\n")
 	}
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
@@ -315,7 +315,7 @@ func sanitizeHeaderAddresses(field string, values []string) ([]string, error) {
 		if trimmed == "" {
 			continue
 		}
-		if len(trimmed) > 320 || strings.ContainsAny(trimmed, "\r\n\x00") {
+		if len(trimmed) > 320 || hasASCIIControl(trimmed) {
 			return nil, fmt.Errorf("%w: invalid %s recipient header", ErrInvalidInput, field)
 		}
 		out = append(out, trimmed)

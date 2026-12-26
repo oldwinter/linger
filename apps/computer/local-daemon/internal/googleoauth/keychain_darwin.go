@@ -111,6 +111,9 @@ func (p *darwinKeychainProvider) LoadOrCreateKey(ctx context.Context) ([]byte, s
 			return nil, "", err
 		}
 	}
+	if shouldRefuseFallbackKey(readErr, p.dir) {
+		return nil, "", readErr
+	}
 	return p.fallback.LoadOrCreateKey(ctx)
 }
 
