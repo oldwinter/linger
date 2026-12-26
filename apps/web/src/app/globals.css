@@ -3234,3 +3234,40 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
     background-size: calc(100% - 2rem) 1px;
   }
 }
+
+/* Power saving mode pauses decorative/idle animation loops and strips GPU layer hints. */
+:root[data-power-saving="on"]
+  :is(
+    .agent-avatar-tile[data-motion] > img,
+    .town-dropdown-enter,
+    .town-tooltip-enter,
+    .town-toast-enter,
+    .town-countdown-ring,
+    .town-skeleton,
+    .town-spinner > span,
+    .town-caret,
+    .town-dots > *,
+    .town-selection-pulse,
+    .town-pill-pop,
+    .town-drop-card,
+    .town-drop-icon,
+    .toast-item-enter,
+    .animate-spin,
+    .animate-pulse,
+    .animate-bounce,
+    .animate-ping
+  ) {
+  animation: none !important;
+  will-change: auto !important;
+}
+
+:root[data-power-saving="on"] .town-shimmer-text {
+  animation: none !important;
+  background: none;
+  color: var(--app-activity-muted);
+  will-change: auto !important;
+}
+
+:root[data-power-saving="on"] .workspace-tab-indicator {
+  transition: none;
+}

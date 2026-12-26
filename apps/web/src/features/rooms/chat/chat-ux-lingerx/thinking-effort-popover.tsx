@@ -42,6 +42,7 @@ import {
   agentRuntimeUpdate,
   type LocalComputer,
 } from "../../members/agent-move-target";
+import { rememberConfirmedAgentRuntimeTransition } from "../../members/model-reasoning-effort-memory";
 import { isCoarseOrNoHoverDevice } from "../../members/model-picker-ux-lingerx/model-detail-positioning";
 import {
   reasoningEffortLabel,
@@ -985,6 +986,12 @@ export function ThinkingEffortPopover({
       });
 
       if (lockScopeKey) bumpModelSwitchEpoch(lockScopeKey);
+      rememberConfirmedAgentRuntimeTransition({
+        computers: computers.data?.items,
+        previousRegistration: registration,
+        tenantId,
+        updated,
+      });
       onUpdated?.(updated);
 
       if (

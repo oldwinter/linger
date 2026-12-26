@@ -17,6 +17,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Desktop shell Chats list collapsed state, per-Tenant layout state.",
   "app/live-atmosphere.ts":
     "Offline subtle Live Atmosphere preference (`linger.atmosphere.v1`), owned by Settings -> General, Account menu, and World Radio.",
+  "app/power-saving.ts":
+    "Local Power Saving / Low-Power Mode appearance preference (`linger.power-saving.v1`), owned by Settings -> General -> Appearance.",
   "app/theme.ts":
     "Interface appearance preference (`linger.theme`), owned by Settings -> Profile and the account menu.",
   "components/ui/use-sidebar-width.ts":

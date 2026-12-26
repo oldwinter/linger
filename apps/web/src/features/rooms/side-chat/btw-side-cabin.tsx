@@ -1,6 +1,7 @@
 import {
   ArrowTurnBackwardIcon,
   Cancel01Icon,
+  Download01Icon,
   RefreshIcon,
   SentIcon,
   Tick02Icon,
@@ -27,6 +28,7 @@ import type {
   TeamHubAgentReasoningEffort,
   TeamHubMessage,
 } from "@/features/teamhub/teamhub-types";
+import { b14aModelCalmExportMessages as b14a } from "@/i18n/b14a-model-calm-export.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
@@ -41,6 +43,7 @@ import {
   writeBtwCabinSession,
 } from "./btw-side-cabin-drafts";
 import { btwSideCabinMessages as m } from "./btw-side-cabin.messages";
+import { exportSideChatToMarkdown } from "./side-chat-markdown-export";
 import {
   createRoomSideChat,
   deleteRoomSideChat,
@@ -162,10 +165,21 @@ export function BtwSideCabin({
   const [recapSummary, setRecapSummary] = useState("");
 
   const cabinRef = useRef<HTMLElement>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const composingRef = useRef(false);
   const recapComposingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const trimmed = initialPrompt?.trim();
@@ -468,7 +482,61 @@ export function BtwSideCabin({
     recapMutation.mutate({ activeCabinId: cabinId, summary: trimmed });
   }
 
+  const exportMutation = useMutation({
+    mutationFn: async (activeCabinId: string) => {
+      exportAbortRef.current?.abort();
+      const controller = new AbortController();
+      exportAbortRef.current = controller;
+      try {
+        return await exportSideChatToMarkdown({
+          client,
+          fallbackStem: "btw-side-cabin",
+          sideChatId: activeCabinId,
+          signal: controller.signal,
+          t,
+          tenantId,
+          title: t(b14a.exportMarkdownDefaultBtwTitle),
+        });
+      } finally {
+        if (exportAbortRef.current === controller) {
+          exportAbortRef.current = null;
+        }
+      }
+    },
+    onSuccess: (result) => {
+      if (!mountedRef.current) return;
+      if (result.status === "empty") {
+        setFeedback({
+          text: t(b14a.exportMarkdownEmptyNotice),
+          tone: "neutral",
+        });
+      } else {
+        setFeedback({
+          text: t(b14a.exportMarkdownSuccessNotice, {
+            filename: result.filename,
+          }),
+          tone: "success",
+        });
+      }
+    },
+    onError: (error) => {
+      if (
+        !mountedRef.current ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
+      setFeedback({
+        text: t(b14a.exportMarkdownFailedNotice),
+        tone: "danger",
+      });
+    },
+  });
+
   function handleStartFresh() {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    exportMutation.reset();
     const previousCabinId = cabinId;
     const shouldDeleteEmpty =
       Boolean(previousCabinId) &&
@@ -487,6 +555,18 @@ export function BtwSideCabin({
         () => undefined,
       );
     }
+  }
+
+  function handleExportMarkdown() {
+    if (exportMutation.isPending) return;
+    if (!cabinId) {
+      setFeedback({
+        text: t(b14a.exportMarkdownEmptyNotice),
+        tone: "neutral",
+      });
+      return;
+    }
+    exportMutation.mutate(cabinId);
   }
 
   function handleClose() {
@@ -601,6 +681,19 @@ export function BtwSideCabin({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            <Button
+              aria-label={t(b14a.exportBtwMarkdownAria)}
+              className="min-h-11 min-w-11 !rounded-lg border-0 text-app-muted md:min-h-8 md:min-w-8"
+              data-testid="btw-side-cabin-export"
+              data-voice-readonly=""
+              disabled={exportMutation.isPending}
+              onClick={handleExportMarkdown}
+              size="compactIcon"
+              title={t(b14a.exportMarkdownAction)}
+              tone="ghost"
+            >
+              <Icon icon={Download01Icon} size={15} />
+            </Button>
             {cabinId ? (
               <Button
                 aria-label={t(m.newSessionAction)}

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { usePowerSavingMode } from "@/app/power-saving";
+
 import { agentAvatarAppearance, type AgentAvatarKey } from "./agent-avatar";
 
 const CHEER_HOLD_MS = 1400;
@@ -64,8 +66,9 @@ export function AgentAvatarPortrait({
     );
     return () => window.clearTimeout(settle);
   }, [cheer]);
+  const powerSaving = usePowerSavingMode();
   const cheering = cheer > 0 && cheer !== settledCheer;
-  const moving = !useUploaded && (animate || hold || cheering);
+  const moving = !powerSaving && !useUploaded && (animate || hold || cheering);
   return (
     <span
       className={`agent-avatar-tile ${className}`}

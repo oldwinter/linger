@@ -31,12 +31,14 @@ import ReactMarkdown, {
 
 import "./message-markdown.css";
 
+import { usePowerSavingMode } from "@/app/power-saving";
 import { Icon } from "@/components/ui/icon";
 import type { RoomBlockQuote } from "../room-drafts";
 import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
@@ -252,9 +254,14 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   | "readOnlyReferences"
 >) {
   const t = useT();
-  const mentionContent = prepareMentionContent(
+  const powerSaving = usePowerSavingMode();
+  const throttledBody = useThrottledStreamingValue(
     body,
-    segments,
+    Boolean(streaming) && powerSaving,
+  );
+  const mentionContent = prepareMentionContent(
+    throttledBody,
+    throttledBody === body ? segments : undefined,
     mentions,
     mentionTokens,
   );

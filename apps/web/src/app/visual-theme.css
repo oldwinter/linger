@@ -611,6 +611,11 @@
   }
 }
 
+:root[data-power-saving="on"] .app-shell::after {
+  transition: none;
+  opacity: 0;
+}
+
 /* Plan B sidebar immersion: strictly scoped to desktop viewports (>= 48rem),
    active Live Atmosphere, non-black themes, and non-World-Radio shells so
    non-room pages (Settings/Library/Automations), right detail panels, embedded
