@@ -35345,7 +35345,9 @@ type SideChatSummary struct {
 
 // SideChatUpdateRequest defines model for SideChatUpdateRequest.
 type SideChatUpdateRequest struct {
-	Archived *bool `json:"archived,omitempty"`
+	// ArchiveIfIdle Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers.
+	ArchiveIfIdle *bool `json:"archive_if_idle,omitempty"`
+	Archived      *bool `json:"archived,omitempty"`
 
 	// ClearReasoningEffortOverride When true, clears any per-Side-Chat reasoning effort override so subsequent turns use the Agent's primary effort.
 	ClearReasoningEffortOverride *bool `json:"clear_reasoning_effort_override,omitempty"`

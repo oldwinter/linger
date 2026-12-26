@@ -117,6 +117,7 @@ export function IdleSideChatsDialog({
         tenantId,
         parentId,
         remaining,
+        "idle",
       );
     },
   });

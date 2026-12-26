@@ -170,7 +170,9 @@ describe("safe cleanup", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Archive" }));
     view.unmount();
-    await waitFor(() => expect(calls).toEqual([["idle", { archived: true }]]));
+    await waitFor(() =>
+      expect(calls).toEqual([["idle", { archive_if_idle: true }]]),
+    );
   });
 
   it("does not archive from a stale preview when an activity recheck fails", async () => {
@@ -212,8 +214,8 @@ describe("safe cleanup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(getToastsSnapshot()[0]?.durationMs).toBe(6000));
     expect(calls).toEqual([
-      ["idle", { archived: true }],
-      ["error", { archived: true }],
+      ["idle", { archive_if_idle: true }],
+      ["error", { archive_if_idle: true }],
     ]);
     view.unmount();
     writeRoomComposerDraft(scope, { ...draft, body: "" });
@@ -377,7 +379,9 @@ describe("safe cleanup", () => {
     const { calls } = setup([chat("quoted"), chat("idle")]);
     await screen.findByText("Archive 1 idle side chat and keep 1 active");
     fireEvent.click(screen.getByRole("button", { name: "Archive" }));
-    await waitFor(() => expect(calls).toEqual([["idle", { archived: true }]]));
+    await waitFor(() =>
+      expect(calls).toEqual([["idle", { archive_if_idle: true }]]),
+    );
   });
 
   it("refreshes cross-tab drafts and explains an empty final recheck", async () => {
