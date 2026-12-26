@@ -115,17 +115,6 @@ func (w *windowShareWatcher) setPiPPolicy(policy WatchPipPolicy) {
 	w.mu.Unlock()
 }
 
-func (w *windowShareWatcher) currentNativeBounds() NativeCuaPipBounds {
-	if w == nil {
-		return NativeCuaPipBounds{}
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	out := w.nativeBounds
-	out.Bounds = cloneWatchPipRect(out.Bounds)
-	return out
-}
-
 func pipPolicyCommandPayload(policy WatchPipPolicy) map[string]any {
 	body := map[string]any{
 		"auto_show":          policy.AutoShow,

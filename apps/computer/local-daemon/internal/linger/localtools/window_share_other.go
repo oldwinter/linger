@@ -17,7 +17,6 @@ func (*windowShareWatcher) setPiPEnabled(bool)                                  
 func (*windowShareWatcher) setOnPauseToggled(func(bool))                              {}
 func (*windowShareWatcher) setOnBoundsChanged(func(NativeCuaPipBounds))               {}
 func (*windowShareWatcher) setPiPPolicy(WatchPipPolicy)                               {}
-func (*windowShareWatcher) currentNativeBounds() NativeCuaPipBounds                   { return NativeCuaPipBounds{} }
 func (*windowShareWatcher) helperPID() int                                            { return 0 }
 func (*windowShareWatcher) watchWindowForTask(string, uint32, int, string, string)    {}
 func (*windowShareWatcher) stopTask(string)                                           {}
