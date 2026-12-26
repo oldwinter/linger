@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -167,8 +168,14 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
 		return "", ErrUnsafeWorkspacePath
 	}
+	if err := validateDropWorkspaceDir(cleanDir, true); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
 		return "", fmt.Errorf("create assistant workspace dir: %w", err)
+	}
+	if err := validateDropWorkspaceDir(cleanDir, false); err != nil {
+		return "", err
 	}
 	wsRoot, err := os.OpenRoot(cleanDir)
 	if err != nil {
@@ -223,6 +230,12 @@ func ReadDropRulesFromWorkspace(workspaceDir string) (DropRules, bool, error) {
 	cleanDir := filepath.Clean(strings.TrimSpace(workspaceDir))
 	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
 		return DefaultDropRules(), false, ErrUnsafeWorkspacePath
+	}
+	if err := validateDropWorkspaceDir(cleanDir, true); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return DefaultDropRules(), false, nil
+		}
+		return DefaultDropRules(), false, err
 	}
 	wsRoot, err := os.OpenRoot(cleanDir)
 	if err != nil {
@@ -345,6 +358,23 @@ func ensureRootSubdir(root *os.Root, name string) error {
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: %s must be a real directory", ErrUnsafeWorkspacePath, name)
+	}
+	return nil
+}
+
+func validateDropWorkspaceDir(cleanDir string, allowMissing bool) error {
+	if err := verifyNoSymlinkAncestors(cleanDir, runtime.GOOS); err != nil {
+		return err
+	}
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		if allowMissing && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: workspace root must be a real directory", ErrUnsafeWorkspacePath)
 	}
 	return nil
 }

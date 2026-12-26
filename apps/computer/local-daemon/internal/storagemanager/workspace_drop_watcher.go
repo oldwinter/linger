@@ -231,6 +231,9 @@ func (w *WorkspaceDropWatcher) Register(target DropTarget) error {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return ErrUnsafeWorkspacePath
 	}
+	if err := validateDropWorkspaceDir(dir, true); err != nil {
+		return err
+	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -241,7 +244,12 @@ func (w *WorkspaceDropWatcher) Register(target DropTarget) error {
 			existing.inFlight = make(map[string]struct{})
 			existing.processedFileStats = make(map[string]processedFileStat)
 			existing.batchDirtyAt = time.Time{}
+			existing.processedOrder = nil
+			existing.processedSet = make(map[string]struct{})
 			existing.rejectedCache = make(map[string]string)
+			existing.lastBatchAt = time.Time{}
+			existing.processedCount = 0
+			existing.rejectedCount = 0
 		}
 		return nil
 	}
@@ -281,6 +289,15 @@ func (w *WorkspaceDropWatcher) Start(ctx context.Context) {
 
 	go func() {
 		defer close(done)
+		defer func() {
+			w.mu.Lock()
+			if w.done == done {
+				w.running = false
+				w.cancel = nil
+				w.done = nil
+			}
+			w.mu.Unlock()
+		}()
 		ticker := time.NewTicker(poll)
 		defer ticker.Stop()
 		for {
@@ -395,9 +412,13 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	if err != nil {
 		return
 	}
-	entries, readErr := inboxFS.ReadDir(maxInboxDirScanEntries)
+	entries, readErr := inboxFS.ReadDir(maxInboxDirScanEntries + 1)
 	_ = inboxFS.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return
+	}
+	if len(entries) > maxInboxDirScanEntries {
+		w.logger.Warn("drop_watcher.inbox_scan_limit", "agent_id", agentID, "max_entries", maxInboxDirScanEntries)
 		return
 	}
 
@@ -528,6 +549,10 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	// Check if pending batch has quieted past debounce window and every pending
 	// file has passed at least one stability observation.
 	if len(st.pending) > 0 && !st.batchDirtyAt.IsZero() && now.Sub(st.batchDirtyAt) >= debounce {
+		if w.onBatch == nil {
+			w.mu.Unlock()
+			return
+		}
 		allStable := true
 		names := make([]string, 0, len(st.pending))
 		for name, obs := range st.pending {
