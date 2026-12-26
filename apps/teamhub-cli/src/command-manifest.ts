@@ -1,6 +1,7 @@
 import type {
   CommandApproval,
   CommandDefinition,
+  CommandTier,
 } from "./command-definition.js";
 import { commandDefinitions } from "./domain-commands.js";
 
@@ -147,6 +148,19 @@ export function resolveCommandApproval(
     return explicitNonReadOnlyCommandApprovals[key]!;
   }
   return definition.readOnly ? "allow" : "judge";
+}
+
+export function resolveCommandTier(
+  definition: Pick<
+    CommandDefinition,
+    "command" | "readOnly" | "approval" | "tier"
+  >,
+  approval: CommandApproval = resolveCommandApproval(definition),
+): CommandTier {
+  if (definition.tier) return definition.tier;
+  if (definition.readOnly) return "A";
+  if (approval === "confirm") return "C";
+  return "B";
 }
 
 export function isPrecheckGuardedCommand(command: readonly string[]): boolean {

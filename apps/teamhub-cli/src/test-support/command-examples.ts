@@ -164,6 +164,7 @@ export const commandExamples: Record<string, string[]> = {
   ],
   connect_web_backend: ["tavily"],
   list_mcp_servers: [],
+  mcp_serve: ["--transport", "stdio"],
   read_computer_permissions: [],
   request_computer_permission: ["--permissions", "screen_recording"],
   ask_herdr_pane: [
