@@ -5,6 +5,7 @@ import {
   EyeOffIcon,
   Image02Icon,
   RefreshIcon,
+  RotateLeft01Icon,
 } from "@hugeicons/core-free-icons";
 import {
   memo,
@@ -37,10 +38,13 @@ interface GalleryMasonryGridProps {
   readonly isFetchingNextPage: boolean;
   readonly isFetchNextPageError: boolean;
   readonly items: readonly TeamHubLibraryGalleryItem[];
+  readonly mode?: "visible" | "hidden";
   readonly onHideItem: (item: TeamHubLibraryGalleryItem) => void;
   readonly onJumpToConversation: (item: TeamHubLibraryGalleryItem) => void;
   readonly onLoadMore: () => void;
   readonly onOpenLightbox: (index: number) => void;
+  readonly onRestoreItem?: (item: TeamHubLibraryGalleryItem) => void;
+  readonly restoringVersionIds?: ReadonlySet<string>;
   readonly revocationEpoch: number;
 }
 
@@ -62,10 +66,13 @@ export function GalleryMasonryGrid({
   isFetchingNextPage,
   isFetchNextPageError,
   items,
+  mode = "visible",
   onHideItem,
   onJumpToConversation,
   onLoadMore,
   onOpenLightbox,
+  onRestoreItem,
+  restoringVersionIds,
   revocationEpoch,
 }: GalleryMasonryGridProps) {
   const t = useT();
@@ -192,12 +199,17 @@ export function GalleryMasonryGrid({
               <GalleryMasonryCard
                 aspectRatio={entry.aspectRatio}
                 index={entry.index}
+                isRestoring={Boolean(
+                  restoringVersionIds?.has(entry.item.document_version_id),
+                )}
                 item={entry.item}
                 key={entry.item.document_version_id}
+                mode={mode}
                 onHide={onHideItem}
                 onJumpToConversation={onJumpToConversation}
                 onNaturalDimensions={handleNaturalDimensions}
                 onOpen={onOpenLightbox}
+                onRestore={onRestoreItem}
                 revocationEpoch={revocationEpoch}
               />
             ))}
@@ -254,16 +266,21 @@ export function GalleryMasonryGrid({
 const GalleryMasonryCard = memo(function GalleryMasonryCard({
   aspectRatio,
   index,
+  isRestoring,
   item,
+  mode,
   onHide,
   onJumpToConversation,
   onNaturalDimensions,
   onOpen,
+  onRestore,
   revocationEpoch,
 }: {
   readonly aspectRatio: number;
   readonly index: number;
+  readonly isRestoring: boolean;
   readonly item: TeamHubLibraryGalleryItem;
+  readonly mode: "visible" | "hidden";
   readonly onHide: (item: TeamHubLibraryGalleryItem) => void;
   readonly onJumpToConversation: (item: TeamHubLibraryGalleryItem) => void;
   readonly onNaturalDimensions: (
@@ -272,6 +289,7 @@ const GalleryMasonryCard = memo(function GalleryMasonryCard({
     height: number,
   ) => void;
   readonly onOpen: (index: number) => void;
+  readonly onRestore?: (item: TeamHubLibraryGalleryItem) => void;
   readonly revocationEpoch: number;
 }) {
   const t = useT();
@@ -360,7 +378,7 @@ const GalleryMasonryCard = memo(function GalleryMasonryCard({
         ) : (
           <div
             aria-label={t(m.loadingImage)}
-            className="h-full w-full animate-pulse bg-muted/70 motion-reduce:animate-none"
+            className="h-full w-full bg-muted/70"
             role="status"
           />
         )}
@@ -378,7 +396,7 @@ const GalleryMasonryCard = memo(function GalleryMasonryCard({
         </div>
         <div className="pointer-events-auto flex shrink-0 items-center gap-1">
           <button
-            aria-label={t(m.backToConversation)}
+            aria-label={t(m.backToConversationAria, { room: item.room_name })}
             className="inline-flex size-7 items-center justify-center rounded-lg bg-black/50 text-white backdrop-blur-xs transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             data-testid="gallery-card-jump"
             onClick={(event) => {
@@ -390,20 +408,42 @@ const GalleryMasonryCard = memo(function GalleryMasonryCard({
           >
             <Icon icon={ArrowUpRight01Icon} size={14} />
           </button>
-          <button
-            aria-label={t(m.removeFromGallery)}
-            className="inline-flex size-7 items-center justify-center rounded-lg bg-black/50 text-white backdrop-blur-xs transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-            data-testid="gallery-card-hide"
-            data-voice-risk="never"
-            onClick={(event) => {
-              event.stopPropagation();
-              onHide(item);
-            }}
-            title={t(m.removeFromGalleryHint)}
-            type="button"
-          >
-            <Icon icon={EyeOffIcon} size={14} />
-          </button>
+          {mode === "hidden" ? (
+            <button
+              aria-label={t(m.restoreImageToGalleryAria, {
+                filename: item.filename,
+              })}
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-black/60 px-2 text-[11px] font-medium text-white backdrop-blur-xs transition-colors hover:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-50"
+              data-testid="gallery-card-restore"
+              disabled={isRestoring}
+              onClick={(event) => {
+                event.stopPropagation();
+                onRestore?.(item);
+              }}
+              title={t(m.restoreToGallery)}
+              type="button"
+            >
+              <Icon icon={RotateLeft01Icon} size={13} />
+              <span>{t(m.restoreToGallery)}</span>
+            </button>
+          ) : (
+            <button
+              aria-label={t(m.removeImageFromGalleryAria, {
+                filename: item.filename,
+              })}
+              className="inline-flex size-7 items-center justify-center rounded-lg bg-black/50 text-white backdrop-blur-xs transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              data-testid="gallery-card-hide"
+              data-voice-risk="never"
+              onClick={(event) => {
+                event.stopPropagation();
+                onHide(item);
+              }}
+              title={t(m.removeFromGalleryHint)}
+              type="button"
+            >
+              <Icon icon={EyeOffIcon} size={14} />
+            </button>
+          )}
         </div>
       </div>
     </article>
