@@ -145,6 +145,24 @@ func TestCuaPipWindowSwitchDropsCachedAndLateFrames(t *testing.T) {
 	}
 }
 
+func TestCuaPipPIDSwitchInvalidatesPendingCapture(t *testing.T) {
+	m, _, _ := newCrossPlatformTestManager(t)
+	c := m.cuaPip
+	op := &operation{manager: m, label: "synthetic-process-switch"}
+	c.RecordWindow(op, 101, "example.first", "First", 1)
+	pending, ok := c.BeginOpportunisticCapture(op)
+	if !ok {
+		t.Fatal("expected first target to be available")
+	}
+	c.RecordWindow(op, 202, "example.second", "Second", 1)
+	if c.PublishOpportunisticFrameWithToken(pending, testCuaPipFrame, 800, 600) {
+		t.Fatal("old process published a frame after its window ID was reused")
+	}
+	if !c.PublishOpportunisticFrame(op, testCuaPipFrame, 640, 480) {
+		t.Fatal("expected fresh frame from the replacement process")
+	}
+}
+
 func TestCuaPipInputYield1200msAndWatchdog4s(t *testing.T) {
 	m, clockMu, now := newCrossPlatformTestManager(t)
 
