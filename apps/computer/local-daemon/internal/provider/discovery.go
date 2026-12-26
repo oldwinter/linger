@@ -1320,16 +1320,14 @@ func cursorExecutablePathLooksForeign(path string) bool {
 		return true
 	}
 	for i, part := range parts[:len(parts)-1] {
-		if part == ".grok" || part == "agent-host" || strings.HasPrefix(part, "agent-host-") {
+		if part == ".grok" {
 			return true
 		}
-		// Skip user home directory names such as /home/grok/... or
-		// /Users/grok/... so a username matching a foreign CLI never triggers a
-		// false positive on a genuine Cursor installation.
+		// A username such as /Users/agent-host-ci is not an installation marker.
 		if isUserHomeSegment(parts, i) {
 			continue
 		}
-		if strings.HasPrefix(part, "grok-") {
+		if part == "agent-host" || strings.HasPrefix(part, "agent-host-") || strings.HasPrefix(part, "grok-") {
 			return true
 		}
 	}
