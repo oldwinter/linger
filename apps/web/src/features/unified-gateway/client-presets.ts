@@ -1,5 +1,6 @@
 import type { Message } from "@/i18n/messages";
 
+import { resolveGatewayPort } from "./gateway-endpoints";
 import { unifiedGatewayMessages as m } from "./unified-gateway.messages";
 
 export type GatewayClientPresetId =
@@ -77,11 +78,11 @@ const DEFAULT_COPY: GatewayPresetCopy = {
 export function buildGatewayClientPresets(
   params: GatewayPresetParams,
 ): readonly GatewayClientPreset[] {
-  const port = params.port || 23333;
+  const port = resolveGatewayPort(params.port);
   const baseOrigin = `http://127.0.0.1:${port}`;
   const baseV1 = `${baseOrigin}/v1`;
-  const model = params.modelId.trim() || DEFAULT_PLACEHOLDER_MODEL;
-  const key = params.apiKey.trim() || PLACEHOLDER_API_KEY;
+  const model = (params.modelId ?? "").trim() || DEFAULT_PLACEHOLDER_MODEL;
+  const key = (params.apiKey ?? "").trim() || PLACEHOLDER_API_KEY;
   const copy: GatewayPresetCopy = { ...DEFAULT_COPY, ...params.copy };
 
   return [

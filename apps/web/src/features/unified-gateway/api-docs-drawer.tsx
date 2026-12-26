@@ -24,6 +24,10 @@ import {
   PLACEHOLDER_API_KEY,
   type GatewayClientPresetId,
 } from "./client-presets";
+import {
+  resolveEffectiveGatewayPort,
+  resolveGatewayEndpoints,
+} from "./gateway-endpoints";
 import { unifiedGatewayMessages as m } from "./unified-gateway.messages";
 
 export interface ApiDocsDrawerProps {
@@ -54,7 +58,7 @@ export function ApiDocsDrawer({
   const openRef = useRef(open);
   const mountedRef = useRef(true);
   const secretReqSeqRef = useRef(0);
-  const keyVersion = `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey}`;
+  const keyVersion = `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey ?? ""}`;
   const keyVersionRef = useRef(keyVersion);
 
   useLayoutEffect(() => {
@@ -91,7 +95,7 @@ export function ApiDocsDrawer({
     };
   }, []);
 
-  const effectivePort = status.boundPort ?? status.port;
+  const effectivePort = resolveEffectiveGatewayPort(status);
   const presets = useMemo(
     () =>
       buildGatewayClientPresets({
@@ -168,32 +172,30 @@ export function ApiDocsDrawer({
     }
   }
 
-  const baseV1 = status.endpoints.base;
+  const endpoints = resolveGatewayEndpoints(status);
   const endpointRows = [
-    { id: "models", method: "GET", url: status.endpoints.models },
-    { id: "chat", method: "POST", url: status.endpoints.openaiChat },
-    { id: "responses", method: "POST", url: status.endpoints.openaiResponses },
+    { id: "models", method: "GET", url: endpoints.models },
+    { id: "chat", method: "POST", url: endpoints.openaiChat },
+    { id: "responses", method: "POST", url: endpoints.openaiResponses },
     {
       id: "anthropic",
       method: "POST",
-      url: status.endpoints.anthropicMessages,
+      url: endpoints.anthropicMessages,
     },
     {
       id: "embeddings",
       method: "POST",
-      url: status.endpoints.openaiEmbeddings ?? `${baseV1}/embeddings`,
+      url: endpoints.openaiEmbeddings,
     },
     {
       id: "transcriptions",
       method: "POST",
-      url:
-        status.endpoints.audioTranscriptions ??
-        `${baseV1}/audio/transcriptions`,
+      url: endpoints.audioTranscriptions,
     },
     {
       id: "speech",
       method: "POST",
-      url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
+      url: endpoints.audioSpeech,
     },
   ];
 
