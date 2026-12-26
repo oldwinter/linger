@@ -11,7 +11,7 @@ import (
 )
 
 func TestRelocationChecksRetainedFileAtCleanup(t *testing.T) {
-	for _, mode := range []string{"unchanged", "same_size_same_time", "unreadable"} {
+	for _, mode := range []string{"unchanged", "same_size_same_time", "unreadable", "unknown_identity"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			source := writeRelocationFixture(t, root)
@@ -63,6 +63,11 @@ func TestRelocationChecksRetainedFileAtCleanup(t *testing.T) {
 			}
 			if !manifestMetadataMatches(dst, manifest[name], true) {
 				t.Fatal("fixture did not preserve checked metadata")
+			}
+			if mode == "unknown_identity" {
+				rec := manifest[name]
+				rec.Destination = nil
+				manifest[name] = rec
 			}
 			kept, err := cleanupManifestTree(source, target, manifest, false)
 			if err != nil {
@@ -160,6 +165,132 @@ func TestRelocationCancellationKeepsOnlyNeededCopies(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(stage, "model-b.bin")); !os.IsNotExist(err) {
 				t.Error("unnecessary second file left behind")
+			}
+		})
+	}
+}
+
+// Check the write boundary without relying on the scheduler or a large fixture.
+type cancelOnFullStagingFile struct {
+	context.Context
+	afterWrite func()
+}
+
+func (c cancelOnFullStagingFile) Err() error {
+	if c.Context.Err() == nil {
+		c.afterWrite()
+	}
+	return c.Context.Err()
+}
+
+func TestRelocationCancelAtFullWriteVerifiesCopy(t *testing.T) {
+	const payload = "fixture"
+	for _, mode := range []string{"ordinary", "source_changed", "source_unreadable", "source_replaced", "output_replaced", "short_replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			if runtime.GOOS == "windows" && mode != "ordinary" && mode != "source_changed" {
+				t.Skip("requires Unix permissions or renaming an open file")
+			}
+			root := t.TempDir()
+			source, target := filepath.Join(root, "source"), filepath.Join(root, "models")
+			if err := os.Mkdir(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			original := filepath.Join(source, "a")
+			write := func(path, text string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(original, payload)
+			wantSource, wantStaged := payload, payload
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var staged string
+			hook := cancelOnFullStagingFile{ctx, func() {
+				entries, err := os.ReadDir(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if !strings.HasPrefix(entry.Name(), ".linger-models-staging-") {
+						continue
+					}
+					path := filepath.Join(root, entry.Name(), "a")
+					if info, err := os.Stat(path); err != nil || info.Size() != int64(len(payload)) {
+						continue
+					}
+					staged = path
+					cancel()
+					switch mode {
+					case "source_changed", "source_replaced", "output_replaced", "short_replacement":
+						if strings.HasPrefix(mode, "source_") {
+							path = original
+						}
+						before, err := os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if mode == "source_changed" {
+							wantSource = "changed"
+							write(path, wantSource)
+						} else {
+							if err := os.Rename(path, filepath.Join(root, "previous")); err != nil {
+								t.Fatal(err)
+							}
+							if mode == "short_replacement" {
+								wantStaged = "new"
+							}
+							write(path, wantStaged)
+						}
+						if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+							t.Fatal(err)
+						}
+					case "source_unreadable":
+						if err := os.Chmod(original, 0); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := os.ReadFile(original); err == nil {
+							t.Skip("test process can read mode 000")
+						} else if !os.IsPermission(err) {
+							t.Fatal(err)
+						}
+					}
+				}
+			}}
+			r := NewDirRelocator(source, nil, nil)
+			r.CopyBufferBytes = 3
+			r.job = &relocationJob{ctx: ctx, cancel: cancel}
+			pf := RelocationPreflight{FilesTotal: 1, BytesTotal: int64(len(payload))}
+			r.runCrossFilesystem(hook, source, target, pf)
+			st := r.Status()
+			if staged == "" || st.Phase != RelocationPhaseCancelled {
+				t.Fatalf("missed cancel at full write: %+v", st)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("published while cancelled: %v", err)
+			}
+			if mode == "source_unreadable" {
+				if err := os.Chmod(original, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := os.ReadFile(original); err != nil || string(got) != wantSource {
+				t.Fatalf("source changed: %q %v", got, err)
+			}
+			if mode != "ordinary" {
+				if got, err := os.ReadFile(staged); err != nil || string(got) != wantStaged || !strings.Contains(st.Warning, filepath.Dir(staged)) {
+					t.Fatalf("missing retained file or recovery location: %q %v warning=%q", got, err, st.Warning)
+				}
+				return
+			}
+			r.job = &relocationJob{ctx: t.Context()}
+			r.runCrossFilesystem(t.Context(), source, target, pf)
+			if got, err := os.ReadFile(filepath.Join(target, "a")); err != nil || string(got) != payload || r.Status().Phase != RelocationPhaseDone {
+				t.Fatalf("retry failed: %q %v %+v", got, err, r.Status())
+			}
+			if _, err := os.Stat(filepath.Dir(staged)); !os.IsNotExist(err) || st.Warning != "" {
+				t.Fatalf("redundant staging copy after retry: %v warning=%q", err, st.Warning)
 			}
 		})
 	}
