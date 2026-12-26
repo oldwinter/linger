@@ -181,6 +181,8 @@ export interface LocalQueueRuntimeState {
   >;
   readonly editingDraft: string;
   readonly editingItemId: string | null;
+  /** A committed retry can re-key the item without ending its inline edit. */
+  readonly editingSessionId?: string;
   readonly inFlightItemId: string | null;
   readonly inFlightTrackingKey: string | null;
   readonly pendingCompletionCausalGuard: LocalQueueCompletionCausalGuard | null;
@@ -1097,6 +1099,7 @@ export function reconcileCommittedLocalQueueItem(
       ...runtime,
       editingDraft: runtime.editingDraft,
       editingItemId: replacementId,
+      editingSessionId: runtime.editingSessionId ?? itemId,
     });
     notifyKey(key);
     return { item: matched, ok: true, preservedEditedDraft: true };

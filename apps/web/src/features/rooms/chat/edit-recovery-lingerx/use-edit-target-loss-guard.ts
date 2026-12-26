@@ -217,8 +217,12 @@ export function useEditTargetLossGuard({
     activeSessionRef.current = {
       editedText,
       epoch: sameSession ? latest.epoch : getEditRecoveryEpoch(),
+      // A retry may copy the unsaved text into a replacement queue item.
+      // That is not a save. Compare any later loss with the pre-edit body.
       originalText:
-        sameSession && originalText === "" ? latest.originalText : originalText,
+        sameSession && (targetKind === "queued_message" || originalText === "")
+          ? latest.originalText
+          : originalText,
       scope: normalizedScope,
       scopeKey: currentScopeKey!,
       targetId,
