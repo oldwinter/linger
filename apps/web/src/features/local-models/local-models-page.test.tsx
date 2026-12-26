@@ -1672,6 +1672,19 @@ describe("LocalModelsPage", () => {
           reason: { code, detail: "raw tool output" },
         }),
       ]);
+      fixture.runtime.server.on("GET", modelSourcePath, ({ params }) =>
+        Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: {
+            byok: { configured: false, key_saved: false },
+            mode: "local",
+            runtime: "pi",
+            runtime_model: "",
+          },
+          viewer_is_owner: true,
+        }),
+      );
       await renderPage(fixture);
 
       const empty = await screen.findByRole("region", { name: title });
