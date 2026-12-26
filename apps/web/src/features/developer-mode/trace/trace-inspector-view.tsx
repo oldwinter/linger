@@ -13,8 +13,7 @@ import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import {
-  focusRovingElement,
-  resolveNextRovingIndex,
+  handleRovingKeyDown,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -749,22 +748,13 @@ export function TraceInspectorView({
                     key={tab.id}
                     onClick={() => setDetailTab(tab.id)}
                     onKeyDown={(event) => {
-                      const nextIndex = resolveNextRovingIndex(
-                        detailTabs,
-                        index,
-                        event.key,
-                      );
-                      if (nextIndex === null) return;
-                      event.preventDefault();
-                      const nextTab = detailTabs[nextIndex];
-                      if (!nextTab) return;
-                      setDetailTab(nextTab.id);
-                      focusRovingElement(
-                        event,
-                        '[role="tablist"]',
-                        '[role="tab"]',
-                        nextIndex,
-                      );
+                      handleRovingKeyDown(event, {
+                        containerSelector: '[role="tablist"]',
+                        currentIndex: index,
+                        itemSelector: '[role="tab"]',
+                        items: detailTabs,
+                        onSelect: (nextTab) => setDetailTab(nextTab.id),
+                      });
                     }}
                     role="tab"
                     tabIndex={index === tabStopIndex ? 0 : -1}

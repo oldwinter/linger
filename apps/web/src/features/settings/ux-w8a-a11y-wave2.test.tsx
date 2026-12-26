@@ -12,6 +12,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  isRovingKeyEventIgnored,
   resolveNextRovingIndex,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
@@ -168,6 +169,159 @@ describe("UX Wave 8A — Accessibility & Keyboard Wave 2", () => {
         resolveNextRovingIndex(items, 1, "End", (item) => item.disabled),
       ).toBe(3);
       expect(resolveNextRovingIndex([], 0, "ArrowRight")).toBeNull();
+
+      // Out-of-bounds, negative, and non-finite indices normalize safely.
+      expect(resolveNextRovingIndex(items, -5, "ArrowRight")).toBe(0);
+      expect(resolveNextRovingIndex(items, -5, "ArrowLeft")).toBe(2);
+      expect(resolveNextRovingIndex(items, 10, "ArrowRight")).toBe(3);
+      expect(resolveNextRovingIndex(items, Number.NaN, "ArrowRight")).toBe(1);
+      expect(
+        resolveNextRovingIndex(items, Number.POSITIVE_INFINITY, "ArrowLeft"),
+      ).toBe(3);
+
+      // All-disabled lists terminate cleanly without looping.
+      const allDisabled = [
+        { id: "x", disabled: true },
+        { id: "y", disabled: true },
+      ];
+      expect(
+        resolveRovingTabStopIndex(allDisabled, 0, (item) => item.disabled),
+      ).toBe(-1);
+      expect(
+        resolveNextRovingIndex(
+          allDisabled,
+          0,
+          "ArrowRight",
+          (item) => item.disabled,
+        ),
+      ).toBeNull();
+      expect(
+        resolveNextRovingIndex(
+          allDisabled,
+          0,
+          "ArrowLeft",
+          (item) => item.disabled,
+        ),
+      ).toBeNull();
+      expect(
+        resolveNextRovingIndex(allDisabled, 0, "Home", (item) => item.disabled),
+      ).toBeNull();
+      expect(
+        resolveNextRovingIndex(allDisabled, 0, "End", (item) => item.disabled),
+      ).toBeNull();
+
+      // Modifier keys, IME composition, and defaultPrevented events are ignored.
+      expect(isRovingKeyEventIgnored({})).toBe(false);
+      expect(isRovingKeyEventIgnored({ metaKey: true })).toBe(true);
+      expect(isRovingKeyEventIgnored({ altKey: true })).toBe(true);
+      expect(isRovingKeyEventIgnored({ ctrlKey: true })).toBe(true);
+      expect(isRovingKeyEventIgnored({ defaultPrevented: true })).toBe(true);
+      expect(isRovingKeyEventIgnored({ isComposing: true })).toBe(true);
+      expect(isRovingKeyEventIgnored({ keyCode: 229 })).toBe(true);
+      expect(
+        isRovingKeyEventIgnored({ nativeEvent: { isComposing: true } }),
+      ).toBe(true);
+      expect(isRovingKeyEventIgnored({ nativeEvent: { keyCode: 229 } })).toBe(
+        true,
+      );
+    });
+
+    it("does not hijack modified OS/browser shortcuts, IME events, defaultPrevented events, or all-disabled lists", () => {
+      const onChange = vi.fn();
+      render(
+        <CompanionSegmentedTabs
+          ariaLabel="Guarded modes"
+          items={[
+            { id: "sync", label: "Sync" },
+            { id: "garden", label: "Garden" },
+          ]}
+          onChange={onChange}
+          value="sync"
+        />,
+      );
+
+      const tablist = screen.getByRole("tablist", { name: "Guarded modes" });
+      const tabs = within(tablist).getAllByRole("tab");
+      tabs[0]!.focus();
+
+      const blockedEvents = [
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "ArrowRight",
+          metaKey: true,
+        }),
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "ArrowLeft",
+          altKey: true,
+        }),
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "ArrowRight",
+          ctrlKey: true,
+        }),
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+          key: "ArrowRight",
+        }),
+      ];
+
+      const ime229 = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "ArrowRight",
+      });
+      Object.defineProperty(ime229, "keyCode", { value: 229 });
+      blockedEvents.push(ime229);
+
+      for (const ev of blockedEvents) {
+        fireEvent(tabs[0]!, ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+
+      const prePrevented = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "ArrowRight",
+      });
+      prePrevented.preventDefault();
+      fireEvent(tabs[0]!, prePrevented);
+
+      expect(onChange).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(tabs[0]);
+
+      cleanup();
+
+      const onAllDisabledChange = vi.fn();
+      render(
+        <CompanionSegmentedTabs
+          ariaLabel="Disabled modes"
+          items={[
+            { id: "a", label: "A", disabled: true },
+            { id: "b", label: "B", disabled: true },
+          ]}
+          onChange={onAllDisabledChange}
+          value="a"
+        />,
+      );
+      const disabledTabs = within(
+        screen.getByRole("tablist", { name: "Disabled modes" }),
+      ).getAllByRole("tab");
+      expect(disabledTabs[0]).toHaveAttribute("tabindex", "-1");
+      expect(disabledTabs[1]).toHaveAttribute("tabindex", "-1");
+      const disabledArrow = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "ArrowRight",
+      });
+      fireEvent(disabledTabs[0]!, disabledArrow);
+      expect(disabledArrow.defaultPrevented).toBe(false);
+      expect(onAllDisabledChange).not.toHaveBeenCalled();
     });
 
     it("implements roving tabIndex, Arrow/Home/End, and disabled skipping on CompanionSegmentedTabs", () => {
@@ -397,9 +551,33 @@ describe("UX Wave 8A — Accessibility & Keyboard Wave 2", () => {
   });
 
   describe("Group 3: Target-scoped aria-label on repeated row and card actions", () => {
-    it("truncates targets safely across emoji code points and collapses whitespace", () => {
+    it("truncates targets safely across emoji, ZWJ graphemes, lone surrogates, and boundary limits", () => {
       expect(compactAriaTarget("   ")).toBe("");
       expect(compactAriaTarget("  Hello   world  ")).toBe("Hello world");
+
+      // Non-positive and NaN bounds return empty string.
+      expect(compactAriaTarget("Hello world", Number.NaN)).toBe("");
+      expect(compactAriaTarget("Hello world", 0)).toBe("");
+      expect(compactAriaTarget("Hello world", -5)).toBe("");
+
+      // maxLength = 1 never exceeds a 1-grapheme budget (never "H…").
+      expect(compactAriaTarget("Hello world", 1)).toBe("H");
+      expect(compactAriaTarget("👨‍👩‍👧‍👦 family", 1)).toBe("👨‍👩‍👧‍👦");
+
+      // ZWJ family emoji cluster is never split mid-sequence.
+      const zwj3 = compactAriaTarget("👨‍👩‍👧‍👦 family", 3);
+      expect(zwj3).toBe("👨‍👩‍👧‍👦\u2026");
+      expect(zwj3.endsWith("\u200d\u2026")).toBe(false);
+      expect(compactAriaTarget("👨‍👩‍👧‍👦 family", 4)).toBe("👨‍👩‍👧‍👦 f\u2026");
+
+      // Lone UTF-16 surrogates are cleanly stripped.
+      expect(compactAriaTarget("\uD800")).toBe("");
+      expect(compactAriaTarget("\uDC00")).toBe("");
+      expect(compactAriaTarget("Hello \uD800 world \uDC00")).toBe(
+        "Hello world",
+      );
+      expect(compactAriaTarget("Alpha\uD800Beta", 6)).toBe("Alpha\u2026");
+
       const emojis = "🎉".repeat(90);
       const compact = compactAriaTarget(emojis, 10);
       expect(Array.from(compact)).toHaveLength(10);

@@ -45,9 +45,6 @@ export const uxA11yW2Messages = defineMessages("uxA11yW2", {
   dismissQueueError: "Dismiss queue error",
   copyPinnedMessageLinkTarget: "Copy link to pinned message: {target}",
   removeForwardTarget: "Remove {target} from forward targets",
-  selectForwardTarget: "Select forward target: {target}",
-  deselectForwardTarget: "Deselect forward target: {target}",
-  forwardedToTarget: "Forwarded to {target}",
   useSideCabinMessageTarget: "Use reply in draft: {target}",
   sendSideCabinToComposerTarget: "Send side cabin reply from {agent} to draft",
   recapSideCabinTarget: "Recap and steer from {agent}",
@@ -67,7 +64,6 @@ export const uxA11yW2Messages = defineMessages("uxA11yW2", {
   changeTerminalSpaceTarget: "Change Space for terminal {name}",
   confirmTerminalSpaceTarget: "Confirm Space sync for terminal {name}",
   cancelTerminalSpaceTarget: "Cancel Space sync for terminal {name}",
-  clearPendingClipTarget: "Clear pending audio clip {file}",
 
   // Group 3: Team Bots, Wiki, Personal Pulse, Pinned Widgets & Memory
   deletePrivateMemoryTarget: "Delete private memory {key}",
