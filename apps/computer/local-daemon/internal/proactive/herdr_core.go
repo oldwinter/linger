@@ -27,6 +27,7 @@ const (
 	GateReasonStartupQuietWindow = "startup_quiet_window"
 	GateReasonWorkingGate        = "working_gate"
 	GateReasonDoneCooldown       = "done_cooldown"
+	GateReasonMuted              = "muted"
 )
 
 // PhoneAlertGateOptions configures PhoneAlertGate timings and clock injection.
@@ -35,6 +36,7 @@ type PhoneAlertGateOptions struct {
 	StartupQuietWindow  time.Duration
 	WorkingGateDuration time.Duration
 	DoneCooldown        time.Duration
+	IsMuted             func(address, workspace string) bool
 }
 
 type terminalGateState struct {
@@ -55,6 +57,7 @@ type PhoneAlertGate struct {
 	workingGateDuration time.Duration
 	doneCooldown        time.Duration
 	startedAt           time.Time
+	isMuted             func(address, workspace string) bool
 	terminals           map[string]*terminalGateState
 }
 
@@ -82,6 +85,7 @@ func NewPhoneAlertGate(opts PhoneAlertGateOptions) *PhoneAlertGate {
 		workingGateDuration: workingGate,
 		doneCooldown:        doneCooldown,
 		startedAt:           clock(),
+		isMuted:             opts.IsMuted,
 		terminals:           make(map[string]*terminalGateState),
 	}
 }
@@ -235,9 +239,31 @@ func (g *PhoneAlertGate) Allow(event herdrcore.Event) (bool, string) {
 		return true, ""
 	}
 	address := strings.TrimSpace(event.Address)
+	workspace := ""
+	if event.Labels != nil {
+		if ws := strings.TrimSpace(event.Labels["herdr.space"]); ws != "" {
+			workspace = ws
+		} else if room := strings.TrimSpace(event.Labels["linger.room"]); room != "" {
+			workspace = room
+		}
+	}
+	if workspace == "" {
+		workspace = strings.TrimSpace(event.Cwd)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
+
+	if g.isMuted != nil && address != "" && g.isMuted(address, workspace) {
+		if event.Status != nil {
+			g.observeStatusLocked(address, event.Status.State, now)
+		}
+		if event.Kind != herdrcore.EventTerminalChanged ||
+			(event.Status != nil && strings.EqualFold(strings.TrimSpace(event.Status.State), herdrcore.StatusBlocked)) {
+			return false, GateReasonMuted
+		}
+		return true, ""
+	}
 
 	if event.Kind == herdrcore.EventTerminalChanged {
 		isBlocked := event.Status != nil && strings.EqualFold(strings.TrimSpace(event.Status.State), herdrcore.StatusBlocked)

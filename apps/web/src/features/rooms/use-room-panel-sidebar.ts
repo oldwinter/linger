@@ -62,7 +62,7 @@ export function useRoomPanelSidebar({
     scope.roomId,
     key,
   ]);
-  const temporary = layout !== "expert";
+  const temporary = layout === "preview";
   function readDocumentReturn() {
     if (temporary || navigation !== "POP" || profileOpen) return;
     const open = history?.get(entry);

@@ -12,6 +12,7 @@ import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-typ
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { StorageHistoryReclaimPanel } from "./storage-history-reclaim-panel";
 import {
   formatStorageBytes,
   type DesktopStorageSummary,
@@ -800,6 +801,13 @@ export function StorageCleanupPanel({
           </div>
         </ModalDialog>
       ) : null}
+
+      <StorageHistoryReclaimPanel
+        busy={busy}
+        desktopSummary={desktopSummary}
+        isDesktopAvailable={isDesktopAvailable}
+        tenantId={tenantId}
+      />
     </div>
   );
 }

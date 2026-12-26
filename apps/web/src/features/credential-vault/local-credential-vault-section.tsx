@@ -148,8 +148,17 @@ export function LocalCredentialVaultSection({
     "all",
   );
   const [revealed, setRevealed] = useState<
-    Readonly<Record<string, CredentialVaultRevealedSecret>>
+    Readonly<
+      Record<
+        string,
+        {
+          readonly secret: CredentialVaultRevealedSecret;
+          readonly revealedAt: number;
+        }
+      >
+    >
   >({});
+  const [totpNowMs, setTotpNowMs] = useState(() => Date.now());
   const [revealingRef, setRevealingRef] = useState<string | null>(null);
 
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -194,14 +203,31 @@ export function LocalCredentialVaultSection({
   }, [highlight]);
 
   // Auto-clear revealed secrets after 30s and on unmount.
-  const revealedKeys = Object.keys(revealed);
+  const revealedEntries = Object.values(revealed);
+  const revealedCount = revealedEntries.length;
   useEffect(() => {
-    if (revealedKeys.length === 0) return;
+    if (revealedCount === 0) return;
     const timer = window.setTimeout(() => {
       setRevealed({});
     }, AUTO_HIDE_REVEALED_MS);
     return () => window.clearTimeout(timer);
-  }, [revealedKeys.length]);
+  }, [revealedCount]);
+
+  // Tick live TOTP remaining-seconds countdown every second while any TOTP
+  // secret is revealed, and clean up interval on hide / unmount.
+  const hasRevealedTotpCountdown = revealedEntries.some(
+    (item) =>
+      item.secret.kind === "totp" &&
+      typeof item.secret.totp_remaining_seconds === "number",
+  );
+  useEffect(() => {
+    if (!hasRevealedTotpCountdown) return;
+    setTotpNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setTotpNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(interval);
+  }, [hasRevealedTotpCountdown]);
 
   useEffect(() => {
     return () => {
@@ -240,7 +266,12 @@ export function LocalCredentialVaultSection({
     try {
       const secret = await bridge.reveal(vaultRef);
       if (secret && typeof secret === "object") {
-        setRevealed((prev) => ({ ...prev, [vaultRef]: secret }));
+        const revealedAt = Date.now();
+        setTotpNowMs(revealedAt);
+        setRevealed((prev) => ({
+          ...prev,
+          [vaultRef]: { secret, revealedAt },
+        }));
       }
     } catch (cause) {
       setError(errorMessage(cause));
@@ -463,7 +494,6 @@ export function LocalCredentialVaultSection({
                   {t(m.clearAllConfirmAction)}
                 </Button>
                 <Button
-                  data-voice-risk="never"
                   disabled={mutating}
                   onClick={() => setConfirmClearAll(false)}
                   size="compact"
@@ -549,9 +579,23 @@ export function LocalCredentialVaultSection({
               data-credential-vault-list="true"
             >
               {filteredEntries.map((entry) => {
-                const secret = revealed[entry.vault_ref];
+                const revealedRecord = revealed[entry.vault_ref];
+                const secret = revealedRecord?.secret;
                 const isRevealed = Boolean(secret);
                 const isConfirmingDelete = confirmDeleteRef === entry.vault_ref;
+                const liveTotpRemaining =
+                  secret?.kind === "totp" &&
+                  typeof secret.totp_remaining_seconds === "number" &&
+                  revealedRecord
+                    ? Math.max(
+                        0,
+                        Math.ceil(
+                          secret.totp_remaining_seconds -
+                            Math.max(0, totpNowMs - revealedRecord.revealedAt) /
+                              1000,
+                        ),
+                      )
+                    : null;
 
                 return (
                   <li
@@ -679,7 +723,6 @@ export function LocalCredentialVaultSection({
                               {t(m.deleteConfirmAction)}
                             </Button>
                             <Button
-                              data-voice-risk="never"
                               disabled={mutating}
                               onClick={() => setConfirmDeleteRef(null)}
                               size="compact"
@@ -748,11 +791,13 @@ export function LocalCredentialVaultSection({
                                 </dt>
                                 <dd className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-sm font-semibold tracking-wider text-foreground">
                                   <span>{secret.totp_code}</span>
-                                  {typeof secret.totp_remaining_seconds ===
-                                  "number" ? (
-                                    <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
+                                  {liveTotpRemaining !== null ? (
+                                    <span
+                                      className="text-[11px] font-normal tabular-nums text-muted-foreground"
+                                      data-testid={`vault-totp-countdown-${entry.vault_ref}`}
+                                    >
                                       {t(m.fieldTotpCountdown, {
-                                        seconds: secret.totp_remaining_seconds,
+                                        seconds: liveTotpRemaining,
                                       })}
                                     </span>
                                   ) : null}

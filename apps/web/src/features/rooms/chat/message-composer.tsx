@@ -149,6 +149,17 @@ import {
   useComposerVoiceTurn,
 } from "./use-composer-voice";
 import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
+import { AtAppDiscoveryList, atAppTab } from "./at-app-discovery-lingerx";
+import { LazyComposerFocusSheet } from "./composer-writing-ux-lingerx/lazy-composer-focus-sheet";
+import {
+  type FocusSheetSelection,
+  hasOpenForegroundModal,
+  useSendShortcutMode,
+} from "./composer-writing-ux-lingerx/send-shortcut-preference";
+import {
+  ComposerExpandWritingButton,
+  SendShortcutToolbarToggle,
+} from "./composer-writing-ux-lingerx/send-shortcut-selector";
 
 export interface MessageComposition {
   expectedMembership?: Audience;
@@ -523,6 +534,7 @@ function useMessageComposer(
     draft,
     everyoneMentionAgentCount,
     everyoneMentionEnabled,
+    historyScope,
     mentionComputerIdentities,
     mentionComputerLabels,
     mentionOptions,
@@ -549,10 +561,13 @@ function useMessageComposer(
     resolveDocumentLink,
   });
   const history = useComposerHistory({ draft, scope: historyScope });
+  const sendShortcutMode = useSendShortcutMode();
   const canFollowUp = agentWorking && !submitLabel && !voice.voiceMode.entered;
   const [manualDeliveryMode, setManualDeliveryMode] =
     useState<TeamHubMessageDeliveryMode>("steer");
-  const queueModifierHeld = useComposerQueueModifier(canFollowUp);
+  const queueModifierHeld = useComposerQueueModifier(
+    canFollowUp && sendShortcutMode === "enter",
+  );
   useEffect(() => {
     if (!canFollowUp && manualDeliveryMode !== "steer") {
       setManualDeliveryMode("steer");
@@ -564,6 +579,66 @@ function useMessageComposer(
       : manualDeliveryMode
     : undefined;
   const chatComposer = ariaLabel === undefined;
+  const focusSheetEnabled = !submitLabel && !voice.voiceMode.entered;
+  const [focusSheetState, setFocusSheetState] = useState<{
+    opener: HTMLElement | null;
+    selection: FocusSheetSelection;
+  } | null>(null);
+  const focusSheetAllowed = focusSheetEnabled && !disabled;
+  if (!focusSheetAllowed && focusSheetState !== null) {
+    setFocusSheetState(null);
+  }
+  const activeFocusSheetState = focusSheetAllowed ? focusSheetState : null;
+  const pendingFocusSheetSelectionRef = useRef<FocusSheetSelection | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    if (activeFocusSheetState !== null) return;
+    const selection = pendingFocusSheetSelectionRef.current;
+    if (!selection) return;
+    pendingFocusSheetSelectionRef.current = null;
+    const textarea = draft.textareaRef.current;
+    if (!textarea) return;
+    const maxPos = textarea.value.length;
+    const start = Math.max(0, Math.min(selection.start, maxPos));
+    const end = Math.max(start, Math.min(selection.end, maxPos));
+    textarea.setSelectionRange(start, end);
+  }, [activeFocusSheetState, draft.textareaRef]);
+  const openFocusSheet = useCallback(() => {
+    if (
+      !focusSheetEnabled ||
+      disabled ||
+      draft.submitting ||
+      hasOpenForegroundModal()
+    ) {
+      return;
+    }
+    const opener =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      document.activeElement !== document.documentElement
+        ? document.activeElement
+        : null;
+    const textarea = draft.textareaRef.current;
+    const fallbackPos = draft.bodyRef.current.length;
+    const selection: FocusSheetSelection = {
+      start: textarea?.selectionStart ?? fallbackPos,
+      end: textarea?.selectionEnd ?? fallbackPos,
+    };
+    picker.closePicker();
+    setFocusSheetState({ opener, selection });
+  }, [
+    disabled,
+    draft.bodyRef,
+    draft.submitting,
+    draft.textareaRef,
+    focusSheetEnabled,
+    picker,
+  ]);
+  const closeFocusSheet = useCallback((selection: FocusSheetSelection) => {
+    pendingFocusSheetSelectionRef.current = selection;
+    setFocusSheetState(null);
+  }, []);
   const restoreFocusAfterSendRef = useRef(false);
   const quoteReply = useComposerQuoteReply({ draft });
   const blockQuote = useComposerBlockQuote({
@@ -587,6 +662,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      setFocusSheetState(null);
       restoreFocusAfterSendRef.current = true;
     },
     onSend,
@@ -732,10 +808,15 @@ function useMessageComposer(
     clearReplyContext,
     draft,
     history,
-    insertion,
+    insertion: picker.wrapInsertion(insertion),
+    onOpenFocusSheet:
+      focusSheetEnabled && !disabled && !draft.submitting
+        ? openFocusSheet
+        : undefined,
     onSelectSlashCommand: selectSlashCommand,
     picker: { ...picker, slashPickerOpen },
     quoteReply,
+    sendShortcutMode,
     sending,
   });
   const resizeEnabled =
@@ -779,12 +860,17 @@ function useMessageComposer(
     blockQuote,
     activeMentionIndex: picker.activeMentionIndex,
     activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
+    appDiscovery: picker.appDiscovery,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
     chatComposer,
+    closeFocusSheet,
+    focusSheetEnabled,
+    focusSheetState: activeFocusSheetState,
+    openFocusSheet,
     resize,
     resizeEnabled,
     syncHighlightScroll,
@@ -1051,7 +1137,7 @@ function MessageComposerView({
           onRetry={retryAttachment}
         />
         {historyPosition ? (
-          <p className="message-composer-history px-2 text-[12px] leading-4 text-app-placeholder">
+          <p className="message-composer-history px-2 text-[12px] leading-4 tabular-nums text-app-placeholder">
             {t(composerMessages.historyPosition, historyPosition)}
           </p>
         ) : null}
@@ -1091,6 +1177,69 @@ function MessageComposerView({
           toolbarAddon={toolbarAddon}
         />
       </div>
+      {controller.focusSheetState ? (
+        <Suspense fallback={null}>
+          <LazyComposerFocusSheet
+            attachmentError={
+              attachmentError ?? failedUploadMessage(selectedFiles, t)
+            }
+            blockQuoteNode={
+              controller.blockQuote.quote ? (
+                <BlockQuotePreview
+                  {...controller.blockQuote}
+                  disabled={controller.disabled || submitting}
+                />
+              ) : undefined
+            }
+            body={body}
+            deliveryMode={controller.deliveryMode}
+            disabled={controller.disabled}
+            documentContexts={documentContexts}
+            fallbackReturnFocus={() => textareaRef.current}
+            initialOpener={controller.focusSheetState.opener}
+            initialSelection={controller.focusSheetState.selection}
+            maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
+            messageError={messageError}
+            onClose={controller.closeFocusSheet}
+            onDismissQuoteReply={dismissQuoteReply}
+            onEditBody={controller.editBody}
+            onPaste={controller.handlePaste}
+            onRemoveAttachment={removeAttachment}
+            onRemoveContextMessage={onRemoveContextMessage}
+            onRemoveDocumentContext={(context) =>
+              setDocumentContexts(
+                documentContexts.filter(
+                  (candidate) =>
+                    candidate.documentVersionId !== context.documentVersionId,
+                ),
+              )
+            }
+            onRetryAttachment={retryAttachment}
+            onSend={(overrideDeliveryMode) => {
+              void controller.send(overrideDeliveryMode);
+            }}
+            placeholder={controller.placeholder}
+            selectedContextMessages={selectedContextMessages}
+            selectedFiles={selectedFiles}
+            sendDisabled={
+              controller.disabled ||
+              submitting ||
+              controller.resolvingDocumentLinks > 0 ||
+              controller.unresolvedDocuments.length > 0 ||
+              body.trim().length > TEAMHUB_MESSAGE_MAX_LENGTH ||
+              selectedFiles.some(
+                (attachment) => attachment.status !== "ready",
+              ) ||
+              (!body.trim() &&
+                !controller.blockQuote.quote &&
+                selectedFiles.length === 0 &&
+                documentContexts.length === 0)
+            }
+            stagedQuoteReply={stagedQuoteReply}
+            submitting={submitting}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }
@@ -1100,6 +1249,7 @@ function ComposerPickerMenus({
   controller: {
     activeMentionIndex,
     admittableAgentIds,
+    appDiscovery,
     atPickerItems,
     availableMentionTabs,
     availableSkillSources,
@@ -1136,12 +1286,17 @@ function ComposerPickerMenus({
         <MentionMenu
           activeIndex={activeMentionIndex}
           admittableAgentIds={admittableAgentIds}
+          appDiscovery={appDiscovery}
           computerIdentities={mentionComputerIdentities}
           computerLabels={mentionComputerLabels}
           items={atPickerItems}
           listId={mentionListId}
           mentionTokenMap={mentionTokenMap}
-          onReachEnd={mentionTab === "people" ? undefined : onLoadMoreDocuments}
+          onReachEnd={
+            mentionTab === "people" || mentionTab === "apps"
+              ? undefined
+              : onLoadMoreDocuments
+          }
           onSelect={insertAtPickerItem}
           onSelectionChange={setMentionSelection}
           onTabChange={(tab) => {
@@ -1445,8 +1600,10 @@ function ComposerSendControls({
     draftHasMentions,
     unresolvedDocuments,
     fileInputRef,
+    focusSheetEnabled,
     handleFiles,
     onCancel,
+    openFocusSheet,
     queueModifierHeld,
     resolvingDocumentLinks,
     selectedFiles,
@@ -1495,7 +1652,9 @@ function ComposerSendControls({
       deliveryMode={deliveryMode}
       disabled={disabled || submitting || voiceMode.entered}
       fileInputRef={fileInputRef}
+      focusSheetEnabled={focusSheetEnabled}
       onDeliveryModeChange={setDeliveryMode}
+      onExpandWriting={openFocusSheet}
       onFilesChange={handleFiles}
       onCancel={onCancel}
       onSend={(event) => {
@@ -2051,7 +2210,7 @@ function MessageLengthStatus({
   if (!error && bodyLength < TEAMHUB_MESSAGE_MAX_LENGTH * 0.9) return null;
   return (
     <p
-      className={`pb-1 text-right text-[12px] ${
+      className={`pb-1 text-right text-[12px] tabular-nums ${
         error ? "text-app-danger" : "text-app-muted"
       }`}
       id={id}
@@ -2071,8 +2230,10 @@ function ComposerToolbar({
   deliveryMode,
   disabled,
   fileInputRef,
+  focusSheetEnabled,
   onCancel,
   onDeliveryModeChange,
+  onExpandWriting,
   onFilesChange,
   modelSwitch,
   toolbarAddon,
@@ -2088,8 +2249,10 @@ function ComposerToolbar({
   deliveryMode?: TeamHubMessageDeliveryMode;
   disabled: boolean;
   fileInputRef: RefObject<HTMLInputElement | null>;
+  focusSheetEnabled?: boolean;
   onCancel?: () => void;
   onDeliveryModeChange?: (mode: TeamHubMessageDeliveryMode) => void;
+  onExpandWriting?: () => void;
   onFilesChange: (event: ChangeEvent<HTMLInputElement>) => void;
   modelSwitch?: ReactNode;
   toolbarAddon?: ReactNode;
@@ -2166,16 +2329,27 @@ function ComposerToolbar({
             </Button>
           </>
         ) : (
-          <ComposerDeliveryControls
-            betweenControls={voiceModeControls}
-            deliveryMode={deliveryMode}
-            disabled={disabled}
-            onDeliveryModeChange={onDeliveryModeChange}
-            onSend={onSend}
-            queueModifierHeld={queueModifierHeld}
-            sendDisabled={sendDisabled}
-            showSendButton={!voiceModeControls || Boolean(keepSendWithVoice)}
-          />
+          <>
+            {focusSheetEnabled && onExpandWriting ? (
+              <>
+                <SendShortcutToolbarToggle disabled={disabled} />
+                <ComposerExpandWritingButton
+                  disabled={disabled}
+                  onExpand={onExpandWriting}
+                />
+              </>
+            ) : null}
+            <ComposerDeliveryControls
+              betweenControls={voiceModeControls}
+              deliveryMode={deliveryMode}
+              disabled={disabled}
+              onDeliveryModeChange={onDeliveryModeChange}
+              onSend={onSend}
+              queueModifierHeld={queueModifierHeld}
+              sendDisabled={sendDisabled}
+              showSendButton={!voiceModeControls || Boolean(keepSendWithVoice)}
+            />
+          </>
         )}
       </div>
     </div>
@@ -2350,7 +2524,7 @@ function AttachmentPreview({
             })}
           </span>
           <span className="min-w-0 flex-1 truncate">{file.name}</span>
-          <span className="shrink-0">
+          <span className="shrink-0 tabular-nums">
             {Math.round(attachment.progress * 100)}%
           </span>
         </div>
@@ -2457,6 +2631,7 @@ const MENTION_DEFAULT_VIEWPORT_HEIGHT_PX = 360;
 
 const mentionTabMessages = {
   all: composerMessages.mentionTabAll,
+  apps: atAppTab,
   docs: composerMessages.mentionTabDocs,
   people: composerMessages.mentionTabPeople,
 } satisfies Record<MentionTab, Message>;
@@ -2483,6 +2658,7 @@ function computeMentionWindow({
 function MentionMenu({
   activeIndex,
   admittableAgentIds,
+  appDiscovery,
   computerIdentities,
   computerLabels,
   items,
@@ -2498,6 +2674,7 @@ function MentionMenu({
 }: {
   activeIndex: number;
   admittableAgentIds?: ReadonlySet<string>;
+  appDiscovery?: ReturnType<typeof useComposerPicker>["appDiscovery"];
   computerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   computerLabels?: ReadonlyMap<string, string>;
   items: AtPickerItem[];
@@ -2628,7 +2805,8 @@ function MentionMenu({
       list.scrollTop = 0;
       return;
     }
-    if (!activeChanged || items.length === 0) return;
+    if (!activeChanged || items.length === 0 || activeIndex >= items.length)
+      return;
     if (virtualized) {
       const clientHeight = list.clientHeight;
       if (clientHeight <= 0) return;
@@ -2683,7 +2861,7 @@ function MentionMenu({
   return (
     <div
       aria-label={t(composerMessages.mentionPicker)}
-      className="app-floating-enter message-mention-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      className="app-floating-enter message-mention-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(24rem,100%,calc(100vw-2rem))] max-w-full flex-col overflow-hidden bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
       ref={menuRef}
     >
       <div
@@ -2866,7 +3044,7 @@ function MentionMenu({
                 />
               ))
             )
-          ) : (
+          ) : appDiscovery?.hasContent ? null : (
             <p className="px-3 py-5 text-center text-xs text-app-muted">
               {t(
                 tab === "docs"
@@ -2877,6 +3055,7 @@ function MentionMenu({
               )}
             </p>
           )}
+          {appDiscovery && <AtAppDiscoveryList state={appDiscovery} />}
         </div>
       </div>
     </div>

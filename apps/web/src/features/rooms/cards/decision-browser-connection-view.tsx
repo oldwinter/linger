@@ -87,6 +87,7 @@ export function BrowserConnectionDecision(
             }
           >
             <CardButton
+              data-voice-risk="never"
               disabled={busy}
               onClick={() =>
                 void submit({ decision: remember ? "skipped" : "deny" })
@@ -100,6 +101,7 @@ export function BrowserConnectionDecision(
               )}
             </CardButton>
             <CardButton
+              data-voice-risk="never"
               disabled={busy}
               loading={busy}
               onClick={() => {

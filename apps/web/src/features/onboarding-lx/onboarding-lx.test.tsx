@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -710,11 +711,12 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     expect(trigger).not.toHaveTextContent("0 B");
   });
 
-  it("shows sticky Back to Simple Chat bar and 5 essentials in Settings under Simple Mode with collapsible Expert toggle", async () => {
+  it("shows flat 3-group 8-item Everyday settings without return bar and offers 1-click Engineering mode switch", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const choose = vi.fn();
 
     render(
       <QueryClientProvider client={queryClient}>
@@ -723,7 +725,7 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
             initialEntries={["/t/tenant-northstar/settings/models"]}
           >
             <InterfaceContext
-              value={makeInterfaceContextValue({ simple: true })}
+              value={makeInterfaceContextValue({ choose, simple: true })}
             >
               <OnboardingLxProvider
                 accountId="acct-simple"
@@ -749,20 +751,22 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId("simple-settings-return-bar")).toHaveTextContent(
-      "Back to Simple Chat",
-    );
-    expect(screen.getByTestId("simple-settings-essentials-nav")).toBeVisible();
-    // Expert-only sections like Experimental features stay collapsed by default.
+    expect(
+      screen.queryByTestId("simple-settings-return-bar"),
+    ).not.toBeInTheDocument();
+    const everydayNav = screen.getByTestId("everyday-settings-nav");
+    expect(everydayNav).toBeVisible();
+    expect(within(everydayNav).getAllByRole("link")).toHaveLength(8);
     expect(
       screen.queryByRole("link", { name: "Experimental features" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("simple-settings-toggle-expert"));
-    // Flat expert groups reveal Experimental features and Extensions immediately.
-    expect(
-      screen.getByRole("link", { name: "Experimental features" }),
-    ).toBeVisible();
+    const switchBtn = screen.getByTestId(
+      "everyday-settings-switch-engineering",
+    );
+    expect(switchBtn).toHaveTextContent("Switch to Engineering Mode");
+    fireEvent.click(switchBtn);
+    expect(choose).toHaveBeenCalledWith("expert");
   });
 
   it("avoids stacking ModelSetup and AppSetup simultaneously inside LocalComputerGate in Simple Mode", async () => {

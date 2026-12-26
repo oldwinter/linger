@@ -724,7 +724,7 @@ export function SurpriseRoomPage() {
 
   const stageCard = shownRoom ? (
     <motionElem.div
-      animate={{ opacity: 1, scale: 1, y: 0 }}
+      animate={{ opacity: 1, scale: 1, x: 0, y: 0 }}
       exit={
         reducedMotion
           ? { opacity: 0 }

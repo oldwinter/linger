@@ -46,6 +46,7 @@ import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -89,6 +90,11 @@ import {
   setRecoveredEditDraftStatus,
   subscribeRecoveredEditDraft,
 } from "./edit-recovery-lingerx/edit-target-recovery-store";
+import {
+  consumePendingVerificationFollowUp,
+  getPendingVerificationFollowUp,
+  subscribePendingVerificationFollowUp,
+} from "../verification-rollup-lingerx/verification-rollup-followup-store";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
@@ -275,6 +281,7 @@ export function RoomChatComposerSection({
 }: RoomChatComposerSectionProps) {
   const t = useT();
   const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const completed = mode?.completed;
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
   const [hasFiles, setHasFiles] = useState(false);
@@ -634,6 +641,51 @@ export function RoomChatComposerSection({
     getEditRecoverySnapshot,
     getEditRecoverySnapshot,
   );
+
+  const verificationFollowUpScope = useMemo(
+    () => ({
+      accountId: draftScope.accountId,
+      roomId: draftScope.roomId,
+      tenantId,
+    }),
+    [draftScope.accountId, draftScope.roomId, tenantId],
+  );
+  const subscribeVerificationFollowUp = useCallback(
+    (listener: () => void) =>
+      subscribePendingVerificationFollowUp(verificationFollowUpScope, listener),
+    [verificationFollowUpScope],
+  );
+  const getVerificationFollowUpSnapshot = useCallback(
+    () => getPendingVerificationFollowUp(verificationFollowUpScope),
+    [verificationFollowUpScope],
+  );
+  const pendingVerificationFollowUp = useSyncExternalStore(
+    subscribeVerificationFollowUp,
+    getVerificationFollowUpSnapshot,
+    getVerificationFollowUpSnapshot,
+  );
+
+  useEffect(() => {
+    if (!pendingVerificationFollowUp || !canComposeInRoom) return;
+    const consumed = consumePendingVerificationFollowUp(
+      verificationFollowUpScope,
+      pendingVerificationFollowUp.id,
+    );
+    if (!consumed) return;
+    if (
+      !interactions.selectedContextMessages.some(
+        (item) => item.id === consumed.message.id,
+      )
+    ) {
+      interactions.holdReply(consumed.message);
+    }
+    interactions.composerRef.current?.focus();
+  }, [
+    canComposeInRoom,
+    interactions,
+    pendingVerificationFollowUp,
+    verificationFollowUpScope,
+  ]);
 
   useEffect(() => {
     if (!recoveredEditEntry || recoveredEditEntry.status !== "pending") return;
@@ -1557,7 +1609,6 @@ export function RoomChatComposerSection({
         {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
         {mode?.simple && (
           <>
-            <mode.Invitation busy={!allowOtherSuggestions} />
             <Suspense fallback={null}>
               <SimpleModeCheckupNotice
                 busy={suggestionBusy}
@@ -1791,6 +1842,7 @@ export function RoomChatComposerSection({
                 </Suspense>
                 <Suspense fallback={null}>
                   <ComposerNetwork
+                    hideWhenIdle={!layoutPolicy.showIdleComposerNetworkPill}
                     localInference={privacyChannel.kind === "local"}
                     model={directAgentRegistration?.runtime?.model ?? undefined}
                     client={client}

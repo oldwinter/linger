@@ -12,6 +12,30 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 )
 
+func TestCliToolsViewOptionalEnums(t *testing.T) {
+	entry := map[string]any{
+		"id": "gh", "binary": "gh", "display_name": "GitHub CLI", "category": "code",
+		"auth_state": "unknown", "sandbox_reachability": "not_installed", "supported_installers": []string{"brew"},
+	}
+	status := map[string]any{
+		"checked_at": time.Now().UTC(), "os": "darwin", "airgap_enabled": true,
+		"prerequisites": map[string]any{}, "tools": []any{entry},
+	}
+	if cliToolsView(cliToolsStatus, status) == nil {
+		t.Fatal("rejected absent optional fields")
+	}
+	for key, valid := range map[string]string{"context_source": "all_cli", "preferred_installer": "brew", "install_blocked_reason": "airgap"} {
+		entry[key] = "invalid"
+		if cliToolsView(cliToolsStatus, status) != nil {
+			t.Errorf("accepted invalid %s", key)
+		}
+		entry[key] = valid
+		if cliToolsView(cliToolsStatus, status) == nil {
+			t.Fatalf("rejected valid %s", key)
+		}
+	}
+}
+
 func TestCliToolsOwnerControl(t *testing.T) {
 	now := time.Now().UTC()
 	computers := map[string]agentruntimestate.LocalComputer{}

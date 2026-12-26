@@ -972,6 +972,9 @@ func (l *Library) releaseLoadReservation(res *loadReservation) {
 // automatic load (just cancelled by the manual start fence) still settles.
 func (l *Library) waitForLoadReservation(ctx context.Context, modelID, owner string, out **loadReservation) bool {
 	for {
+		if ctx.Err() != nil || l.ctx.Err() != nil {
+			return false
+		}
 		l.mu.Lock()
 		if res, ok := l.tryAcquireLoadReservationLocked(modelID, owner); ok {
 			*out = res
@@ -1714,6 +1717,30 @@ type backendLoadOptions struct {
 	// bindingSlot, when set, holds the immutable (gen, exited, done)
 	// captured at backend admission for corrective drain binding.
 	bindingSlot *asyncLoadBindingSlot
+	// presetGen fences activeLoadedPresets commits so a cancelled/rolled-back
+	// reload whose background POST finishes late can never overwrite the
+	// rolled-back frozen snapshot.
+	presetGen    uint64
+	usePresetGen bool
+	// explicitPreset binds an immutable caller-selected candidate preset (or
+	// nil for clean defaults) when useExplicitPreset is true so queued
+	// immediate reloads never re-read later deferred disk writes.
+	explicitPreset    *ModelPreset
+	useExplicitPreset bool
+	// preAppliedOMLX / preAppliedOMLXEpoch record whether an outer immediate
+	// transaction already pre-applied process tuning to the managed oMLX
+	// backend and the exact TuningEpoch() observed inside b.tuningMu (which
+	// may legitimately be 0 when the backend started at defaults and no guard
+	// mutation was needed). Keeping the boolean separate from the epoch ensures
+	// a queued attempt always checks whether a newer sibling ActionLoad updated
+	// tuningEpoch before loading, and never re-applies defaults over a newer
+	// owner.
+	preAppliedOMLX      bool
+	preAppliedOMLXEpoch uint64
+	// reloadCapture, when non-nil, captures per-backend context/tuning tokens
+	// and post-invalidation preset generation under its own mutex before
+	// runBackendLoadActionWithOptions delivers its answer.
+	reloadCapture *presetReloadCapture
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome

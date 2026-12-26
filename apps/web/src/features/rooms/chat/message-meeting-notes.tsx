@@ -6,7 +6,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -26,6 +26,7 @@ import type {
 import { CardBox, CardHeader } from "../cards/card-shell";
 import { captureQuickNotesQueryKey } from "../room-queries";
 import { chatMessages } from "./chat.messages";
+import { uxCoreChatW8bMessages as ux } from "./ux-core-chat-w8b.messages";
 
 export { captureQuickNotesQueryKey };
 /** How often a pending card looks again; the Room event usually comes first. */
@@ -61,6 +62,21 @@ export function MessageMeetingNotes({
   const [shownAt] = useState(() => Date.now());
   const [creatingLivePage, setCreatingLivePage] = useState(false);
   const [livePageDocId, setLivePageDocId] = useState<string | null>(null);
+  const [livePageError, setLivePageError] = useState<string | null>(null);
+  const creatingLivePageRef = useRef(false);
+  const mountedRef = useRef(true);
+  const errorTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (errorTimerRef.current !== null) {
+        window.clearTimeout(errorTimerRef.current);
+        errorTimerRef.current = null;
+      }
+    };
+  }, []);
   const capture = useQuery({
     queryFn: () =>
       teamHubData(
@@ -103,6 +119,7 @@ export function MessageMeetingNotes({
 
   async function handleCreateQuickNotesLivePage() {
     if (
+      creatingLivePageRef.current ||
       creatingLivePage ||
       !notes ||
       notes.state !== "ready" ||
@@ -111,7 +128,9 @@ export function MessageMeetingNotes({
     ) {
       return;
     }
+    creatingLivePageRef.current = true;
     setCreatingLivePage(true);
+    setLivePageError(null);
     try {
       const syntheticTranscript = noteSections.flatMap((section, sIdx) =>
         (Array.isArray(section?.bullets) ? section.bullets : []).map(
@@ -145,11 +164,25 @@ export function MessageMeetingNotes({
         fileName: `meeting-notes-${segment.capture_id.slice(0, 8)}.html`,
         html,
       });
+      if (!mountedRef.current) return;
       setLivePageDocId(doc.id);
     } catch {
-      // Non-blocking quick export; full meeting page link remains available below.
+      if (!mountedRef.current) return;
+      setLivePageError(t(ux.quickNotesLivePageFailed));
+      if (errorTimerRef.current !== null) {
+        window.clearTimeout(errorTimerRef.current);
+      }
+      errorTimerRef.current = window.setTimeout(() => {
+        errorTimerRef.current = null;
+        if (mountedRef.current) {
+          setLivePageError(null);
+        }
+      }, 6_000);
     } finally {
-      setCreatingLivePage(false);
+      creatingLivePageRef.current = false;
+      if (mountedRef.current) {
+        setCreatingLivePage(false);
+      }
     }
   }
 
@@ -239,6 +272,11 @@ export function MessageMeetingNotes({
                 </span>
               </button>
             )}
+            {livePageError ? (
+              <p className="w-full text-xs text-app-danger" role="alert">
+                {livePageError}
+              </p>
+            ) : null}
           </div>
         </div>
       ) : (

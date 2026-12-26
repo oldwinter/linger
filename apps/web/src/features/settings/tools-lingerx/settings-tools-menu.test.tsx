@@ -290,7 +290,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(await screen.findByTestId("tool-panel-computer-use")).toBeVisible();
   });
 
-  it("keeps MCP, Skills, and Tools hidden by default in Simple Mode and deduplicates links when expanded", async () => {
+  it("keeps MCP, Skills, and Tools hidden in Everyday Mode and shows restrained switch cue", async () => {
     renderToolsSettings("/t/tenant-northstar/settings/general", {
       simple: true,
     });
@@ -301,19 +301,17 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(within(nav).queryByRole("link", { name: "MCP" })).toBeNull();
     expect(within(nav).queryByRole("link", { name: "Skills" })).toBeNull();
     expect(within(nav).queryByRole("link", { name: "Tools" })).toBeNull();
-
-    const toggle = screen.getByTestId("simple-settings-toggle-expert");
-    fireEvent.click(toggle);
-
-    expect(within(nav).getByRole("link", { name: "MCP" })).toBeVisible();
-    expect(within(nav).getByRole("link", { name: "Tools" })).toBeVisible();
+    expect(
+      screen.getByTestId("everyday-settings-switch-engineering"),
+    ).toBeVisible();
     const hrefs = within(nav)
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
+    expect(hrefs).toHaveLength(8);
     expect(new Set(hrefs).size).toBe(hrefs.length);
   });
 
-  it("hides MCP, Skills, and Tools from Settings search and Cmd+K places while collapsed in Simple Mode (P2-8)", async () => {
+  it("hides MCP, Skills, and Tools from Settings search and Cmd+K places in Everyday Mode (P2-8)", async () => {
     renderToolsSettings("/t/tenant-northstar/settings/general", {
       simple: true,
     });
@@ -329,9 +327,13 @@ describe("Settings Extensions & Tools two-level navigation", () => {
       expect(within(nav).getByRole("status")).toBeVisible();
     }
 
-    // Essential settings remain searchable in collapsed Simple Mode.
+    // All 8 Everyday settings remain searchable in Everyday Mode.
     fireEvent.change(searchBox, { target: { value: "models" } });
     expect(within(nav).getByRole("link", { name: "Models" })).toBeVisible();
+    fireEvent.change(searchBox, { target: { value: "voice" } });
+    expect(
+      within(nav).getByRole("link", { name: "Voice & Speech" }),
+    ).toBeVisible();
 
     // Cmd+K Simple Mode filter also hides mcp, skills, tools, and all tools-*.
     expect(isSearchPlaceVisibleInSimpleMode("mcp")).toBe(false);
@@ -340,16 +342,16 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(isSearchPlaceVisibleInSimpleMode("tools-web-search")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("models")).toBe(true);
 
-    // Even when collapsing from a deep-linked expert page (/settings/mcp or /settings/tools/web-search),
-    // search in collapsed Simple Mode never leaks MCP, Skills, Tools, or sub-tools.
+    // Even on a deep-linked expert page (/settings/tools/web-search),
+    // Everyday Settings search never leaks MCP, Skills, Tools, or sub-tools
+    // and displays the restrained engineering-route banner.
     cleanup();
     renderToolsSettings("/t/tenant-northstar/settings/tools/web-search", {
       simple: true,
     });
-    const collapsedToggle = await screen.findByTestId(
-      "simple-settings-toggle-expert",
-    );
-    fireEvent.click(collapsedToggle);
+    expect(
+      await screen.findByTestId("everyday-settings-engineering-banner"),
+    ).toBeVisible();
     const collapsedSearchBox = screen.getByRole("searchbox", {
       name: "Find settings",
     });

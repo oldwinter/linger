@@ -1061,15 +1061,26 @@ func run(args []string) (resultErr error) {
 			}
 			return client, true
 		},
-		WindowsGitBash:                daemonWindowsGitBash,
-		LocalModels:                   localModels,
-		LocalModelsStateDir:           localModelsStateDir,
-		DefaultIdleUnloadTTL:          idleUnloadTTL,
-		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:            downloadSourceFile,
-		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
-		DownloadSourceEnv:             baseProviderEnvironment,
-		AntigravityEnv:                currentProviderEnvironment,
+		WindowsGitBash:           daemonWindowsGitBash,
+		LocalModels:              localModels,
+		LocalModelsStateDir:      localModelsStateDir,
+		DefaultIdleUnloadTTL:     idleUnloadTTL,
+		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:       downloadSourceFile,
+		LegacyDownloadSourceFile: legacyDownloadSourceFile,
+		DownloadSourceEnv:        baseProviderEnvironment,
+		AntigravityEnv:           currentProviderEnvironment,
+		AntigravityCLIExecutable: func(ctx context.Context, _ map[string]string) string {
+			installed, ok, err := providerCatalog.Lookup(ctx, "antigravity")
+			if err != nil || !ok {
+				return ""
+			}
+			exe := strings.TrimSpace(installed.ExecutablePath)
+			if exe == "" || localworkspace.IsCustomAntigravityWrapperPath(exe, installed.ExecutableOverride) {
+				return ""
+			}
+			return exe
+		},
 		OnAntigravityRefreshRequested: antigravityRefreshRequester(runtimeRefreshTarget),
 		LocalSpeech:                   localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
@@ -1211,7 +1222,9 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
-			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{})
+			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{
+				IsMuted: localDaemon.IsHerdrCoreMuted,
+			})
 			resolveWatchClient := func() *herdrcore.Client {
 				if current := localDaemon.ResolveHerdrCoreWatchClient(); current != nil {
 					return current
@@ -1244,6 +1257,11 @@ func run(args []string) (resultErr error) {
 					return localDaemon.PublishHerdrCoreEvent(emitCtx, event)
 				},
 			)
+		}()
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			localDaemon.StartHerdrCoreUXLoops(subCtx)
 		}()
 		fullSubsystemsWG.Add(1)
 		go func() {
@@ -1345,12 +1363,19 @@ func run(args []string) (resultErr error) {
 			return computerconfig.UpdateLocalModelsBaseDirectory(absoluteConfig, newBaseDir)
 		},
 	})
-	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler)
+	localModelsPresetsHandler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        localModelsStateDir,
+		Library:         localModels,
+		BaseEnv:         environment,
+		OnResetDefaults: localDaemon.ResetLocalModelDefaults,
+	})
+	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler, localModelsPresetsHandler)
 	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, unifiedLocalModelsHandler)
 	if err != nil {
 		return err
 	}
 	defer closeControlServer()
+	storageManager.StartHistoryReclaimAutoHygiene(ctx)
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {

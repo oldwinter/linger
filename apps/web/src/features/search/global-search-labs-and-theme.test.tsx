@@ -106,15 +106,15 @@ describe("Global search Labs gating and Black theme copy", () => {
     const simpleQuickNav = screen.getByRole("region", {
       name: "Quick navigation",
     });
-    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(10);
+    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(12);
     expect(
-      within(simpleQuickNav).queryByRole("option", {
+      within(simpleQuickNav).getByRole("option", {
         name: "Bot FM & Briefing",
       }),
-    ).toBeNull();
+    ).toBeVisible();
     expect(
-      within(simpleQuickNav).queryByRole("option", { name: "World Radio" }),
-    ).toBeNull();
+      within(simpleQuickNav).getByRole("option", { name: "World Radio" }),
+    ).toBeVisible();
     expect(
       within(simpleQuickNav).queryByRole("option", { name: "Live Studio" }),
     ).toBeNull();

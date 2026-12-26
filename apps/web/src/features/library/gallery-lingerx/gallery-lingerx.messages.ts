@@ -1,0 +1,77 @@
+// Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
+
+import { defineMessages } from "@/i18n/messages";
+
+/** Cross-conversation image gallery inside Library. */
+export const galleryLingerxMessages = defineMessages("galleryLingerx", {
+  tabLabel: "Gallery",
+  sidebarLabel: "Image gallery",
+  filterLabel: "Gallery filters",
+  originFilterLabel: "Filter images by origin",
+  originGenerated: "AI generated",
+  originAll: "All images",
+  allConversations: "All conversations",
+  filterByConversation: "Filter by conversation",
+  searchLabel: "Search gallery images",
+  searchPlaceholder: "Search images or conversations…",
+  clearSearch: "Clear search",
+  imageCount: {
+    one: "{count} image",
+    other: "{count} images",
+  },
+  clearGallery: "Clear gallery",
+  clearGalleryConfirmTitle: "Clear gallery?",
+  clearGalleryConfirmBody:
+    "Images will only be hidden from this gallery. Every image stays untouched in its original conversation.",
+  clearGalleryConfirmAction: "Clear gallery",
+  clearGalleryDoneToast: {
+    one: "Hidden {count} image from the gallery.",
+    other: "Hidden {count} images from the gallery.",
+  },
+  clearGalleryEmptyToast: "No visible images to hide.",
+  clearGalleryFailedToast: "Could not clear the gallery. Try again.",
+  openLightbox: "Inspect {filename}",
+  backToConversation: "Back to conversation",
+  removeFromGallery: "Remove from gallery",
+  removeFromGalleryHint:
+    "Hidden from gallery only; kept in the original conversation.",
+  removedToast: "Removed from gallery. Original conversation unchanged.",
+  removeFailedToast: "Could not remove image from gallery.",
+  originBadgeGenerated: "AI",
+  imageUnavailable: "Preview unavailable",
+  loadingImage: "Loading image…",
+  loadingGallery: "Loading gallery…",
+  lightboxLabel: "Image preview: {filename}",
+  previousImage: "Previous image",
+  nextImage: "Next image",
+  zoomIn: "Zoom in",
+  zoomOut: "Zoom out",
+  actualSize: "1:1",
+  fitToScreen: "Fit",
+  annotateAndFollowUp: "Annotate & follow up",
+  downloadImage: "Download",
+  copyImage: "Copy",
+  copiedImageToast: "Image copied to clipboard.",
+  copyImageFailedToast: "Could not copy image.",
+  downloadFailedToast: "Could not download image.",
+  annotateUnavailableToast: "Unable to open annotation right now.",
+  annotateStagedToast: "Annotation staged in {room}.",
+  dimensionsLabel: "{width} × {height}",
+  positionCounter: "{current} / {total}",
+  emptyGeneratedTitle: "No AI images yet",
+  emptyGeneratedBody:
+    "Images you ask an assistant to create in conversations will gather here automatically.",
+  viewAllImages: "View all images",
+  emptyAllTitle: "No images yet",
+  emptyAllBody:
+    "Images created or shared in your conversations will gather here automatically.",
+  emptyFilteredTitle: "No matching images",
+  emptyFilteredBody: "Try another conversation filter or search term.",
+  resetFilters: "Reset filters",
+  loadMore: "Load more",
+  loadingMore: "Loading more images…",
+  loadFailed: "Could not load gallery images.",
+  loadMoreFailed:
+    "Could not load more images. Already loaded images remain available.",
+  retry: "Retry",
+});

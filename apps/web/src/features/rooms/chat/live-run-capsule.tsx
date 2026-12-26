@@ -17,6 +17,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { roomRunStatusesQueryOptions } from "../room-queries";
 import {
@@ -93,10 +94,13 @@ export function LiveRunDetailsPanel({
 }: LiveRunDetailsPanelProps) {
   const t = useT();
   const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const resolvedDisplayMode = resolveLiveRunDisplayMode(
     displayMode,
-    interfaceMode?.simple,
+    !layoutPolicy.showLiveRunCliDetails,
   );
+  const showCliDetails =
+    resolvedDisplayMode === "expert" && layoutPolicy.showLiveRunCliDetails;
   const technicalDetailsId = useId();
   const [expandedDetailsRunId, setExpandedDetailsRunId] = useState<
     string | null
@@ -324,7 +328,8 @@ export function LiveRunDetailsPanel({
               </span>
             ) : null}
           </div>
-          {waitingBackgroundSummary.openActivities.length > 0 ? (
+          {showCliDetails &&
+          waitingBackgroundSummary.openActivities.length > 0 ? (
             <ul className="space-y-1">
               {waitingBackgroundSummary.openActivities.map((activity) => {
                 const label = activity.panelLabel ?? activity.dockLabel;

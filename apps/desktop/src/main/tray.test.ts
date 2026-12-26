@@ -1292,10 +1292,14 @@ describe("TrayModule availability", () => {
         ?.enabled,
     ).toBe(false);
 
-    // Renderer reports "simple" -> radio items appear and clicking "Expert Mode" sends IPC.
+    // Renderer reports "simple" -> radio items appear and clicking "Engineering Mode" sends IPC.
     tray.setInterfaceMode("simple");
-    const simpleRadio = flatMenu().find((item) => item.label === "Simple Mode");
-    const expertRadio = flatMenu().find((item) => item.label === "Expert Mode");
+    const simpleRadio = flatMenu().find(
+      (item) => item.label === "Everyday Mode",
+    );
+    const expertRadio = flatMenu().find(
+      (item) => item.label === "Engineering Mode",
+    );
     expect(simpleRadio?.type).toBe("radio");
     expect(simpleRadio?.checked).toBe(true);
     expect(expertRadio?.checked).toBe(false);
@@ -1303,7 +1307,7 @@ describe("TrayModule availability", () => {
     expertRadio?.click?.(undefined as never, undefined, undefined as never);
     expect(send).toHaveBeenCalledWith(IPC.interfaceModeSetEvent, "expert");
     expect(
-      flatMenu().find((item) => item.label === "Expert Mode")?.checked,
+      flatMenu().find((item) => item.label === "Engineering Mode")?.checked,
     ).toBe(true);
 
     // Switching servers clears stale mode so another account is never mutated blindly.
@@ -1644,10 +1648,10 @@ describe("TrayModule availability", () => {
       flatOff.find((item) => item.label === "Dynamic Island HUD")?.icon,
     ).toMatchObject({ symbol: "capsule.inset.filled" });
     expect(
-      flatOff.find((item) => item.label === "Simple Mode")?.icon,
+      flatOff.find((item) => item.label === "Everyday Mode")?.icon,
     ).toMatchObject({ symbol: "leaf" });
     expect(
-      flatOff.find((item) => item.label === "Expert Mode")?.icon,
+      flatOff.find((item) => item.label === "Engineering Mode")?.icon,
     ).toMatchObject({ symbol: "slider.horizontal.3" });
 
     // Enabling Air-Gapped Mode preserves the airplane icon alongside checked: true.
@@ -2166,8 +2170,321 @@ describe("TrayModule availability", () => {
       expect(showGatewayConsole).toHaveBeenCalledWith({
         navigate: { tab: "settings", focusSection: "power-awake" },
       });
+
+      // Clicking Open Resource Manager in Gateway mode navigates to Gateway Console resources tab.
+      const openResourcesItem = items.find(
+        (item) => item.label === "Open Resource Manager…",
+      );
+      expect(openResourcesItem).toBeDefined();
+      openResourcesItem?.click?.(
+        undefined as never,
+        undefined,
+        undefined as never,
+      );
+      expect(showGatewayConsole).toHaveBeenCalledWith({
+        navigate: { tab: "resources" },
+      });
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("gates tray.setContextMenu while menu is open (menu-will-show / menu-will-close) and defers refresh cleanly until close", async () => {
+    const bus = new EventBus();
+    let runningCount = 0;
+    const getHealth = vi.fn(async () => ({
+      sampledAtMs: 1_765_000_000_000,
+      daemonReachable: true,
+      hostMemoryPressure: "normal" as const,
+      hostRamTotalBytes: 24 * 1024 ** 3,
+      hostRamAvailableBytes: 6.5 * 1024 ** 3,
+      hostRamUsedBytes: 17.5 * 1024 ** 3,
+      hostSwapUsedBytes: 0.4 * 1024 ** 3,
+      hostSwapTotalBytes: 8 * 1024 ** 3,
+      hostCompressedBytes: 1 * 1024 ** 3,
+      loadAvg: [1, 1, 1] as const,
+      activeOperationsCount: 0,
+      parkedResidentsCount: 0,
+      loadedModelsCount: 0,
+      knownOrphanCount: 0,
+      knownOrphanBytes: 0,
+      reclaimableEstimateBytes: 0,
+      backpressureActive: false,
+      electronMemoryBytes: 300 * 1024 ** 2,
+      nativeServicesMemoryBytes: 200 * 1024 ** 2,
+      totalLingerXMemoryBytes: 500 * 1024 ** 2,
+    }));
+    const tray = new TrayModule({ quit: () => {} });
+    tray.setResourceManager({
+      getCachedHealth: () => undefined,
+      getHealth,
+      runAction: vi.fn(),
+    } as never);
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: runningCount > 0 ? "busy" : "online",
+            label: runningCount > 0 ? "Running 1 Task" : "Online · Idle",
+            running: runningCount,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({ trayActivity: null }),
+          refreshIfStale: vi.fn(async () => undefined),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    try {
+      const mockTray = state.trays.at(-1)!;
+      const openMenu = state.builtMenus.at(-1)!;
+      mockTray.setContextMenu.mockClear();
+
+      // Opening menu sets #menuOpen = true and refreshes health with 5s maxAgeMs.
+      openMenu.emit("menu-will-show");
+      expect(getHealth).toHaveBeenCalledWith({ maxAgeMs: 5_000 });
+
+      // State updates while menu is open MUST NOT call tray.setContextMenu!
+      runningCount = 1;
+      bus.emit("status.changed", {
+        tone: "busy",
+        label: "Running 1 Task",
+      });
+      expect(mockTray.setContextMenu).not.toHaveBeenCalled();
+
+      // Closing menu flushes the deferred refresh exactly once.
+      openMenu.emit("menu-will-close");
+      expect(mockTray.setContextMenu).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("polls resource health every 15s in the background, handles Keep Awake mode & low-battery toggles, and emits native relief notifications", async () => {
+    vi.useFakeTimers();
+    try {
+      const bus = new EventBus();
+      const notifications: Array<{ title: string; body: string }> = [];
+      let awakeSnapshot = {
+        mode: "prevent-app-suspension" as
+          | "prevent-app-suspension"
+          | "prevent-display-sleep"
+          | "off",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "idle" as "idle" | "off",
+        blocking: false,
+        blockingMode: null,
+        activeRunCount: 0,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 90,
+          isLow: false,
+        },
+        debouncingRelease: false,
+      };
+      const updatePreferences = vi.fn((patch: Record<string, unknown>) => {
+        awakeSnapshot = {
+          ...awakeSnapshot,
+          ...(patch.mode
+            ? {
+                mode: patch.mode as typeof awakeSnapshot.mode,
+                effectiveState: patch.mode === "off" ? "off" : "idle",
+              }
+            : {}),
+          ...(typeof patch.pauseOnLowBattery === "boolean"
+            ? { pauseOnLowBattery: patch.pauseOnLowBattery }
+            : {}),
+        };
+        bus.emit("power-awake.changed", awakeSnapshot);
+        return awakeSnapshot;
+      });
+
+      const getHealth = vi.fn(async () => ({
+        sampledAtMs: 1_765_000_000_000,
+        daemonReachable: true,
+        hostMemoryPressure: "normal" as const,
+        hostRamTotalBytes: 24 * 1024 ** 3,
+        hostRamAvailableBytes: 6.5 * 1024 ** 3,
+        hostRamUsedBytes: 17.5 * 1024 ** 3,
+        hostSwapUsedBytes: 0.4 * 1024 ** 3,
+        hostSwapTotalBytes: 8 * 1024 ** 3,
+        hostCompressedBytes: 1 * 1024 ** 3,
+        loadAvg: [1, 1, 1] as const,
+        activeOperationsCount: 0,
+        parkedResidentsCount: 0,
+        loadedModelsCount: 0,
+        knownOrphanCount: 0,
+        knownOrphanBytes: 0,
+        reclaimableEstimateBytes: 480 * 1024 ** 2,
+        backpressureActive: false,
+        electronMemoryBytes: 300 * 1024 ** 2,
+        nativeServicesMemoryBytes: 200 * 1024 ** 2,
+        totalLingerXMemoryBytes: 500 * 1024 ** 2,
+      }));
+      const runAction = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          action: "one_click_relief",
+          affectedCount: 2,
+          reclaimedBytesEstimate: 480 * 1024 ** 2,
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          action: "one_click_relief",
+          affectedCount: 0,
+          reclaimedBytesEstimate: 0,
+        })
+        .mockRejectedValueOnce(new Error("daemon disconnected"));
+
+      const tray = new TrayModule({
+        quit: () => {},
+        showNotification: (title, body) => notifications.push({ title, body }),
+      });
+      tray.setResourceManager({
+        getCachedHealth: () => undefined,
+        getHealth,
+        runAction,
+      } as never);
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          new LanguageModule({ systemLanguages: () => ["en-US"] }),
+          {
+            ...stubModule("ComputerDaemon"),
+            computerUseApps: () => [],
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({
+              tone: "online",
+              label: "Online · Idle",
+              running: 0,
+            }),
+          } as never,
+          { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+          {
+            ...stubModule("PowerAwakeGuard"),
+            snapshot: () => awakeSnapshot,
+            updatePreferences,
+          } as never,
+          {
+            ...stubModule("PocketHandoff"),
+            snapshot: () => ({ trayActivity: null }),
+          } as never,
+          stubModule("Enrollment"),
+          stubModule("QuickNote"),
+          {
+            ...stubModule("Updater"),
+            state: () => ({ kind: "idle" }),
+          } as never,
+          { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+          tray,
+        ],
+        { computerId: "cmp-1" },
+        bus,
+      );
+
+      await host.start();
+      try {
+        // Initial health poll on start + 15s background polling.
+        expect(getHealth).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(getHealth).toHaveBeenCalledTimes(2);
+        expect(getHealth).toHaveBeenLastCalledWith({ maxAgeMs: 5_000 });
+
+        // Click Keep Awake display-sleep radio option & low-battery checkbox.
+        const flat1 = flattenElectronMenu(
+          state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+        );
+        const displayRadio = flat1.find(
+          (i) => i.label === "Also Keep Display Awake",
+        );
+        expect(displayRadio?.type).toBe("radio");
+        displayRadio?.click?.(
+          undefined as never,
+          undefined,
+          undefined as never,
+        );
+        expect(updatePreferences).toHaveBeenCalledWith({
+          mode: "prevent-display-sleep",
+        });
+
+        const lowBattCheckbox = flat1.find(
+          (i) => i.label === "Pause Automatically on Low Battery (< 20%)",
+        );
+        expect(lowBattCheckbox?.type).toBe("checkbox");
+        lowBattCheckbox?.click?.(
+          undefined as never,
+          undefined,
+          undefined as never,
+        );
+        expect(updatePreferences).toHaveBeenCalledWith({
+          pauseOnLowBattery: false,
+        });
+
+        // Click Free Background Memory: 1) reclaimed 480 MB, 2) already clean, 3) error caught cleanly.
+        const reliefItem = flat1.find(
+          (i) => i.label === "Free Background Memory",
+        );
+        expect(reliefItem).toBeDefined();
+
+        reliefItem?.click?.(undefined as never, undefined, undefined as never);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(notifications.at(-1)).toEqual({
+          title: "Background Memory Freed",
+          body: "Freed about 480 MB without interrupting active chats.",
+        });
+
+        reliefItem?.click?.(undefined as never, undefined, undefined as never);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(notifications.at(-1)).toEqual({
+          title: "Background Memory Freed",
+          body: "Memory is already clean.",
+        });
+
+        reliefItem?.click?.(undefined as never, undefined, undefined as never);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(notifications.at(-1)).toEqual({
+          title: "Memory Relief Failed",
+          body: "Could not free background memory right now. Try again in Resource Manager.",
+        });
+      } finally {
+        await host.stop("quit");
+      }
+
+      // Timer MUST be cleared after stop().
+      const countAfterStop = getHealth.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(getHealth).toHaveBeenCalledTimes(countAfterStop);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -93,6 +93,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Live Web and Desktop terminal view synchronization via server-sent events.
   - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/image/{name}
+    operation_id: getHerdrCoreImage
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Authenticated content-addressed transcript image endpoint for Web and Desktop conversation viewers.
+  - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/machines
     operation_id: listHerdrCoreMachines
     domain: computer
@@ -154,6 +161,27 @@ operations:
       - hc
       - get
     server_action: call_herdr_core
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation
+    operation_id: getHerdrCoreTerminalConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Paginated coding-assistant transcript timeline for Web and Desktop conversation viewers.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation/stream
+    operation_id: streamHerdrCoreTerminalConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Live SSE transcript stream for Web and Desktop conversation viewers.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/terminal/conversation/subagent
+    operation_id: getHerdrCoreTerminalSubagentConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Paginated child subagent transcript drill-down for Web and Desktop conversation viewers.
   - method: POST
     path: /api/v1/computers/{computerId}/herdr-core/terminal/interrupt
     operation_id: interruptHerdrCoreTerminal
@@ -298,6 +326,181 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/archive
+    operation_id: listHerdrCoreArchive
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop Herdr archive and read-only past-session browser.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/archive
+    operation_id: createHerdrCoreArchive
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop Herdr terminal archiving into LingerX state.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/archive/conversation
+    operation_id: getHerdrCoreArchiveConversation
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop zero-terminal redacted archive transcript preview.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/archive/reopen
+    operation_id: reopenHerdrCoreArchive
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop Herdr archived/past session reopen workflow.
+  - method: DELETE
+    path: /api/v1/computers/{computerId}/herdr-core/archive/{id}
+    operation_id: deleteHerdrCoreArchive
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only deletion of internal LingerX archive records (never touches external files).
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/branch
+    operation_id: branchHerdrCoreSession
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop non-destructive session branch fork.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/landed
+    operation_id: checkHerdrCoreLanded
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop zero-write Git branch landed status badge.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/models
+    operation_id: listHerdrCoreModels
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop SWR-cached Herdr agent model and effort picker.
+  - method: PUT
+    path: /api/v1/computers/{computerId}/herdr-core/mutes
+    operation_id: updateHerdrCoreMutes
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop per-pane and workspace phone push mute toggle.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/permission-mode
+    operation_id: setHerdrCorePermissionMode
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop unified terminal permission mode toggle.
+  - method: PUT
+    path: /api/v1/computers/{computerId}/herdr-core/pins
+    operation_id: updateHerdrCorePins
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop cross-device synced terminal pin toggle.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/recap
+    operation_id: getHerdrCoreRecap
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop return recap card when returning after 5+ minutes away.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/recap
+    operation_id: generateHerdrCoreRecap
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop on-demand return recap generation.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/replies
+    operation_id: suggestHerdrCoreReplies
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop quick reply chip suggestions.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/rewind
+    operation_id: executeHerdrCoreRewind
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop shadow Git checkpoint rewind with mandatory undo snapshot.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/rewind/points
+    operation_id: listHerdrCoreRewindPoints
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop shadow Git checkpoint timeline selector.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/rewind/preview
+    operation_id: previewHerdrCoreRewind
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop shadow Git rewind diff preview.
+  - method: DELETE
+    path: /api/v1/computers/{computerId}/herdr-core/schedule-resume
+    operation_id: deleteHerdrCoreScheduledResume
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop cancel quota auto-resume timer.
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/schedule-resume
+    operation_id: scheduleHerdrCoreResume
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop quota auto-resume timer scheduling and snooze.
+  - method: DELETE
+    path: /api/v1/computers/{computerId}/herdr-core/scheduled-send
+    operation_id: deleteHerdrCoreScheduledSend
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop cancel scheduled terminal sends.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/scheduled-send
+    operation_id: listHerdrCoreScheduledSends
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop scheduled terminal send queue viewer.
+  - method: PUT
+    path: /api/v1/computers/{computerId}/herdr-core/scheduled-send
+    operation_id: putHerdrCoreScheduledSend
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop scheduled terminal send composer.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/search
+    operation_id: searchHerdrCoreSessions
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop cross-session full-text search overlay.
+  - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/sleep-settings
+    operation_id: getHerdrCoreSleepSettings
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Web/Desktop opt-in tiered sleep settings view.
+  - method: PUT
+    path: /api/v1/computers/{computerId}/herdr-core/sleep-settings
+    operation_id: updateHerdrCoreSleepSettings
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-only Web/Desktop opt-in tiered sleep and PTY emergency archive toggle.
   - method: POST
     path: /channels/v1/{provider}/{relayRouteId}
     operation_id: receiveExternalChannelCallback
@@ -2389,6 +2592,27 @@ operations:
       - inbox
       - unsnooze
     server_action: inbox_needs_you_unsnooze
+  - method: GET
+    path: /v0/tenants/{tenantId}/library/gallery
+    operation_id: listLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Library masonry image gallery browse and filter surface.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/clear
+    operation_id: clearLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
+    operation_id: hideLibraryGalleryImage
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction

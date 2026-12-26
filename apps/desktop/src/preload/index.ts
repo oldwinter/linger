@@ -26,6 +26,7 @@ import {
   type OpenKitchenSnapshot,
   type PowerAwakeStateSnapshot,
   type PreviewViewState,
+  type WatchPipDesktopState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
 import type {
@@ -46,6 +47,7 @@ import {
   type TeachTaskSessionSnapshot,
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
+import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -685,6 +687,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
     resetDefaults: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
+    getModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxGetModelPreset, request),
+    saveModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxSaveModelPreset, request),
+    deleteModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxDeleteModelPreset, request),
     getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
     preflightRelocate: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),
@@ -774,6 +782,25 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  watchPip: {
+    getState: () => ipcRenderer.invoke(IPC.watchPipGetState),
+    updatePreferences: (patch) =>
+      ipcRenderer.invoke(IPC.watchPipUpdatePreferences, patch),
+    open: (sessionId) => ipcRenderer.invoke(IPC.watchPipOpen, sessionId),
+    close: (sessionId) => ipcRenderer.invoke(IPC.watchPipClose, sessionId),
+    resetPosition: () => ipcRenderer.invoke(IPC.watchPipResetPosition),
+    setExpandedModalSession: (sessionId) =>
+      ipcRenderer.invoke(IPC.watchPipSetExpandedModalSession, sessionId),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: WatchPipDesktopState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.watchPipStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.watchPipStateEvent, listener);
+      };
+    },
+  },
+  soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);

@@ -126,7 +126,7 @@ describe("Experimental features (Labs)", () => {
     ]);
     for (const def of EXPERIMENTAL_FEATURES) {
       expect(def.defaultEnabled).toBe(false);
-      expect(def.allowInSimpleMode).toBe(false);
+      expect(def.allowInSimpleMode).toBe(def.id === "voice-companion-bot-fm");
     }
     expect(experimentalFeatureForNavItem("studio")).toBe("live-studio");
     expect(experimentalFeatureForNavItem("briefing")).toBe(
@@ -235,7 +235,8 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("nav-studio").textContent).toBe("true");
     expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
 
-    // Switching to Simple Mode hides all experimental entries while keeping raw state intact.
+    // Switching to Everyday Mode hides engineering-only labs (Instant Replay, Live Studio)
+    // while honoring the user's Labs toggle for Everyday-friendly Voice Companion / World Radio.
     rerender(
       <InterfaceContext value={createInterfaceContextValue(true)}>
         <ExperimentalFeaturesProvider accountId="acct_sync">
@@ -248,7 +249,7 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("effective").textContent).toBe("false");
     expect(screen.queryByTestId("gated-child")).toBeNull();
     expect(screen.getByTestId("nav-studio").textContent).toBe("false");
-    expect(screen.getByTestId("jump-briefing").textContent).toBe("false");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
   });
 
   it("renders Settings -> Experimental features with live toggle, Open link, Disable all + Undo, and preserves feature data", () => {

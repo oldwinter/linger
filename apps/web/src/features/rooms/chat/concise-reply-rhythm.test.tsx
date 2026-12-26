@@ -17,12 +17,12 @@ afterEach(() => {
 });
 
 describe("Simple Mode concise reply rhythm", () => {
-  it("defaults to concise per account and persists toggles cleanly", () => {
-    expect(readReplyRhythm("acc-1")).toBe("concise");
-    writeReplyRhythm("acc-1", "detailed");
-    expect(localStorage.getItem(rhythmStorageKey("acc-1"))).toBe("detailed");
+  it("defaults to natural detailed reading per account and persists toggles cleanly", () => {
     expect(readReplyRhythm("acc-1")).toBe("detailed");
-    expect(readReplyRhythm("acc-2")).toBe("concise");
+    writeReplyRhythm("acc-1", "concise");
+    expect(localStorage.getItem(rhythmStorageKey("acc-1"))).toBe("concise");
+    expect(readReplyRhythm("acc-1")).toBe("concise");
+    expect(readReplyRhythm("acc-2")).toBe("detailed");
   });
 
   it("keeps short direct replies inline without unnecessary folding", () => {

@@ -68,11 +68,18 @@ func (c *TerminalEnvironmentCache) SetNPMGlobalBin(bin string) {
 func (c *TerminalEnvironmentCache) publishPath(resolved map[string]string) {
 	path := resolved["PATH"]
 	if bin := c.npmBin.Load(); bin != nil {
-		paths := append(filepath.SplitList(path), *bin)
-		path = strings.Join(deduplicatePathEntries(paths), string(os.PathListSeparator))
+		path = appendNPMBin(path, *bin, runtime.GOOS)
 		resolved["PATH"] = path
 	}
 	c.resolvedPath.Store(&path)
+}
+
+func appendNPMBin(path, bin, platform string) string {
+	if platform == "windows" {
+		return AppendWindowsSearchPath(path, bin)
+	}
+	paths := append(filepath.SplitList(path), bin)
+	return strings.Join(deduplicatePathEntries(paths), string(os.PathListSeparator))
 }
 
 // TerminalEnvironmentCache caches the login-shell PATH and shell directory

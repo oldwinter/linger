@@ -575,6 +575,7 @@ export function WebhooksManagementSection({
               </div>
             </div>
             <Button
+              data-voice-risk="never"
               onClick={() => setRevealedSecret(null)}
               size="compact"
               tone="secondary"
@@ -876,6 +877,7 @@ export function WebhooksManagementSection({
                       })}
                       checked={endpoint.enabled}
                       className="agent-connector-switch"
+                      data-voice-risk="never"
                       disabled={togglingThis}
                       onChange={(event) => {
                         const nextEnabled = event.target.checked;
@@ -1008,7 +1010,6 @@ export function WebhooksManagementSection({
                         { name: endpoint.name },
                       )}
                       data-testid={`webhook-deliveries-toggle-${endpoint.id}`}
-                      data-voice-close
                       onClick={() =>
                         setExpandedDeliveriesId((current) =>
                           current === endpoint.id ? null : endpoint.id,
@@ -1030,6 +1031,7 @@ export function WebhooksManagementSection({
                         name: endpoint.name,
                       })}
                       data-testid={`webhook-rotate-${endpoint.id}`}
+                      data-voice-risk="never"
                       onClick={() => {
                         setRotateError(null);
                         setRotatingEndpoint(endpoint);

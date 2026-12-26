@@ -912,3 +912,239 @@ func TestCleanupSkips0400SubdirAndIncompleteContextViewsNeverCached(t *testing.T
 		t.Fatalf("incomplete summary must not be cached: cached=%v scans=%d", s2.Cached, scans.Load())
 	}
 }
+
+func TestSummaryIsolatesHeavyBudgetFromFastReclaimableAndCachesWithoutThrashing(t *testing.T) {
+	stateDir := t.TempDir()
+
+	// Fast reclaimable categories: runtime-homes (6000), operation-tmp (5000), computer-tools (4000).
+	idleDigest := strings.Repeat("d", 64)
+	writeBytes(t, filepath.Join(stateDir, "runtime-homes", "codex", idleDigest, "stale.bin"), 6_000)
+
+	staleOpDir := filepath.Join(stateDir, "operation-tmp", workspace.TaskTempDirPrefix+"iso001")
+	if err := os.MkdirAll(staleOpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := workspace.LockTaskTempDir(staleOpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace.ReleaseTaskTempLock(lock)
+	writeBytes(t, filepath.Join(staleOpDir, "leftover.bin"), 5_000)
+
+	catalogDir := filepath.Join(stateDir, "computer-tools", "catalog")
+	writeStaleBytes(t, filepath.Join(catalogDir, "old.bin"), 4_000, 30*time.Minute)
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(catalogDir, old, old)
+
+	// Huge task-workspaces tree (200 files) that exceeds MaxScanEntries (80).
+	hugeTaskDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_huge")
+	for i := range 200 {
+		writeBytes(t, filepath.Join(hugeTaskDir, fmt.Sprintf("f_%03d.dat", i)), 128)
+	}
+
+	var scanCount atomic.Int32
+	svc := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		MaxScanEntries:       80,
+		CacheTTL:             30 * time.Second,
+		TransientGraceWindow: 10 * time.Minute,
+		OnScanExecuted:       func() { scanCount.Add(1) },
+	})
+
+	first, err := svc.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("first Summary: %v", err)
+	}
+	catByKey := make(map[string]StorageDirectoryStat, len(first.Categories))
+	for _, cat := range first.Categories {
+		catByKey[cat.Key] = cat
+	}
+	for _, fastKey := range []string{"operation_tmp", "runtime_homes", "computer_tools"} {
+		if catByKey[fastKey].Truncated {
+			t.Fatalf("fast reclaimable category %s was starved by task_workspaces: %+v", fastKey, catByKey[fastKey])
+		}
+	}
+	if catByKey["operation_tmp"].ReclaimableBytes != 5_000 {
+		t.Fatalf("operation_tmp ReclaimableBytes=%d want 5000", catByKey["operation_tmp"].ReclaimableBytes)
+	}
+	if catByKey["runtime_homes"].ReclaimableBytes != 6_000 {
+		t.Fatalf("runtime_homes ReclaimableBytes=%d want 6000", catByKey["runtime_homes"].ReclaimableBytes)
+	}
+	if catByKey["computer_tools"].ReclaimableBytes != 4_000 {
+		t.Fatalf("computer_tools ReclaimableBytes=%d want 4000", catByKey["computer_tools"].ReclaimableBytes)
+	}
+	if first.ReclaimableBytes != 15_000 {
+		t.Fatalf("ReclaimableBytes=%d want 15000", first.ReclaimableBytes)
+	}
+	if !catByKey["task_workspaces"].Truncated || !first.Truncated {
+		t.Fatalf("expected task_workspaces and summary to report Truncated=true: cat=%+v summary=%v", catByKey["task_workspaces"], first.Truncated)
+	}
+
+	// Second non-forced poll within 30s TTL must hit cache instead of thrashing disk.
+	second, err := svc.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("second Summary: %v", err)
+	}
+	if !second.Cached || scanCount.Load() != 1 {
+		t.Fatalf("heavy-only budget cap should be cached for TTL to prevent poll thrash: cached=%v scans=%d", second.Cached, scanCount.Load())
+	}
+
+	// Force refresh still rescans immediately.
+	third, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("third Summary: %v", err)
+	}
+	if third.Cached || scanCount.Load() != 2 {
+		t.Fatalf("forceRefresh should rescan: cached=%v scans=%d", third.Cached, scanCount.Load())
+	}
+
+	// Also prove a huge context-views tree hits its own isolated cap without starving task-workspaces.
+	stateDir2 := t.TempDir()
+	for i := range 200 {
+		writeBytes(t, filepath.Join(stateDir2, "context-views", "ctx_huge", fmt.Sprintf("f_%03d.bin", i)), 64)
+	}
+	smallTaskFile := filepath.Join(stateDir2, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_small", "out.bin")
+	writeBytes(t, smallTaskFile, 2_048)
+
+	svc2 := NewService(Dependencies{
+		StateDirectory: stateDir2,
+		MaxScanEntries: 100,
+	})
+	sum2, err := svc2.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("svc2 Summary: %v", err)
+	}
+	cats2 := make(map[string]StorageDirectoryStat, len(sum2.Categories))
+	for _, cat := range sum2.Categories {
+		cats2[cat.Key] = cat
+	}
+	if !cats2["context_views"].Truncated {
+		t.Fatalf("expected context_views to hit its isolated cap, got %+v", cats2["context_views"])
+	}
+	if cats2["task_workspaces"].Truncated || cats2["task_workspaces"].Bytes != 2_048 {
+		t.Fatalf("context_views starved task_workspaces: %+v", cats2["task_workspaces"])
+	}
+}
+
+func TestSummaryTaskWorkspacesPerWorkitemBreakdownAndSymlinkSafety(t *testing.T) {
+	stateDir := t.TempDir()
+	outsideDir := t.TempDir()
+	writeBytes(t, filepath.Join(outsideDir, "secret.bin"), 100_000)
+
+	tasksBase := filepath.Join(stateDir, "task-workspaces", "tenants", "tenant_hash_1", "agents", "agent_hash_1", "rooms", "room_hash_1", "tasks")
+	writeBytes(t, filepath.Join(tasksBase, "workitem_alpha", "report.bin"), 50_000)
+	writeBytes(t, filepath.Join(tasksBase, "workitem_beta", "chart.bin"), 20_000)
+	writeBytes(t, filepath.Join(tasksBase, "workitem_gamma", "notes.txt"), 10_000)
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideDir, filepath.Join(tasksBase, "workitem_symlink_escape")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := NewService(Dependencies{StateDirectory: stateDir})
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+
+	var twStat StorageDirectoryStat
+	for _, cat := range summary.Categories {
+		if cat.Key == "task_workspaces" {
+			twStat = cat
+			break
+		}
+	}
+	if twStat.Bytes != 80_000 || twStat.ReclaimableBytes != 0 {
+		t.Fatalf("task_workspaces stat = %+v, want bytes=80000 reclaimable=0", twStat)
+	}
+
+	found := make(map[string]ContextUsageItem)
+	for _, item := range summary.Contexts {
+		if item.ID == "tenants" || item.Label == "tenants" {
+			t.Fatalf("task_workspaces collapsed into opaque 'tenants' entry: %+v", item)
+		}
+		if item.Category == "task_workspaces" {
+			found[item.Label] = item
+		}
+	}
+	for label, wantBytes := range map[string]int64{
+		"workitem_alpha": 50_000,
+		"workitem_beta":  20_000,
+		"workitem_gamma": 10_000,
+	} {
+		item, ok := found[label]
+		if !ok {
+			t.Fatalf("missing per-task context entry for %s (got %+v)", label, summary.Contexts)
+		}
+		if item.Bytes != wantBytes || item.ReclaimableBytes != 0 || item.UpdatedAtMs <= 0 {
+			t.Fatalf("task entry %s = %+v, want bytes=%d reclaimable=0 updated>0", label, item, wantBytes)
+		}
+		if !strings.HasSuffix(item.ID, "/tasks/"+label) {
+			t.Fatalf("task entry %s ID=%q, expected relative task path suffix", label, item.ID)
+		}
+	}
+	if _, escaped := found["workitem_symlink_escape"]; escaped {
+		t.Fatalf("symlinked workitem escaped into Contexts: %+v", found["workitem_symlink_escape"])
+	}
+}
+
+func TestSummaryAccountsForContextViewsSQLiteSidecars(t *testing.T) {
+	stateDir := t.TempDir()
+	writeBytes(t, filepath.Join(stateDir, "context-views", "ctx_001", "memo.txt"), 1_000)
+	writeBytes(t, filepath.Join(stateDir, "context-views.sqlite"), 30_000)
+	writeBytes(t, filepath.Join(stateDir, "context-views.sqlite-wal"), 12_000)
+	writeBytes(t, filepath.Join(stateDir, "context-views.sqlite-shm"), 4_096)
+
+	svc := NewService(Dependencies{StateDirectory: stateDir})
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+
+	var cvStat StorageDirectoryStat
+	for _, cat := range summary.Categories {
+		if cat.Key == "context_views" {
+			cvStat = cat
+			break
+		}
+	}
+	const wantTotal = 1_000 + 30_000 + 12_000 + 4_096
+	if cvStat.Bytes != wantTotal || cvStat.ReclaimableBytes != 0 || !cvStat.Exists {
+		t.Fatalf("context_views stat = %+v, want bytes=%d reclaimable=0 exists=true", cvStat, wantTotal)
+	}
+	if summary.TotalBytes != wantTotal {
+		t.Fatalf("summary.TotalBytes=%d want %d", summary.TotalBytes, wantTotal)
+	}
+
+	var foundDB *ContextUsageItem
+	for i := range summary.Contexts {
+		if summary.Contexts[i].ID == "context-views.sqlite" {
+			foundDB = &summary.Contexts[i]
+			break
+		}
+	}
+	if foundDB == nil {
+		t.Fatalf("expected context-views.sqlite entry in Contexts, got %+v", summary.Contexts)
+	}
+	if foundDB.Category != "context_views" || foundDB.Bytes != 46_096 || foundDB.ReclaimableBytes != 0 {
+		t.Fatalf("context-views.sqlite entry = %+v, want category=context_views bytes=46096 reclaimable=0", *foundDB)
+	}
+
+	// Symlinked context-views.sqlite must never follow external files.
+	if runtime.GOOS != "windows" {
+		stateDir2 := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "external.sqlite")
+		writeBytes(t, outside, 99_999)
+		if err := os.Symlink(outside, filepath.Join(stateDir2, "context-views.sqlite")); err != nil {
+			t.Fatal(err)
+		}
+		svc2 := NewService(Dependencies{StateDirectory: stateDir2})
+		sum2, err := svc2.Summary(context.Background(), true)
+		if err != nil {
+			t.Fatalf("Summary symlink sqlite: %v", err)
+		}
+		if sum2.TotalBytes != 0 {
+			t.Fatalf("symlinked context-views.sqlite leaked bytes: %d", sum2.TotalBytes)
+		}
+	}
+}

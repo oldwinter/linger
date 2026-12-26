@@ -294,8 +294,9 @@ describe("UnifiedGatewayPage", () => {
       screen.getByTestId("gateway-model-row-gemma-3-4b"),
     ).toBeInTheDocument();
 
-    // Stop gateway.
+    // Stop gateway (two-step confirmation).
     fireEvent.click(screen.getByTestId("unified-gateway-stop-btn"));
+    fireEvent.click(screen.getByRole("button", { name: "Stop gateway" }));
     await waitFor(() =>
       expect(screen.getByTestId("unified-gateway-status-pill")).toHaveAttribute(
         "data-gateway-state",
@@ -512,6 +513,7 @@ describe("UnifiedGatewayPage", () => {
     await waitFor(() => expect(execCmdSpy).toHaveBeenCalledWith("copy"));
 
     fireEvent.click(screen.getByTestId("unified-gateway-lan-toggle"));
+    fireEvent.click(screen.getByRole("button", { name: "Enable LAN access" }));
     const banner = await screen.findByTestId("unified-gateway-error-banner");
     expect(banner).not.toHaveTextContent(
       "RAW_UNLOCALIZED_BACKEND_STRING_DO_NOT_SHOW",

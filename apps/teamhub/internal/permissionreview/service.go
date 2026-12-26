@@ -149,7 +149,7 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 	if autoAllowedNow {
 		return Outcome{Decision: DecisionAllow, ApprovalScope: "always"}, nil
 	}
-	if shouldSkipCloudJudgeWithLocalAutoReview(input.AutoReview) {
+	if shouldSkipCloudJudgeForAutonomy(input.AutoReview, autonomyView) {
 		return s.openCardWithAutonomy(ctx, input, authority, digest, Verdict{
 			Decision:  DecisionNeedsApproval,
 			Rationale: input.AutoReview.Rationale,

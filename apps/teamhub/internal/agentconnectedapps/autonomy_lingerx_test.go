@@ -370,3 +370,185 @@ func TestExecuteAlwaysAllowRespectsEnterpriseAutoReviewLock1512(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectorAutonomyDirectWriteAndGitHubMessageConsistency(t *testing.T) {
+	t.Parallel()
+
+	ctx := withRouteTenantID(t.Context(), "tenant_consistency")
+
+	// 1. Safe direct writes containing "remove" or "reply" in their slug must
+	// not be falsely promoted to irreversible destructive_delete / outbound_send.
+	for _, tc := range []struct {
+		slug, appKey string
+	}{
+		{slug: "SLACK_REMOVE_REACTION_FROM_ITEM", appKey: "slack"},
+		{slug: "OUTLOOK_CREATE_DRAFT_REPLY", appKey: "outlook"},
+		{slug: "OUTLOOK_CREATE_REPLY_ALL_DRAFT", appKey: "outlook"},
+	} {
+		t.Run("direct_write/"+tc.slug, func(t *testing.T) {
+			t.Parallel()
+			directTool := tool(tc.slug, tc.appKey)
+			provider := &recordingProvider{tool: directTool}
+			svc := &Service{provider: provider}
+			conn := externalsource.AgentToolConnection{
+				ID:                   "conn_direct",
+				AppKey:               tc.appKey,
+				ToolkitSlug:          tc.appKey,
+				DisplayName:          tc.appKey,
+				IdentityLabel:        "user@example.test",
+				UpstreamConnectionID: "up_direct",
+				UserID:               "owner_1",
+				WritePolicy:          externalsource.WritePolicyAuto,
+			}
+			res, err := svc.execute(ctx, ExecuteInput{
+				ConnectionID: conn.ID,
+				ToolSlug:     directTool.Slug,
+				ToolVersion:  directTool.Version,
+				Arguments:    map[string]any{},
+			}, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil || res.Confirmation != nil || len(provider.executed) != 1 {
+				t.Fatalf("%s under auto should execute directly without irreversible false positive: res=%+v err=%v executed=%v", tc.slug, res, err, provider.executed)
+			}
+		})
+	}
+
+	// 2. GitHub issue and comment workspace writes have card.Kind="message" for
+	// rich display but must remain rememberable under auto (matching always_allow),
+	// while true outbound message sends remain locked to outbound_send.
+	for _, tc := range []struct {
+		slug string
+		args map[string]any
+	}{
+		{
+			slug: "GITHUB_CREATE_AN_ISSUE",
+			args: map[string]any{"owner": "oldwinter", "repo": "linger", "title": "Bug", "body": "Details"},
+		},
+		{
+			slug: "GITHUB_CREATE_AN_ISSUE_COMMENT",
+			args: map[string]any{"owner": "oldwinter", "repo": "linger", "issue_number": float64(42), "body": "LGTM"},
+		},
+		{
+			slug: "GITHUB_CREATE_A_REVIEW_COMMENT_FOR_A_PULL_REQUEST",
+			args: map[string]any{"owner": "oldwinter", "repo": "linger", "pull_number": float64(42), "body": "Nit"},
+		},
+	} {
+		t.Run("github_message_workspace_write/"+tc.slug, func(t *testing.T) {
+			t.Parallel()
+			ghTool := tool(tc.slug, "github")
+			provider := &recordingProvider{tool: ghTool}
+			svc := &Service{provider: provider}
+			conn := externalsource.AgentToolConnection{
+				ID:                   "conn_gh",
+				AppKey:               "github",
+				ToolkitSlug:          "github",
+				DisplayName:          "GitHub",
+				IdentityLabel:        "@oldwinter",
+				UpstreamConnectionID: "up_gh",
+				UserID:               "owner_1",
+				WritePolicy:          externalsource.WritePolicyAuto,
+			}
+			res, err := svc.execute(ctx, ExecuteInput{
+				ConnectionID: conn.ID,
+				ToolSlug:     ghTool.Slug,
+				ToolVersion:  ghTool.Version,
+				Arguments:    tc.args,
+			}, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil || res.Confirmation == nil {
+				t.Fatalf("%s under auto expected confirmation card: res=%+v err=%v", tc.slug, res, err)
+			}
+			card := res.Confirmation.Card
+			if !card.CanRemember || card.Autonomy == nil || !card.Autonomy.CanRemember || card.Autonomy.IrreversibleBoundary != "" || card.Autonomy.RiskTier != "medium" {
+				t.Fatalf("%s under auto should be rememberable medium workspace_write, got canRemember=%v autonomy=%+v", tc.slug, card.CanRemember, card.Autonomy)
+			}
+		})
+	}
+
+	// 3. True outbound messaging tools with card.Kind="message" MUST stay irreversible.
+	for _, tc := range []struct {
+		slug, appKey string
+		args         map[string]any
+	}{
+		{
+			slug: "SLACK_SEND_MESSAGE", appKey: "slack",
+			args: map[string]any{"channel": "C123", "markdown_text": "hello"},
+		},
+		{
+			slug: "SLACK_UPLOAD_OR_CREATE_A_FILE_IN_SLACK", appKey: "slack",
+			args: map[string]any{"channels": []any{"C123"}, "initial_comment": "report"},
+		},
+		{
+			slug: "GMAIL_SEND_EMAIL", appKey: "gmail",
+			args: map[string]any{"recipient_email": "bob@example.test", "subject": "Hi", "body": "Body"},
+		},
+	} {
+		t.Run("strict_outbound/"+tc.slug, func(t *testing.T) {
+			t.Parallel()
+			outTool := tool(tc.slug, tc.appKey)
+			provider := &recordingProvider{tool: outTool}
+			svc := &Service{provider: provider}
+			conn := externalsource.AgentToolConnection{
+				ID:                   "conn_out",
+				AppKey:               tc.appKey,
+				ToolkitSlug:          tc.appKey,
+				DisplayName:          tc.appKey,
+				IdentityLabel:        "user@example.test",
+				UpstreamConnectionID: "up_out",
+				UserID:               "owner_1",
+				WritePolicy:          externalsource.WritePolicyAlwaysAllow,
+			}
+			res, err := svc.execute(ctx, ExecuteInput{
+				ConnectionID: conn.ID,
+				ToolSlug:     outTool.Slug,
+				ToolVersion:  outTool.Version,
+				Arguments:    tc.args,
+			}, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(provider.executed) != 0 {
+				t.Fatalf("%s must stay strictly held: res=%+v err=%v executed=%v", tc.slug, res, err, provider.executed)
+			}
+			if res.Confirmation.Card.Autonomy == nil || res.Confirmation.Card.Autonomy.IrreversibleBoundary != "outbound_send" {
+				t.Fatalf("%s expected outbound_send boundary, got %+v", tc.slug, res.Confirmation.Card.Autonomy)
+			}
+		})
+	}
+
+	// 4. Safe non-default branch delete still enforces Enterprise Lock and ExternalNonOwner.
+	t.Run("safe branch delete respects enterprise lock", func(t *testing.T) {
+		t.Parallel()
+		delTool := tool("GITHUB_DELETE_A_REFERENCE", "github")
+		provider := &recordingProvider{tool: delTool}
+		svc := &Service{provider: provider}
+		svc.SetEnterpriseAutoReviewLock(func(_ context.Context, _, category string) (bool, bool) {
+			return category == "connected_app.github.workspace_write", false
+		})
+		conn := externalsource.AgentToolConnection{
+			ID:                   "conn_gh_ent",
+			AppKey:               "github",
+			ToolkitSlug:          "github",
+			DisplayName:          "GitHub",
+			IdentityLabel:        "@oldwinter",
+			UpstreamConnectionID: "up_gh",
+			UserID:               "owner_1",
+			WritePolicy:          externalsource.WritePolicyAlwaysAllow,
+		}
+		res, err := svc.execute(ctx, ExecuteInput{
+			ConnectionID: conn.ID,
+			ToolSlug:     delTool.Slug,
+			ToolVersion:  delTool.Version,
+			Arguments:    map[string]any{"owner": "oldwinter", "repo": "linger", "ref": "heads/feat/x"},
+		}, func(context.Context) (externalsource.AgentToolConnection, error) {
+			return conn, nil
+		})
+		if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(provider.executed) != 0 {
+			t.Fatalf("enterprise locked branch delete must be held: res=%+v err=%v executed=%v", res, err, provider.executed)
+		}
+		if res.Confirmation.Card.Autonomy == nil || !res.Confirmation.Card.Autonomy.EnterpriseLocked {
+			t.Fatalf("expected EnterpriseLocked=true, got %+v", res.Confirmation.Card.Autonomy)
+		}
+	})
+}

@@ -1,6 +1,7 @@
 import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 import {
+  applyExplicitForget,
   nextFenceState,
   normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
@@ -22,7 +23,11 @@ import {
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
   makeRetiredMemoryEntry,
+  MAX_RETIRED_ENTRIES_PER_COMMIT,
+  MAX_SALVAGED_JOURNALS_PER_COMMIT,
+  MAX_SALVAGED_LINES_PER_PASS,
   salvageEphemeralStatusLines,
+  verifyProtectedRulesPreserved,
   type ApplyMemoryLineOpsResult,
   type BlockedResurrection,
   type RetiredMemoryEntry,
@@ -167,6 +172,9 @@ export interface Stage0RunOutcome<TDoc extends TidyupMemoryDocument> {
   readonly document: TDoc;
   readonly salvagedCount: number;
   readonly dedupedCount: number;
+  readonly outboundJournalCount: number;
+  readonly newlyRetiredCount: number;
+  readonly outboundRetiredCount: number;
   readonly bytesSaved: number;
 }
 
@@ -198,12 +206,34 @@ export async function runStage0SalvageWithStats<
 }): Promise<Stage0RunOutcome<TDoc>> {
   const { agentId, document, memory, nowMs, signal, logger, memoryTurnGuard } =
     options;
-  const salvageResult = salvageEphemeralStatusLines(document.memory, { nowMs });
+  const salvageResult = salvageEphemeralStatusLines(document.memory, {
+    nowMs,
+    maxLines: Math.min(
+      MAX_SALVAGED_LINES_PER_PASS,
+      MAX_RETIRED_ENTRIES_PER_COMMIT,
+    ),
+  });
   if (salvageResult.salvaged.length === 0 && salvageResult.dedupedCount === 0) {
     return {
       document,
       salvagedCount: 0,
       dedupedCount: 0,
+      outboundJournalCount: 0,
+      newlyRetiredCount: 0,
+      outboundRetiredCount: 0,
+      bytesSaved: 0,
+    };
+  }
+  if (
+    !verifyProtectedRulesPreserved(document.memory, salvageResult.cleanedMemory)
+  ) {
+    return {
+      document,
+      salvagedCount: 0,
+      dedupedCount: 0,
+      outboundJournalCount: 0,
+      newlyRetiredCount: 0,
+      outboundRetiredCount: 0,
       bytesSaved: 0,
     };
   }
@@ -211,29 +241,31 @@ export async function runStage0SalvageWithStats<
   const afterBytes = utf8Bytes(salvageResult.cleanedMemory);
   const bytesSaved = Math.max(0, beforeBytes - afterBytes);
   const occurredIso = new Date(nowMs).toISOString();
+  const newlyRetired = salvageResult.salvaged.map((item) =>
+    makeRetiredMemoryEntry(item.rawLine, "salvaged", nowMs),
+  );
+  const newlyRetiredCount = new Set(
+    newlyRetired.map((entry) => entry.fingerprint),
+  ).size;
   const mergedRetired =
-    salvageResult.salvaged.length > 0
-      ? mergeRetiredEntries(
-          document.retired_entries,
-          salvageResult.salvaged.map((item) =>
-            makeRetiredMemoryEntry(item.normalizedLine, "salvaged", nowMs),
-          ),
-          nowMs,
-        )
+    newlyRetired.length > 0
+      ? mergeRetiredEntries(document.retired_entries, newlyRetired, nowMs)
       : undefined;
+  const outboundRetiredCount = mergedRetired?.length ?? 0;
+  const outboundJournals = deduplicateOutboundJournals(
+    salvageResult.salvaged.map((item) => ({
+      monthKey: item.monthKey,
+      entryLine: item.journalLine,
+    })),
+    occurredIso,
+  );
   const updated = await memory.commit(
     agentId,
     {
       ...document,
       memory: salvageResult.cleanedMemory,
-      ...(salvageResult.salvaged.length > 0
-        ? {
-            salvaged_journals: salvageResult.salvaged.map((item) => ({
-              month_key: item.monthKey,
-              entry_line: item.journalLine,
-              occurred_at: occurredIso,
-            })),
-          }
+      ...(outboundJournals.length > 0
+        ? { salvaged_journals: outboundJournals }
         : {}),
       ...(mergedRetired ? { retired_entries: mergedRetired } : {}),
       revision_source: "salvage",
@@ -251,12 +283,18 @@ export async function runStage0SalvageWithStats<
     agentId,
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
+    outboundJournalCount: outboundJournals.length,
+    newlyRetiredCount,
+    outboundRetiredCount,
     bytesSaved,
   });
   return {
     document: updated,
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
+    outboundJournalCount: outboundJournals.length,
+    newlyRetiredCount,
+    outboundRetiredCount,
     bytesSaved,
   };
 }
@@ -423,14 +461,33 @@ export function verifyConsolidateCandidate(options: {
       ? { expectedMemorySha256: promptMeta.baseMemorySha256 }
       : {}),
     nowMs,
+    antiResurrection: {
+      retiredEntries,
+      freshEvidenceTexts: promptMeta?.evidenceTexts ?? [],
+    },
   });
   const edited = applyMemoryEdits(appliedOps.markdown, candidate.edits);
   const explicitForgets = extractExplicitForgetsFromEdits(candidate.edits);
+  // Derive retired lines strictly from durable lines actually removed by
+  // explicit `forget` edits (including whole-section `content: "*"` forgets,
+  // while never charging unmatched named targets against the 500-entry cap).
+  const forgottenLines = applyExplicitForget(
+    appliedOps.markdown,
+    explicitForgets,
+  ).removedEntries.map((entry) => entry.line);
+  if (
+    appliedOps.retiredLines.length + forgottenLines.length >
+    MAX_RETIRED_ENTRIES_PER_COMMIT
+  ) {
+    throw new InvalidMemoryOutputError(
+      `Consolidation produced ${appliedOps.retiredLines.length + forgottenLines.length} retired/forgotten entries, exceeding the per-pass retired ledger limit (${MAX_RETIRED_ENTRIES_PER_COMMIT})`,
+    );
+  }
   const combinedForgets = combineExplicitForgetOptions(
     explicitForgets,
     appliedOps.authorizedRemovedSectionLines,
   );
-  const guarded = reconcileSilentMemoryDeletions(
+  let guarded = reconcileSilentMemoryDeletions(
     previous,
     edited,
     combinedForgets,
@@ -442,18 +499,46 @@ export function verifyConsolidateCandidate(options: {
     promptMeta?.evidenceTexts ?? [],
     { nowMs },
   );
-  const actualBytes = utf8Bytes(antiRes.markdown);
+  let finalMarkdown = antiRes.markdown;
+  if (antiRes.blocked.length > 0) {
+    // If anti-resurrection stripped a bullet-equivalent rewrite (e.g. `- foo`
+    // replacing baseline `* foo`), restore the exact baseline line so no
+    // non-forgotten baseline entry can ever be lost.
+    const postBlockedGuard = reconcileSilentMemoryDeletions(
+      previous,
+      finalMarkdown,
+      combinedForgets,
+    );
+    if (postBlockedGuard.restored) {
+      finalMarkdown = postBlockedGuard.markdown;
+      guarded = {
+        markdown: finalMarkdown,
+        restored: true,
+        restoredEntries: [
+          ...guarded.restoredEntries,
+          ...postBlockedGuard.restoredEntries,
+        ],
+        restoredHeadings: [
+          ...new Set([
+            ...guarded.restoredHeadings,
+            ...postBlockedGuard.restoredHeadings,
+          ]),
+        ],
+      };
+    }
+  }
+  const actualBytes = utf8Bytes(finalMarkdown);
   if (actualBytes > memoryLimit) {
     throw new InvalidMemoryOutputError(
       `Memory exceeds its limit (${actualBytes} > ${memoryLimit} UTF-8 bytes; over by ${actualBytes - memoryLimit} bytes) — shorten newly added text or use ops (demote/merge) to stay within max_memory_bytes (${memoryLimit})`,
     );
   }
   return {
-    markdown: antiRes.markdown,
+    markdown: finalMarkdown,
     guarded,
     ops: appliedOps,
-    blocked: antiRes.blocked,
-    forgottenLines: collectExplicitForgottenTexts(explicitForgets),
+    blocked: [...appliedOps.blockedMergeResurrections, ...antiRes.blocked],
+    forgottenLines,
   };
 }
 
@@ -1311,7 +1396,11 @@ export function buildDreamShell(options: {
   const currentSummary = clipJsonStringToBytes(document.summary, summaryBudget);
   const usedBySummary = utf8Bytes(JSON.stringify(currentSummary)) - 2;
   const annotatedBudget = Math.max(2, contentBudget - usedBySummary + 2);
-  const bounded = buildBoundedAnnotatedMemory(document.memory, annotatedBudget);
+  const bounded = buildBoundedAnnotatedMemory(
+    document.memory,
+    annotatedBudget,
+    { markProtected: true },
+  );
   if (!bounded.text) return undefined;
   return {
     ...emptyShell,
@@ -1324,21 +1413,25 @@ export function buildDreamShell(options: {
 export interface VerifiedDreamOutput {
   readonly markdown: string;
   readonly ops: ApplyMemoryLineOpsResult;
+  readonly blocked: readonly BlockedResurrection[];
 }
 
 /**
  * Validates and applies an ops-only Dream model response:
  * - `edits` must be empty (ops-only mode prevents section rewrites and silent deletes)
  * - applies validated `L<n>#<hash>` merge/retire/demote ops with optimistic concurrency
+ * - enforces 14-day anti-resurrection on `merge.merged_text` rewrites atomically
  * - enforces monotonic non-growth (`afterBytes <= beforeBytes`)
  */
 export function verifyDreamCandidate(options: {
   readonly previous: string;
   readonly candidate: Record<string, unknown>;
   readonly expectedMemorySha256: string;
+  readonly retiredEntries?: readonly RetiredMemoryEntry[];
   readonly nowMs: number;
 }): VerifiedDreamOutput {
-  const { previous, candidate, expectedMemorySha256, nowMs } = options;
+  const { previous, candidate, expectedMemorySha256, retiredEntries, nowMs } =
+    options;
   if (!Array.isArray(candidate.edits) || candidate.edits.length > 0) {
     throw new InvalidMemoryOutputError(
       "Dream pruning pass is ops-only; edits must be empty",
@@ -1348,7 +1441,22 @@ export function verifyDreamCandidate(options: {
     expectedMemorySha256,
     nowMs,
     protectPermanentRules: true,
+    antiResurrection: {
+      retiredEntries,
+      freshEvidenceTexts: [],
+    },
   });
+  if (
+    !verifyProtectedRulesPreserved(
+      previous,
+      appliedOps.markdown,
+      appliedOps.authorizedProtectedDrops,
+    )
+  ) {
+    throw new InvalidMemoryOutputError(
+      "Dream pruning pass failed protected permanent rule preservation check",
+    );
+  }
   if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
     throw new InvalidMemoryOutputError(
       "Dream pruning pass must not increase MEMORY.md size",
@@ -1357,6 +1465,178 @@ export function verifyDreamCandidate(options: {
   return {
     markdown: appliedOps.markdown,
     ops: appliedOps,
+    blocked: appliedOps.blockedMergeResurrections,
+  };
+}
+
+/**
+ * Deterministic protected-rule salvage for ops-only Dream passes when a model
+ * exhausts validation retries solely because one or more ops targeted locked
+ * permanent rules:
+ * - Rejects structural violations (non-empty `edits`, invalid `summary`,
+ *   unknown/stale line refs, malformed op fields, duplicate targets on
+ *   surviving ops, `> 25%` merge+retire cap, or concurrent SHA mismatch) by
+ *   returning `undefined` so genuine failures still trip backoff/circuit break.
+ * - Atomically skips ONLY ops that violate protected permanent rules, enforces
+ *   14-day anti-resurrection on `merge.merged_text` rewrites, applies all
+ *   remaining valid non-protected ops, and asserts both protected-rule
+ *   preservation and monotonic non-growth (`afterBytes <= beforeBytes`).
+ */
+export function salvageDreamProtectedOps(options: {
+  readonly previous: string;
+  readonly candidate: Record<string, unknown> | undefined;
+  readonly expectedMemorySha256: string;
+  readonly retiredEntries?: readonly RetiredMemoryEntry[];
+  readonly nowMs: number;
+}): VerifiedDreamOutput | undefined {
+  const { previous, candidate, expectedMemorySha256, retiredEntries, nowMs } =
+    options;
+  if (!candidate) return undefined;
+  if (!Array.isArray(candidate.edits) || candidate.edits.length > 0) {
+    return undefined;
+  }
+  if (
+    typeof candidate.summary !== "string" ||
+    utf8Bytes(candidate.summary) > 8_000
+  ) {
+    return undefined;
+  }
+  if (!Array.isArray(candidate.ops) || candidate.ops.length === 0) {
+    return undefined;
+  }
+  try {
+    const appliedOps = applyMemoryLineOps(previous, candidate.ops, {
+      expectedMemorySha256,
+      nowMs,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+      antiResurrection: {
+        retiredEntries,
+        freshEvidenceTexts: [],
+      },
+    });
+    if (appliedOps.skippedProtectedOps.length === 0) {
+      return undefined;
+    }
+    if (
+      !verifyProtectedRulesPreserved(
+        previous,
+        appliedOps.markdown,
+        appliedOps.authorizedProtectedDrops,
+      )
+    ) {
+      return undefined;
+    }
+    if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
+      return undefined;
+    }
+    return {
+      markdown: appliedOps.markdown,
+      ops: appliedOps,
+      blocked: appliedOps.blockedMergeResurrections,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ConsolidateCommitExtras {
+  readonly retired_entries?: RetiredMemoryEntry[];
+  readonly salvaged_journals?: {
+    readonly month_key: string;
+    readonly entry_line: string;
+    readonly occurred_at: string;
+  }[];
+}
+
+export interface CommitSidecarsWithStats {
+  readonly extras: ConsolidateCommitExtras;
+  readonly outboundJournalCount: number;
+  readonly newlyRetiredCount: number;
+  readonly outboundRetiredCount: number;
+}
+
+function deduplicateOutboundJournals(
+  entries: readonly {
+    readonly monthKey: string;
+    readonly entryLine: string;
+  }[],
+  occurredIso: string,
+): {
+  readonly month_key: string;
+  readonly entry_line: string;
+  readonly occurred_at: string;
+}[] {
+  const out: {
+    readonly month_key: string;
+    readonly entry_line: string;
+    readonly occurred_at: string;
+  }[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const key = `${entry.monthKey}\u0000${normalizeMemoryLine(entry.entryLine)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      month_key: entry.monthKey,
+      entry_line: entry.entryLine,
+      occurred_at: occurredIso,
+    });
+  }
+  return out;
+}
+
+export function buildCommitSidecarsWithStats(options: {
+  readonly existingRetired: readonly RetiredMemoryEntry[] | undefined;
+  readonly opsResult: ApplyMemoryLineOpsResult | undefined;
+  readonly explicitForgetLines: readonly string[];
+  readonly nowMs: number;
+}): CommitSidecarsWithStats {
+  const { existingRetired, opsResult, explicitForgetLines, nowMs } = options;
+  const newlyRetired: RetiredMemoryEntry[] = [
+    ...(opsResult?.retiredLines ?? []).map((item) =>
+      makeRetiredMemoryEntry(item.rawLine, item.reason, nowMs),
+    ),
+    ...explicitForgetLines.map((line) =>
+      makeRetiredMemoryEntry(line, "forgotten", nowMs),
+    ),
+  ];
+  if (newlyRetired.length > MAX_RETIRED_ENTRIES_PER_COMMIT) {
+    throw new InvalidMemoryOutputError(
+      `Commit produced ${newlyRetired.length} newly retired entries, exceeding the per-commit limit (${MAX_RETIRED_ENTRIES_PER_COMMIT})`,
+    );
+  }
+  if (
+    opsResult &&
+    opsResult.demotedJournals.length > MAX_SALVAGED_JOURNALS_PER_COMMIT
+  ) {
+    throw new InvalidMemoryOutputError(
+      `Commit produced ${opsResult.demotedJournals.length} demoted journals, exceeding the per-commit limit (${MAX_SALVAGED_JOURNALS_PER_COMMIT})`,
+    );
+  }
+  const newlyRetiredCount = new Set(
+    newlyRetired.map((entry) => entry.fingerprint),
+  ).size;
+  const nextRetiredEntries =
+    newlyRetired.length > 0
+      ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
+      : undefined;
+  const outboundRetiredCount = nextRetiredEntries?.length ?? 0;
+  const occurredIso = new Date(nowMs).toISOString();
+  const dedupedJournals =
+    opsResult && opsResult.demotedJournals.length > 0
+      ? deduplicateOutboundJournals(opsResult.demotedJournals, occurredIso)
+      : [];
+  const demotedJournals =
+    dedupedJournals.length > 0 ? dedupedJournals : undefined;
+  return {
+    extras: {
+      ...(nextRetiredEntries ? { retired_entries: nextRetiredEntries } : {}),
+      ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
+    },
+    outboundJournalCount: dedupedJournals.length,
+    newlyRetiredCount,
+    outboundRetiredCount,
   };
 }
 
@@ -1365,39 +1645,8 @@ export function buildConsolidateCommitExtras(options: {
   readonly opsResult: ApplyMemoryLineOpsResult | undefined;
   readonly explicitForgetLines: readonly string[];
   readonly nowMs: number;
-}): {
-  readonly retired_entries?: RetiredMemoryEntry[];
-  readonly salvaged_journals?: {
-    readonly month_key: string;
-    readonly entry_line: string;
-    readonly occurred_at: string;
-  }[];
-} {
-  const { existingRetired, opsResult, explicitForgetLines, nowMs } = options;
-  const newlyRetired: RetiredMemoryEntry[] = [
-    ...(opsResult?.retiredLines ?? []).map((item) =>
-      makeRetiredMemoryEntry(item.normalizedLine, item.reason, nowMs),
-    ),
-    ...explicitForgetLines.map((line) =>
-      makeRetiredMemoryEntry(line, "forgotten", nowMs),
-    ),
-  ];
-  const nextRetiredEntries =
-    newlyRetired.length > 0
-      ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
-      : undefined;
-  const demotedJournals =
-    opsResult && opsResult.demotedJournals.length > 0
-      ? opsResult.demotedJournals.map((entry) => ({
-          month_key: entry.monthKey,
-          entry_line: entry.entryLine,
-          occurred_at: new Date(nowMs).toISOString(),
-        }))
-      : undefined;
-  return {
-    ...(nextRetiredEntries ? { retired_entries: nextRetiredEntries } : {}),
-    ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
-  };
+}): ConsolidateCommitExtras {
+  return buildCommitSidecarsWithStats(options).extras;
 }
 
 export function parseConsolidatePromptMetadata(
@@ -1445,60 +1694,26 @@ export function parseConsolidatePromptMetadata(
   }
 }
 
-function isScopedLineMap(
-  values:
-    | readonly ScopedForgottenLine[]
-    | ReadonlyMap<string, ReadonlySet<string>>,
-): values is ReadonlyMap<string, ReadonlySet<string>> {
-  return !Array.isArray(values);
-}
-
 function combineExplicitForgetOptions(
   fromEdits: ExplicitForgetOptions,
   fromOps: readonly ScopedForgottenLine[],
 ): ExplicitForgetOptions {
   if (fromOps.length === 0) return fromEdits;
-  const existingScoped: ScopedForgottenLine[] = [];
-  if (fromEdits.forgottenSectionLines) {
-    if (isScopedLineMap(fromEdits.forgottenSectionLines)) {
-      for (const [
-        section,
-        lines,
-      ] of fromEdits.forgottenSectionLines.entries()) {
-        for (const line of lines) existingScoped.push({ section, line });
-      }
-    } else {
-      existingScoped.push(...fromEdits.forgottenSectionLines);
-    }
-  }
   return {
     ...(fromEdits.forgottenLines
       ? { forgottenLines: fromEdits.forgottenLines }
       : {}),
+    ...(fromEdits.forgottenSectionLines
+      ? { forgottenSectionLines: fromEdits.forgottenSectionLines }
+      : {}),
     ...(fromEdits.forgottenHeadings
       ? { forgottenHeadings: fromEdits.forgottenHeadings }
       : {}),
-    forgottenSectionLines: [...existingScoped, ...fromOps],
+    authorizedExactSectionLines: [
+      ...(fromEdits.authorizedExactSectionLines ?? []),
+      ...fromOps,
+    ],
   };
-}
-
-function collectExplicitForgottenTexts(
-  forgets: ExplicitForgetOptions,
-): string[] {
-  const out: string[] = [];
-  if (forgets.forgottenLines) {
-    for (const line of forgets.forgottenLines) out.push(line);
-  }
-  if (forgets.forgottenSectionLines) {
-    if (isScopedLineMap(forgets.forgottenSectionLines)) {
-      for (const lines of forgets.forgottenSectionLines.values()) {
-        for (const line of lines) out.push(line);
-      }
-    } else {
-      for (const entry of forgets.forgottenSectionLines) out.push(entry.line);
-    }
-  }
-  return out;
 }
 
 function mergeRetiredEntries(
@@ -1507,11 +1722,18 @@ function mergeRetiredEntries(
   nowMs: number,
 ): RetiredMemoryEntry[] {
   const byFp = new Map<string, RetiredMemoryEntry>();
-  for (const entry of activeRetiredEntries(existing, nowMs)) {
-    byFp.set(entry.fingerprint, entry);
-  }
+  // Prioritize newly retired/forgotten/salvaged entries first so a full 500-slot
+  // ledger never evicts the current batch's entries and lets them resurrect.
   for (const entry of additions) {
     byFp.set(entry.fingerprint, entry);
   }
-  return [...byFp.values()].slice(0, 500);
+  const activeExisting = activeRetiredEntries(existing, nowMs).sort(
+    (a, b) => (Date.parse(b.retired_at) || 0) - (Date.parse(a.retired_at) || 0),
+  );
+  for (const entry of activeExisting) {
+    if (!byFp.has(entry.fingerprint)) {
+      byFp.set(entry.fingerprint, entry);
+    }
+  }
+  return [...byFp.values()].slice(0, MAX_RETIRED_ENTRIES_PER_COMMIT);
 }

@@ -1171,4 +1171,127 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       cleanup();
     }
   });
+
+  it("fans out SSE snapshots to in-process listeners independently of renderer unsubscribe and normalizes optional Watch PiP metadata", async () => {
+    const normalized = normalizeOpenKitchenSnapshot({
+      available: true,
+      pack_installed: true,
+      airgap_enabled: false,
+      sessions: [
+        {
+          session_id: "ok-meta-1",
+          state: "browsing",
+          domain: "github.com",
+          frame_seq: 3,
+          can_take_over: true,
+          interactive: false,
+          isolated: true,
+          updated_at: "2026-12-26T00:00:00Z",
+          env_color: "#3b82f6",
+          env_label: "Work",
+          vault_fill_active: true,
+        },
+      ],
+      updated_at: "2026-12-26T00:00:00Z",
+    });
+    expect(normalized.sessions[0]?.envColor).toBe("#3b82f6");
+    expect(normalized.sessions[0]?.envLabel).toBe("Work");
+    expect(normalized.sessions[0]?.vaultFillActive).toBe(true);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-multi-sse-"));
+    const sockPath = resolveDaemonControlSocketPath(tmpDir, "darwin");
+    let sseConnections = 0;
+    let sseResponse: http.ServerResponse | undefined;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/open-kitchen/events") {
+        sseConnections += 1;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        sseResponse = res;
+        res.write(
+          `data: ${JSON.stringify({
+            daemon_instance_id: "ok-multi",
+            state_seq: 1,
+            available: true,
+            pack_installed: true,
+            airgap_enabled: false,
+            sessions: [],
+            human_takeover: {
+              status: "idle",
+              paused: false,
+              manual_hold: false,
+              remaining_ms: 0,
+              resume_delay_ms: 3000,
+              active_operations: 0,
+              updated_at: "2026-12-26T00:00:00Z",
+            },
+            updated_at: "2026-12-26T00:00:00Z",
+          })}\n\n`,
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    try {
+      const bridge = new OpenKitchenBridge({
+        requestDaemon: async () => ({
+          status: 200,
+          body: { ok: true, data: {} },
+        }),
+        resolveStateDirectory: () => tmpDir,
+        platform: "darwin",
+        isAirgapEnabled: () => false,
+      });
+
+      const rendererEvents: number[] = [];
+      const pipEvents: number[] = [];
+      bridge.startEventStream((snap) => {
+        if (snap.stateSeq !== undefined) rendererEvents.push(snap.stateSeq);
+        return true;
+      });
+      const detachPip = bridge.addSnapshotListener((snap) => {
+        if (snap.stateSeq !== undefined) pipEvents.push(snap.stateSeq);
+      });
+
+      await vi.waitFor(() => {
+        expect(rendererEvents).toContain(1);
+        expect(pipEvents).toContain(1);
+      });
+      expect(sseConnections).toBe(1);
+
+      bridge.stopEventStream();
+      sseResponse?.write(
+        `data: ${JSON.stringify({
+          daemon_instance_id: "ok-multi",
+          state_seq: 2,
+          available: true,
+          pack_installed: true,
+          airgap_enabled: false,
+          sessions: [],
+          human_takeover: {
+            status: "idle",
+            paused: false,
+            manual_hold: false,
+            remaining_ms: 0,
+            resume_delay_ms: 3000,
+            active_operations: 0,
+            updated_at: "2026-12-26T00:00:01Z",
+          },
+          updated_at: "2026-12-26T00:00:01Z",
+        })}\n\n`,
+      );
+      await vi.waitFor(() => {
+        expect(pipEvents).toContain(2);
+      });
+      expect(rendererEvents).not.toContain(2);
+
+      detachPip();
+      sseResponse?.end();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

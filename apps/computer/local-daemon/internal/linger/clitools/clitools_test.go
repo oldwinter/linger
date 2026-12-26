@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -49,8 +51,12 @@ func TestCatalogAndRecipes(t *testing.T) {
 			continue
 		}
 		cmd := r.mutation("upgrade", "npm")
-		if cmd.args[0] != "update" || !slices.Contains(cmd.args, "--no-fund") || !slices.Contains(cmd.args, "--no-audit") {
-			t.Fatal(r.id)
+		want := []string{"install", "-g", "--no-audit", "--no-fund"}
+		if !r.allowLifecycleScripts {
+			want = append(want, "--ignore-scripts")
+		}
+		if !slices.Equal(cmd.args, append(want, r.npm+"@latest")) || !slices.Equal(cmd.env, []string{"CI=1"}) {
+			t.Fatalf("%s upgrade: %v %v", r.id, cmd.args, cmd.env)
 		}
 		if !slices.Contains(cmd.args, "--ignore-scripts") {
 			scripts = append(scripts, r.npm)
@@ -75,6 +81,7 @@ func TestCatalogAndRecipes(t *testing.T) {
 
 func TestCredentialPresenceAndReachability(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
 	for _, tc := range []struct{ id, path, plain string }{
 		{"gh", ".config/gh/hosts.yml", "github.com:\n  oauth_token: placeholder"},
 		{"gh", ".config/gh/hosts.yml", "github.com:\n    oauth_token: placeholder"},
@@ -107,6 +114,146 @@ func TestCredentialPresenceAndReachability(t *testing.T) {
 		if reachability(&Entry{Installed: true, ID: id}, false, "darwin") != "host_only_sandbox_denied" {
 			t.Fatal(id)
 		}
+	}
+}
+
+func TestFileLoginXDGConfigHome(t *testing.T) {
+	home, config := t.TempDir(), t.TempDir()
+	t.Chdir(filepath.Dir(config))
+	for _, tc := range []struct{ id, file, content string }{
+		{"gh", "gh/hosts.yml", "  oauth_token: placeholder"},
+		{"linear", "linear/credentials.toml", `access_token = "placeholder"`},
+		{"glab", "glab-cli/config.yml", "  token: placeholder"},
+		{"vercel", "com.vercel.cli/auth.json", `{"token":"placeholder"}`},
+		{"wrangler", ".wrangler/config/default.toml", `oauth_token = "placeholder"`},
+		{"netlify", "netlify/config.json", `{"accessToken":"placeholder"}`},
+	} {
+		file := filepath.Join(config, tc.file)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(tc.content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_CONFIG_HOME", filepath.Base(config))
+		if fileLogin(home, tc.id) {
+			t.Errorf("%s accepted a relative config directory", tc.id)
+		}
+		t.Setenv("XDG_CONFIG_HOME", config)
+		if !fileLogin(home, tc.id) {
+			t.Errorf("%s missed the absolute config directory", tc.id)
+		}
+	}
+}
+
+func TestLinearBlankKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	m := testManager(t, home)
+	r, _ := lookup("linear")
+	for _, key := range []string{"", "   "} {
+		t.Setenv("LINEAR_API_KEY", key)
+		calls := 0
+		m.probe = func(_ context.Context, c command) (string, error) {
+			calls++
+			if !slices.Equal(c.args, r.auth) {
+				t.Fatal(c.args)
+			}
+			return "", &exec.ExitError{}
+		}
+		e := Entry{ID: r.id, Installed: true}
+		m.authenticate(t.Context(), home, home, r, &e, false)
+		if calls != 1 || e.AuthState != "logged_out" {
+			t.Errorf("blank key: calls=%d state=%s", calls, e.AuthState)
+		}
+	}
+}
+
+func TestOnlineAuthFallback(t *testing.T) {
+	for _, tc := range []struct {
+		id, output, state string
+		exit, retry       bool
+	}{
+		{"wrangler", `{"loggedIn":false}`, "logged_out", false, false},
+		{"railway", "Unauthorized. Please login with railway login", "logged_out", true, false},
+		{"gh", "invalid JSON", "unknown", false, false},
+		{"gh", "unknown flag: --json", "logged_in", true, true},
+		{"railway", "unexpected argument '--json' found", "logged_in", true, true},
+		{"vercel", "Error: unknown option '--format'", "logged_in", true, true},
+		{"vercel", "unknown option '--other'", "logged_out", true, false},
+	} {
+		networkactivity.Device.Clear("")
+		r, _ := lookup(tc.id)
+		m := testManager(t, t.TempDir())
+		e := Entry{ID: r.id, Installed: true, AuthState: "unknown"}
+		var calls [][]string
+		m.probe = func(_ context.Context, c command) (string, error) {
+			calls = append(calls, c.args)
+			if slices.Equal(c.args, r.fallback) {
+				return "example", nil
+			}
+			if tc.exit {
+				return tc.output, &exec.ExitError{}
+			}
+			return tc.output, nil
+		}
+		m.online(t.Context(), "", r, &e)
+		want := [][]string{r.auth}
+		if tc.retry {
+			want = append(want, r.fallback)
+		}
+		if !slices.EqualFunc(calls, want, slices.Equal[[]string]) || e.AuthState != tc.state {
+			t.Errorf("%s %q: calls=%v state=%s", r.id, tc.output, calls, e.AuthState)
+		}
+		if events := networkactivity.Device.Snapshot(""); !tc.retry && (len(events) != 1 || events[0].Kind != "auth_probe" || events[0].Target != r.host) {
+			t.Errorf("%s: unexpected events: %v", r.id, events)
+		}
+	}
+}
+
+func TestOnlineAuthFlagOnStderr(t *testing.T) {
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	r, _ := lookup("railway")
+	for _, tc := range []struct{ fallback, state string }{
+		{"echo example", "logged_in"},
+		{"exit 1", "logged_out"},
+	} {
+		executable(t, dir, "railway", `if [ "$2" = "--json" ]; then
+  echo "error: unexpected argument '--json' found" >&2
+  exit 1
+fi
+`+tc.fallback)
+		e := Entry{ID: r.id, BinaryPath: filepath.Join(dir, r.id)}
+		m.online(t.Context(), dir, r, &e)
+		if e.AuthState != tc.state {
+			t.Errorf("fallback %q: got %s, want %s", tc.fallback, e.AuthState, tc.state)
+		}
+	}
+}
+
+func TestAllCLIMixedContext(t *testing.T) {
+	bridge := allCLIBridge{probe: func(context.Context, command) (string, error) {
+		return `{"schema_version":"v0.1","tools":[
+			{"id":"gh","current":{"hostname":"github.com","user":"octocat"}},
+			{"id":"docker","current":{"context":"prod","profile":{},"team":false,"cluster":[],"project":42,"token":"omit","user":"https://example.com"}},
+			{"id":"glab","current":{"host":"gitlab.com","hostname":"ignored"}},
+			{"id":"railway","current":false},
+			{"id":"vercel","current":{"hostname":"https://example.com","workspace":"` + strings.Repeat("a", 97) + `"}}
+		]}`, nil
+	}}
+	contexts := bridge.Enrich(t.Context(), "", "", []string{"gh", "docker", "glab", "railway", "vercel"}, false)
+	if !maps.Equal(contexts["gh"], map[string]string{"host": "github.com", "user": "octocat"}) ||
+		!maps.Equal(contexts["docker"], map[string]string{"context": "prod"}) ||
+		!maps.Equal(contexts["glab"], map[string]string{"host": "gitlab.com"}) || len(contexts["vercel"]) != 0 {
+		t.Fatalf("unexpected contexts: %v", contexts)
+	}
+}
+
+func TestUnsupportedOSBeforeAirgap(t *testing.T) {
+	e := Entry{SupportedInstallers: []string{}}
+	if got := e.installBlockedReason(true); got != "unsupported_os" {
+		t.Fatal(got)
 	}
 }
 
@@ -169,6 +316,7 @@ func TestNativeAndOptionalContext(t *testing.T) {
 func TestAirgapAndNetworkLedger(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", "")
 	before := airgap.Enabled()
 	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
 		t.Fatal(err)

@@ -19,10 +19,11 @@ export interface InlineMermaidBlockProps {
 
 type MermaidViewMode = "code" | "diagram";
 
-type RenderState =
-  | { kind: "error" }
-  | { kind: "loading" }
-  | { kind: "ready"; svg: string };
+interface RenderState {
+  readonly kind: "error" | "loading" | "ready";
+  readonly renderedKey: string | null;
+  readonly svg: string | null;
+}
 
 const MAX_MERMAID_SOURCE_LENGTH = 50_000;
 export const INLINE_MERMAID_DEBOUNCE_MS = 200;
@@ -44,14 +45,28 @@ export function InlineMermaidBlock({
 }: InlineMermaidBlockProps) {
   const t = useT();
   const [mode, setMode] = useState<MermaidViewMode>("diagram");
-  const [state, setState] = useState<RenderState>({ kind: "loading" });
+  const [state, setState] = useState<RenderState>({
+    kind: "loading",
+    renderedKey: null,
+    svg: null,
+  });
   const [darkTheme, setDarkTheme] = useState(
     () =>
       typeof document !== "undefined" &&
       document.documentElement.dataset.theme === "dark",
   );
   const svgHostRef = useRef<HTMLDivElement>(null);
+  const mountedSvgRef = useRef<string | null>(null);
   const lastStartedCodeRef = useRef<string | null>(null);
+  const renderSeqRef = useRef(0);
+
+  const trimmed = code.trim();
+  const invalidInput =
+    !trimmed ||
+    trimmed.length > MAX_MERMAID_SOURCE_LENGTH ||
+    typeof document === "undefined" ||
+    typeof DOMParser === "undefined";
+  const renderKey = `${darkTheme ? "dark" : "light"}\0${trimmed}`;
 
   useEffect(() => {
     if (
@@ -72,20 +87,13 @@ export function InlineMermaidBlock({
   }, []);
 
   useEffect(() => {
-    const trimmed = code.trim();
-    if (
-      !trimmed ||
-      trimmed.length > MAX_MERMAID_SOURCE_LENGTH ||
-      typeof document === "undefined" ||
-      typeof DOMParser === "undefined"
-    ) {
-      setState({ kind: "error" });
+    if (invalidInput) {
       return;
     }
 
     let cancelled = false;
+    const seq = ++renderSeqRef.current;
     const controller = new AbortController();
-    setState({ kind: "loading" });
 
     // Coalesce rapid token updates while an Agent is streaming a fenced
     // Mermaid block; theme switches for an already-rendered block run right away.
@@ -93,21 +101,35 @@ export function InlineMermaidBlock({
       lastStartedCodeRef.current === trimmed ? 0 : INLINE_MERMAID_DEBOUNCE_MS;
 
     const renderDiagram = async () => {
-      if (cancelled || controller.signal.aborted) return;
+      if (
+        cancelled ||
+        controller.signal.aborted ||
+        seq !== renderSeqRef.current
+      )
+        return;
       lastStartedCodeRef.current = trimmed;
       try {
         const sanitized = await renderMermaidSvg(trimmed, {
           signal: controller.signal,
         });
-        if (cancelled || controller.signal.aborted) return;
+        if (
+          cancelled ||
+          controller.signal.aborted ||
+          seq !== renderSeqRef.current
+        )
+          return;
         if (!sanitized || !sanitized.includes("<svg")) {
-          setState({ kind: "error" });
+          setState({ kind: "error", renderedKey: renderKey, svg: null });
           return;
         }
-        setState({ kind: "ready", svg: sanitized });
+        setState({ kind: "ready", renderedKey: renderKey, svg: sanitized });
       } catch {
-        if (!cancelled && !controller.signal.aborted) {
-          setState({ kind: "error" });
+        if (
+          !cancelled &&
+          !controller.signal.aborted &&
+          seq === renderSeqRef.current
+        ) {
+          setState({ kind: "error", renderedKey: renderKey, svg: null });
         }
       }
     };
@@ -129,33 +151,52 @@ export function InlineMermaidBlock({
       }
       controller.abort();
     };
-  }, [code, darkTheme]);
+  }, [invalidInput, renderKey, trimmed]);
+
+  const effectiveKind = invalidInput
+    ? "error"
+    : state.svg
+      ? "ready"
+      : state.kind === "error" && state.renderedKey === renderKey
+        ? "error"
+        : "loading";
+  const effectiveSvg = invalidInput ? null : state.svg;
+  const isUpdating =
+    !invalidInput &&
+    effectiveKind === "ready" &&
+    state.renderedKey !== renderKey;
 
   useEffect(() => {
     const host = svgHostRef.current;
     if (!host) return;
-    if (mode !== "diagram" || state.kind !== "ready") {
+    if (mode !== "diagram" || effectiveKind !== "ready" || !effectiveSvg) {
       host.replaceChildren();
+      mountedSvgRef.current = null;
+      return;
+    }
+    if (mountedSvgRef.current === effectiveSvg && host.childElementCount > 0) {
       return;
     }
     // DOMPurify serializes sanitized SVG as HTML (which may contain HTML entities
     // such as `&nbsp;` from Mermaid labels), so parse with the HTML5 parser which
     // still creates SVG elements in the SVG namespace.
-    const parsed = new DOMParser().parseFromString(state.svg, "text/html");
+    const parsed = new DOMParser().parseFromString(effectiveSvg, "text/html");
     const svgNode = parsed.querySelector("svg");
     if (!svgNode) {
       host.replaceChildren();
-      setState({ kind: "error" });
+      mountedSvgRef.current = null;
       return;
     }
     host.replaceChildren(document.importNode(svgNode, true));
-  }, [mode, state]);
+    mountedSvgRef.current = effectiveSvg;
+  }, [effectiveKind, effectiveSvg, mode]);
 
-  const showSource = mode === "code" || state.kind === "error";
+  const showSource = mode === "code" || effectiveKind === "error";
 
   return (
     <div
       className="message-code-block message-mermaid-block"
+      data-mermaid-updating={isUpdating ? "true" : undefined}
       data-testid="inline-mermaid-block"
     >
       <div className="message-code-header">
@@ -211,7 +252,7 @@ export function InlineMermaidBlock({
 
       {showSource ? (
         <>
-          {mode === "diagram" && state.kind === "error" ? (
+          {mode === "diagram" && effectiveKind === "error" ? (
             <p className="message-mermaid-fallback" role="status">
               {t(chatMessages.mermaidFallbackNotice)}
             </p>
@@ -222,7 +263,7 @@ export function InlineMermaidBlock({
         </>
       ) : (
         <div className="message-mermaid-body">
-          {state.kind === "loading" ? (
+          {effectiveKind === "loading" ? (
             <p className="message-mermaid-loading" role="status">
               {t(chatMessages.mermaidRendering)}
             </p>
@@ -231,7 +272,7 @@ export function InlineMermaidBlock({
             aria-label={t(chatMessages.mermaidDiagram)}
             className={cn(
               "message-mermaid-canvas",
-              state.kind !== "ready" && "hidden",
+              effectiveKind !== "ready" && "hidden",
             )}
             ref={svgHostRef}
             role="img"

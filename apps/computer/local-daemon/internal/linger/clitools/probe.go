@@ -87,16 +87,8 @@ func (m *Manager) inspect(parent context.Context) Status {
 				break
 			}
 		}
-		switch {
-		case s.AirgapEnabled:
-			e.InstallBlockedReason = "airgap"
-		case len(e.SupportedInstallers) == 0:
-			e.InstallBlockedReason = "unsupported_os"
-		case e.PreferredInstaller == "":
-			e.InstallBlockedReason = "missing_installer"
-		default:
-			e.CanInstall = true
-		}
+		e.InstallBlockedReason = e.installBlockedReason(s.AirgapEnabled)
+		e.CanInstall = e.InstallBlockedReason == ""
 		if e.PreferredInstaller == "" && len(e.SupportedInstallers) > 0 {
 			e.PreferredInstaller = e.SupportedInstallers[0]
 		}
@@ -141,6 +133,19 @@ func (m *Manager) inspect(parent context.Context) Status {
 		}
 	}
 	return s
+}
+
+func (e *Entry) installBlockedReason(airgapEnabled bool) string {
+	switch {
+	case len(e.SupportedInstallers) == 0:
+		return "unsupported_os"
+	case airgapEnabled:
+		return "airgap"
+	case e.PreferredInstaller == "":
+		return "missing_installer"
+	default:
+		return ""
+	}
 }
 
 var versionNumber = regexp.MustCompile(`\b[vV]?[0-9]+\.[0-9]+(?:\.[0-9]+){0,2}\b`)

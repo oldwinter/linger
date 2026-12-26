@@ -188,6 +188,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 		}
 	default:
+		if strings.HasPrefix(r.URL.Path, "/v1/storage/history-reclaim/") {
+			s.serveHistoryReclaimHTTP(w, r)
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "not_found", "Storage manager route not found")
 	}
 }

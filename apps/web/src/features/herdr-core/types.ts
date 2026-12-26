@@ -3,12 +3,152 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 export type HerdrCoreConversation =
   components["schemas"]["HerdrCoreConversation"];
 
+export type HerdrCoreConversationAgentV2 =
+  components["schemas"]["HerdrCoreConversationAgentV2"];
+
+export type HerdrCoreConversationItemKind =
+  components["schemas"]["HerdrCoreConversationItemKind"];
+
+export type HerdrCoreConversationImageRef =
+  components["schemas"]["HerdrCoreConversationImageRef"];
+
+export type HerdrCoreConversationToolCall =
+  components["schemas"]["HerdrCoreConversationToolCall"];
+
+export type HerdrCoreConversationItem =
+  components["schemas"]["HerdrCoreConversationItem"];
+
+export type HerdrCoreConversationTodo =
+  components["schemas"]["HerdrCoreConversationTodo"];
+
+export type HerdrCoreConversationQueuedMessage =
+  components["schemas"]["HerdrCoreConversationQueuedMessage"];
+
+export type HerdrCoreConversationSettings =
+  components["schemas"]["HerdrCoreConversationSettings"];
+
+export type HerdrCoreConversationPendingSubagent =
+  components["schemas"]["HerdrCoreConversationPendingSubagent"];
+
+export type HerdrCoreConversationPageResponse =
+  components["schemas"]["HerdrCoreConversationPageResponse"];
+
+export interface HerdrCoreConversationQuery {
+  readonly address: string;
+  readonly before?: number;
+  readonly since?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreSubagentConversationQuery {
+  readonly address: string;
+  readonly tool_id: string;
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreConversationStreamItemsPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+  readonly has_more: boolean;
+  readonly items: readonly HerdrCoreConversationItem[];
+}
+
+export interface HerdrCoreConversationStreamSessionChangedPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface HerdrCoreConversationStreamTickPayload {
+  readonly supported?: boolean;
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly offset?: number;
+}
+
+export type HerdrCoreConversationStreamMessage =
+  | {
+      readonly kind: "items";
+      readonly data: HerdrCoreConversationStreamItemsPayload;
+    }
+  | {
+      readonly kind: "todos";
+      readonly todos: readonly HerdrCoreConversationTodo[];
+    }
+  | {
+      readonly kind: "queued";
+      readonly queued: readonly HerdrCoreConversationQueuedMessage[];
+    }
+  | {
+      readonly kind: "settings";
+      readonly settings: HerdrCoreConversationSettings;
+    }
+  | {
+      readonly kind: "subagents";
+      readonly pending_subagents: readonly HerdrCoreConversationPendingSubagent[];
+    }
+  | {
+      readonly kind: "session_changed";
+      readonly data: HerdrCoreConversationStreamSessionChangedPayload;
+    }
+  | {
+      readonly kind: "tick";
+      readonly data: HerdrCoreConversationStreamTickPayload;
+    };
+
+export interface HerdrCoreConversationStreamHandlers {
+  readonly onOpen?: () => void;
+  readonly onMessage: (message: HerdrCoreConversationStreamMessage) => void;
+}
+
 export type HerdrCoreTerminalStatusWord =
   | "idle"
   | "working"
   | "done"
   | "blocked"
   | "error";
+
+export type HerdrCoreTerminalHealthKind = "ok" | "disconnected" | "usage_limit";
+
+export type HerdrCoreTerminalHealthWindowKind =
+  | "session"
+  | "5h"
+  | "daily"
+  | "weekly"
+  | "monthly";
+
+export interface HerdrCoreTerminalHealth {
+  readonly kind: HerdrCoreTerminalHealthKind;
+  readonly reset_at?: string;
+  readonly window_kind?: HerdrCoreTerminalHealthWindowKind;
+  readonly resume_cmd?: string;
+  readonly message?: string;
+}
+
+export interface HerdrCoreLoginSession {
+  readonly gui: boolean;
+  readonly manager_name: string;
+  readonly retired_ssh_holders: number;
+}
+
+export interface HerdrCorePtyUsage {
+  readonly used: number;
+  readonly max: number;
+  readonly reserve: number;
+}
+
+export interface HerdrCoreSessionRepairResponse {
+  readonly repaired: boolean;
+  readonly already_healthy?: boolean;
+  readonly handed_off_holders?: number;
+  readonly reason?: string;
+  readonly message?: string;
+  readonly login_session?: HerdrCoreLoginSession;
+}
 
 export interface HerdrCoreTerminalStatus {
   readonly state?: string | null;
@@ -55,6 +195,7 @@ export interface HerdrCoreTerminal {
   readonly status?: HerdrCoreTerminalStatus | null;
   readonly status_ms?: number | null;
   readonly foreground?: HerdrCoreTerminalForeground | null;
+  readonly health?: HerdrCoreTerminalHealth | null;
 }
 
 export interface HerdrCoreMachine {
@@ -85,6 +226,9 @@ export interface HerdrCoreStatusResponse {
   readonly blocked_count: number;
   readonly working_count: number;
   readonly machines: readonly HerdrCoreMachine[];
+  readonly features?: readonly string[];
+  readonly login_session?: HerdrCoreLoginSession | null;
+  readonly pty_usage?: HerdrCorePtyUsage | null;
   readonly shared_core?: boolean;
   readonly socket_path?: string | null;
   readonly binary_path?: string | null;

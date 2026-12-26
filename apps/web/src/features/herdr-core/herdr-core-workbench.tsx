@@ -54,7 +54,18 @@ import {
   isInsideProtectedTerminalSurface,
   wasXtermEscapeRecent,
 } from "./alma-ux-lingerx/escape-guard";
+import {
+  addFileQuoteItem,
+  removeFileQuoteItem,
+  type FileQuoteItem,
+  type NewFileQuoteInput,
+} from "./alma-ux-lingerx/file-quote-tray";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { isPtyExhaustedError } from "./alma-ux-lingerx/session-health-helpers";
+import {
+  PtyCapacityAlert,
+  SessionRepairBar,
+} from "./alma-ux-lingerx/session-repair-bar";
 import {
   createHerdrCoreClient,
   getDesktopHerdrCoreApi,
@@ -94,7 +105,10 @@ import type {
   HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
-import { WorktreeDiffStepInView } from "./worktree-diff-view";
+import {
+  WorktreeDiffStepInView,
+  type WorktreeDiffFocusTarget,
+} from "./worktree-diff-view";
 
 // Strictly lazy-loaded so Light Mode and initial Room renders never download xterm.
 const LazyXtermView = lazy(() =>
@@ -406,6 +420,7 @@ export function HerdrCoreWorkbench({
     }
   };
   const contentRef = useRef<HTMLDivElement>(null);
+  const sidebarListRef = useRef<HTMLElement>(null);
   const inlineSlotRef = useRef<HTMLDivElement>(null);
   const workspaceCancelRef = useRef<(() => boolean) | null>(null);
   const prevInternalFullscreenRef = useRef(false);
@@ -630,7 +645,17 @@ export function HerdrCoreWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [effectiveInternalFullscreen, fullscreenOwnerId, portalHost]);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launchErrorPtyExhausted, setLaunchErrorPtyExhausted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [stagedQuotesByTerminal, setStagedQuotesByTerminal] = useState<
+    Readonly<Record<string, readonly FileQuoteItem[]>>
+  >({});
+  const [draftByTerminal, setDraftByTerminal] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [diffFocusTarget, setDiffFocusTarget] = useState<
+    (WorktreeDiffFocusTarget & { readonly terminalKey: string }) | null
+  >(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
   const [quickKeyBusyAddress, setQuickKeyBusyAddress] = useState<string | null>(
     null,
@@ -673,8 +698,12 @@ export function HerdrCoreWorkbench({
       setProjectCwd(readPreference(projectKey && projectKey + ".cwd") ?? "");
       setFilters((prev) => ({ ...prev, machine: "all" }));
       setLaunchError(null);
+      setLaunchErrorPtyExhausted(false);
       setStartError(null);
       setActionError(null);
+      setStagedQuotesByTerminal({});
+      setDraftByTerminal({});
+      setDiffFocusTarget(null);
       setSyncingAddress(null);
       setQuickKeyBusyAddress(null);
     }
@@ -949,9 +978,65 @@ export function HerdrCoreWorkbench({
     onRegisterCancelHandler?.(handleWorkbenchCancel);
     return () => onRegisterCancelHandler?.(null);
   }, [handleWorkbenchCancel, onRegisterCancelHandler]);
+  const preserveInteractiveGrantRef = useRef(false);
+  const prevViewModeRef = useRef(viewMode);
   useEffect(() => {
+    const prevMode = prevViewModeRef.current;
+    prevViewModeRef.current = viewMode;
+    if (prevMode === "changes" && viewMode !== "changes") {
+      setDiffFocusTarget(null);
+    }
+    // Preserve Conversation write access when switching between Conversation
+    // and Changes to pick file quotes, or when explicitly handing off into
+    // writable Live Terminal (slash bridge / reconnect); reset otherwise.
+    if (viewMode === "interactive" && preserveInteractiveGrantRef.current) {
+      preserveInteractiveGrantRef.current = false;
+      return;
+    }
+    preserveInteractiveGrantRef.current = false;
+    if (prevMode === "interactive" || viewMode === "interactive") {
+      setGranted(null);
+    }
+  }, [viewMode]);
+  useEffect(() => {
+    preserveInteractiveGrantRef.current = false;
     setGranted(null);
-  }, [selectedId, computerId, viewMode]);
+    setDiffFocusTarget(null);
+  }, [selectedId, computerId]);
+  const switchToWritableLiveTerminal = useCallback(() => {
+    const currentSelectedId = selectedIdRef.current;
+    preserveInteractiveGrantRef.current = true;
+    if (currentSelectedId) {
+      setGranted(currentSelectedId);
+    }
+    setViewMode("interactive");
+  }, []);
+  const handleViewOpenTerminals = useCallback(() => {
+    setNarrowPane("list");
+    setFilters((prev) => ({
+      ...prev,
+      machine: "all",
+      roomOnly: false,
+      status: "all",
+      search: "",
+    }));
+    const focusSidebar = () => {
+      const el = sidebarListRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: false });
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      window.requestAnimationFrame(focusSidebar);
+    } else {
+      focusSidebar();
+    }
+  }, []);
   useLayoutEffect(() => {
     if (
       narrowPane === "detail" &&
@@ -1041,6 +1126,7 @@ export function HerdrCoreWorkbench({
     const epoch = targetEpochRef.current;
     setLaunching(true);
     setLaunchError(null);
+    setLaunchErrorPtyExhausted(false);
     try {
       const created = await client.launchTerminal(request);
       if (!isEpochCurrent(epoch)) return;
@@ -1085,7 +1171,17 @@ export function HerdrCoreWorkbench({
       refreshAll();
     } catch (error) {
       if (isEpochCurrent(epoch)) {
-        setLaunchError(error instanceof Error ? error.message : String(error));
+        if (isPtyExhaustedError(error)) {
+          setLaunchErrorPtyExhausted(true);
+          setLaunchError(
+            t(simple ? ux.ptyExhaustedSimple : ux.ptyExhaustedExpert),
+          );
+        } else {
+          setLaunchErrorPtyExhausted(false);
+          setLaunchError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
     } finally {
       if (isEpochCurrent(epoch)) {
@@ -1260,7 +1356,10 @@ export function HerdrCoreWorkbench({
     cwd: string,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
     close = () => setLaunchOpen(false),
-    options?: { readonly inline?: boolean },
+    options?: {
+      readonly inline?: boolean;
+      readonly onViewTerminals?: () => void;
+    },
   ) => (
     <LaunchTerminalDialog
       key={JSON.stringify([computerId, filters.machine, simple])}
@@ -1275,6 +1374,23 @@ export function HerdrCoreWorkbench({
       defaultRoomId={roomId}
       defaultWorkItemId={filters.workItemId}
       error={launchError}
+      errorAction={
+        launchErrorPtyExhausted
+          ? {
+              label: t(ux.ptyJumpToTerminals),
+              onClick: () => {
+                setLaunchOpen(false);
+                setLaunchError(null);
+                setLaunchErrorPtyExhausted(false);
+                if (options?.onViewTerminals) {
+                  options.onViewTerminals();
+                } else {
+                  handleViewOpenTerminals();
+                }
+              },
+            }
+          : null
+      }
       machines={machines}
       onClose={close}
       onLaunch={(request, launchOptions) =>
@@ -1403,11 +1519,13 @@ export function HerdrCoreWorkbench({
             error={terminalsQuery.isError}
             eventsConnected={isEventsConnected}
             refresh={refreshAll}
+            status={statusQuery.data}
             renderList={renderList}
             renderLaunch={renderLaunch}
             launchOpen={launchOpen}
             onLaunchOpen={(value) => {
               setLaunchError(null);
+              setLaunchErrorPtyExhausted(false);
               setLaunchOpen(value);
             }}
           />
@@ -1457,6 +1575,12 @@ export function HerdrCoreWorkbench({
                   ? t(m.transportDirect)
                   : t(m.transportRelay)}
               </span>
+              {isAvailable ? (
+                <PtyCapacityAlert
+                  ptyUsage={statusQuery.data?.pty_usage}
+                  variant="pill"
+                />
+              ) : null}
             </div>
           </div>
         </div>
@@ -1509,6 +1633,7 @@ export function HerdrCoreWorkbench({
             <Button
               onClick={() => {
                 setLaunchError(null);
+                setLaunchErrorPtyExhausted(false);
                 setLaunchOpen(true);
               }}
               size="compact"
@@ -1522,6 +1647,22 @@ export function HerdrCoreWorkbench({
       </header>
 
       {reconnectingBanner}
+
+      {isAvailable ? (
+        <>
+          <SessionRepairBar
+            client={client}
+            key={`${client.transportMode}:${client.computerId}`}
+            loginSession={statusQuery.data?.login_session}
+            onRepaired={refreshAll}
+          />
+          <PtyCapacityAlert
+            onViewTerminals={handleViewOpenTerminals}
+            ptyUsage={statusQuery.data?.pty_usage}
+            variant="banner"
+          />
+        </>
+      ) : null}
 
       {actionError ? (
         <div
@@ -1673,9 +1814,12 @@ export function HerdrCoreWorkbench({
           <aside
             aria-label={t(m.toggleSidebar)}
             className={cn(
-              "min-h-0 min-w-0 flex-1 flex-col p-2.5 @[720px]:flex @[720px]:w-72 @[720px]:flex-none @[720px]:shrink-0 @[720px]:border-r @[720px]:border-border",
+              "min-h-0 min-w-0 flex-1 flex-col p-2.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @[720px]:flex @[720px]:w-72 @[720px]:flex-none @[720px]:shrink-0 @[720px]:border-r @[720px]:border-border",
               narrowPane === "list" ? "flex" : "hidden",
             )}
+            data-testid="herdr-sidebar-aside"
+            ref={sidebarListRef}
+            tabIndex={-1}
           >
             {renderList({
               onSelect: inspectTerminal,
@@ -1856,13 +2000,31 @@ export function HerdrCoreWorkbench({
                   <WorktreeDiffStepInView
                     client={client}
                     desktopApi={desktopApi}
+                    focusTarget={
+                      diffFocusTarget &&
+                      diffFocusTarget.terminalKey ===
+                        (selectedId ?? selectedTerminal.address)
+                        ? diffFocusTarget
+                        : null
+                    }
                     isDesktopLocalComputer={isDesktopLocalComputer}
                     key={`${selectedTerminal.address}:${selectedTerminal.created_ms ?? ""}`}
+                    onFocusTargetConsumed={() => setDiffFocusTarget(null)}
                     onRefreshWorkbench={refreshAll}
                     onSendToRoomChat={onSendToRoomChat}
+                    onStageQuote={(input: NewFileQuoteInput) => {
+                      const quoteKey = selectedId ?? selectedTerminal.address;
+                      setStagedQuotesByTerminal((prev) => ({
+                        ...prev,
+                        [quoteKey]: addFileQuoteItem(
+                          prev[quoteKey] ?? [],
+                          input,
+                        ),
+                      }));
+                    }}
                     onTakeOver={
                       selectedTerminal.state === "live"
-                        ? () => setViewMode("interactive")
+                        ? switchToWritableLiveTerminal
                         : undefined
                     }
                     terminal={selectedTerminal}
@@ -1902,8 +2064,73 @@ export function HerdrCoreWorkbench({
                     client={client}
                     key={selectedId}
                     canWrite={canWrite}
+                    status={statusQuery.data}
+                    draft={
+                      draftByTerminal[selectedId ?? selectedTerminal.address] ??
+                      ""
+                    }
+                    onClearQuotes={() => {
+                      const quoteKey = selectedId ?? selectedTerminal.address;
+                      setStagedQuotesByTerminal((prev) => {
+                        if (!(quoteKey in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[quoteKey];
+                        return next;
+                      });
+                    }}
+                    onDraftChange={(nextDraft) => {
+                      const quoteKey = selectedId ?? selectedTerminal.address;
+                      setDraftByTerminal((prev) =>
+                        prev[quoteKey] === nextDraft
+                          ? prev
+                          : { ...prev, [quoteKey]: nextDraft },
+                      );
+                    }}
+                    onJumpToQuoteSource={
+                      !simple
+                        ? (item) => {
+                            const terminalKey =
+                              selectedId ?? selectedTerminal.address;
+                            setDiffFocusTarget({
+                              terminalKey,
+                              filePath: item.filePath,
+                              lineNumber: item.startLine,
+                              nonce: Date.now(),
+                            });
+                            setViewMode("changes");
+                          }
+                        : undefined
+                    }
+                    onReconnect={
+                      selectedTerminal.state === "live"
+                        ? () => {
+                            refreshAll();
+                            switchToWritableLiveTerminal();
+                          }
+                        : refreshAll
+                    }
+                    onRemoveQuote={(id) => {
+                      const quoteKey = selectedId ?? selectedTerminal.address;
+                      setStagedQuotesByTerminal((prev) => ({
+                        ...prev,
+                        [quoteKey]: removeFileQuoteItem(
+                          prev[quoteKey] ?? [],
+                          id,
+                        ),
+                      }));
+                    }}
+                    onSwitchToLiveTerminal={
+                      selectedTerminal.state === "live"
+                        ? switchToWritableLiveTerminal
+                        : undefined
+                    }
                     onToggleWrite={handleToggleLightWrite}
                     onRefreshList={refreshAll}
+                    stagedQuotes={
+                      stagedQuotesByTerminal[
+                        selectedId ?? selectedTerminal.address
+                      ]
+                    }
                     terminal={selectedTerminal}
                   />
                 )}

@@ -39,6 +39,29 @@ describe("keyboardShortcutGroups", () => {
     }
   });
 
+  it("lists the live queue and focused-writing composer shortcuts", () => {
+    const composer = keyboardShortcutGroups.find(
+      (group) => group.title === "Chat composer",
+    );
+    expect(composer?.shortcuts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          action: "Queue the message while an Agent is running",
+          keys: { mac: "⌘↵", other: "Ctrl ↵" },
+        }),
+        expect.objectContaining({
+          action: "Expand writing",
+          keys: { mac: "⌘⇧E", other: "Ctrl Shift E" },
+        }),
+      ]),
+    );
+    expect(
+      composer?.shortcuts.some(
+        (shortcut) => shortcut.action === "Steer a running Agent immediately",
+      ),
+    ).toBe(false);
+  });
+
   it("filters groups by title, action, or key label", () => {
     expect(filterKeyboardShortcutGroups("   ")).toBe(keyboardShortcutGroups);
 

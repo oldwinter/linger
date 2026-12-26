@@ -222,7 +222,7 @@ export function PointChatPrivacySection({
             value={pattern}
           />
           <Select
-            aria-label={t(m.privacyPolicyNoScreenshot)}
+            aria-label={t(m.privacyExclusionPolicyLabel)}
             className="h-9 shrink-0 rounded-lg border border-input bg-background px-2.5 text-sm sm:w-56"
             disabled={saving}
             onValueChange={(val) =>

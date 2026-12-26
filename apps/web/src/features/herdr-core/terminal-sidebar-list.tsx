@@ -20,6 +20,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { SidebarHealthBadge } from "./alma-ux-lingerx/pane-health-banner";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreStatusPill } from "./status-pill";
 import {
@@ -1000,7 +1001,12 @@ function TerminalRowItem({
                 </span>
               ) : null}
             </div>
-            <HerdrCoreStatusPill terminal={terminal} />
+            <div className="flex flex-wrap items-center gap-1">
+              <HerdrCoreStatusPill terminal={terminal} />
+              {terminal.state === "live" ? (
+                <SidebarHealthBadge health={terminal.health} />
+              ) : null}
+            </div>
           </button>
 
           <div className="flex shrink-0 flex-col items-end gap-0.5">

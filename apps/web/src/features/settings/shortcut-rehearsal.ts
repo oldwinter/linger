@@ -124,6 +124,11 @@ function readChord(label: string): Chord | undefined {
         rest = rest.slice(1);
         continue;
       }
+      if (symbol === "↵") {
+        key = "enter";
+        rest = rest.slice(1);
+        continue;
+      }
       key = rest.toLowerCase();
       rest = "";
     }
