@@ -229,6 +229,7 @@ func (s *Service) applyExecutionTransition(ctx context.Context, input WorkerTran
 	}
 	if input.Transition == "reconcile_attempt" && execution.Snapshot.Status != "running" {
 		s.notifyInterruptTaskSettled(input.TaskID)
+		s.notifyTaskSettled(ctx, execution.Snapshot)
 	}
 	if releaseLease {
 		return WorkerExecution{Execution: execution}, nil

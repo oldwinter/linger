@@ -655,6 +655,12 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/undercurrents/:experimentId/action", nil, session, a.applyLifeAlchemyUndercurrentAction),
 		// LingerX Wrapped annual and 30-day theatrical review summary.
 		route(http.MethodGet, "/v0/tenants/:tenantId/wrapped", httpapi.GetTenantWrappedSummaryParams{}, session, a.getTenantWrappedSummary),
+		// LingerX Agent Operations Canvas: unified topology snapshot, conflict radar, queue-after, layout, and JSON Canvas 1.0 export.
+		route(http.MethodGet, "/v0/tenants/:tenantId/ops-canvas/snapshot", nil, session, a.getOpsCanvasSnapshot),
+		route(http.MethodPost, "/v0/tenants/:tenantId/ops-canvas/queue-after", nil, a.rejectJSONNUL(64<<10), session, a.createOpsCanvasQueueAfter),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/ops-canvas/queue-after/:ruleId", nil, session, a.cancelOpsCanvasQueueAfter),
+		route(http.MethodPut, "/v0/tenants/:tenantId/ops-canvas/layout", nil, session, a.putOpsCanvasLayout),
+		route(http.MethodGet, "/v0/tenants/:tenantId/ops-canvas/export.canvas", nil, session, a.exportOpsCanvasDocument),
 		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),
