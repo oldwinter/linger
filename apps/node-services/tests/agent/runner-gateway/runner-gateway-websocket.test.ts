@@ -1443,7 +1443,7 @@ describe("Runner Gateway WebSocket", () => {
     for (const daemonVersion of [
       MINIMUM_CURRENT_COMPUTER_VERSION,
       "1.0.0",
-      "dev",
+      "0.87.0",
     ]) {
       const socket = new WebSocket(fixture.url, {
         headers: { Authorization: "Bearer runner-secret" },

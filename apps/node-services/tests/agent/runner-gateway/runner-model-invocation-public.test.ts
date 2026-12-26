@@ -640,7 +640,7 @@ describe("RunnerGateway model invocation", () => {
 
   it.each([
     { daemonVersion: "0.54.0", piReady: true },
-    { daemonVersion: "dev", piReady: false },
+    { daemonVersion: "0.87.0", piReady: false },
   ])(
     "never routes an unsupported Pi placement to ready Codex ($daemonVersion, $piReady)",
     async ({ daemonVersion, piReady }) => {
@@ -1750,7 +1750,7 @@ describe("RunnerGateway model invocation", () => {
   });
 
   it("forwards none reasoning_effort on 0.72.0+ or dev and downgrades to low on older Daemons", async () => {
-    for (const daemonVersion of ["0.72.0", "dev"]) {
+    for (const daemonVersion of ["0.72.0", "0.87.0"]) {
       const supported = await connect({
         ...invokingHello(),
         daemon_version: daemonVersion,
@@ -2562,7 +2562,7 @@ describe("RunnerGateway model invocation", () => {
   });
 
   it("gates stream_deltas and expected_session_instance_id behind 0.78.0, fails fast with session_mismatch on older Daemons, and forwards model_invoke.delta frames to onDelta", async () => {
-    for (const daemonVersion of ["0.78.0", "dev"]) {
+    for (const daemonVersion of ["0.78.0", "0.87.0"]) {
       const current = await connect({
         ...invokingHello(),
         daemon_version: daemonVersion,
@@ -3232,7 +3232,7 @@ describe("RunnerGateway model invocation", () => {
   });
 
   it("gates warmup on execute:model_invoke behind 0.87.0 and skips single-slot warmup when busy without yielding active work", async () => {
-    for (const daemonVersion of ["0.86.0", "0.87.0", "dev"] as const) {
+    for (const daemonVersion of ["0.86.0", "0.87.0"] as const) {
       const current = await connect({
         ...invokingHello(),
         daemon_version: daemonVersion,

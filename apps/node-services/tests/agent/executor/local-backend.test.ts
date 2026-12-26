@@ -132,6 +132,10 @@ function backendFixture(
   credential?: (input: { runnerRevision: number }) => Promise<void>,
   platform?: string,
   windowsGitBash?: boolean,
+  awaitInitialRuntimeDiagnostics?: (
+    computerId: string,
+    signal: AbortSignal,
+  ) => Promise<void>,
 ) {
   const targets: RunnerOperationTarget[] = [];
   const relay = { register: vi.fn(() => []), rebind: vi.fn(), revoke: vi.fn() };
@@ -149,6 +153,9 @@ function backendFixture(
         : { localComputerHasWindowsGitBash: () => windowsGitBash }),
       ...(credential ? { ensureAgentCliCredential: credential } : {}),
       ...(inspectLocalContext ? { inspectLocalContext } : {}),
+      ...(awaitInitialRuntimeDiagnostics
+        ? { awaitInitialRuntimeDiagnostics }
+        : {}),
       async startOperation(target) {
         targets.push(target);
         return completedOperation(
@@ -207,6 +214,41 @@ const SECOND = "b".repeat(64);
 const THIRD = "c".repeat(64);
 
 describe("Local Context Runtime backend", () => {
+  it("waits for initial runtime diagnostics before resolving local placement in preflight", async () => {
+    let releaseDiagnostics!: () => void;
+    const diagnosticsReady = new Promise<void>((resolve) => {
+      releaseDiagnostics = resolve;
+    });
+    const awaitInitialRuntimeDiagnostics = vi.fn(
+      async (_computerId: string, _signal: AbortSignal) => diagnosticsReady,
+    );
+    const { backend, placement } = backendFixture(
+      viewContent(FIRST).content,
+      undefined,
+      { id: "codex-default", label: "Codex default", contextWindow: 65_536 },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      awaitInitialRuntimeDiagnostics,
+    );
+    const request = requestFixture();
+    const preflight = backend.preflight?.(request);
+
+    await vi.waitFor(() =>
+      expect(awaitInitialRuntimeDiagnostics).toHaveBeenCalledWith(
+        "computer-1",
+        request.signal,
+      ),
+    );
+    expect(placement).not.toHaveBeenCalled();
+    releaseDiagnostics();
+
+    await expect(preflight).resolves.toEqual({ instructionTier: "minimal" });
+    expect(placement).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["pi", "none", "high", "high"],
     ["codex", "low", "xhigh", "xhigh"],

@@ -1007,9 +1007,10 @@ func run(args []string) (resultErr error) {
 			}
 		},
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
-		Runtimes:           runtimes,
-		EnabledRuntimes:    computer.EnabledRuntimes,
-		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
+		Runtimes:               runtimes,
+		EnabledRuntimes:        computer.EnabledRuntimes,
+		StartupBackfillPending: len(backfillRuntimes) > 0 && !parsed.gatewayOnly,
+		RuntimeDiagnostics:     diagnostics, WorkspaceGrants: encodedGrants,
 		WorkspaceGrantRoots:            workspaceGrants,
 		StateDirectory:                 computer.StateDirectory,
 		RuntimeHomeRoot:                filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -1302,6 +1303,11 @@ func run(args []string) (resultErr error) {
 				OnCatalogObserved:             inventory.reconcileOffered,
 				OnChanged: func(next provider.DiscoveryResult) error {
 					return applyDiscovered(subCtx, next)
+				},
+				OnBackfillComplete: func() {
+					if err := localDaemon.CompleteStartupBackfill(subCtx); err != nil {
+						slog.Warn("Runtime diagnostic backfill completion publish failed", "error", err)
+					}
 				},
 				OnError: func(err error) {
 					slog.Warn("Runtime diagnostic refresh failed", "error", err)

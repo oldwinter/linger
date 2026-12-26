@@ -295,6 +295,8 @@ export interface RunnerGatewayOptions {
   /** Maximum time Gateway waits for a post-welcome dsh_runtime diagnostics sync
    * frame before reconciling retained DSH operations withheld from runner.hello. */
   readonly postWelcomeDshSyncTimeoutMs?: number;
+  /** Maximum time Gateway waits for the initial full Runtime diagnostics sync. */
+  readonly initialRuntimeDiagnosticsSyncTimeoutMs?: number;
   /** How long disconnected per-runner cross-reconnect metadata is retained in memory (default 24h). */
   readonly runnerMetadataTtlMs?: number;
   /** Maximum per-runner cross-reconnect metadata entries retained in memory (default 10,000). */
@@ -348,6 +350,13 @@ export interface ConnectedRunner {
    * from runner.hello) before declaring retained DSH operations lost. */
   awaitingPostWelcomeDshSync?: boolean;
   postWelcomeDshSyncTimer?: ReturnType<typeof setTimeout>;
+  /** True while the Daemon completes deferred startup Runtime diagnostics. */
+  awaitingInitialRuntimeDiagnosticsSync?: boolean;
+  initialRuntimeDiagnosticsPendingSeenTrue?: boolean;
+  initialRuntimeDiagnosticsSyncTimer?: ReturnType<typeof setTimeout>;
+  initialRuntimeDiagnosticsWaiters?: Set<() => void>;
+  pendingPlacementRefresh?: boolean;
+  pendingPlacementSnapshots?: NonNullable<RunnerHello["agent_runners"]>;
   deferredDshReconcileOperations?: Set<string>;
   readonly retiredOperationPreparations: Map<
     string,

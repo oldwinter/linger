@@ -117,7 +117,7 @@ async function connect(options?: {
     {
       ...hello(),
       runtimes: [...ready],
-      daemon_version: "dev",
+      daemon_version: "0.87.0",
       capabilities: [...CURRENT_RUNNER_CAPABILITIES],
       runtime_diagnostics: diagnostics,
     },

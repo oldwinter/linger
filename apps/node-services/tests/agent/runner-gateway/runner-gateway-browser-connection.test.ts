@@ -36,7 +36,7 @@ afterEach(() => {
 
 const connect = async (
   capabilities: string[] = ["browser_connection"],
-  daemonVersion = "dev",
+  daemonVersion = "0.87.0",
 ) => {
   const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
   const sent: AgentToDaemonEnvelope[] = [];

@@ -293,6 +293,11 @@ describe("RunnerGateway", () => {
           }
           await vi.advanceTimersByTimeAsync(249);
           expect(settled).not.toHaveBeenCalled();
+          if (stage === "acknowledgement") {
+            // The readiness budget starts after the diagnostics and handshake
+            // waits, so acknowledgement receives the full one-second budget.
+            await vi.advanceTimersByTimeAsync(9_000);
+          }
           await vi.advanceTimersByTimeAsync(1);
           expect(settled).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ name: "LocalAgentRunnerReadinessError" }),

@@ -1589,6 +1589,7 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	var discoverCalls atomic.Int32
 	var seenRuntimes []string
 	var published DiscoveryResult
+	var lifecycle []string
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1608,9 +1609,13 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 			return DiscoveryResult{Diagnostics: found, Installations: InstallationsFromDiagnostics(found)}, nil
 		},
 		OnChanged: func(next DiscoveryResult) error {
+			lifecycle = append(lifecycle, "changed")
 			published = next
 			cancel()
 			return nil
+		},
+		OnBackfillComplete: func() {
+			lifecycle = append(lifecycle, "complete")
 		},
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1643,6 +1648,9 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	if _, ok := published.Installations["antigravity"]; ok {
 		t.Fatalf("not_installed antigravity unexpectedly in installations: %+v", published.Installations)
 	}
+	if want := []string{"changed", "complete"}; !reflect.DeepEqual(lifecycle, want) {
+		t.Fatalf("backfill lifecycle = %v, want %v", lifecycle, want)
+	}
 }
 
 func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
@@ -1666,6 +1674,7 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	var recordedErrors []error
 	var discoverRuntimes [][]string
 	var published DiscoveryResult
+	var backfillCompletions int
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1694,6 +1703,9 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 			cancel()
 			return nil
 		},
+		OnBackfillComplete: func() {
+			backfillCompletions++
+		},
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
@@ -1712,6 +1724,65 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	}
 	if len(published.Diagnostics) != 4 || published.Diagnostics[0].Type != "codex" || published.Diagnostics[2].Type != "pi" {
 		t.Fatalf("recovered diagnostics = %+v", published.Diagnostics)
+	}
+	if backfillCompletions != 1 {
+		t.Fatalf("backfill completions = %d, want 1", backfillCompletions)
+	}
+}
+
+func TestRuntimeMonitorBackfillWaitsForRefreshAllowed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var allowed atomic.Bool
+	var discoverCalls atomic.Int32
+	var completionCalls atomic.Int32
+	completed := make(chan struct{})
+	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+		Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true,
+	}}}
+
+	monitorDone := make(chan error, 1)
+	go func() {
+		monitorDone <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			BackfillRuntimes:      []string{"codex"},
+			Discovery:             DiscoveryOptions{PreferredRuntime: "pi"},
+			RefreshInterval:       5 * time.Millisecond,
+			FullRefreshEveryTicks: 100,
+			RefreshAllowed: func() bool {
+				return allowed.Load()
+			},
+			Discover: func(_ context.Context, _ DiscoveryOptions) (DiscoveryResult, error) {
+				discoverCalls.Add(1)
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+					{Type: "codex", Status: "ready", Protocol: "app-server"},
+					{Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true},
+				}}, nil
+			},
+			OnChanged: func(DiscoveryResult) error { return nil },
+			OnBackfillComplete: func() {
+				if completionCalls.Add(1) == 1 {
+					close(completed)
+				}
+			},
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if got := discoverCalls.Load(); got != 0 {
+		t.Fatalf("discover calls while refresh disallowed = %d, want 0", got)
+	}
+	allowed.Store(true)
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		t.Fatal("backfill did not complete after RefreshAllowed became true")
+	}
+	cancel()
+	if err := <-monitorDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
+	}
+	if got := completionCalls.Load(); got != 1 {
+		t.Fatalf("completion calls = %d, want 1", got)
 	}
 }
 

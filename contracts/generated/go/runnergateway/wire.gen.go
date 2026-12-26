@@ -4431,18 +4431,19 @@ func (RunnerHeartbeat) RequiredFields() []string {
 
 // RunnerRuntimeDiagnostics mirrors the RunnerRuntimeDiagnostics schema shape.
 type RunnerRuntimeDiagnostics struct {
-	Type                   string              `json:"type"`
-	ProtocolVersion        string              `json:"protocol_version"`
-	RunnerID               string              `json:"runner_id"`
-	SentAt                 string              `json:"sent_at"`
-	Revision               uint64              `json:"revision"`
-	RuntimeDiagnostics     []RuntimeDiagnostic `json:"runtime_diagnostics"`
-	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
-	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
-	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
-	CLIToolsSupported      *bool               `json:"cli_tools_supported,omitempty"`
-	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
-	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
+	Type                      string              `json:"type"`
+	ProtocolVersion           string              `json:"protocol_version"`
+	RunnerID                  string              `json:"runner_id"`
+	SentAt                    string              `json:"sent_at"`
+	Revision                  uint64              `json:"revision"`
+	RuntimeDiagnostics        []RuntimeDiagnostic `json:"runtime_diagnostics"`
+	RuntimeDiagnosticsPending *bool               `json:"runtime_diagnostics_pending,omitempty"`
+	WindowsGitBash            *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations          []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners              []json.RawMessage   `json:"agent_runners,omitempty"`
+	CLIToolsSupported         *bool               `json:"cli_tools_supported,omitempty"`
+	DshExtensionsSupported    *bool               `json:"dsh_extensions_supported,omitempty"`
+	ByokDisplayName           *bool               `json:"byok_display_name,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

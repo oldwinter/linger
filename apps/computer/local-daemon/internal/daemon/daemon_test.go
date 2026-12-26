@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2539,6 +2540,194 @@ func TestTerminalPayloadFailureDetailOptIn(t *testing.T) {
 	if got := stderrPayload["failure"].(map[string]any)["detail"]; got != "signal SIGTERM" {
 		t.Fatalf("stderr leaked into detail: %v", got)
 	}
+}
+
+func TestStartupBackfillPendingUsesExplicitDiscoveryState(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:             "computer-1",
+		ControlPlane:           fakeControlPlane{},
+		IdentityStore:          fakeStore{value: device},
+		OperationResolver:      fakeOperationResolver{},
+		StartupBackfillPending: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.startupBackfillPending.Load() {
+		t.Fatal("startup backfill should remain pending for a non-empty discovery backfill")
+	}
+}
+
+func TestEmptyDiagnosticsPayload(t *testing.T) {
+	for _, raw := range []json.RawMessage{nil, {}, []byte(" "), []byte("\nnull\t"), []byte("[]"), []byte(" [ ] ")} {
+		if !diagnosticsPayloadEmpty(raw) {
+			t.Fatalf("diagnosticsPayloadEmpty(%q) = false", raw)
+		}
+	}
+	for _, raw := range []json.RawMessage{[]byte("[{}]"), []byte("{\"type\":\"codex\"}"), []byte("invalid")} {
+		if diagnosticsPayloadEmpty(raw) {
+			t.Fatalf("diagnosticsPayloadEmpty(%q) = true", raw)
+		}
+	}
+}
+
+func TestConnectionHelloEmptyDiagnosticsDoesNotSynthesizeFallback(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []json.RawMessage{[]byte("[]"), []byte("null"), []byte(" \n [] \t")} {
+		t.Run(string(raw), func(t *testing.T) {
+			d, err := newTestDaemon(t, Options{
+				ComputerID:         "computer-empty",
+				ControlPlane:       fakeControlPlane{stream: &fakeStream{}},
+				IdentityStore:      fakeStore{value: device},
+				OperationResolver:  fakeOperationResolver{},
+				Runtimes:           []string{"codex"},
+				RuntimeDiagnostics: raw,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hello, _, err := d.connectionHello(t.Context(), device)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !diagnosticsPayloadEmpty(hello.RuntimeDiagnostics) {
+				t.Fatalf("hello diagnostics = %q, want empty payload derived from %q", hello.RuntimeDiagnostics, raw)
+			}
+			if bytes.Contains(hello.RuntimeDiagnostics, []byte(`"status":"not_installed"`)) {
+				t.Fatalf("empty diagnostics synthesized a fallback entry: %s", hello.RuntimeDiagnostics)
+			}
+		})
+	}
+}
+
+func TestEmptyDiagnosticsSuppressesWelcomeAndInventoryFrames(t *testing.T) {
+	for _, raw := range []json.RawMessage{[]byte("[]"), []byte("null")} {
+		t.Run(string(raw), func(t *testing.T) {
+			device, err := transport.GenerateIdentity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := &fakeStream{}
+			d, err := newTestDaemon(t, Options{
+				ComputerID:             "computer-empty",
+				ControlPlane:           fakeControlPlane{stream: stream},
+				IdentityStore:          fakeStore{value: device},
+				OperationResolver:      fakeOperationResolver{},
+				Runtimes:               []string{"codex"},
+				RuntimeDiagnostics:     raw,
+				StartupBackfillPending: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.acceptRunnerWelcome(
+				t.Context(),
+				t.Context(),
+				stream,
+				protocol.Command{
+					Type:            protocol.CommandRunnerWelcome,
+					ConnectionEpoch: 1,
+					ServiceFeatures: []string{serviceFeatureRuntimeDiagnosticsPending},
+				},
+				0,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.UpdateRuntimeInventory(t.Context(), []string{"codex"}, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+			var diagnosticsFrames int
+			for _, event := range stream.snapshotEvents() {
+				if event.Type == protocol.EventRuntimeDiagnostics {
+					diagnosticsFrames++
+				}
+			}
+			if diagnosticsFrames != 0 {
+				t.Fatalf("empty diagnostics emitted %d runtime_diagnostics frames: %+v", diagnosticsFrames, stream.snapshotEvents())
+			}
+		})
+	}
+}
+
+func TestRuntimeDiagnosticsPendingWelcomeNegotiation(t *testing.T) {
+	diagnostics := json.RawMessage(`[{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-26T00:00:00Z","models":[]}]`)
+	newDaemon := func(t *testing.T, features []string) (*Daemon, *fakeStream) {
+		t.Helper()
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:             "computer-1",
+			ControlPlane:           fakeControlPlane{stream: stream},
+			IdentityStore:          fakeStore{value: device},
+			OperationResolver:      fakeOperationResolver{},
+			Runtimes:               []string{"codex"},
+			RuntimeDiagnostics:     diagnostics,
+			StartupBackfillPending: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.acceptRunnerWelcome(
+			context.Background(),
+			context.Background(),
+			stream,
+			protocol.Command{
+				Type:            protocol.CommandRunnerWelcome,
+				ConnectionEpoch: 1,
+				ServiceFeatures: features,
+			},
+			0,
+		); err != nil {
+			t.Fatal(err)
+		}
+		return d, stream
+	}
+
+	t.Run("omits the field without welcome negotiation", func(t *testing.T) {
+		d, stream := newDaemon(t, nil)
+		if err := d.UpdateRuntimeInventory(context.Background(), []string{"codex"}, diagnostics, nil); err != nil {
+			t.Fatal(err)
+		}
+		events := stream.snapshotEvents()
+		if len(events) != 1 {
+			t.Fatalf("events = %d, want 1", len(events))
+		}
+		encoded, err := json.Marshal(events[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(encoded, []byte(`"runtime_diagnostics_pending"`)) {
+			t.Fatalf("legacy event serialized runtime_diagnostics_pending: %s", encoded)
+		}
+	})
+
+	t.Run("publishes true then false after completion", func(t *testing.T) {
+		d, stream := newDaemon(t, []string{serviceFeatureRuntimeDiagnosticsPending})
+		events := stream.snapshotEvents()
+		if len(events) != 1 || events[0].RuntimeDiagnosticsPending == nil || !*events[0].RuntimeDiagnosticsPending {
+			t.Fatalf("post-welcome event = %+v, want pending=true", events)
+		}
+		if err := d.CompleteStartupBackfill(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		events = stream.snapshotEvents()
+		if len(events) != 2 || events[1].RuntimeDiagnosticsPending == nil || *events[1].RuntimeDiagnosticsPending {
+			t.Fatalf("completion events = %+v, want pending=false", events)
+		}
+		if events[1].Revision <= events[0].Revision {
+			t.Fatalf("completion revision = %d, initial revision = %d", events[1].Revision, events[0].Revision)
+		}
+	})
 }
 
 func TestDaemonFlushesRuntimeInventoryUpdatedBeforeWelcome(t *testing.T) {

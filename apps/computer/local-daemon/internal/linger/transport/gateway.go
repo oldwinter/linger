@@ -547,10 +547,11 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerRuntimeDiagnostics, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
-			WindowsGitBash:         windowsGitBash,
-			CLIToolsSupported:      event.CLIToolsSupported,
-			DshExtensionsSupported: dshExtensionsSupported,
-			ByokDisplayName:        byokDisplayName,
+			RuntimeDiagnosticsPending: event.RuntimeDiagnosticsPending,
+			WindowsGitBash:            windowsGitBash,
+			CLIToolsSupported:         event.CLIToolsSupported,
+			DshExtensionsSupported:    dshExtensionsSupported,
+			ByokDisplayName:           byokDisplayName,
 		}
 		if len(event.ActiveOperations) > 0 {
 			if err := json.Unmarshal(event.ActiveOperations, &frame.ActiveOperations); err != nil {
