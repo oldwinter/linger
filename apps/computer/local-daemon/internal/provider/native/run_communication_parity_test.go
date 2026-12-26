@@ -246,3 +246,21 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 		})
 	}
 }
+
+func runtimeProfileForTest(rt Runtime) Profile {
+	if wrapped, ok := rt.(*runCommunicationRuntime); ok {
+		return wrapped.profile
+	}
+	switch typed := rt.(type) {
+	case *piRuntime:
+		return typed.profile
+	case *antigravityRuntime:
+		return typed.profile
+	case *claudeRuntime:
+		return typed.profile
+	case *byorACPRuntime:
+		return typed.profile
+	default:
+		panic("unexpected native.Runtime type in test")
+	}
+}

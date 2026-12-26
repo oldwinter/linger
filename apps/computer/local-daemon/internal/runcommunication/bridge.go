@@ -27,7 +27,7 @@ const (
 	bridgeProtocolVersion   = "2025-03-26"
 	bridgeMaxRequestBytes   = 64 * 1024
 	bridgeReadHeaderTimeout = 5 * time.Second
-	bridgeTokenPrefix       = "lx_rcomm_"
+	bridgeTokenPrefix       = "lx_rcomm_" //nolint:gosec // Non-secret token prefix for ephemeral loopback run-communication bridge paths.
 )
 
 // ToolNames enumerates the exact four fixed native run communication tools.
@@ -149,6 +149,7 @@ func ParseToolCall(toolName string, rawArgs json.RawMessage) (Request, bool) {
 // ReviewDecision enumerates verdicts returned by ReviewerFunc.
 type ReviewDecision string
 
+// ReviewDecision verdicts enforced before any run-communication bridge action.
 const (
 	ReviewAllow         ReviewDecision = "allow"
 	ReviewDeny          ReviewDecision = "deny"

@@ -499,7 +499,7 @@ func TestPiAnswersTheManagedExtensionsReview(t *testing.T) {
 			t.Parallel()
 			dialogs := filepath.Join(t.TempDir(), "dialogs")
 			h := piNewHarness(t, "review", map[string]string{piFakeDialogEnv: dialogs})
-			h.runtime, _ = Open("pi", Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension})
+			h.runtime, _ = Open("pi", Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension})
 			requester := agyDenyingRequester{asked: make(chan string, 1)}
 			spec := RunSpec{}
 			if c.reviewer {
@@ -618,7 +618,7 @@ func TestPiLaunchArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
-	h.runtime, _ = Open("pi", Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension})
+	h.runtime, _ = Open("pi", Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension})
 	if err := os.MkdirAll(filepath.Join(h.dir, ".agents", "skills"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -673,7 +673,7 @@ func TestPiLaunchArguments(t *testing.T) {
 	}
 
 	// Without a configured managed extension, a plain Run omits --extension and NODE_PATH.
-	program := h.runtime.(*piRuntime).profile.Program
+	program := runtimeProfileForTest(h.runtime).Program
 	plain, err := Open("pi", Profile{Program: program, Env: h.env})
 	if err != nil {
 		t.Fatal(err)
@@ -768,7 +768,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		const gitBash = `C:\Linger\resources\runtime\git-bash\bin\bash.exe`
 		rt := &piRuntime{
 			profile: Profile{
-				Program:             h.runtime.(*piRuntime).profile.Program,
+				Program:             runtimeProfileForTest(h.runtime).Program,
 				Env:                 h.env,
 				ManagedMCPExtension: extension,
 				WindowsGitBashPath:  gitBash,
@@ -848,7 +848,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension},
 			goosOverride: "windows",
 		}
 		h.runtime = rt
@@ -870,7 +870,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env},
 			goosOverride: "windows",
 		}
 		h.runtime = rt
@@ -892,7 +892,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension},
 			goosOverride: "linux",
 		}
 		h.runtime = rt
