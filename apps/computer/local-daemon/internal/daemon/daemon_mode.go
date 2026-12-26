@@ -203,6 +203,7 @@ func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
 			d.localAiControl.RunAdaptiveComputeMeshLoop(meshCtx)
 		}()
 	}
+	d.ensureRunScopedIdleMemorySweeper(runCtx)
 	if restoreAutomation {
 		if controller, ok := d.localTools.(computerUseController); ok {
 			controller.SetComputerAutomationEnabled(true)
@@ -236,6 +237,7 @@ func (d *Daemon) stopFullModeSubsystems(ctx context.Context) {
 	if meshDone != nil {
 		<-meshDone
 	}
+	d.stopRunScopedIdleMemorySweeper()
 
 	closeTimeout := 2 * time.Second
 	baseCtx := ctx

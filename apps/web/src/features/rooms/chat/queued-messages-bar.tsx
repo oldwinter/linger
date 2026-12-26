@@ -11,6 +11,8 @@ import { Icon } from "@/components/ui/icon";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomQueuedMessage } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import type {
@@ -188,6 +190,13 @@ export function QueuedMessagesBar({
                       <div className="flex shrink-0 items-center gap-1">
                         {item.can_steer ? (
                           <Button
+                            aria-label={
+                              compactAriaTarget(preview)
+                                ? t(uxa.steerQueuedMessageTarget, {
+                                    preview: compactAriaTarget(preview),
+                                  })
+                                : undefined
+                            }
                             className="h-6 px-1.5 text-[11px]"
                             data-testid={`queued-message-steer-${item.message_id}`}
                             data-voice-risk="never"
@@ -207,9 +216,13 @@ export function QueuedMessagesBar({
                         ) : null}
                         <Button
                           aria-label={
-                            recoveryMsgs
-                              ? t(recoveryMsgs.queuedWithdrawAria, { preview })
-                              : `${t(composerMessages.queuedMessageCancel)}: ${preview}`
+                            compactAriaTarget(preview)
+                              ? recoveryMsgs
+                                ? t(recoveryMsgs.queuedWithdrawAria, {
+                                    preview: compactAriaTarget(preview),
+                                  })
+                                : `${t(composerMessages.queuedMessageCancel)}: ${compactAriaTarget(preview)}`
+                              : t(composerMessages.queuedMessageCancel)
                           }
                           className="size-6 text-app-muted hover:text-foreground motion-reduce:transition-none"
                           data-testid={`queued-message-cancel-${item.message_id}`}
@@ -247,8 +260,9 @@ export function QueuedMessagesBar({
             <span className="min-w-0 flex-1 truncate">{actionError}</span>
             {onDismissError ? (
               <button
-                aria-label={t(composerMessages.queuedMessageCancel)}
+                aria-label={t(uxa.dismissQueueError)}
                 className="shrink-0 rounded p-0.5 text-app-muted hover:text-foreground"
+                data-voice-close=""
                 onClick={onDismissError}
                 type="button"
               >

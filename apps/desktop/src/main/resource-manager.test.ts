@@ -938,11 +938,16 @@ describe("ResourceManagerBridge", () => {
     const nextItem = safetyNormal!.items[privacyIdx + 1];
     expect(nextItem?.kind).toBe("submenu");
     if (nextItem?.kind === "submenu") {
-      expect(nextItem.label).toContain("11.8 GB");
+      expect(nextItem.label).toContain("11.8 / 24.0 GB");
       expect(nextItem.icon).toBe("resources");
       expect(
-        nextItem.items.map((c) => c.kind === "action" && c.action),
-      ).toEqual(["open-resource-manager", "run-resource-relief"]);
+        nextItem.items.map((c) => (c.kind === "action" ? c.action : c.kind)),
+      ).toEqual([
+        "label",
+        "separator",
+        "run-resource-relief",
+        "open-resource-manager",
+      ]);
     }
 
     const itemsHigh = trayMenu(
@@ -970,7 +975,7 @@ describe("ResourceManagerBridge", () => {
     expect(highItem?.kind).toBe("submenu");
     if (highItem?.kind === "submenu") {
       expect(highItem.icon).toBe("resources-alert");
-      expect(highItem.label).toContain("18.4 GB");
+      expect(highItem.label).toContain("18.4 / 24.0 GB");
       expect(highItem.badge).toEqual({ type: "alerts", count: 2 });
     }
   });
@@ -1514,5 +1519,77 @@ describe("ResourceManagerBridge", () => {
     } finally {
       await rm(home, { recursive: true, force: true });
     }
+  });
+
+  it("deduplicates concurrent getHealth calls, clears inFlight on rejection, and respects maxAgeMs TTL cache", async () => {
+    let nowMs = 100_000;
+    let resolveDaemon!: (value: { status: number; body: unknown }) => void;
+    let rpcCalls = 0;
+
+    const requestDaemon = vi.fn(() => {
+      rpcCalls += 1;
+      if (rpcCalls === 1) {
+        return new Promise<{ status: number; body: unknown }>((resolve) => {
+          resolveDaemon = resolve;
+        });
+      }
+      if (rpcCalls === 2) {
+        return Promise.reject(new Error("transient daemon failure"));
+      }
+      return Promise.resolve({
+        status: 200,
+        body: {
+          sampled_at_ms: nowMs,
+          host_memory_pressure: "normal",
+          host_ram_total_bytes: 24 * 1024 ** 3,
+          host_ram_available_bytes: 8 * 1024 ** 3,
+          host_ram_used_bytes: 16 * 1024 ** 3,
+        },
+      });
+    });
+
+    const bridge = new ResourceManagerBridge({
+      requestDaemon,
+      getAppMetrics: () => SAMPLE_ELECTRON_METRICS,
+      homeDir: os.tmpdir(),
+      now: () => nowMs,
+    });
+
+    // Two concurrent getHealth() calls coalesce into 1 daemon RPC.
+    const p1 = bridge.getHealth();
+    const p2 = bridge.getHealth();
+    expect(requestDaemon).toHaveBeenCalledTimes(1);
+    resolveDaemon({
+      status: 200,
+      body: {
+        sampled_at_ms: nowMs,
+        host_memory_pressure: "normal",
+        host_ram_total_bytes: 24 * 1024 ** 3,
+        host_ram_available_bytes: 6.5 * 1024 ** 3,
+        host_ram_used_bytes: 17.5 * 1024 ** 3,
+      },
+    });
+    const [h1, h2] = await Promise.all([p1, p2]);
+    expect(h1).toBe(h2);
+    expect(h1.hostRamUsedBytes).toBe(17.5 * 1024 ** 3);
+
+    // Within maxAgeMs (5s), cached health is returned without another RPC.
+    nowMs += 3_000;
+    const cached = await bridge.getHealth({ maxAgeMs: 5_000 });
+    expect(cached).toBe(h1);
+    expect(requestDaemon).toHaveBeenCalledTimes(1);
+
+    // After maxAgeMs expires, a fresh RPC fires (2nd call fails -> fallback health, #healthInFlight cleared in finally).
+    nowMs += 3_000;
+    const afterFailure = await bridge.getHealth({ maxAgeMs: 5_000 });
+    expect(requestDaemon).toHaveBeenCalledTimes(2);
+    expect(afterFailure.daemonReachable).toBe(false);
+
+    // Next call after maxAgeMs succeeds cleanly (proving #healthInFlight was cleared).
+    nowMs += 6_000;
+    const recovered = await bridge.getHealth({ maxAgeMs: 5_000 });
+    expect(requestDaemon).toHaveBeenCalledTimes(3);
+    expect(recovered.daemonReachable).toBe(true);
+    expect(recovered.hostRamUsedBytes).toBe(16 * 1024 ** 3);
   });
 });

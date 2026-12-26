@@ -207,3 +207,59 @@ func TestPeriodicRuntimeHomePruneStopsOnCancel(t *testing.T) {
 		t.Fatal("periodic runtime-home prune did not stop after cancel")
 	}
 }
+
+func TestRunRuntimeHomesCLITrimBloatFlag(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	codexDir := filepath.Join(root, "codex", strings.Repeat("c1", 32))
+	if err := os.MkdirAll(filepath.Join(codexDir, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	for name, size := range map[string]int{
+		"logs_2.sqlite":     8192,
+		"logs_2.sqlite-wal": 4096,
+		"state_5.sqlite":    2048,
+		"sessions/r.jsonl":  1024,
+	} {
+		p := filepath.Join(codexDir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("x"), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, old, old)
+	}
+	_ = os.Chtimes(filepath.Join(codexDir, "sessions"), old, old)
+	_ = os.Chtimes(codexDir, old, old)
+
+	// Disabling trim with --trim-bloat-age 0 keeps logs_2.sqlite intact.
+	var out, errBuf bytes.Buffer
+	if code := runRuntimeHomesCLI([]string{"prune", "--root", root, "--provider", "codex", "--trim-bloat-age", "0", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("prune --trim-bloat-age 0 exit = %d stderr=%s", code, errBuf.String())
+	}
+	var disabledReport localworkspace.RuntimeHomePruneReport
+	if err := json.Unmarshal(out.Bytes(), &disabledReport); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if disabledReport.TotalTrimmedDirs != 0 || disabledReport.TotalFreedBytes != 0 {
+		t.Fatalf("expected 0 trimmed with --trim-bloat-age 0, got %+v", disabledReport)
+	}
+
+	// Default prune trims logs_2.sqlite* while preserving state_5.sqlite and sessions/.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRuntimeHomesCLI([]string{"prune", "--root", root, "--provider", "codex", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("default prune exit = %d stderr=%s", code, errBuf.String())
+	}
+	var trimmedReport localworkspace.RuntimeHomePruneReport
+	if err := json.Unmarshal(out.Bytes(), &trimmedReport); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if trimmedReport.TotalTrimmedDirs != 1 || trimmedReport.TotalTrimmedBytes != 12288 || trimmedReport.TotalRemovedDirs != 0 {
+		t.Fatalf("unexpected trimmed report: %+v", trimmedReport)
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "state_5.sqlite")); err != nil {
+		t.Fatalf("state_5.sqlite lost: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "sessions", "r.jsonl")); err != nil {
+		t.Fatalf("sessions/r.jsonl lost: %v", err)
+	}
+}

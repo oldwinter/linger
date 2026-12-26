@@ -48,9 +48,25 @@ describe("RoomAvatar", () => {
     expect(one.positions).toEqual(["solo"]);
 
     const two = mosaic(2);
-    expect(two.avatar).toHaveAttribute("data-mosaic", "split");
-    expect(two.avatar).toHaveClass("grid-cols-2", "grid-rows-1", "gap-px");
-    expect(two.positions).toEqual(["left", "right"]);
+    expect(two.avatar).toHaveAttribute("data-mosaic", "diagonal");
+    expect(two.avatar).toHaveClass(
+      "grid-cols-2",
+      "grid-rows-2",
+      "gap-0.5",
+      "bg-app-surface-soft",
+      "p-0.5",
+    );
+    expect(two.positions).toEqual(["tl", "br"]);
+    expect(two.tiles[0]).toHaveClass(
+      "col-start-1",
+      "row-start-1",
+      "rounded-[22%]!",
+    );
+    expect(two.tiles[1]).toHaveClass(
+      "col-start-2",
+      "row-start-2",
+      "rounded-[22%]!",
+    );
 
     const three = mosaic(3);
     expect(three.avatar).toHaveAttribute("data-mosaic", "grid");

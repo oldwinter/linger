@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,9 +37,22 @@ type socket struct {
 	// without a close handshake.
 	closeCode atomic.Int32
 
-	timerMu    sync.Mutex
-	closeTimer *time.Timer
-	finished   bool
+	timerMu       sync.Mutex
+	closeTimer    *time.Timer
+	timerFinished bool
+
+	// lastHeard and heardSeq record peer activity (messages, pings, pongs).
+	// Storing time.Time via atomic.Pointer preserves Go's monotonic clock.
+	lastHeard atomic.Pointer[time.Time]
+	heardSeq  atomic.Uint64
+
+	probeMu      sync.Mutex
+	finished     bool
+	probing      bool
+	probeSeq     uint64
+	probeToken   string
+	probeMatched chan struct{}
+	probeWG      sync.WaitGroup
 }
 
 func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
@@ -60,8 +74,15 @@ func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
 		return nil
 	}
 	k.alive()
-	conn.SetPongHandler(func(string) error {
+	conn.SetPongHandler(func(data string) error {
 		k.alive()
+		k.probeMu.Lock()
+		if k.probing && data == k.probeToken && k.probeMatched != nil {
+			ch := k.probeMatched
+			k.probeMatched = nil
+			close(ch)
+		}
+		k.probeMu.Unlock()
 		return nil
 	})
 	conn.SetPingHandler(func(data string) error {
@@ -85,7 +106,89 @@ func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
 }
 
 func (k *socket) alive() {
-	_ = k.conn.SetReadDeadline(time.Now().Add(k.server.silenceTimeout))
+	now := time.Now()
+	k.lastHeard.Store(&now)
+	k.heardSeq.Add(1)
+	_ = k.conn.SetReadDeadline(now.Add(k.server.silenceTimeout))
+}
+
+func (k *socket) recentlyHeard(within time.Duration) bool {
+	last := k.lastHeard.Load()
+	return last != nil && time.Since(*last) < within
+}
+
+// startProbe runs at most one concurrent active WebSocket Ping probe on k.
+// Acquiring writeMu before sending the Ping and before starting the reply
+// clock ensures an in-flight congested write is never misclassified as a dead
+// peer, and recent peer activity skips redundant probes.
+func (k *socket) startProbe(timeout time.Duration) {
+	if timeout <= 0 || k.recentlyHeard(timeout) {
+		return
+	}
+	k.probeMu.Lock()
+	if k.finished || k.probing {
+		k.probeMu.Unlock()
+		return
+	}
+	select {
+	case <-k.closing:
+		k.probeMu.Unlock()
+		return
+	default:
+	}
+	k.probing = true
+	k.probeSeq++
+	token := "probe:" + strconv.FormatUint(k.probeSeq, 10)
+	matched := make(chan struct{})
+	k.probeToken = token
+	k.probeMatched = matched
+	k.probeWG.Add(1)
+	k.probeMu.Unlock()
+
+	go func() {
+		defer k.probeWG.Done()
+		defer func() {
+			k.probeMu.Lock()
+			k.probing = false
+			k.probeToken = ""
+			k.probeMatched = nil
+			k.probeMu.Unlock()
+		}()
+
+		k.writeMu.Lock()
+		select {
+		case <-k.closing:
+			k.writeMu.Unlock()
+			return
+		default:
+		}
+		if k.recentlyHeard(timeout) {
+			k.writeMu.Unlock()
+			return
+		}
+		seqBefore := k.heardSeq.Load()
+		err := k.conn.WriteControl(websocket.PingMessage, []byte(token), time.Now().Add(writeTimeout))
+		k.writeMu.Unlock()
+		if err != nil {
+			k.close(websocket.CloseGoingAway)
+			return
+		}
+
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-matched:
+			return
+		case <-k.closing:
+			return
+		case <-timer.C:
+			if k.heardSeq.Load() != seqBefore {
+				return
+			}
+			k.server.logger.Info("relay.host_probe_failed")
+			k.close(websocket.CloseGoingAway)
+		}
+	}()
 }
 
 // readMessage reads one message through a bounded reader. gorilla's own
@@ -207,7 +310,7 @@ func (k *socket) close(code int) {
 		return
 	}
 	k.timerMu.Lock()
-	if k.finished {
+	if k.timerFinished {
 		k.timerMu.Unlock()
 		_ = k.conn.Close()
 		return
@@ -220,7 +323,7 @@ func (k *socket) close(code int) {
 func (k *socket) finish() {
 	k.closeOnce.Do(func() { close(k.closing) })
 	k.timerMu.Lock()
-	k.finished = true
+	k.timerFinished = true
 	timer := k.closeTimer
 	k.closeTimer = nil
 	k.timerMu.Unlock()
@@ -229,6 +332,10 @@ func (k *socket) finish() {
 	}
 	_ = k.conn.Close()
 	<-k.pingDone
+	k.probeMu.Lock()
+	k.finished = true
+	k.probeMu.Unlock()
+	k.probeWG.Wait()
 	close(k.messages)
 	k.server.untrack(k)
 }

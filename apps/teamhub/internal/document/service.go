@@ -539,7 +539,7 @@ func decodeCursor(encoded, kind, accountID, filter string) (*cursorState, error)
 		cursor.PrincipalHash != principalHash(accountID) || cursor.Filter != filter {
 		return nil, ErrInvalidInput
 	}
-	if ((kind == "library" || kind == "room" || kind == "wiki" || kind == "search" || kind == "history" || kind == "trash") &&
+	if ((kind == "library" || kind == "room" || kind == "wiki" || kind == "search" || kind == "history" || kind == "trash" || kind == "gallery") &&
 		(cursor.ID == "" || cursor.Updated.IsZero())) ||
 		(kind == "versions" && cursor.Version < 1) {
 		return nil, ErrInvalidInput

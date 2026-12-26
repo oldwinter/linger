@@ -319,9 +319,24 @@ func TestConversationPatchFilesAndTruncation(t *testing.T) {
 	}
 }
 
-func TestConversationLsofPaths(t *testing.T) {
-	got := lsofPaths("p123\x00\nf5\x00n/tmp/a b/rollout-1.jsonl\x00\nf6\x00npipe\x00\nf7\x00n/tmp/c\x00\n")
-	if len(got) != 2 || got[0] != "/tmp/a b/rollout-1.jsonl" || got[1] != "/tmp/c" {
-		t.Fatalf("unexpected paths: %q", got)
+func TestConversationOpenRolloutZeroFork(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("zero-fork FD inspection is darwin/linux specific")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "2026", "12", "25", "rollout-zero-fork.jsonl")
+	sessionFixture(t, file, "{}\n")
+	f, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got := openRollout(t.Context(), dir, int32(os.Getpid()))
+	want := filepath.Join("2026", "12", "25", "rollout-zero-fork.jsonl")
+	if got != want {
+		t.Fatalf("openRollout = %q, want %q", got, want)
 	}
 }

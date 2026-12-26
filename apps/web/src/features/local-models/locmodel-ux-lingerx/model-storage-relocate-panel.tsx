@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { showToast } from "@/components/ui/toast-store";
+import { dismissToast, showToast } from "@/components/ui/toast-store";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -54,26 +54,36 @@ type FlowStep =
     }
   | { readonly kind: "running" };
 
+export interface ModelMoveDetailsScope {
+  /** Also changes in redacted views, where stale notices are still misleading. */
+  readonly id: string;
+  readonly allowed: boolean;
+}
+
 /**
  * One-click local models folder relocation: current footprint, native
  * folder picking on Desktop (manual path fallback), a preflight preview,
  * live progress with cancel, and plain-language outcomes. Raw filesystem
- * paths stay in Expert Mode only.
+ * paths stay in Engineering Mode only.
  */
 export function ModelStorageRelocateCard({
   apiOverride,
   computerId,
+  detailsScope,
+  embedded = false,
   isLocalDesktop,
 }: {
   /** Test override; undefined detects the Desktop bridge on window. */
   readonly apiOverride?: DesktopModelStorageApi | null;
   /** The computer being viewed; undefined in local-desktop surfaces. */
   readonly computerId?: string;
+  readonly detailsScope?: ModelMoveDetailsScope;
+  /** When mounted inside a parent dialog, omit duplicate outer card borders and nested modals. */
+  readonly embedded?: boolean;
   /** Explicit local-desktop verdict; undefined derives it (see below). */
   readonly isLocalDesktop?: boolean;
 }) {
-  const t = useT();
-  const isSimple = useCheckupInterfaceMode()?.simple === true;
+  const mode = useCheckupInterfaceMode();
   const desktop = useDesktopComputer();
   const api =
     apiOverride === undefined ? getDesktopModelStorageApi() : apiOverride;
@@ -92,25 +102,93 @@ export function ModelStorageRelocateCard({
         : Boolean(desktop?.status?.computerId));
   const bridgePresent = hasDesktopModelStorageApi(api ?? undefined);
   const canUse = verifiedLocal && bridgePresent;
+  const localId = desktop?.status?.computerId;
+  const allowDetails = Boolean(
+    canUse &&
+    detailsScope?.allowed &&
+    localId &&
+    (computerId === undefined || computerId === localId) &&
+    mode?.simple === false &&
+    (mode.layoutPolicy === undefined ||
+      mode.layoutPolicy.showModelEngineeringTelemetry),
+  );
+  // Reset the entire view synchronously, including pending reads, on a
+  // bridge replacement or a change to the viewer, device or display scope.
+  const [source, setSource] = useState({ api, version: 0 });
+  if (source.api !== api) {
+    setSource({ api, version: source.version + 1 });
+  }
+  return (
+    <RelocationView
+      key={JSON.stringify([
+        source.version,
+        detailsScope?.id,
+        detailsScope?.allowed,
+        mode?.simple,
+        mode?.layoutPolicy?.showModelEngineeringTelemetry,
+        localId,
+        computerId,
+        canUse,
+        allowDetails,
+      ])}
+      api={api}
+      bridgePresent={bridgePresent}
+      canUse={canUse}
+      embedded={embedded}
+      isSimple={!allowDetails}
+    />
+  );
+}
+
+function RelocationView({
+  api,
+  bridgePresent,
+  canUse,
+  embedded,
+  isSimple,
+}: {
+  readonly api?: DesktopModelStorageApi | null;
+  readonly bridgePresent: boolean;
+  readonly canUse: boolean;
+  readonly embedded: boolean;
+  readonly isSimple: boolean;
+}) {
+  const t = useT();
   const [snapshot, setSnapshot] = useState<ModelStorageSnapshot | null>(null);
+  // The daemon replaces its only status on retry. Keep the last notice
+  // while this card is open, without persisting paths in browser storage.
+  const [moveDetails, setMoveDetails] = useState<ModelRelocationStatus>();
   const [step, setStep] = useState<FlowStep>({ kind: "idle" });
   const [manualPath, setManualPath] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const pollRef = useRef<number | undefined>(undefined);
+  const moveToast = useRef<string | undefined>(undefined);
 
   const refresh = useCallback(async () => {
-    if (!api?.getModelStorage) return;
+    if (!canUse || !api?.getModelStorage) return;
     const res = await api.getModelStorage();
     if (res.ok) {
       setSnapshot(res.data);
+      const status = res.data.relocation;
+      if (
+        (status.phase === "cancelled" ||
+          status.phase === "failed" ||
+          status.phase === "done") &&
+        (status.warning || status.errorMessage)
+      ) {
+        setMoveDetails(status);
+      }
       return res.data;
     }
     return undefined;
-  }, [api]);
+  }, [api, canUse]);
 
   useEffect(() => {
     void refresh();
+    return () => {
+      if (moveToast.current) dismissToast(moveToast.current);
+    };
   }, [refresh]);
 
   const relocation = snapshot?.relocation;
@@ -119,31 +197,39 @@ export function ModelStorageRelocateCard({
     (relocation !== undefined && ACTIVE_PHASES.has(relocation.phase));
 
   useEffect(() => {
-    if (!running || !api?.getModelStorage) return;
+    if (!canUse || !running || !api?.getModelStorage) return;
+    let active = true;
     pollRef.current = window.setInterval(() => {
       void (async () => {
         const fresh = await refresh();
-        if (!fresh) return;
+        if (!active || !fresh) return;
         const phase = fresh.relocation.phase;
         if (phase === "done") {
           window.clearInterval(pollRef.current);
           setStep({ kind: "idle" });
-          showToast({ message: t(ux.storageModelsDoneToast), tone: "success" });
-          if (fresh.relocation.warning) {
-            showToast({ message: fresh.relocation.warning, tone: "neutral" });
-          }
+          moveToast.current = showToast({
+            message: t(ux.storageModelsDoneToast),
+            tone: "success",
+          });
         } else if (phase === "failed" || phase === "cancelled") {
           window.clearInterval(pollRef.current);
           setStep({ kind: "idle" });
-          showToast({
-            message: t(ux.storageModelsFailedToast),
-            tone: "danger",
+          moveToast.current = showToast({
+            message: t(
+              phase === "cancelled"
+                ? ux.storageModelsCancelled
+                : ux.storageModelsFailedToast,
+            ),
+            tone: phase === "cancelled" ? "neutral" : "danger",
           });
         }
       })();
     }, 800);
-    return () => window.clearInterval(pollRef.current);
-  }, [api, refresh, running, t]);
+    return () => {
+      active = false;
+      window.clearInterval(pollRef.current);
+    };
+  }, [api, canUse, refresh, running, t]);
 
   const mapRelocateError = useCallback(
     (code: string): string =>
@@ -187,6 +273,7 @@ export function ModelStorageRelocateCard({
         targetDir: step.pickedDir,
       });
       if (res.ok) {
+        if (moveToast.current) dismissToast(moveToast.current);
         setStep({ kind: "running" });
         void refresh();
       } else {
@@ -208,33 +295,51 @@ export function ModelStorageRelocateCard({
   const pickFolder = useCallback(async () => {
     setNotice(null);
     if (api?.pickModelsDir) {
-      const picked = await api.pickModelsDir().catch(() => ({ path: null }));
-      if (picked.path) {
-        void preflightFor(picked.path);
+      try {
+        const picked = await api.pickModelsDir();
+        if (picked?.path) {
+          void preflightFor(picked.path);
+        }
+        // Respect OS folder-picker dismissal without hijacking into a manual-path modal.
+        return;
+      } catch {
+        setNotice(t(ux.storageModelsFailedToast));
         return;
       }
     }
     setStep({ kind: "manualPath" });
-  }, [api, preflightFor]);
+  }, [api, preflightFor, t]);
 
   const percent = relocation ? relocationPercent(relocation) : 0;
 
   return (
     <section
       aria-label={t(ux.storageModelsTitle)}
-      className="rounded-2xl border border-border bg-card px-5 py-4"
+      className={
+        embedded
+          ? "px-5 py-4"
+          : "rounded-2xl border border-border bg-card px-5 py-4"
+      }
       data-model-storage-relocate=""
     >
-      <h3 className="text-sm font-medium text-foreground">
-        {t(ux.storageModelsTitle)}
-      </h3>
-      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+      {!embedded ? (
+        <h3 className="text-sm font-medium text-foreground">
+          {t(ux.storageModelsTitle)}
+        </h3>
+      ) : null}
+      <p
+        className={
+          embedded
+            ? "text-xs leading-relaxed text-muted-foreground"
+            : "mt-1 text-xs leading-relaxed text-muted-foreground"
+        }
+      >
         {t(ux.storageModelsDescription)}
       </p>
       {!canUse ? (
         <p className="mt-3 text-xs text-muted-foreground">
           {t(
-            bridgePresent && !verifiedLocal
+            bridgePresent
               ? ux.storageModelsRemoteHint
               : ux.storageModelsDesktopOnly,
           )}
@@ -262,6 +367,47 @@ export function ModelStorageRelocateCard({
                   {t(ux.storageModelsBusyWarning)}
                 </span>
               ) : null}
+            </div>
+          ) : null}
+
+          {moveDetails ? (
+            <div className="mt-3 flex flex-col items-start justify-between gap-2 sm:flex-row">
+              <FormFeedback tone="warning">
+                <span className="block font-medium">
+                  {running || moveDetails !== relocation
+                    ? t(ux.storageModelsEarlier)
+                    : moveDetails.phase === "cancelled"
+                      ? t(ux.storageModelsCancelled)
+                      : moveDetails.phase === "failed"
+                        ? t(ux.storageModelsFailedToast)
+                        : t(ux.storageModelsDoneToast)}
+                </span>
+                {isSimple ? (
+                  t(ux.storageModelsReviewSimple)
+                ) : (
+                  <>
+                    {t(ux.storageModelsReview)}
+                    {moveDetails.warning ? (
+                      <span className="block whitespace-pre-wrap">
+                        {moveDetails.warning}
+                      </span>
+                    ) : null}
+                    {moveDetails.errorMessage ? (
+                      <span className="block whitespace-pre-wrap">
+                        {moveDetails.errorMessage}
+                      </span>
+                    ) : null}
+                  </>
+                )}
+              </FormFeedback>
+              <Button
+                data-voice-close=""
+                onClick={() => setMoveDetails(undefined)}
+                size="compact"
+                tone="ghost"
+              >
+                {t(ux.storageModelsDismissNotice)}
+              </Button>
             </div>
           ) : null}
 
@@ -317,11 +463,27 @@ export function ModelStorageRelocateCard({
           ) : null}
 
           {step.kind === "manualPath" ? (
-            <ModalDialog
-              description={t(ux.storageModelsPickHint)}
-              footer={
-                <>
+            embedded ? (
+              <div
+                className="mt-3 space-y-3 rounded-xl bg-app-surface-soft p-3.5"
+                data-testid="relocate-manual-inline"
+              >
+                <p className="text-xs text-muted-foreground">
+                  {t(ux.storageModelsPickHint)}
+                </p>
+                <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+                  {t(ux.storageModelsManualLabel)}
+                  <input
+                    className="ui-field-control"
+                    onChange={(event) => setManualPath(event.target.value)}
+                    placeholder={t(ux.storageModelsManualPlaceholder)}
+                    type="text"
+                    value={manualPath}
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
                   <Button
+                    data-voice-close=""
                     onClick={() => setStep({ kind: "idle" })}
                     size="compact"
                   >
@@ -335,35 +497,80 @@ export function ModelStorageRelocateCard({
                   >
                     {t(ux.storageModelsMoveButton)}
                   </Button>
-                </>
-              }
-              onClose={() => setStep({ kind: "idle" })}
-              size="sm"
-              title={t(ux.storageModelsPickTitle)}
-            >
-              <label className="flex flex-col gap-1.5 px-5 py-3 text-sm text-foreground">
-                {t(ux.storageModelsManualLabel)}
-                <input
-                  className="ui-field-control"
-                  onChange={(event) => setManualPath(event.target.value)}
-                  placeholder={t(ux.storageModelsManualPlaceholder)}
-                  type="text"
-                  value={manualPath}
-                />
-              </label>
-            </ModalDialog>
+                </div>
+              </div>
+            ) : (
+              <ModalDialog
+                description={t(ux.storageModelsPickHint)}
+                footer={
+                  <>
+                    <Button
+                      data-voice-close=""
+                      onClick={() => setStep({ kind: "idle" })}
+                      size="compact"
+                    >
+                      {t(commonMessages.cancel)}
+                    </Button>
+                    <Button
+                      disabled={!manualPath.trim() || busyAction}
+                      onClick={() => void preflightFor(manualPath.trim())}
+                      size="compact"
+                      tone="primary"
+                    >
+                      {t(ux.storageModelsMoveButton)}
+                    </Button>
+                  </>
+                }
+                onClose={() => setStep({ kind: "idle" })}
+                size="sm"
+                title={t(ux.storageModelsPickTitle)}
+              >
+                <label className="flex flex-col gap-1.5 px-5 py-3 text-sm text-foreground">
+                  {t(ux.storageModelsManualLabel)}
+                  <input
+                    className="ui-field-control"
+                    onChange={(event) => setManualPath(event.target.value)}
+                    placeholder={t(ux.storageModelsManualPlaceholder)}
+                    type="text"
+                    value={manualPath}
+                  />
+                </label>
+              </ModalDialog>
+            )
           ) : null}
 
           {step.kind === "preview" ? (
-            <ModalDialog
-              description={
-                step.preflight.sameFilesystem
-                  ? t(ux.storageModelsPreviewSameDrive)
-                  : t(ux.storageModelsPreviewCopy)
-              }
-              footer={
-                <>
+            embedded ? (
+              <div
+                className="mt-3 space-y-2.5 rounded-xl bg-app-surface-soft p-3.5"
+                data-testid="relocate-preview-inline"
+              >
+                <p className="text-xs font-medium text-foreground">
+                  {step.preflight.sameFilesystem
+                    ? t(ux.storageModelsPreviewSameDrive)
+                    : t(ux.storageModelsPreviewCopy)}
+                </p>
+                <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  <span>
+                    {t(ux.storageModelsPreviewSize, {
+                      size: formatGigabytes(step.preflight.bytesTotal, t),
+                      count: step.preflight.filesTotal,
+                    })}
+                  </span>
+                  {!isSimple ? (
+                    <>
+                      <span className="break-all font-mono">
+                        {step.preflight.sourceDir}
+                      </span>
+                      <span className="break-all font-mono text-foreground">
+                        {step.preflight.targetDir}
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
                   <Button
+                    data-voice-close=""
                     onClick={() => setStep({ kind: "idle" })}
                     size="compact"
                   >
@@ -377,31 +584,58 @@ export function ModelStorageRelocateCard({
                   >
                     {t(ux.storageModelsStartMove)}
                   </Button>
-                </>
-              }
-              onClose={() => setStep({ kind: "idle" })}
-              size="sm"
-              title={t(ux.storageModelsMoveButton)}
-            >
-              <div className="flex flex-col gap-1.5 px-5 py-3 text-sm text-muted-foreground">
-                <span>
-                  {t(ux.storageModelsPreviewSize, {
-                    size: formatGigabytes(step.preflight.bytesTotal, t),
-                    count: step.preflight.filesTotal,
-                  })}
-                </span>
-                {!isSimple ? (
-                  <>
-                    <span className="break-all font-mono text-xs">
-                      {step.preflight.sourceDir}
-                    </span>
-                    <span className="break-all font-mono text-xs text-foreground">
-                      {step.preflight.targetDir}
-                    </span>
-                  </>
-                ) : null}
+                </div>
               </div>
-            </ModalDialog>
+            ) : (
+              <ModalDialog
+                description={
+                  step.preflight.sameFilesystem
+                    ? t(ux.storageModelsPreviewSameDrive)
+                    : t(ux.storageModelsPreviewCopy)
+                }
+                footer={
+                  <>
+                    <Button
+                      data-voice-close=""
+                      onClick={() => setStep({ kind: "idle" })}
+                      size="compact"
+                    >
+                      {t(commonMessages.cancel)}
+                    </Button>
+                    <Button
+                      disabled={busyAction}
+                      onClick={() => void startMove()}
+                      size="compact"
+                      tone="primary"
+                    >
+                      {t(ux.storageModelsStartMove)}
+                    </Button>
+                  </>
+                }
+                onClose={() => setStep({ kind: "idle" })}
+                size="sm"
+                title={t(ux.storageModelsMoveButton)}
+              >
+                <div className="flex flex-col gap-1.5 px-5 py-3 text-sm text-muted-foreground">
+                  <span>
+                    {t(ux.storageModelsPreviewSize, {
+                      size: formatGigabytes(step.preflight.bytesTotal, t),
+                      count: step.preflight.filesTotal,
+                    })}
+                  </span>
+                  {!isSimple ? (
+                    <>
+                      <span className="break-all font-mono text-xs">
+                        {step.preflight.sourceDir}
+                      </span>
+                      <span className="break-all font-mono text-xs text-foreground">
+                        {step.preflight.targetDir}
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+              </ModalDialog>
+            )
           ) : null}
         </>
       )}
@@ -413,11 +647,13 @@ export function ModelStorageRelocateCard({
 export function ModelStorageRelocateShortcut({
   apiOverride,
   computerId,
+  detailsScope,
   isLocalDesktop,
 }: {
   readonly apiOverride?: DesktopModelStorageApi | null;
   /** The computer being viewed; required to verify local identity. */
   readonly computerId?: string;
+  readonly detailsScope?: ModelMoveDetailsScope;
   readonly isLocalDesktop?: boolean;
 }) {
   const t = useT();
@@ -455,7 +691,11 @@ export function ModelStorageRelocateShortcut({
       {open ? (
         <ModalDialog
           footer={
-            <Button onClick={() => setOpen(false)} size="compact">
+            <Button
+              data-voice-close=""
+              onClick={() => setOpen(false)}
+              size="compact"
+            >
               {t(commonMessages.cancel)}
             </Button>
           }
@@ -465,6 +705,9 @@ export function ModelStorageRelocateShortcut({
         >
           <ModelStorageRelocateCard
             apiOverride={apiOverride}
+            computerId={computerId}
+            detailsScope={detailsScope}
+            embedded
             isLocalDesktop={verifiedLocal}
           />
         </ModalDialog>

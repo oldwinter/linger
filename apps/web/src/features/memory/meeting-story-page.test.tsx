@@ -81,7 +81,7 @@ describe("MeetingStoryPage", () => {
       await screen.findByText("You decided: Ship the Friday release."),
     ).toBeVisible();
     const tell = screen.getAllByRole("button", {
-      name: "This is the part I would tell",
+      name: /^Pick this story beat:/,
     });
     fireEvent.click(tell[0]!);
     expect(
@@ -130,7 +130,7 @@ describe("MeetingStoryPage", () => {
     }
     const first = draw();
     const tell = await screen.findAllByRole("button", {
-      name: "This is the part I would tell",
+      name: /^Pick this story beat:/,
     });
     fireEvent.click(tell[0]!);
     expect(
@@ -144,7 +144,7 @@ describe("MeetingStoryPage", () => {
     ).toBeVisible();
     expect(
       screen.getAllByRole("button", {
-        name: "This is the part I would tell",
+        name: /^Pick this story beat:/,
       })[0],
     ).toHaveAttribute("aria-pressed", "true");
   });

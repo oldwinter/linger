@@ -79,4 +79,48 @@ describe("playedShortcuts", () => {
       },
     ]);
   });
+
+  it("recognizes Enter-symbol queue chords and rejects the retired steering chords", () => {
+    expect(
+      press("Enter", { metaKey: true }).map((item) => item.action),
+    ).toContain("Queue the message while an Agent is running");
+    expect(
+      press("Enter", { ctrlKey: true }).map((item) => item.action),
+    ).toContain("Queue the message while an Agent is running");
+    expect(
+      press("Enter", { metaKey: true, shiftKey: true }).map(
+        (item) => item.action,
+      ),
+    ).not.toContain("Queue the message while an Agent is running");
+    expect(
+      press("Enter", { altKey: true }).map((item) => item.action),
+    ).not.toContain("Queue the message while an Agent is running");
+  });
+
+  it("accepts a plus-separated Enter symbol in a platform label", () => {
+    const played = playedShortcuts(
+      {
+        altKey: false,
+        ctrlKey: true,
+        key: "Enter",
+        metaKey: false,
+        shiftKey: false,
+      },
+      [
+        {
+          description: "test",
+          shortcuts: [
+            {
+              action: "Queue test",
+              keys: { mac: "⌘↵", other: "Ctrl+↵" },
+            },
+          ],
+          title: "test",
+        },
+      ],
+    );
+    expect(played).toEqual([
+      { action: "Queue test", chord: "Ctrl+↵", where: "test" },
+    ]);
+  });
 });

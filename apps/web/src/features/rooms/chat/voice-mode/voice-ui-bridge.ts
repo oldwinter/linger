@@ -181,14 +181,14 @@ const extendedEnglishHighRiskName =
 /**
  * Simplified Chinese high-risk verbs blocked at runtime when a control lacks an
  * explicit `data-voice-risk` marker (Unicode escapes keep the repository
- * English-only). Covers delete, remove, clear, wipe, reset, rollback, restore,
- * revert, disconnect, unlink, revoke, cancel-grant, stop, terminate, force,
- * overwrite, publish, make-public, restart, log-out, deactivate, blacklist,
- * block, show/view-key, show/view-password, show-mnemonic, approve, send,
- * forward, install, and uninstall.
+ * English-only). Covers delete, remove, destroy, clear, wipe, reset, rollback,
+ * restore, revert, disconnect, unlink, revoke, cancel-grant, stop, terminate,
+ * force, overwrite, publish, make-public, restart, log-out, deactivate,
+ * blacklist, block, show/view-key, show/view-password, show-mnemonic, approve,
+ * send, forward, install, and uninstall.
  */
 const zhHighRiskName =
-  /\u5220\u9664|\u79FB\u9664|\u6E05\u9664|\u6E05\u7A7A|\u91CD\u7F6E|\u56DE\u6EDA|\u6062\u590D|\u8FD8\u539F|\u65AD\u5F00|\u89E3\u9664|\u64A4\u9500|\u540A\u9500|\u505C\u6B62|\u7EC8\u6B62|\u5F3A\u5236|\u8986\u76D6|\u53D1\u5E03|\u516C\u5F00|\u91CD\u542F|\u9000\u51FA\u767B\u5F55|\u6CE8\u9500|\u62C9\u9ED1|\u5C4F\u853D|\u663E\u793A\u5BC6\u94A5|\u67E5\u770B\u5BC6\u94A5|\u663E\u793A\u5BC6\u7801|\u67E5\u770B\u5BC6\u7801|\u663E\u793A\u52A9\u8BB0\u8BCD|\u6279\u51C6|\u53D1\u9001|\u8F6C\u53D1|\u5B89\u88C5|\u5378\u8F7D/u;
+  /\u5220\u9664|\u79FB\u9664|\u9500\u6BC1|\u6E05\u9664|\u6E05\u7A7A|\u91CD\u7F6E|\u56DE\u6EDA|\u6062\u590D|\u8FD8\u539F|\u65AD\u5F00|\u89E3\u9664|\u64A4\u9500|\u540A\u9500|\u505C\u6B62|\u7EC8\u6B62|\u5F3A\u5236|\u8986\u76D6|\u53D1\u5E03|\u516C\u5F00|\u91CD\u542F|\u9000\u51FA\u767B\u5F55|\u6CE8\u9500|\u62C9\u9ED1|\u5C4F\u853D|\u663E\u793A\u5BC6\u94A5|\u67E5\u770B\u5BC6\u94A5|\u663E\u793A\u5BC6\u7801|\u67E5\u770B\u5BC6\u7801|\u663E\u793A\u52A9\u8BB0\u8BCD|\u6279\u51C6|\u53D1\u9001|\u8F6C\u53D1|\u5B89\u88C5|\u5378\u8F7D/u;
 /** Leaving Voice Mode itself is never confirmed. */
 const leavesVoiceMode = /^(?:exit|leave|end|close) voice(?: mode)?$/iu;
 /**
@@ -205,12 +205,24 @@ const unsafeReadOnlyToken =
 const safeEnglishReadOnlyName =
   /^(?:clear (?:search|query|filters?|(?:all|active|agent|audit|category|channel|computer|country|daily report|date|domain|event|folder|goal|group|kind|language|list|member|model|note|page|period|pinned message|priority|region|room|scope|severity|shortcuts|source|stage|status|tab|tag|time|title|topic|transcript|trigger|type|view|weekly report) (?:search|filters?)(?: \([a-z0-9 _-]{1,20}\))?)|reset (?:(?:all |active )?filters?|zoom|view))$/iu;
 const safeZhReadOnlyName =
-  /^(?:(?:\u6E05\u9664|\u6E05\u7A7A)(?:(?:\u6240\u6709|\u5F53\u524D|\u56FD\u5BB6|\u5730\u533A|\u8BED\u8A00|\u7C7B\u578B|\u72B6\u6001|\u6807\u7B7E|\u5206\u7C7B|\u7C7B\u522B|\u65F6\u95F4|\u65E5\u671F|\u8303\u56F4|\u5BA1\u8BA1|\u623F\u95F4|\u9891\u9053|\u52A9\u624B|\u6210\u5458|\u6765\u6E90|\u7EA7\u522B|\u89E6\u53D1|\u9636\u6BB5|\u6A21\u578B|\u5206\u7EC4|\u9875\u9762|\u76EE\u6807|\u6807\u9898|\u76EE\u5F55|\u7B14\u8BB0|\u5FEB\u6377\u952E|\u8F6C\u5199|\u7535\u8111|\u65E5\u62A5|\u5468\u62A5)?(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|[\u4E00-\u9FFF]{1,12}(?:\uFF08|\()[A-Z]{2,3}(?:\uFF09|\))(?:\u7B5B\u9009|\u8FC7\u6EE4)| [A-Z]{2,3} (?:\u7B5B\u9009|\u8FC7\u6EE4))|\u91CD\u7F6E(?:(?:\u6240\u6709|\u5F53\u524D)?(?:\u7B5B\u9009|\u8FC7\u6EE4)|\u7F29\u653E|\u89C6\u56FE))$/u;
+  /^(?:(?:\u6E05\u9664|\u6E05\u7A7A)(?:(?:\u6240\u6709|\u5F53\u524D|\u56FD\u5BB6|\u5730\u533A|\u8BED\u8A00|\u7C7B\u578B|\u72B6\u6001|\u6807\u7B7E|\u5206\u7C7B|\u7C7B\u522B|\u65F6\u95F4|\u65E5\u671F|\u8303\u56F4|\u5BA1\u8BA1|\u623F\u95F4|\u9891\u9053|\u52A9\u624B|\u6210\u5458|\u6765\u6E90|\u7EA7\u522B|\u89E6\u53D1|\u9636\u6BB5|\u6A21\u578B|\u5206\u7EC4|\u9875\u9762|\u76EE\u6807|\u6807\u9898|\u76EE\u5F55|\u7B14\u8BB0|\u5FEB\u6377\u952E|\u8F6C\u5199|\u7535\u8111|\u65E5\u62A5|\u5468\u62A5)?(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|(?:[\u4E00-\u9FFF]{1,12})?(?:\uFF08[A-Z]{2,3}\uFF09|\([A-Z]{2,3}\))(?:\u7B5B\u9009|\u8FC7\u6EE4)| [A-Z]{2,3} (?:\u7B5B\u9009|\u8FC7\u6EE4))|\u91CD\u7F6E(?:(?:\u6240\u6709|\u5F53\u524D)?(?:\u7B5B\u9009|\u8FC7\u6EE4)|\u7F29\u653E|\u89C6\u56FE))$/u;
+const leadingSafeReadOnlyVerb =
+  /^(?:clear |reset |\u6E05\u9664|\u6E05\u7A7A|\u91CD\u7F6E)/iu;
 
 function isSafeReadOnlyName(trimmed: string) {
+  if (unsafeReadOnlyToken.test(trimmed)) return false;
+  if (
+    !safeEnglishReadOnlyName.test(trimmed) &&
+    !safeZhReadOnlyName.test(trimmed)
+  ) {
+    return false;
+  }
+  const remainder = trimmed.replace(leadingSafeReadOnlyVerb, "");
   return (
-    !unsafeReadOnlyToken.test(trimmed) &&
-    (safeEnglishReadOnlyName.test(trimmed) || safeZhReadOnlyName.test(trimmed))
+    !destructiveName.test(remainder) &&
+    !riskyName.test(remainder) &&
+    !extendedEnglishHighRiskName.test(remainder) &&
+    !zhHighRiskName.test(remainder)
   );
 }
 

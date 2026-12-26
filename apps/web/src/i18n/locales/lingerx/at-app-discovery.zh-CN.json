@@ -1,0 +1,31 @@
+{
+  "atAppDiscoveryLingerx": {
+    "tabApps": "应用",
+    "sectionHeading": "未连接应用",
+    "connectBadge": "未连接 · 去连接",
+    "optionAriaLabel": "{name}，未连接应用，前往连接应用",
+    "loadingApps": "正在加载可用应用…",
+    "noMatchingApps": "没有匹配的未连接应用",
+    "allAppsConnected": "所有可用应用均已连接",
+    "appsUnavailable": "暂无法加载可用应用",
+    "offlineNotice": "离线模式下暂不可连接云端应用",
+    "offlineNoticeHint": "成员、Agent 与文档提及仍可正常使用。",
+    "summaryGitHub": "仓库、Issue 与 PR",
+    "summaryNotion": "页面与数据库",
+    "summaryLinear": "任务与项目",
+    "summarySlack": "工作区与频道",
+    "summaryDiscord": "服务器与频道",
+    "summaryGmail": "邮箱与邮件",
+    "summaryOutlook": "微软邮箱",
+    "summaryGoogleCalendar": "日历与日程",
+    "summaryOutlookCalendar": "Outlook 日历与日程",
+    "summaryGoogleMeet": "视频会议记录",
+    "summaryGoogleDrive": "云端硬盘文件",
+    "summaryGranola": "会议纪要",
+    "summaryFigma": "设计文件",
+    "summaryCanva": "设计与演示文稿",
+    "summaryCalendly": "预约日程链接",
+    "summaryHiggsfield": "AI 图像与视频",
+    "summaryFalAi": "生成式媒体模型"
+  }
+}

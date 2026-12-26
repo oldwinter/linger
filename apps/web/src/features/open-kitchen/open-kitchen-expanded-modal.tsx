@@ -51,6 +51,10 @@ import {
   stopOpenKitchenSession,
 } from "./open-kitchen-store";
 import type { OpenKitchenSessionView } from "./open-kitchen-types";
+import {
+  getWatchPipBridge,
+  WatchPipPopOutButton,
+} from "./watch-pip-lingerx/watch-pip-controls";
 
 export interface OpenKitchenExpandedModalProps {
   readonly airgapEnabled: boolean;
@@ -185,6 +189,19 @@ export function OpenKitchenExpandedModal({
       void setOpenKitchenWatching(session.sessionId, false);
     };
   }, [isActive, session.sessionId]);
+
+  // Suppress automatic floating PiP for this session while the expanded modal
+  // is open so the user does not see duplicate live mirrors.
+  useEffect(() => {
+    const watchPip = getWatchPipBridge();
+    if (!watchPip?.setExpandedModalSession) return;
+    void watchPip
+      .setExpandedModalSession(session.sessionId)
+      .catch(() => undefined);
+    return () => {
+      void watchPip.setExpandedModalSession(null).catch(() => undefined);
+    };
+  }, [session.sessionId]);
 
   async function handleStop() {
     if (stoppingRef.current || stopping) return;
@@ -436,20 +453,27 @@ export function OpenKitchenExpandedModal({
       closeOnBackdrop
       headerActions={
         isActive ? (
-          <button
-            aria-label={t(m.emergencyStopAria)}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-destructive px-3 text-xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-60 motion-reduce:transition-none"
-            data-testid="open-kitchen-modal-emergency-stop"
-            data-voice-risk="never"
-            disabled={stopping}
-            onClick={() => void handleStop()}
-            type="button"
-          >
-            <Icon icon={StopIcon} size={13} />
-            <span>
-              {stopping ? t(m.emergencyStopping) : t(m.emergencyStop)}
-            </span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <WatchPipPopOutButton
+              mode="minimize"
+              onAfterOpen={onClose}
+              sessionId={session.sessionId}
+            />
+            <button
+              aria-label={t(m.emergencyStopAria)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-destructive px-3 text-xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-60 motion-reduce:transition-none"
+              data-testid="open-kitchen-modal-emergency-stop"
+              data-voice-risk="never"
+              disabled={stopping}
+              onClick={() => void handleStop()}
+              type="button"
+            >
+              <Icon icon={StopIcon} size={13} />
+              <span>
+                {stopping ? t(m.emergencyStopping) : t(m.emergencyStop)}
+              </span>
+            </button>
+          </div>
         ) : null
       }
       onClose={onClose}

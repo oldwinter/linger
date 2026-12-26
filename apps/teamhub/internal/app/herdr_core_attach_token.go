@@ -13,6 +13,8 @@ const herdrCoreAttachDomain = "herdr-core-attach-v1"
 // HerdrCoreAttachTokenClaims matches Node Services' verified attach token shape.
 type HerdrCoreAttachTokenClaims struct {
 	Events       bool   `json:"events,omitempty"`
+	Conversation bool   `json:"conversation,omitempty"`
+	FromOffset   int64  `json:"from_offset,omitempty"`
 	V            int    `json:"v"`
 	SessionID    string `json:"session_id"`
 	ComputerID   string `json:"computer_id"`

@@ -308,8 +308,13 @@ type Library struct {
 	// restoreCancels tracks cancel functions for in-flight startup restores so
 	// StopAll or Close preempts every restore (whether async or direct) before
 	// cancelling pre-launch loads. Guarded by mu.
-	restoreCancels map[uint64]context.CancelFunc
-	nextRestoreID  uint64
+	activeLoadedPresets map[string]*ModelPreset
+	activePresetGen     map[string]uint64
+	nextPresetGen       uint64
+	modelBackends       map[string]LocalModelBackend
+	ambiguousModelIDs   map[string]bool
+	restoreCancels      map[uint64]context.CancelFunc
+	nextRestoreID       uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
 	// (all guarded by mu) fence pre-launch startLoad / startJob goroutines
 	// against StopAll so a preempted load or download cannot spawn a detached
@@ -783,8 +788,151 @@ func (l *Library) waitPreLaunch(ctx context.Context) {
 // Specs returns the last observed direct-mode Pi specs for loaded local models.
 func (l *Library) Specs() []DirectPiModelSpec {
 	l.mu.Lock()
+	cloned := slices.Clone(l.specs)
+	l.mu.Unlock()
+	return l.annotateSpecOwnership(cloned)
+}
+
+// IsAmbiguousModelID reports whether multiple distinct configured backends
+// claimed modelID in the most recent catalog snapshot. Preset writes and
+// automatic ownership resolution fail closed on ambiguous IDs regardless of
+// backend registration order.
+func (l *Library) IsAmbiguousModelID(modelID string) bool {
+	if l == nil {
+		return false
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return false
+	}
+	l.mu.Lock()
 	defer l.mu.Unlock()
-	return slices.Clone(l.specs)
+	return l.ambiguousModelIDs != nil && l.ambiguousModelIDs[id]
+}
+
+func (l *Library) backendProducerForModel(modelID string) LocalModelBackend {
+	if l == nil {
+		return nil
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ambiguousModelIDs != nil && l.ambiguousModelIDs[id] {
+		return nil
+	}
+	if l.modelBackends == nil {
+		return nil
+	}
+	return l.modelBackends[id]
+}
+
+func (l *Library) omlxBackendForModel(modelID string, row *wire.LocalModel) *OMLXBackend {
+	if l == nil {
+		return nil
+	}
+	if l.IsAmbiguousModelID(modelID) {
+		return nil
+	}
+	if producer := l.backendProducerForModel(modelID); producer != nil {
+		if omlx, ok := producer.(*OMLXBackend); ok {
+			return omlx
+		}
+		return nil
+	}
+	omlxList := l.OMLXBackends()
+	if len(omlxList) == 0 {
+		return nil
+	}
+	if row != nil {
+		var matched *OMLXBackend
+		for _, b := range omlxList {
+			if b.HandlesModel(*row) {
+				if matched != nil {
+					// Ambiguous multi-oMLX ownership: fail closed.
+					return nil
+				}
+				matched = b
+			}
+		}
+		if matched != nil {
+			return matched
+		}
+		if row.Endpoint != nil && strings.TrimSpace(row.Endpoint.BaseURL) != "" {
+			want := normalizeEndpointURL(row.Endpoint.BaseURL)
+			for _, b := range omlxList {
+				if normalizeEndpointURL(b.BaseURL()+"/v1") == want {
+					return b
+				}
+			}
+		}
+	}
+	if len(omlxList) == 1 {
+		if row == nil || NormalizePresetEngine(row.Engine) == EngineOMLX {
+			return omlxList[0]
+		}
+	}
+	return nil
+}
+
+func (l *Library) omlxBackendForSpec(modelID, baseURL string) *OMLXBackend {
+	if producer := l.backendProducerForModel(modelID); producer != nil {
+		omlx, _ := producer.(*OMLXBackend)
+		return omlx
+	}
+	omlxList := l.OMLXBackends()
+	if len(omlxList) == 0 {
+		return nil
+	}
+	if base := strings.TrimSpace(baseURL); base != "" {
+		want := normalizeEndpointURL(base)
+		for _, b := range omlxList {
+			if normalizeEndpointURL(b.BaseURL()+"/v1") == want || normalizeEndpointURL(b.BaseURL()) == want {
+				return b
+			}
+		}
+	}
+	if len(omlxList) == 1 {
+		return omlxList[0]
+	}
+	return nil
+}
+
+func (l *Library) annotateSpecOwnership(specs []DirectPiModelSpec) []DirectPiModelSpec {
+	if l == nil || len(specs) == 0 {
+		return specs
+	}
+	out := make([]DirectPiModelSpec, len(specs))
+	copy(out, specs)
+	for i := range out {
+		modelID := out[i].presetModelID()
+		if l.IsAmbiguousModelID(modelID) {
+			managed := false
+			out[i].Managed = &managed
+			continue
+		}
+		norm := NormalizePresetEngine(out[i].Engine)
+		if norm == EngineOMLX {
+			producer := l.omlxBackendForSpec(modelID, out[i].BaseURL)
+			// Preserve an explicit Managed flag set by the producing backend
+			// (for example Managed=false from an attached read-only oMLX
+			// instance) instead of overwriting it from the first registered
+			// backend.
+			if out[i].Managed == nil {
+				managed := producer != nil && producer.IsManaged()
+				out[i].Managed = &managed
+			}
+			if producer != nil && out[i].NativeContextTokens == 0 {
+				out[i].NativeContextTokens = producer.NativeContextTokens(modelID)
+			}
+		} else if isExternalReadOnlyEngine(norm, true) {
+			managed := false
+			out[i].Managed = &managed
+		}
+	}
+	return out
 }
 
 // PiSpecForModel returns the cached DirectPiModelSpec for a loaded local model
@@ -1388,7 +1536,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 		if !stillCurrent {
 			return
 		}
-		if _, _, err := upsertLocalPiModelSpecsWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, ""); err != nil {
+		if _, _, err := upsertLocalPiModelSpecsWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, "", l.activeLoadedPresetsSnapshot()); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -1423,7 +1571,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		return nil, "", false
 	}
 	if known && snapshotTrusted {
-		effectiveSpecs := specsFromSnapshot(l.effectiveStateDir(), cachedSnapshot, cachedSpecs)
+		effectiveSpecs := l.annotateSpecOwnership(specsFromSnapshot(l.effectiveStateDir(), cachedSnapshot, cachedSpecs))
 		if localModelID != "" {
 			index := slices.IndexFunc(cachedSnapshot.Models, func(model wire.LocalModel) bool { return model.ID == localModelID })
 			if index >= 0 {
@@ -1668,7 +1816,7 @@ func (l *Library) finishRefreshLocked(
 			return snapshot
 		}
 		toolStateDir = l.effectiveStateDir()
-		rawSpecs := specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
+		rawSpecs := l.annotateSpecOwnership(specsFromSnapshot(toolStateDir, snapshot, parsedSpecs))
 		l.mu.Lock()
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
@@ -1696,7 +1844,7 @@ func (l *Library) finishRefreshLocked(
 				if skipStale {
 					return
 				}
-				if _, _, err := SyncLocalPiProfileWithUserHome(toolStateDir, l.environment["HOME"], effectiveSpecs, ""); err != nil {
+				if _, _, err := syncLocalPiProfileWithActivePresets(toolStateDir, l.environment["HOME"], effectiveSpecs, "", l.activeLoadedPresetsSnapshot()); err != nil {
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
 			}
@@ -2121,16 +2269,46 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 	if stateDir == "" {
 		return
 	}
+	if err := l.syncLocalPiProfileStrict(stateDir, specs, l.activeLoadedPresetsSnapshot()); err != nil && !errors.Is(err, ErrPiProfileSyncBusy) {
+		slog.Warn("local_models.pi_profile_sync_failed", "error", err)
+	}
+}
+
+func (l *Library) syncLocalPiProfileStrict(stateDir string, specs []DirectPiModelSpec, activePresets map[string]*ModelPreset) error {
+	if stateDir == "" {
+		return nil
+	}
+	var (
+		executed bool
+		syncErr  error
+	)
 	syncProfile := func() {
-		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), specs, ""); err != nil {
-			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
-		}
+		executed = true
+		_, _, syncErr = syncLocalPiProfileWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), specs, "", activePresets)
 	}
 	if l.withPiSettingsSync != nil {
 		l.withPiSettingsSync(syncProfile)
-		return
+		if !executed {
+			return ErrPiProfileSyncBusy
+		}
+		return syncErr
 	}
 	syncProfile()
+	return syncErr
+}
+
+// SyncPiProfileStrict synchronously updates the managed Pi profile for the
+// library's current loaded specs and frozen active presets, propagating any
+// read/parse/write error instead of swallowing it.
+func (l *Library) SyncPiProfileStrict() error {
+	if l == nil {
+		return nil
+	}
+	stateDir := l.effectiveStateDir()
+	if stateDir == "" {
+		return nil
+	}
+	return l.syncLocalPiProfileStrict(stateDir, l.Specs(), l.activeLoadedPresetsSnapshot())
 }
 
 // finalizeUnloadedModels clears in-memory loaded/endpoint state, immediately
@@ -2138,10 +2316,26 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 // before or if a trailing Python status read fails, and invokes onModelUnloaded
 // so parked Pi residents and stale provider routing are cleared synchronously.
 func (l *Library) finalizeUnloadedModels(unloadedIDs map[string]struct{}) {
-	l.finalizeUnloadedModelsWithDisarm(unloadedIDs, true)
+	l.finalizeUnloadedModelsInternal(unloadedIDs, true, nil)
 }
 
 func (l *Library) finalizeUnloadedModelsWithDisarm(unloadedIDs map[string]struct{}, disarmCrashRestart bool) {
+	l.finalizeUnloadedModelsInternal(unloadedIDs, disarmCrashRestart, nil)
+}
+
+func (l *Library) finalizeUnloadedModelsForReload(modelID string, preservePresetGen uint64) {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return
+	}
+	var preserve map[string]uint64
+	if preservePresetGen != 0 {
+		preserve = map[string]uint64{id: preservePresetGen}
+	}
+	l.finalizeUnloadedModelsInternal(map[string]struct{}{id: {}}, true, preserve)
+}
+
+func (l *Library) finalizeUnloadedModelsInternal(unloadedIDs map[string]struct{}, disarmCrashRestart bool, preservePresetGen map[string]uint64) {
 	if len(unloadedIDs) == 0 {
 		return
 	}
@@ -2153,6 +2347,23 @@ func (l *Library) finalizeUnloadedModelsWithDisarm(unloadedIDs map[string]struct
 		}
 		l.mu.Unlock()
 		emitCrashLogEntries(logs)
+	}
+	l.mu.Lock()
+	for id := range unloadedIDs {
+		if keepGen := preservePresetGen[id]; keepGen != 0 {
+			delete(l.activeLoadedPresets, id)
+			if !l.isPresetGenerationCurrentLocked(id, keepGen) {
+				delete(l.activePresetGen, id)
+			}
+		} else {
+			l.clearLoadedPresetLocked(id)
+		}
+	}
+	l.mu.Unlock()
+	for _, omlx := range l.OMLXBackends() {
+		for id := range unloadedIDs {
+			omlx.SetModelContextPreset(id, 0)
+		}
 	}
 	l.markModelsUnloaded(unloadedIDs)
 	if stateDir := l.effectiveStateDir(); stateDir != "" {
@@ -2295,11 +2506,27 @@ func (l *Library) mergeConfiguredBackends(
 		transientIDs[id] = true
 	}
 	if len(l.backends) == 0 {
+		l.mu.Lock()
+		l.modelBackends = nil
+		l.ambiguousModelIDs = nil
+		l.mu.Unlock()
 		l.recordProducerSignals(baseSnapshot, transientIDs, nil)
 		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
+	producerByID := make(map[string]LocalModelBackend)
+	ambiguousIDs := make(map[string]bool)
+	recordProducer := func(id string, backend LocalModelBackend) {
+		if id == "" || backend == nil {
+			return
+		}
+		if existing, exists := producerByID[id]; !exists {
+			producerByID[id] = backend
+		} else if existing != backend {
+			ambiguousIDs[id] = true
+		}
+	}
 	var failedBackends []LocalModelBackend
 	for _, backend := range l.backends {
 		snap, specs, err := backend.Snapshot(ctx, now)
@@ -2312,6 +2539,9 @@ func (l *Library) mergeConfiguredBackends(
 			for _, id := range tc.TransientCrashModelIDs() {
 				transientIDs[id] = true
 			}
+		}
+		for _, row := range snap.Models {
+			recordProducer(row.ID, backend)
 		}
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
@@ -2335,18 +2565,24 @@ func (l *Library) mergeConfiguredBackends(
 					continue
 				}
 				for _, row := range prev.Models {
+					if !handler.HandlesModel(row) {
+						continue
+					}
+					recordProducer(row.ID, backend)
 					if _, exists := present[row.ID]; exists {
 						continue
 					}
-					if handler.HandlesModel(row) {
-						merged.Models = append(merged.Models, row)
-						present[row.ID] = struct{}{}
-						preservedIDs = append(preservedIDs, row.ID)
-					}
+					merged.Models = append(merged.Models, row)
+					present[row.ID] = struct{}{}
+					preservedIDs = append(preservedIDs, row.ID)
 				}
 			}
 		}
 	}
+	l.mu.Lock()
+	l.modelBackends = producerByID
+	l.ambiguousModelIDs = ambiguousIDs
+	l.mu.Unlock()
 	l.recordProducerSignals(merged, transientIDs, preservedIDs)
 	return merged, specs, transientIDs
 }
@@ -2509,6 +2745,7 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 	}
 	l.downloadTracker.prune(activeDownloads)
 	l.current = &snapshot
+	var clearOMLXCtxIDs []string
 	if snapshot.Available {
 		l.lastRefreshAt = l.now()
 		if postSettle {
@@ -2516,7 +2753,23 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 		}
 		nextEngines := make(map[string]string, len(snapshot.Models))
 		for _, row := range snapshot.Models {
+			if row.State == "failed" {
+				// Never bump activePresetGen while an active load/recovery is
+				// holding the reservation and a concurrent refresh still observes
+				// the pre-load failed row.
+				if l.jobs[row.ID] == nil && l.loadReservations[row.ID] == nil {
+					l.clearLoadedPresetLocked(row.ID)
+					clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+				}
+				continue
+			}
 			if row.State != "loaded" {
+				if row.State != "loading" && l.jobs[row.ID] == nil && l.loadReservations[row.ID] == nil {
+					if _, tracked := l.activeLoadedPresets[row.ID]; tracked {
+						l.clearLoadedPresetLocked(row.ID)
+						clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+					}
+				}
 				continue
 			}
 			if engine := l.rowEngineLocked(row); engine != "" {
@@ -2534,6 +2787,13 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 	// cloned before mu is released.
 	published := cloneSnapshot(snapshot)
 	l.mu.Unlock()
+	if len(clearOMLXCtxIDs) > 0 {
+		for _, omlx := range l.OMLXBackends() {
+			for _, id := range clearOMLXCtxIDs {
+				omlx.SetModelContextPreset(id, 0)
+			}
+		}
+	}
 	l.publish(published)
 	return cloneSnapshot(published)
 }
@@ -2812,16 +3072,6 @@ func (l *Library) backendForModelLoad(modelID string) (LoadableBackend, string) 
 	return backend, engine
 }
 
-func (l *Library) runBackendLoadAction(
-	ctx context.Context,
-	modelID string,
-	backend LoadableBackend,
-	engine string,
-	deadline time.Time,
-) (*wire.LocalModelActionRefusal, bool) {
-	return l.runBackendLoadActionWithOptions(ctx, modelID, backend, engine, deadline, backendLoadOptions{})
-}
-
 // unloadBackendModelForGeneration POSTs an unload bound to the original
 // load's generation/exited when the backend supports it; otherwise it
 // falls back to the plain unload.
@@ -3086,8 +3336,53 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
+		presetGen := opts.presetGen
+		if !opts.usePresetGen {
+			presetGen = l.BeginPresetReload(modelID)
+		}
 		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
-		err := backend.LoadModel(runCtx, modelID)
+		var (
+			appliedPreset       *ModelPreset
+			fencedOMLX          *OMLXBackend
+			fencedExpectedEpoch uint64
+			fencedLoadCtx       context.Context
+			err                 error
+		)
+		if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+			err = context.Canceled
+		} else {
+			if opts.useExplicitPreset {
+				var (
+					omlxBackend *OMLXBackend
+					omlxRes     OMLXTuningApplyResult
+				)
+				appliedPreset, omlxBackend, omlxRes, err = l.applyExplicitPresetBeforeBackendLoad(runCtx, modelID, backend, opts.explicitPreset, !opts.autoRestart, opts.preAppliedOMLX, opts.preAppliedOMLXEpoch)
+				if opts.reloadCapture != nil && omlxBackend != nil {
+					opts.reloadCapture.recordOMLX(omlxBackend, omlxRes)
+				}
+				if err == nil && omlxBackend != nil && omlxRes.Applied {
+					fencedOMLX = omlxBackend
+					fencedExpectedEpoch = omlxRes.Epoch
+					fencedLoadCtx = withExpectedOMLXTuningEpoch(runCtx, omlxBackend, omlxRes.Epoch)
+				}
+			} else {
+				appliedPreset, err = l.applyModelPresetBeforeBackendLoad(runCtx, modelID, backend, !opts.autoRestart)
+			}
+			if err != nil {
+				slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(err.Error()))
+			} else if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+				err = context.Canceled
+			} else {
+				loadCtx := runCtx
+				if fencedLoadCtx != nil {
+					loadCtx = fencedLoadCtx
+				}
+				err = backend.LoadModel(loadCtx, modelID)
+				if err == nil && fencedOMLX != nil {
+					err = fencedOMLX.verifyTuningEpoch(fencedExpectedEpoch)
+				}
+			}
+		}
 		cancel()
 
 		// Automatic restarts are fenced through completion: if teardown
@@ -3101,6 +3396,10 @@ func (l *Library) runBackendLoadActionWithOptions(
 			allowed := opts.fenceLocked()
 			l.mu.Unlock()
 			if !allowed {
+				nextGen, ok := l.invalidatePresetGenerationIfWithNext(modelID, presetGen)
+				if opts.reloadCapture != nil {
+					opts.reloadCapture.recordInvalidation(nextGen, !ok)
+				}
 				func() {
 					var drainGen uint64
 					var drainExited, drainDone chan struct{}
@@ -3115,10 +3414,17 @@ func (l *Library) runBackendLoadActionWithOptions(
 			}
 		}
 
+		if err == nil && opts.usePresetGen && (parentCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+			err = context.Canceled
+		}
+		if err == nil && fencedOMLX != nil {
+			err = fencedOMLX.verifyTuningEpoch(fencedExpectedEpoch)
+		}
+
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
 			refusalCode := CodeLoadFailed
-			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) {
+			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) || (opts.usePresetGen && errors.Is(err, context.Canceled)) {
 				// Deliberate-stop / generation fencing is cancellation,
 				// never a retryable load failure.
 				refusalCode = "CANCELLED"
@@ -3131,6 +3437,17 @@ func (l *Library) runBackendLoadActionWithOptions(
 		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
+			if !l.FreezeLoadedPresetIfGeneration(modelID, presetGen, appliedPreset) {
+				if opts.reloadCapture != nil {
+					opts.reloadCapture.recordInvalidation(0, true)
+				}
+				staleRefusal := &wire.LocalModelActionRefusal{
+					Code:   "CANCELLED",
+					Detail: "model preset reload superseded or rolled back before completion",
+				}
+				answer.give(staleRefusal)
+				return
+			}
 			l.Refresh(parentCtx)
 			// Reset the crash breaker only for an explicit manual load whose
 			// settled refresh confirms "loaded"; an ensure-origin success
@@ -3150,6 +3467,10 @@ func (l *Library) runBackendLoadActionWithOptions(
 			answer.give(nil)
 			l.runtimeChanged()
 			return
+		}
+		nextGen, ok := l.invalidatePresetGenerationIfWithNext(modelID, presetGen)
+		if opts.reloadCapture != nil {
+			opts.reloadCapture.recordInvalidation(nextGen, !ok)
 		}
 		answer.give(refusal)
 		if answer.missed() && parentCtx.Err() == nil {
@@ -3494,6 +3815,15 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			answer.give(fenced)
 			return
 		}
+		validatedPreset, presetErr := l.validateAndResolvePresetForToolLoad(action.Model)
+		if presetErr != nil {
+			slog.Warn("local_models.preset_pre_load_apply_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
+			answer.give(&wire.LocalModelActionRefusal{
+				Code:   CodeLoadFailed,
+				Detail: clip(redact.Text(presetErr.Error()), 500),
+			})
+			return
+		}
 		var releaseUnloadFirst func()
 		unloadFirstTransferred := false
 		defer func() {
@@ -3602,6 +3932,8 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			fenceLocked:        opts.fenceLocked,
 			autoHandle:         opts.autoHandle,
 			reservation:        reservation,
+			validatedPreset:    validatedPreset,
+			hasValidatedPreset: true,
 		})
 	}()
 	return answer.await(ctx, deadline)
@@ -3630,6 +3962,8 @@ type jobLaunchOptions struct {
 	fenceLocked        func() bool
 	autoHandle         *crashAutoRestartJobHandle
 	reservation        *loadReservation
+	validatedPreset    *ModelPreset
+	hasValidatedPreset bool
 }
 
 // launchJobWithOptions spawns a download or load child process and supervises it,
@@ -3673,6 +4007,21 @@ func (l *Library) launchJobWithOptions(
 	if fenced := checkFenced(); fenced != nil {
 		answer.give(fenced)
 		return false
+	}
+	validatedPreset := opts.validatedPreset
+	hasValidatedPreset := opts.hasValidatedPreset
+	if action.Name == ActionLoad && !hasValidatedPreset {
+		resolved, presetErr := l.validateAndResolvePresetForToolLoad(action.Model)
+		if presetErr != nil {
+			slog.Warn("local_models.preset_pre_load_apply_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
+			answer.give(&wire.LocalModelActionRefusal{
+				Code:   CodeLoadFailed,
+				Detail: clip(redact.Text(presetErr.Error()), 500),
+			})
+			return false
+		}
+		validatedPreset = resolved
+		hasValidatedPreset = true
 	}
 	output, err := l.jobOutput()
 	if err != nil {
@@ -3783,10 +4132,12 @@ func (l *Library) launchJobWithOptions(
 			defer releaseUnloadFirst()
 		}
 		l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, jobSuperviseOptions{
-			autoRestart:  opts.autoRestart,
-			ensureOrigin: opts.ensureOrigin,
-			handle:       opts.autoHandle,
-			reservation:  opts.reservation,
+			autoRestart:        opts.autoRestart,
+			ensureOrigin:       opts.ensureOrigin,
+			handle:             opts.autoHandle,
+			reservation:        opts.reservation,
+			validatedPreset:    validatedPreset,
+			hasValidatedPreset: hasValidatedPreset,
 		})
 	}()
 	return true
@@ -3900,10 +4251,12 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 }
 
 type jobSuperviseOptions struct {
-	autoRestart  bool
-	ensureOrigin bool
-	handle       *crashAutoRestartJobHandle
-	reservation  *loadReservation
+	autoRestart        bool
+	ensureOrigin       bool
+	handle             *crashAutoRestartJobHandle
+	reservation        *loadReservation
+	validatedPreset    *ModelPreset
+	hasValidatedPreset bool
 }
 
 func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool, opts jobSuperviseOptions) {
@@ -3916,6 +4269,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}()
 	answered := false
 	accepted := false
+	var presetGen uint64
 	reply := func(refusal *wire.LocalModelActionRefusal) {
 		if !answered {
 			answered, accepted = true, refusal == nil
@@ -3925,6 +4279,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 				var invalidated []string
 				l.mu.Lock()
 				if action.Name == ActionLoad {
+					presetGen = l.nextPresetGenerationLocked(action.Model)
 					l.cancelProbeLocked(action.Model)
 					invalidated = append(invalidated, l.cancelPrefixWarmupLocked(action.Model)...)
 					for _, unloadModel := range action.UnloadFirst {
@@ -4039,6 +4394,13 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	l.mu.Unlock()
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
+		if opts.hasValidatedPreset {
+			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, opts.validatedPreset)
+		} else if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
+			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, clamped)
+		} else {
+			slog.Warn("local_models.preset_freeze_on_load_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
+		}
 		if tool := l.currentTool(); tool != nil {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {
@@ -4046,6 +4408,8 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 				}
 			}
 		}
+	} else if action.Name == ActionLoad && presetGen != 0 {
+		l.InvalidatePresetGenerationIf(action.Model, presetGen)
 	}
 	l.Refresh(l.ctx)
 	// Reset the crash breaker only now: an explicit manual (never ensure,

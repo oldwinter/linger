@@ -105,6 +105,12 @@ const HelperStyleProfileSection = lazy(() =>
   ),
 );
 
+const SoulGrowthCard = lazy(() =>
+  import("@/features/soul-growth-lingerx/soul-growth-card").then((module) => ({
+    default: module.SoulGrowthCard,
+  })),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
@@ -136,7 +142,9 @@ export function AgentInfoContent({
   roomId,
   runtimeContextCard,
   runtimeDetails,
+  soulGrowthAgentId,
   tenantId,
+  workingFolderCard,
 }: {
   actor: TeamHubActor;
   batchAccountId?: string;
@@ -156,6 +164,8 @@ export function AgentInfoContent({
   dialogs?: ReactNode;
   runtimeContextCard?: ReactNode;
   runtimeDetails?: ReactNode;
+  soulGrowthAgentId?: string;
+  workingFolderCard?: ReactNode;
   onEditIdentity?: () => void;
   /** Routines are listed per Room, so the Routines tab needs the open Room. */
   roomId?: string;
@@ -310,6 +320,7 @@ export function AgentInfoContent({
         id={`${tabId}-basic`}
         aria-labelledby={`${tabId}-tab-basic`}
       >
+        {workingFolderCard}
         {details}
         {batchAccountId ? (
           <div className={AGENT_INFO_SECTION_INSET_CLASS}>
@@ -438,6 +449,14 @@ export function AgentInfoContent({
           <HelperStyleProfileSection
             agentActorId={actor.id}
             canEdit={canEditIdentity}
+            tenantId={tenantId}
+          />
+        </Suspense>
+        <Suspense fallback={null}>
+          <SoulGrowthCard
+            agentId={soulGrowthAgentId ?? actor.id}
+            compact
+            context={soulGrowthAgentId === "anotherme" ? "anotherme" : "helper"}
             tenantId={tenantId}
           />
         </Suspense>

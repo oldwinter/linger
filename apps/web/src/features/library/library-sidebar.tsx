@@ -1,4 +1,8 @@
-import { ArrowLeft01Icon, SidebarLeft01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowLeft01Icon,
+  Image02Icon,
+  SidebarLeft01Icon,
+} from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import {
   type ReactNode,
@@ -7,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 
 import {
   secondaryNavigationHeaderClass,
@@ -24,7 +28,16 @@ import { useT } from "@/i18n/use-translation";
 
 import { WikiDirectory } from "@/features/wiki/wiki-directory";
 
+import { galleryLingerxMessages } from "./gallery-lingerx/gallery-lingerx.messages";
 import { libraryMessages as m } from "./library.messages";
+import {
+  isLibraryCollectionCurrent,
+  libraryCollectionPath,
+  WORKSPACE_HEADING_ICON_SIZE,
+  workspaceHeadingLinkClass,
+  workspaceNavRowCurrentClass,
+  workspaceNavRowIdleClass,
+} from "./workspace-sidebar-styles";
 import { LibrarySidebarCloseContext } from "./workspace-tree";
 
 export type LibrarySection =
@@ -65,6 +78,7 @@ export function LibrarySidebar({
   tenantId: string;
 }) {
   const t = useT();
+  const location = useLocation();
   const params = useParams();
   const sidebarRef = useRef<HTMLElement>(null);
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
@@ -213,6 +227,48 @@ export function LibrarySidebar({
                   onFileOpen={onMobileClose}
                   tenantId={tenantId}
                 />
+              </div>
+              <div className="mt-1">
+                {(() => {
+                  const galleryCurrent = isLibraryCollectionCurrent(
+                    location.pathname,
+                    location.search,
+                    tenantId,
+                    "gallery",
+                  );
+                  return (
+                    <div className="flex items-center gap-0.5">
+                      <span
+                        aria-hidden="true"
+                        className="size-6 max-sm:size-11 shrink-0"
+                      />
+                      <Link
+                        aria-current={galleryCurrent ? "page" : undefined}
+                        className={`${workspaceHeadingLinkClass} ${
+                          galleryCurrent
+                            ? workspaceNavRowCurrentClass
+                            : workspaceNavRowIdleClass
+                        }`}
+                        data-testid="library-sidebar-gallery-link"
+                        onClick={onMobileClose}
+                        to={libraryCollectionPath(tenantId, "gallery")}
+                      >
+                        <Icon
+                          className={
+                            galleryCurrent
+                              ? "shrink-0"
+                              : "shrink-0 text-app-muted"
+                          }
+                          icon={Image02Icon}
+                          size={WORKSPACE_HEADING_ICON_SIZE}
+                        />
+                        <span className="min-w-0 flex-1 truncate">
+                          {t(galleryLingerxMessages.sidebarLabel)}
+                        </span>
+                      </Link>
+                    </div>
+                  );
+                })()}
               </div>
             </nav>
           </LibrarySidebarCloseContext>

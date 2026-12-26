@@ -11,10 +11,12 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubLocalComputerPage,
   TeamHubMessage,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
@@ -31,6 +33,7 @@ import {
   tenantRoomActivityQueryKey,
 } from "../room-queries";
 import { visibleDirectPeerRunStatuses } from "./direct-peer-streaming";
+import { buildLocalPrefillContext } from "./local-prefill-progress-lingerx/local-prefill-progress-model";
 import type { AgentStreamingStatusDock } from "./message-timeline";
 import { useMessageReactionToggle } from "./message-reactions/use-message-reaction-toggle";
 import { useMessagePinToggle } from "./message-pins/use-message-pin-toggle";
@@ -300,7 +303,7 @@ export function useRoomConversation({
     roomId,
     tenantId,
   });
-  useQuery({
+  const tenantAgents = useQuery({
     ...tenantAgentsQueryOptions(client, tenantId),
     enabled: live,
   });
@@ -314,12 +317,33 @@ export function useRoomConversation({
       ),
     [agentStreaming.runStatuses, directPeerAgentId],
   );
+  const cachedComputers = queryClient.getQueryData<TeamHubLocalComputerPage>(
+    localComputersQueryKey(tenantId),
+  );
+  const localPrefillContext = useMemo(
+    () =>
+      buildLocalPrefillContext({
+        agents: tenantAgents.data?.items,
+        computers: cachedComputers?.items,
+        currentActorId,
+        messages,
+        outgoingMessages: delivery.outgoing,
+      }),
+    [
+      cachedComputers?.items,
+      currentActorId,
+      delivery.outgoing,
+      messages,
+      tenantAgents.data?.items,
+    ],
+  );
   const waitingDecisionSince = usePendingDecisionSince(
     messages,
     currentActorId,
   );
   const dock: ComponentProps<typeof AgentStreamingStatusDock> = {
     agentRuntimeUpdatedAtByActorId,
+    localPrefillContext,
     cancelRoomRun: (runId, requestId) =>
       teamHubData(
         client.api.POST("/v0/rooms/{roomId}/runs/{runId}/cancel", {

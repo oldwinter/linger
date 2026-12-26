@@ -139,7 +139,15 @@ export function ArtifactContentRendererLoader({
         </div>
       }
     >
-      <ArtifactContentRenderer {...props} kind={kind} />
+      <ArtifactContentRenderer
+        {...props}
+        key={
+          kind === "image" || kind === "svg"
+            ? `${kind}:${props.objectUrl ?? ""}:${props.filename}`
+            : kind
+        }
+        kind={kind}
+      />
     </Suspense>
   );
 }

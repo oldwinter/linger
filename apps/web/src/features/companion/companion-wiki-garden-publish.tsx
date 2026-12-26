@@ -111,6 +111,7 @@ export function useCompanionWikiGardenPublish({
     "idle",
   );
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const publishInFlightRef = useRef(false);
 
   useEffect(
     () => () => {
@@ -156,6 +157,9 @@ export function useCompanionWikiGardenPublish({
         queryKey: companionRootQueryKey(tenantId),
       });
     },
+    onSettled: () => {
+      publishInFlightRef.current = false;
+    },
   });
 
   const copyUrl = async (url: string | undefined) => {
@@ -178,7 +182,11 @@ export function useCompanionWikiGardenPublish({
     copyUrl,
     errorMessage,
     isPending: mutation.isPending,
-    publish: () => mutation.mutate(),
+    publish: () => {
+      if (publishInFlightRef.current || mutation.isPending) return;
+      publishInFlightRef.current = true;
+      mutation.mutate();
+    },
     published,
   };
 }

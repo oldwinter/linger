@@ -1,0 +1,9 @@
+{
+  "trustNetworkRelayStatusLingerx": {
+    "companionConnectedBadge": "Companion 已连接 · 待同步中继",
+    "companionSignInRequiredBadge": "未登录 Companion",
+    "localOnlyBadge": "仅本地 · 未配置中继",
+    "syncNoRelayHint": "配置 Companion 中继后可同步",
+    "syncSignInRequiredHint": "登录 Companion 后可同步"
+  }
+}

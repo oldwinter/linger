@@ -9,6 +9,7 @@ import (
 	"time"
 
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -79,8 +80,11 @@ type AntigravityStatusSnapshot struct {
 type AntigravityAccountInspectorOptions struct {
 	Environment  func() map[string]string
 	GOOS         func() string
+	Now          func() time.Time
 	ResolveOrca  func(goos string, env map[string]string) string
 	RunOrcaList  func(ctx context.Context, executable string, env map[string]string) ([]byte, error)
+	ResolveCLI   func(ctx context.Context, env map[string]string) string
+	RunCLIUsage  func(ctx context.Context, executable string, env map[string]string) ([]byte, error)
 	ProbeNative  func(env map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool)
 	ReadIdentity func(env map[string]string) (localworkspace.AntigravityPublicIdentity, bool)
 	Logger       *slog.Logger
@@ -94,8 +98,11 @@ type AntigravityAccountInspectorOptions struct {
 type AntigravityAccountInspector struct {
 	envFn        func() map[string]string
 	goosFn       func() string
+	nowFn        func() time.Time
 	resolveOrca  func(string, map[string]string) string
 	runOrcaList  func(context.Context, string, map[string]string) ([]byte, error)
+	resolveCLI   func(context.Context, map[string]string) string
+	runCLIUsage  func(context.Context, string, map[string]string) ([]byte, error)
 	probeNative  func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool)
 	readIdentity func(map[string]string) (localworkspace.AntigravityPublicIdentity, bool)
 	logger       *slog.Logger
@@ -107,6 +114,10 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	goosFn := opts.GOOS
 	if goosFn == nil {
 		goosFn = func() string { return runtime.GOOS }
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	resolveOrca := opts.ResolveOrca
 	if resolveOrca == nil {
@@ -120,12 +131,37 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	return &AntigravityAccountInspector{
 		envFn:        opts.Environment,
 		goosFn:       goosFn,
+		nowFn:        nowFn,
 		resolveOrca:  resolveOrca,
 		runOrcaList:  runOrcaList,
+		resolveCLI:   opts.ResolveCLI,
+		runCLIUsage:  opts.RunCLIUsage,
 		probeNative:  opts.ProbeNative,
 		readIdentity: readIdentity,
 		logger:       opts.Logger,
 	}
+}
+
+func (i *AntigravityAccountInspector) currentTime() time.Time {
+	if i != nil && i.nowFn != nil {
+		return i.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (i *AntigravityAccountInspector) runCLIQuota(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
+	run := localworkspace.RunBoundedAntigravityUsageCommand
+	if i != nil && i.runCLIUsage != nil {
+		run = i.runCLIUsage
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
+	defer cancel()
+	raw, err := run(probeCtx, executable, env)
+	// Process teardown can finish after the deadline even on a clean exit.
+	if probeCtx.Err() != nil {
+		return nil, probeCtx.Err()
+	}
+	return raw, err
 }
 
 func (i *AntigravityAccountInspector) log() *slog.Logger {
@@ -159,7 +195,11 @@ func (i *AntigravityAccountInspector) Inspect(
 	if err := ctx.Err(); err != nil {
 		return AntigravityStatusSnapshot{}, err
 	}
-	return i.inspect(ctx, env, false)
+	snapshot, err := i.inspect(ctx, env, false)
+	if ctx.Err() != nil {
+		return AntigravityStatusSnapshot{}, ctx.Err()
+	}
+	return snapshot, err
 }
 
 func (i *AntigravityAccountInspector) inspect(ctx context.Context, env map[string]string, quotaOnly bool) (AntigravityStatusSnapshot, error) {
@@ -177,6 +217,9 @@ func (i *AntigravityAccountInspector) inspect(ctx context.Context, env map[strin
 		}
 		if err == nil {
 			if snap, ok := parseOrcaAccountListSnapshot(raw); ok {
+				if !quotaOnly {
+					i.enrichSnapshotWithLiveCLIQuota(ctx, resolvedEnv, &snap)
+				}
 				return snap, nil
 			}
 			i.log().Debug("antigravity.orca_inspect.unparseable_output")
@@ -199,7 +242,80 @@ func (i *AntigravityAccountInspector) inspect(ctx context.Context, env map[strin
 	if err := ctx.Err(); err != nil {
 		return AntigravityStatusSnapshot{}, err
 	}
+	i.enrichSnapshotWithLiveCLIQuota(ctx, resolvedEnv, &snap)
 	return snap, nil
+}
+
+// enrichSnapshotWithLiveCLIQuota proactively refreshes the active host
+// account's quota via `agy usage --json` when Orca's cached reading is missing
+// or stale (or in native_single mode), keeping Settings views and vault-driven
+// cooldown reconciliation fresh without blocking normal failure fallback.
+func (i *AntigravityAccountInspector) enrichSnapshotWithLiveCLIQuota(
+	ctx context.Context,
+	env map[string]string,
+	snap *AntigravityStatusSnapshot,
+) {
+	if i == nil || i.resolveCLI == nil || snap == nil || airgap.Enabled() || ctx.Err() != nil {
+		return
+	}
+	if snap.IdentityInconclusive || !snap.CurrentAccount.Present {
+		return
+	}
+	subject := strings.TrimSpace(snap.CurrentAccount.Subject)
+	if subject == "" {
+		return
+	}
+	now := i.currentTime()
+	if existing := snap.quotaBySubject[subject]; existing != nil && existing.UpdatedAt > 0 {
+		at := time.UnixMilli(existing.UpdatedAt)
+		if !at.After(now) && now.Sub(at) < antigravityQuotaFreshness && existing.hasCompleteQuotaWindows(now) {
+			return
+		}
+	}
+	if hasExplicitAntigravityAppDataOverride(env) {
+		return
+	}
+	executable := strings.TrimSpace(i.resolveCLI(ctx, env))
+	if executable == "" || localworkspace.IsCustomAntigravityWrapperPath(executable, "") {
+		return
+	}
+	hostID, lookupState, keychainActive := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	if lookupState != localworkspace.AntigravityIdentityKnown || strings.TrimSpace(hostID.Subject) != subject {
+		return
+	}
+	preFingerprint := strings.TrimSpace(localworkspace.AntigravityAccountIdentityFingerprint(env))
+	loginSource := localworkspace.AntigravityStorageFileStore
+	if keychainActive {
+		loginSource = localworkspace.AntigravityStorageKeychain
+	}
+	probeEnv := buildAntigravityCLIUsageEnv(env, loginSource)
+	raw, err := i.runCLIQuota(ctx, executable, probeEnv)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if strings.TrimSpace(localworkspace.AntigravityAccountIdentityFingerprint(env)) != preFingerprint {
+		return
+	}
+	postID, postState, postKeychain := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	if postState != localworkspace.AntigravityIdentityKnown || postKeychain != keychainActive || strings.TrimSpace(postID.Subject) != subject {
+		return
+	}
+	reading, ok := parseAntigravityCLIUsage(raw, i.currentTime())
+	if !ok {
+		return
+	}
+	if snap.quotaBySubject == nil {
+		snap.quotaBySubject = make(map[string]*orcaRateLimitSnapshot, 1)
+	}
+	snap.quotaBySubject[subject] = reading
+	if displayBuckets := parseOrcaQuotaBuckets(reading.Buckets); len(displayBuckets) > 0 {
+		for idx := range snap.Accounts {
+			if strings.TrimSpace(snap.Accounts[idx].Subject) == subject ||
+				(snap.CurrentAccount.AccountID != "" && snap.Accounts[idx].ID == snap.CurrentAccount.AccountID) {
+				snap.Accounts[idx].QuotaBuckets = displayBuckets
+			}
+		}
+	}
 }
 
 func (i *AntigravityAccountInspector) inspectNativeSingle(

@@ -1,4 +1,6 @@
 import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Clock01Icon,
   Layers01Icon,
@@ -7,6 +9,7 @@ import {
   PlusSignIcon,
   RefreshIcon,
   Search01Icon,
+  Target02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -17,6 +20,7 @@ import {
   type SetStateAction,
   Suspense,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -46,6 +50,7 @@ import {
   type RoutineDialogPrefill,
 } from "@/features/rooms/task-sidebar/routine-dialog";
 import { deleteRoomRoutine } from "@/features/rooms/task-sidebar/routine-mutations";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -56,6 +61,7 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import { uxHubs2165Messages as hubs } from "@/i18n/ux-hubs-2165.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -78,10 +84,12 @@ import {
   safeTargetName,
 } from "./automation-targets";
 import { automationTargetMessages } from "./automation-targets.messages";
+import { automationsA11yLabelsMessages as a11y } from "./automations-a11y-labels.messages";
 import { BrowserSelectionWatchPanel } from "./browser-selection-watch-panel";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
 import {
+  buildRoutineRoomLabels,
   compareUpcomingRoutines,
   computeRoutineStats,
   filterRoutines,
@@ -137,6 +145,16 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
+function localizedAvatarRoom(
+  room: TeamHubRoomListItem | undefined,
+  label: string,
+): TeamHubRoomListItem | undefined {
+  if (!room) return undefined;
+  return room.kind === "direct" && room.direct_peer
+    ? { ...room, direct_peer: { ...room.direct_peer, display_name: label } }
+    : room;
+}
+
 function acquireRowLock(
   ref: RefObject<Set<string>>,
   setState: Dispatch<SetStateAction<ReadonlySet<string>>>,
@@ -178,6 +196,8 @@ export function RoutinesPage() {
 
   const [sectionTab, setSectionTab] =
     useState<AutomationsSectionTab>("automations");
+  const [selectionWatchOpen, setSelectionWatchOpen] = useState(false);
+  const selectionWatchPanelId = useId();
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RoutineFilterStatus>("all");
   const [roomFilter, setRoomFilter] = useState<string>("all");
@@ -324,6 +344,10 @@ export function RoutinesPage() {
   }, [agents]);
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+  const roomLabelsById = useMemo(
+    () => buildRoutineRoomLabels(routines, roomsById, t),
+    [roomsById, routines, t],
+  );
   const targets = useMemo(
     () =>
       actionTargets(
@@ -334,12 +358,12 @@ export function RoutinesPage() {
             agentsByActorId,
           );
           const roomName = safeTargetName(
-            roomLabelFor(room, ""),
+            roomLabelsById.get(routine.room_id) ?? roomLabelFor(room, "", t),
             routine.room_id,
             room?.direct_peer?.id,
           );
           const agentName = safeTargetName(
-            wakeTargetName,
+            wakeTargetName ? agentDisplayName(wakeTargetName, t) : undefined,
             routine.mention_actor_id,
           );
           return {
@@ -360,7 +384,7 @@ export function RoutinesPage() {
         }),
         t,
       ),
-    [agentsByActorId, quotaTasks, roomsById, routines, t],
+    [agentsByActorId, quotaTasks, roomLabelsById, roomsById, routines, t],
   );
 
   function openSelectionWatchAutomation(prefill: RoutineDialogPrefill) {
@@ -379,7 +403,7 @@ export function RoutinesPage() {
   );
 
   // Populate the Agent/Room dropdown with every Room that owns at least one
-  // Routine, sorted cleanly by display name.
+  // Routine, sorted cleanly by disambiguated display name.
   const filterRoomOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const routine of routines) {
@@ -390,10 +414,14 @@ export function RoutinesPage() {
       .map(([roomId, count]) => ({
         count,
         id: roomId,
-        label: roomLabelFor(roomsById.get(roomId), roomId),
+        label:
+          roomLabelsById.get(roomId) ??
+          roomLabelFor(roomsById.get(roomId), roomId, t),
       }))
-      .sort((a, b) => a.label.localeCompare(b.label));
-  }, [roomsById, routines]);
+      .sort(
+        (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+      );
+  }, [roomLabelsById, roomsById, routines, t]);
 
   const effectiveRoomFilter =
     roomFilter === "all" ||
@@ -407,27 +435,42 @@ export function RoutinesPage() {
         agentsByActorId,
         nowMs,
         quotaTasks,
+        roomDisplayNamesById: roomLabelsById,
         roomFilter: effectiveRoomFilter,
         roomsById,
         routines,
         searchQuery,
         statusFilter,
+        t,
       }),
     [
       agentsByActorId,
       effectiveRoomFilter,
       nowMs,
       quotaTasks,
+      roomLabelsById,
       roomsById,
       routines,
       searchQuery,
       statusFilter,
+      t,
     ],
   );
 
   const groupedRoutines = useMemo(
-    () => groupRoutinesByRoom(filteredRoutines, roomsById, nowMs),
-    [filteredRoutines, nowMs, roomsById],
+    () =>
+      groupRoutinesByRoom(
+        filteredRoutines,
+        roomsById,
+        nowMs,
+        roomLabelsById,
+      ).map((group) => ({
+        ...group,
+        roomName:
+          roomLabelsById.get(group.roomId) ??
+          roomLabelFor(group.room, group.roomId, t),
+      })),
+    [filteredRoutines, nowMs, roomLabelsById, roomsById, t],
   );
 
   const upcomingRoutines = useMemo(
@@ -686,11 +729,20 @@ export function RoutinesPage() {
   );
 
   const renderRow = (routine: TeamHubRoutine, showRoomBadge: boolean) => {
-    const context = resolveRoutineRoomContext(
+    const rawContext = resolveRoutineRoomContext(
       routine,
       roomsById,
       agentsByActorId,
     );
+    const context = {
+      ...rawContext,
+      roomName:
+        roomLabelsById.get(rawContext.roomId) ??
+        roomLabelFor(rawContext.room, rawContext.roomId, t),
+      wakeTargetName: rawContext.wakeTargetName
+        ? agentDisplayName(rawContext.wakeTargetName, t)
+        : undefined,
+    };
     return (
       <RoutineListRow
         actionTarget={targets.get(routine.id)}
@@ -835,13 +887,10 @@ export function RoutinesPage() {
           </Suspense>
         ) : (
           <>
-            <BrowserSelectionWatchPanel
-              onEnableScheduledAutomation={openSelectionWatchAutomation}
-            />
             {/* Command-palette-style filter bar */}
             {!routinesQuery.isError ? (
               <section
-                aria-label={t(m.filterStatusLabel)}
+                aria-label={t(a11y.filterToolbarLabel)}
                 className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
               >
                 <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center">
@@ -1103,6 +1152,59 @@ export function RoutinesPage() {
                 </ul>
               </section>
             )}
+
+            {/* On-demand Selected Page Region setup preview (collapsed by default
+                so the real filter bar and automation list stay above the fold). */}
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-town-sm">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-app-surface-soft text-muted-foreground"
+                  >
+                    <Icon icon={Target02Icon} size={14} />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      {t(m.selectionWatchTitle)}
+                    </p>
+                    <p className="mt-0.5 text-2xs leading-4 text-muted-foreground">
+                      {t(hubs.selectionWatchDisclosureHint)}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  aria-controls={selectionWatchPanelId}
+                  aria-expanded={selectionWatchOpen}
+                  data-testid="selection-watch-disclosure-trigger"
+                  onClick={() => setSelectionWatchOpen((open) => !open)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon
+                    icon={
+                      selectionWatchOpen ? ArrowDown01Icon : ArrowRight01Icon
+                    }
+                    size={13}
+                  />
+                  <span>
+                    {t(
+                      selectionWatchOpen
+                        ? hubs.selectionWatchDisclosureFold
+                        : hubs.selectionWatchDisclosureOpen,
+                    )}
+                  </span>
+                </Button>
+              </div>
+              {selectionWatchOpen ? (
+                <div id={selectionWatchPanelId}>
+                  <BrowserSelectionWatchPanel
+                    onEnableScheduledAutomation={openSelectionWatchAutomation}
+                  />
+                </div>
+              ) : null}
+            </div>
           </>
         )}
       </div>
@@ -1164,27 +1266,33 @@ export function RoutinesPage() {
             );
             setDialogState(null);
           }}
-          roomContext={
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <RoutineRoomAvatar room={dialogState.room} />
-                <span className="truncate text-xs font-medium text-foreground">
-                  {t(m.creatingInTarget, {
-                    name: roomLabelFor(dialogState.room, dialogState.room.id),
-                  })}
-                </span>
+          roomContext={(() => {
+            const label =
+              roomLabelsById.get(dialogState.room.id) ??
+              roomLabelFor(dialogState.room, dialogState.room.id, t);
+            const avatarRoom = localizedAvatarRoom(dialogState.room, label);
+            return (
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {t(m.creatingInTarget, {
+                      name: label,
+                    })}
+                  </span>
+                </div>
+                {creationRooms.length > 1 ? (
+                  <button
+                    className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => setDialogState({ kind: "pick-target" })}
+                    type="button"
+                  >
+                    {t(m.changeTarget)}
+                  </button>
+                ) : null}
               </div>
-              {creationRooms.length > 1 ? (
-                <button
-                  className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => setDialogState({ kind: "pick-target" })}
-                  type="button"
-                >
-                  {t(m.changeTarget)}
-                </button>
-              ) : null}
-            </div>
-          }
+            );
+          })()}
           roomId={dialogState.room.id}
           tenantId={tenantId}
         />
@@ -1206,10 +1314,13 @@ export function RoutinesPage() {
           }}
           roomContext={(() => {
             const targetRoom = roomsById.get(dialogState.routine.room_id);
-            const label = roomLabelFor(targetRoom, dialogState.routine.room_id);
+            const label =
+              roomLabelsById.get(dialogState.routine.room_id) ??
+              roomLabelFor(targetRoom, dialogState.routine.room_id, t);
+            const avatarRoom = localizedAvatarRoom(targetRoom, label);
             return (
               <div className="flex items-center gap-2">
-                {targetRoom ? <RoutineRoomAvatar room={targetRoom} /> : null}
+                {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
                 <span className="truncate text-xs font-medium text-foreground">
                   {t(m.creatingInTarget, { name: label })}
                 </span>
@@ -1250,16 +1361,18 @@ function RoutineRoomGroupSection({
 }) {
   const t = useT();
   const roomHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(group.roomId)}/chat`;
+  const safeGroupName = group.roomName.trim().replace(/\s+/gu, " ");
+  const avatarRoom = localizedAvatarRoom(group.room, group.roomName);
 
   return (
     <section
-      aria-label={group.roomName}
+      aria-label={safeGroupName || undefined}
       className="flex flex-col gap-2"
       data-testid={`routines-group-${group.roomId}`}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
-          {group.room ? <RoutineRoomAvatar room={group.room} /> : null}
+          {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
             <h2
               className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
@@ -1279,7 +1392,11 @@ function RoutineRoomGroupSection({
         <div className="flex shrink-0 items-center gap-1">
           {onAddRoutine ? (
             <button
-              aria-label={t(m.newRoutineInTarget, { target: group.roomName })}
+              aria-label={
+                safeGroupName
+                  ? t(a11y.groupAddRoutineInTarget, { target: safeGroupName })
+                  : undefined
+              }
               className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={onAddRoutine}
               type="button"
@@ -1289,6 +1406,11 @@ function RoutineRoomGroupSection({
             </button>
           ) : null}
           <Link
+            aria-label={
+              safeGroupName
+                ? t(a11y.groupOpenRoomInTarget, { target: safeGroupName })
+                : undefined
+            }
             className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             to={roomHref}
           >

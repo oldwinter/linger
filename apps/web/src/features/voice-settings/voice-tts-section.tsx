@@ -116,9 +116,27 @@ function useLocalTtsLibrary({
   const [actionErrorByComputer, setActionErrorByComputer] = useState<
     Record<string, string>
   >({});
-  const [deleteTarget, setDeleteTarget] = useState<TeamHubLocalTtsModel | null>(
-    null,
+  const [deleteTarget, setDeleteTarget] = useState<{
+    readonly computerId: string;
+    readonly model: TeamHubLocalTtsModel;
+  } | null>(null);
+
+  useEffect(
+    () => () => {
+      setDeleteTarget(null);
+    },
+    [computerId],
   );
+
+  const activeDeleteTarget =
+    deleteTarget && deleteTarget.computerId === computerId
+      ? deleteTarget
+      : null;
+
+  function requestDeleteTarget(model: TeamHubLocalTtsModel) {
+    if (!computerId) return;
+    setDeleteTarget({ computerId, model });
+  }
   function setComputerActionError(
     targetComputerId: string | undefined,
     message: string,
@@ -331,14 +349,17 @@ function useLocalTtsLibrary({
   }
 
   function handleConfirmDelete() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deleteTarget.computerId !== computerId) {
+      setDeleteTarget(null);
+      return;
+    }
     const target = deleteTarget;
     setDeleteTarget(null);
     actionMutation.mutate({
-      computerId,
+      computerId: target.computerId,
       request: {
         action: "remove",
-        model_id: target.id,
+        model_id: target.model.id,
       },
     });
   }
@@ -364,7 +385,8 @@ function useLocalTtsLibrary({
     actionError,
     canAct,
     canRefresh,
-    deleteTarget,
+    clearDeleteTarget: () => setDeleteTarget(null),
+    deleteTarget: activeDeleteTarget?.model ?? null,
     getPendingAction: (modelId: string) =>
       actionState.getRowPendingAction(modelId, view),
     handleCancel,
@@ -373,8 +395,8 @@ function useLocalTtsLibrary({
     handleSelectModel,
     models,
     refreshMutation,
+    requestDeleteTarget,
     selectedModel,
-    setDeleteTarget,
     ttsQuery,
     view,
   };
@@ -620,7 +642,7 @@ export function VoiceTtsSection({
               onCancel={library.handleCancel}
               onDownload={library.handleDownload}
               onRefresh={() => library.refreshMutation.mutate()}
-              onRemoveRequest={library.setDeleteTarget}
+              onRemoveRequest={library.requestDeleteTarget}
               onRetryQuery={() => void library.ttsQuery.refetch()}
               onSelectModel={library.handleSelectModel}
               refreshing={library.refreshMutation.isPending}
@@ -747,7 +769,7 @@ export function VoiceTtsSection({
       <TtsModelDialogs
         deleteTarget={library.deleteTarget}
         models={library.models}
-        onCloseDelete={() => library.setDeleteTarget(null)}
+        onCloseDelete={library.clearDeleteTarget}
         onConfirmDelete={library.handleConfirmDelete}
       />
     </SettingsSection>

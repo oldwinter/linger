@@ -21,7 +21,7 @@ export interface ExperimentalFeatureDefinition {
   readonly id: ExperimentalFeatureId;
   readonly stage: ExperimentalFeatureStage;
   readonly defaultEnabled: false;
-  readonly allowInSimpleMode: false;
+  readonly allowInSimpleMode: boolean;
   readonly platforms: readonly ExperimentalFeaturePlatform[];
   /** Tenant-relative path (e.g. `/library/life-alchemy`) for standalone lab routes. */
   readonly routeSuffix?: string;
@@ -59,7 +59,7 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeatureDefinition[] = [
     id: "live-studio",
     stage: "preview",
     defaultEnabled: false,
-    allowInSimpleMode: false,
+    allowInSimpleMode: true,
     platforms: ["web", "desktop"],
     routeSuffix: "/studio",
     navItemId: "studio",
@@ -76,7 +76,7 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeatureDefinition[] = [
     id: "voice-companion-bot-fm",
     stage: "preview",
     defaultEnabled: false,
-    allowInSimpleMode: false,
+    allowInSimpleMode: true,
     platforms: ["web", "desktop", "android"],
     routeSuffix: "/briefing",
     navItemId: "briefing",

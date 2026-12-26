@@ -32,6 +32,19 @@ await build({
   target: "node26",
 });
 await build({
+  entryPoints: [
+    path.resolve(
+      root,
+      "../../packages/local-installation/src/rustxng-tun-proxy-worker-lingerx.mjs",
+    ),
+  ],
+  outfile: path.join(output, "rustxng-tun-proxy-worker-lingerx.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node26",
+});
+await build({
   entryPoints: [path.join(root, "src/main.ts")],
   outfile: path.join(output, "installer.js"),
   bundle: true,

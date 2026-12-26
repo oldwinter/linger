@@ -20,6 +20,9 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
 
 import {
@@ -239,8 +242,12 @@ function LivePanelShareDialogContent({
     if (!url) return;
     const reqScope = scopeKey;
     try {
-      await navigator.clipboard?.writeText(url);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(url);
       if (activeScopeRef.current !== reqScope) return;
+      setErrorMessage(null);
       setCopiedId(id);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -251,7 +258,8 @@ function LivePanelShareDialogContent({
         setCopiedId((current) => (current === id ? null : current));
       }, 2000);
     } catch {
-      // Clipboard may be unavailable in restricted contexts.
+      if (activeScopeRef.current !== reqScope) return;
+      setErrorMessage(t(uxr.copyFailed));
     }
   }
 
@@ -489,7 +497,24 @@ function LivePanelShareDialogContent({
           <h3 className="font-semibold text-foreground">
             {t(m.shareActiveHeading)}
           </h3>
-          {shares.length === 0 ? (
+          {sharesQuery.isError ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+              data-testid="live-panel-shares-load-error"
+              role="alert"
+            >
+              <span>{t(uxr.livePanelSharesLoadFailed)}</span>
+              <Button
+                loading={sharesQuery.isFetching}
+                onClick={() => void sharesQuery.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(uxr.retryAction)}
+              </Button>
+            </div>
+          ) : shares.length === 0 ? (
             <p className="text-muted-foreground">{t(m.shareNoActive)}</p>
           ) : (
             <ul className="space-y-2">
@@ -524,6 +549,13 @@ function LivePanelShareDialogContent({
                     </p>
                   </div>
                   <Button
+                    aria-label={
+                      compactAriaTarget(share.title)
+                        ? t(uxa.revokePanelShareTarget, {
+                            title: compactAriaTarget(share.title),
+                          })
+                        : undefined
+                    }
                     data-voice-risk="never"
                     disabled={revokingId === share.id}
                     onClick={() => void handleRevoke(share.id)}

@@ -32,6 +32,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { connectedAppDisplayName } from "../cards/connected-app-names";
 
@@ -809,6 +811,7 @@ function RoutineRow({
             <RoutineHistoryButton
               onClick={() => onOpenHistory(routine)}
               routineId={routine.id}
+              routineName={routine.name}
             />
             <RoutineDeleteButton
               client={toggle.client}
@@ -844,6 +847,7 @@ function RoutineRow({
           <RoutineHistoryButton
             onClick={() => onOpenHistory(routine)}
             routineId={routine.id}
+            routineName={routine.name}
           />
           <RoutineSwitch routine={routine} {...toggle} />
         </div>
@@ -887,14 +891,21 @@ export function formatFireStatus(
 function RoutineHistoryButton({
   onClick,
   routineId,
+  routineName,
 }: {
   onClick: () => void;
   routineId: string;
+  routineName?: string;
 }) {
   const t = useT();
+  const safeName = compactAriaTarget(routineName);
   return (
     <button
-      aria-label={t(m.historyAction)}
+      aria-label={
+        safeName
+          ? t(uxa.viewRoutineHistoryTarget, { name: safeName })
+          : t(m.historyAction)
+      }
       className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-app-ink active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
       data-icon="logs"
       data-testid={`room-routine-history-${routineId}`}
@@ -1042,10 +1053,17 @@ function InspectableRoutineRow({
               <RoutineHistoryButton
                 onClick={onOpenHistory}
                 routineId={routine.id}
+                routineName={routine.name}
               />
               {onEdit ? (
                 <button
-                  aria-label={t(m.editRoutine)}
+                  aria-label={
+                    compactAriaTarget(routine.name)
+                      ? t(uxa.editRoutineTarget, {
+                          name: compactAriaTarget(routine.name),
+                        })
+                      : t(m.editRoutine)
+                  }
                   className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-app-ink active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onClick={onEdit}
                   title={t(m.editRoutine)}
@@ -1082,7 +1100,13 @@ function InspectableRoutineRow({
                     {cronExpression}
                   </code>
                   <button
-                    aria-label={t(m.copyCronExpression)}
+                    aria-label={
+                      compactAriaTarget(routine.name)
+                        ? t(uxa.copyCronTarget, {
+                            name: compactAriaTarget(routine.name),
+                          })
+                        : t(m.copyCronExpression)
+                    }
                     className="inline-flex min-h-6 items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => void handleCopyCron()}
                     type="button"
@@ -1303,9 +1327,15 @@ function LaterTodayButton({
       holdingRef.current = false;
     },
   });
+  const safeName = compactAriaTarget(routine.name);
   return (
     <span className="flex shrink-0 flex-col items-end gap-1">
       <button
+        aria-label={
+          safeName
+            ? t(uxa.holdReminderLaterTarget, { name: safeName })
+            : undefined
+        }
         className="rounded-md px-2 py-1 text-xs font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         disabled={hold.isPending}
         onClick={() => {
@@ -1361,6 +1391,7 @@ function RoutineDeleteButton({
       deletingRef.current = false;
     },
   });
+  const safeName = compactAriaTarget(routine.name);
   if (armed) {
     return (
       <div
@@ -1372,7 +1403,11 @@ function RoutineDeleteButton({
           {t(m.deleteQuestion)}
         </span>
         <Button
-          aria-label={t(m.confirmDeleteRoutine)}
+          aria-label={
+            safeName
+              ? t(uxa.confirmDeleteRoutineTarget, { name: safeName })
+              : t(m.confirmDeleteRoutine)
+          }
           data-voice-risk="never"
           disabled={remove.isPending}
           loading={remove.isPending}
@@ -1388,6 +1423,11 @@ function RoutineDeleteButton({
           {remove.isPending ? t(m.deleting) : t(m.confirmDelete)}
         </Button>
         <Button
+          aria-label={
+            safeName
+              ? t(uxa.cancelDeleteRoutineTarget, { name: safeName })
+              : undefined
+          }
           disabled={remove.isPending}
           onClick={() => setArmed(false)}
           size="compact"
@@ -1402,7 +1442,11 @@ function RoutineDeleteButton({
   return (
     <button
       data-voice-risk="never"
-      aria-label={t(m.deleteRoutine)}
+      aria-label={
+        safeName
+          ? t(uxa.deleteRoutineTarget, { name: safeName })
+          : t(m.deleteRoutine)
+      }
       className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-destructive active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
       disabled={remove.isPending}
       onClick={() => {
@@ -1438,7 +1482,11 @@ function ListenerRow({
           muted={!routine.enabled}
           title={t(routine.enabled ? m.watchingApp : m.notWatchingApp, { app })}
         />
-        <RoutineHistoryButton onClick={onOpenHistory} routineId={routine.id} />
+        <RoutineHistoryButton
+          onClick={onOpenHistory}
+          routineId={routine.id}
+          routineName={routine.name}
+        />
         <RoutineSwitch routine={routine} {...toggle} />
       </SettingsRow>
     </li>
@@ -1483,10 +1531,20 @@ function RoutineSwitch({
       togglingRef.current = false;
     },
   });
+  const safeName = compactAriaTarget(routine.name);
   return (
     <button
       aria-checked={routine.enabled}
-      aria-label={t(routine.enabled ? m.pauseRoutine : m.enableRoutine)}
+      aria-label={
+        safeName
+          ? t(
+              routine.enabled
+                ? uxa.pauseRoutineTarget
+                : uxa.enableRoutineTarget,
+              { name: safeName },
+            )
+          : t(routine.enabled ? m.pauseRoutine : m.enableRoutine)
+      }
       className="group relative -my-2 -mr-1.5 inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
       disabled={toggle.isPending}
       onClick={() => {

@@ -6,6 +6,9 @@ import {
 import { useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 
 import { DetailBlock, FullCallBlock } from "./approval-card-parts";
@@ -25,6 +28,8 @@ type RuntimePermissionView = NonNullable<
 
 export function RuntimePermissionDecision(props: RoomMessageCardProps) {
   const t = useT();
+  const simplifyApprovalCards =
+    resolveLayoutPolicyFromContext(useInterfaceMode()).simplifyApprovalCards;
   const decision = useCardDecision(props);
   const { card, owner, submit } = decision;
   const [open, setOpen] = useState(false);
@@ -81,16 +86,28 @@ export function RuntimePermissionDecision(props: RoomMessageCardProps) {
         open={open}
         onOpenChange={setOpen}
         title={
-          permission.patch
-            ? t(open ? cardsMessages.hideChanges : cardsMessages.viewChanges)
-            : title
+          simplifyApprovalCards
+            ? t(open ? lm.approvalHideDetails : lm.approvalViewDetails)
+            : permission.patch
+              ? t(open ? cardsMessages.hideChanges : cardsMessages.viewChanges)
+              : title
         }
         detail={
-          app?.bundle_id ??
-          (detail === title || permission.patch || command ? undefined : detail)
+          simplifyApprovalCards
+            ? permission.patch
+              ? t(lm.approvalFileChangeSummary)
+              : app?.app_name ||
+                (permission.title?.trim() &&
+                permission.title.trim() !== card.title.trim()
+                  ? permission.title.trim()
+                  : t(lm.approvalRunCommandSummary))
+            : (app?.bundle_id ??
+              (detail === title || permission.patch || command
+                ? undefined
+                : detail))
         }
         preview={
-          permission.patch ? (
+          simplifyApprovalCards ? null : permission.patch ? (
             <DiffBlock patch={permission.patch} compactLabel={title} />
           ) : command ? (
             <span className="card-inset card-command-strip mt-1 block">

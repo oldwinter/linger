@@ -8,6 +8,7 @@ import {
   resolveEffectiveTemperature,
   resolveModelSamplingCapabilities,
   resolveTieredPresetPlan,
+  type TieredPresetPlan,
   type BackgroundPresetStrategy,
 } from "@linger/service-kit/local-model-sampling";
 import { useId, useRef, useState } from "react";
@@ -55,6 +56,51 @@ interface PresetDraft {
   readonly computerId: string;
   readonly model: string;
   readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+/**
+ * Returns whether the saved routes exactly represent the selected preset.
+ *
+ * A runtime-default selection is sent without `runtime_model`. TeamHub may
+ * return that value as empty or may resolve it to the runtime's default model,
+ * so both representations are equivalent here. Explicit model selections
+ * must match the configured model id exactly.
+ */
+export function isTokenSavingPresetActive(
+  items: readonly TeamHubSystemModelRouteItem[],
+  draft: PresetDraft,
+  effectiveModelId: string | undefined,
+  plan: TieredPresetPlan,
+): boolean {
+  const routeByKind = new Map(items.map((item) => [item.workload_kind, item]));
+  const targetModelId = effectiveModelId?.trim() ?? "";
+  const targetMatches = (item: TeamHubSystemModelRouteItem): boolean => {
+    if (
+      item.mode !== "custom" ||
+      !item.configured ||
+      item.configured.computer_id !== draft.computerId ||
+      item.configured.local_runtime_type !== draft.runtimeType
+    ) {
+      return false;
+    }
+
+    const configuredModel = item.configured.runtime_model?.trim() ?? "";
+    if (configuredModel !== "") return configuredModel === targetModelId;
+    if (draft.model !== RUNTIME_DEFAULT_SENTINEL) return false;
+
+    const effectiveRouteModel = item.effective?.runtime_model?.trim() ?? "";
+    return effectiveRouteModel === "" || effectiveRouteModel === targetModelId;
+  };
+
+  const expectedRouted = new Set(plan.routedWorkloads);
+  const expectedFollowing = new Set(plan.keptOnAnotherMeWorkloads);
+  return TOKEN_SAVING_BACKGROUND_WORKLOADS.every((kind) => {
+    const item = routeByKind.get(kind);
+    if (!item) return false;
+    if (expectedRouted.has(kind)) return targetMatches(item);
+    if (expectedFollowing.has(kind)) return item.mode === "follow_another_me";
+    return false;
+  });
 }
 
 function defaultModelForRuntime(
@@ -236,18 +282,22 @@ export function TokenSavingPresetCard({
   const routedBackgroundCount = TOKEN_SAVING_BACKGROUND_WORKLOADS.filter(
     (kind) => routeByKind.get(kind)?.mode === "custom",
   ).length;
-  const allBackgroundRouted =
-    routedBackgroundCount === TOKEN_SAVING_BACKGROUND_WORKLOADS.length;
+  const presetActive = isTokenSavingPresetActive(
+    items,
+    draft,
+    effectiveModelId,
+    plan,
+  );
 
   const busy = pending || pendingAction !== null;
   const canApply = Boolean(draft.computerId && draft.runtimeType);
 
-  const badgeTone = allBackgroundRouted
+  const badgeTone = presetActive
     ? "success"
     : routedBackgroundCount > 0
       ? "info"
       : "neutral";
-  const badgeText = allBackgroundRouted
+  const badgeText = presetActive
     ? t(m.presetBadgeActive)
     : routedBackgroundCount > 0
       ? t(m.presetBadgePartial, {

@@ -81,9 +81,9 @@ func parseGoogleAPIError(service string, statusCode int, body []byte) *APIError 
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &restEnvelope) == nil && (restEnvelope.Error.Message != "" || restEnvelope.Error.Status != "") {
-		apiErr.Code = strings.TrimSpace(restEnvelope.Error.Status)
+		apiErr.Code = sanitizeErrorCode(restEnvelope.Error.Status)
 		if apiErr.Code == "" && len(restEnvelope.Error.Errors) > 0 {
-			apiErr.Code = strings.TrimSpace(restEnvelope.Error.Errors[0].Reason)
+			apiErr.Code = sanitizeErrorCode(restEnvelope.Error.Errors[0].Reason)
 		}
 		apiErr.Message = truncateErrorText(restEnvelope.Error.Message)
 		return apiErr
@@ -94,7 +94,7 @@ func parseGoogleAPIError(service string, statusCode int, body []byte) *APIError 
 		ErrorDescription string `json:"error_description"`
 	}
 	if json.Unmarshal(body, &oauthEnvelope) == nil && oauthEnvelope.Error != "" {
-		apiErr.Code = strings.TrimSpace(oauthEnvelope.Error)
+		apiErr.Code = sanitizeErrorCode(oauthEnvelope.Error)
 		apiErr.Message = truncateErrorText(oauthEnvelope.ErrorDescription)
 		if apiErr.Message == "" {
 			apiErr.Message = apiErr.Code
@@ -110,10 +110,5 @@ func parseGoogleAPIError(service string, statusCode int, body []byte) *APIError 
 }
 
 func truncateErrorText(text string) string {
-	const maxLen = 300
-	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " "))
-	if len(cleaned) <= maxLen {
-		return cleaned
-	}
-	return cleaned[:maxLen] + "..."
+	return sanitizeErrorText(text, maxErrorMessageRunes)
 }

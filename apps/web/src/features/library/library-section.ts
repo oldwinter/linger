@@ -16,8 +16,9 @@ export function workspaceSection(pathname: string): LibrarySection | null {
   ) {
     return "wiki";
   }
-  // This day sits beside the Library sidebar like the Library overview.
-  if (rest === "/day") return "overview";
+  // This day and Image Gallery sit beside the Library sidebar like the Library overview.
+  if (rest === "/day" || rest === "/gallery" || rest.startsWith("/gallery/"))
+    return "overview";
   // An open meeting, its reminders/story subpages, carrying a decision, and up-next keep the Library sidebar beside them.
   if (
     rest.startsWith("/meetings") ||

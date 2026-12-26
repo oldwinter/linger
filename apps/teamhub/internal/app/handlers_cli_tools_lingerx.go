@@ -145,7 +145,10 @@ func cliToolsView(action string, raw map[string]any) any {
 			return nil
 		}
 		for _, e := range status.Tools {
-			if e.Id == "" || e.Binary == "" || e.DisplayName == "" || !e.AuthState.Valid() || !e.SandboxReachability.Valid() || !e.Category.Valid() || e.SupportedInstallers == nil {
+			if e.Id == "" || e.Binary == "" || e.DisplayName == "" || !e.AuthState.Valid() || !e.SandboxReachability.Valid() || !e.Category.Valid() || e.SupportedInstallers == nil ||
+				(e.ContextSource != nil && !e.ContextSource.Valid()) ||
+				(e.PreferredInstaller != nil && !e.PreferredInstaller.Valid()) ||
+				(e.InstallBlockedReason != nil && !e.InstallBlockedReason.Valid()) {
 				return nil
 			}
 		}

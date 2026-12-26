@@ -28,6 +28,8 @@ import type {
   TeamHubMessage,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { reasoningEffortLabel } from "../members/use-agent-model-selection";
@@ -79,10 +81,9 @@ function createClientIdempotencyKey(): string {
   return `btw-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function selectLatestDistillableText(
+function selectLatestDistillableMessage(
   messages: readonly TeamHubMessage[],
-  draft: string,
-): string {
+): TeamHubMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const candidate = messages[index];
     if (
@@ -91,7 +92,7 @@ function selectLatestDistillableText(
       typeof candidate.raw_message === "string" &&
       candidate.raw_message.trim()
     ) {
-      return candidate.raw_message.trim();
+      return candidate;
     }
   }
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -101,10 +102,10 @@ function selectLatestDistillableText(
       typeof candidate.raw_message === "string" &&
       candidate.raw_message.trim()
     ) {
-      return candidate.raw_message.trim();
+      return candidate;
     }
   }
-  return draft.trim();
+  return undefined;
 }
 
 /**
@@ -375,10 +376,15 @@ export function BtwSideCabin({
     },
   });
 
-  const distillableText = useMemo(
-    () => selectLatestDistillableText(messages, draft),
-    [draft, messages],
+  const sourceMessage = useMemo(
+    () => selectLatestDistillableMessage(messages),
+    [messages],
   );
+  const distillableText = sourceMessage?.raw_message.trim() ?? draft.trim();
+  const replyAuthor =
+    sourceMessage?.author?.kind === "agent"
+      ? compactAriaTarget(sourceMessage.author.display_name)
+      : "";
 
   function handleSendSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
@@ -688,6 +694,16 @@ export function BtwSideCabin({
                     </span>
                     {!isHuman && message.raw_message.trim() ? (
                       <button
+                        aria-label={
+                          compactAriaTarget(message.raw_message) ||
+                          compactAriaTarget(authorName)
+                            ? t(uxa.useSideCabinMessageTarget, {
+                                target:
+                                  compactAriaTarget(message.raw_message) ||
+                                  compactAriaTarget(authorName),
+                              })
+                            : undefined
+                        }
                         className="rounded px-1.5 py-0.5 text-2xs text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={() =>
                           handleSendToComposer(message.raw_message)
@@ -806,6 +822,13 @@ export function BtwSideCabin({
 
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
           <Button
+            aria-label={
+              replyAuthor
+                ? t(uxa.sendSideCabinToComposerTarget, {
+                    agent: replyAuthor,
+                  })
+                : undefined
+            }
             className="min-h-11 md:min-h-8"
             data-testid="btw-send-to-composer"
             data-voice-risk="never"
@@ -819,6 +842,13 @@ export function BtwSideCabin({
             <span>{t(m.sendToComposerAction)}</span>
           </Button>
           <Button
+            aria-label={
+              replyAuthor
+                ? t(uxa.recapSideCabinTarget, {
+                    agent: replyAuthor,
+                  })
+                : undefined
+            }
             className="min-h-11 md:min-h-8"
             data-testid="btw-recap-and-steer"
             data-voice-risk="never"

@@ -8,6 +8,8 @@ import {
 import { memo, useMemo } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -80,6 +82,8 @@ function TerminalConversation({
   fallbackTimestampMs,
 }: TerminalConversationProps) {
   const t = useT();
+  const showTurnCodeDiffDrawer =
+    resolveLayoutPolicyFromContext(useInterfaceMode()).showTurnCodeDiffDrawer;
   const entries = useMemo(
     () =>
       Array.isArray(conversation?.entries)
@@ -88,8 +92,11 @@ function TerminalConversation({
     [conversation?.entries],
   );
   const turnSummaries = useMemo(
-    () => computeTurnSummaries(entries, fallbackTimestampMs),
-    [entries, fallbackTimestampMs],
+    () =>
+      showTurnCodeDiffDrawer
+        ? computeTurnSummaries(entries, fallbackTimestampMs)
+        : new Map(),
+    [entries, fallbackTimestampMs, showTurnCodeDiffDrawer],
   );
   const assistantLabel = formatAgentName(
     conversation?.agent,
@@ -105,7 +112,9 @@ function TerminalConversation({
           typeof entry.id === "string" && entry.id.length > 0
             ? entry.id
             : `entry-${index}`;
-        const turnSummary = turnSummaries.get(index);
+        const turnSummary = showTurnCodeDiffDrawer
+          ? turnSummaries.get(index)
+          : undefined;
         const turnFooter = turnSummary ? (
           <TurnChangesSummaryFooter summary={turnSummary} />
         ) : null;

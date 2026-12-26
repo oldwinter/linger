@@ -108,6 +108,12 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
       normalized.add(`/settings/${raw}`);
     }
   }
+  if (declaredPaths.has("temporary-chat")) {
+    normalized.add("/temporary-chat");
+  }
+  if (declaredPaths.has("gallery")) {
+    normalized.add("/library/gallery");
+  }
   if (declaredPaths.has("tools")) {
     normalized.add("/settings/tools");
     for (const toolId of SETTINGS_TOOL_IDS) {
@@ -121,15 +127,15 @@ describe("evolution-atlas manifest invariants", () => {
   it("keeps schema version, v0.14.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
     expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.14.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-25");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-26");
     expect(EVOLUTION_ATLAS_EDITION).toBe(
       `${GENESIS_TELEMETRY.latestReleaseTag.slice(1)}.${GENESIS_TELEMETRY.latestReleaseDate.replaceAll("-", "")}`,
     );
     expect(GENESIS_TELEMETRY.formalReleases).toBe(34);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(43);
-    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(2772);
-    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1284);
-    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(148);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(44);
+    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(2916);
+    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1406);
+    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(149);
     expect(resolveCurrentVersionTag(undefined)).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.14.0")).toBe("v0.14.0");
@@ -232,6 +238,22 @@ describe("evolution-atlas manifest invariants", () => {
       (node) => node.version === "v0.14.0",
     );
     expect(current.map((node) => node.id)).toEqual([
+      "temporary-chat-v014",
+      "quote-block-v014",
+      "context-gauge-v014",
+      "glance-v014",
+      "shared-cli-v014",
+      "terminal-health-v014",
+      "sharing-review-v014",
+      "safe-cleanup-v014",
+      "assistant-background-v014",
+      "skill-versions-v014",
+      "thinking-depth-v014",
+      "mac-dock-v014",
+      "edit-recovery-v014",
+      "browser-choice-v014",
+      "message-receipts-v014",
+      "companion-connection-v014",
       "model-storage-v014",
       "model-recovery-v014",
       "local-model-metrics-v014",
@@ -240,12 +262,44 @@ describe("evolution-atlas manifest invariants", () => {
       "codex-follow-up-v014",
       "prompt-history-v014",
       "draft-templates-v014",
+      "sidebar-status-v014",
+      "command-palette-v014",
+      "desktop-controls-v014",
+      "account-isolation-v014",
       "favorite-models-v014",
       "paused-follow-ups-v014",
       "mobile-requests-v014",
       "mobile-workspace-v014",
+      "everyday-engineering-modes-v014",
+      "one-line-installers-v014",
+      "image-gallery-v014",
+      "watch-pip-v014",
+      "model-runtime-presets-v014",
+      "local-reading-progress-v014",
+      "focus-writing-v014",
+      "archive-search-reopen-v014",
+      "assistant-rapport-v014",
+      "terminal-workbench-v014",
+      "verification-apps-stop-v014",
+      "daemon-quota-hygiene-v014",
       "mobile-outbox-v014",
     ]);
+    expect(NODE_BY_ID["temporary-chat-v014"]).toMatchObject({
+      prs: [2187],
+      commits: ["393a6c51"],
+      action: { kind: "route", pathSuffix: "/temporary-chat" },
+    });
+    expect(NODE_BY_ID["shared-cli-v014"]).toMatchObject({
+      prs: [2221, 2222],
+      commits: ["8ae617f9", "8e28415d"],
+      action: { kind: "route", pathSuffix: "/settings/tools/cli-tools" },
+    });
+    expect(NODE_BY_ID["terminal-health-v014"]).toMatchObject({
+      prs: [2185, 2203],
+      commits: ["2908e561", "d7ced994"],
+      action: { kind: "terminal" },
+    });
+    expect(NODE_BY_ID["mac-dock-v014"]?.platforms).toEqual(["desktop"]);
     expect(NODE_BY_ID["local-model-metrics-v014"]).toMatchObject({
       platforms: ["web", "desktop"],
       prs: [2050],
@@ -253,6 +307,45 @@ describe("evolution-atlas manifest invariants", () => {
       action: { kind: "route", pathSuffix: "/settings/models" },
     });
     expect(NODE_BY_ID["model-storage-v014"]?.platforms).toEqual(["desktop"]);
+    expect(NODE_BY_ID["sidebar-status-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2176],
+      commits: ["d219fe84"],
+      action: { kind: "route", pathSuffix: "/rooms" },
+    });
+    expect(NODE_BY_ID["command-palette-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2177],
+      commits: ["a60c27af"],
+      action: { kind: "info", prNumber: 2177 },
+    });
+    expect(NODE_BY_ID["desktop-controls-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2178],
+      commits: ["5fe32130"],
+      action: { kind: "route", pathSuffix: "/settings/general" },
+    });
+    expect(NODE_BY_ID["account-isolation-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2188],
+      commits: ["437d790c"],
+      action: { kind: "info", prNumber: 2188 },
+    });
+    expect(NODE_BY_ID["codex-follow-up-v014"]).toMatchObject({
+      prs: [2044, 2068, 2128, 2194, 2202, 2179],
+      commits: [
+        "8063556a",
+        "41d45d97",
+        "3f74bf09",
+        "bfc00330",
+        "bc5d9a43",
+        "58803b1d",
+      ],
+    });
+    expect(NODE_BY_ID["paused-follow-ups-v014"]).toMatchObject({
+      prs: [2043, 2087, 2143],
+      commits: ["aff7d51d", "e67da4ba", "5ae249b6"],
+    });
     expect(NODE_BY_ID["mobile-outbox-v014"]?.platforms).toEqual(["android"]);
     expect(NODE_BY_ID["mobile-requests-v014"]).toMatchObject({
       platforms: ["android", "ios"],
@@ -263,12 +356,67 @@ describe("evolution-atlas manifest invariants", () => {
       prs: [2120, 2121, 2122],
       commits: ["b0a50d12", "b16a283c", "a5139349"],
     });
+    expect(NODE_BY_ID["everyday-engineering-modes-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2239, 2251, 2299],
+      commits: ["2a4fb58f", "4369e948", "e4f41d44"],
+      action: { kind: "route", pathSuffix: "/settings/general" },
+    });
+    expect(NODE_BY_ID["one-line-installers-v014"]).toMatchObject({
+      platforms: ["desktop", "web"],
+      prs: [2291, 2321],
+      commits: ["4b1fd9fc", "1663621e"],
+      action: { kind: "info", prNumber: 2291 },
+    });
+    expect(NODE_BY_ID["image-gallery-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2289],
+      commits: ["b9bbdd1c"],
+      action: { kind: "route", pathSuffix: "/library/gallery" },
+    });
+    expect(NODE_BY_ID["watch-pip-v014"]).toMatchObject({
+      platforms: ["desktop"],
+      prs: [2274],
+      commits: ["34e6ea0f"],
+    });
+    expect(NODE_BY_ID["model-runtime-presets-v014"]).toMatchObject({
+      platforms: ["desktop", "web"],
+      prs: [2175],
+      commits: ["ee191aba"],
+      action: { kind: "route", pathSuffix: "/settings/models" },
+    });
+    expect(NODE_BY_ID["assistant-rapport-v014"]).toMatchObject({
+      platforms: ["desktop", "web"],
+      prs: [2307],
+      commits: ["4700c6ff"],
+      action: { kind: "route", pathSuffix: "/settings/my-rules" },
+    });
+    expect(NODE_BY_ID["terminal-workbench-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2241, 2242, 2256, 2258, 2260],
+      commits: ["ade56683", "bf92bc3f", "1a2a9f03", "d27edf3d", "be86e42a"],
+      action: { kind: "terminal" },
+    });
+    expect(NODE_BY_ID["daemon-quota-hygiene-v014"]).toMatchObject({
+      platforms: ["desktop", "web"],
+      prs: [2322, 2310, 2281, 2282, 2247, 2213, 2246],
+      commits: [
+        "aac0a28f",
+        "e903ec53",
+        "13b1f2e9",
+        "f764bd13",
+        "26d0b3a1",
+        "24446b00",
+        "dcb5f28c",
+      ],
+      action: { kind: "route", pathSuffix: "/settings/computers" },
+    });
     for (const node of current) {
       expect(node.status).toBe("released");
       expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
     const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
-    expect(recent).toHaveLength(18);
+    expect(recent).toHaveLength(50);
     expect(recent).toEqual(
       EVOLUTION_NODES.filter((node) => /^v0\.(?:13|14)\./u.test(node.version)),
     );

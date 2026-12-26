@@ -1,0 +1,18 @@
+{
+  "name": "@linger/homepage",
+  "version": "0.1.0",
+  "description": "LingerX desktop one-line installer scripts and Cloudflare Workers homepage.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint --max-warnings=0 src public/app.js vitest.config.ts",
+    "test": "vitest run --config vitest.config.ts",
+    "test:scripts": "sh scripts/install.test.sh",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm test:scripts"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "vitest": "4.1.9"
+  }
+}

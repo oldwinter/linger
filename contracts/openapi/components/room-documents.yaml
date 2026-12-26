@@ -1050,6 +1050,145 @@ components:
         skipped_documents:
           type: integer
           minimum: 0
+    LibraryGalleryOriginFilter:
+      type: string
+      enum: [all, generated, uploaded]
+      x-enum-varnames:
+        - LibraryGalleryOriginFilterAll
+        - LibraryGalleryOriginFilterGenerated
+        - LibraryGalleryOriginFilterUploaded
+    LibraryGalleryItemOrigin:
+      type: string
+      enum: [generated, uploaded]
+      x-enum-varnames:
+        - LibraryGalleryItemOriginGenerated
+        - LibraryGalleryItemOriginUploaded
+    LibraryGalleryRoomSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, image_count]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        image_count:
+          type: integer
+          minimum: 0
+    LibraryGalleryItem:
+      type: object
+      additionalProperties: false
+      required:
+        - document_version_id
+        - document_id
+        - message_id
+        - room_id
+        - room_name
+        - filename
+        - media_type
+        - size_bytes
+        - sha256
+        - origin
+        - author
+        - created_at
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        parent_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+        media_type:
+          type: string
+          minLength: 1
+          maxLength: 255
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        image_width:
+          type: integer
+          minimum: 1
+        image_height:
+          type: integer
+          minimum: 1
+        origin:
+          $ref: "#/components/schemas/LibraryGalleryItemOrigin"
+        author:
+          $ref: "#/components/schemas/UnifiedDocumentActor"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LibraryGalleryPage:
+      type: object
+      additionalProperties: false
+      required: [items, total_count, rooms, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LibraryGalleryItem"
+        total_count:
+          type: integer
+          minimum: 0
+        hidden_count:
+          type: integer
+          minimum: 0
+        rooms:
+          type: array
+          items:
+            $ref: "#/components/schemas/LibraryGalleryRoomSummary"
+        page:
+          $ref: "./common.yaml#/components/schemas/PageMeta"
+    LibraryGalleryClearRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        origin:
+          $ref: "#/components/schemas/LibraryGalleryOriginFilter"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    LibraryGalleryClearResult:
+      type: object
+      additionalProperties: false
+      required: [hidden_count]
+      properties:
+        hidden_count:
+          type: integer
+          minimum: 0
+    LibraryGalleryRestoreResult:
+      type: object
+      additionalProperties: false
+      required: [document_version_id, restored]
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        restored:
+          type: boolean
+    LibraryGalleryRestoreAllResult:
+      type: object
+      additionalProperties: false
+      required: [restored_count]
+      properties:
+        restored_count:
+          type: integer
+          minimum: 0
     StorageDocumentScope:
       type: string
       enum: [owned, shared]

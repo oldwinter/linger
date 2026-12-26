@@ -4,6 +4,7 @@ import { Icon } from "@/components/ui/icon";
 import type { useT } from "@/i18n/use-translation";
 
 import { actionReceiptMessages } from "../rooms/chat/action-receipt/action-receipt.messages";
+import { rearviewMessages } from "../rearview-lingerx/rearview.messages";
 import { networkMessages } from "../system-monitor/network-activity.messages";
 import { pointChatSettingsMessages } from "./point-chat-settings.messages";
 import { settingsToolsMessages as tm } from "./tools-lingerx/settings-tools.messages";
@@ -25,6 +26,7 @@ export interface SettingsNavItem {
 
 export interface SearchSettingsOptions {
   readonly isToolVisible?: (tool: SettingsToolDefinition) => boolean;
+  readonly includeNestedSystemRoutes?: boolean;
 }
 
 export function searchSettings(
@@ -40,7 +42,7 @@ export function searchSettings(
 
   // Nested tabs inherit both the icon and availability of their parent.
   const system = items.find((item) => item.to === "system");
-  if (system) {
+  if (system && options?.includeNestedSystemRoutes !== false) {
     destinations.push(
       {
         icon: system.icon,
@@ -55,6 +57,23 @@ export function searchSettings(
         keywords: ["action receipts", "\u64cd\u4f5c\u56de\u6267"],
       },
     );
+  }
+  const privacyRouter = items.find((item) => item.to === "privacy-router");
+  const rearviewHost = privacyRouter ?? system;
+  if (rearviewHost) {
+    destinations.push({
+      icon: rearviewHost.icon,
+      to: `${rearviewHost.to}#rearview`,
+      label: t(rearviewMessages.searchLabel),
+      keywords: [
+        "rearview",
+        "trail",
+        "receipt",
+        "\u5012\u540e\u955c",
+        "\u8db3\u8ff9",
+        "\u8fd0\u884c\u8db3\u8ff9",
+      ],
+    });
   }
   const pointChat = items.find((item) => item.to === "point-chat");
   const pointChatExtraKeywords = pointChat

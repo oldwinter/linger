@@ -7,7 +7,7 @@ import {
   Note01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type {
@@ -17,6 +17,8 @@ import type {
 import { safeExternalHttpUrl } from "@/features/work-items/work-item-external-links";
 import type { Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
 
@@ -37,6 +39,12 @@ import {
   readHandoffBriefState,
   writeHandoffBriefState,
 } from "./handoff-brief-storage";
+
+const LazyHandoffVerificationRollup = lazy(async () => ({
+  default: (
+    await import("../verification-rollup-lingerx/verification-rollup-mounts")
+  ).HandoffVerificationRollup,
+}));
 
 function statusMessage(status: HandoffAttemptStatus, t: Translate) {
   switch (status) {
@@ -193,6 +201,13 @@ function AttemptCard({
       {unresolved ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
           <button
+            aria-label={
+              compactAriaTarget(attempt.title)
+                ? t(isSeen ? uxa.markUnseenTarget : uxa.markSeenTarget, {
+                    title: compactAriaTarget(attempt.title),
+                  })
+                : undefined
+            }
             className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
             onClick={onMarkSeen}
             type="button"
@@ -201,6 +216,13 @@ function AttemptCard({
             {isSeen ? t(m.markUnseen) : t(m.markSeen)}
           </button>
           <button
+            aria-label={
+              compactAriaTarget(attempt.title)
+                ? t(uxa.snoozeAttemptTarget, {
+                    title: compactAriaTarget(attempt.title),
+                  })
+                : undefined
+            }
             className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
             onClick={onSnooze}
             type="button"
@@ -302,6 +324,22 @@ function HandoffBriefPanelBody({
       ) ?? 0,
     [brief, snoozedUntil],
   );
+
+  const pendingDecisionWorkItemIds = useMemo(
+    () =>
+      new Set(
+        (Array.isArray(inbox.decisions) ? inbox.decisions : [])
+          .filter(
+            (decision) =>
+              decision?.card?.status === "pending" &&
+              Boolean(decision.alter_ego_task_id),
+          )
+          .map((decision) => decision.alter_ego_task_id!),
+      ),
+    [inbox.decisions],
+  );
+  const hasVerificationRollupCandidates =
+    workItems.length + runningTasks.length >= 2;
 
   const generate = () => {
     const parsed = new Date(startValue);
@@ -412,6 +450,22 @@ function HandoffBriefPanelBody({
             </button>
           </div>
         </div>
+
+        {hasVerificationRollupCandidates ? (
+          <div className="mt-3">
+            <Suspense fallback={null}>
+              <LazyHandoffVerificationRollup
+                failedRooms={failedRooms}
+                onClosePanel={onClose}
+                onOpenConversation={onOpenConversation}
+                pendingDecisionWorkItemIds={pendingDecisionWorkItemIds}
+                runningTasks={runningTasks}
+                tenantId={tenantId}
+                workItems={workItems}
+              />
+            </Suspense>
+          </div>
+        ) : null}
 
         {brief ? (
           <div className="mt-3 flex flex-col gap-3">

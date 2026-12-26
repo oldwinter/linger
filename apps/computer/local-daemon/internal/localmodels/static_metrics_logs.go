@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -17,6 +18,8 @@ import (
 const (
 	staticMetricsLogTailBytes = 512 * 1024
 	staticMetricsWindow       = 50
+	staticLogCacheMaxEntries  = 128
+	staticLogCacheDefaultTTL  = 10 * time.Minute
 )
 
 var (
@@ -81,12 +84,56 @@ type cachedRawLogEntry struct {
 	mtimeUnixNano int64
 	size          int64
 	sessions      [][]parsedLogRow
+	lastAccess    time.Time
 }
 
 var (
-	staticLogCacheMu sync.Mutex
-	staticLogCache   = map[string]cachedRawLogEntry{}
+	staticLogCacheMu  sync.Mutex
+	staticLogCacheNow = time.Now
+	staticLogCache    = map[string]cachedRawLogEntry{}
 )
+
+// SweepStaticLogCacheIdle evicts cached parsed static-metrics log sessions that
+// have been idle for at least maxIdle (defaulting to 10 minutes) and returns
+// the number of evicted entries.
+func SweepStaticLogCacheIdle(maxIdle time.Duration) int {
+	if maxIdle <= 0 {
+		maxIdle = staticLogCacheDefaultTTL
+	}
+	staticLogCacheMu.Lock()
+	defer staticLogCacheMu.Unlock()
+	return sweepStaticLogCacheIdleLocked(staticLogCacheNow(), maxIdle)
+}
+
+func sweepStaticLogCacheIdleLocked(now time.Time, maxIdle time.Duration) int {
+	evicted := 0
+	for key, entry := range staticLogCache {
+		if entry.lastAccess.IsZero() || now.Sub(entry.lastAccess) >= maxIdle {
+			delete(staticLogCache, key)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+func evictOneStaticLogCacheLRULocked() {
+	if len(staticLogCache) < staticLogCacheMaxEntries {
+		return
+	}
+	var oldestKey string
+	var oldestAccess time.Time
+	first := true
+	for key, entry := range staticLogCache {
+		if first || entry.lastAccess.Before(oldestAccess) {
+			oldestKey = key
+			oldestAccess = entry.lastAccess
+			first = false
+		}
+	}
+	if !first {
+		delete(staticLogCache, oldestKey)
+	}
+}
 
 func readFileTailBounded(filePath string, maxBytes int64) (string, int64, int64, bool) {
 	info, err := os.Lstat(filePath)
@@ -136,11 +183,19 @@ func readCachedRawSessions(
 	size := info.Size()
 
 	staticLogCacheMu.Lock()
-	cached, ok := staticLogCache[cacheKey]
-	staticLogCacheMu.Unlock()
-	if ok && cached.mtimeUnixNano == mtime && cached.size == size {
-		return cached.sessions
+	now := staticLogCacheNow()
+	if cached, ok := staticLogCache[cacheKey]; ok {
+		if cached.lastAccess.IsZero() || now.Sub(cached.lastAccess) >= staticLogCacheDefaultTTL {
+			delete(staticLogCache, cacheKey)
+		} else if cached.mtimeUnixNano == mtime && cached.size == size {
+			cached.lastAccess = now
+			staticLogCache[cacheKey] = cached
+			sessions := cached.sessions
+			staticLogCacheMu.Unlock()
+			return sessions
+		}
 	}
+	staticLogCacheMu.Unlock()
 
 	text, readMtime, readSize, readOK := readFileTailBounded(filePath, staticMetricsLogTailBytes)
 	if !readOK {
@@ -149,13 +204,16 @@ func readCachedRawSessions(
 	sessions := parseFn(text)
 
 	staticLogCacheMu.Lock()
-	if len(staticLogCache) > 128 {
-		staticLogCache = map[string]cachedRawLogEntry{}
+	insertNow := staticLogCacheNow()
+	if _, exists := staticLogCache[cacheKey]; !exists && len(staticLogCache) >= staticLogCacheMaxEntries {
+		sweepStaticLogCacheIdleLocked(insertNow, staticLogCacheDefaultTTL)
+		evictOneStaticLogCacheLRULocked()
 	}
 	staticLogCache[cacheKey] = cachedRawLogEntry{
 		mtimeUnixNano: readMtime,
 		size:          readSize,
 		sessions:      sessions,
+		lastAccess:    insertNow,
 	}
 	staticLogCacheMu.Unlock()
 	return sessions
@@ -397,6 +455,7 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 	var lastPromptTokens uint64
 	hasPrompt := false
 	promptAmbiguous := false
+	sawRequest := false
 
 	resetPrompt := func() {
 		lastPromptTokens = 0
@@ -407,13 +466,17 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 	for _, rawLine := range strings.Split(text, "\n") {
 		line := sanitizeLogLine(rawLine)
 		if strataServerBootRE.MatchString(line) {
-			if len(sessions[len(sessions)-1]) > 0 || len(sessions) == 1 {
+			// Coalesce adjacent startup banners, but keep a boot with only
+			// pending or cancelled requests even though it has no usable rows.
+			if sawRequest || len(sessions) == 1 {
 				sessions = append(sessions, []parsedLogRow{})
 			}
+			sawRequest = false
 			resetPrompt()
 			continue
 		}
 		if rm := strataServerReadingRE.FindStringSubmatch(line); rm != nil {
+			sawRequest = true
 			if pt, err := parseCommaUint64(rm[1]); err == nil && pt > 0 {
 				if promptAmbiguous {
 					continue
@@ -435,6 +498,7 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 		if dm == nil {
 			continue
 		}
+		sawRequest = true
 		if strings.Contains(strings.ToLower(dm[4]), "cancel=true") {
 			resetPrompt()
 			continue
@@ -508,27 +572,12 @@ func mergeStrataBatchedSessions(engineSessions, serverDoneSessions [][]parsedLog
 		merged[sIdx] = outSess
 	}
 
-	// Reconcile each non-empty engine session against its matching server
-	// session (aligned from the tail so a rotated engine.log pairs with the
-	// most recent server.log boot sessions). Never append unmatched server.log
-	// rows onto engine.log.
-	nonEmptyEngine := make([]int, 0, len(merged))
-	for i, s := range merged {
-		if len(s) > 0 {
-			nonEmptyEngine = append(nonEmptyEngine, i)
-		}
-	}
-	nonEmptyServer := make([]int, 0, len(serverDoneSessions))
-	for i, s := range serverDoneSessions {
-		if len(s) > 0 {
-			nonEmptyServer = append(nonEmptyServer, i)
-		}
-	}
-
-	pairCount := min(len(nonEmptyEngine), len(nonEmptyServer))
+	// Align boots from the tail for rotated logs. An empty boot still takes
+	// a slot, or a previous completion can be assigned to a pending request.
+	pairCount := min(len(merged), len(serverDoneSessions))
 	for offset := 1; offset <= pairCount; offset++ {
-		eIdx := nonEmptyEngine[len(nonEmptyEngine)-offset]
-		sIdx := nonEmptyServer[len(nonEmptyServer)-offset]
+		eIdx := len(merged) - offset
+		sIdx := len(serverDoneSessions) - offset
 		reconcileStrataSession(merged[eIdx], serverDoneSessions[sIdx], eIdx > 0)
 	}
 	return merged, "engine.log"

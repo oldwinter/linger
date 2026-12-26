@@ -489,6 +489,10 @@ func TestWorkspaceRebindSameClient(t *testing.T) {
 		t.Fatal("missing message")
 	}
 	rt.store.SetDraft("room", "first")
+	status := workspaceCore(t, rt).StatusMessage
+	if status == "" {
+		t.Fatal("missing offline queue status")
+	}
 	bound, release := first.Bind(ctx)
 	defer release()
 	// A callback may deliberately survive cancellation. Its identity must not.
@@ -520,6 +524,9 @@ func TestWorkspaceRebindSameClient(t *testing.T) {
 	}
 	refresh()
 	second := rt.store.OutboxSession()
+	if workspaceCore(t, rt).StatusMessage == status {
+		t.Fatal("new account inherited the previous offline queue status")
+	}
 	if second.Scope == first.Scope || second.TenantID != first.TenantID || rt.store.GetDraft("room") != "" {
 		t.Fatal("stale session survived account change")
 	}

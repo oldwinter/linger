@@ -585,11 +585,13 @@ function ThreadPanelContent({
       );
       if (!pending || !composerRef.current) return;
       await conversation.delivery.cancelMessage(clientId, () => {
-        composerRef.current?.restoreDraft({
+        if (!composerRef.current) return false;
+        composerRef.current.restoreDraft({
           body: pending.body,
           mentions: pending.mentions,
           mentionTokens: pending.mentionTokens,
         });
+        return true;
       });
     },
     [conversation.delivery, conversation.pendingMessages],

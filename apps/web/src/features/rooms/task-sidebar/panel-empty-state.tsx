@@ -6,6 +6,11 @@ import { useT } from "@/i18n/use-translation";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
+import {
+  isRightPanelTabAllowed,
+  resolveLayoutPolicyFromContext,
+} from "../interface-mode/layout-policy";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import type { PanelCreateChoice } from "./panel-create-items";
 import { resolvePanelCreateIcon } from "./panel-tab-icons";
 import { routinesMessages } from "./routines.messages";
@@ -25,8 +30,16 @@ export function PanelEmptyState({
   onOpenAgentInfo: () => void;
 }) {
   const t = useT();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
-  const terminalEnabled = useCoreModuleEnabled("terminal-workspace");
+  const terminalWorkspaceEnabled = useCoreModuleEnabled("terminal-workspace");
+  const terminalEnabled =
+    terminalWorkspaceEnabled &&
+    isRightPanelTabAllowed(layoutPolicy, "terminals");
+  const collaborationAllowed = isRightPanelTabAllowed(
+    layoutPolicy,
+    "collaboration",
+  );
   const rowClassName =
     "flex w-full items-center gap-3 rounded-xl bg-app-surface p-3 text-left shadow-outline transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -201,7 +214,7 @@ export function PanelEmptyState({
                   size={14}
                 />
               </button>
-              {!isDirectRoom ? (
+              {!isDirectRoom && collaborationAllowed ? (
                 <button
                   aria-label={t(m.collaboration)}
                   className={rowClassName}

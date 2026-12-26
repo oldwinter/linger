@@ -145,7 +145,10 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 		return r.prestart(ctx, spec, program, antigravityResidentKey(r.profile))
 	}
 	if strings.TrimSpace(prompt) == "" {
-		return nil, errors.New("Antigravity requires a non-empty prompt")
+		effective, _, applied := applyAntigravityDirectives(prompt, spec.RuntimeDirectives)
+		if len(applied) == 0 || strings.TrimSpace(effective) == "" {
+			return nil, errors.New("Antigravity requires a non-empty prompt")
+		}
 	}
 	if spec.Model != "" && spec.Model != antigravityDefaultModel && !ValidAntigravityModelID(spec.Model) {
 		offeredCount := len(spec.OfferedModels)
@@ -485,6 +488,9 @@ type antigravityTurn struct {
 	// plain agent_message_chunk followed by end_turn with no usage or activity.
 	sawActivity           bool
 	stopHookBlocked       bool
+	goalActive            bool
+	appliedDirectives     []string
+	availableCommands     []RuntimeCommand
 	phase                 string
 	ended                 bool
 	wokenByUser           bool
@@ -909,9 +915,9 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 		eligible := t.spec.StopHook != nil && !t.ended && t.runCtx.Err() == nil && len(t.tools) == 0 && len(t.steers) == 0 &&
 			(req.TerminationReason == "" || req.TerminationReason == "NO_TOOL_CALL") &&
 			strings.TrimSpace(req.Error) == ""
-		// agy emits continuationActive: false even on re-entry, so guard
-		// against repeat blocking with executionNum and local turn state too.
-		stopHookActive := req.ContinuationActive || req.ExecutionNum > 0 || t.stopHookBlocked
+		goalActive := t.goalActive
+		alreadyBlocked := t.stopHookBlocked
+		stopHookActive := antigravityStopHookActive(req, goalActive, alreadyBlocked)
 		stopHook := t.spec.StopHook
 		t.mu.Unlock()
 		if !eligible {
@@ -921,12 +927,12 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 			Runtime:        "antigravity",
 			StopHookActive: stopHookActive,
 		})
-		if decision.Action == "block" {
+		if decision.Action == "block" && (!goalActive || !alreadyBlocked) {
 			reason := strings.TrimSpace(decision.Reason)
 			if reason != "" {
 				t.proc.drainStdout(stopCtx)
 				t.mu.Lock()
-				if t.ended || t.runCtx.Err() != nil {
+				if t.ended || t.runCtx.Err() != nil || (t.goalActive && t.stopHookBlocked) {
 					t.mu.Unlock()
 					return AntigravityHookResponse{}
 				}
@@ -937,6 +943,7 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 					t.profile.Logger.Info("antigravity.hook.stop_blocked",
 						"session_id", req.ConversationID,
 						"execution_num", req.ExecutionNum,
+						"goal_active", goalActive,
 						"stop_hook_active", stopHookActive,
 					)
 				}
@@ -1244,12 +1251,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		if t.adopted {
 			t.proc.shape = t.parkShape
 		}
-		defaultModel := acpConfigValue(session.ConfigOptions, "model")
-		defaultEffort := acpConfigValue(session.ConfigOptions, "thought_level")
-		offeredModels, offeredPairs, offeredEfforts := antigravitySessionOfferedOptions(session)
-		offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
-			sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
-		)
+		offeredModels, offeredPairs, defaultModel, effort := t.initialSessionOptions(session)
 		t.mu.Lock()
 		t.sessionID = sessionID
 		t.mu.Unlock()
@@ -1258,46 +1260,31 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.sessionMCPServers = slices.Clone(servers)
 		t.proc.systemPromptHash = antigravityPromptHash(spec.SystemPrompt)
 		t.proc.defaultModel = defaultModel
-		t.proc.defaultEffort = defaultEffort
+		t.proc.defaultEffort = effort.current
 		t.proc.offeredModels = slices.Clone(offeredModels)
 		t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-		t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+		t.proc.effort = effort
 		t.proc.appliedModel = defaultModel
-		t.proc.appliedEffort = defaultEffort
 		t.proc.explicitModelSet = false
 		t.proc.explicitEffortSet = false
 		t.proc.mu.Unlock()
 
-		appliedEffort := defaultEffort
 		if spec.Model != "" && spec.Model != antigravityDefaultModel && spec.Model != defaultModel {
-			var options []acpConfigOption
-			var failOut *Outcome
-			options, defaultModel, failOut = t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
+			options, _, failOut := t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
 			if failOut != nil {
 				return *failOut
 			}
-			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
-				offeredEfforts = updatedEfforts
-			}
+			effort = effort.refreshed(options)
 			t.proc.mu.Lock()
 			t.proc.appliedModel = spec.Model
 			t.proc.explicitModelSet = true
-			appliedEffort = acpConfigValue(options, "thought_level")
-			t.proc.appliedEffort = appliedEffort
-			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+			t.proc.effort = effort
 			t.proc.mu.Unlock()
 		}
-		if spec.Effort != "" && spec.Effort != appliedEffort {
-			if len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, spec.Effort) {
-				return t.thinkingLevelNotOfferedOutcome(started, spec.Effort, offeredEfforts, "session_config", nil)
+		if spec.Effort != "" && spec.Effort != effort.current {
+			if failure := t.configureEffort(started, sessionID, effort, spec.Effort, true); failure != nil {
+				return *failure
 			}
-			if _, err := t.configure(sessionID, "thought_level", spec.Effort); err != nil {
-				return t.optionFailedOutcome(started, "thought_level", spec.Effort, offeredEfforts, nil, defaultModel, err)
-			}
-			t.proc.mu.Lock()
-			t.proc.appliedEffort = spec.Effort
-			t.proc.explicitEffortSet = true
-			t.proc.mu.Unlock()
 		}
 	} else {
 		t.proc.mu.Lock()
@@ -1308,9 +1295,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		defaultEffort := t.proc.defaultEffort
 		offeredModels := slices.Clone(t.proc.offeredModels)
 		offeredPairs := slices.Clone(t.proc.offeredModelPairs)
-		offeredEfforts := slices.Clone(t.proc.offeredEfforts)
+		effort := t.proc.effort
 		appliedModel := t.proc.appliedModel
-		appliedEffort := t.proc.appliedEffort
 		explicitModelSet := t.proc.explicitModelSet
 		explicitEffortSet := t.proc.explicitEffortSet
 		t.proc.mu.Unlock()
@@ -1346,14 +1332,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 					return *failOut
 				}
 				sessionID = freshSession.SessionID
-				defaultModel = acpConfigValue(freshSession.ConfigOptions, "model")
-				defaultEffort = acpConfigValue(freshSession.ConfigOptions, "thought_level")
-				offeredModels, offeredPairs, offeredEfforts = antigravitySessionOfferedOptions(freshSession)
-				offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
-					sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
-				)
+				offeredModels, offeredPairs, defaultModel, effort = t.initialSessionOptions(freshSession)
+				defaultEffort = effort.current
 				appliedModel = defaultModel
-				appliedEffort = defaultEffort
 				explicitModelSet = false
 				explicitEffortSet = false
 				t.proc.mu.Lock()
@@ -1363,9 +1344,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				t.proc.defaultEffort = defaultEffort
 				t.proc.offeredModels = slices.Clone(offeredModels)
 				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+				t.proc.effort = effort
 				t.proc.appliedModel = appliedModel
-				t.proc.appliedEffort = appliedEffort
 				t.proc.explicitModelSet = false
 				t.proc.explicitEffortSet = false
 				t.proc.mu.Unlock()
@@ -1375,26 +1355,21 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				var session acpSession
 				if json.Unmarshal(raw, &session) == nil && len(session.ConfigOptions) > 0 {
 					appliedModel = acpConfigValue(session.ConfigOptions, "model")
-					appliedEffort = acpConfigValue(session.ConfigOptions, "thought_level")
-					if refreshedModels, refreshedPairs, refreshedEfforts := antigravitySessionOfferedOptions(session); len(refreshedModels) > 0 || len(refreshedPairs) > 0 || len(refreshedEfforts) > 0 {
-						if len(refreshedModels) > 0 {
-							offeredModels = refreshedModels
-						}
-						if len(refreshedPairs) > 0 {
-							offeredPairs = refreshedPairs
-						}
-						if len(refreshedEfforts) > 0 {
-							offeredEfforts = refreshedEfforts
-						}
+					effort = effort.refreshed(session.ConfigOptions)
+					refreshedModels, refreshedPairs := antigravitySessionModels(session)
+					if len(refreshedModels) > 0 {
+						offeredModels = refreshedModels
+					}
+					if len(refreshedPairs) > 0 {
+						offeredPairs = refreshedPairs
 					}
 				}
 				t.proc.mu.Lock()
 				t.proc.systemPromptHash = wantPromptHash
 				t.proc.offeredModels = slices.Clone(offeredModels)
 				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+				t.proc.effort = effort
 				t.proc.appliedModel = appliedModel
-				t.proc.appliedEffort = appliedEffort
 				t.proc.mu.Unlock()
 			}
 		}
@@ -1414,23 +1389,17 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		modelChanged := false
 		if targetModel != "" && targetModel != appliedModel {
-			var options []acpConfigOption
-			var failOut *Outcome
-			options, defaultModel, failOut = t.configureModelOption(started, sessionID, targetModel, modelRequested, offeredModels, offeredPairs, defaultModel)
+			options, _, failOut := t.configureModelOption(started, sessionID, targetModel, modelRequested, offeredModels, offeredPairs, defaultModel)
 			if failOut != nil {
 				return *failOut
 			}
 			appliedModel = targetModel
 			explicitModelSet = modelRequested
 			modelChanged = true
-			appliedEffort = acpConfigValue(options, "thought_level")
-			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
-				offeredEfforts = updatedEfforts
-			}
+			effort = effort.refreshed(options)
 			t.proc.mu.Lock()
 			t.proc.appliedModel = appliedModel
-			t.proc.appliedEffort = appliedEffort
-			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+			t.proc.effort = effort
 			t.proc.explicitModelSet = explicitModelSet
 			t.proc.mu.Unlock()
 		} else if !modelRequested && explicitModelSet {
@@ -1446,17 +1415,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		} else if explicitEffortSet {
 			targetEffort = defaultEffort
 		}
-		if targetEffort != "" && (targetEffort != appliedEffort || modelChanged) {
-			if effortRequested && len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, targetEffort) {
-				return t.thinkingLevelNotOfferedOutcome(started, targetEffort, offeredEfforts, "session_config", nil)
+		if targetEffort != "" && (targetEffort != effort.current || modelChanged) {
+			if failure := t.configureEffort(started, sessionID, effort, targetEffort, effortRequested); failure != nil {
+				return *failure
 			}
-			if _, err := t.configure(sessionID, "thought_level", targetEffort); err != nil {
-				return t.optionFailedOutcome(started, "thought_level", targetEffort, offeredEfforts, nil, defaultModel, err)
-			}
-			t.proc.mu.Lock()
-			t.proc.appliedEffort = targetEffort
-			t.proc.explicitEffortSet = effortRequested
-			t.proc.mu.Unlock()
 		} else if !effortRequested && explicitEffortSet {
 			t.proc.mu.Lock()
 			t.proc.explicitEffortSet = false
@@ -1468,6 +1430,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	if quotaBlocked() {
 		return failed("rate_limited", "Antigravity cooldown is active")
 	}
+	effectivePrompt, goalActive, appliedDirectives := applyAntigravityDirectives(prompt, spec.RuntimeDirectives)
+	t.mu.Lock()
+	t.goalActive = goalActive
+	t.appliedDirectives = appliedDirectives
+	t.mu.Unlock()
 	if t.hookEP != nil {
 		isolatedStoreRoot := ""
 		if t.proc.runtimeHome != "" {
@@ -1548,7 +1515,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}()
 	var activeGen uint64 = 1
-	release, err := t.launchPrompt(sessionID, prompt, activeGen, queue)
+	release, err := t.launchPrompt(sessionID, effectivePrompt, activeGen, queue)
 	if err != nil {
 		return promptErrOutcome(err)
 	}
@@ -1724,21 +1691,26 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			outcome.PublicDetail = outcome.Error
 			outcome.Output = ""
 		} else if !hasNonzeroUsage && !sawActivity {
-			outcome.Status = statusFailed
-			outcome.Error = strings.TrimSpace(outcome.Output)
-			if acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset); acpLogErr != "" {
-				failureCode, diag, _ := parseAntigravityExecutorError(acpLogErr)
-				outcome.FailureCode = failureCode
-				outcome.Diagnostics = diag
-				if outcome.Error == "" {
-					outcome.Error = acpLogErr
+			acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset)
+			if allowDirectiveZeroTokenCompletion(appliedDirectives, stopReason, outcome.Output, lastMessageChunk, acpLogErr) {
+				outcome.Status = statusCompleted
+			} else {
+				outcome.Status = statusFailed
+				outcome.Error = strings.TrimSpace(outcome.Output)
+				if acpLogErr != "" {
+					failureCode, diag, _ := parseAntigravityExecutorError(acpLogErr)
+					outcome.FailureCode = failureCode
+					outcome.Diagnostics = diag
+					if outcome.Error == "" {
+						outcome.Error = acpLogErr
+					}
 				}
+				if outcome.Error == "" {
+					outcome.Error = "Antigravity ended the turn without a model response"
+				}
+				outcome.PublicDetail = outcome.Error
+				outcome.Output = ""
 			}
-			if outcome.Error == "" {
-				outcome.Error = "Antigravity ended the turn without a model response"
-			}
-			outcome.PublicDetail = outcome.Error
-			outcome.Output = ""
 		} else if failure, ok := detectAntigravityMidTurnFailure(acpLogPath, sessionID, acpLogOffset, lastMessageChunk, outcome.Output); ok {
 			outcome.Status = statusFailed
 			outcome.FailureCode = failure.failureCode
@@ -1962,19 +1934,20 @@ type acpUpdate struct {
 	Locations []struct {
 		Path string `json:"path"`
 	} `json:"locations,omitempty"`
-	SessionUpdate string            `json:"sessionUpdate"`
-	Content       json.RawMessage   `json:"content"`
-	Name          string            `json:"name"`
-	MessageID     string            `json:"messageId"`
-	ToolCallID    string            `json:"toolCallId"`
-	Title         string            `json:"title"`
-	Kind          string            `json:"kind"`
-	Status        string            `json:"status"`
-	RawInput      json.RawMessage   `json:"rawInput"`
-	RawOutput     json.RawMessage   `json:"rawOutput"`
-	Used          *int64            `json:"used,omitempty"`
-	Size          json.RawMessage   `json:"size,omitempty"`
-	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
+	SessionUpdate     string            `json:"sessionUpdate"`
+	Content           json.RawMessage   `json:"content"`
+	Name              string            `json:"name"`
+	MessageID         string            `json:"messageId"`
+	ToolCallID        string            `json:"toolCallId"`
+	Title             string            `json:"title"`
+	Kind              string            `json:"kind"`
+	Status            string            `json:"status"`
+	RawInput          json.RawMessage   `json:"rawInput"`
+	RawOutput         json.RawMessage   `json:"rawOutput"`
+	Used              *int64            `json:"used,omitempty"`
+	Size              json.RawMessage   `json:"size,omitempty"`
+	ConfigOptions     []acpConfigOption `json:"configOptions,omitempty"`
+	AvailableCommands json.RawMessage   `json:"availableCommands,omitempty"`
 	// Meta stays raw JSON so unrelated ACP providers that emit arbitrary
 	// types inside `_meta` never cause `session/update` decoding to drop frames.
 	Meta    json.RawMessage `json:"_meta,omitempty"`
@@ -2003,6 +1976,10 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		return
 	}
 	update := envelope.Update
+	var parsedAvailableCommands []RuntimeCommand
+	if update.SessionUpdate == "available_commands_update" {
+		parsedAvailableCommands = parseACPAvailableCommands(update.AvailableCommands)
+	}
 	t.mu.Lock()
 	if envelope.SessionID != "" && t.sessionID != "" && envelope.SessionID != t.sessionID {
 		t.mu.Unlock()
@@ -2014,6 +1991,9 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.configOptions = slices.Clone(update.ConfigOptions)
 		t.configOptionsSessionID = envelope.SessionID
 		notifyConfigOptions = true
+	}
+	if len(parsedAvailableCommands) > 0 {
+		t.availableCommands = parsedAvailableCommands
 	}
 	if update.SessionUpdate == "usage_update" {
 		if size, hasSize := parseAntigravityContextWindow(update.Size); hasSize && size > 0 {
@@ -2152,6 +2132,8 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			steps = append(steps, map[string]any{"content": entry.Content, "status": status})
 		}
 		t.emit(Event{Kind: EventPlan, Input: map[string]any{"steps": steps}})
+	case "available_commands_update":
+		// Session command snapshot is already updated above; do not mark sawActivity.
 	}
 }
 

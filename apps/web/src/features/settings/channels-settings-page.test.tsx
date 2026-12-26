@@ -163,6 +163,7 @@ describe("ChannelsSettingsPage", () => {
     expect(expand).toHaveAttribute("aria-expanded", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect channel" }));
     await waitFor(() =>
       expect(api.DELETE).toHaveBeenCalledWith("/v0/channels/{provider}", {
         params: { path: { provider: "wechat" } },
@@ -398,7 +399,11 @@ describe("ChannelsSettingsPage", () => {
     fireEvent.click(expand);
     const disconnectBtn = screen.getByRole("button", { name: "Disconnect" });
     fireEvent.click(disconnectBtn);
-    fireEvent.click(disconnectBtn);
+    const confirmDisconnectBtn = screen.getByRole("button", {
+      name: "Disconnect channel",
+    });
+    fireEvent.click(confirmDisconnectBtn);
+    fireEvent.click(confirmDisconnectBtn);
     await waitFor(() => expect(deleteFn).toHaveBeenCalledTimes(1));
     resolveDelete();
   });

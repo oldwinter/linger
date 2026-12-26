@@ -526,6 +526,7 @@ export function DesktopMobileCompanionSection({
                     "inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border border-transparent p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
                     state.config.enabled ? "bg-app-success" : "bg-muted",
                   )}
+                  data-voice-risk="never"
                   disabled={busy}
                   onClick={() =>
                     void runCommand({
@@ -650,6 +651,7 @@ export function DesktopMobileCompanionSection({
                 </p>
               </div>
               <Button
+                data-voice-risk="never"
                 disabled={!state.running || !hasReachableAddress || busy}
                 onClick={() => void runCommand({ op: "pairing.open" })}
                 size="compact"
@@ -829,7 +831,7 @@ export function DesktopMobileCompanionSection({
               </div>
               {state.devices.length > 0 ? (
                 <Button
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   disabled={busy || confirmRevokeAll}
                   onClick={() => setConfirmRevokeAll(true)}
                   size="compact"
@@ -857,7 +859,7 @@ export function DesktopMobileCompanionSection({
                     {t(commonMessages.cancel)}
                   </Button>
                   <Button
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     disabled={busy}
                     onClick={() => void runCommand({ op: "device.revokeAll" })}
                     size="compact"
@@ -915,6 +917,7 @@ export function DesktopMobileCompanionSection({
                 ) : null}
               </div>
               <Button
+                data-voice-risk="never"
                 disabled={!settingsDirty || busy}
                 onClick={handleSaveSettings}
                 size="compact"
@@ -1043,7 +1046,7 @@ function CompanionDeviceRow({
             aria-label={t(a11y.revokeDeviceTarget, {
               device: device.deviceName,
             })}
-            data-voice-risk="confirm"
+            data-voice-risk="never"
             disabled={busy}
             onClick={onRequestRevoke}
             size="compact"
@@ -1072,7 +1075,7 @@ function CompanionDeviceRow({
               aria-label={t(a11y.confirmRevokeDeviceTarget, {
                 device: device.deviceName,
               })}
-              data-voice-risk="confirm"
+              data-voice-risk="never"
               disabled={busy}
               onClick={onConfirmRevoke}
               size="compact"

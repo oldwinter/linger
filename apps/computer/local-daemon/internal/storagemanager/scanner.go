@@ -113,12 +113,14 @@ func openRealSubroot(parent *os.Root, name string) (sub *os.Root, exists bool, u
 	return sub, true, false, nil
 }
 
-// scanBudget enforces one shared global entry budget across all directory
-// branches in a single storage scan so nested scans cannot reset limits.
+// scanBudget enforces a bounded entry budget across directory traversal. A
+// child budget enforces its own per-category cap while still charging a shared
+// parent global budget so one heavy category cannot starve sibling roots.
 type scanBudget struct {
 	maxEntries int
 	visited    int
 	truncated  bool
+	parent     *scanBudget
 }
 
 func newScanBudget(maxEntries int) *scanBudget {
@@ -128,11 +130,35 @@ func newScanBudget(maxEntries int) *scanBudget {
 	return &scanBudget{maxEntries: maxEntries}
 }
 
+func newChildScanBudget(parent *scanBudget, maxEntries int) *scanBudget {
+	if maxEntries <= 0 {
+		maxEntries = 1
+	}
+	return &scanBudget{
+		maxEntries: maxEntries,
+		parent:     parent,
+	}
+}
+
+func (b *scanBudget) remaining() int {
+	if b == nil {
+		return 0
+	}
+	if b.visited >= b.maxEntries {
+		return 0
+	}
+	return b.maxEntries - b.visited
+}
+
 func (b *scanBudget) consume() bool {
 	if b == nil {
 		return true
 	}
 	if b.visited >= b.maxEntries {
+		b.truncated = true
+		return false
+	}
+	if b.parent != nil && !b.parent.consume() {
 		b.truncated = true
 		return false
 	}
@@ -304,7 +330,8 @@ func scanRootTreeDepth(
 	if batchTruncated {
 		res.Truncated = true
 	}
-	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) &&
+		!errors.Is(readErr, context.DeadlineExceeded) && !errors.Is(readErr, context.Canceled) {
 		res.Incomplete = true
 	}
 }
@@ -931,7 +958,8 @@ func scanRuntimeHomesRoot(
 			var reclaimable int64
 			if isActive {
 				stat.ActiveCount++
-			} else if isManagedDigest {
+			} else if isManagedDigest && !sub.Incomplete && !sub.Truncated {
+				// A partial scan can miss session activity that protects the whole home.
 				reclaimable = sub.Bytes
 				stat.ReclaimableBytes += reclaimable
 			}
@@ -975,19 +1003,20 @@ func scanNamedContextsRoot(
 	active activeTracker,
 	budget *scanBudget,
 	topK *contextTopK,
-) StorageDirectoryStat {
+) (StorageDirectoryStat, bool) {
 	stat := StorageDirectoryStat{
 		Key:  key,
 		Path: displayPath,
 	}
+	readIncomplete := false
 	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
 	stat.Exists = exists
 	if openErr != nil && !unsafeLink && !errors.Is(openErr, fs.ErrNotExist) {
 		stat.Truncated = true
-		return stat
+		return stat, true
 	}
 	if unsafeLink || dirRoot == nil {
-		return stat
+		return stat, false
 	}
 	defer func() { _ = dirRoot.Close() }()
 
@@ -1000,6 +1029,7 @@ func scanNamedContextsRoot(
 		if statErr != nil {
 			if !errors.Is(statErr, fs.ErrNotExist) {
 				stat.Truncated = true
+				readIncomplete = true
 			}
 			return true
 		}
@@ -1019,6 +1049,9 @@ func scanNamedContextsRoot(
 		if sub.Truncated || sub.Incomplete {
 			stat.Truncated = true
 		}
+		if sub.Incomplete {
+			readIncomplete = true
+		}
 		childPath := filepath.Join(displayPath, name)
 		isActive := directoryHasActiveLock(childPath) || active.matchesPathOrName(childPath, name)
 		if isActive {
@@ -1035,10 +1068,283 @@ func scanNamedContextsRoot(
 		})
 		return true
 	})
-	if truncated || (batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist)) {
+	if truncated {
 		stat.Truncated = true
 	}
-	return stat
+	if batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist) &&
+		!errors.Is(batchErr, context.DeadlineExceeded) && !errors.Is(batchErr, context.Canceled) {
+		stat.Truncated = true
+		readIncomplete = true
+	}
+	return stat, readIncomplete
+}
+
+// addContextViewsSQLiteUsage accounts for <StateDirectory>/context-views.sqlite
+// and its WAL/SHM/journal sidecars under the context_views category so SQLite
+// metadata bloat is visible in storage summaries.
+func addContextViewsSQLiteUsage(stateRoot *os.Root, stat *StorageDirectoryStat, topK *contextTopK) bool {
+	if stateRoot == nil || stat == nil {
+		return false
+	}
+	var dbBytes int64
+	var dbEntries int
+	var latestMod time.Time
+	readIncomplete := false
+	for _, name := range []string{
+		"context-views.sqlite",
+		"context-views.sqlite-wal",
+		"context-views.sqlite-shm",
+		"context-views.sqlite-journal",
+	} {
+		info, err := stateRoot.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			stat.Truncated = true
+			readIncomplete = true
+			continue
+		}
+		if isSymlinkOrReparse(info) || !info.Mode().IsRegular() {
+			continue
+		}
+		dbBytes += info.Size()
+		dbEntries++
+		if info.ModTime().After(latestMod) {
+			latestMod = info.ModTime()
+		}
+	}
+	if dbEntries > 0 {
+		stat.Exists = true
+		stat.Bytes += dbBytes
+		stat.EntryCount += dbEntries
+		if topK != nil {
+			topK.add(ContextUsageItem{
+				ID:               "context-views.sqlite",
+				Category:         "context_views",
+				Label:            "context-views.sqlite",
+				Bytes:            dbBytes,
+				ReclaimableBytes: 0,
+				Active:           true,
+				UpdatedAtMs:      latestMod.UnixMilli(),
+			})
+		}
+	}
+	return readIncomplete
+}
+
+// scanTaskWorkspacesRoot traverses the shared-task hierarchy
+// tenants/<t>/agents/<a>/rooms/<r>/tasks/<taskID> through pinned *os.Root
+// handles without following symlinks, surfacing individual task directories in
+// StorageSummary.Contexts instead of collapsing them under a single "tenants"
+// entry. ReclaimableBytes stays 0 (Tier 2 retention policy is separate).
+func scanTaskWorkspacesRoot(
+	ctx context.Context,
+	stateRoot *os.Root,
+	dirName string,
+	displayPath string,
+	active activeTracker,
+	budget *scanBudget,
+	topK *contextTopK,
+) (StorageDirectoryStat, bool) {
+	stat := StorageDirectoryStat{
+		Key:  "task_workspaces",
+		Path: displayPath,
+	}
+	readIncomplete := false
+	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
+	stat.Exists = exists
+	if openErr != nil && !unsafeLink && !errors.Is(openErr, fs.ErrNotExist) {
+		stat.Truncated = true
+		return stat, true
+	}
+	if unsafeLink || dirRoot == nil {
+		return stat, false
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	accountSubtree := func(parent *os.Root, name string) (treeScanResult, bool) {
+		sub := scanChildTreeSafe(ctx, parent, name, treeScanOptions{Budget: budget})
+		stat.Bytes += sub.Bytes
+		stat.EntryCount += sub.EntryCount
+		if sub.Truncated || sub.Incomplete {
+			stat.Truncated = true
+		}
+		if sub.Incomplete {
+			readIncomplete = true
+		}
+		return sub, !sub.Truncated && ctx.Err() == nil && !budget.truncated
+	}
+
+	handleErr := func(err error) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) &&
+			!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			stat.Truncated = true
+			readIncomplete = true
+		}
+	}
+
+	visitTasksDir := func(tasksRoot *os.Root, tenantKey, agentKey, roomKey string) bool {
+		trunc, err := readRootDirBatched(ctx, tasksRoot, budget, func(taskEntry os.DirEntry) bool {
+			taskName := taskEntry.Name()
+			if !isSinglePathSegment(taskName) {
+				return true
+			}
+			info, statErr := tasksRoot.Lstat(taskName)
+			if statErr != nil {
+				handleErr(statErr)
+				return true
+			}
+			if isSymlinkOrReparse(info) {
+				return true
+			}
+			if !info.IsDir() {
+				if info.Mode().IsRegular() {
+					stat.Bytes += info.Size()
+					stat.EntryCount++
+				}
+				return true
+			}
+			sub, keepGoing := accountSubtree(tasksRoot, taskName)
+			taskDisplayPath := filepath.Join(displayPath, "tenants", tenantKey, "agents", agentKey, "rooms", roomKey, "tasks", taskName)
+			isActive := directoryHasActiveLock(taskDisplayPath) || active.matchesPathOrName(taskDisplayPath, taskName)
+			if isActive {
+				stat.ActiveCount++
+			}
+			relID := filepath.ToSlash(filepath.Join("tenants", tenantKey, "agents", agentKey, "rooms", roomKey, "tasks", taskName))
+			topK.add(ContextUsageItem{
+				ID:               relID,
+				Category:         "task_workspaces",
+				Label:            taskContextLabel(taskName),
+				Bytes:            sub.Bytes,
+				ReclaimableBytes: 0,
+				Active:           isActive,
+				UpdatedAtMs:      sub.ModTime.UnixMilli(),
+			})
+			return keepGoing
+		})
+		if trunc {
+			stat.Truncated = true
+		}
+		handleErr(err)
+		return !trunc && ctx.Err() == nil && !budget.truncated
+	}
+
+	visitExpectedChildDir := func(parent *os.Root, expected string, onExpected func(childRoot *os.Root) bool) bool {
+		trunc, err := readRootDirBatched(ctx, parent, budget, func(entry os.DirEntry) bool {
+			name := entry.Name()
+			if !isSinglePathSegment(name) {
+				return true
+			}
+			info, statErr := parent.Lstat(name)
+			if statErr != nil {
+				handleErr(statErr)
+				return true
+			}
+			if isSymlinkOrReparse(info) {
+				return true
+			}
+			if !info.IsDir() {
+				if info.Mode().IsRegular() {
+					stat.Bytes += info.Size()
+					stat.EntryCount++
+				}
+				return true
+			}
+			if name != expected {
+				_, keepGoing := accountSubtree(parent, name)
+				return keepGoing
+			}
+			childRoot, childExists, childUnsafe, childErr := openRealSubroot(parent, name)
+			if childUnsafe {
+				return true
+			}
+			if childErr != nil {
+				handleErr(childErr)
+				return true
+			}
+			if !childExists || childRoot == nil {
+				return true
+			}
+			keepGoing := onExpected(childRoot)
+			_ = childRoot.Close()
+			return keepGoing
+		})
+		if trunc {
+			stat.Truncated = true
+		}
+		handleErr(err)
+		return !trunc && ctx.Err() == nil && !budget.truncated
+	}
+
+	visitKeyedLevel := func(parent *os.Root, onEntry func(keyName string, entryRoot *os.Root) bool) bool {
+		trunc, err := readRootDirBatched(ctx, parent, budget, func(entry os.DirEntry) bool {
+			keyName := entry.Name()
+			if !isSinglePathSegment(keyName) {
+				return true
+			}
+			info, statErr := parent.Lstat(keyName)
+			if statErr != nil {
+				handleErr(statErr)
+				return true
+			}
+			if isSymlinkOrReparse(info) {
+				return true
+			}
+			if !info.IsDir() {
+				if info.Mode().IsRegular() {
+					stat.Bytes += info.Size()
+					stat.EntryCount++
+				}
+				return true
+			}
+			entryRoot, entryExists, entryUnsafe, entryErr := openRealSubroot(parent, keyName)
+			if entryUnsafe {
+				return true
+			}
+			if entryErr != nil {
+				handleErr(entryErr)
+				return true
+			}
+			if !entryExists || entryRoot == nil {
+				return true
+			}
+			keepGoing := onEntry(keyName, entryRoot)
+			_ = entryRoot.Close()
+			return keepGoing
+		})
+		if trunc {
+			stat.Truncated = true
+		}
+		handleErr(err)
+		return !trunc && ctx.Err() == nil && !budget.truncated
+	}
+
+	visitExpectedChildDir(dirRoot, "tenants", func(tenantsRoot *os.Root) bool {
+		return visitKeyedLevel(tenantsRoot, func(tenantKey string, tenantRoot *os.Root) bool {
+			return visitExpectedChildDir(tenantRoot, "agents", func(agentsRoot *os.Root) bool {
+				return visitKeyedLevel(agentsRoot, func(agentKey string, agentRoot *os.Root) bool {
+					return visitExpectedChildDir(agentRoot, "rooms", func(roomsRoot *os.Root) bool {
+						return visitKeyedLevel(roomsRoot, func(roomKey string, roomRoot *os.Root) bool {
+							return visitExpectedChildDir(roomRoot, "tasks", func(tasksRoot *os.Root) bool {
+								return visitTasksDir(tasksRoot, tenantKey, agentKey, roomKey)
+							})
+						})
+					})
+				})
+			})
+		})
+	})
+
+	return stat, readIncomplete
+}
+
+func taskContextLabel(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if len(trimmed) <= 48 {
+		return trimmed
+	}
+	return shortContextLabel(trimmed)
 }
 
 func scanComputerToolsCachesReclaimableRoot(

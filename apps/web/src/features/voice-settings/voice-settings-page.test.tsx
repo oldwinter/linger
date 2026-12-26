@@ -384,11 +384,11 @@ describe("VoiceSettingsPage", () => {
     expect(within(xai).queryByText("In use")).toBeNull();
     expect(within(soniox).queryByRole("radio")).toBeNull();
     expect(
-      within(xai).getByRole("button", { name: "Replace key" }),
+      within(xai).getByRole("button", { name: "Replace key for xAI" }),
     ).toBeEnabled();
     expect(within(soniox).queryByText("Not set")).toBeNull();
     expect(
-      within(soniox).getByRole("button", { name: "Add key" }),
+      within(soniox).getByRole("button", { name: "Add key for Soniox" }),
     ).toBeEnabled();
     const cloudLanguage = within(cloudPanel).getByRole("combobox", {
       name: "Language",
@@ -446,14 +446,19 @@ describe("VoiceSettingsPage", () => {
       within(section).getAllByText("Real-time voice chat with agents."),
     ).toHaveLength(2);
     expect(
-      within(section).getAllByRole("button", { name: "Add key" }),
-    ).toHaveLength(2);
+      within(section).getByRole("button", { name: "Add key for xAI" }),
+    ).toBeVisible();
+    expect(
+      within(section).getByRole("button", { name: "Add key for OpenAI" }),
+    ).toBeVisible();
     expect(within(section).queryByText("In use")).toBeNull();
     for (const radio of within(section).getAllByRole("radio")) {
       expect(radio).toBeDisabled();
       expect(radio).not.toBeChecked();
     }
-    fireEvent.click(within(gpt).getByRole("button", { name: "Add key" }));
+    fireEvent.click(
+      within(gpt).getByRole("button", { name: "Add key for OpenAI" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "OpenAI key" });
     expect(
       within(dialog).getByText(
@@ -465,7 +470,9 @@ describe("VoiceSettingsPage", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save key" }));
     expect(
-      await within(gpt).findByRole("button", { name: "Replace key" }),
+      await within(gpt).findByRole("button", {
+        name: "Replace key for OpenAI",
+      }),
     ).toBeVisible();
     expect(within(gpt).getByRole("radio")).toBeChecked();
     expect(within(grok).getByRole("radio")).toBeDisabled();
@@ -551,7 +558,9 @@ describe("VoiceSettingsPage", () => {
     expect(gpt).not.toBeChecked();
     expect(within(group).queryByText("In use")).toBeNull();
 
-    fireEvent.click(gptRow.getByRole("button", { name: "Replace key" }));
+    fireEvent.click(
+      gptRow.getByRole("button", { name: "Replace key for OpenAI" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "OpenAI key" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(grok).toBeChecked();
@@ -596,7 +605,7 @@ describe("VoiceSettingsPage", () => {
       ).toBeInTheDocument();
       expect(sourcePanel("cloud")).not.toBeNull();
       expect(
-        within(target).getByRole("button", { name: "Add key" }),
+        within(target).getByRole("button", { name: `Add key for ${name}` }),
       ).toBeVisible();
       const dialog = screen.getByRole("dialog", { name: `${name} key` });
       expect(within(dialog).getByLabelText(`${name} API key`)).toBeVisible();
@@ -666,7 +675,9 @@ describe("VoiceSettingsPage", () => {
       name: "Meeting recording",
     });
     fireEvent.click(
-      within(recordingSection).getByRole("button", { name: "Add key" }),
+      within(recordingSection).getByRole("button", {
+        name: "Add key for Soniox",
+      }),
     );
     const sonioxDialog = await screen.findByRole("dialog", {
       name: "Soniox key",
@@ -706,7 +717,9 @@ describe("VoiceSettingsPage", () => {
 
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    fireEvent.click(within(xai).getByRole("button", { name: "Replace key" }));
+    fireEvent.click(
+      within(xai).getByRole("button", { name: "Replace key for xAI" }),
+    );
     const xaiDialog = screen.getByRole("dialog", { name: "xAI key" });
     const input = within(xaiDialog).getByLabelText("xAI API key");
     expect(input).toHaveValue("");
@@ -739,7 +752,9 @@ describe("VoiceSettingsPage", () => {
     // Cancelling and reopening resets the draft, visibility, and error.
     fireEvent.click(within(xaiDialog).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    fireEvent.click(within(xai).getByRole("button", { name: "Replace key" }));
+    fireEvent.click(
+      within(xai).getByRole("button", { name: "Replace key for xAI" }),
+    );
     const reopened = screen.getByRole("dialog", { name: "xAI key" });
     expect(within(reopened).getByLabelText("xAI API key")).toHaveValue("");
     expect(within(reopened).getByLabelText("xAI API key")).toHaveAttribute(
@@ -753,7 +768,9 @@ describe("VoiceSettingsPage", () => {
     ).toBeNull();
     fireEvent.click(within(reopened).getByRole("button", { name: "Cancel" }));
 
-    fireEvent.click(within(soniox).getByRole("button", { name: "Add key" }));
+    fireEvent.click(
+      within(soniox).getByRole("button", { name: "Add key for Soniox" }),
+    );
     const sonioxDialog = screen.getByRole("dialog", { name: "Soniox key" });
     expect(
       within(sonioxDialog).getByLabelText("Soniox API key"),
@@ -853,7 +870,9 @@ describe("VoiceSettingsPage", () => {
       name: "Meeting recording",
     });
     const soniox = providerKeyRow(meetingSection, "soniox");
-    fireEvent.click(within(soniox).getByRole("button", { name: "Add key" }));
+    fireEvent.click(
+      within(soniox).getByRole("button", { name: "Add key for Soniox" }),
+    );
     const dialog = screen.getByRole("dialog", { name: "Soniox key" });
     const input = within(dialog).getByLabelText("Soniox API key");
     fireEvent.change(input, {
@@ -868,7 +887,9 @@ describe("VoiceSettingsPage", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     expect(
-      await within(soniox).findByRole("button", { name: "Replace key" }),
+      await within(soniox).findByRole("button", {
+        name: "Replace key for Soniox",
+      }),
     ).toBeInTheDocument();
     expect(
       within(meetingSection).getByText("Soniox key saved"),

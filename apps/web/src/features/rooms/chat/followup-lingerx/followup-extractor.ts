@@ -885,6 +885,216 @@ function hasEnoughMeaningfulChars(text: string): boolean {
   return false;
 }
 
+function isBareUrlOnly(cleaned: string): boolean {
+  if (!cleaned) return false;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    if (isSpaceCode(cleaned.charCodeAt(i))) {
+      return false;
+    }
+  }
+  const core = stripOuterPunctuation(cleaned);
+  if (!core) return false;
+  const lower = core.toLowerCase();
+  if (lower.startsWith("www.") && core.length > 5) return true;
+  const schemeSep = core.indexOf("://");
+  if (schemeSep > 0 && schemeSep + 3 < core.length) {
+    for (let i = 0; i < schemeSep; i += 1) {
+      if (!isSchemeChar(core.charCodeAt(i))) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+const ORDERED_STATUS_GLYPH_CODES = new Set([
+  0x231b, // hourglass done
+  0x23f3, // hourglass not done
+  0x2611, // ballot box with check
+  0x26a0, // warning sign
+  0x26aa, // white circle
+  0x2705, // white heavy check mark
+  0x2713, // check mark
+  0x2714, // heavy check mark
+  0x2717, // ballot x
+  0x2718, // heavy ballot x
+  0x274c, // cross mark
+  0x274e, // negative squared cross mark
+  0x1f534, // red circle
+  0x1f535, // blue circle
+  0x1f7e1, // yellow circle
+  0x1f7e2, // green circle
+]);
+
+/**
+ * Pure O(n) structural detector for status-prefixed ordered list entries
+ * (e.g., `1. [x] ...`, `1. [DONE] ...`, or leading status glyph markers).
+ */
+function hasStatusBadgePrefix(rawText: string): boolean {
+  let i = 0;
+  const len = rawText.length;
+  while (i < len && isSpaceCode(rawText.charCodeAt(i))) i += 1;
+  if (i >= len) return false;
+
+  // Leading status glyph (optionally preceded by markdown emphasis markers).
+  let glyphCursor = i;
+  while (
+    glyphCursor < len &&
+    (rawText[glyphCursor] === "*" || rawText[glyphCursor] === "_")
+  ) {
+    glyphCursor += 1;
+  }
+  if (glyphCursor < len) {
+    const cp = rawText.codePointAt(glyphCursor);
+    if (cp !== undefined && ORDERED_STATUS_GLYPH_CODES.has(cp)) {
+      return true;
+    }
+  }
+
+  // Leading bracketed status/check marker: `[x] `, `[X] `, `[-] `, `[DONE] `, `[PASS] `, etc.
+  if (rawText.charCodeAt(i) === 0x5b /* [ */) {
+    const closeBracket = rawText.indexOf("]", i + 1);
+    if (closeBracket > i + 1 && closeBracket - i <= 16) {
+      const next = closeBracket + 1;
+      // Do NOT confuse Markdown links `[label](url)` with status tags.
+      if (next >= len || rawText.charCodeAt(next) !== 0x28 /* ( */) {
+        const inner = rawText.slice(i + 1, closeBracket).trim();
+        if (inner === "x" || inner === "X" || inner === "-") {
+          return true;
+        }
+        if (inner.length >= 2 && inner.length <= 12) {
+          let allTagChars = true;
+          let hasUpper = false;
+          for (let k = 0; k < inner.length; k += 1) {
+            const c = inner.charCodeAt(k);
+            if (c >= 0x41 && c <= 0x5a) {
+              hasUpper = true;
+            } else if (
+              (c >= 0x30 && c <= 0x39) ||
+              c === 0x2d /* - */ ||
+              c === 0x5f /* _ */ ||
+              c === 0x2f /* / */ ||
+              c === 0x20
+            ) {
+              // allowed in uppercase tag
+            } else {
+              allTagChars = false;
+              break;
+            }
+          }
+          if (allTagChars && hasUpper) return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Pure O(n) structural detector for key-value / metric summary rows in
+ * ordered lists (`**Build**: 16/16`, `Latency: 42ms`, full-width colon, or
+ * em-dash separated summaries) without matching natural-language prose keywords.
+ */
+function hasKeyValueSummaryShape(rawText: string, cleaned: string): boolean {
+  // Bold key followed immediately by ASCII/full-width colon or dash separator.
+  let i = 0;
+  const rawLen = rawText.length;
+  while (i < rawLen && isSpaceCode(rawText.charCodeAt(i))) i += 1;
+  if (i + 4 < rawLen && rawText[i] === "*" && rawText[i + 1] === "*") {
+    const closeBold = rawText.indexOf("**", i + 2);
+    if (closeBold > i + 2 && closeBold - i <= 48) {
+      let after = closeBold + 2;
+      while (after < rawLen && isSpaceCode(rawText.charCodeAt(after))) {
+        after += 1;
+      }
+      if (after < rawLen) {
+        const sep = rawText.charCodeAt(after);
+        if (
+          sep === 0x3a /* : */ ||
+          sep === 0xff1a /* full-width colon */ ||
+          sep === 0x2014 /* em-dash */ ||
+          sep === 0x2013 /* en-dash */
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Plain `<short label>: <value>` / full-width colon / dash separator.
+  // Ignore URLs (`://`) when scanning for a key-value separator.
+  let sepIdx = -1;
+  let sepWidth = 1;
+  const scanLimit = Math.min(cleaned.length, 48);
+  for (let k = 1; k < scanLimit; k += 1) {
+    const code = cleaned.charCodeAt(k);
+    if (code === 0x3a /* : */) {
+      // Skip `://` scheme separator.
+      if (
+        k + 2 < cleaned.length &&
+        cleaned[k + 1] === "/" &&
+        cleaned[k + 2] === "/"
+      ) {
+        break;
+      }
+      if (k + 1 < cleaned.length && isSpaceCode(cleaned.charCodeAt(k + 1))) {
+        sepIdx = k;
+        break;
+      }
+    } else if (code === 0xff1a /* full-width colon */) {
+      sepIdx = k;
+      break;
+    } else if (
+      (code === 0x2014 /* em-dash */ || code === 0x2013) /* en-dash */ &&
+      k > 1 &&
+      isSpaceCode(cleaned.charCodeAt(k - 1)) &&
+      k + 1 < cleaned.length &&
+      isSpaceCode(cleaned.charCodeAt(k + 1))
+    ) {
+      sepIdx = k;
+      sepWidth = 1;
+      break;
+    }
+  }
+  if (sepIdx <= 0) return false;
+
+  const left = cleaned.slice(0, sepIdx).trim();
+  const right = cleaned.slice(sepIdx + sepWidth).trim();
+  if (!left || !right) return false;
+
+  // Keep left label concise (<= 4 whitespace-separated tokens, <= 32 chars).
+  let words = 1;
+  for (let k = 0; k < left.length; k += 1) {
+    if (isSpaceCode(left.charCodeAt(k))) words += 1;
+  }
+  if (words > 4 || left.length > 32) return false;
+
+  return true;
+}
+
+function isOrderedStatusRecapBlock(rawItems: readonly string[]): boolean {
+  let badgeCount = 0;
+  let keyValueCount = 0;
+  let totalNonEmpty = 0;
+  for (const rawItem of rawItems) {
+    const cleaned = cleanCandidateTextLinear(rawItem);
+    if (!cleaned) continue;
+    totalNonEmpty += 1;
+    if (hasStatusBadgePrefix(rawItem)) {
+      badgeCount += 1;
+    }
+    if (hasKeyValueSummaryShape(rawItem, cleaned)) {
+      keyValueCount += 1;
+    }
+  }
+  if (totalNonEmpty === 0) return false;
+  // Status-badged progress list (`1. [DONE] ...` or status glyph prefix).
+  if (badgeCount >= 2 || badgeCount * 2 >= totalNonEmpty) return true;
+  // Structured key-value recap/summary block (`1. **Build**: ...`, `1. Status: ...`).
+  if (keyValueCount === totalNonEmpty && totalNonEmpty >= 2) return true;
+  return false;
+}
+
 function buildChipFromRaw(
   rawText: string,
   kind: "task" | "ordered",
@@ -892,9 +1102,11 @@ function buildChipFromRaw(
   seen: Set<string>,
 ): FollowupChip | null {
   if (containsSensitiveCredential(rawText)) return null;
+  if (kind === "ordered" && hasStatusBadgePrefix(rawText)) return null;
   const cleaned = cleanCandidateTextLinear(rawText);
   if (!cleaned) return null;
   if (containsSensitiveCredential(cleaned)) return null;
+  if (isBareUrlOnly(cleaned)) return null;
   if (!hasEnoughMeaningfulChars(cleaned)) return null;
 
   const prompt = truncateCodePointsSafe(cleaned, MAX_PROMPT_CODE_POINTS);
@@ -1270,6 +1482,10 @@ export function extractFollowupChips(body: string): readonly FollowupChip[] {
     body.length,
   );
   if (trailingNonSpace > MAX_ORDERED_TRAILING_NON_SPACE) {
+    return [];
+  }
+
+  if (isOrderedStatusRecapBlock(lastOrdered.items)) {
     return [];
   }
 

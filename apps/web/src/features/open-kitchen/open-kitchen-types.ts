@@ -241,9 +241,51 @@ export interface OptionalPacksBridgeApi {
   }>;
 }
 
+export interface WatchPipPreferences {
+  readonly autoShow: boolean;
+  readonly alwaysOnTop: boolean;
+  readonly hideInFullscreen: boolean;
+  readonly contentProtection: boolean;
+}
+
+export interface WatchPipPreferencesPatch {
+  readonly autoShow?: boolean;
+  readonly alwaysOnTop?: boolean;
+  readonly hideInFullscreen?: boolean;
+  readonly contentProtection?: boolean;
+}
+
+export interface WatchPipDesktopState {
+  readonly supported: boolean;
+  readonly visible: boolean;
+  readonly activeCount: number;
+  readonly selectedSessionId?: string;
+  readonly preferences: WatchPipPreferences;
+  readonly hasCustomBounds: boolean;
+}
+
+export interface WatchPipActionResult {
+  readonly ok: boolean;
+  readonly state?: WatchPipDesktopState;
+  readonly error?: string;
+}
+
+export interface WatchPipBridgeApi {
+  getState(): Promise<WatchPipDesktopState>;
+  updatePreferences(
+    patch: WatchPipPreferencesPatch,
+  ): Promise<WatchPipDesktopState>;
+  open(sessionId?: string): Promise<WatchPipActionResult>;
+  close(sessionId?: string): Promise<WatchPipActionResult>;
+  resetPosition(): Promise<WatchPipDesktopState>;
+  setExpandedModalSession(sessionId: string | null): Promise<void>;
+  onState(callback: (state: WatchPipDesktopState) => void): () => void;
+}
+
 export interface OpenKitchenWindow {
   lingerDesktop?: {
     readonly openKitchen?: OpenKitchenBridgeApi;
     readonly optionalPacks?: OptionalPacksBridgeApi;
+    readonly watchPip?: WatchPipBridgeApi;
   };
 }

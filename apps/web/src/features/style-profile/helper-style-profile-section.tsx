@@ -12,6 +12,7 @@ import {
 } from "@/features/rooms/task-sidebar/right-sidebar-layout";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import {
   findMountedStyleProfileSource,
@@ -158,6 +159,27 @@ export function HelperStyleProfileSection({
               <span>
                 {t(hasProfile ? m.editAction : m.helperLearnFirstAction)}
               </span>
+            </Button>
+          </div>
+        ) : null}
+
+        {styleQuery.isError || sourcesQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 text-2xs text-app-danger"
+            data-testid="helper-style-profile-load-error"
+            role="alert"
+          >
+            <span>{t(uxr.styleProfileLoadFailed)}</span>
+            <Button
+              onClick={() => {
+                if (styleQuery.isError) void styleQuery.refetch();
+                if (sourcesQuery.isError) void sourcesQuery.refetch();
+              }}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              {t(uxr.retryAction)}
             </Button>
           </div>
         ) : null}

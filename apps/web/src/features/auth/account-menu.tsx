@@ -14,7 +14,6 @@ import {
   SmartPhone01Icon,
   SparklesIcon,
   Sun02Icon,
-  Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -57,8 +56,10 @@ import {
   hasUnseenEvolutionPulse,
   subscribeEvolutionAtlasChange,
 } from "@/features/evolution-atlas/evolution-atlas-storage";
+import { resolveDesktopUpdateFailurePhase } from "@/features/desktop-update/update-error-copy";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
+import { interfaceLayoutMessages } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
@@ -104,8 +105,6 @@ interface UpdatePresentation {
   // Target version shown on the right only while an update is available/in flight.
   readonly version?: string;
   readonly tone?: "danger";
-  // Full error text for the tooltip when truncated.
-  readonly detail?: string;
   // Action executed when clicking the Updates row (fallback when update sheet is unmounted).
   readonly action?: "install" | "check";
   // An update waits for the person: avatar and Updates row carry an amber dot.
@@ -162,11 +161,10 @@ function updatePresentation(
     case "failed":
       return {
         status:
-          state.phase === "check"
-            ? t(m.checkFailed, { error: state.error })
-            : t(m.failed, { error: state.error }),
+          resolveDesktopUpdateFailurePhase(state) === "check"
+            ? t(m.checkFailed)
+            : t(m.failed),
         tone: "danger",
-        detail: state.error,
         action: "check",
         attention: false,
       };
@@ -353,30 +351,25 @@ export function AccountMenu({
   };
 
   if (interfaceMode) {
-    const modeChildren: ActionMenuItem[] = (["simple", "expert"] as const).map(
-      (key) => {
-        const isSelectedDefault =
-          (interfaceMode.simple || interfaceMode.preview) ===
-          (key === "simple");
-        return {
-          checked: isSelectedDefault,
-          id: `account-interface-mode:${key}`,
-          label: t(modeMessages[key]),
-          onSelect: () => {
-            onNavigate();
-            interfaceMode.choose(key);
-          },
-          trailing: isSelectedDefault ? (
-            <Icon icon={Tick02Icon} size={14} />
-          ) : undefined,
-        };
+    const targetMode = interfaceMode.simple ? "expert" : "simple";
+    items.push({
+      id: "account-interface-mode-switch",
+      label: t(
+        interfaceMode.simple
+          ? interfaceLayoutMessages.switchToEngineering
+          : interfaceLayoutMessages.switchToEveryday,
+      ),
+      icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
+      onSelect: () => {
+        onNavigate();
+        interfaceMode.choose(targetMode);
       },
-    );
+    });
     if (gatewayMode) {
-      modeChildren.push({
-        checked: false,
+      items.push({
         id: "account-interface-mode:gateway",
-        label: t(modeMessages.gateway),
+        label: t(interfaceLayoutMessages.gatewayMode),
+        icon: <Icon icon={ComputerIcon} size={14} />,
         voiceRisk: "confirm",
         onSelect: () => {
           onNavigate();
@@ -384,15 +377,29 @@ export function AccountMenu({
         },
       });
     }
-    items.push({
-      id: "account-interface-mode",
-      label: t(modeMessages.mode),
-      icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
-      children: modeChildren,
-    });
   }
 
   if (onboarding) {
+    if (
+      onboarding.state &&
+      !onboarding.state.checklistDismissed &&
+      typeof onboarding.completedCount === "number" &&
+      typeof onboarding.totalCount === "number" &&
+      onboarding.completedCount < onboarding.totalCount
+    ) {
+      items.push({
+        id: "account-onboarding-checklist",
+        label: t(interfaceLayoutMessages.onboardingChecklistMenu, {
+          done: onboarding.completedCount,
+          total: onboarding.totalCount,
+        }),
+        icon: <Icon icon={SparklesIcon} size={14} />,
+        onSelect: () => {
+          onNavigate();
+          onboarding.setChecklistOpen(true);
+        },
+      });
+    }
     if (companionMeshEnabled) {
       items.push({
         id: "account-pair-phone",
@@ -547,7 +554,7 @@ export function AccountMenu({
       keepOpen: true,
       description: effectiveDescription,
       descriptionTone: effectiveDescriptionTone,
-      title: update.detail ?? effectiveDescription,
+      title: effectiveDescription,
       trailing,
       onSelect: (close) => {
         if (!isInlineCheckable) {

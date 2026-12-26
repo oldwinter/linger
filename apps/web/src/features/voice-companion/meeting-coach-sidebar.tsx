@@ -19,6 +19,7 @@ import {
 import { StatusPill } from "@/components/ui/status-pill";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import type {
@@ -287,9 +288,11 @@ function CoachCardRow({
 
         <Button
           aria-label={
-            card.pinned
-              ? t(ux.unpinCardAria, { title: card.title })
-              : t(ux.pinCardAria, { title: card.title })
+            compactAriaTarget(card.title)
+              ? card.pinned
+                ? t(ux.unpinCardAria, { title: compactAriaTarget(card.title) })
+                : t(ux.pinCardAria, { title: compactAriaTarget(card.title) })
+              : t(card.pinned ? m.pinnedToNotes : m.pinToNotes)
           }
           aria-pressed={card.pinned}
           data-voice-risk="never"

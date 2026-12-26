@@ -252,17 +252,34 @@ func (d *Daemon) localModelEffectiveContextWindow(runtimeType, model string) int
 	return d.localModels.PiModelEffectiveContextWindow(model)
 }
 
-// resolveLocalModelContextWindow prefers the loaded effective posture window,
-// preserves Pi's discovered window when posture is missing, and falls back to
-// the nominal catalog window only when discovered is zero.
+type localModelPresetProvider interface {
+	PresetForRuntimeModel(model string) (localmodels.ModelPreset, bool)
+}
+
+// resolveLocalModelContextWindow prefers an explicit saved preset context
+// ceiling, then the loaded effective posture window, preserves Pi's discovered
+// window when posture is missing, and falls back to the nominal catalog window
+// only when discovered is zero.
 func (d *Daemon) resolveLocalModelContextWindow(runtimeType, model string, discovered int) int {
+	var base int
 	if effective := d.localModelEffectiveContextWindow(runtimeType, model); effective > 0 {
-		return effective
+		base = effective
+	} else if discovered > 0 {
+		base = discovered
+	} else {
+		base = d.localModelContextWindow(runtimeType, model)
 	}
-	if discovered > 0 {
-		return discovered
+	if runtimeType == "pi" && localmodels.IsLocalRuntimeModel(model) {
+		if presetProvider, ok := d.localModels.(localModelPresetProvider); ok {
+			if preset, found := presetProvider.PresetForRuntimeModel(model); found && preset.ContextLength != nil && *preset.ContextLength > 0 {
+				presetCtx := int(min(*preset.ContextLength, localmodels.ModelPresetMaxContextTokens))
+				if base == 0 || presetCtx < base {
+					return presetCtx
+				}
+			}
+		}
 	}
-	return d.localModelContextWindow(runtimeType, model)
+	return base
 }
 
 // resolveEffectivePiModel returns the concrete Pi model selector for a Run,
@@ -488,10 +505,11 @@ func (d *Daemon) piSupportsNativeJSONSchemaThinkingDisable(model string) bool {
 // "none" is promoted to "low" so compact reasoning stays in reasoning_content
 // instead of leaking into content or violating silent tool-chaining rules.
 // For non-streaming structured calls where Pi injects native response_format
-// json_schema against a llama.cpp-compatible thinking endpoint (the exact
-// condition probeByokNativeJSONSchema probes with thinking off), thinking is
-// disabled so reasoning tokens do not collide with server-side grammar
-// enforcement, while leaving cloud BYOK endpoints untouched.
+// json_schema against a llama.cpp-compatible thinking endpoint or a private
+// gateway explicitly listing "none" (the exact condition
+// probeByokNativeJSONSchema probes with thinking off), thinking is disabled
+// so reasoning tokens do not collide with server-side grammar enforcement,
+// while leaving untyped and cloud BYOK endpoints untouched.
 func (d *Daemon) resolveModelInvokeThinkingLevel(runtimeType, model, mode, requested string, streamDeltas, piNativeJSONSchema bool) (string, int) {
 	resolved := d.resolveLocalPiThinkingLevel(runtimeType, model, requested)
 	if runtimeType != "pi" {

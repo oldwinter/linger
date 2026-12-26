@@ -347,7 +347,7 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     const tellButtons = screen.getAllByRole("button", {
-      name: "This is the part I would tell",
+      name: /^Pick this story beat:/,
     });
     fireEvent.click(tellButtons[0]!);
     expect(

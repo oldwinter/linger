@@ -17,9 +17,9 @@ function isReplyRhythm(value: unknown): value is ReplyRhythm {
 export function readReplyRhythm(accountId: string): ReplyRhythm {
   try {
     const raw = localStorage.getItem(rhythmStorageKey(accountId));
-    return isReplyRhythm(raw) ? raw : "concise";
+    return isReplyRhythm(raw) ? raw : "detailed";
   } catch {
-    return "concise";
+    return "detailed";
   }
 }
 
@@ -43,7 +43,7 @@ export function useReplyRhythmPreference(accountId: string) {
   const rhythm = useSyncExternalStore(
     subscribeReplyRhythm,
     () => readReplyRhythm(accountId),
-    () => "concise",
+    () => "detailed",
   );
 
   useEffect(() => {

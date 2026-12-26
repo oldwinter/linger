@@ -24,11 +24,21 @@ import { Link } from "react-router";
 
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
+import {
+  evaluateAirlockAutoResumeGate,
+  filterAirlockDecisionsForRoom,
+  type AirlockAutoResumeResult,
+  type AirlockManualContinueNotice,
+} from "@/features/local-jury/airlock-decision-scope";
 import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
-import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
+import type {
+  AirlockDecisionReceipt,
+  PendingAirlockDecision,
+  PrivacyRouterOverview,
+} from "@/features/privacy-router/api";
 import {
   readRecentSkillKeys,
   recordRecentSkillKey,
@@ -46,6 +56,7 @@ import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -89,6 +100,11 @@ import {
   setRecoveredEditDraftStatus,
   subscribeRecoveredEditDraft,
 } from "./edit-recovery-lingerx/edit-target-recovery-store";
+import {
+  consumePendingVerificationFollowUp,
+  getPendingVerificationFollowUp,
+  subscribePendingVerificationFollowUp,
+} from "../verification-rollup-lingerx/verification-rollup-followup-store";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
@@ -187,6 +203,11 @@ const RoomAirlockDecisionBanner = lazy(async () => ({
     .RoomAirlockDecisionBanner,
 }));
 
+const AirlockManualContinueBanner = lazy(async () => ({
+  default: (await import("@/features/local-jury/airlock-room-feedback"))
+    .AirlockManualContinueBanner,
+}));
+
 const JuryComposerDialog = lazy(async () => ({
   default: (await import("@/features/local-jury/jury-composer-dialog"))
     .JuryComposerDialog,
@@ -275,6 +296,7 @@ export function RoomChatComposerSection({
 }: RoomChatComposerSectionProps) {
   const t = useT();
   const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const completed = mode?.completed;
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
   const [hasFiles, setHasFiles] = useState(false);
@@ -634,6 +656,51 @@ export function RoomChatComposerSection({
     getEditRecoverySnapshot,
     getEditRecoverySnapshot,
   );
+
+  const verificationFollowUpScope = useMemo(
+    () => ({
+      accountId: draftScope.accountId,
+      roomId: draftScope.roomId,
+      tenantId,
+    }),
+    [draftScope.accountId, draftScope.roomId, tenantId],
+  );
+  const subscribeVerificationFollowUp = useCallback(
+    (listener: () => void) =>
+      subscribePendingVerificationFollowUp(verificationFollowUpScope, listener),
+    [verificationFollowUpScope],
+  );
+  const getVerificationFollowUpSnapshot = useCallback(
+    () => getPendingVerificationFollowUp(verificationFollowUpScope),
+    [verificationFollowUpScope],
+  );
+  const pendingVerificationFollowUp = useSyncExternalStore(
+    subscribeVerificationFollowUp,
+    getVerificationFollowUpSnapshot,
+    getVerificationFollowUpSnapshot,
+  );
+
+  useEffect(() => {
+    if (!pendingVerificationFollowUp || !canComposeInRoom) return;
+    const consumed = consumePendingVerificationFollowUp(
+      verificationFollowUpScope,
+      pendingVerificationFollowUp.id,
+    );
+    if (!consumed) return;
+    if (
+      !interactions.selectedContextMessages.some(
+        (item) => item.id === consumed.message.id,
+      )
+    ) {
+      interactions.holdReply(consumed.message);
+    }
+    interactions.composerRef.current?.focus();
+  }, [
+    canComposeInRoom,
+    interactions,
+    pendingVerificationFollowUp,
+    verificationFollowUpScope,
+  ]);
 
   useEffect(() => {
     if (!recoveredEditEntry || recoveredEditEntry.status !== "pending") return;
@@ -1205,65 +1272,84 @@ export function RoomChatComposerSection({
     [interactions.composerRef, privacy, sendGuardedMessage, slashCommands],
   );
 
-  const handleAutoResumeAfterDecision = useCallback(async () => {
-    if (!privacy.allowed()) return;
-    const reversedRuns = [...agentStreaming.runStatuses].reverse();
-    const latestStopped =
-      reversedRuns.find((run) => run.status === "aborted") ??
-      reversedRuns.find((run) => !isRunWorking(run));
-    if (latestStopped && dock.redeliverRoomRun) {
+  const currentRoomIdRef = useRef(roomId);
+  useEffect(() => {
+    currentRoomIdRef.current = roomId;
+  }, [roomId]);
+
+  const [manualContinueNotice, setManualContinueNotice] = useState<
+    (AirlockManualContinueNotice & { readonly shownInRoomId: string }) | null
+  >(null);
+  const handleManualContinueRequired = useCallback(
+    (notice: AirlockManualContinueNotice) => {
+      setManualContinueNotice({
+        ...notice,
+        shownInRoomId: currentRoomIdRef.current,
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    setManualContinueNotice((current) => {
+      if (!current) return null;
+      if (current.originRoomId && current.originRoomId === roomId) {
+        return null;
+      }
+      if (current.shownInRoomId !== roomId) {
+        return null;
+      }
+      return current;
+    });
+  }, [roomId]);
+
+  const handleAutoResumeAfterDecision = useCallback(
+    async (
+      decision: PendingAirlockDecision,
+      receipt: AirlockDecisionReceipt,
+    ): Promise<AirlockAutoResumeResult> => {
+      const initiatedRoomId = roomId;
+      if (!privacy.allowed()) {
+        return {
+          resumed: false,
+          originRoomId: receipt.origin_verified ? receipt.room_id : undefined,
+        };
+      }
+      const resumableRunIds = new Set(
+        agentStreaming.runStatuses
+          .filter((run) => !isRunWorking(run) && Boolean(run.run_id))
+          .map((run) => run.run_id),
+      );
+      const gate = evaluateAirlockAutoResumeGate({
+        decision,
+        receipt,
+        initiatedRoomId,
+        currentRoomId: currentRoomIdRef.current,
+        resumableRunIds,
+      });
+      if (!gate.allowed || !dock.redeliverRoomRun) {
+        return {
+          resumed: false,
+          originRoomId: gate.allowed ? gate.roomId : gate.originRoomId,
+        };
+      }
       try {
-        const result = await dock.redeliverRoomRun(latestStopped.run_id);
-        if (result.status === "redelivered") {
-          return;
+        const result = await dock.redeliverRoomRun(gate.runId);
+        if (
+          result.status === "redelivered" &&
+          currentRoomIdRef.current === initiatedRoomId
+        ) {
+          return { resumed: true };
         }
       } catch {
-        // Fall through to sending a clean resume prompt when redeliver is unavailable.
+        // Fail closed: never fall back to sending a synthetic chat message.
       }
-    }
-    const basePrompt = translate(
-      localJuryEntryMessages.shieldInlineDecisionAutoResumePrompt,
-    );
-    if (room.kind === "direct") {
-      await sendMessage({
-        expectedMembership: privacy.audience,
-        body: basePrompt,
-        files: [],
-        mentions: [],
-      });
-      return;
-    }
-    const targetAgent =
-      (latestStopped
-        ? memberMentionOptions.find(
-            (actor) =>
-              actor.kind === "agent" && actor.id === latestStopped.agent.id,
-          )
-        : undefined) ??
-      memberMentionOptions.find((actor) => actor.kind === "agent");
-    if (targetAgent) {
-      await sendMessage({
-        expectedMembership: privacy.audience,
-        body: `@${targetAgent.display_name} ${basePrompt}`,
-        files: [],
-        mentions: [targetAgent],
-      });
-      return;
-    }
-    await sendMessage({
-      expectedMembership: privacy.audience,
-      body: basePrompt,
-      files: [],
-      mentions: [],
-    });
-  }, [
-    agentStreaming.runStatuses,
-    dock,
-    memberMentionOptions,
-    room.kind,
-    sendMessage,
-    privacy,
-  ]);
+      return {
+        resumed: false,
+        originRoomId: gate.roomId,
+      };
+    },
+    [agentStreaming.runStatuses, dock, privacy, roomId],
+  );
   if (!shareableDocuments.isError && dismissedDocsErrorKey !== undefined) {
     setDismissedDocsErrorKey(undefined);
   }
@@ -1350,11 +1436,25 @@ export function RoomChatComposerSection({
       recordOnboardingMilestone("first_chat");
     }
   }, [hasSent, recordOnboardingMilestone]);
-  const pendingAirlockDecisions = Array.isArray(
-    airlockOverview?.pending_decisions,
-  )
-    ? airlockOverview.pending_decisions
-    : [];
+  const pendingAirlockDecisions = useMemo(
+    () =>
+      filterAirlockDecisionsForRoom(airlockOverview?.pending_decisions, roomId),
+    [airlockOverview?.pending_decisions, roomId],
+  );
+  const manualContinueOriginRoomId =
+    manualContinueNotice?.originRoomId &&
+    manualContinueNotice.originRoomId !== roomId
+      ? manualContinueNotice.originRoomId
+      : undefined;
+  const manualContinueOriginRoomName =
+    manualContinueOriginRoomId &&
+    roomNamesById &&
+    Object.prototype.hasOwnProperty.call(
+      roomNamesById,
+      manualContinueOriginRoomId,
+    )
+      ? roomNamesById[manualContinueOriginRoomId]?.trim() || undefined
+      : undefined;
   const busy = Boolean(
     status === "offline" ||
     status === "reconnecting" ||
@@ -1528,9 +1628,29 @@ export function RoomChatComposerSection({
           <Suspense fallback={null}>
             <RoomAirlockDecisionBanner
               computerId={airlockOverview.computer_id}
+              currentRoomId={roomId}
               decisions={pendingAirlockDecisions}
               onAutoResume={handleAutoResumeAfterDecision}
+              onManualContinueRequired={handleManualContinueRequired}
               tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
+        {manualContinueNotice ? (
+          <Suspense fallback={null}>
+            <AirlockManualContinueBanner
+              onDismiss={() => setManualContinueNotice(null)}
+              onNavigateToOriginRoom={
+                manualContinueOriginRoomId && manualContinueOriginRoomName
+                  ? () => {
+                      setManualContinueNotice(null);
+                      void navigate(
+                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(manualContinueOriginRoomId)}/chat`,
+                      );
+                    }
+                  : undefined
+              }
+              originRoomName={manualContinueOriginRoomName}
             />
           </Suspense>
         ) : null}
@@ -1557,7 +1677,6 @@ export function RoomChatComposerSection({
         {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
         {mode?.simple && (
           <>
-            <mode.Invitation busy={!allowOtherSuggestions} />
             <Suspense fallback={null}>
               <SimpleModeCheckupNotice
                 busy={suggestionBusy}
@@ -1791,6 +1910,7 @@ export function RoomChatComposerSection({
                 </Suspense>
                 <Suspense fallback={null}>
                   <ComposerNetwork
+                    hideWhenIdle={!layoutPolicy.showIdleComposerNetworkPill}
                     localInference={privacyChannel.kind === "local"}
                     model={directAgentRegistration?.runtime?.model ?? undefined}
                     client={client}

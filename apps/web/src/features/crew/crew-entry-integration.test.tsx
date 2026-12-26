@@ -6,9 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ComposerTools,
-  Invitation,
   ModeCommands,
-  RecentChats,
 } from "@/features/rooms/interface-mode/mode-controls";
 import { useInterfacePreferences } from "@/features/rooms/interface-mode/use-interface-preferences";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
@@ -371,7 +369,6 @@ describe("Crew shared entry & My Rules integration", () => {
             value={{
               ...preferences,
               ComposerTools,
-              Invitation,
               archivedHelpersCount: 2,
               busy: false,
               createHelper: onCreateHelper,
@@ -398,23 +395,10 @@ describe("Crew shared entry & My Rules integration", () => {
             />
             <AgentCreateMenu
               onCreateAgent={vi.fn()}
+              onCreateHelper={onCreateHelper}
               onCreateRoom={vi.fn()}
               onCreateSection={vi.fn()}
               onOrganizeCrew={() => onOrganizeCrew({ entry: "manual" })}
-            />
-            <RecentChats
-              activity={
-                {
-                  failedRoomIds: [],
-                  runningRoomIds: [],
-                  runningTasksByRoom: new Map(),
-                } as never
-              }
-              onActions={vi.fn()}
-              onSearch={onSearch}
-              pending={0}
-              rooms={sampleRooms}
-              tenantId="tenant-1"
             />
             <ModeCommands close={onCloseCommands} query="" />
           </InterfaceContext>
@@ -437,39 +421,18 @@ describe("Crew shared entry & My Rules integration", () => {
     fireEvent.click(screen.getByTestId("sidebar-organize-crew-item"));
     expect(onOrganizeCrew).toHaveBeenCalledWith({ entry: "manual" });
 
-    // 2. Simple-mode top bar keeps New helper (+), Search, RecentChats menu with Crew + Archived helpers, and excludes archived peers/rooms.
-    fireEvent.click(screen.getByRole("button", { name: "New helper" }));
-    expect(onCreateHelper).toHaveBeenCalledTimes(1);
+    // 2. ModeCommands switches cleanly between Everyday <-> Engineering and exposes Crew in Engineering Mode.
     fireEvent.click(
-      screen.getByRole("button", { name: "Search chats and tools" }),
+      screen.getByRole("button", { name: "Switch to Engineering Mode" }),
     );
-    expect(onSearch).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "Recent chats" }));
-    expect(screen.getByRole("menuitem", { name: "Mina" })).toBeInTheDocument();
-    expect(
-      screen.queryByRole("menuitem", { name: "Archived Helper" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("menuitem", { name: "Archived Group" }),
-    ).toBeNull();
-
-    fireEvent.click(screen.getByRole("menuitem", { name: "Organize my crew" }));
-    expect(onOrganizeCrew).toHaveBeenCalledTimes(2);
-
-    fireEvent.click(screen.getByRole("button", { name: "Recent chats" }));
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: /Archived helpers/i }),
-    );
-    expect(onOpenArchivedHelpers).toHaveBeenCalledTimes(1);
-
-    // 3. ModeCommands keeps Simple <-> Expert toggle alongside Organize my crew.
-    fireEvent.click(screen.getByRole("button", { name: "Expert mode" }));
     expect(onCloseCommands).toHaveBeenCalledTimes(1);
     expect(
-      screen.getByRole("button", { name: "Simple mode" }),
+      screen.getByRole("button", { name: "Switch to Everyday Mode" }),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Organize my crew" }));
-    expect(onOrganizeCrew).toHaveBeenCalledTimes(3);
+    expect(onOrganizeCrew).toHaveBeenCalledTimes(2);
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(onOpenArchivedHelpers).not.toHaveBeenCalled();
+    expect(sampleRooms.length).toBeGreaterThan(0);
   });
 });

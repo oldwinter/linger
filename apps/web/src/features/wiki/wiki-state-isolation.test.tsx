@@ -335,15 +335,13 @@ describe("Wiki domain cross-tenant and cross-entity state isolation", () => {
 
     expect(await screen.findByText("Proposal tenant-a")).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.proposalsAddNoteAction) }),
+      screen.getByRole("button", { name: /^Add decision note for / }),
     );
     fireEvent.change(
       screen.getByLabelText(translate(m.proposalsDecisionNoteLabel)),
       { target: { value: "Tenant A review note" } },
     );
-    fireEvent.click(
-      screen.getByRole("button", { name: translate(m.proposalsAcceptAction) }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: /^Accept proposal:/ }));
 
     // Switch to Tenant B while Tenant A decision is in flight.
     rerender(

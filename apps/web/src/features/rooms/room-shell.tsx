@@ -49,6 +49,7 @@ import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import { DeveloperModeProvider } from "@/features/developer-mode/developer-mode-context";
 import { DeveloperDebugPanelHost } from "@/features/developer-mode/developer-mode-host";
+import { readExperimentalFeatures } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
@@ -85,12 +86,8 @@ import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
-import {
-  PreviewBar,
-  SimpleNonChatBar,
-  ComposerTools,
-  Invitation,
-} from "./interface-mode/mode-controls";
+import { EngineeringRouteBanner } from "./interface-mode/engineering-route-banner";
+import { ComposerTools } from "./interface-mode/mode-controls";
 import { useActionCenterShortcut } from "./action-center-shortcut";
 import {
   OPEN_ACTION_CENTER_EVENT,
@@ -813,16 +810,14 @@ function RoomShellContent({
     },
   );
   const syncMobileDrawerForActionCenter = useCallback(() => {
-    if (simpleMode) {
-      setMobileNavigationOpen(false);
-    } else if (
+    if (
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(width < 48rem)").matches
     ) {
       setMobileNavigationOpen(true);
     }
-  }, [simpleMode]);
+  }, []);
   useActionCenterShortcut(
     () => {
       if (actionCenterOpen) {
@@ -1086,13 +1081,15 @@ function RoomShellContent({
   useEffect(() => {
     if (inert) return;
     function onKeyDown(event: KeyboardEvent) {
+      const tower =
+        event.shiftKey && event.key.toLowerCase() === "o" && !event.repeat;
       if (
+        event.defaultPrevented ||
         !(event.metaKey || event.ctrlKey) ||
         event.altKey ||
-        event.shiftKey ||
         event.isComposing ||
         event.keyCode === 229 ||
-        event.key !== ","
+        (!tower && (event.shiftKey || event.key !== ","))
       ) {
         return;
       }
@@ -1100,7 +1097,10 @@ function RoomShellContent({
         onShortcutsSettings ||
         isEditableEventTarget(event.target) ||
         isEditableEventTarget(document.activeElement) ||
-        hasOpenModalDialog()
+        hasOpenModalDialog() ||
+        (tower &&
+          (document.querySelector('[data-activity-popover-open="true"]') ||
+            !readExperimentalFeatures(identity.account.id)["live-studio"]))
       ) {
         return;
       }
@@ -1110,11 +1110,27 @@ function RoomShellContent({
       closeGlobalSearch();
       setCreateRoomOpen(false);
       setMobileNavigationOpen(false);
-      void navigate(`/t/${tenantId}/settings/general`);
+      const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
+      void navigate(
+        tower
+          ? location.pathname === studio && location.hash === "#tower"
+            ? studio
+            : studio + "#tower"
+          : `/t/${tenantId}/settings/general`,
+      );
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closeGlobalSearch, inert, navigate, onShortcutsSettings, tenantId]);
+  }, [
+    closeGlobalSearch,
+    identity.account.id,
+    inert,
+    location.hash,
+    location.pathname,
+    navigate,
+    onShortcutsSettings,
+    tenantId,
+  ]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);
@@ -1171,9 +1187,7 @@ function RoomShellContent({
             currentActorId={currentActorId}
           />
           <div
-            data-interface={
-              simpleMode ? "simple" : preferences.preview ? "preview" : "expert"
-            }
+            data-interface={simpleMode ? "simple" : "expert"}
             className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-app-canvas text-app-ink"
             inert={inert}
           >
@@ -1260,9 +1274,9 @@ function RoomShellContent({
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-                  {/* SettingsLayout renders its own SimpleSettingsReturnBar; suppress
-                    SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
-                  {settingsOpen ? null : <SimpleNonChatBar />}
+                  {settingsOpen ? null : (
+                    <EngineeringRouteBanner tenantId={tenantId} />
+                  )}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
                   <WrappedBanner />
                   {onConnectComputer ? (
@@ -1325,7 +1339,6 @@ function RoomShellContent({
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
                 ) : null}
-                <PreviewBar />
                 <TearOffHost tenantId={tenantId} rooms={tearOffRooms} />
                 <BotFmMiniBar
                   needsYouCount={needsYouCount}
@@ -1413,7 +1426,6 @@ function RoomShellContent({
         explore: exploreWorkspace,
         returnToChat,
         ComposerTools,
-        Invitation,
         anotherMeRoomId,
         openCrewOrganizer,
         renderCrewProactiveCard:

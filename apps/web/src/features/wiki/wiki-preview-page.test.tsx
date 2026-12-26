@@ -397,7 +397,7 @@ it("passes pageResource to preview documents and preserves #L line hashes on cro
     },
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
   await waitFor(() => {
     expect(createdCorrections).toHaveLength(1);
   });
