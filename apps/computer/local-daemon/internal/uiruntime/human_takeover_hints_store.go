@@ -279,16 +279,42 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 		return CUAHintEntry{}, ErrCUAHintInvalid
 	}
 
-	// Fail-closed privacy re-check right before persistence.
+	// Fail-closed privacy re-check right before persistence on both the raw
+	// untruncated fields (so exclusion keywords or secrets past truncation caps
+	// cannot slip through) and the normalized values.
+	rawProbe := &TakeoverBoundarySnapshot{
+		AppBundleID: entry.AppBundleID,
+		AppName:     entry.AppName,
+		WindowTitle: entry.WindowTitlePattern,
+		Elements: []TakeoverAXElementSummary{
+			{Role: "AXStaticText", Title: entry.ConciseHint},
+		},
+	}
+	if d := EvaluateTakeoverSnapshotPrivacy(rawProbe, exclusions); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if d := evaluateTakeoverSummaryTextPrivacy(entry.ConciseHint); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if matchesPrivacyExclusionText(entry.ConciseHint, exclusions) {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+
 	probe := &TakeoverBoundarySnapshot{
 		AppBundleID: bundleID,
 		AppName:     appName,
 		WindowTitle: windowPat,
+		Elements: []TakeoverAXElementSummary{
+			{Role: "AXStaticText", Title: hint},
+		},
 	}
 	if d := EvaluateTakeoverSnapshotPrivacy(probe, exclusions); d.Sensitive {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
 	if d := evaluateTakeoverSummaryTextPrivacy(hint); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if matchesPrivacyExclusionText(hint, exclusions) {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
 
@@ -469,7 +495,8 @@ func (s *CUAHintsStore) MatchForWindow(
 		if !strings.EqualFold(strings.TrimSpace(item.AppBundleID), normBundle) {
 			continue
 		}
-		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive {
+		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive ||
+			matchesPrivacyExclusionText(item.ConciseHint, exclusions) {
 			continue
 		}
 		if EvaluateTakeoverSnapshotPrivacy(&TakeoverBoundarySnapshot{

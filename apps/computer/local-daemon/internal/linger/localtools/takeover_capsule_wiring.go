@@ -31,11 +31,13 @@ var cuaHintsWorkspaceIndexMu sync.Mutex
 var (
 	// Matches concise AX summary lines produced by CUA observations, e.g.
 	// `[12] AXButton "Apply Filter" [enabled]` or `[4] AXSecureTextField "Password"`.
-	observedAXRowPattern = regexp.MustCompile(`^\s*(?:-\s+)?(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]{1,160})"`)
+	// Captures full untruncated titles so downstream privacy evaluation sees the
+	// entire text before SanitizeTakeoverBoundarySnapshot applies display bounds.
+	observedAXRowPattern = regexp.MustCompile(`^\s*(?:-\s+)?(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]+)"`)
 	// Matches optional bracketed state tags like `[selected]` / `[checked]` / `[expanded]`.
 	observedAXStatePattern = regexp.MustCompile(`\[(selected|checked|unchecked|expanded|collapsed|active|disabled|enabled|focused|secure)\]`)
 	// Matches leading window header like `Window "BI Report"`, `- Window "Save As"`, or `window="BI Report"`.
-	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:-\s+)?(?:\[\d+\]\s*)?(?:window(?:\s+title)?|AXWindow)\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
+	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:-\s+)?(?:\[\d+\]\s*)?(?:window(?:\s+title)?|AXWindow)\s*(?:=|:|\s)\s*"([^"\n]+)"`)
 	// Detects secure/password AX roles even when the element has an empty or
 	// omitted title (e.g. `[4] AXSecureTextField ""` or `[4] AXSecureTextField [focused]`).
 	observedSecureLinePattern = regexp.MustCompile(`(?i)\b(axsecuretextfield|securetextfield|secure_text_field|axpasswordfield|passwordfield)\b|input\[type=["']?password["']?\]|\[secure\]`)
@@ -463,7 +465,16 @@ func (m *Manager) recordObservedTakeoverBoundary(opID string, snap uiruntime.Tak
 		// strictly scoped to their owning operation.
 		return
 	}
+	var exclusions []uiruntime.PrivacyExclusionRule
+	if m.humanTakeover != nil {
+		exclusions = m.humanTakeover.EffectivePrivacyExclusions()
+	}
+	rawSensitive := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snap, exclusions).Sensitive
 	sanitized := uiruntime.SanitizeTakeoverBoundarySnapshot(snap)
+	if rawSensitive {
+		sanitized.IsSecureFocused = true
+		sanitized.Elements = nil
+	}
 	if sanitized.AppBundleID == "" && sanitized.WindowTitle == "" && !sanitized.IsSecureFocused && !sanitized.HasSecureElement && !sanitized.IsPrivateWindow {
 		return
 	}
@@ -505,25 +516,38 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 
 	live, hasLive := probeLiveForegroundBoundary(ctx)
 	if hasLive {
-		live = uiruntime.SanitizeTakeoverBoundarySnapshot(live)
+		liveBundle := strings.TrimSpace(live.AppBundleID)
+		liveName := strings.TrimSpace(live.AppName)
+		liveTitle := strings.TrimSpace(live.WindowTitle)
 		if !hasCached {
-			if strings.TrimSpace(live.WindowTitle) == "" {
+			if liveTitle == "" {
 				live.IsSecureFocused = true
 			}
 			return live, nil
 		}
-		sameApp := strings.EqualFold(strings.TrimSpace(live.AppBundleID), strings.TrimSpace(cached.AppBundleID))
-		if !sameApp && strings.TrimSpace(live.AppBundleID) != "" {
+		cachedBundle := strings.TrimSpace(cached.AppBundleID)
+		// When live AppBundleID is missing, never overwrite live AppName or
+		// WindowTitle with stale cached app metadata — treat missing bundle ID
+		// conservatively so cached browser identity can never mask a sensitive
+		// foreground app (e.g., 1Password).
+		if liveBundle == "" {
+			if liveTitle == "" || liveName == "" {
+				live.IsSecureFocused = true
+			}
+			return live, nil
+		}
+		sameApp := cachedBundle != "" && strings.EqualFold(liveBundle, cachedBundle)
+		if !sameApp {
 			// User switched foreground apps during takeover (e.g. to a
 			// password manager, banking app, or Privacy Shield excluded app).
 			// Return live boundary directly so the privacy fuse evaluates the
 			// actual active app instead of stale pre-takeover CUA context.
-			if strings.TrimSpace(live.WindowTitle) == "" {
+			if liveTitle == "" {
 				live.IsSecureFocused = true
 			}
 			return live, nil
 		}
-		if strings.TrimSpace(live.WindowTitle) == "" {
+		if liveTitle == "" {
 			// Fail closed: an unreadable/empty foreground window title on the
 			// same app cannot prove the user did not switch to an Incognito,
 			// InPrivate, vault, or banking tab/window. Drop stale cached title
@@ -535,10 +559,8 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 			}, nil
 		}
 		merged := cached
-		if live.AppBundleID != "" && merged.AppBundleID == "" {
-			merged.AppBundleID = live.AppBundleID
-		}
-		if live.AppName != "" && merged.AppName == "" {
+		merged.AppBundleID = live.AppBundleID
+		if liveName != "" {
 			merged.AppName = live.AppName
 		}
 		if live.IsSecureFocused {
@@ -550,7 +572,10 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 		if live.IsPrivateWindow {
 			merged.IsPrivateWindow = true
 		}
-		if !strings.EqualFold(strings.TrimSpace(live.WindowTitle), strings.TrimSpace(cached.WindowTitle)) {
+		if strings.TrimSpace(live.BrowserURL) != "" {
+			merged.BrowserURL = live.BrowserURL
+		}
+		if !strings.EqualFold(liveTitle, strings.TrimSpace(cached.WindowTitle)) {
 			// Window/tab changed (e.g. Incognito/Private window or navigated
 			// view): drop stale AX elements from the previous window.
 			merged.Elements = nil
@@ -853,7 +878,7 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 		return nil, isSecureFocused
 	}
 	lines := strings.Split(body, "\n")
-	elements := make([]uiruntime.TakeoverAXElementSummary, 0, min(len(lines), uiruntime.MaxTakeoverBoundaryElements))
+	elements := make([]uiruntime.TakeoverAXElementSummary, 0, len(lines))
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -864,16 +889,19 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 		// `[4] AXSecureTextField [focused]` ALWAYS trip the privacy fuse.
 		if observedSecureLinePattern.MatchString(line) {
 			isSecureFocused = true
-			if len(elements) < uiruntime.MaxTakeoverBoundaryElements {
-				elements = append(elements, uiruntime.TakeoverAXElementSummary{
-					Role:     "AXSecureTextField",
-					IsSecure: true,
-				})
-			}
+			elements = append(elements, uiruntime.TakeoverAXElementSummary{
+				Role:     "AXSecureTextField",
+				IsSecure: true,
+			})
 			continue
 		}
 		m := observedAXRowPattern.FindStringSubmatch(line)
 		if len(m) < 3 {
+			if uiruntime.EvaluateTakeoverSnapshotPrivacy(&uiruntime.TakeoverBoundarySnapshot{
+				Elements: []uiruntime.TakeoverAXElementSummary{{Role: "AXStaticText", Title: stripNonPrintables(line)}},
+			}, nil).Sensitive {
+				isSecureFocused = true
+			}
 			continue
 		}
 		role := strings.TrimSpace(m[1])
@@ -888,15 +916,10 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 		secure := state == "secure" || strings.Contains(strings.ToLower(role), "secure") || strings.Contains(strings.ToLower(role), "password")
 		if secure {
 			isSecureFocused = true
-			if len(elements) < uiruntime.MaxTakeoverBoundaryElements {
-				elements = append(elements, uiruntime.TakeoverAXElementSummary{
-					Role:     role,
-					IsSecure: true,
-				})
-			}
-			continue
-		}
-		if len(elements) >= uiruntime.MaxTakeoverBoundaryElements {
+			elements = append(elements, uiruntime.TakeoverAXElementSummary{
+				Role:     role,
+				IsSecure: true,
+			})
 			continue
 		}
 		elements = append(elements, uiruntime.TakeoverAXElementSummary{

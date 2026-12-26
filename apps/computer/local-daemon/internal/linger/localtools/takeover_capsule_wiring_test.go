@@ -1025,3 +1025,138 @@ func TestTakeoverCapsule_P2_6_LockScreenAndAirgapFailClosed(t *testing.T) {
 		})
 	})
 }
+
+func TestTakeoverCapsule_EmptyBundleIDDoesNotOverwriteLiveSensitiveAppName(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var currentLive atomic.Value
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+	})
+	restoreProbe := setTakeoverLiveForegroundProbeForTest(func(_ context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
+		v, ok := currentLive.Load().(uiruntime.TakeoverBoundarySnapshot)
+		return v, ok
+	})
+	defer restoreProbe()
+
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatalf("Manager New failed: %v", err)
+	}
+	defer m.Close()
+
+	ht := m.HumanTakeover()
+	op := &operation{manager: m, htOpID: "op-empty-bundle"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  op.humanTakeoverOpID(),
+		RoomID:       "room-empty-bundle",
+		AgentID:      "agent-empty-bundle",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	m.recordObservedTakeoverBoundary(op.humanTakeoverOpID(), uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+		Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Refresh"}},
+	})
+
+	// Foreground probe returns empty AppBundleID with sensitive live AppName "1Password".
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "",
+		AppName:     "1Password",
+		WindowTitle: "Main Vault",
+	})
+
+	captured, err := m.captureTakeoverBoundarySnapshot(context.Background(), uiruntime.HumanTakeoverOperation{
+		OperationID: op.humanTakeoverOpID(),
+		RoomID:      "room-empty-bundle",
+	})
+	if err != nil {
+		t.Fatalf("captureTakeoverBoundarySnapshot failed: %v", err)
+	}
+	if captured.AppName != "1Password" {
+		t.Fatalf("expected live AppName \"1Password\" to be preserved, got %+v", captured)
+	}
+	if captured.AppBundleID != "" {
+		t.Fatalf("expected empty live AppBundleID not to be overwritten by cached Chrome bundle, got %+v", captured)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&captured, nil); !d.Sensitive {
+		t.Fatalf("expected EvaluateTakeoverSnapshotPrivacy Sensitive=true for live 1Password, got %+v (snap=%+v)", d, captured)
+	}
+
+	// Full takeover cycle: pause on benign Chrome, switch to empty-bundle 1Password, resume.
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+	})
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "",
+		AppName:     "1Password",
+		WindowTitle: "Main Vault",
+	})
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	snap := ht.Snapshot()
+	if snap.PendingCapsule != nil {
+		t.Fatalf("expected nil PendingCapsule when foreground is empty-bundle 1Password, got %+v", snap.PendingCapsule)
+	}
+	if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+	}
+	if ht.SensitiveSkippedCount() != 1 {
+		t.Fatalf("expected SensitiveSkippedCount=1, got %d", ht.SensitiveSkippedCount())
+	}
+}
+
+func TestTakeoverCapsule_ObservedAXParserPreservesPrivacyBeyondLimits(t *testing.T) {
+	t.Parallel()
+
+	var treeLines strings.Builder
+	longWindowTitle := strings.Repeat("Quarterly Operations Report ", 7) + " - Google Chrome - Incognito"
+	treeLines.WriteString("Window \"" + longWindowTitle + "\"\n")
+	for i := 0; i < 20; i++ {
+		treeLines.WriteString("  - [1] AXButton \"Toolbar Item\"\n")
+	}
+	treeLines.WriteString("  - [21] AXStaticText \"Enter 2FA OTP verification code\"\n")
+	treeLines.WriteString("  - [22] AXStaticText \"Master Password sk-proj-secret1234567890\"\n")
+
+	payload, err := json.Marshal(map[string]any{"text": treeLines.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	title, _, _, _ := extractWindowTitleFromToolCall(nil, payload)
+	if !strings.Contains(title, "Incognito") {
+		t.Fatalf("expected full window title containing Incognito, got %q", title)
+	}
+
+	rows, secure := parseObservedAXElementsFromResult(payload)
+	snap := uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID:      "com.google.chrome",
+		AppName:          "Google Chrome",
+		WindowTitle:      "Operations Dashboard",
+		Elements:         rows,
+		IsSecureFocused:  secure,
+		HasSecureElement: secure,
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snap, nil); !d.Sensitive {
+		t.Fatalf("expected parsed AX elements beyond index 20 to trip privacy fuse, got %+v (len=%d, secure=%v)", d, len(rows), secure)
+	}
+}

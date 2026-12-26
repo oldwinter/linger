@@ -289,6 +289,11 @@ type HumanTakeoverController struct {
 	// Lock order: prefsMu -> mu (never reversed).
 	prefsMu sync.Mutex
 
+	// capsulePersistMu serializes RememberTakeoverCapsule disk writes against
+	// concurrent privacy exclusion updates and capsule dismissals.
+	// Lock order: capsulePersistMu -> mu (never reversed).
+	capsulePersistMu sync.Mutex
+
 	mu                     sync.Mutex
 	closed                 bool
 	prefs                  HumanTakeoverPrefs
@@ -360,6 +365,8 @@ type HumanTakeoverController struct {
 	// Co-driving takeover demonstration capsule state (guarded by mu).
 	privacyExclusions     []PrivacyExclusionRule
 	privacyFailClosed     bool
+	privacyGeneration     uint64
+	capsuleDismissGen     uint64
 	awaitingFreshObs      map[string]*awaitingFreshObsSlot
 	pendingCapsule        *pendingCapsuleRecord
 	roomPendingCapsules   map[string]*pendingCapsuleRecord

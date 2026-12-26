@@ -187,9 +187,10 @@ var (
 
 // SanitizeTakeoverBoundarySnapshot enforces read-only bounds on a boundary
 // snapshot (max 20 visible elements, stripped control characters, dropped
-// secure element titles/labels while retaining HasSecureElement so the privacy
-// fuse always trips).
+// secure element titles/labels while retaining HasSecureElement/IsPrivateWindow
+// so the privacy fuse always trips even after truncation or sampling).
 func SanitizeTakeoverBoundarySnapshot(raw TakeoverBoundarySnapshot) TakeoverBoundarySnapshot {
+	rawDecision := EvaluateTakeoverSnapshotPrivacy(&raw, nil)
 	out := TakeoverBoundarySnapshot{
 		AppBundleID:      sanitizeTakeoverInlineText(raw.AppBundleID, maxTakeoverFieldRunes),
 		AppName:          sanitizeTakeoverInlineText(raw.AppName, maxTakeoverFieldRunes),
@@ -199,6 +200,13 @@ func SanitizeTakeoverBoundarySnapshot(raw TakeoverBoundarySnapshot) TakeoverBoun
 		IsPrivateWindow:  raw.IsPrivateWindow,
 		BrowserURL:       sanitizeTakeoverInlineText(raw.BrowserURL, 512),
 		CapturedAt:       raw.CapturedAt,
+	}
+	if rawDecision.Sensitive {
+		if rawDecision.Reason == "private_window" {
+			out.IsPrivateWindow = true
+		} else {
+			out.HasSecureElement = true
+		}
 	}
 	if len(raw.Elements) == 0 {
 		return out
@@ -283,6 +291,11 @@ func EvaluateTakeoverSnapshotPrivacy(
 	for _, el := range snap.Elements {
 		if el.IsSecure || isSecureAXRole(el.Role) {
 			return TakeoverPrivacyDecision{Sensitive: true, Reason: "secure_input_field"}
+		}
+		if matchesPrivacyExclusionText(el.Title, exclusions) ||
+			matchesPrivacyExclusionText(el.Label, exclusions) ||
+			matchesPrivacyExclusionText(el.State, exclusions) {
+			return TakeoverPrivacyDecision{Sensitive: true, Reason: "privacy_shield_exclusion"}
 		}
 		if matchesAnyPattern(el.Title, takeoverSensitiveBrandPatterns) ||
 			matchesAnyPattern(el.Label, takeoverSensitiveBrandPatterns) {
@@ -390,6 +403,10 @@ func isSensitiveAppIdentity(bundleID, appName string) bool {
 		}
 	}
 	return false
+}
+
+func matchesPrivacyExclusionText(text string, rules []PrivacyExclusionRule) bool {
+	return matchesPrivacyExclusionRules("", "", text, "", rules)
 }
 
 func matchesPrivacyExclusionRules(bundleID, appName, windowTitle, browserURL string, rules []PrivacyExclusionRule) bool {
