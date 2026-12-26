@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -391,9 +392,9 @@ func TestKitUpdaterIncompatibleManifestSurfacesReasonAndMinLinger(t *testing.T) 
 		wantMinLinger string
 	}{
 		{
-			name: "unsupported cliContract major 5",
+			name: "unsupported cliContract major 6",
 			customize: func(doc map[string]any) {
-				doc["compatibility"].(map[string]any)["cliContract"] = "5.0"
+				doc["compatibility"].(map[string]any)["cliContract"] = "6.0"
 			},
 			wantReason:    string(ErrCodeIncompatibleCLIContract),
 			wantMinLinger: "0.2.2",
@@ -1391,21 +1392,37 @@ func TestKitUpdaterManualRollbackRestoresPreviousAndBundled(t *testing.T) {
 	})
 	defer updater.Close()
 
+	startPrefetch := func() context.Context {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		lib.mu.Lock()
+		lib.prefetchCancel = cancel
+		lib.mu.Unlock()
+		return ctx
+	}
+	prefetch := startPrefetch()
 	// Apply dev115, then dev118 (so active.json.Previous == dev115).
 	if st, err := updater.Apply(context.Background(), KitApplyOptions{}); err != nil || st.CurrentVersion != "0.1.0.dev115" {
 		t.Fatalf("Apply v115: st=%+v err=%v", st, err)
 	}
 	v115Py := env.handle.Current().Python
+	if prefetch.Err() == nil {
+		t.Fatal("apply did not cancel engine prefetch")
+	}
 
 	stage.Store(1)
 	if st, err := updater.Apply(context.Background(), KitApplyOptions{}); err != nil || st.CurrentVersion != "0.1.0.dev118" {
 		t.Fatalf("Apply v118: st=%+v err=%v", st, err)
 	}
 
+	prefetch = startPrefetch()
 	// First Rollback: v118 -> v115 (previous active snapshot).
 	st, err := updater.Rollback(context.Background())
 	if err != nil {
 		t.Fatalf("Rollback v118->v115: %v", err)
+	}
+	if prefetch.Err() == nil {
+		t.Fatal("rollback did not cancel engine prefetch")
 	}
 	if st.State != KitUpdateStateRolledBack || st.RolledBackFrom != "0.1.0.dev118" || st.RolledBackTo != "0.1.0.dev115" || st.CurrentOrigin != KitOriginActive {
 		t.Fatalf("unexpected rollback status: %+v", st)
@@ -1497,7 +1514,15 @@ func TestKitUpdaterDevOverrideDisabledAndDismiss(t *testing.T) {
 
 func TestKitUpdaterRollbackAcrossRestartPreservesBundledBaseline(t *testing.T) {
 	t.Parallel()
+	t.Run("active", func(t *testing.T) { testBundledRollbackAcrossRestart(t, false) })
+	t.Run("deferred", func(t *testing.T) { testBundledRollbackAcrossRestart(t, true) })
+}
+
+func testBundledRollbackAcrossRestart(t *testing.T, deferred bool) {
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	if deferred {
+		env.handle.DeferInference()
+	}
 	v2Arch := buildRunnableKitArchive(t, "0.1.0.dev120", strings.Repeat("2", 40), fakeKitPythonConfig{})
 	rawV2, sigV2 := signKitManifestForArchive(t, env.signer, KitChannelNext, 120, v2Arch, nil, nil)
 
@@ -1940,7 +1965,7 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 		t.Fatal("Close() returned before in-flight Apply status cleanup finished")
 	}
 	updater.mu.Lock()
-	busy := updater.opBusy
+	busy := updater.opDone != nil
 	updater.mu.Unlock()
 	if busy {
 		t.Fatal("Close() returned before in-flight Apply released updater op")
@@ -3197,7 +3222,9 @@ func TestKitUpdaterChannelFeedPersistsChannelSourceAndRollbackPreservesSource(t 
 			return
 		}
 		switch r.URL.Path {
-		case "/cli/localmodels/channels/v4/next/manifest.json", "/cli/localmodels/channels/next/manifest.json":
+		case "/cli/localmodels/channels/v5/next/manifest.json",
+			"/cli/localmodels/channels/v4/next/manifest.json",
+			"/cli/localmodels/channels/next/manifest.json":
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		case "/@simplexai/localmodels/next":
 			_, _ = w.Write([]byte(`{"name":"@simplexai/localmodels","version":"0.1.0-dev.121"}`))
@@ -3312,13 +3339,13 @@ func TestKitUpdaterCurrentEffectiveRegionReadsInstallerCacheAndIgnoresLocalmodel
 
 	// $LOCALMODELS_STATE/region.json and non-user legacy runtime/region.json are ignored.
 	writeRegion(filepath.Join(env.stateDir, "region.json"), map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
 	})
 	writeRegion(LegacyRuntimeRegionFile(env.stateDir), map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -3330,7 +3357,7 @@ func TestKitUpdaterCurrentEffectiveRegionReadsInstallerCacheAndIgnoresLocalmodel
 	// Linger's installer/region.json probe drives KitUpdater's mirror ordering
 	// even when Desktop injects HTTPS_PROXY into the daemon environment.
 	writeRegion(InstallerRegionFile(env.stateDir), map[string]any{
-		"schema":      installerRegionSchema,
+		"schema":      artifact.InstallerRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -3574,7 +3601,7 @@ func TestKitUpdaterVerifyLiveSwapCatchesSilentCatalogWipeout(t *testing.T) {
 					}
 					observeMu.Unlock()
 					if isTracking && lib != nil {
-						piCatalog.Merge([]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready"}}, nil, lib.Snapshot())
+						piCatalog.Merge([]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready"}}, nil, PiCapabilities{}, lib.Snapshot())
 					}
 				},
 				WithPiSettingsSync: func(fn func()) {
@@ -3598,7 +3625,7 @@ func TestKitUpdaterVerifyLiveSwapCatchesSilentCatalogWipeout(t *testing.T) {
 				t.Fatalf("expected populated pre-swap library with 1 model, got %+v", initial)
 			}
 			// Seed pi-catalog.json with the loaded model and verify models.json exists.
-			piCatalog.Merge(basePiDiag, nil, &initial)
+			piCatalog.Merge(basePiDiag, nil, PiCapabilities{}, &initial)
 			if data, err := os.ReadFile(modelsJSONPath); err != nil || !strings.Contains(string(data), "localmodels-lib-qwen3-4b") {
 				t.Fatalf("expected pre-swap models.json to contain localmodels-lib-qwen3-4b, err=%v data=%q", err, string(data))
 			}
@@ -4377,7 +4404,7 @@ func TestKitUpdaterHTTP403And404NeverFallbackToNpmDistTags(t *testing.T) {
 					}
 					return
 				}
-				if strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v4/") {
+				if strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v4/") || strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v5/") {
 					if tc.v4TransportError {
 						closeConn(w)
 						return

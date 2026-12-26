@@ -44,6 +44,10 @@ func (g *guardedRestartingLocalModels) setPending(pending bool) {
 	}
 }
 
+func (g *guardedRestartingLocalModels) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+
 func (g *guardedRestartingLocalModels) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
 	return nil, true
 }

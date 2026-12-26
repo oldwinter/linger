@@ -16,7 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
@@ -492,13 +492,13 @@ func TestResolveSearchRegionConsultsInstallerRegionAndResolvesOnce(t *testing.T)
 
 	// $LOCALMODELS_STATE/region.json and non-user legacy runtime/region.json are ignored.
 	writeRegion(t, localmodelsPath, map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
 	})
 	writeRegion(t, legacyPath, map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -518,7 +518,7 @@ func TestResolveSearchRegionConsultsInstallerRegionAndResolvesOnce(t *testing.T)
 
 	// Linger's installer/region.json resolves cn for explicit RegionFile or absolute stateDir.
 	writeRegion(t, installerPath, map[string]any{
-		"schema":      installerRegionSchema,
+		"schema":      artifact.InstallerRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -565,7 +565,7 @@ func TestResolveSearchRegionConsultsInstallerRegionAndResolvesOnce(t *testing.T)
 	foreignHome := t.TempDir()
 	foreignState := filepath.Join(foreignHome, "runtime", "localmodels", "state")
 	writeRegion(t, LegacyRuntimeRegionFile(foreignState), map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "global",
 		"resolved_at": now.Add(-24 * time.Hour).Format(time.RFC3339Nano),
 		"method":      "user",
@@ -579,13 +579,13 @@ func TestResolveSearchRegionConsultsInstallerRegionAndResolvesOnce(t *testing.T)
 
 	// Legacy method:user in runtime/region.json outranks installer probe and drives SearchCustomHub once.
 	writeRegion(t, installerPath, map[string]any{
-		"schema":      installerRegionSchema,
+		"schema":      artifact.InstallerRegionSchema,
 		"region":      "global",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
 	})
 	writeRegion(t, legacyPath, map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Add(-48 * time.Hour).Format(time.RFC3339Nano),
 		"method":      "user",

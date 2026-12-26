@@ -942,7 +942,7 @@
     "installMilestonesLabel": "安装阶段进度",
     "installStopped": "初始化已停止",
     "installerUnreachable": "无法重新连接到正在进行的安装。",
-    "installingLead": "正在在这台设备上启动本地基础服务，并准备你的第一个 Agent。",
+    "installingLead": "正在这台设备上启动本地基础服务，并准备你的第一个 Agent。",
     "installingRuntime": "正在准备 {runtime}",
     "installingTitle": "正在初始化本地工作区",
     "invalidParts": "路径和端点必须留空，或填写类似 /v1 的路径。",

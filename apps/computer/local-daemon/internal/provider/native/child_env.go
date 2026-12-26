@@ -83,7 +83,7 @@ func childEnvironment(env map[string]string) []string {
 	airgapOn := airgap.Enabled()
 	kept := make(map[string]string, len(env)+2)
 	for key, value := range env {
-		if claudeSessionKey(key) {
+		if claudeSessionKey(key) || strings.EqualFold(key, piWarmupEnvKey) {
 			continue
 		}
 		if airgapOn && isProxyEnvKey(key) {

@@ -168,11 +168,18 @@ echo x >> "$LAUNCH_LOG"
 session_dir=""
 session_id=""
 system_prompt=""
+model_provider="localmodels-byok"
+model_id="pi-test"
 while [ $# -gt 0 ]; do
  case "$1" in
  --session-dir) session_dir="$2"; shift 2 ;;
  --session-id) session_id="$2"; shift 2 ;;
  --system-prompt) system_prompt="$2"; shift 2 ;;
+ --model)
+   case "$2" in
+   */*) model_provider="${2%%/*}"; model_id="${2#*/}" ;;
+   esac
+   shift 2 ;;
  *) shift ;;
  esac
 done
@@ -184,7 +191,7 @@ while IFS= read -r line; do
  case "$line" in
  *'"type":"get_state"'*)
    while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.05; done
-   printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"model":{"provider":"localmodels-byok","id":"pi-test"}}}\n' "$rid" "$session_id" ;;
+   printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"model":{"provider":"%s","id":"%s"}}}\n' "$rid" "$session_id" "$model_provider" "$model_id" ;;
  *'"type":"prompt"'*)
    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$session_id" "$PWD" > "$session_dir/fixture_${session_id}.jsonl"
    printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$rid"

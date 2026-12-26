@@ -439,6 +439,9 @@ export class RunnerConnections {
         permissionReview:
           connectResult.permissionReview ??
           this.context.deploymentFeatures.permissionReview,
+        ...(connectResult.voicePrefix
+          ? { voicePrefix: connectResult.voicePrefix }
+          : {}),
       };
     }
     const pending = this.owners

@@ -59,6 +59,10 @@ func (m *round5UnloadableLocalModels) unloadAll() {
 	}
 }
 
+func (m *round5UnloadableLocalModels) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+
 func (m *round5UnloadableLocalModels) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
 	return nil, true
 }

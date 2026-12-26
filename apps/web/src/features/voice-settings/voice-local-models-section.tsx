@@ -5,7 +5,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type ReactNode } from "react";
-import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -41,6 +40,7 @@ import {
   requestedVoiceModelSnapshot,
   type RequestedVoiceModelSnapshot,
   useVoiceModelActionState,
+  useVoiceModelPrewarm,
   voiceModelRowKey,
 } from "./use-voice-model-action-state";
 import { voiceInventoryItems } from "./voice-inventory";
@@ -51,6 +51,10 @@ import {
   voiceModelCapabilityLabels,
   voiceModelSummary,
 } from "./voice-model-choice";
+import {
+  VoiceSettingsLink,
+  VoiceUnavailableMessage,
+} from "./voice-settings-layout";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import {
   SpeechModelSpecStrip,
@@ -78,7 +82,7 @@ import {
   formatSpeechSize,
   resolveSelectedSpeechModel,
   speechActionErrorCopy,
-  speechUnavailableMessage,
+  speechUnavailableMessages,
   useSteadyModelDownload,
 } from "./voice-speech-copy";
 
@@ -214,6 +218,7 @@ export function VoiceLocalModelsSection({
   const isOffline =
     computerOffline || (view ? view.computer?.status === "offline" : false);
   const canAct = Boolean(computerId && view?.viewer_is_owner && !isOffline);
+  const canManage = canAct && !view?.remote;
 
   const downloadHint = useVoiceDownload(
     tenantId,
@@ -519,6 +524,24 @@ export function VoiceLocalModelsSection({
   // The runtime reports error when the selected model's engine could not
   // start or keeps crashing. The Computer copies the detail onto that model.
   const runtimeFailed = Boolean(view?.available && runtime?.state === "error");
+  // Explicit picks already load in activateLocalSpeechModel. The first
+  // downloaded model can become active without a selection event.
+  useVoiceModelPrewarm(
+    computerId,
+    selectedForLocal &&
+      canManage &&
+      settingsQuery.data &&
+      !settings.local_model_id &&
+      !runtimeFailed
+      ? selectedModel
+      : undefined,
+    (target, modelId) =>
+      actOnLocalComputerSpeech(client, tenantId, target, {
+        action: "load",
+        model_id: modelId,
+        use_gpu: settings.use_gpu,
+      }),
+  );
   const failedModelId = runtimeFailed
     ? (runtime?.active_model ??
       view?.config?.model_id ??
@@ -544,9 +567,9 @@ export function VoiceLocalModelsSection({
             message={m.unavailableNoComputerBody}
             tags={{
               link: (text: ReactNode) => (
-                <ComputersSettingsLink tenantId={tenantId}>
+                <VoiceSettingsLink tenantId={tenantId}>
                   {text}
-                </ComputersSettingsLink>
+                </VoiceSettingsLink>
               ),
             }}
           />
@@ -608,9 +631,9 @@ export function VoiceLocalModelsSection({
             message={m.unavailableOfflineBody}
             tags={{
               link: (text: ReactNode) => (
-                <ComputersSettingsLink tenantId={tenantId}>
+                <VoiceSettingsLink tenantId={tenantId}>
                   {text}
-                </ComputersSettingsLink>
+                </VoiceSettingsLink>
               ),
             }}
             values={{ name: resolvedComputerName || t(m.tabLocal) }}
@@ -621,9 +644,11 @@ export function VoiceLocalModelsSection({
   }
 
   if (view && !view.available) {
-    const message = speechUnavailableMessage(view.reason?.code);
     return (
       <div className="space-y-3">
+        {view.remote ? (
+          <FormFeedback tone="info">{t(m.remoteTranscription)}</FormFeedback>
+        ) : null}
         <UnavailableCard
           actions={
             canAct ? (
@@ -641,15 +666,12 @@ export function VoiceLocalModelsSection({
           tenantId={tenantId}
           title={t(m.speechModelHeading)}
         >
-          <RichMessage
-            message={message}
-            tags={{
-              link: (text: ReactNode) => (
-                <ComputersSettingsLink tenantId={tenantId}>
-                  {text}
-                </ComputersSettingsLink>
-              ),
-            }}
+          <VoiceUnavailableMessage
+            remote={view.remote}
+            code={view.reason?.code}
+            computerId={computerId}
+            messages={speechUnavailableMessages}
+            tenantId={tenantId}
           />
         </UnavailableCard>
       </div>
@@ -685,9 +707,9 @@ export function VoiceLocalModelsSection({
             message={m.unavailableOfflineBody}
             tags={{
               link: (text: ReactNode) => (
-                <ComputersSettingsLink tenantId={tenantId}>
+                <VoiceSettingsLink tenantId={tenantId}>
                   {text}
-                </ComputersSettingsLink>
+                </VoiceSettingsLink>
               ),
             }}
             values={{ name: resolvedComputerName || t(m.tabLocal) }}
@@ -695,7 +717,9 @@ export function VoiceLocalModelsSection({
         </FormFeedback>
       ) : null}
 
-      {view && !view.viewer_is_owner ? (
+      {view?.remote ? (
+        <FormFeedback tone="info">{t(m.remoteTranscription)}</FormFeedback>
+      ) : view && !view.viewer_is_owner ? (
         <FormFeedback tone="info">{t(m.unavailableReadOnly)}</FormFeedback>
       ) : null}
 
@@ -720,10 +744,14 @@ export function VoiceLocalModelsSection({
       {runtimeFailed ? (
         <RuntimeFailureCard
           alternative={canAct ? alternativeModel : undefined}
-          canAct={canAct}
+          canAct={canManage}
           labelOf={labelOf}
           model={failedModel}
-          onRetry={failedModel ? () => handleRetryLoad(failedModel) : undefined}
+          onRetry={
+            canManage && failedModel
+              ? () => handleRetryLoad(failedModel)
+              : undefined
+          }
           onSwitchToCloud={onSwitchToCloud}
           onUse={handleUse}
           retrying={
@@ -743,7 +771,8 @@ export function VoiceLocalModelsSection({
           const pendingAction = actionState.getRowPendingAction(model.id, view);
           return (
             <SpeechModelRow
-              canAct={canAct}
+              canAct={canManage}
+              canSelect={canAct}
               downloadHint={downloadHint(model)}
               host={view?.computer?.host}
               isSelected={isSelected}
@@ -806,6 +835,7 @@ export function VoiceLocalModelsSection({
 
 function SpeechModelRow({
   canAct,
+  canSelect,
   downloadHint,
   host,
   isSelected,
@@ -821,6 +851,7 @@ function SpeechModelRow({
   showDiagnostics = true,
 }: {
   canAct: boolean;
+  canSelect: boolean;
   downloadHint?: VoiceDownloadHint;
   host?: VoiceHostPlatform | null;
   isSelected: boolean;
@@ -965,7 +996,7 @@ function SpeechModelRow({
         ) : undefined
       }
       selectable={
-        canAct &&
+        canSelect &&
         supportedOnHost &&
         pendingAction === undefined &&
         (isIdle || isLoaded) &&
@@ -1106,22 +1137,5 @@ function UnavailableCard({
         </div>
       ) : null}
     </div>
-  );
-}
-
-function ComputersSettingsLink({
-  children,
-  tenantId,
-}: {
-  children: ReactNode;
-  tenantId: string;
-}) {
-  return (
-    <Link
-      className="font-medium text-foreground underline underline-offset-2 hover:text-app-info"
-      to={`/t/${tenantId}/settings/computers`}
-    >
-      {children}
-    </Link>
   );
 }

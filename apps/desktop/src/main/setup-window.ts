@@ -407,16 +407,14 @@ export class SetupWindowModule implements Module {
     this.#stateLoadedForWindow = false;
     this.#attachCookieListener();
     void window.loadURL(SETUP_URL).catch(() => undefined);
-    // Whether this computer can serve a local model, found out while the
-    // page is read; reopening Setup after a previous check triggers a fresh
-    // probe so freed memory is observed immediately.
+    // Reopening Setup after a prior check settled triggers a fresh probe so
+    // freed memory is observed immediately, while leaving an unchecked Kit
+    // dormant until the user selects Local Models.
     const local = this.#ctx?.get<LocalServerModule>("LocalServer");
     if (local) {
       const checkState = local.status().localModels.state;
       if (checkState === "checked" || checkState === "unavailable") {
         local.recheck();
-      } else {
-        local.inspect();
       }
     }
   }

@@ -94,3 +94,8 @@ func WriteFileContext(ctx context.Context, path string, data []byte, exclusive b
 	}
 	return ReplaceFileContext(ctx, temp, path)
 }
+
+// PublishDirectory moves a staged tree into place without replacing an existing entry.
+func PublishDirectory(source, destination string) error {
+	return publishExclusive(source, destination)
+}

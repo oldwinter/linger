@@ -14,14 +14,13 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 const (
@@ -46,6 +45,8 @@ const (
 	SupportedKitCLIContractMajor = 3
 	// SupportedKitCLIContractMajorV4 is the CLI contract major version for npm-package-v2 kits.
 	SupportedKitCLIContractMajorV4 = 4
+	// SupportedKitCLIContractMajorV5 separates Agent installation from Kit releases.
+	SupportedKitCLIContractMajorV5 = 5
 	// SupportedKitArchiveLayout is the legacy single-archive kit layout.
 	SupportedKitArchiveLayout = "npm-package-v1"
 	// SupportedKitArchiveLayoutV2 is the dual-layer thin kit + shared Python runtime layout.
@@ -104,8 +105,6 @@ const (
 	ErrCodeIncompatibleDiskSchema KitManifestErrorCode = "incompatible_disk_schema"
 	// ErrCodeIncompatibleHTTPContract reports an unsupported sidecar HTTP contract version.
 	ErrCodeIncompatibleHTTPContract KitManifestErrorCode = "incompatible_http_contract"
-	// ErrCodeIncompatibleRuntimeBaseline reports missing or downgraded managed runtime baselines.
-	ErrCodeIncompatibleRuntimeBaseline KitManifestErrorCode = "incompatible_runtime_baseline"
 	// ErrCodeUnsupportedTarget reports that the manifest has no kit for the requested target.
 	ErrCodeUnsupportedTarget KitManifestErrorCode = "unsupported_target"
 	// ErrCodeInvalidKit reports invalid kit URLs, mirrors, hashes, or byte size.
@@ -141,7 +140,6 @@ func IsCompatibilityError(err error) bool {
 		ErrCodeIncompatibleCatalogLimit,
 		ErrCodeIncompatibleDiskSchema,
 		ErrCodeIncompatibleHTTPContract,
-		ErrCodeIncompatibleRuntimeBaseline,
 		ErrCodeUnsupportedTarget:
 		return true
 	default:
@@ -201,23 +199,21 @@ type KitManifestTarget struct {
 
 // KitManifestV2 is the verified Schema v2 signed manifest published by localmodels.
 type KitManifestV2 struct {
-	Schema           int                          `json:"schema"`
-	KeyID            string                       `json:"keyId"`
-	Channel          string                       `json:"channel"`
-	Sequence         int64                        `json:"sequence"`
-	PublishedAt      string                       `json:"publishedAt"`
-	Version          string                       `json:"version"`
-	NpmVersion       string                       `json:"npmVersion"`
-	SourceCommit     string                       `json:"sourceCommit"`
-	Compatibility    KitManifestCompatibility     `json:"compatibility"`
-	Capabilities     map[string]string            `json:"capabilities,omitempty"`
-	Rollout          KitManifestRollout           `json:"rollout"`
-	Engines          map[string]KitManifestEngine `json:"engines,omitempty"`
-	ReleaseNotes     map[string][]string          `json:"releaseNotes,omitempty"`
-	ReleaseNotesURL  string                       `json:"releaseNotesUrl,omitempty"`
-	RuntimeVersions  map[string]string            `json:"runtimeVersions"`
-	RuntimeBaselines map[string]string            `json:"runtimeBaselines"`
-	Kits             map[string]KitManifestTarget `json:"kits"`
+	Schema          int                          `json:"schema"`
+	KeyID           string                       `json:"keyId"`
+	Channel         string                       `json:"channel"`
+	Sequence        int64                        `json:"sequence"`
+	PublishedAt     string                       `json:"publishedAt"`
+	Version         string                       `json:"version"`
+	NpmVersion      string                       `json:"npmVersion"`
+	SourceCommit    string                       `json:"sourceCommit"`
+	Compatibility   KitManifestCompatibility     `json:"compatibility"`
+	Capabilities    map[string]string            `json:"capabilities,omitempty"`
+	Rollout         KitManifestRollout           `json:"rollout"`
+	Engines         map[string]KitManifestEngine `json:"engines,omitempty"`
+	ReleaseNotes    map[string][]string          `json:"releaseNotes,omitempty"`
+	ReleaseNotesURL string                       `json:"releaseNotesUrl,omitempty"`
+	Kits            map[string]KitManifestTarget `json:"kits"`
 }
 
 // VerifyKitManifestOptions configures cryptographic and compatibility validation.
@@ -241,8 +237,6 @@ type VerifyKitManifestOptions struct {
 	// MaxCatalogModelsCap overrides the upper bound for compatibility.maxCatalogModels.
 	// Zero or negative uses DefaultMaxKitCatalogModels (1024).
 	MaxCatalogModelsCap int
-	// MinimumRuntimeBaselines overrides native.MinimumVersions for tests when non-nil.
-	MinimumRuntimeBaselines map[string]string
 }
 
 var (
@@ -256,8 +250,6 @@ var (
 	kitHex64Pattern        = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	kitStrictBase64Pattern = regexp.MustCompile(`^[A-Za-z0-9+/]+={0,2}$`)
 	kitTargetKeyPattern    = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
-
-	managedHarnessRuntimes = []string{"claude", "codex", "pi"}
 
 	requiredDiskSchemas = map[string]string{
 		"runtimeIndex":  "localmodels.runtime-index/v1",
@@ -320,7 +312,6 @@ var (
 	ipv66to4Prefix         = netip.MustParsePrefix("2002::/16")
 	ipv6GlobalUnicast      = netip.MustParsePrefix("2000::/3")
 	ipv6SiteLocalPrefix    = netip.MustParsePrefix("fec0::/10")
-
 	productionKitPublicKeys          = mustBuildProductionKitPublicKeys()
 	productionDesktopUpdatePublicKey = mustBuildProductionDesktopUpdatePublicKey()
 )
@@ -391,24 +382,8 @@ func ProductionKitPublicKeys() map[string]ed25519.PublicKey {
 	return out
 }
 
-// KitPlatformTarget converts Go GOOS/GOARCH values into the Node-style target
-// key used by distribution.json and manifest.json (for example win32-x64).
-func KitPlatformTarget(goos, goarch string) string {
-	platform := goos
-	if platform == "windows" {
-		platform = "win32"
-	}
-	arch := goarch
-	if arch == "amd64" {
-		arch = "x64"
-	}
-	return platform + "-" + arch
-}
-
-// CurrentKitTarget returns the manifest target key for the running machine.
-func CurrentKitTarget() string {
-	return KitPlatformTarget(runtime.GOOS, runtime.GOARCH)
-}
+// CurrentKitTarget returns the target used by the Kit manifest.
+func CurrentKitTarget() string { return artifact.CurrentTarget() }
 
 func stripASCIIWhitespace(raw string) string {
 	var b strings.Builder
@@ -654,7 +629,7 @@ func validateManifestStructure(rawObj map[string]json.RawMessage, m *KitManifest
 		if len(m.ReleaseNotesURL) > 512 {
 			return &KitManifestError{Code: ErrCodeInvalidManifest, Message: "manifest releaseNotesUrl exceeds maximum length"}
 		}
-		if err := validatePublicHTTPSURL(m.ReleaseNotesURL); err != nil {
+		if err := artifact.ValidatePublicHTTPSURL(m.ReleaseNotesURL); err != nil {
 			return &KitManifestError{Code: ErrCodeInvalidManifest, Message: fmt.Sprintf("manifest releaseNotesUrl: %v", err)}
 		}
 	}
@@ -673,7 +648,7 @@ func validateManifestStructure(rawObj map[string]json.RawMessage, m *KitManifest
 }
 
 func isSupportedKitCLIContractMajor(major int) bool {
-	return major == SupportedKitCLIContractMajor || major == SupportedKitCLIContractMajorV4
+	return major >= SupportedKitCLIContractMajor && major <= SupportedKitCLIContractMajorV5
 }
 
 func isSupportedKitArchiveLayout(layout string) bool {
@@ -691,14 +666,14 @@ func validateKitPythonRuntimeEntry(target string, rt *KitManifestPythonRuntime) 
 	if !IsValidSemver(rt.Version) {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: "kit pythonRuntime version must be valid semver"}
 	}
-	if err := validatePublicHTTPSURL(rt.URL); err != nil {
+	if err := artifact.ValidatePublicHTTPSURL(rt.URL); err != nil {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit pythonRuntime url: %v", err)}
 	}
 	if len(rt.Mirrors) > MaxKitMirrors {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit pythonRuntime mirrors exceed maximum of %d", MaxKitMirrors)}
 	}
 	for _, mirror := range rt.Mirrors {
-		if err := validatePublicHTTPSURL(mirror); err != nil {
+		if err := artifact.ValidatePublicHTTPSURL(mirror); err != nil {
 			return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit pythonRuntime mirror url: %v", err)}
 		}
 	}
@@ -711,21 +686,21 @@ func validateKitPythonRuntimeEntry(target string, rt *KitManifestPythonRuntime) 
 	if rt.Bytes <= 0 || rt.Bytes > MaxKitArchiveBytes {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: "kit pythonRuntime bytes must be positive and within bounds"}
 	}
-	if !isSafeKitRelativePath(rt.Python) {
+	if !artifact.SafeArchivePath(rt.Python) {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: "kit pythonRuntime python path is invalid"}
 	}
 	return nil
 }
 
 func validateKitTargetEntry(target string, kit KitManifestTarget, archiveLayout string) error {
-	if err := validatePublicHTTPSURL(kit.URL); err != nil {
+	if err := artifact.ValidatePublicHTTPSURL(kit.URL); err != nil {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit url: %v", err)}
 	}
 	if len(kit.Mirrors) > MaxKitMirrors {
 		return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit mirrors exceed maximum of %d", MaxKitMirrors)}
 	}
 	for _, mirror := range kit.Mirrors {
-		if err := validatePublicHTTPSURL(mirror); err != nil {
+		if err := artifact.ValidatePublicHTTPSURL(mirror); err != nil {
 			return &KitManifestError{Code: ErrCodeInvalidKit, Message: fmt.Sprintf("kit mirror url: %v", err)}
 		}
 	}
@@ -889,9 +864,8 @@ func isFakeIPProxyAddr(addr netip.Addr) bool {
 	ip := addr.Unmap()
 	return ip.Is4() && tunFakeIPv4Prefix.Contains(ip)
 }
-
 // ValidateKitManifestCompatibility checks a verified Schema v2 manifest against
-// this Linger release's CLI, schema, HTTP, catalog, runtime baseline, and target
+// this Linger release's CLI, schema, HTTP, catalog, and target
 // compatibility gates, returning the target's kit metadata on success.
 func ValidateKitManifestCompatibility(m KitManifestV2, opts VerifyKitManifestOptions) (KitManifestTarget, error) {
 	compat := m.Compatibility
@@ -899,7 +873,7 @@ func ValidateKitManifestCompatibility(m KitManifestV2, opts VerifyKitManifestOpt
 	if !ok || !isSupportedKitCLIContractMajor(cliMajor) {
 		return KitManifestTarget{}, &KitManifestError{
 			Code:    ErrCodeIncompatibleCLIContract,
-			Message: fmt.Sprintf("cliContract %q is not supported (requires major %d or %d)", compat.CLIContract, SupportedKitCLIContractMajor, SupportedKitCLIContractMajorV4),
+			Message: fmt.Sprintf("cliContract %q is not supported (requires major %d through %d)", compat.CLIContract, SupportedKitCLIContractMajor, SupportedKitCLIContractMajorV5),
 		}
 	}
 	if !isSupportedKitArchiveLayout(compat.ArchiveLayout) {
@@ -1005,46 +979,6 @@ func ValidateKitManifestCompatibility(m KitManifestV2, opts VerifyKitManifestOpt
 			return KitManifestTarget{}, &KitManifestError{
 				Code:    ErrCodeIncompatibleHTTPContract,
 				Message: fmt.Sprintf("httpContracts.%s %d does not match %d", key, got, want),
-			}
-		}
-	}
-
-	minBaselines := opts.MinimumRuntimeBaselines
-	if minBaselines == nil {
-		minBaselines = make(map[string]string, len(managedHarnessRuntimes))
-		for _, rt := range managedHarnessRuntimes {
-			if minVer, ok := native.MinimumVersions[rt]; ok {
-				minBaselines[rt] = minVer
-			}
-		}
-	}
-	for rt, minVer := range minBaselines {
-		baseline, exists := m.RuntimeBaselines[rt]
-		if !exists || !IsValidSemver(baseline) {
-			return KitManifestTarget{}, &KitManifestError{
-				Code:    ErrCodeIncompatibleRuntimeBaseline,
-				Message: fmt.Sprintf("runtimeBaselines.%s is missing or invalid", rt),
-			}
-		}
-		cmp, err := CompareSemver(baseline, minVer)
-		if err != nil || cmp < 0 {
-			return KitManifestTarget{}, &KitManifestError{
-				Code:    ErrCodeIncompatibleRuntimeBaseline,
-				Message: fmt.Sprintf("runtimeBaselines.%s %s is below minimum %s", rt, baseline, minVer),
-			}
-		}
-		version, versionExists := m.RuntimeVersions[rt]
-		if !versionExists || !IsValidSemver(version) {
-			return KitManifestTarget{}, &KitManifestError{
-				Code:    ErrCodeIncompatibleRuntimeBaseline,
-				Message: fmt.Sprintf("runtimeVersions.%s is missing or invalid", rt),
-			}
-		}
-		verCmp, err := CompareSemver(version, minVer)
-		if err != nil || verCmp < 0 {
-			return KitManifestTarget{}, &KitManifestError{
-				Code:    ErrCodeIncompatibleRuntimeBaseline,
-				Message: fmt.Sprintf("runtimeVersions.%s %s is below minimum %s", rt, version, minVer),
 			}
 		}
 	}
@@ -1311,7 +1245,7 @@ func NormalizeKitChannel(raw string) (string, bool) {
 // > "stable". Any non-empty unrecognized value fails closed to "stable" rather
 // than falling through to a lower-precedence source.
 func ResolveConfiguredKitChannel(configuredChannel string, environment map[string]string) string {
-	if raw, ok := lookupEnvCaseInsensitive(environment, EnvLocalModelsUpdateChannel); ok {
+	if raw, ok := artifact.LookupEnv(environment, EnvLocalModelsUpdateChannel); ok {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			if ch, valid := NormalizeKitChannel(trimmed); valid {
 				return ch
@@ -1319,7 +1253,7 @@ func ResolveConfiguredKitChannel(configuredChannel string, environment map[strin
 			return KitChannelStable
 		}
 	}
-	if raw, ok := lookupEnvCaseInsensitive(environment, EnvDesktopUpdateChannel); ok {
+	if raw, ok := artifact.LookupEnv(environment, EnvDesktopUpdateChannel); ok {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			if ch, valid := NormalizeKitChannel(trimmed); valid {
 				return ch

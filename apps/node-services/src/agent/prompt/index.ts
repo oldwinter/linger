@@ -30,6 +30,7 @@ export type {
 } from "./instruction-tier.js";
 export { renderStaticPrefixBundle } from "./static-prefixes.js";
 export type {
+  LiveVoicePrefix,
   RenderStaticPrefixBundleOptions,
   StaticPrefixBundle,
   StaticPrefixVariants,

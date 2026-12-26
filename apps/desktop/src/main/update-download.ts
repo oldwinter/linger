@@ -25,6 +25,8 @@ import { wrapFetchError, type UpdateFailureCode } from "./update-error.js";
 
 export { DownloadLimitError, UpdateError, UpdateVerificationError };
 
+export class RequiredKitUpdateError extends UpdateError {}
+
 class FatalDownloadError extends UpdateVerificationError {}
 
 export class TruncatedDownloadError extends UpdateError {

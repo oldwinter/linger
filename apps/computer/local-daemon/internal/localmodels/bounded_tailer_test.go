@@ -91,7 +91,16 @@ func TestTailJobExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
 
 	done := make(chan jobTailResult, 1)
 	go func() {
-		done <- lib.tail(Action{Name: "download", Model: "m1"}, path, exited, events)
+		done <- lib.tailLegacy(Action{Name: "download", Model: "m1"}, path, exited, func(raw []byte) bool {
+			ev, ok := parseEvent(raw)
+			if ok {
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+				}
+			}
+			return ok
+		})
 	}()
 
 	// Wait until the single channel slot is filled and tail blocks on send, then cancel.
@@ -136,9 +145,18 @@ func TestTailUpgradeExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
 	events := make(chan upgradeEvent, 1)
 	exited := make(chan int)
 
-	done := make(chan int, 1)
+	done := make(chan jobTailResult, 1)
 	go func() {
-		done <- lib.tailUpgrade(path, exited, events)
+		done <- lib.tailLegacy(Action{Name: ActionUpgradeEngine, Model: "m1"}, path, exited, func(raw []byte) bool {
+			ev, ok := parseUpgradeEvent(raw)
+			if ok {
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+				}
+			}
+			return ok
+		})
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -151,9 +169,9 @@ func TestTailUpgradeExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
 	cancel()
 
 	select {
-	case code := <-done:
-		if code != -1 {
-			t.Fatalf("code=%d want -1 on cancel", code)
+	case res := <-done:
+		if res.exitCode != -1 {
+			t.Fatalf("code=%d want -1 on cancel", res.exitCode)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("tailUpgrade deadlocked on full events channel after context cancellation")

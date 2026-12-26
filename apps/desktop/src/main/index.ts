@@ -416,6 +416,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const localServer = new LocalServerModule({
     home,
     fetch: outboundFetch,
+    isOnline: () => net.isOnline(),
     daemonDirectory,
     rearviewDirectory:
       process.env.LINGER_REARVIEW_DIR?.trim() ||
@@ -803,13 +804,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // a matching version without depending on LingerX.app / LingerX.exe.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
     defaultDisplayName,
-    env: daemonEnv(
-      loginShell,
-      effectiveRuntimeRefs,
-      initialDaemon.appVersion || shellVersion,
-      initialCliNodePath,
-    ),
+    env: Promise.all([
+      daemonEnv(
+        loginShell,
+        effectiveRuntimeRefs,
+        initialDaemon.appVersion || shellVersion,
+        initialCliNodePath,
+      ),
+      localServer.initialRuntimeReady,
+    ]).then(([env]) => env),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    localmodelsKit: localServer,
     reconcileLocalmodelsRuntime: async (ctx, env) => {
       await localServer.reconcileLocalmodelsRuntimeEnvironment({ ctx, env });
     },
@@ -883,6 +888,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     target: bundleTarget,
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
+    maintainsLocalModels: () => localServer.maintainsLocalModels(),
     fetch: observeDesktop(bundleUpdateFetch),
     onShellUpgradeRequired: async ({ manifest, background }) => {
       if (

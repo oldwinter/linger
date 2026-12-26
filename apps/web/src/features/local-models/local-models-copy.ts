@@ -534,6 +534,7 @@ const libraryUnavailable = {
     noSourceBody: m.libraryToolFailedNoSourceBody,
     title: m.libraryToolFailedTitle,
   },
+  TOOL_INACTIVE: { body: m.libraryInactiveBody, title: m.libraryInactiveTitle },
   TOOL_NOT_INSTALLED: {
     body: m.libraryToolNotInstalledBody,
     noSourceBody: m.libraryToolNotInstalledNoSourceBody,

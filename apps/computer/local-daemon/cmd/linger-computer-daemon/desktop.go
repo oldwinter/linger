@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -105,11 +106,11 @@ type desktopDrainAck struct {
 	ActiveModelInvokes int    `json:"active_model_invokes"`
 }
 
-// desktopPermissionRequest asks the Desktop app about its own permissions.
-type desktopPermissionRequest struct {
+// desktopRequest asks the Desktop app for permissions or bundled Kit preparation.
+type desktopRequest struct {
 	Type       string `json:"type"`
 	ID         string `json:"id"`
-	Op         string `json:"op"`
+	Op         string `json:"op,omitempty"`
 	Permission string `json:"permission,omitempty"`
 }
 
@@ -127,6 +128,8 @@ type desktopLine struct {
 	Reason                string                        `json:"reason"`
 	BundleID              string                        `json:"bundle_id"`
 	PID                   int                           `json:"pid"`
+	Python                string                        `json:"python"`
+	ModuleDirectory       string                        `json:"module_dir"`
 	Enabled               *bool                         `json:"enabled,omitempty"`
 	Module                string                        `json:"module,omitempty"`
 	Mode                  string                        `json:"mode,omitempty"`
@@ -145,7 +148,7 @@ type desktopChannel struct {
 	mu sync.Mutex
 	// permissions is set once the app's hello announced permission requests;
 	// an app without it never answers them.
-	permissions              bool
+	permissions, prepareKit  bool
 	closed                   bool
 	shutdownReason           string
 	pending                  map[string]chan desktopLine
@@ -218,6 +221,7 @@ func (c *desktopChannel) receive(line desktopLine) {
 		_ = c.encode(networkSnapshot(line))
 	case "hello":
 		c.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
+		c.prepareKit = slices.Contains(line.Features, "localmodels.prepare.v1")
 		c.mu.Unlock()
 	case "shutdown":
 		if line.Reason != "" {
@@ -229,7 +233,7 @@ func (c *desktopChannel) receive(line desktopLine) {
 		if cb != nil {
 			cb(stopManagedServices)
 		}
-	case "permission.response":
+	case "permission.response", "localmodels.prepared":
 		// A response after its request timed out has no waiter.
 		if reply, ok := c.pending[line.ID]; ok {
 			delete(c.pending, line.ID)
@@ -323,38 +327,58 @@ func (c *desktopChannel) receive(line desktopLine) {
 // LingerPermissions sends one permission request to the Desktop app and
 // waits for its answer.
 func (c *desktopChannel) LingerPermissions(ctx context.Context, op, permission string) ([]localtools.LingerPermission, error) {
-	id := rand.Text()
+	line, err := c.request(ctx, desktopRequest{Type: "permission.request", Op: op, Permission: permission}, c.timeout)
+	if err == nil && !line.OK {
+		return nil, &localtools.LingerBridgeError{Code: line.Error}
+	}
+	return line.Permissions, err
+}
+
+func (c *desktopChannel) prepareBundledKit(ctx context.Context) (*localmodels.Tool, error) {
+	line, err := c.request(ctx, desktopRequest{Type: "localmodels.prepare"}, 5*time.Minute)
+	if errors.Is(err, localtools.ErrLingerBridgeUnavailable) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !line.OK {
+		return nil, errors.New("could not prepare the bundled Desktop Kit")
+	}
+	if line.ModuleDirectory == "" {
+		return nil, nil
+	}
+	return &localmodels.Tool{Python: line.Python, ModuleDirectory: line.ModuleDirectory}, nil
+}
+
+func (c *desktopChannel) request(ctx context.Context, req desktopRequest, timeout time.Duration) (desktopLine, error) {
+	req.ID = rand.Text()
 	reply := make(chan desktopLine, 1)
 	c.mu.Lock()
-	if !c.permissions || c.closed {
+	if c.closed || (req.Type == "permission.request" && !c.permissions) || (req.Type == "localmodels.prepare" && !c.prepareKit) {
 		c.mu.Unlock()
-		return nil, localtools.ErrLingerBridgeUnavailable
+		return desktopLine{}, localtools.ErrLingerBridgeUnavailable
 	}
-	c.pending[id] = reply
+	c.pending[req.ID] = reply
 	c.mu.Unlock()
-	forget := func() {
+	defer func() {
 		c.mu.Lock()
-		delete(c.pending, id)
+		delete(c.pending, req.ID)
 		c.mu.Unlock()
-	}
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	}()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := c.encode(desktopPermissionRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
-		forget()
-		return nil, fmt.Errorf("write Desktop permission request: %w", err)
+	if err := c.encode(req); err != nil {
+		return desktopLine{}, fmt.Errorf("write Desktop request: %w", err)
 	}
 	select {
 	case line, ok := <-reply:
-		switch {
-		case !ok:
-			return nil, errors.New("the Desktop app closed the Daemon's stdin")
-		case !line.OK:
-			return nil, &localtools.LingerBridgeError{Code: line.Error}
+		if !ok {
+			return desktopLine{}, errors.New("the Desktop app closed the Daemon's stdin")
 		}
-		return line.Permissions, nil
+		return line, nil
 	case <-ctx.Done():
-		forget()
-		return nil, ctx.Err()
+		return desktopLine{}, ctx.Err()
 	}
 }
 
@@ -380,7 +404,7 @@ func (b *desktopBridge) LingerPermissions(ctx context.Context, op, permission st
 
 	ctx, cancel := context.WithTimeout(ctx, b.permissionTimeout)
 	defer cancel()
-	if err := b.writeClientJSON(client, "permission.request", desktopPermissionRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
+	if err := b.writeClientJSON(client, "permission.request", desktopRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
 		forget()
 		return nil, fmt.Errorf("write Desktop permission request: %w", err)
 	}

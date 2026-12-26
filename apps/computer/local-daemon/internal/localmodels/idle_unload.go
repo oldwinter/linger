@@ -267,6 +267,10 @@ func (l *Library) RequiresUseLease(piModel string) bool {
 		l.mu.Unlock()
 		return false
 	}
+	if IsRemoteKitModel(trimmed) {
+		l.mu.Unlock()
+		return true
+	}
 	if isDefaultPiSelector(trimmed) {
 		pending := l.hasPendingLifecycleTransitionLocked()
 		hasLoaded := false
@@ -385,7 +389,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	l.mu.Lock()
 	var ids []string
 	leasedPiModel := ""
-	if isDefaultPiSelector(trimmed) {
+	if IsRemoteKitModel(trimmed) {
+		norm := NormalizeLocalPiModel(trimmed)
+		ids = []string{norm}
+		leasedPiModel = norm
+	} else if isDefaultPiSelector(trimmed) {
 		// Never grant a partial default-model lease while any local model is
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
@@ -838,7 +846,11 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 		if backend != nil {
 			err = backend.UnloadModel(unloadCtx, modelID)
 		} else {
-			stdout, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+			snapTool, gen := l.toolHandle.Snapshot()
+			if snapTool == nil {
+				snapTool = tool
+			}
+			stdout, exitCode, err = l.runOnceWithTool(unloadCtx, snapTool, gen, Action{Name: ActionUnload, Model: modelID})
 		}
 		cancel()
 

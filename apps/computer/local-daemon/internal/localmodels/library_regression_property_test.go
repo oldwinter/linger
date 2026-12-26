@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 	_ "modernc.org/sqlite"
 	"pgregory.net/rapid"
@@ -533,8 +534,8 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 				rapid.StringMatching(`[a-zA-Z0-9_-]{0,12}`),
 			).Draw(t, "runtime")
 			wantRT := slices.Contains(supportedRuntimes, rt)
-			if got := isSupportedModelSourceRuntime(rt); got != wantRT {
-				t.Fatalf("isSupportedModelSourceRuntime(%q)=%v want %v", rt, got, wantRT)
+			if got := slices.Contains(provider.AllRuntimeTypes(), rt); got != wantRT {
+				t.Fatalf("slices.Contains(provider.AllRuntimeTypes(), %q)=%v want %v", rt, got, wantRT)
 			}
 
 			mode := rapid.OneOf(
@@ -555,10 +556,10 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 				Mode:    mode,
 				Runtime: rt,
 				RuntimePaths: map[string]string{
-					"pi":     "  " + absBin + "  ",
-					"claude": "relative/claude",
-					"codex":  "   ",
-					"gemini": absBin, // Not in managedRuntimeNames.
+					"pi":      "  " + absBin + "  ",
+					"claude":  "relative/claude",
+					"codex":   "   ",
+					"unknown": absBin, // Not in provider.AllRuntimeTypes().
 				},
 			}
 			raw, err := json.Marshal(doc)
@@ -597,8 +598,8 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 			if _, ok := overlay.RuntimePaths["codex"]; ok {
 				t.Fatalf("blank runtime path was not ignored")
 			}
-			if _, ok := overlay.RuntimePaths["gemini"]; ok {
-				t.Fatalf("non-managed runtime path key was unexpectedly loaded")
+			if _, ok := overlay.RuntimePaths["unknown"]; ok {
+				t.Fatalf("unsupported runtime path key was unexpectedly loaded")
 			}
 		})
 	})
@@ -1142,14 +1143,16 @@ func TestPropertySpeech6ea5049d3RuntimeAndResponseBounds(t *testing.T) {
 			if oversized {
 				excess := rapid.IntRange(1, maxExcess).Draw(t, "excessBytes")
 				s := &SpeechLibrary{
-					httpClient: &http.Client{
-						Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
-							return &http.Response{
-								StatusCode: http.StatusOK,
-								Header:     make(http.Header),
-								Body:       io.NopCloser(bytes.NewReader(oversizedBuf[:maxSpeechResponseBytes+excess])),
-							}, nil
-						}),
+					audioTransport: audioTransport{
+						httpClient: &http.Client{
+							Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
+								return &http.Response{
+									StatusCode: http.StatusOK,
+									Header:     make(http.Header),
+									Body:       io.NopCloser(bytes.NewReader(oversizedBuf[:maxSpeechResponseBytes+excess])),
+								}, nil
+							}),
+						},
 					},
 				}
 				_, err := s.postTranscription(context.Background(), "http://127.0.0.1:8080", keyPath, []byte("RIFF"), SpeechTranscribeRequest{})
@@ -1163,14 +1166,16 @@ func TestPropertySpeech6ea5049d3RuntimeAndResponseBounds(t *testing.T) {
 			transcript := rapid.StringMatching(`[a-zA-Z0-9 .,]{1,64}`).Draw(t, "transcript")
 			validBody, _ := json.Marshal(map[string]any{"text": transcript, "model": "whisper"})
 			s := &SpeechLibrary{
-				httpClient: &http.Client{
-					Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     make(http.Header),
-							Body:       io.NopCloser(bytes.NewReader(validBody)),
-						}, nil
-					}),
+				audioTransport: audioTransport{
+					httpClient: &http.Client{
+						Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(bytes.NewReader(validBody)),
+							}, nil
+						}),
+					},
 				},
 			}
 			res, err := s.postTranscription(context.Background(), "http://127.0.0.1:8080", keyPath, []byte("RIFF"), SpeechTranscribeRequest{})
@@ -1232,7 +1237,7 @@ func TestPropertyTts6ea5049d3RuntimeRedirectAndDurationHeader(t *testing.T) {
 			if rapid.Bool().Draw(t, "nilHTTPClient") {
 				lib = &TtsLibrary{}
 			} else {
-				lib = &TtsLibrary{httpClient: &http.Client{}}
+				lib = &TtsLibrary{audioTransport: audioTransport{httpClient: &http.Client{}}}
 			}
 			sc := lib.streamingHTTPClient()
 			if sc == nil || sc.CheckRedirect == nil || !errors.Is(sc.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
@@ -1249,19 +1254,21 @@ func TestPropertyTts6ea5049d3RuntimeRedirectAndDurationHeader(t *testing.T) {
 			// Minimal 48-byte audio payload.
 			audioPayload := make([]byte, 48)
 			ttsLib := &TtsLibrary{
-				httpClient: &http.Client{
-					Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
-						hdr := make(http.Header)
-						hdr.Set("Content-Type", "audio/wav")
-						if headerVal != "" {
-							hdr.Set("X-Audio-Seconds", headerVal)
-						}
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     hdr,
-							Body:       io.NopCloser(bytes.NewReader(audioPayload)),
-						}, nil
-					}),
+				audioTransport: audioTransport{
+					httpClient: &http.Client{
+						Transport: propRoundTripFunc(func(*http.Request) (*http.Response, error) {
+							hdr := make(http.Header)
+							hdr.Set("Content-Type", "audio/wav")
+							if headerVal != "" {
+								hdr.Set("X-Audio-Seconds", headerVal)
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     hdr,
+								Body:       io.NopCloser(bytes.NewReader(audioPayload)),
+							}, nil
+						}),
+					},
 				},
 			}
 			res, err := ttsLib.postSynthesis(context.Background(), "http://127.0.0.1:8081", keyPath, TtsSynthesizeRequest{Input: "hello"})
@@ -1329,7 +1336,9 @@ func TestPropertySetupCLI87bc233a7BoundedJSONLStreamAndTerminalEvents(t *testing
 
 			// streamLibraryAction with already-cancelled context returns ctx.Err() and emits CANCELLED without spawning.
 			buf.Reset()
-			evPtr, sErr := streamLibraryAction(ctx, Tool{}, nil, Action{Name: ActionDownload, Model: "m1"}, &buf)
+			cancelSession := oneShotLibrary(&Tool{}, nil, "")
+			defer cancelSession.Close()
+			evPtr, sErr := streamLibraryAction(ctx, cancelSession, Action{Name: ActionDownload, Model: "m1"}, &buf)
 			if !errors.Is(sErr, wantErr) || evPtr == nil || evPtr.Code != "CANCELLED" {
 				t.Fatalf("streamLibraryAction(cancelled) = (%+v, %v), want CANCELLED/%v", evPtr, sErr, wantErr)
 			}
@@ -1361,18 +1370,18 @@ func TestPropertySetupCLI87bc233a7BoundedJSONLStreamAndTerminalEvents(t *testing
 			BaseDirectory:   dir,
 		}
 		// Preallocate oversized line once to keep iterations fast.
-		oversizedPrefix := bytes.Repeat([]byte("x"), maxPrepareLineBytes+512)
+		oversizedPrefix := bytes.Repeat([]byte("x"), maxEventLine+512)
 		var seq atomic.Int64
 
 		rapid.Check(t, func(t *rapid.T) {
 			streamFile := filepath.Join(dir, "stream-"+strconv.FormatInt(seq.Add(1), 10)+".jsonl")
 			var streamBuf bytes.Buffer
 
-			// Periodically prepend an oversized line (> maxPrepareLineBytes) to prove discarding without corrupting subsequent lines.
+			// Periodically prepend an oversized line (> maxEventLine) to prove discarding without corrupting subsequent lines.
 			includeOversized := rapid.IntRange(0, 3).Draw(t, "includeOversized") == 0
 			if includeOversized {
 				extra := rapid.IntRange(1, 512).Draw(t, "oversizedExtra")
-				streamBuf.Write(oversizedPrefix[:maxPrepareLineBytes+extra])
+				streamBuf.Write(oversizedPrefix[:maxEventLine+extra])
 				streamBuf.WriteByte('\n')
 			}
 
@@ -1418,7 +1427,9 @@ func TestPropertySetupCLI87bc233a7BoundedJSONLStreamAndTerminalEvents(t *testing
 				"PROP_STREAM_FILE": streamFile,
 				"PROP_EXIT_CODE":   exitCode,
 			}
-			ev, err := streamLibraryAction(context.Background(), tool, env, Action{Name: ActionDownload, Model: "m1"}, &out)
+			session := oneShotLibrary(&tool, env, "")
+			ev, err := streamLibraryAction(context.Background(), session, Action{Name: ActionDownload, Model: "m1"}, &out)
+			session.Close()
 
 			switch scenario {
 			case 0:

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -99,7 +100,104 @@ func (c *PiCatalog) LibraryOnly() bool {
 	return c != nil && c.libraryOnly.Load()
 }
 
-// Merge returns diagnostics with the library models added to Pi's.
+// Merge applies the selected endpoint and library snapshot to the same Pi
+// catalog. External runtimes are left alone, including their defaults.
+func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *OverlayState, endpoint PiCapabilities, snapshot *wire.LocalModelsSnapshot) []provider.RuntimeDiagnostic {
+	return c.MergeWithContext(diagnostics, source, endpoint, snapshot, "", nil, false)
+}
+
+// byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode
+// (display label, lowest available reasoning effort,
+// and effective manual or probed concurrency) so coexisting BYOK entries in
+// local or subscription modes never inherit an unsupported reasoning level and
+// carry their configured or probed concurrency. In BYOK mode it also marks the
+// active BYOK model default and preserves loaded local models alongside it.
+// External subscription Runtimes (Codex, Claude, Antigravity) are never
+// modified.
+func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *OverlayState, caps PiCapabilities) []provider.RuntimeDiagnostic {
+	byokConcurrency := min(int(caps.Concurrency), provider.MaxRuntimeModelConcurrency)
+	shaped := append([]provider.RuntimeDiagnostic(nil), diagnostics...)
+	changed := false
+	for index, diagnostic := range shaped {
+		if diagnostic.Type != "pi" || len(diagnostic.Models) == 0 {
+			continue
+		}
+		if source != nil && source.Mode == "byok" && source.RuntimeModel != "" && source.ModelLabel != "" {
+			if i := slices.IndexFunc(diagnostic.Models, func(model provider.RuntimeModel) bool { return model.ID == source.RuntimeModel }); i >= 0 {
+				byokModel := diagnostic.Models[i]
+				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
+				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel, caps)
+				byokModel.Concurrency = byokConcurrency
+				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
+				models = append(models, byokModel)
+				for idx, model := range diagnostic.Models {
+					if idx == i || (!IsLocalRuntimeModel(model.ID) && !IsExternalGatewayRuntimeModel(model.ID)) {
+						continue
+					}
+					model.IsDefault = false
+					models = append(models, model)
+				}
+				shaped[index].Models = models
+				changed = true
+				continue
+			}
+		}
+		var models []provider.RuntimeModel
+		for idx, model := range diagnostic.Models {
+			if !IsByokRuntimeModel(model.ID) {
+				continue
+			}
+			if models == nil {
+				models = append([]provider.RuntimeModel(nil), diagnostic.Models...)
+			}
+			updated := model
+			if source != nil && source.Mode != "byok" {
+				updated.IsDefault = false
+			}
+			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
+				updated.Label = source.ModelLabel
+			} else if suffix, ok := strings.CutPrefix(model.ID, byokPiProviderID+"/"); ok && suffix != "" {
+				label := strings.TrimSpace(model.Label)
+				if label == "" || label == model.ID || label == byokPiProviderID {
+					updated.Label = suffix
+				}
+			}
+			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated, caps)
+			updated.Concurrency = byokConcurrency
+			models[idx] = updated
+		}
+		if models != nil {
+			shaped[index].Models = models
+			changed = true
+		}
+	}
+	if !changed {
+		return diagnostics
+	}
+	return shaped
+}
+
+// Keep the legacy implicit off option only when the endpoint did not
+// declare its own levels. Explicit profiles already disable unsupported levels.
+func byokReasoningEfforts(model provider.RuntimeModel, caps PiCapabilities) ([]string, string) {
+	allowed := model.AllowedReasoningEffort
+	if len(allowed) == 0 {
+		return allowed, model.DefaultReasoningEffort
+	}
+	if len(caps.Efforts) != 0 && model.ID == caps.PiModel {
+		return allowed, native.NormalizeReasoningEffort("none", allowed, "")
+	}
+	i := slices.IndexFunc(allowed, func(effort string) bool {
+		effort = strings.ToLower(strings.TrimSpace(effort))
+		return effort == "none" || effort == "off"
+	})
+	if i >= 0 {
+		return allowed, allowed[i]
+	}
+	return append([]string{"none"}, allowed...), "none"
+}
+
+// Add remembered library entries after applying the current endpoint.
 // diagnostics must hold Pi's own catalog, not an earlier merge. snapshot is
 // the Library's last read; until one succeeds, the remembered entries stand
 // in for it, since each was a library model. Library models are always merged
@@ -107,10 +205,6 @@ func (c *PiCatalog) LibraryOnly() bool {
 // coexist alongside any saved BYOK or subscription runtime. A Pi that reports
 // authentication_required only because its own catalog was empty is ready once
 // library models fill it.
-func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *OverlayState, snapshot *wire.LocalModelsSnapshot) []provider.RuntimeDiagnostic {
-	return c.MergeWithContext(diagnostics, source, snapshot, "", nil, false)
-}
-
 // MergeWithContext extends Merge with the localmodels state directory, the
 // un-overlaid base environment, and whether Pi discovery ran against the
 // Daemon-managed pi-home profile.
@@ -124,11 +218,13 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *Over
 func (c *PiCatalog) MergeWithContext(
 	diagnostics []provider.RuntimeDiagnostic,
 	source *OverlayState,
+	endpoint PiCapabilities,
 	snapshot *wire.LocalModelsSnapshot,
 	stateDir string,
 	baseEnv map[string]string,
 	managedProbe bool,
 ) []provider.RuntimeDiagnostic {
+	diagnostics = byokRuntimeCatalogs(diagnostics, source, endpoint)
 	if c == nil {
 		return diagnostics
 	}
@@ -579,4 +675,29 @@ func (c *PiCatalog) write(models map[string]provider.RuntimeModel, removed []str
 		_ = handle.Sync()
 		_ = handle.Close()
 	}
+}
+
+// WithRemoteCapabilities adds independent Kit limits to Pi discovery without
+// introducing remote deployments into the on-device management snapshot.
+func (l *Library) WithRemoteCapabilities(diagnostics []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.remote) == 0 {
+		return diagnostics
+	}
+	out := slices.Clone(diagnostics)
+	for i, d := range out {
+		if d.Type != "pi" {
+			continue
+		}
+		models := slices.Clone(d.Models)
+		for j, model := range models {
+			if load := l.remote[NormalizeLocalPiModel(model.ID)]; load != nil {
+				models[j].Concurrency = min(int(load.spec.runtime.concurrency), provider.MaxRuntimeModelConcurrency)
+				models[j].ContextWindow = clampContextWindowTokens(load.spec.ContextTokens)
+			}
+		}
+		out[i].Models = models
+	}
+	return out
 }

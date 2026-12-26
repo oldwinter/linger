@@ -1,17 +1,47 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+type fakeLocalModelPiSpecProvider struct {
+	piDir string
+	specs map[string]localmodels.DirectPiModelSpec
+}
+
+func (f *fakeLocalModelPiSpecProvider) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
+	return nil, true
+}
+func (f *fakeLocalModelPiSpecProvider) Refresh(context.Context) wire.LocalModelsSnapshot {
+	return wire.LocalModelsSnapshot{Available: true}
+}
+func (f *fakeLocalModelPiSpecProvider) EnsureLoaded(context.Context, string) error { return nil }
+func (f *fakeLocalModelPiSpecProvider) IsLoadedHealthy(context.Context, string) bool { return true }
+func (f *fakeLocalModelPiSpecProvider) WillLoad(string) bool                        { return false }
+func (f *fakeLocalModelPiSpecProvider) IsStandbyModel(string) bool                  { return false }
+func (f *fakeLocalModelPiSpecProvider) AcquireUse(string) func()                    { return func() {} }
+func (f *fakeLocalModelPiSpecProvider) ResolvePiModel(piModel string) localmodels.PiModelBinding {
+	if spec, ok := f.specs[localmodels.NormalizeLocalPiModel(piModel)]; ok {
+		return localmodels.PiModelBinding{Directory: f.piDir, PiCapabilities: spec.PiCapabilities()}
+	}
+	return localmodels.PiModelBinding{Directory: f.piDir}
+}
+func (f *fakeLocalModelPiSpecProvider) PiSpecForModel(piModel string) (localmodels.DirectPiModelSpec, bool) {
+	spec, ok := f.specs[localmodels.NormalizeLocalPiModel(piModel)]
+	return spec, ok
+}
 
 func TestInvalidModelInvokeRequestValidatesTemperatureAndMaxTokens(t *testing.T) {
 	t.Parallel()
