@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,7 +17,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/unifiedgateway"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
-	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 type piSpecLookup interface {
@@ -748,249 +744,6 @@ func readRegularSecretFile(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
-}
-
-func newLoopbackOnlyGatewayClient(timeout time.Duration) *http.Client {
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{
-			MaxIdleConns:    16,
-			IdleConnTimeout: 60 * time.Second,
-		}
-	}
-	tr.Proxy = nil
-	tr.DialContext = netaddr.DialContext(netaddr.PolicyLoopbackOnly, 10*time.Second)
-	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-type ocrGatewayAdapter struct {
-	stateDir string
-	client   *http.Client
-}
-
-type localMediaGatewayDescriptorFile struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
-}
-
-func (a *ocrGatewayAdapter) readLoopbackDescriptor() (endpoint string, token string, ok bool) {
-	if a == nil || strings.TrimSpace(a.stateDir) == "" {
-		return "", "", false
-	}
-	cleanState := filepath.Clean(a.stateDir)
-	mediaDir := filepath.Join(cleanState, "local-media")
-	if info, err := os.Lstat(mediaDir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return "", "", false
-	}
-	descPath := filepath.Join(mediaDir, "gateway.json")
-	info, err := os.Lstat(descPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 64<<10 {
-		return "", "", false
-	}
-	raw, err := os.ReadFile(descPath)
-	if err != nil {
-		return "", "", false
-	}
-	var desc localMediaGatewayDescriptorFile
-	if err := json.Unmarshal(raw, &desc); err != nil {
-		return "", "", false
-	}
-	validatedURL := validateDirectLoopbackHTTPOrigin(desc.URL)
-	tok := strings.TrimSpace(desc.Token)
-	if validatedURL == "" || len(tok) < 16 {
-		return "", "", false
-	}
-	return validatedURL, tok, true
-}
-
-func validateDirectLoopbackHTTPOrigin(raw string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(parsed.Scheme, "http") || parsed.Host == "" || parsed.User != nil {
-		return ""
-	}
-	if parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Port() == "" {
-		return ""
-	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return ""
-	}
-	return "http://" + parsed.Host
-}
-
-func (a *ocrGatewayAdapter) httpClient() *http.Client {
-	if a != nil && a.client != nil {
-		return a.client
-	}
-	return newLoopbackOnlyGatewayClient(65 * time.Second)
-}
-
-func (a *ocrGatewayAdapter) ListOCRModels(ctx context.Context) []unifiedgateway.ModelInfo {
-	endpoint, token, ok := a.readLoopbackDescriptor()
-	if !ok {
-		return nil
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint+"/v1/local-media/status?scope=ocr", nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := a.httpClient().Do(req)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	var status struct {
-		OCR struct {
-			Installed      bool   `json:"installed"`
-			Running        bool   `json:"running"`
-			Model          string `json:"model"`
-			ActiveProvider string `json:"active_provider"`
-		} `json:"ocr"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&status); err != nil {
-		return nil
-	}
-	if !status.OCR.Installed {
-		return nil
-	}
-	modelID := strings.TrimSpace(status.OCR.Model)
-	if modelID == "" {
-		modelID = "pp-ocrv6-medium"
-	}
-	state := "idle"
-	if status.OCR.Running {
-		state = "loaded"
-	}
-	return []unifiedgateway.ModelInfo{{
-		ID:             modelID,
-		Name:           "PP-OCRv6 Medium (ONNX)",
-		Kind:           unifiedgateway.ModelKindOCR,
-		Capabilities:   []string{unifiedgateway.CapabilityOCR},
-		State:          state,
-		Engine:         "onnx-runtime",
-		MaxConcurrency: 2,
-		Installed:      true,
-	}}
-}
-
-func (a *ocrGatewayAdapter) Recognize(ctx context.Context, req unifiedgateway.OCRRecognizeInput) (unifiedgateway.OCRRecognizeOutput, error) {
-	endpoint, token, ok := a.readLoopbackDescriptor()
-	if !ok {
-		return unifiedgateway.OCRRecognizeOutput{}, &unifiedgateway.GatewayError{
-			Code:    "ocr_unavailable",
-			Message: "Local OCR runtime is unavailable on this computer.",
-			Status:  http.StatusServiceUnavailable,
-		}
-	}
-	encoded, err := json.Marshal(map[string]any{
-		"image_base64": base64.StdEncoding.EncodeToString(req.Image),
-		"mime_type":    req.MimeType,
-		"model":        req.ModelID,
-	})
-	if err != nil {
-		return unifiedgateway.OCRRecognizeOutput{}, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/local-media/ocr", bytes.NewReader(encoded))
-	if err != nil {
-		return unifiedgateway.OCRRecognizeOutput{}, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := a.httpClient().Do(httpReq)
-	if err != nil {
-		if ctx.Err() != nil {
-			return unifiedgateway.OCRRecognizeOutput{}, ctx.Err()
-		}
-		return unifiedgateway.OCRRecognizeOutput{}, &unifiedgateway.GatewayError{
-			Code:    "ocr_unavailable",
-			Message: "Local OCR worker on this computer is unreachable.",
-			Status:  http.StatusServiceUnavailable,
-		}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if readErr != nil {
-		return unifiedgateway.OCRRecognizeOutput{}, &unifiedgateway.GatewayError{
-			Code:    "ocr_failed",
-			Message: "Failed to read local OCR response.",
-			Status:  http.StatusBadGateway,
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return unifiedgateway.OCRRecognizeOutput{}, mapLocalMediaOCRError(resp.StatusCode, rawBody)
-	}
-	var out unifiedgateway.OCRRecognizeOutput
-	if err := json.Unmarshal(rawBody, &out); err != nil {
-		return unifiedgateway.OCRRecognizeOutput{}, &unifiedgateway.GatewayError{
-			Code:    "ocr_failed",
-			Message: "Local OCR engine returned malformed JSON.",
-			Status:  http.StatusBadGateway,
-		}
-	}
-	if out.Lines == nil {
-		out.Lines = []unifiedgateway.OCRLine{}
-	}
-	if strings.TrimSpace(out.Model) == "" {
-		out.Model = req.ModelID
-	}
-	return out, nil
-}
-
-func mapLocalMediaOCRError(status int, rawBody []byte) error {
-	var envelope struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal(rawBody, &envelope)
-	code := strings.ToLower(strings.TrimSpace(envelope.Error.Code))
-	msg := strings.TrimSpace(envelope.Error.Message)
-	if msg == "" {
-		msg = fmt.Sprintf("Local OCR gateway returned HTTP %d.", status)
-	}
-	switch code {
-	case "airgap_blocked":
-		return &unifiedgateway.GatewayError{Code: "airgap_blocked", Message: msg, Status: http.StatusConflict}
-	case "payload_too_large":
-		return &unifiedgateway.GatewayError{Code: "payload_too_large", Message: msg, Status: http.StatusRequestEntityTooLarge}
-	case "invalid_input", "unknown_ocr_model":
-		return &unifiedgateway.GatewayError{Code: code, Message: msg, Status: http.StatusBadRequest}
-	case "onnx_engine_not_installed", "ocr_model_not_installed", "model_files_missing", "ocr_unavailable", "local_media_not_installed":
-		return &unifiedgateway.GatewayError{Code: code, Message: msg, Status: http.StatusServiceUnavailable}
-	case "local_media_timeout":
-		return &unifiedgateway.GatewayError{Code: "ocr_timeout", Message: msg, Status: http.StatusGatewayTimeout}
-	case "local_media_busy":
-		return &unifiedgateway.GatewayError{Code: "ocr_busy", Message: msg, Status: http.StatusTooManyRequests}
-	default:
-		if status < 400 || status >= 600 {
-			status = http.StatusBadGateway
-		}
-		if code == "" {
-			code = "ocr_failed"
-		}
-		return &unifiedgateway.GatewayError{Code: code, Message: msg, Status: status}
-	}
 }
 
 func newDaemonUnifiedGateway(

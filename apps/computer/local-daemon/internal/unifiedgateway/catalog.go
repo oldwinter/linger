@@ -269,7 +269,7 @@ type OCRRecognizeOutput struct {
 // OCRProvider is a narrow interface bridging local OCR models (ONNX PP-OCRv6)
 // into Unified Gateway's /v1/ocr endpoint and model catalog.
 type OCRProvider interface {
-	ListOCRModels(ctx context.Context) []ModelInfo
+	ListOCRModels(ctx context.Context) ([]ModelInfo, error)
 	Recognize(ctx context.Context, req OCRRecognizeInput) (OCRRecognizeOutput, error)
 }
 

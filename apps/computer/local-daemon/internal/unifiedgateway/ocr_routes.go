@@ -22,9 +22,9 @@ const (
 	// maxOCRMultipartMemoryBytes bounds in-RAM multipart buffering; excess spills
 	// safely to temporary files removed in defer RemoveAll().
 	maxOCRMultipartMemoryBytes = 4 << 20
-	// maxOCRJSONBodyBytes accommodates up to a 12 MiB image encoded as base64
-	// (~16 MiB) plus bounded JSON envelope fields.
-	maxOCRJSONBodyBytes = 17 << 20
+	// maxOCRJSONBodyBytes accommodates up to a 12 MiB image encoded as standard
+	// or 64/76-column CRLF-wrapped base64 plus bounded JSON envelope fields.
+	maxOCRJSONBodyBytes = 18 << 20
 )
 
 type parsedOCRRequest struct {
@@ -34,6 +34,73 @@ type parsedOCRRequest struct {
 	MimeType       string
 	Filename       string
 	RequestBytes   int64
+}
+
+type ocrJSONRequestBody struct {
+	ImageBase64    string
+	MimeType       string
+	Model          string
+	ResponseFormat string
+}
+
+// decodeStrictOCRJSONObject parses the flat /v1/ocr JSON body in a single pass
+// while rejecting malformed JSON, duplicate keys (case-insensitive), unknown
+// fields, non-string values, and trailing tokens.
+func decodeStrictOCRJSONObject(trimmed []byte) (ocrJSONRequestBody, string, string) {
+	var body ocrJSONRequestBody
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	firstTok, err := dec.Token()
+	if err != nil {
+		return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+	}
+	if delim, ok := firstTok.(json.Delim); !ok || delim != '{' {
+		return body, "invalid_json", "Request body must be a valid JSON object."
+	}
+	seen := make(map[string]struct{}, 4)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+		}
+		canon := canonicalEqualFoldKey(key)
+		if _, dup := seen[canon]; dup {
+			return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+		}
+		seen[canon] = struct{}{}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return body, "invalid_request", "Invalid OCR JSON request payload."
+		}
+		switch key {
+		case "image_base64":
+			body.ImageBase64 = val
+		case "mime_type":
+			body.MimeType = val
+		case "model":
+			body.Model = val
+		case "response_format":
+			body.ResponseFormat = val
+		default:
+			return body, "invalid_request", "Invalid OCR JSON request payload."
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return body, "invalid_json", "Request body contains malformed or duplicate JSON keys."
+	}
+	return body, "", ""
 }
 
 // detectGatewayOCRImageMimeType validates PNG, JPEG, WebP, BMP, and TIFF magic bytes.
@@ -83,7 +150,16 @@ func decodeGatewayOCRBase64(raw string) ([]byte, error) {
 	if trimmed == "" {
 		return nil, errors.New("field 'image_base64' must not be empty")
 	}
-	if base64.StdEncoding.DecodedLen(len(trimmed)) > maxOCRImageBytes+4 {
+	// Exclude CR/LF characters ignored by Go's base64 decoder before
+	// estimating decoded size so line-wrapped 12 MiB payloads are accepted.
+	effectiveLen := len(trimmed)
+	if strings.ContainsAny(trimmed, "\r\n") {
+		effectiveLen -= strings.Count(trimmed, "\r") + strings.Count(trimmed, "\n")
+	}
+	if effectiveLen == 0 {
+		return nil, errors.New("field 'image_base64' must not be empty")
+	}
+	if base64.StdEncoding.DecodedLen(effectiveLen) > maxOCRImageBytes+4 {
 		return nil, errPayloadTooLarge
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
@@ -164,8 +240,19 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 	if modelID == "" {
 		resolved, resolveErr := s.resolveDefaultOCRModelID(r.Context())
 		if resolveErr != nil {
-			writeProtocolError(cw, protoOpenAIChat, resolveErr.Status, resolveErr.ErrType, resolveErr.Code, resolveErr.Message)
-			s.recordRequestMetric(started, "ocr", resolveErr.MetricTarget, boundary, resolveErr.Status, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
+			if errors.Is(resolveErr, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+				s.recordRequestMetric(started, "ocr", "cancelled", boundary, 499, 0, 0, 0, parsed.RequestBytes, cw.written, "cancelled")
+				return
+			}
+			var rErr *resolutionError
+			if errors.As(resolveErr, &rErr) {
+				writeProtocolError(cw, protoOpenAIChat, rErr.Status, rErr.ErrType, rErr.Code, rErr.Message)
+				s.recordRequestMetric(started, "ocr", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
+				return
+			}
+			errStatus, errCode, errMsg := publicOCRError(resolveErr)
+			writeProtocolError(cw, protoOpenAIChat, errStatus, gatewayErrorType(errStatus), errCode, errMsg)
+			s.recordRequestMetric(started, "ocr", "unknown", boundary, errStatus, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
 			return
 		}
 		modelID = resolved
@@ -173,6 +260,10 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 
 	prepared, prepErr := s.prepareAuxiliaryModel(r.Context(), modelID, CapabilityOCR)
 	if prepErr != nil {
+		if errors.Is(prepErr, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+			s.recordRequestMetric(started, "ocr", "cancelled", boundary, 499, 0, 0, 0, parsed.RequestBytes, cw.written, "cancelled")
+			return
+		}
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
 			if rErr.Code == "model_not_found" && s.isAirgapActive() {
@@ -184,12 +275,9 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 			s.recordRequestMetric(started, "ocr", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
-			s.recordRequestMetric(started, "ocr", "cancelled", boundary, 499, 0, 0, 0, parsed.RequestBytes, cw.written, "cancelled")
-			return
-		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "service_unavailable", "ocr_unavailable", prepErr.Error())
-		s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
+		errStatus, errCode, errMsg := publicOCRError(prepErr)
+		writeProtocolError(cw, protoOpenAIChat, errStatus, gatewayErrorType(errStatus), errCode, errMsg)
+		s.recordRequestMetric(started, "ocr", "unknown", boundary, errStatus, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
 		return
 	}
 	defer prepared.Release()
@@ -203,18 +291,13 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 	})
 	ttftMs := s.now().Sub(started).Milliseconds()
 	if ocrErr != nil {
-		if r.Context().Err() != nil {
+		if errors.Is(ocrErr, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
 			s.recordRequestMetric(started, "ocr", model.ID, boundary, 499, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "cancelled")
 			return
 		}
-		var gErr *GatewayError
-		if errors.As(ocrErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
-			s.recordRequestMetric(started, "ocr", model.ID, boundary, gErr.Status, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "failed")
-			return
-		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "ocr_failed", ocrErr.Error())
-		s.recordRequestMetric(started, "ocr", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "failed")
+		errStatus, errCode, errMsg := publicOCRError(ocrErr)
+		writeProtocolError(cw, protoOpenAIChat, errStatus, gatewayErrorType(errStatus), errCode, errMsg)
+		s.recordRequestMetric(started, "ocr", model.ID, boundary, errStatus, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "failed")
 		return
 	}
 
@@ -258,10 +341,98 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 	s.recordRequestMetric(started, "ocr", model.ID, boundary, status, ttftMs, 0, 0, parsed.RequestBytes, cw.written, state)
 }
 
-func (s *Service) resolveDefaultOCRModelID(ctx context.Context) (string, *resolutionError) {
+func normalizeOCRProbeError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var gErr *GatewayError
+	if errors.As(err, &gErr) {
+		status, code, msg := publicOCRError(gErr)
+		return &GatewayError{Code: code, Message: msg, Status: status}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isReadTimeoutError(err) {
+		return &GatewayError{
+			Code:    "ocr_probe_timeout",
+			Message: "Timed out probing local OCR status.",
+			Status:  http.StatusGatewayTimeout,
+		}
+	}
+	return &GatewayError{
+		Code:    "ocr_unavailable",
+		Message: "Local OCR runtime status probe failed.",
+		Status:  http.StatusServiceUnavailable,
+	}
+}
+
+func publicOCRError(err error) (status int, code, message string) {
+	var gErr *GatewayError
+	if errors.As(err, &gErr) {
+		switch strings.ToLower(strings.TrimSpace(gErr.Code)) {
+		case "airgap_blocked":
+			return http.StatusConflict, "airgap_blocked", "Air-Gapped Mode blocked the local OCR request because required local assets are missing."
+		case "payload_too_large":
+			return http.StatusRequestEntityTooLarge, "payload_too_large", "Image exceeds the 12 MiB gateway OCR limit."
+		case "invalid_input":
+			return http.StatusBadRequest, "invalid_input", "Invalid OCR request payload or image."
+		case "unknown_ocr_model":
+			return http.StatusBadRequest, "unknown_ocr_model", "Requested local OCR model is not supported."
+		case "onnx_engine_not_installed":
+			return http.StatusServiceUnavailable, "onnx_engine_not_installed", "Local ONNX Runtime engine is not installed on this computer."
+		case "ocr_model_not_installed":
+			return http.StatusServiceUnavailable, "ocr_model_not_installed", "Required local OCR model weights are not installed on this computer."
+		case "model_files_missing":
+			return http.StatusServiceUnavailable, "model_files_missing", "Required local OCR model weights are not installed on this computer."
+		case "ocr_unavailable", "local_media_not_installed", "local_media_unavailable":
+			return http.StatusServiceUnavailable, "ocr_unavailable", "Local OCR runtime is unavailable on this computer."
+		case "ocr_probe_timeout":
+			return http.StatusGatewayTimeout, "ocr_probe_timeout", "Timed out probing local OCR status."
+		case "ocr_timeout":
+			return http.StatusGatewayTimeout, "ocr_timeout", "Local OCR inference timed out."
+		case "ocr_busy":
+			return http.StatusTooManyRequests, "ocr_busy", "Local OCR worker is busy; retry shortly."
+		case "memory_budget_exceeded":
+			return http.StatusConflict, "memory_budget_exceeded", "Local OCR request exceeds available memory budget."
+		case "ocr_failed":
+			return http.StatusBadGateway, "ocr_failed", "Local OCR inference failed."
+		default:
+			switch gErr.Status {
+			case http.StatusBadRequest:
+				return http.StatusBadRequest, "invalid_input", "Invalid OCR request payload or image."
+			case http.StatusConflict:
+				return http.StatusConflict, "ocr_conflict", "Local OCR request could not be completed."
+			case http.StatusRequestEntityTooLarge:
+				return http.StatusRequestEntityTooLarge, "payload_too_large", "Image exceeds the 12 MiB gateway OCR limit."
+			case http.StatusTooManyRequests:
+				return http.StatusTooManyRequests, "ocr_busy", "Local OCR worker is busy; retry shortly."
+			case http.StatusServiceUnavailable:
+				return http.StatusServiceUnavailable, "ocr_unavailable", "Local OCR runtime is unavailable on this computer."
+			case http.StatusGatewayTimeout:
+				return http.StatusGatewayTimeout, "ocr_timeout", "Local OCR inference timed out."
+			default:
+				return http.StatusBadGateway, "ocr_failed", "Local OCR inference failed."
+			}
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isReadTimeoutError(err) {
+		return http.StatusGatewayTimeout, "ocr_timeout", "Local OCR inference timed out."
+	}
+	return http.StatusBadGateway, "ocr_failed", "Local OCR inference failed."
+}
+
+func (s *Service) resolveDefaultOCRModelID(ctx context.Context) (string, error) {
 	cfg := s.Config()
+	all, probeErr := s.listModelsForID(ctx, "")
+	if probeErr != nil {
+		return "", normalizeOCRProbeError(ctx, probeErr)
+	}
 	var candidates []ModelInfo
-	for _, m := range s.listAllModels(ctx) {
+	for _, m := range all {
 		if !isValidCatalogModel(m) || !m.HasCapability(CapabilityOCR) {
 			continue
 		}
@@ -368,30 +539,33 @@ func (s *Service) parseOCRGatewayRequest(
 		return parsed, 0, "", "", "", false
 
 	case mediaType == "application/json":
-		rawBody, err := readBoundedJSONObjectBodyWithDeadline(cw, r, maxOCRJSONBodyBytes, s.clientReadTimeout)
-		parsed.RequestBytes = int64(len(rawBody))
+		if r.Body == nil {
+			return parsed, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.", false
+		}
+		countedBody := newCountingDeadlineReader(cw, r.Body, s.clientReadTimeout)
+		defer countedBody.ClearDeadline()
+		rawBody, err := io.ReadAll(io.LimitReader(countedBody, maxOCRJSONBodyBytes+1))
+		countedBody.ClearDeadline()
+		parsed.RequestBytes = countedBody.BytesRead()
 		if err != nil {
-			if errors.Is(err, errPayloadTooLarge) {
-				return parsed, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "OCR JSON request body exceeds the 12 MiB image limit.", false
+			if countedBody.TimedOut() || isReadTimeoutError(err) {
+				return parsed, http.StatusRequestTimeout, "timeout_error", "request_timeout", "Timed out reading OCR JSON request.", false
 			}
 			if r.Context().Err() != nil {
 				return parsed, 0, "", "", "", true
 			}
 			return parsed, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.", false
 		}
-		if err := validateStrictUpstreamJSONObject(rawBody); err != nil {
-			return parsed, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body contains malformed or duplicate JSON keys.", false
+		if int64(len(rawBody)) > maxOCRJSONBodyBytes {
+			return parsed, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "OCR JSON request body exceeds the 12 MiB image limit.", false
 		}
-		var body struct {
-			ImageBase64    string `json:"image_base64"`
-			MimeType       string `json:"mime_type,omitempty"`
-			Model          string `json:"model,omitempty"`
-			ResponseFormat string `json:"response_format,omitempty"`
+		trimmedBody := bytes.TrimSpace(rawBody)
+		if len(trimmedBody) == 0 || trimmedBody[0] != '{' {
+			return parsed, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.", false
 		}
-		dec := json.NewDecoder(bytes.NewReader(rawBody))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&body); err != nil {
-			return parsed, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid OCR JSON request payload.", false
+		body, jsonCode, jsonMsg := decodeStrictOCRJSONObject(trimmedBody)
+		if jsonCode != "" {
+			return parsed, http.StatusBadRequest, "invalid_request_error", jsonCode, jsonMsg, false
 		}
 		imgBytes, decErr := decodeGatewayOCRBase64(body.ImageBase64)
 		if decErr != nil {

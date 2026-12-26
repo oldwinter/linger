@@ -235,7 +235,8 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 
-	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, reqID), reqID)
+	models, _ := s.listModelsForID(ctx, reqID)
+	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
 		return nil, &resolutionError{
 			Status:       400,
@@ -310,7 +311,8 @@ func (s *Service) prepareModelForEndpoint(
 	// alias fallback) and enforces exposure, capability, and strict stability of
 	// PiModel, path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
-		refreshed, ok, amb := FindCanonicalModel(s.listModelsForID(ctx, canonicalID), canonicalID)
+		refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
+		refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 		if amb {
 			return ModelInfo{}, &resolutionError{
 				Status:       400,
@@ -636,7 +638,8 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 
-	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, reqID), reqID)
+	models, probeErr := s.listModelsForID(ctx, reqID)
+	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
 		return nil, &resolutionError{
 			Status:       400,
@@ -644,6 +647,14 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 			Code:         "ambiguous_model",
 			Message:      "Model identifier matches multiple installed models; specify the canonical model ID.",
 			MetricTarget: "invalid_request",
+		}
+	}
+	if !found && probeErr != nil {
+		if errors.Is(probeErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		if requiredCapability == CapabilityOCR {
+			return nil, normalizeOCRProbeError(ctx, probeErr)
 		}
 	}
 	if !found || !model.Installed {
@@ -680,7 +691,8 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		return nil, err
 	}
 
-	refreshed, ok, amb := FindCanonicalModel(s.listModelsForID(ctx, canonicalID), canonicalID)
+	refreshedModels, refreshErr := s.listModelsForID(ctx, canonicalID)
+	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 	if amb {
 		releaseSlot()
 		return nil, &resolutionError{
@@ -689,6 +701,15 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 			Code:         "ambiguous_model",
 			Message:      "Canonical model identifier is ambiguous across installed models.",
 			MetricTarget: "invalid_request",
+		}
+	}
+	if !ok && refreshErr != nil {
+		releaseSlot()
+		if errors.Is(refreshErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		if requiredCapability == CapabilityOCR {
+			return nil, normalizeOCRProbeError(ctx, refreshErr)
 		}
 	}
 	if !ok || !refreshed.Installed {

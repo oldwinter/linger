@@ -3,6 +3,7 @@ package unifiedgateway
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -22,13 +23,14 @@ func (s *Service) listCatalogModels(ctx context.Context) []ModelInfo {
 // installed ASR models from SpeechProvider, TTS models from TTSProvider, and
 // local OCR models from OCRProvider.
 func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
-	return s.listModelsForID(ctx, "")
+	models, _ := s.listModelsForID(ctx, "")
+	return models
 }
 
 // A canonical match already wins over any alias. OCR is appended last and
 // deduplicated by ID, so probing its loopback endpoint cannot change that match.
 // Full listings and alias lookups still need all providers.
-func (s *Service) listModelsForID(ctx context.Context, requestedID string) []ModelInfo {
+func (s *Service) listModelsForID(ctx context.Context, requestedID string) ([]ModelInfo, error) {
 	var out []ModelInfo
 	seen := make(map[string]struct{})
 	appendUnique := func(items []ModelInfo) {
@@ -62,10 +64,15 @@ func (s *Service) listModelsForID(ctx context.Context, requestedID string) []Mod
 	if s.tts != nil {
 		appendUnique(s.tts.ListTTSModels(ctx))
 	}
+	var ocrErr error
 	if _, known := seen[requestedID]; s.ocr != nil && !known {
-		appendUnique(s.ocr.ListOCRModels(ctx))
+		var ocrModels []ModelInfo
+		ocrModels, ocrErr = s.ocr.ListOCRModels(ctx)
+		if ocrErr == nil {
+			appendUnique(ocrModels)
+		}
 	}
-	return out
+	return out, ocrErr
 }
 
 // Models returns valid installed models (canonical ID <= 160 bytes) with
@@ -109,9 +116,13 @@ func (s *Service) LoadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, id), id)
+	models, probeErr := s.listModelsForID(ctx, id)
+	model, found, ambiguous := ResolveUniqueModel(models, id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
+	}
+	if !found && probeErr != nil {
+		return normalizeOCRProbeError(ctx, probeErr)
 	}
 	if !found || !model.Installed {
 		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
@@ -134,8 +145,11 @@ func (s *Service) LoadModel(ctx context.Context, modelID string) error {
 		if lc, ok := s.ocr.(ocrLifecycleController); ok {
 			return lc.LoadModel(ctx, model.ID)
 		}
-		// Local ONNX OCR workers lazy-load on demand.
-		return nil
+		return &GatewayError{
+			Code:    "LOAD_UNSUPPORTED",
+			Message: "Manual load is not supported for local OCR models; they load lazily on demand.",
+			Status:  http.StatusNotImplemented,
+		}
 	default:
 		if s.lifecycle != nil {
 			return s.lifecycle.LoadModel(ctx, model.ID)
@@ -154,9 +168,13 @@ func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, id), id)
+	models, probeErr := s.listModelsForID(ctx, id)
+	model, found, ambiguous := ResolveUniqueModel(models, id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
+	}
+	if !found && probeErr != nil {
+		return normalizeOCRProbeError(ctx, probeErr)
 	}
 	if !found || !model.Installed {
 		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
@@ -179,8 +197,11 @@ func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
 		if lc, ok := s.ocr.(ocrLifecycleController); ok {
 			return lc.UnloadModel(ctx, model.ID)
 		}
-		// Local ONNX OCR workers automatically reclaim idle memory.
-		return nil
+		return &GatewayError{
+			Code:    "UNLOAD_UNSUPPORTED",
+			Message: "Manual unload is not supported for local OCR models; idle memory is reclaimed automatically.",
+			Status:  http.StatusNotImplemented,
+		}
 	default:
 		if s.lifecycle != nil {
 			return s.lifecycle.UnloadModel(ctx, model.ID)
