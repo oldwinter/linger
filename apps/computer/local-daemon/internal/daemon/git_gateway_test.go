@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/gitgateway"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -268,7 +269,8 @@ func TestFilterGatewayDiagnosticsGatesSandboxPassport(t *testing.T) {
 
 	// When runtime_health is allowed but sandbox_passport is NOT negotiated,
 	// sandbox_passport must be stripped while preserving health.
-	stripped, changed := filterGatewayDiagnosticsJSON(raw, true, true, true, true, true, true, false)
+	gates := diagnosticGates{dynamicEfforts: true, availableVersion: true, byokConcurrency: true, runtimeIdentity: true, runtimeHealth: true, dshRuntime: true}
+	stripped, changed := filterGatewayDiagnosticsJSON(raw, gates)
 	if !changed {
 		t.Fatal("expected sandbox_passport to be stripped when feature not negotiated")
 	}
@@ -280,11 +282,91 @@ func TestFilterGatewayDiagnosticsGatesSandboxPassport(t *testing.T) {
 	}
 
 	// When sandbox_passport IS negotiated, it must be preserved intact.
-	kept, changed2 := filterGatewayDiagnosticsJSON(raw, true, true, true, true, true, true, true)
+	gates.sandboxPassport = true
+	kept, changed2 := filterGatewayDiagnosticsJSON(raw, gates)
 	if changed2 {
 		t.Fatal("expected diagnostics unchanged when sandbox_passport negotiated")
 	}
 	if !strings.Contains(string(kept), `"sandbox_passport"`) {
 		t.Fatalf("sandbox_passport missing when negotiated: %s", kept)
+	}
+}
+
+func TestPassportNegotiationRequiresHealthAndResetsOnDisconnect(t *testing.T) {
+	const health = `"health":{"sandbox_passport":{"backend":"none","enforced":false}}`
+	raw := json.RawMessage(`[{"type":"codex",` + health + `},{"type":"dsh"}]`)
+	registrations := []transport.RegistrationObservation{
+		{ProviderType: "codex", RuntimeDiagnostics: json.RawMessage(`{"type":"codex",` + health + `}`)},
+		{ProviderType: "codex", RuntimeDiagnostics: json.RawMessage(`{` + health + `}`)},
+		{ProviderType: "dsh"},
+	}
+	for _, tc := range []struct {
+		name                     string
+		features                 []string
+		wantHealth, wantPassport bool
+	}{
+		{"legacy", nil, false, false},
+		{"passport_only", []string{serviceFeatureSandboxPassport}, false, false},
+		{"health_only", []string{serviceFeatureRuntimeHealth}, true, false},
+		{"both", []string{serviceFeatureRuntimeHealth, serviceFeatureSandboxPassport}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &fakeStream{}
+			d, err := newTestDaemon(t, Options{
+				ComputerID: "computer-1", ControlPlane: fakeControlPlane{stream: stream}, IdentityStore: fakeStore{},
+				OperationResolver: fakeOperationResolver{}, RuntimeDiagnostics: raw,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			welcome := protocol.Command{ConnectionEpoch: 1, HeartbeatIntervalMs: 60000, ServiceFeatures: tc.features}
+			if err := d.acceptRunnerWelcome(t.Context(), t.Context(), stream, welcome, 0); err != nil {
+				t.Fatal(err)
+			}
+			defer d.heartbeat.stop()
+			gates := d.diagnosticGates()
+			if gates.runtimeHealth != tc.wantHealth || gates.sandboxPassport != tc.wantPassport {
+				t.Fatalf("unexpected negotiated gates: %+v", gates)
+			}
+			check := func(payload json.RawMessage) {
+				t.Helper()
+				if strings.Contains(string(payload), `"health"`) != tc.wantHealth ||
+					strings.Contains(string(payload), `"sandbox_passport"`) != tc.wantPassport ||
+					strings.Contains(string(payload), `"dsh"`) {
+					t.Fatalf("unexpected diagnostics: %s", payload)
+				}
+			}
+			if err := d.UpdateRuntimeInventory(t.Context(), []string{"codex", "dsh"}, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, event := range stream.snapshotEvents() {
+				if event.Type == protocol.EventRuntimeDiagnostics {
+					check(event.Payload)
+					count++
+				}
+			}
+			want := 1
+			if tc.wantHealth {
+				want++ // Post-welcome replay restores the negotiated fields.
+			}
+			if count != want {
+				t.Fatalf("got %d replay and update frames, want %d", count, want)
+			}
+			gates.dshRuntime = true
+			check(mustFilterDiagnosticsWithoutDSH(raw, gates))
+			gates.dshRuntime = false
+			filtered := filterGatewayRegistrationObservations(registrations, gates)
+			if len(filtered) != 2 {
+				t.Fatalf("got %d registration rows, want 2", len(filtered))
+			}
+			for _, registration := range filtered {
+				check(registration.RuntimeDiagnostics)
+			}
+			d.clearDiagnosticsStream(stream)
+			if got := d.diagnosticGates(); got != (diagnosticGates{}) {
+				t.Fatalf("disconnect retained gates: %+v", got)
+			}
+		})
 	}
 }
