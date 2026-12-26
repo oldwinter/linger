@@ -13,6 +13,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
@@ -365,7 +366,7 @@ func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {
 	}
 
 	makeApp := func(
-		reg agentWhoamiRegistration,
+		reg agentregistry.AgentLocalPlacementStatus,
 		regErr error,
 		placeComputerID, placeOwnerID string,
 		placeErr error,
@@ -374,7 +375,7 @@ func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {
 	) *App {
 		return &App{
 			agentAuth: stubCliFacadeAuthorizer{auth: baseAuth},
-			agentWhoamiRegistrationLookup: func(context.Context, string, string) (agentWhoamiRegistration, error) {
+			agentLocalPlacementStatusLookup: func(context.Context, string, string) (agentregistry.AgentLocalPlacementStatus, error) {
 				return reg, regErr
 			},
 			agentPlacementResolver: func(context.Context, string, string) (string, string, error) {
@@ -386,7 +387,7 @@ func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {
 		}
 	}
 
-	activeReg := agentWhoamiRegistration{
+	activeReg := agentregistry.AgentLocalPlacementStatus{
 		Status:           "active",
 		Archived:         false,
 		ComputerID:       "lc_1",
@@ -449,11 +450,11 @@ func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {
 	}{
 		{
 			name: "cloud agent without local placement",
-			app:  makeApp(agentWhoamiRegistration{Status: "active"}, nil, "", "", errors.New("no placement"), agentruntimestate.LocalComputer{}, nil),
+			app:  makeApp(agentregistry.AgentLocalPlacementStatus{Status: "active"}, nil, "", "", errors.New("no placement"), agentruntimestate.LocalComputer{}, nil),
 		},
 		{
 			name: "archived registration",
-			app: makeApp(agentWhoamiRegistration{
+			app: makeApp(agentregistry.AgentLocalPlacementStatus{
 				Status: "active", Archived: true, ComputerID: "lc_1", LocalRuntimeType: "codex", WorkspaceGrantID: "grant_1",
 			}, nil, "lc_1", "actor_sponsor_1", nil, onlineComp, nil),
 		},
@@ -475,7 +476,7 @@ func TestGetAgentWhoamiCapabilitiesSandboxPassportAndFailClosed(t *testing.T) {
 		},
 		{
 			name: "runtime not ready",
-			app: makeApp(agentWhoamiRegistration{
+			app: makeApp(agentregistry.AgentLocalPlacementStatus{
 				Status: "active", ComputerID: "lc_1", LocalRuntimeType: "claude", WorkspaceGrantID: "grant_1",
 			}, nil, "lc_1", "actor_sponsor_1", nil, onlineComp, nil),
 		},

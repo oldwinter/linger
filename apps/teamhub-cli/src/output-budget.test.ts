@@ -148,6 +148,38 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
         expect(err.retryable, bad).toBe(false);
       }
     });
+
+    it("rejects --fields with missing values or leading-hyphen tokens while allowing valid --fields alongside --compact", async () => {
+      const badInvocations: ReadonlyArray<readonly string[]> = [
+        ["doctor", "--offline", "--fields", "--compact", "--json"],
+        ["doctor", "--offline", "--fields", "-id", "--json"],
+        ["doctor", "--offline", "--fields=--compact", "--json"],
+        ["doctor", "--offline", "--fields=-id", "--json"],
+        ["doctor", "--offline", "--fields", "actor.-bad", "--json"],
+        ["doctor", "--offline", "--json", "--fields"],
+      ];
+      for (const argv of badInvocations) {
+        const res = await runOffline(argv);
+        expect(res.code, argv.join(" ")).toBe(2);
+        const err = JSON.parse(res.stderr).error;
+        expect(["usage", "invalid_input"], argv.join(" ")).toContain(err.code);
+        expect(err.next_action, argv.join(" ")).toBe("fix_arguments");
+        expect(err.retryable, argv.join(" ")).toBe(false);
+      }
+
+      const good = await runOffline([
+        "doctor",
+        "--offline",
+        "--fields",
+        "status,cli_version",
+        "--compact",
+        "--json",
+      ]);
+      expect(good.code).toBe(0);
+      expect(good.stderr).toBe("");
+      const parsed = JSON.parse(good.stdout) as Record<string, unknown>;
+      expect(Object.keys(parsed).sort()).toEqual(["cli_version", "status"]);
+    });
   });
 
   describe("--compact noise stripping and single-line JSON", () => {
@@ -187,8 +219,8 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
   });
 
   describe("--max-tokens deterministic bounding and _budget metadata", () => {
-    it("rejects invalid, NaN, zero, negative, and < 32 values cleanly", async () => {
-      for (const bad of ["0", "-10", "31", "NaN", "12.5", "100px", ""]) {
+    it("rejects invalid, NaN, zero, negative, and below-floor (< 64) values cleanly", async () => {
+      for (const bad of ["0", "-10", "32", "63", "NaN", "12.5", "100px", ""]) {
         expect(() => parseMaxTokensFlag(bad), bad).toThrow();
         const res = await runOffline([
           "doctor",
@@ -203,6 +235,74 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
         expect(err.next_action, bad).toBe("fix_arguments");
         expect(err.retryable, bad).toBe(false);
       }
+    });
+
+    it("strictly guarantees estimated_tokens <= max_tokens at the exact minimum boundary (64), even with huge omitted_items and on doctor --offline", async () => {
+      const hugeList = {
+        id: "huge_envelope",
+        status: "ok",
+        items: Array.from({ length: 10_000 }, (_, i) => ({
+          id: `item_${i}`,
+          title: `Long item title ${i}`,
+        })),
+        extra: "X".repeat(2000),
+      };
+      const minOut = applyMaxTokens(hugeList, 64);
+      const minParsed = JSON.parse(minOut.serialized) as {
+        _budget: {
+          truncated: boolean;
+          max_tokens: number;
+          estimated_tokens: number;
+          omitted_items: number;
+          narrowing_hint: string;
+        };
+      };
+      expect(minParsed._budget.truncated).toBe(true);
+      expect(minParsed._budget.max_tokens).toBe(64);
+      expect(minParsed._budget.omitted_items).toBe(10_000);
+      expect(minParsed._budget.estimated_tokens).toBe(
+        estimateTokens(minOut.serialized),
+      );
+      expect(minParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(estimateTokens(minOut.serialized)).toBeLessThanOrEqual(64);
+
+      const worstCaseEnvelope = JSON.stringify({
+        _budget: {
+          truncated: true,
+          max_tokens: 64,
+          estimated_tokens: 64,
+          omitted_items: 1_000_000,
+          narrowing_hint: BUDGET_NARROWING_HINT,
+        },
+      });
+      expect(estimateTokens(worstCaseEnvelope)).toBeLessThanOrEqual(64);
+
+      const doctorRes = await runOffline([
+        "doctor",
+        "--offline",
+        "--max-tokens",
+        "64",
+        "--json",
+      ]);
+      expect(doctorRes.code).toBe(0);
+      expect(doctorRes.stderr).toBe("");
+      const trimmedStdout = doctorRes.stdout.trim();
+      const doctorParsed = JSON.parse(trimmedStdout) as {
+        _budget: {
+          truncated: boolean;
+          max_tokens: number;
+          estimated_tokens: number;
+          omitted_items: number;
+          narrowing_hint: string;
+        };
+      };
+      expect(doctorParsed._budget.truncated).toBe(true);
+      expect(doctorParsed._budget.max_tokens).toBe(64);
+      expect(doctorParsed._budget.estimated_tokens).toBe(
+        estimateTokens(trimmedStdout),
+      );
+      expect(doctorParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(estimateTokens(trimmedStdout)).toBeLessThanOrEqual(64);
     });
 
     it("returns output unchanged without _budget when within budget", () => {

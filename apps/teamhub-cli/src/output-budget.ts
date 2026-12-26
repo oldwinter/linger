@@ -11,7 +11,7 @@ export const GLOBAL_OUTPUT_OPTIONS: Readonly<Record<string, CommandOption>> = {
   },
   "--max-tokens": {
     description:
-      "Bound JSON output to an estimated token budget (integer >= 32).",
+      "Bound JSON output to an estimated token budget (integer >= 64).",
   },
 };
 
@@ -29,13 +29,13 @@ export interface BudgetTruncationMeta {
   readonly narrowing_hint: string;
 }
 
-export const MIN_MAX_TOKENS = 32;
+export const MIN_MAX_TOKENS = 64;
 export const BUDGET_NARROWING_HINT =
   "Use --fields, --compact, or pagination/filters to stay within budget.";
 
 const MAX_FIELD_PATHS = 64;
 const MAX_FIELD_DEPTH = 8;
-const FIELD_SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/u;
+const FIELD_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
 const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const COMPACT_PRESERVED_KEYS = new Set(["id", "status", "error", "_budget"]);
 
@@ -110,11 +110,19 @@ export function estimateTokens(text: string): number {
 }
 
 export function parseFieldsFlag(raw: string): readonly (readonly string[])[] {
-  if (!raw || raw.includes("\0") || raw.trim() === "") {
+  const trimmedRaw = raw.trim();
+  if (!raw || raw.includes("\0") || trimmedRaw === "") {
     throw invalidFlag(
       "--fields",
       "invalid_value",
       "must be a comma-separated list of field paths (for example actor.kind,policy.mode).",
+    );
+  }
+  if (trimmedRaw.startsWith("-")) {
+    throw invalidFlag(
+      "--fields",
+      "invalid_value",
+      `must not start with "-"; got ${echo(raw)}.`,
     );
   }
   const parts = raw.split(",");

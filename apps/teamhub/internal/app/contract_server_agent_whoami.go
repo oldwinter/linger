@@ -9,18 +9,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
-
-type agentWhoamiRegistration struct {
-	Status           string
-	Archived         bool
-	ComputerID       string
-	LocalRuntimeType string
-	WorkspaceGrantID string
-}
 
 func (a *App) getAgentWhoamiCapabilities(c *gin.Context) {
 	auth, ok := a.authorizeCliFacadeAction(c, "whoami_capabilities")
@@ -97,7 +88,7 @@ func (a *App) resolveAgentWhoamiSandboxPassport(
 		strings.TrimSpace(auth.SponsorActorID) == "" {
 		return nil
 	}
-	reg, err := a.lookupAgentWhoamiRegistration(ctx, auth.TenantID, auth.AgentActorID)
+	reg, err := a.lookupAgentLocalPlacementStatus(ctx, auth.TenantID, auth.AgentActorID)
 	if err != nil {
 		return nil
 	}
@@ -122,30 +113,17 @@ func (a *App) resolveAgentWhoamiSandboxPassport(
 	return mapWhoamiSandboxPassport(projected)
 }
 
-func (a *App) lookupAgentWhoamiRegistration(
+func (a *App) lookupAgentLocalPlacementStatus(
 	ctx context.Context,
 	tenantID, agentActorID string,
-) (agentWhoamiRegistration, error) {
-	if a.agentWhoamiRegistrationLookup != nil {
-		return a.agentWhoamiRegistrationLookup(ctx, tenantID, agentActorID)
+) (agentregistry.AgentLocalPlacementStatus, error) {
+	if a.agentLocalPlacementStatusLookup != nil {
+		return a.agentLocalPlacementStatusLookup(ctx, tenantID, agentActorID)
 	}
-	if a.queries == nil {
-		return agentWhoamiRegistration{}, ErrCliComputerUnavailable
+	if a.agents == nil {
+		return agentregistry.AgentLocalPlacementStatus{}, ErrCliComputerUnavailable
 	}
-	row, err := a.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
-		ActorID:  agentActorID,
-		TenantID: tenantID,
-	})
-	if err != nil {
-		return agentWhoamiRegistration{}, err
-	}
-	return agentWhoamiRegistration{
-		Status:           row.Status,
-		Archived:         row.ArchivedAt.Valid,
-		ComputerID:       strings.TrimSpace(row.ComputerID.String),
-		LocalRuntimeType: strings.TrimSpace(row.LocalRuntimeType.String),
-		WorkspaceGrantID: strings.TrimSpace(row.WorkspaceGrantID.String),
-	}, nil
+	return a.agents.LocalPlacementStatus(ctx, tenantID, agentActorID)
 }
 
 func mapWhoamiSandboxPassport(passport *httpapi.LocalSandboxPassport) *teamhubagentapi.AgentWhoamiSandboxPassport {

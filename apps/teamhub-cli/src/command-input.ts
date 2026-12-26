@@ -222,6 +222,20 @@ export function parseArguments(
         continue;
       }
     }
+    if (
+      name === "--fields" &&
+      !definition.boolean &&
+      separator < 0 &&
+      (args[index + 1] === undefined || args[index + 1]!.startsWith("-"))
+    ) {
+      throw usageError(`${name} needs a value.`, [
+        inputIssue(
+          name,
+          "missing",
+          "required; give a comma-separated list of field paths after --fields.",
+        ),
+      ]);
+    }
     const value = definition.boolean
       ? "true"
       : separator >= 0

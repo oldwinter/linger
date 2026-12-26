@@ -871,6 +871,41 @@ func ProjectLocalSandboxPassportForRuntime(rawDiagnostics []byte, runtimeType st
 	return nil
 }
 
+// AgentLocalPlacementStatus holds the lifecycle and local runtime placement
+// fields required to verify an Agent's active Local Computer binding.
+type AgentLocalPlacementStatus struct {
+	Status           string
+	Archived         bool
+	ComputerID       string
+	LocalRuntimeType string
+	WorkspaceGrantID string
+}
+
+// LocalPlacementStatus returns an Agent registration's lifecycle status and
+// local runtime placement metadata for actorID in tenantID.
+func (s *Service) LocalPlacementStatus(
+	ctx context.Context,
+	tenantID, agentActorID string,
+) (AgentLocalPlacementStatus, error) {
+	if s == nil || s.queries == nil {
+		return AgentLocalPlacementStatus{}, errors.New("agent registry is unavailable")
+	}
+	row, err := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+		ActorID:  agentActorID,
+		TenantID: tenantID,
+	})
+	if err != nil {
+		return AgentLocalPlacementStatus{}, err
+	}
+	return AgentLocalPlacementStatus{
+		Status:           row.Status,
+		Archived:         row.ArchivedAt.Valid,
+		ComputerID:       strings.TrimSpace(row.ComputerID.String),
+		LocalRuntimeType: strings.TrimSpace(row.LocalRuntimeType.String),
+		WorkspaceGrantID: strings.TrimSpace(row.WorkspaceGrantID.String),
+	}, nil
+}
+
 // LocalComputerPlacement returns the Computer an Agent runs on and its
 // owner, while the Agent's Sponsor still owns it. It reports pgx.ErrNoRows
 // for an Agent that does not run on a Local Computer.
