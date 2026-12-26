@@ -251,7 +251,7 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 	case isRequestDeadlineError(reqCtx, err):
 		a.log().Warn("system_telemetry.timeout", "computer_id", computerID)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
-	case errors.As(err, &refusal):
+	case !isNilError(err) && errors.As(err, &refusal):
 		switch refusal.Code {
 		case "SYSTEM_TELEMETRY_TIMEOUT", "SYSTEM_TELEMETRY_EXPIRED":
 			a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)

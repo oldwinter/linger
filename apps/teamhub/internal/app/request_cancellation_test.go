@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +35,36 @@ type incomparableValueError struct {
 }
 
 func (incomparableValueError) Error() string { return "incomparable value error" }
+
+type panickingIsError struct{}
+
+func (panickingIsError) Error() string { return "panicking Is error" }
+
+func (panickingIsError) Is(error) bool { panic("boom in Is") }
+
+type panickingSingleUnwrapError struct{}
+
+func (panickingSingleUnwrapError) Error() string { return "panicking single unwrap error" }
+
+func (panickingSingleUnwrapError) Unwrap() error { panic("boom in Unwrap") }
+
+type panickingMultiUnwrapError struct{}
+
+func (panickingMultiUnwrapError) Error() string { return "panicking multi unwrap error" }
+
+func (panickingMultiUnwrapError) Unwrap() []error { panic("boom in multi Unwrap") }
+
+type cyclicSingleUnwrapError struct{}
+
+func (cyclicSingleUnwrapError) Error() string { return "cyclic single unwrap error" }
+
+func (e cyclicSingleUnwrapError) Unwrap() error { return e }
+
+type cyclicMultiUnwrapError struct{}
+
+func (cyclicMultiUnwrapError) Error() string { return "cyclic multi unwrap error" }
+
+func (e cyclicMultiUnwrapError) Unwrap() []error { return []error{e} }
 
 func TestInternalErrorOnlySuppressesCanceledRequest(t *testing.T) {
 	testCanceledRequestErrorBoundary(t, func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) })
@@ -142,6 +174,13 @@ func TestRequestCancellationEdgeCasesAcrossHandlers(t *testing.T) {
 	customDeadline := errors.New("custom deadline sentinel")
 	singleChildDeadlineJoin := errors.Join(customDeadline, nil)
 	incomparableErr := incomparableValueError{detail: []string{"x"}}
+	mixedCancelPG := errors.Join(context.Canceled, pgConnFailure)
+	wrappedMixedCancelPG := fmt.Errorf("wrap: %w", mixedCancelPG)
+	mixedResetPG := errors.Join(streamReset, pgConnFailure)
+	mixedDeadlinePG := errors.Join(context.DeadlineExceeded, pgConnFailure)
+	wrappedMixedDeadlinePG := fmt.Errorf("wrap: %w", mixedDeadlinePG)
+	mixedCustomDeadlinePG := errors.Join(customDeadline, pgConnFailure)
+	var typedNilURLErr *url.Error
 
 	type handlerSpec struct {
 		name              string
@@ -313,6 +352,155 @@ func TestRequestCancellationEdgeCasesAcrossHandlers(t *testing.T) {
 			err:     fmt.Errorf("probe: %w", singleChildDeadlineJoin),
 			want504: true,
 		},
+		{
+			name: "mixed cancel cause errors.Join(Canceled, pg08006) HTTP1 stays visible",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(mixedCancelPG)
+				return ctx
+			},
+			err:    fmt.Errorf("probe: %w", mixedCancelPG),
+			wantPG: true,
+		},
+		{
+			name: "mixed cancel cause errors.Join(Canceled, pg08006) HTTP2 Canceled stays visible",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(mixedCancelPG)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", context.Canceled),
+		},
+		{
+			name: "wrapped mixed cancel cause HTTP1 stays visible",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(wrappedMixedCancelPG)
+				return ctx
+			},
+			err:    fmt.Errorf("probe: %w", wrappedMixedCancelPG),
+			wantPG: true,
+		},
+		{
+			name: "wrapped mixed cancel cause HTTP2 Canceled stays visible",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(wrappedMixedCancelPG)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", context.Canceled),
+		},
+		{
+			name: "mixed custom cancel cause errors.Join(reset, pg08006) stays visible",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(mixedResetPG)
+				return ctx
+			},
+			err:    fmt.Errorf("probe: %w", mixedResetPG),
+			wantPG: true,
+		},
+		{
+			name: "mixed deadline cancel cause errors.Join(DeadlineExceeded, pg08006) HTTP1 not 504",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(mixedDeadlinePG)
+				return ctx
+			},
+			err:    fmt.Errorf("probe: %w", mixedDeadlinePG),
+			wantPG: true,
+		},
+		{
+			name: "mixed deadline cancel cause errors.Join(DeadlineExceeded, pg08006) HTTP2 not 504",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(mixedDeadlinePG)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", context.Canceled),
+		},
+		{
+			name: "wrapped mixed deadline cancel cause HTTP2 not 504",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(wrappedMixedDeadlinePG)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", context.Canceled),
+		},
+		{
+			name: "WithTimeoutCause mixed errors.Join(customTimeout, pg08006) HTTP1 not 504",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeoutCause(t.Context(), -time.Second, mixedCustomDeadlinePG)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			err:    fmt.Errorf("probe: %w", mixedCustomDeadlinePG),
+			wantPG: true,
+		},
+		{
+			name: "WithTimeoutCause mixed errors.Join(customTimeout, pg08006) HTTP2 not 504",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeoutCause(t.Context(), -time.Second, mixedCustomDeadlinePG)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			err: fmt.Errorf("probe: %w", context.DeadlineExceeded),
+		},
+		{
+			name: "typed-nil cause (*url.Error)(nil) with unrelated error does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(typedNilURLErr)
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "panicking Is cause with unrelated error does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(panickingIsError{})
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "panicking single Unwrap cause with unrelated error does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(panickingSingleUnwrapError{})
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "panicking multi Unwrap cause with unrelated error does not panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(panickingMultiUnwrapError{})
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "cyclic single Unwrap cause terminates without panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(cyclicSingleUnwrapError{})
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "cyclic multi Unwrap cause terminates without panic",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(cyclicMultiUnwrapError{})
+				return ctx
+			},
+			err: io.ErrUnexpectedEOF,
+		},
 	}
 
 	for _, h := range handlers {
@@ -352,6 +540,68 @@ func TestRequestCancellationEdgeCasesAcrossHandlers(t *testing.T) {
 						t.Fatalf("status = %d, want %d; body=%s logs=%s", response.Code, wantStatus, response.Body.String(), logs.String())
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestRequestCancellationMalformedErrorsDoNotPanicOrHang(t *testing.T) {
+	var typedNilURLErr *url.Error
+	malformed := []struct {
+		name string
+		err  error
+	}{
+		{"typed-nil *url.Error", typedNilURLErr},
+		{"wrapped typed-nil *url.Error", fmt.Errorf("probe: %w", typedNilURLErr)},
+		{"join with typed-nil *url.Error", errors.Join(context.Canceled, typedNilURLErr)},
+		{"panicking Is", panickingIsError{}},
+		{"wrapped panicking Is", fmt.Errorf("probe: %w", panickingIsError{})},
+		{"panicking single Unwrap", panickingSingleUnwrapError{}},
+		{"panicking multi Unwrap", panickingMultiUnwrapError{}},
+		{"cyclic single Unwrap", cyclicSingleUnwrapError{}},
+		{"cyclic multi Unwrap", cyclicMultiUnwrapError{}},
+	}
+
+	canceledCtx, cancelCanceled := context.WithCancel(t.Context())
+	cancelCanceled()
+	deadlineCtx, cancelDeadline := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+
+	for _, tc := range malformed {
+		t.Run("err/"+tc.name, func(t *testing.T) {
+			if isRequestCanceledError(canceledCtx, tc.err) {
+				t.Fatalf("malformed err unexpectedly classified as canceled: %T", tc.err)
+			}
+			if isRequestDeadlineError(deadlineCtx, tc.err) {
+				t.Fatalf("malformed err unexpectedly classified as deadline: %T", tc.err)
+			}
+			if isRequestDeadlineError(t.Context(), tc.err) {
+				t.Fatalf("malformed err on live ctx unexpectedly classified as deadline: %T", tc.err)
+			}
+		})
+		t.Run("cause/"+tc.name, func(t *testing.T) {
+			ctxCancel, stopCancel := context.WithCancelCause(t.Context())
+			stopCancel(tc.err)
+			if isRequestCanceledError(ctxCancel, context.Canceled) {
+				t.Fatalf("malformed cancel cause unexpectedly matched context.Canceled: %T", tc.err)
+			}
+			if isRequestCanceledError(ctxCancel, tc.err) {
+				t.Fatalf("malformed cancel cause unexpectedly matched self: %T", tc.err)
+			}
+			if isRequestDeadlineError(ctxCancel, context.Canceled) {
+				t.Fatalf("malformed cancel cause unexpectedly matched deadline: %T", tc.err)
+			}
+
+			ctxTimeout, stopTimeout := context.WithTimeoutCause(t.Context(), -time.Second, tc.err)
+			defer stopTimeout()
+			if isRequestCanceledError(ctxTimeout, tc.err) {
+				t.Fatalf("malformed timeout cause unexpectedly matched canceled: %T", tc.err)
+			}
+			if isRequestDeadlineError(ctxTimeout, context.DeadlineExceeded) {
+				t.Fatalf("malformed timeout cause unexpectedly matched deadline: %T", tc.err)
+			}
+			if isRequestDeadlineError(ctxTimeout, tc.err) {
+				t.Fatalf("malformed timeout cause unexpectedly matched self: %T", tc.err)
 			}
 		})
 	}
