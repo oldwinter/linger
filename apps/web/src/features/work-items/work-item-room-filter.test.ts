@@ -1,11 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
-import {
-  resetLanguageForTest,
-  setLanguage,
-  sourceTranslation,
-} from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 
 import {
   createWorkItemRoomFilterModel,
@@ -62,7 +58,7 @@ describe("Work Item Room filter model", () => {
   });
 
   it("localizes built-in Room names and channel defaults in English", () => {
-    const t = sourceTranslation.t;
+    const t = translate;
     expect(
       workItemRoomDisplayName(
         {
@@ -76,7 +72,7 @@ describe("Work Item Room filter model", () => {
           },
         },
         t,
-        { anotherMeRoomId: "room-another-me" },
+        { anotherMe: { roomId: "room-another-me" } },
       ),
     ).toBe("Linger");
     expect(workItemRoomDisplayName({ id: "agent", name: "New Agent" }, t)).toBe(
@@ -119,9 +115,78 @@ describe("Work Item Room filter model", () => {
       workItemRoomDisplayName(
         { id: "room-another-me", name: "Chat" },
         undefined,
-        { anotherMe: { room_id: "room-another-me" } },
+        { anotherMe: { roomId: "room-another-me" } },
       ),
     ).toBe("Another Me");
+  });
+
+  it("keeps renamed channel Rooms and localizes Feishu defaults", async () => {
+    await setLanguage("zh-CN");
+    const t = translate;
+    expect(
+      workItemRoomDisplayName(
+        { id: "renamed", name: "Support inbox", channel: "wechat" },
+        t,
+      ),
+    ).toBe("Support inbox");
+    expect(
+      workItemRoomDisplayName(
+        { id: "feishu", name: "Feishu / Lark", channel: "feishu" },
+        t,
+      ),
+    ).toBe("\u98de\u4e66");
+  });
+
+  it("localizes direct peers and falls back through blank names", async () => {
+    await setLanguage("zh-CN");
+    const t = translate;
+    expect(
+      workItemRoomDisplayName(
+        {
+          id: "default-agent",
+          name: "Chat",
+          direct_peer: {
+            display_name: "New Agent",
+            id: "agent",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          },
+        },
+        t,
+      ),
+    ).toBe("\u65b0 Agent");
+    expect(
+      workItemRoomDisplayName(
+        {
+          id: "custom-agent",
+          name: "Custom agent Room",
+          direct_peer: {
+            display_name: "  Custom Agent  ",
+            id: "agent",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          },
+        },
+        t,
+      ),
+    ).toBe("Custom Agent");
+    expect(
+      workItemRoomDisplayName(
+        {
+          id: "blank-peer",
+          name: "New Agent",
+          direct_peer: {
+            display_name: "   ",
+            id: "agent",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          },
+        },
+        t,
+      ),
+    ).toBe("\u65b0 Agent");
+    expect(workItemRoomDisplayName({ id: "empty", name: "   " }, t)).toBe("");
+    expect(workItemRoomDisplayName({ id: "null", name: null }, t)).toBe("");
   });
 });
 

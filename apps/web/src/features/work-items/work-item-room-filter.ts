@@ -10,8 +10,7 @@ import {
   actorDisplayName,
   agentDisplayName,
 } from "@/features/teamhub/starter-agent-text";
-import { type Translate, translate } from "@/i18n/language";
-import { sourceTranslation } from "@/i18n/language";
+import { type Translate, sourceTranslation, translate } from "@/i18n/language";
 
 import { workItemsMessages as m } from "./work-items.messages";
 
@@ -22,17 +21,15 @@ export interface WorkItemRoomOption {
   readonly label: string;
 }
 
-type WorkItemRoom = Pick<TeamHubRoomListItem, "id" | "name"> &
-  Partial<Pick<TeamHubRoomListItem, "channel" | "direct_peer">>;
+type WorkItemRoom = Pick<TeamHubRoomListItem, "id"> & {
+  readonly name?: string | null;
+} & Partial<Pick<TeamHubRoomListItem, "channel" | "direct_peer">>;
 
 export interface WorkItemRoomDisplayOptions {
   readonly anotherMe?: {
-    readonly actor?: { readonly display_name?: string };
     readonly displayName?: string;
     readonly roomId?: string;
-    readonly room_id?: string;
   };
-  readonly anotherMeRoomId?: string;
 }
 
 function anotherMeRoomDisplayName(
@@ -40,13 +37,9 @@ function anotherMeRoomDisplayName(
   options: WorkItemRoomDisplayOptions | undefined,
   t: Translate,
 ): string | undefined {
-  const anotherMeRoomId =
-    options?.anotherMe?.roomId ??
-    options?.anotherMe?.room_id ??
-    options?.anotherMeRoomId;
+  const anotherMeRoomId = options?.anotherMe?.roomId;
   if (!anotherMeRoomId || room.id !== anotherMeRoomId) return undefined;
-  const configuredName =
-    options?.anotherMe?.displayName ?? options?.anotherMe?.actor?.display_name;
+  const configuredName = options?.anotherMe?.displayName;
   if (configuredName?.trim()) return configuredName.trim();
   if (room.direct_peer) {
     const peerName = actorDisplayName(room.direct_peer, t).trim();
@@ -64,7 +57,10 @@ export function workItemRoomDisplayName(
   const anotherMeName = anotherMeRoomDisplayName(room, options, t);
   if (anotherMeName) return anotherMeName;
 
-  if (room.direct_peer) return actorDisplayName(room.direct_peer, t);
+  if (room.direct_peer) {
+    const peerName = actorDisplayName(room.direct_peer, t).trim();
+    if (peerName) return peerName;
+  }
 
   const name = typeof room.name === "string" ? room.name.trim() : "";
   const provider = normalizeChannelProvider(room.channel);
@@ -78,7 +74,7 @@ export function workItemRoomDisplayName(
       return channelDisplayName(provider, t);
     }
   }
-  return agentDisplayName(name, t);
+  return agentDisplayName(name, t).trim();
 }
 
 export function createWorkItemRoomFilterModel(

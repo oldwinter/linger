@@ -34,7 +34,7 @@ import type {
 import { formatWorkItemDate } from "./work-item-format";
 import { tenantWorkItemTargetQueryKey } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
@@ -658,6 +658,24 @@ describe("Dashboard page", () => {
     expect(within(card).queryByText("Todo")).not.toBeInTheDocument();
   });
 
+  it("wires the loaded Another Me Room into source labels", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [
+      workItem(human, {
+        id: "workitem-another-me-room",
+        origin_room_id: "room-another-me",
+        title: "Another Me source",
+      }),
+    ]);
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=list");
+
+    expect(
+      await screen.findByRole("link", { name: "#Jenny's Delegate" }),
+    ).toBeVisible();
+  });
+
   it("wraps an unbroken Work Item title inside its card", async () => {
     const runtime = await testRuntime();
     const identity = runtime.seed.identity;
@@ -713,6 +731,34 @@ describe("Dashboard page", () => {
         name: "What happened for Review release notes",
       }),
     ).toBeVisible();
+  });
+
+  it("keeps target link names aligned with visible Chinese labels", async () => {
+    await setLanguage("zh-CN");
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [
+      workItem(human, {
+        goal_id: "goal-release",
+        goal_title: "Release goal",
+        id: "workitem-zh-labels",
+        title: "Publish release notes",
+      }),
+    ]);
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
+
+    expect(
+      await screen.findByRole("link", {
+        name: "\u67e5\u770b Publish release notes \u7684\u8fdb\u5c55\u8bb0\u5f55",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", {
+        name: "\u67e5\u770b\u76ee\u6807 Release goal",
+      }),
+    ).toBeVisible();
+    await setLanguage("en");
   });
 
   it("says when Another Me created a Work Item under the Human's rule", async () => {
@@ -2244,7 +2290,10 @@ function seedWorkItems(runtime: TestTeamHubRuntime, items: TeamHubWorkItem[]) {
 }
 
 async function findWorkItemCard(title: string): Promise<HTMLAnchorElement> {
-  const links = await screen.findAllByRole("link", { name: new RegExp(title) });
+  const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const links = await screen.findAllByRole("link", {
+    name: new RegExp(escapedTitle, "u"),
+  });
   const card = links.find((link) => link.hasAttribute("data-work-item-id"));
   if (!(card instanceof HTMLAnchorElement)) {
     throw new Error(`Work Item card not found for ${title}`);

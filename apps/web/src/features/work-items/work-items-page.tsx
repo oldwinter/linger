@@ -56,6 +56,7 @@ import { AuthenticatedRouteLoading } from "@/features/rooms/route-loading-surfac
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
@@ -505,7 +506,9 @@ export function WorkItemsPage() {
       peekWorkItem={peekWorkItem}
       rooms={rooms.items}
       roomDisplayOptions={
-        anotherMeQuery.data ? { anotherMe: anotherMeQuery.data } : undefined
+        anotherMeQuery.data?.room_id
+          ? { anotherMe: { roomId: anotherMeQuery.data.room_id } }
+          : undefined
       }
       sort={sort}
       tenantId={tenantId}
@@ -2624,6 +2627,7 @@ function WorkItemColumn({
           {items.map((item) => (
             <li className="group/card relative" key={item.id}>
               <Link
+                aria-label={item.title}
                 aria-current={
                   item.id === focusedWorkItemId ? "location" : undefined
                 }
@@ -2695,11 +2699,11 @@ function WorkItemColumn({
                         <ActorAvatar
                           actorId={item.created_by.id}
                           kind={item.created_by.kind}
-                          name={item.created_by.display_name}
+                          name={actorDisplayName(item.created_by, t)}
                           size="micro"
                         />
                         <span className="[overflow-wrap:anywhere]">
-                          {item.created_by.display_name}
+                          {actorDisplayName(item.created_by, t)}
                         </span>
                       </>
                     ) : (
@@ -2710,7 +2714,7 @@ function WorkItemColumn({
                     <span
                       aria-label={t(m.assignedTo, {
                         names: item.assignees
-                          .map(({ actor }) => actor.display_name)
+                          .map(({ actor }) => actorDisplayName(actor, t))
                           .join(", "),
                       })}
                       className="flex shrink-0 -space-x-1"

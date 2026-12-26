@@ -20613,10 +20613,10 @@
     "nothingRecordedYet": "暂时还没有记录。",
     "openFullPage": "打开完整页面",
     "openGoal": "查看目标",
+    "openGoalFor": "查看目标 {title}",
     "openThatMeeting": "打开该会议",
     "openWorkRoom": "打开执行此工作的 Room",
     "openWorkRoomLink": "打开工作 Room",
-    "openGoalFor": "打开目标 {title}",
     "openedDuringMeetingMinutes": {
       "other": "在 {label} 开始后第 {count} 分钟创建。"
     },

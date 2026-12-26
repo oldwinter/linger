@@ -21,7 +21,10 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 
-import { WorkItemCreateAction } from "./work-item-create-dialog";
+import {
+  WorkItemCreateAction,
+  type WorkItemCreateRoom,
+} from "./work-item-create-dialog";
 import {
   tenantWorkItemsDashboardQueryPrefix,
   tenantWorkItemTargetQueryKey,
@@ -394,7 +397,7 @@ describe("Work Item creation", () => {
 function renderAction(
   runtime: TestTeamHubRuntime,
   roomList = rooms,
-  roomLabel?: (room: (typeof rooms)[number]) => string,
+  roomLabel?: (room: WorkItemCreateRoom) => string,
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },

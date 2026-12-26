@@ -36,7 +36,8 @@ import { workItemsMessages as m } from "./work-items.messages";
 export type WorkItemCreateRoom = Pick<
   TeamHubRoomListItem,
   "id" | "kind" | "name"
->;
+> &
+  Partial<Pick<TeamHubRoomListItem, "channel" | "direct_peer">>;
 
 interface Submission {
   body: TeamHubWorkItemCreateInput;
