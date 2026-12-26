@@ -607,6 +607,12 @@ describe("ComputerDaemonModule", () => {
       }),
     );
     child.exit(1);
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/late"],
+      herdr_core_watch_online: true,
+    });
+    expect(daemon.herdrCoreWorkingIds()).toBeUndefined();
     expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("disconnected");
     expect(onDisconnect).toHaveReturnedWith(undefined);
     expect(frames).toHaveBeenCalledTimes(2);

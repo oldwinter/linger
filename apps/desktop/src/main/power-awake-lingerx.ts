@@ -1345,15 +1345,7 @@ export class PowerAwakeLingerxModule implements Module {
     if (herdrIDs !== undefined || herdrOnline !== undefined) {
       this.#daemonReportsHerdrCore = true;
       this.#setSourceRuns("pocket:local", []);
-      if (
-        !this.#optional<GatewayModeController>(
-          "GatewayModeController",
-        )?.isGatewayMode()
-      ) {
-        this.#syncDaemonHerdrCoreSource(herdrIDs ?? [], herdrOnline);
-      } else {
-        this.#clearHerdrCoreSource();
-      }
+      this.#syncDaemonHerdrCoreSource(herdrIDs ?? [], herdrOnline);
     }
   }
 
@@ -1836,10 +1828,14 @@ export class PowerAwakeLingerxModule implements Module {
     const mode = this.#configuredMode();
     const pausedByLowBattery =
       this.#configuredPauseOnLowBattery() && this.#isLowBattery();
-    const releaseImmediately =
-      mode === "off" || pausedByLowBattery || this.#temporarilyPaused;
-    // Remove stale settle placeholders before deciding if this run ended.
-    if (releaseImmediately && this.#herdrCoreSettleTimer) {
+
+    // A settling Herdr frame is a stale placeholder while an immediate pause
+    // fence is active. Clear it before counting runs so a paused task that
+    // finished cannot keep the manual-pause flag latched at zero runs.
+    if (
+      (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) &&
+      this.#herdrCoreSettleTimer
+    ) {
       this.#clearHerdrCoreSource();
     }
     const activeRunCount = this.#countUniqueActiveRuns();
@@ -1850,7 +1846,8 @@ export class PowerAwakeLingerxModule implements Module {
       this.#temporarilyPaused = false;
     }
 
-    if (releaseImmediately) {
+    // Immediate release conditions (zero debounce): off, low-battery pause, or manual pause.
+    if (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) {
       this.#clearReleaseTimer();
       this.#releaseBlockerNow(
         mode === "off"
