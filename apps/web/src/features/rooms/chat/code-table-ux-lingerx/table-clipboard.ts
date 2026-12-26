@@ -86,11 +86,17 @@ export function sanitizeTableHref(
   }
 }
 
-function serializeInlineNodes(nodes: NodeListOf<ChildNode>): string {
-  let out = "";
+function serializeInlineNodes(nodes: NodeListOf<ChildNode>): {
+  html: string;
+  text: string;
+} {
+  let html = "";
+  let text = "";
   for (const node of nodes) {
     if (node.nodeType === 3) {
-      out += escapeHtml(node.nodeValue ?? "");
+      const value = node.nodeValue ?? "";
+      html += escapeHtml(value);
+      text += value;
       continue;
     }
     if (node.nodeType !== 1) continue;
@@ -98,53 +104,40 @@ function serializeInlineNodes(nodes: NodeListOf<ChildNode>): string {
     const tag = el.tagName.toLowerCase();
     if (DROPPED_SUBTREE_TAGS.has(tag)) continue;
     if (tag === "br") {
-      out += "<br>";
+      html += "<br>";
+      text += " ";
       continue;
     }
+    // KaTeX positions the denominator before the numerator in its visual DOM.
+    // Prefer the original expression to concatenating those layout fragments.
+    if (tag === "span" && el.classList.contains("katex")) {
+      const source = el.querySelector(
+        '.katex-mathml annotation[encoding="application/x-tex"]',
+      )?.textContent;
+      if (source) {
+        const formula = `$${source}$`;
+        html += escapeHtml(formula);
+        text += formula;
+        continue;
+      }
+    }
+    const inner = serializeInlineNodes(el.childNodes);
+    text += inner.text;
     if (tag === "a") {
-      const inner = serializeInlineNodes(el.childNodes);
       const safeHref = sanitizeTableHref(el.getAttribute("href"));
-      if (safeHref) {
-        out += `<a href="${escapeHtml(safeHref)}" style="${LINK_INLINE_STYLE}">${inner}</a>`;
-      } else {
-        out += inner;
-      }
-      continue;
+      html += safeHref
+        ? `<a href="${escapeHtml(safeHref)}" style="${LINK_INLINE_STYLE}">${inner.html}</a>`
+        : inner.html;
+    } else if (INLINE_ALLOWED_TAGS.has(tag)) {
+      html +=
+        tag === "code"
+          ? `<code style="${CODE_INLINE_STYLE}">${inner.html}</code>`
+          : `<${tag}>${inner.html}</${tag}>`;
+    } else {
+      html += inner.html;
     }
-    if (INLINE_ALLOWED_TAGS.has(tag)) {
-      const inner = serializeInlineNodes(el.childNodes);
-      if (tag === "code") {
-        out += `<code style="${CODE_INLINE_STYLE}">${inner}</code>`;
-      } else {
-        out += `<${tag}>${inner}</${tag}>`;
-      }
-      continue;
-    }
-    // Unwrap benign unknown wrapper tags (such as span, mark, button, div)
-    // while keeping only their safe serialized descendants.
-    out += serializeInlineNodes(el.childNodes);
   }
-  return out;
-}
-
-function extractSafeCellPlainText(nodes: NodeListOf<ChildNode>): string {
-  let out = "";
-  for (const node of nodes) {
-    if (node.nodeType === 3) {
-      out += node.nodeValue ?? "";
-      continue;
-    }
-    if (node.nodeType !== 1) continue;
-    const el = node as Element;
-    const tag = el.tagName.toLowerCase();
-    if (DROPPED_SUBTREE_TAGS.has(tag)) continue;
-    if (tag === "br") {
-      out += " ";
-      continue;
-    }
-    out += extractSafeCellPlainText(el.childNodes);
-  }
-  return out;
+  return { html, text };
 }
 
 function normalizeTsvCell(raw: string): string {
@@ -174,9 +167,9 @@ function serializeRow(row: Element): { html: string; tsvCells: string[] } {
     const align = readCellAlign(child);
     const baseStyle = tag === "th" ? TH_BASE_STYLE : TD_BASE_STYLE;
     const style = align ? `${baseStyle}text-align:${align};` : baseStyle;
-    const innerHtml = serializeInlineNodes(child.childNodes);
-    cellsHtml += `<${tag} style="${style}">${innerHtml}</${tag}>`;
-    tsvCells.push(normalizeTsvCell(extractSafeCellPlainText(child.childNodes)));
+    const { html, text } = serializeInlineNodes(child.childNodes);
+    cellsHtml += `<${tag} style="${style}">${html}</${tag}>`;
+    tsvCells.push(normalizeTsvCell(text));
   }
   return {
     html: cellsHtml ? `<tr>${cellsHtml}</tr>` : "",
