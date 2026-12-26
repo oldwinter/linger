@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NavigateFunction } from "react-router";
 
 import { createSourceJumpState } from "@/features/rooms/source-jump";
+import { roomChatPath } from "@/features/rooms/room-routes";
 import type { RoomDraftScope } from "@/features/rooms/room-drafts";
 import { replaceComposerToken } from "@/features/rooms/chat/message-composer-references";
 import type { MessageMentionQuery } from "@/features/rooms/chat/message-mentions";
 
 import {
-  filterRearviewMentionEntries,
   formatPublicRearviewPromptBlock,
   getRearviewClient,
   parseRearviewMentionQuery,
@@ -22,6 +22,8 @@ import {
 
 const EMPTY_ENTRIES: readonly RearviewEntry[] = [];
 const MAX_ATTACHED_ENTRIES = 5;
+const MENTION_PICKER_LIMIT = 10;
+const MENTION_SEARCH_DEBOUNCE_MS = 120;
 
 export interface RearviewMentionDraftBridge {
   readonly bodyRef: { readonly current: string };
@@ -103,22 +105,72 @@ export function useAtRearviewMentions({
     [mentionQuery, open, tab],
   );
 
-  const fetchKey = parsedQuery.matched && client ? "active" : "";
+  const [debouncedSearchText, setDebouncedSearchText] = useState("");
+  useEffect(() => {
+    if (!parsedQuery.matched || !parsedQuery.searchText) return;
+    const nextSearch = parsedQuery.searchText;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchText(nextSearch);
+    }, MENTION_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [parsedQuery.matched, parsedQuery.searchText]);
 
-  // Fetch local entries strictly via Desktop IPC when the trigger matches.
+  const awaitingDebounce = Boolean(
+    parsedQuery.matched &&
+    parsedQuery.searchText &&
+    debouncedSearchText !== parsedQuery.searchText,
+  );
+  const effectiveSearch = parsedQuery.searchText ? debouncedSearchText : "";
+  const effectiveFilter = parsedQuery.filterMark ?? "all";
+  const fetchKey =
+    parsedQuery.matched && client && !awaitingDebounce
+      ? `${effectiveFilter}:${effectiveSearch}`
+      : "";
+
+  // Fetch local entries strictly via Desktop IPC using real filter/query/limit
+  // so older IDs (`@rv_*`) and older issues (`@rearview !`) remain reachable.
   useEffect(() => {
     if (!fetchKey || !client) {
       return;
     }
     let cancelled = false;
-    void client
-      .entries({ limit: 40 })
+    const isUnfilteredOverview =
+      effectiveFilter === "all" && effectiveSearch === "";
+    const loadPromise = isUnfilteredOverview
+      ? Promise.all([
+          client.entries({ filter: "issues", limit: 5, offset: 0 }),
+          client.entries({
+            filter: "all",
+            limit: MENTION_PICKER_LIMIT,
+            offset: 0,
+          }),
+        ]).then(([issueRows, recentRows]) => {
+          const merged: RearviewEntry[] = [];
+          const seen = new Set<string>();
+          for (const row of [
+            ...(Array.isArray(issueRows) ? issueRows : EMPTY_ENTRIES),
+            ...(Array.isArray(recentRows) ? recentRows : EMPTY_ENTRIES),
+          ]) {
+            if (seen.has(row.i)) continue;
+            seen.add(row.i);
+            merged.push(row);
+            if (merged.length >= MENTION_PICKER_LIMIT) break;
+          }
+          return merged;
+        })
+      : client
+          .entries({
+            filter: effectiveFilter,
+            ...(effectiveSearch ? { query: effectiveSearch } : {}),
+            offset: 0,
+            limit: MENTION_PICKER_LIMIT,
+          })
+          .then((rows) => (Array.isArray(rows) ? rows : EMPTY_ENTRIES));
+
+    void loadPromise
       .then((rows) => {
         if (!cancelled) {
-          setFetchState({
-            key: fetchKey,
-            entries: Array.isArray(rows) ? rows : EMPTY_ENTRIES,
-          });
+          setFetchState({ key: fetchKey, entries: rows });
         }
       })
       .catch(() => {
@@ -129,15 +181,14 @@ export function useAtRearviewMentions({
     return () => {
       cancelled = true;
     };
-  }, [client, fetchKey]);
+  }, [client, effectiveFilter, effectiveSearch, fetchKey]);
 
-  const isLoading = Boolean(fetchKey && fetchState.key !== fetchKey);
-  const loadedEntries = fetchKey ? fetchState.entries : EMPTY_ENTRIES;
-
-  const visibleEntries = useMemo<readonly RearviewEntry[]>(() => {
-    if (!parsedQuery.matched || !desktopAvailable) return EMPTY_ENTRIES;
-    return filterRearviewMentionEntries(loadedEntries, parsedQuery, 10);
-  }, [desktopAvailable, loadedEntries, parsedQuery]);
+  const isLoading =
+    awaitingDebounce || Boolean(fetchKey && fetchState.key !== fetchKey);
+  const visibleEntries =
+    parsedQuery.matched && desktopAvailable && fetchKey
+      ? fetchState.entries
+      : EMPTY_ENTRIES;
 
   const hasContent = parsedQuery.matched;
   const selectableCount = desktopAvailable ? visibleEntries.length : 0;
@@ -178,19 +229,21 @@ export function useAtRearviewMentions({
     setAttachedEntries(EMPTY_ENTRIES);
   }, []);
 
-  const jumpToSourceRoom = useCallback(
+  const jumpToSourceRoomHandler = useCallback(
     (entry: RearviewEntry) => {
       const roomId = entry.x?.roomId;
       const tenantId = historyScope?.tenantId;
       const navigate = navigateRef.current;
       if (!roomId || !tenantId || !navigate) return;
-      void navigate(
-        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}`,
-        { state: createSourceJumpState() },
-      );
+      void navigate(roomChatPath(tenantId, roomId), {
+        state: createSourceJumpState(),
+      });
     },
     [historyScope?.tenantId],
   );
+  const jumpToSourceRoom = historyScope?.tenantId
+    ? jumpToSourceRoomHandler
+    : undefined;
 
   /**
    * Composes the outgoing message body with strictly the 4 public columns of

@@ -8,7 +8,7 @@ import {
   FolderOpenIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -19,6 +19,7 @@ import {
   REARVIEW_MARK_ERROR,
   REARVIEW_MARK_OK,
   REARVIEW_MARK_UNKNOWN,
+  type RearviewClient,
   type RearviewEntry,
   type RearviewFreezeResult,
   type RearviewMark,
@@ -27,6 +28,7 @@ import {
   formatHumanRearviewChain,
   receiptBadgeClassName,
   receiptBadgeLabel,
+  resolveRearviewSearchQuery,
 } from "./rearview-labels";
 import { rearviewMessages as m } from "./rearview.messages";
 
@@ -164,37 +166,53 @@ export function RearviewSnapshotDialog({
   );
 }
 
+const DEFAULT_DRAWER_PAGE_SIZE = 50;
+const SEARCH_DEBOUNCE_MS = 150;
+const EMPTY_DRAWER_ENTRIES: readonly RearviewEntry[] = [];
+
 export interface RearviewEntriesDrawerProps {
+  readonly client: RearviewClient;
   readonly defaultShowRawChain?: boolean;
-  readonly entries: readonly RearviewEntry[];
+  readonly initialFilter?: DrawerFilter;
   readonly isFreezing?: boolean;
   readonly onAskInChat: (entry: RearviewEntry) => void;
   readonly onClose: () => void;
   readonly onFreeze: (filter: "all" | "issues") => void;
-  readonly onJumpToRoom: (roomId: string) => void;
+  readonly onJumpToRoom?: (roomId: string) => void;
+  readonly pageSize?: number;
 }
 
 type DrawerFilter = "all" | "issues" | RearviewMark;
 
 /**
- * Full local Rearview ledger inspection drawer supporting mark filtering,
- * ID/waypoint search, Everyday vs Raw chain toggle, local jump-back, and
- * public snapshot export.
+ * Full local Rearview ledger inspection drawer backed directly by Desktop IPC
+ * `filter` / `query` / `offset` / `limit` pagination so older failures and IDs
+ * across rollover archives remain searchable and browsable.
  */
 export function RearviewEntriesDrawer({
+  client,
   defaultShowRawChain = false,
-  entries,
+  initialFilter = "all",
   isFreezing = false,
   onAskInChat,
   onClose,
   onFreeze,
   onJumpToRoom,
+  pageSize = DEFAULT_DRAWER_PAGE_SIZE,
 }: RearviewEntriesDrawerProps) {
   const t = useT();
   const titleId = useId();
-  const [filter, setFilter] = useState<DrawerFilter>("all");
+  const [filter, setFilter] = useState<DrawerFilter>(initialFilter);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [showRawChain, setShowRawChain] = useState(defaultShowRawChain);
+  const [pageState, setPageState] = useState<{
+    readonly key: string;
+    readonly entries: readonly RearviewEntry[];
+    readonly hasMore: boolean;
+  }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, hasMore: false });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -207,26 +225,110 @@ export function RearviewEntriesDrawer({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [onClose]);
 
-  const filtered = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (filter === "issues") {
-        if (
-          entry.m !== REARVIEW_MARK_ERROR &&
-          entry.m !== REARVIEW_MARK_UNKNOWN
-        ) {
-          return false;
+  const trimmedSearch = search.trim();
+  useEffect(() => {
+    if (!trimmedSearch) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(trimmedSearch);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [trimmedSearch]);
+
+  const awaitingDebounce = Boolean(
+    trimmedSearch && debouncedSearch !== trimmedSearch,
+  );
+  const effectiveSearch = trimmedSearch ? debouncedSearch : "";
+  const ipcQuery = resolveRearviewSearchQuery(effectiveSearch, t);
+  const requestKey = `${filter}:${ipcQuery}`;
+
+  useEffect(() => {
+    if (awaitingDebounce) return;
+    const seq = ++requestSeqRef.current;
+    void client
+      .entries({
+        filter,
+        ...(ipcQuery ? { query: ipcQuery } : {}),
+        offset: 0,
+        limit: pageSize + 1,
+      })
+      .then((rows) => {
+        if (requestSeqRef.current !== seq) return;
+        const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
+        setPageState({
+          key: requestKey,
+          entries: safeRows.slice(0, pageSize),
+          hasMore: safeRows.length > pageSize,
+        });
+      })
+      .catch(() => {
+        if (requestSeqRef.current !== seq) return;
+        setPageState({
+          key: requestKey,
+          entries: EMPTY_DRAWER_ENTRIES,
+          hasMore: false,
+        });
+      });
+  }, [awaitingDebounce, client, filter, ipcQuery, pageSize, requestKey]);
+
+  const loading = awaitingDebounce || pageState.key !== requestKey;
+  const entries = pageState.entries;
+  const hasMore = pageState.key === requestKey && pageState.hasMore;
+
+  const handleLoadMore = useCallback(() => {
+    if (loadingMore || loading || !hasMore) return;
+    const seq = requestSeqRef.current;
+    const nextOffset = entries.length;
+    setLoadingMore(true);
+    void client
+      .entries({
+        filter,
+        ...(ipcQuery ? { query: ipcQuery } : {}),
+        offset: nextOffset,
+        limit: pageSize + 1,
+      })
+      .then((rows) => {
+        if (requestSeqRef.current !== seq) return;
+        const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
+        const page = safeRows.slice(0, pageSize);
+        setPageState((current) => {
+          if (current.key !== requestKey) return current;
+          const seen = new Set(current.entries.map((item) => item.i));
+          const merged = [...current.entries];
+          for (const item of page) {
+            if (!seen.has(item.i)) {
+              seen.add(item.i);
+              merged.push(item);
+            }
+          }
+          return {
+            key: requestKey,
+            entries: merged,
+            hasMore: safeRows.length > pageSize,
+          };
+        });
+      })
+      .catch(() => {
+        if (requestSeqRef.current !== seq) return;
+        setPageState((current) =>
+          current.key === requestKey ? { ...current, hasMore: false } : current,
+        );
+      })
+      .finally(() => {
+        if (requestSeqRef.current === seq) {
+          setLoadingMore(false);
         }
-      } else if (filter !== "all" && entry.m !== filter) {
-        return false;
-      }
-      if (!needle) return true;
-      const human = formatHumanRearviewChain(entry.c, t).toLowerCase();
-      return `${entry.i} ${entry.t} ${entry.c} ${human}`
-        .toLowerCase()
-        .includes(needle);
-    });
-  }, [entries, filter, search, t]);
+      });
+  }, [
+    client,
+    entries.length,
+    filter,
+    hasMore,
+    ipcQuery,
+    loading,
+    loadingMore,
+    pageSize,
+    requestKey,
+  ]);
 
   const filterButtons: ReadonlyArray<{
     readonly id: DrawerFilter;
@@ -282,7 +384,12 @@ export function RearviewEntriesDrawer({
             <input
               aria-label={t(m.drawerSearchPlaceholder)}
               className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onChange={(event) => setSearch(event.target.value)}
+              data-testid="rearview-drawer-search"
+              onChange={(event) => {
+                const next = event.target.value;
+                setSearch(next);
+                if (!next.trim()) setDebouncedSearch("");
+              }}
               placeholder={t(m.drawerSearchPlaceholder)}
               type="search"
               value={search}
@@ -318,73 +425,99 @@ export function RearviewEntriesDrawer({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
-          {filtered.length === 0 ? (
+          {loading && entries.length === 0 ? (
+            <p
+              className="py-8 text-center text-xs text-muted-foreground"
+              role="status"
+            >
+              {t(m.drawerLoadingMoreAction)}
+            </p>
+          ) : entries.length === 0 ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               {t(m.drawerEmptyMatch)}
             </p>
           ) : (
-            <ul className="flex flex-col gap-2">
-              {filtered.map((entry) => {
-                const human = formatHumanRearviewChain(entry.c, t);
-                return (
-                  <li
-                    className="rounded-xl border border-border/75 bg-background/70 px-3.5 py-2.5"
-                    key={entry.i}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-start gap-2.5">
-                        <span
-                          aria-label={receiptBadgeLabel(entry.m, t)}
-                          className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-md border font-mono text-[11px] font-semibold ${receiptBadgeClassName(entry.m)}`}
-                        >
-                          {entry.m}
-                        </span>
-                        <div className="min-w-0">
-                          <p
-                            className="break-words text-xs font-medium text-foreground"
-                            title={entry.c}
+            <>
+              <ul className="flex flex-col gap-2">
+                {entries.map((entry) => {
+                  const human = formatHumanRearviewChain(entry.c, t);
+                  return (
+                    <li
+                      className="rounded-xl border border-border/75 bg-background/70 px-3.5 py-2.5"
+                      data-testid={`rearview-drawer-row-${entry.i}`}
+                      key={entry.i}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <span
+                            aria-label={receiptBadgeLabel(entry.m, t)}
+                            className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-md border font-mono text-[11px] font-semibold ${receiptBadgeClassName(entry.m)}`}
                           >
-                            {showRawChain ? entry.c : human}
-                          </p>
-                          {showRawChain ? (
-                            <p className="mt-0.5 text-[11px] text-muted-foreground">
-                              {human}
-                            </p>
-                          ) : null}
-                          <p className="mt-1 font-mono text-[11px] tabular-nums text-muted-foreground">
-                            {formatRearviewShortTime(entry.t)} · {entry.i}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <Button
-                          onClick={() => onAskInChat(entry)}
-                          size="compact"
-                          tone="ghost"
-                        >
-                          <Icon icon={BubbleChatIcon} size={12} />
-                          <span className="hidden sm:inline">
-                            {t(m.askInChatAction)}
+                            {entry.m}
                           </span>
-                        </Button>
-                        {entry.x?.roomId ? (
+                          <div className="min-w-0">
+                            <p
+                              className="break-words text-xs font-medium text-foreground"
+                              title={entry.c}
+                            >
+                              {showRawChain ? entry.c : human}
+                            </p>
+                            {showRawChain ? (
+                              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                                {human}
+                              </p>
+                            ) : null}
+                            <p className="mt-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                              {formatRearviewShortTime(entry.t, showRawChain)} ·{" "}
+                              {entry.i}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
                           <Button
-                            onClick={() => onJumpToRoom(entry.x!.roomId!)}
+                            onClick={() => onAskInChat(entry)}
                             size="compact"
                             tone="ghost"
                           >
-                            <Icon icon={ArrowUpRight01Icon} size={12} />
+                            <Icon icon={BubbleChatIcon} size={12} />
                             <span className="hidden sm:inline">
-                              {t(m.jumpToRoomAction)}
+                              {t(m.askInChatAction)}
                             </span>
                           </Button>
-                        ) : null}
+                          {entry.x?.roomId && onJumpToRoom ? (
+                            <Button
+                              onClick={() => onJumpToRoom(entry.x!.roomId!)}
+                              size="compact"
+                              tone="ghost"
+                            >
+                              <Icon icon={ArrowUpRight01Icon} size={12} />
+                              <span className="hidden sm:inline">
+                                {t(m.jumpToRoomAction)}
+                              </span>
+                            </Button>
+                          ) : null}
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                    </li>
+                  );
+                })}
+              </ul>
+              {hasMore ? (
+                <div className="mt-3 flex justify-center">
+                  <Button
+                    data-testid="rearview-drawer-load-more"
+                    disabled={loadingMore}
+                    onClick={handleLoadMore}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {loadingMore
+                      ? t(m.drawerLoadingMoreAction)
+                      : t(m.drawerLoadMoreAction)}
+                  </Button>
+                </div>
+              ) : null}
+            </>
           )}
         </div>
 

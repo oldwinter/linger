@@ -168,10 +168,13 @@ export function formatPublicRearviewPromptBlock(
   return `[Rearview Public Trail]\n${lines.join("\n")}`;
 }
 
-export function formatRearviewShortTime(utcMinute: string): string {
+export function formatRearviewShortTime(
+  utcMinute: string,
+  includeUtc = false,
+): string {
   const match = /^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})Z$/.exec(utcMinute);
   if (!match) return utcMinute;
-  return `${match[1]} ${match[2]} UTC`;
+  return includeUtc ? `${match[1]} ${match[2]} UTC` : `${match[1]} ${match[2]}`;
 }
 
 export function formatRearviewClockOnly(utcMinute: string): string {

@@ -1,4 +1,12 @@
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,8 +16,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readAgentServiceConfig } from "../../config.js";
 import { createRearviewFeature, REARVIEW_FEATURE_ID } from "./feature.js";
 import {
+  compareArchiveFilenames,
   formatUtcMinute,
   MAX_LEDGER_LINE_BYTES,
+  MAX_PENDING_LINES,
   REARVIEW_CHAIN_REGEX,
   REARVIEW_ID_REGEX,
   REARVIEW_TIME_REGEX,
@@ -383,10 +393,15 @@ describe("rearview two-column isolation, milestones, permissions, and rollover",
       expect(metaAfterFlush.ackedMilestone).toBe(100);
       expect((await ledger.status()).pendingMilestoneAck).toBe(false);
 
-      // Freeze public snapshot: strictly 4 public columns only, zero private metadata.
+      // Freeze public snapshot: strictly 4 public columns only, zero private metadata,
+      // and minute-precision + random hex filename (no millisecond timestamp leak).
       const snapshot = await ledger.freeze({ filter: "all" });
       expect(snapshot.lineCount).toBe(101);
-      expect(snapshot.filename).toMatch(/^rearview-2026-12-26-[0-9a-z]+\.txt$/);
+      expect(snapshot.filename).toMatch(
+        /^rearview-2026-12-26-1015-[0-9a-f]{8}\.txt$/,
+      );
+      expect(snapshot.filename).not.toContain(Math.floor(nowMs).toString(36));
+      expect(snapshot.filename).not.toContain(String(nowMs));
       const diskSnapshot = await readFile(snapshot.path, "utf8");
       expect(diskSnapshot).toBe(snapshot.content);
       expect(diskSnapshot).not.toContain("room-private");
@@ -407,6 +422,20 @@ describe("rearview two-column isolation, milestones, permissions, and rollover",
         expect([MARK_OK, MARK_UNKNOWN, MARK_ERROR]).toContain(parts[3]);
       }
 
+      // Single-writer separation: meta.json contains strictly { count, lastMilestone },
+      // while ack.json owns { ackedMilestone }.
+      const rawMetaJson = JSON.parse(
+        await readFile(ledger.metaPath, "utf8"),
+      ) as Record<string, unknown>;
+      expect(Object.keys(rawMetaJson).sort()).toEqual([
+        "count",
+        "lastMilestone",
+      ]);
+      const rawAckJson = JSON.parse(
+        await readFile(ledger.ackPath, "utf8"),
+      ) as Record<string, unknown>;
+      expect(rawAckJson).toEqual({ ackedMilestone: 100 });
+
       // Issues-only freeze contains only ! and ? entries.
       const issuesSnapshot = await ledger.freeze({ filter: "issues" });
       expect(issuesSnapshot.lineCount).toBe(10);
@@ -415,10 +444,12 @@ describe("rearview two-column isolation, milestones, permissions, and rollover",
         const dirMode = (await stat(dir)).mode & 0o777;
         const ledgerMode = (await stat(ledger.ledgerPath)).mode & 0o777;
         const metaMode = (await stat(ledger.metaPath)).mode & 0o777;
+        const ackMode = (await stat(ledger.ackPath)).mode & 0o777;
         const snapMode = (await stat(snapshot.path)).mode & 0o777;
         expect(dirMode).toBe(0o700);
         expect(ledgerMode).toBe(0o600);
         expect(metaMode).toBe(0o600);
+        expect(ackMode).toBe(0o600);
         expect(snapMode).toBe(0o600);
       }
     } finally {
@@ -426,18 +457,46 @@ describe("rearview two-column isolation, milestones, permissions, and rollover",
     }
   });
 
-  it("rolls over ledger.jsonl to ledger-YYYYMM.jsonl when exceeding max bytes while keeping entries readable", async () => {
+  it("clamps ack() milestone to lastMilestone so future milestones cannot be spoofed", async () => {
     const dir = await makeTempDir();
     const ledger = new RearviewLedger({
       directory: dir,
       disableStaleTimer: true,
       flushDelayMs: 0,
-      maxLedgerFileBytes: MAX_LEDGER_LINE_BYTES * 2,
-      now: () => Date.UTC(2026, 11, 26, 12, 0, 0),
     });
     try {
-      for (let index = 0; index < 25; index += 1) {
-        ledger.begin(`roll-${index}`, "turn", { roomId: `r-${index}` });
+      for (let index = 0; index < 100; index += 1) {
+        ledger.begin(`clamp-${index}`, "turn");
+        ledger.modelResponded(`clamp-${index}`);
+        ledger.end(`clamp-${index}`, MARK_OK);
+      }
+      await ledger.flush();
+
+      const acked = await ledger.ack(50_000);
+      expect(acked.lastMilestone).toBe(100);
+      expect(acked.ackedMilestone).toBe(100);
+      expect((await ledger.status()).pendingMilestoneAck).toBe(false);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("preserves exact chronological order across multiple same-month rollovers without clobbering", async () => {
+    const dir = await makeTempDir();
+    const fixedNow = Date.UTC(2026, 11, 26, 12, 0, 0);
+    const ledger = new RearviewLedger({
+      directory: dir,
+      disableStaleTimer: true,
+      flushDelayMs: 0,
+      maxLedgerFileBytes: MAX_LEDGER_LINE_BYTES * 2,
+      now: () => fixedNow,
+    });
+    try {
+      const insertedRoomIds: string[] = [];
+      for (let index = 0; index < 30; index += 1) {
+        const roomId = `r-${String(index).padStart(2, "0")}`;
+        insertedRoomIds.push(roomId);
+        ledger.begin(`roll-${index}`, "turn", { roomId });
         ledger.toolCalled(`roll-${index}`, "c1", "websearch");
         ledger.toolReturned(`roll-${index}`, "c1", "websearch", false);
         ledger.modelResponded(`roll-${index}`);
@@ -445,19 +504,144 @@ describe("rearview two-column isolation, milestones, permissions, and rollover",
         await ledger.flush();
       }
       const files = await readdir(dir);
-      const archives = files.filter((name) =>
-        /^ledger-202612.*\.jsonl$/.test(name),
-      );
-      expect(archives.length).toBeGreaterThan(0);
+      const archives = files
+        .filter((name) => /^ledger-202612.*\.jsonl$/.test(name))
+        .sort(compareArchiveFilenames);
+      // Multiple same-month rollovers must produce base + numbered suffixed archives in order.
+      expect(archives.length).toBeGreaterThanOrEqual(3);
+      expect(archives[0]).toBe("ledger-202612.jsonl");
+      expect(archives[1]).toBe("ledger-202612-0001.jsonl");
+      expect(archives[2]).toBe("ledger-202612-0002.jsonl");
 
+      // Chronological order must match exact insertion order across all archives + active file.
       const all = await ledger.readAllChronological();
-      expect(all.length).toBe(25);
-      expect((await ledger.stats()).total).toBe(25);
-      const latestTwo = await ledger.readEntries({ limit: 2 });
-      expect(latestTwo).toHaveLength(2);
-      const diff = await ledger.diff(latestTwo[0]!.i, latestTwo[1]!.i);
+      expect(all.map((entry) => entry.x?.roomId)).toEqual(insertedRoomIds);
+      expect((await ledger.stats()).total).toBe(30);
+
+      // Freeze outputs exact chronological order.
+      const frozen = await ledger.freeze({ filter: "all" });
+      const frozenIds = frozen.content
+        .trimEnd()
+        .split("\n")
+        .slice(3)
+        .map((line) => line.split(" ")[1]);
+      expect(frozenIds).toEqual(all.map((entry) => entry.i));
+
+      // readEntries() returns exact newest-first order.
+      const newestFirst = await ledger.readEntries({ limit: 30 });
+      expect(newestFirst.map((entry) => entry.x?.roomId)).toEqual(
+        [...insertedRoomIds].reverse(),
+      );
+
+      const diff = await ledger.diff(newestFirst[0]!.i, newestFirst[1]!.i);
       expect(diff?.sameChain).toBe(true);
     } finally {
+      await ledger.close();
+    }
+  });
+
+  it("prevents lost ack updates and count double-counting under concurrent flush() + ack() / freeze()", async () => {
+    const dir = await makeTempDir();
+    const ledger = new RearviewLedger({
+      directory: dir,
+      disableStaleTimer: true,
+      flushDelayMs: 0,
+    });
+    try {
+      // Seed 100 entries so milestone 100 is reached.
+      for (let index = 0; index < 100; index += 1) {
+        ledger.begin(`seed-${index}`, "turn");
+        ledger.modelResponded(`seed-${index}`);
+        ledger.end(`seed-${index}`, MARK_OK);
+      }
+      await ledger.flush();
+
+      // Interleave 20 concurrent flush batches with external ack.json writes (Desktop writer)
+      // and ledger.freeze() calls.
+      const ackPath = ledger.ackPath;
+      const concurrentOps: Promise<unknown>[] = [];
+      for (let round = 0; round < 20; round += 1) {
+        ledger.begin(`race-${round}`, "turn", { roomId: `room-race-${round}` });
+        ledger.modelResponded(`race-${round}`);
+        ledger.end(`race-${round}`, MARK_OK);
+        concurrentOps.push(ledger.flush());
+        if (round === 3) {
+          // Simulate Desktop writing ack.json concurrently while node-services flushes meta.json.
+          concurrentOps.push(
+            writeFile(ackPath, `${JSON.stringify({ ackedMilestone: 100 })}\n`, {
+              mode: 0o600,
+            }),
+          );
+        }
+        if (round === 10) {
+          concurrentOps.push(ledger.freeze({ filter: "all" }));
+        }
+      }
+      await Promise.all(concurrentOps);
+      await ledger.flush();
+
+      const status = await ledger.status();
+      const rawMeta = JSON.parse(
+        await readFile(ledger.metaPath, "utf8"),
+      ) as Record<string, unknown>;
+      expect(rawMeta.count).toBe(120);
+      expect(status.count).toBe(120);
+      expect(status.ackedMilestone).toBe(100);
+      expect(status.pendingMilestoneAck).toBe(false);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("retains pending lines across failed flush() and persists them on subsequent retry", async () => {
+    const dir = await makeTempDir();
+    const flushErrors: Array<{ error: unknown; droppedCount: number }> = [];
+    const ledger = new RearviewLedger({
+      directory: dir,
+      disableStaleTimer: true,
+      flushDelayMs: 0,
+      onFlushError: (error, droppedCount) => {
+        flushErrors.push({ error, droppedCount });
+      },
+    });
+    try {
+      // Block appendFile deterministically across all OSes/users by placing a directory at ledger.jsonl.
+      await mkdir(ledger.ledgerPath, { recursive: true });
+
+      ledger.begin("retry-1", "turn", { roomId: "r-retry-1" });
+      ledger.modelResponded("retry-1");
+      const first = ledger.end("retry-1", MARK_OK);
+
+      ledger.begin("retry-2", "turn", { roomId: "r-retry-2" });
+      ledger.modelResponded("retry-2");
+      const second = ledger.end("retry-2", MARK_OK);
+
+      await expect(ledger.flush()).rejects.toThrow();
+      expect(flushErrors).toHaveLength(1);
+      expect(flushErrors[0]?.droppedCount).toBe(0);
+
+      // Remove the blocking directory and retry flush with a third entry.
+      await rm(ledger.ledgerPath, { recursive: true, force: true });
+      ledger.begin("retry-3", "turn", { roomId: "r-retry-3" });
+      ledger.modelResponded("retry-3");
+      const third = ledger.end("retry-3", MARK_OK);
+
+      await ledger.flush();
+
+      const persisted = await ledger.readAllChronological();
+      expect(persisted.map((entry) => entry.i)).toEqual([
+        first!.i,
+        second!.i,
+        third!.i,
+      ]);
+      expect((await ledger.readMeta()).count).toBe(3);
+
+      // Confirm MAX_PENDING_LINES constant stays safely bounded.
+      expect(MAX_PENDING_LINES).toBe(2000);
+    } finally {
+      await rm(ledger.ledgerPath, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
       await ledger.close();
     }
   });

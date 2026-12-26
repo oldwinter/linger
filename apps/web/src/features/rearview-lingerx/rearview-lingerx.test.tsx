@@ -23,6 +23,7 @@ import {
   type RearviewStatus,
 } from "./rearview-client";
 import { RearviewComposerChips } from "./rearview-composer-chips";
+import { RearviewEntriesDrawer } from "./rearview-entries-drawer";
 import { useAtRearviewMentions } from "./use-at-rearview-mentions";
 
 const SAMPLE_ENTRIES: readonly RearviewEntry[] = [
@@ -99,9 +100,36 @@ function createMockClient(overrides?: Partial<RearviewClient>): RearviewClient {
       };
     },
   );
+  const entriesFn = vi.fn(
+    async (req?: {
+      readonly limit?: number;
+      readonly offset?: number;
+      readonly filter?: "all" | "issues" | "\u2713" | "?" | "!";
+      readonly query?: string;
+    }) => {
+      const filter = req?.filter ?? "all";
+      const query = req?.query?.trim().toLowerCase() ?? "";
+      const matched = SAMPLE_ENTRIES.filter((entry) => {
+        if (filter === "issues") {
+          if (entry.m === "\u2713") return false;
+        } else if (filter !== "all" && entry.m !== filter) {
+          return false;
+        }
+        if (query) {
+          return `${entry.i} ${entry.t} ${entry.c} ${entry.m}`
+            .toLowerCase()
+            .includes(query);
+        }
+        return true;
+      });
+      const offset = req?.offset ?? 0;
+      const limit = req?.limit ?? 50;
+      return matched.slice(offset, offset + limit);
+    },
+  );
   return {
     status: statusFn,
-    entries: vi.fn(async () => SAMPLE_ENTRIES),
+    entries: entriesFn,
     entry: vi.fn(
       async ({ id }) => SAMPLE_ENTRIES.find((e) => e.i === id) ?? null,
     ),
@@ -204,7 +232,115 @@ describe("RearviewLedgerCard", () => {
 
     fireEvent.click(screen.getByTestId("rearview-jump-rv_err12345"));
     const probe = screen.getByTestId("location-probe").textContent ?? "";
-    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\|\d+$/);
+    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\/chat\|\d+$/);
+  });
+
+  it("queries Desktop IPC directly with filter/query/offset/limit across Card and paginated Drawer", async () => {
+    const pagedDataset: RearviewEntry[] = [
+      {
+        i: "rv_page0001",
+        t: "2026-12-26T09:20Z",
+        c: "turn>read>provider",
+        m: "\u2713",
+        x: { roomId: "room-1" },
+      },
+      {
+        i: "rv_page0002",
+        t: "2026-12-26T09:19Z",
+        c: "turn>bash!>provider",
+        m: "!",
+        x: { roomId: "room-2" },
+      },
+      {
+        i: "rv_page0003",
+        t: "2026-12-26T09:18Z",
+        c: "turn>websearch?>provider?",
+        m: "?",
+        x: { roomId: "room-3" },
+      },
+    ];
+    const entriesSpy = vi.fn(
+      async (req?: {
+        readonly limit?: number;
+        readonly offset?: number;
+        readonly filter?: "all" | "issues" | "\u2713" | "?" | "!";
+        readonly query?: string;
+      }) => {
+        const filter = req?.filter ?? "all";
+        const query = req?.query?.trim().toLowerCase() ?? "";
+        const matched = pagedDataset.filter((entry) => {
+          if (filter === "issues") {
+            if (entry.m === "\u2713") return false;
+          } else if (filter !== "all" && entry.m !== filter) {
+            return false;
+          }
+          if (query) {
+            return `${entry.i} ${entry.t} ${entry.c} ${entry.m}`
+              .toLowerCase()
+              .includes(query);
+          }
+          return true;
+        });
+        const offset = req?.offset ?? 0;
+        const limit = req?.limit ?? 50;
+        return matched.slice(offset, offset + limit);
+      },
+    );
+    const client = createMockClient({ entries: entriesSpy });
+
+    render(
+      <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+        <RearviewEntriesDrawer
+          client={client}
+          onAskInChat={() => {}}
+          onClose={() => {}}
+          onFreeze={() => {}}
+          pageSize={2}
+        />
+      </MemoryRouter>,
+    );
+
+    // Page 1 loads 2 rows and reveals Load more button (fetched limit = pageSize + 1 = 3).
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("rearview-drawer-row-rv_page0001"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.getByTestId("rearview-drawer-row-rv_page0002"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("rearview-drawer-row-rv_page0003")).toBeNull();
+    expect(entriesSpy).toHaveBeenCalledWith({
+      filter: "all",
+      offset: 0,
+      limit: 3,
+    });
+
+    // Clicking Load more queries IPC with offset: 2 and loads page 2.
+    fireEvent.click(screen.getByTestId("rearview-drawer-load-more"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("rearview-drawer-row-rv_page0003"),
+      ).toBeInTheDocument();
+    });
+    expect(entriesSpy).toHaveBeenCalledWith({
+      filter: "all",
+      offset: 2,
+      limit: 3,
+    });
+
+    // Searching by ID queries IPC directly with query param.
+    fireEvent.change(screen.getByTestId("rearview-drawer-search"), {
+      target: { value: "rv_page0003" },
+    });
+    await waitFor(() => {
+      expect(entriesSpy).toHaveBeenCalledWith({
+        filter: "all",
+        query: "rv_page0003",
+        offset: 0,
+        limit: 3,
+      });
+    });
   });
 
   it("degrades quietly with zero network calls when Desktop IPC is unavailable", () => {
@@ -366,14 +502,97 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
     expect(composedOut).not.toContain("room-private-err");
     expect(composedOut).not.toContain("run-private-err");
 
-    // Clicking local jump-back navigates using x.roomId + createSourceJumpState().
+    // Clicking local jump-back navigates using roomChatPath + createSourceJumpState().
     fireEvent.click(
       screen.getByTestId("rearview-composer-chip-jump-rv_err12345"),
     );
     const probe = screen.getByTestId("location-probe").textContent ?? "";
-    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\|\d+$/);
+    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\/chat\|\d+$/);
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("hides inert jump button when historyScope tenantId or router is absent, and queries IPC directly for @rv_ IDs", async () => {
+    const oldEntry: RearviewEntry = {
+      i: "rv_old99999",
+      t: "2026-12-20T04:15Z",
+      c: "turn>bash!>provider",
+      m: "!",
+      x: { roomId: "room-old-99" },
+    };
+    const entriesSpy = vi.fn(async (req?: { readonly query?: string }) =>
+      req?.query === "rv_old99999" ? [oldEntry] : [],
+    );
+    const client = createMockClient({ entries: entriesSpy });
+    const draftBridge = {
+      bodyRef: { current: "@rv_old99999" },
+      pendingCaretRef: { current: null as number | null },
+      updateBody: vi.fn(),
+    };
+
+    function NoTenantHarness() {
+      const mentions = useAtRearviewMentions({
+        client,
+        closePicker: () => {},
+        draft: draftBridge,
+        // No historyScope (as in RoomDocumentCommentComposer): jump button must not render.
+        mentionQuery: { start: 0, end: 12, query: "rv_old99999" },
+        open: true,
+        tab: "all",
+      });
+      return (
+        <div>
+          <AtRearviewList
+            state={{
+              activeIndex: 0,
+              desktopAvailable: mentions.desktopAvailable,
+              entries: mentions.visibleEntries,
+              hasContent: mentions.hasContent,
+              isLoading: mentions.isLoading,
+              listId: "rv-old-list",
+              offset: 0,
+              onSelectionChange: () => {},
+              query: "rv_old99999",
+              registerNavigate: mentions.registerNavigate,
+              selectEntry: mentions.selectEntry,
+            }}
+          />
+          <RearviewComposerChips
+            entries={mentions.attachedEntries}
+            onJumpToRoom={mentions.jumpToSourceRoom}
+            onRegisterNavigate={mentions.registerNavigate}
+            onRemove={mentions.removeAttachedEntry}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter>
+        <NoTenantHarness />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("at-rearview-option-rv_old99999"),
+      ).toBeInTheDocument();
+    });
+    expect(entriesSpy).toHaveBeenCalledWith({
+      filter: "all",
+      query: "rv_old99999",
+      offset: 0,
+      limit: 10,
+    });
+
+    fireEvent.click(screen.getByTestId("at-rearview-option-rv_old99999"));
+    expect(
+      screen.getByTestId("rearview-composer-chip-rv_old99999"),
+    ).toBeInTheDocument();
+    // Inert jump button is omitted without a room tenantId scope.
+    expect(
+      screen.queryByTestId("rearview-composer-chip-jump-rv_old99999"),
+    ).toBeNull();
   });
 
   it("matches Rearview keywords in settings-search across Everyday and Engineering layouts", () => {

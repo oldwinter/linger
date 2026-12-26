@@ -24,6 +24,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { roomChatPath } from "@/features/rooms/room-routes";
 import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { useT } from "@/i18n/use-translation";
 
@@ -109,7 +110,10 @@ export function RearviewLedgerCard({
   useEffect(() => {
     if (!client) return;
     let cancelled = false;
-    void Promise.all([client.status(), client.entries({ limit: 100 })])
+    void Promise.all([
+      client.status(),
+      client.entries({ filter, limit: 5, offset: 0 }),
+    ])
       .then(([nextStatus, nextEntries]) => {
         if (cancelled) return;
         setStatus(nextStatus);
@@ -126,7 +130,7 @@ export function RearviewLedgerCard({
     return () => {
       cancelled = true;
     };
-  }, [client, refreshTick, t]);
+  }, [client, filter, refreshTick, t]);
 
   const handleRefresh = useCallback(() => {
     if (!client) return;
@@ -181,15 +185,16 @@ export function RearviewLedgerCard({
     [client],
   );
 
+  const canJumpToRoom = inRouter && Boolean(tenantId);
+
   const handleJumpToRoom = useCallback(
     (roomId: string) => {
       const navigate = navigateRef.current;
       if (!navigate || !tenantId || !roomId) return;
       setDrawerOpen(false);
-      void navigate(
-        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}`,
-        { state: createSourceJumpState() },
-      );
+      void navigate(roomChatPath(tenantId, roomId), {
+        state: createSourceJumpState(),
+      });
     },
     [tenantId],
   );
@@ -201,10 +206,9 @@ export function RearviewLedgerCard({
       const navigate = navigateRef.current;
       if (!navigate || !tenantId) return;
       if (entry.x?.roomId) {
-        void navigate(
-          `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(entry.x.roomId)}`,
-          { state: createSourceJumpState() },
-        );
+        void navigate(roomChatPath(tenantId, entry.x.roomId), {
+          state: createSourceJumpState(),
+        });
       } else {
         void navigate(`/t/${encodeURIComponent(tenantId)}`);
       }
@@ -212,11 +216,12 @@ export function RearviewLedgerCard({
     [tenantId],
   );
 
-  const visibleRecent = (
+  const visibleRecent = entries.slice(0, 5);
+  const totalForFilter =
     filter === "issues"
-      ? entries.filter((entry) => entry.m !== "\u2713")
-      : entries
-  ).slice(0, 5);
+      ? (status?.errorCount ?? 0) + (status?.unknownCount ?? 0)
+      : (status?.count ?? entries.length);
+  const hasAnyEntries = (status?.count ?? 0) > 0 || entries.length > 0;
 
   return (
     <section
@@ -378,14 +383,14 @@ export function RearviewLedgerCard({
                 );
               })}
             </div>
-            {entries.length > 5 ? (
+            {totalForFilter > 5 ? (
               <Button
                 data-testid="rearview-view-all-button"
                 onClick={() => setDrawerOpen(true)}
                 size="compact"
                 tone="ghost"
               >
-                {t(m.viewAllAction)} ({entries.length})
+                {t(m.viewAllAction)} ({totalForFilter})
               </Button>
             ) : null}
           </div>
@@ -432,7 +437,8 @@ export function RearviewLedgerCard({
                           </p>
                         ) : null}
                         <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                          {formatRearviewShortTime(entry.t)} · {entry.i}
+                          {formatRearviewShortTime(entry.t, showRawChain)} ·{" "}
+                          {entry.i}
                         </p>
                       </div>
                     </div>
@@ -446,7 +452,7 @@ export function RearviewLedgerCard({
                         <Icon icon={BubbleChatIcon} size={12} />
                         <span>{t(m.askInChatAction)}</span>
                       </Button>
-                      {entry.x?.roomId && inRouter && tenantId ? (
+                      {entry.x?.roomId && canJumpToRoom ? (
                         <Button
                           data-testid={`rearview-jump-${entry.i}`}
                           onClick={() => handleJumpToRoom(entry.x!.roomId!)}
@@ -505,8 +511,9 @@ export function RearviewLedgerCard({
               </Button>
             </div>
 
-            {entries.length > 0 ? (
+            {hasAnyEntries ? (
               <Button
+                data-testid="rearview-open-drawer-button"
                 onClick={() => setDrawerOpen(true)}
                 size="compact"
                 tone="secondary"
@@ -518,15 +525,16 @@ export function RearviewLedgerCard({
         </>
       )}
 
-      {drawerOpen ? (
+      {drawerOpen && client ? (
         <RearviewEntriesDrawer
+          client={client}
           defaultShowRawChain={showRawChain}
-          entries={entries}
+          initialFilter={filter}
           isFreezing={freezing}
           onAskInChat={handleAskInChat}
           onClose={() => setDrawerOpen(false)}
           onFreeze={(selectedFilter) => void handleFreeze(selectedFilter)}
-          onJumpToRoom={handleJumpToRoom}
+          onJumpToRoom={canJumpToRoom ? handleJumpToRoom : undefined}
         />
       ) : null}
 

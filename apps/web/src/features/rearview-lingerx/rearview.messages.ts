@@ -3,7 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 export const rearviewMessages = defineMessages("rearviewLingerx", {
   cardTitle: "Execution Trail \u00b7 Rearview",
   cardSubtitle:
-    "Records only which system steps ran (such as web search or reading files) and whether they finished, saved strictly on this device. Never stores messages, file names, or identity, and never uploads automatically.",
+    "Records only which steps ran (such as web search or reading files) and whether they finished, saved strictly on this device. Never stores messages, file names, or identity, and never uploads automatically.",
   searchLabel: "Execution Trail \u00b7 Rearview",
   desktopOnlyTitle: "Local trail ledger is available in LingerX Desktop",
   desktopOnlyBody:
@@ -27,7 +27,7 @@ export const rearviewMessages = defineMessages("rearviewLingerx", {
   viewAllAction: "View full trail",
   emptyTitle: "No local execution trails yet",
   emptyBody:
-    "Once an assistant finishes a run, its anonymized step chain and honest receipt appear here.",
+    "Once an assistant finishes a run, its anonymized steps and outcome appear here.",
   loadError: "Couldn't read the local Rearview ledger.",
   askInChatAction: "Inspect in chat",
   jumpToRoomAction: "Open source chat",
@@ -38,33 +38,35 @@ export const rearviewMessages = defineMessages("rearviewLingerx", {
   receiptUnknownLabel: "Outcome unknown",
   drawerTitle: "Execution Trail Ledger",
   drawerSubtitle:
-    "Public columns show minute-precision UTC time, ID, closed-vocabulary step chain, and honest receipt. Private room pointers stay strictly on disk.",
-  drawerSearchPlaceholder: "Filter by ID or step (e.g. rv_ or read)\u2026",
+    "Records only minute-level time, ID, steps taken, and outcome without chat text or file names. Links back to source chats stay strictly on this device.",
+  drawerSearchPlaceholder: "Search by ID or step (e.g. rv_ or Read file)\u2026",
   drawerCloseAria: "Close execution trail drawer",
   drawerEmptyMatch: "No trail entries match this filter.",
+  drawerLoadMoreAction: "Load more",
+  drawerLoadingMoreAction: "Loading\u2026",
   snapshotModalTitle: "Public Trail Snapshot Frozen",
   snapshotModalSubtitle:
-    "Public 4 columns only (UTC minute, ID, chain, receipt). Zero prompts, file paths, identities, or room pointers.",
+    "Includes only time, ID, steps, and outcome. Contains no messages, file paths, identity, or source chat links.",
   snapshotFileMeta: "{filename} \u00b7 {count} entries",
   snapshotCopyAction: "Copy public text",
   snapshotCopiedAction: "Copied",
   snapshotOpenFolderAction: "Open in folder",
   snapshotCloseAction: "Done",
-  snapshotPublicOnlyBadge: "4 public columns only",
+  snapshotPublicOnlyBadge: "No private content",
   snapshotError: "Couldn't freeze public snapshot.",
   mentionSectionHeading: "Local execution trails (Rearview)",
-  mentionHint: "Inserts 4 public columns only",
+  mentionHint: "Attaches time, ID, steps, and status only",
   mentionEmpty: "No matching local trails found.",
   mentionDesktopOnly: "Local trails are only available in LingerX Desktop.",
   chipLabel: "Trail {id} \u00b7 {time} \u00b7 {mark}",
   chipJumpAria: "Open source conversation for trail {id}",
   chipRemoveAria: "Remove trail reference {id}",
-  chipPublicOnlyTitle: "Only the 4 public columns are sent with your message",
+  chipPublicOnlyTitle:
+    "Sends only time, ID, steps, and status without source chat links",
 
   // Closed vocabulary Everyday human labels (zero developer jargon)
   wpTurn: "Chat",
   wpAgent: "Sub-task",
-  wpSupport: "Support",
   wpProvider: "Model reply",
   wpReference: "Reference",
   wpAirlock: "Privacy airlock",

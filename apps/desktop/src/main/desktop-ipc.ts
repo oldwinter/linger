@@ -6,6 +6,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Notification,
   safeStorage,
   shell,
   type IpcMainInvokeEvent,
@@ -1928,7 +1929,28 @@ export class DesktopIpcModule implements Module {
       registerRearviewIpcHandlers({
         handleMainFrame,
         rejectForbiddenKeys,
-        getRearviewDir: () => path.join(app.getPath("userData"), "rearview"),
+        getRearviewDir: () =>
+          process.env.LINGER_REARVIEW_DIR?.trim() ||
+          path.join(app.getPath("userData"), "rearview"),
+        notifyMilestone: (milestone) => {
+          try {
+            if (
+              typeof Notification?.isSupported === "function" &&
+              Notification.isSupported()
+            ) {
+              const notification = new Notification({
+                title: "Rearview Trail Milestone",
+                body: `Your local execution trail reached ${milestone} entries. Freeze a public snapshot in Settings whenever you want to review it.`,
+                silent: true,
+              });
+              notification.show();
+            }
+          } catch {
+            // Graceful fallback when native notifications are unavailable.
+          }
+        },
+        openPath: (targetPath) => shell.openPath(targetPath),
+        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
     );
   }

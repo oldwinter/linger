@@ -6,7 +6,7 @@
  * classification and prototype-key defenses.
  */
 
-export const LINGER_ROOT_WAYPOINTS = ["turn", "agent", "support"] as const;
+export const LINGER_ROOT_WAYPOINTS = ["turn", "agent"] as const;
 
 export const LINGER_BOUNDARY_WAYPOINTS = [
   "provider",

@@ -38,7 +38,6 @@ interface MinimalContextRef {
 interface MinimalFeatureView {
   readonly ref: Readonly<MinimalContextRef>;
   readonly actorId: string;
-  readonly roomKind?: string;
 }
 
 interface MinimalMessage {
@@ -85,7 +84,6 @@ function deriveContextKey(ref: Readonly<MinimalContextRef>): string {
 
 function resolveRootWaypoint(view: MinimalFeatureView): RearviewRootWaypoint {
   if (view.ref.kind === "alter_ego") return "agent";
-  if (view.roomKind === "support") return "support";
   return "turn";
 }
 

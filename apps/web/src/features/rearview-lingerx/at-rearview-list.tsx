@@ -76,7 +76,7 @@ const RearviewOptionRow = memo(function RearviewOptionRow({
           {humanChain}
         </span>
         <span className="block truncate font-mono text-[11px] tabular-nums text-app-subtle">
-          {entry.i} · {clock} UTC
+          {entry.i} · {clock}
         </span>
       </span>
       <span className="shrink-0 rounded-[5px] bg-app-surface-soft px-1.5 py-0.5 text-[10px] leading-[14px] font-medium text-app-muted">
@@ -169,7 +169,7 @@ export function AtRearviewList({
         </p>
       ) : isLoading && entries.length === 0 ? (
         <p className="px-2.5 py-2 text-xs text-app-muted" role="status">
-          {t(m.freezingAction)}
+          {t(m.drawerLoadingMoreAction)}
         </p>
       ) : entries.length === 0 ? (
         <p className="px-2.5 py-2 text-xs text-app-muted" role="status">

@@ -1,9 +1,13 @@
 /**
  * Local zero-privacy Rearview trail ledger (`ledger.jsonl`, `meta.json`,
- * `snapshots/rearview-YYYY-MM-DD-<ts36>.txt`).
+ * `ack.json`, `snapshots/rearview-YYYY-MM-DD-HHMM-<hex>.txt`).
  *
  * Adapted from Alma (yetone/alma, MIT License) honest-receipt monotonic state
  * machine and two-column public/private isolation ledger design.
+ *
+ * Single-writer separation:
+ * - `meta.json` (`{ count, lastMilestone }`) is written EXCLUSIVELY by `flush()`.
+ * - `ack.json` (`{ ackedMilestone }`) is written EXCLUSIVELY by `ack()` / `freeze()`.
  *
  * Hard invariant: this module contains ZERO network / upload channels.
  */
@@ -11,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import {
   appendFile,
   chmod,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -39,12 +44,16 @@ export const REARVIEW_MILESTONES = [
   100, 500, 1000, 5000, 10000, 50000,
 ] as const;
 
+export const MAX_REARVIEW_MILESTONE = 50_000;
+
 export const MAX_LEDGER_LINE_BYTES = 512;
+export const MAX_PENDING_LINES = 2000;
 export const DEFAULT_MAX_LEDGER_FILE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_FLUSH_DELAY_MS = 500;
 export const DEFAULT_STALE_CHAIN_MS = 60 * 60 * 1000;
 export const DEFAULT_STALE_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 export const MAX_READ_ARCHIVE_FILES = 12;
+const FLUSH_ERROR_THROTTLE_MS = 60 * 1000;
 
 export const REARVIEW_ID_REGEX = /^rv_[0-9a-z]{8}$/;
 export const REARVIEW_TIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/;
@@ -140,6 +149,7 @@ export interface RearviewLedgerOptions {
   readonly disableStaleTimer?: boolean;
   readonly now?: () => number;
   readonly onMilestoneReached?: (milestone: number, count: number) => void;
+  readonly onFlushError?: (error: unknown, droppedCount: number) => void;
 }
 
 interface WaypointVisit {
@@ -162,7 +172,40 @@ interface OpenChain {
 
 const BASE36_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz";
 const SAFE_PRIVATE_ID_REGEX = /^[A-Za-z0-9._:@/-]{1,96}$/;
-const ARCHIVE_FILE_REGEX = /^ledger-(\d{6})(?:-[0-9a-z]+)?\.jsonl$/;
+const ARCHIVE_FILE_REGEX = /^ledger-(\d{6})(?:-([0-9a-z]+))?\.jsonl$/;
+
+/**
+ * Compares rolled monthly archive filenames strictly chronologically:
+ * base `ledger-YYYYMM.jsonl` always precedes suffixed `ledger-YYYYMM-<suffix>.jsonl`
+ * (avoiding ASCII `'-'` 0x2d < `'.'` 0x2e inversion).
+ */
+export function compareArchiveFilenames(left: string, right: string): number {
+  const matchLeft = ARCHIVE_FILE_REGEX.exec(left);
+  const matchRight = ARCHIVE_FILE_REGEX.exec(right);
+  if (!matchLeft || !matchRight) {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  const monthLeft = matchLeft[1]!;
+  const monthRight = matchRight[1]!;
+  if (monthLeft !== monthRight) {
+    return monthLeft < monthRight ? -1 : 1;
+  }
+  const suffixLeft = matchLeft[2];
+  const suffixRight = matchRight[2];
+  const hasLeft = suffixLeft !== undefined ? 1 : 0;
+  const hasRight = suffixRight !== undefined ? 1 : 0;
+  if (hasLeft !== hasRight) {
+    return hasLeft - hasRight;
+  }
+  if (suffixLeft === undefined || suffixRight === undefined) {
+    return 0;
+  }
+  if (/^\d+$/.test(suffixLeft) && /^\d+$/.test(suffixRight)) {
+    const numDiff = Number(suffixLeft) - Number(suffixRight);
+    if (numDiff !== 0) return numDiff;
+  }
+  return suffixLeft < suffixRight ? -1 : suffixLeft > suffixRight ? 1 : 0;
+}
 
 function generateRearviewId(): string {
   const bytes = randomBytes(8);
@@ -188,12 +231,14 @@ export function formatUtcMinute(epochMs: number): string {
   return `${year}-${month}-${day}T${hour}:${minute}Z`;
 }
 
-function formatUtcDate(epochMs: number): string {
+function formatUtcDateMinuteCompact(epochMs: number): string {
   const date = new Date(epochMs);
   const year = String(date.getUTCFullYear()).padStart(4, "0");
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
   const day = String(date.getUTCDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  const hour = String(date.getUTCHours()).padStart(2, "0");
+  const minute = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}-${hour}${minute}`;
 }
 
 function formatUtcYearMonth(epochMs: number): string {
@@ -398,9 +443,15 @@ async function appendPrivateFile(
   }
 }
 
-function normalizeMeta(raw: unknown): RearviewMeta {
+interface DiskMetaFile {
+  readonly count: number;
+  readonly lastMilestone: number;
+  readonly legacyAckedMilestone: number;
+}
+
+function normalizeDiskMeta(raw: unknown): DiskMetaFile {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { count: 0, lastMilestone: 0, ackedMilestone: 0 };
+    return { count: 0, lastMilestone: 0, legacyAckedMilestone: 0 };
   }
   const obj = raw as Record<string, unknown>;
   const count =
@@ -415,41 +466,60 @@ function normalizeMeta(raw: unknown): RearviewMeta {
     obj.lastMilestone >= 0
       ? Math.floor(obj.lastMilestone)
       : milestoneForCount(count);
-  const ackedMilestone =
+  const legacyAckedMilestone =
     typeof obj.ackedMilestone === "number" &&
     Number.isFinite(obj.ackedMilestone) &&
     obj.ackedMilestone >= 0
-      ? Math.floor(obj.ackedMilestone)
+      ? Math.min(Math.floor(obj.ackedMilestone), MAX_REARVIEW_MILESTONE)
       : 0;
   return {
     count,
     lastMilestone: Math.max(lastMilestone, milestoneForCount(count)),
-    ackedMilestone,
+    legacyAckedMilestone,
   };
+}
+
+function normalizeAckFile(raw: unknown): number {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return 0;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.ackedMilestone === "number" &&
+    Number.isFinite(obj.ackedMilestone) &&
+    obj.ackedMilestone >= 0
+  ) {
+    return Math.min(Math.floor(obj.ackedMilestone), MAX_REARVIEW_MILESTONE);
+  }
+  return 0;
 }
 
 export class RearviewLedger {
   readonly #directory: string;
   readonly #ledgerPath: string;
   readonly #metaPath: string;
+  readonly #ackPath: string;
   readonly #snapshotsDir: string;
   readonly #flushDelayMs: number;
   readonly #maxLedgerFileBytes: number;
   readonly #staleChainMs: number;
   readonly #now: () => number;
   readonly #onMilestoneReached?: (milestone: number, count: number) => void;
+  readonly #onFlushError?: (error: unknown, droppedCount: number) => void;
 
   readonly #openChains = new Map<string, OpenChain>();
   #pendingLines: string[] = [];
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #staleTimer: ReturnType<typeof setInterval> | undefined;
   #flushChain: Promise<void> = Promise.resolve();
+  #lastFlushErrorAtMs = Number.NEGATIVE_INFINITY;
   #closed = false;
 
   constructor(options: RearviewLedgerOptions) {
     this.#directory = path.resolve(options.directory);
     this.#ledgerPath = path.join(this.#directory, "ledger.jsonl");
     this.#metaPath = path.join(this.#directory, "meta.json");
+    this.#ackPath = path.join(this.#directory, "ack.json");
     this.#snapshotsDir = path.join(this.#directory, "snapshots");
     this.#flushDelayMs = Math.max(
       0,
@@ -465,6 +535,7 @@ export class RearviewLedger {
     );
     this.#now = options.now ?? (() => Date.now());
     this.#onMilestoneReached = options.onMilestoneReached;
+    this.#onFlushError = options.onFlushError;
 
     if (!options.disableStaleTimer) {
       const intervalMs = Math.max(
@@ -488,6 +559,10 @@ export class RearviewLedger {
 
   get metaPath(): string {
     return this.#metaPath;
+  }
+
+  get ackPath(): string {
+    return this.#ackPath;
   }
 
   get snapshotsDir(): string {
@@ -693,7 +768,13 @@ export class RearviewLedger {
     return staleKeys.length;
   }
 
-  /** Flushes all buffered JSONL lines and atomically updates `meta.json`. */
+  /**
+   * Flushes all buffered JSONL lines and atomically updates `meta.json`.
+   * Single-writer invariant: `flush()` ONLY writes `meta.json` (`{ count,
+   * lastMilestone }`) and NEVER touches `ack.json`. If appending fails, the
+   * unsent batch is re-prepended (bounded to `MAX_PENDING_LINES`) instead of
+   * being silently dropped.
+   */
   async flush(): Promise<void> {
     if (this.#flushTimer) {
       clearTimeout(this.#flushTimer);
@@ -708,29 +789,41 @@ export class RearviewLedger {
     const work = async () => {
       const payload = `${batch.join("\n")}\n`;
       const payloadBytes = Buffer.byteLength(payload, "utf8");
-      await ensurePrivateDir(this.#directory);
-      await this.#maybeRolloverLedger(payloadBytes);
-      await appendPrivateFile(this.#ledgerPath, payload);
+      let appendedToLedger = false;
+      try {
+        await ensurePrivateDir(this.#directory);
+        await this.#maybeRolloverLedger(payloadBytes);
+        await appendPrivateFile(this.#ledgerPath, payload);
+        appendedToLedger = true;
 
-      const diskMeta = await this.readMeta();
-      const nextCount = diskMeta.count + batch.length;
-      const computedMilestone = milestoneForCount(nextCount);
-      const nextLastMilestone = Math.max(
-        diskMeta.lastMilestone,
-        computedMilestone,
-      );
-      const nextMeta: RearviewMeta = {
-        count: nextCount,
-        lastMilestone: nextLastMilestone,
-        // Strictly preserve ackedMilestone from disk on every flush.
-        ackedMilestone: diskMeta.ackedMilestone,
-      };
-      await writePrivateFileAtomic(
-        this.#metaPath,
-        `${JSON.stringify(nextMeta)}\n`,
-      );
-      if (nextLastMilestone > diskMeta.lastMilestone) {
-        this.#onMilestoneReached?.(nextLastMilestone, nextCount);
+        const diskMeta = await this.#readDiskMetaFile();
+        const nextCount = diskMeta.count + batch.length;
+        const computedMilestone = milestoneForCount(nextCount);
+        const nextLastMilestone = Math.max(
+          diskMeta.lastMilestone,
+          computedMilestone,
+        );
+        await writePrivateFileAtomic(
+          this.#metaPath,
+          `${JSON.stringify({ count: nextCount, lastMilestone: nextLastMilestone })}\n`,
+        );
+        if (nextLastMilestone > diskMeta.lastMilestone) {
+          this.#onMilestoneReached?.(nextLastMilestone, nextCount);
+        }
+      } catch (error) {
+        let droppedCount = 0;
+        if (!appendedToLedger) {
+          const combined = [...batch, ...this.#pendingLines];
+          droppedCount = Math.max(0, combined.length - MAX_PENDING_LINES);
+          this.#pendingLines =
+            droppedCount > 0 ? combined.slice(droppedCount) : combined;
+        }
+        const nowMs = this.#now();
+        if (nowMs - this.#lastFlushErrorAtMs >= FLUSH_ERROR_THROTTLE_MS) {
+          this.#lastFlushErrorAtMs = nowMs;
+          this.#onFlushError?.(error, droppedCount);
+        }
+        throw error;
       }
     };
 
@@ -739,34 +832,56 @@ export class RearviewLedger {
     await next;
   }
 
-  async readMeta(): Promise<RearviewMeta> {
+  async #readDiskMetaFile(): Promise<DiskMetaFile> {
     try {
       const text = await readFile(this.#metaPath, "utf8");
-      return normalizeMeta(JSON.parse(text));
+      return normalizeDiskMeta(JSON.parse(text));
     } catch {
-      return { count: 0, lastMilestone: 0, ackedMilestone: 0 };
+      return { count: 0, lastMilestone: 0, legacyAckedMilestone: 0 };
     }
+  }
+
+  async #readAckFile(): Promise<number> {
+    try {
+      const text = await readFile(this.#ackPath, "utf8");
+      return normalizeAckFile(JSON.parse(text));
+    } catch {
+      return 0;
+    }
+  }
+
+  async readMeta(): Promise<RearviewMeta> {
+    const [diskMeta, ackedFromFile] = await Promise.all([
+      this.#readDiskMetaFile(),
+      this.#readAckFile(),
+    ]);
+    return {
+      count: diskMeta.count,
+      lastMilestone: diskMeta.lastMilestone,
+      ackedMilestone: Math.max(ackedFromFile, diskMeta.legacyAckedMilestone),
+    };
   }
 
   async ack(milestone?: number): Promise<RearviewMeta> {
     await this.flush();
     const current = await this.readMeta();
-    const target =
+    const requested =
       typeof milestone === "number" &&
       Number.isFinite(milestone) &&
       milestone >= 0
-        ? Math.floor(milestone)
+        ? Math.min(Math.floor(milestone), MAX_REARVIEW_MILESTONE)
         : current.lastMilestone;
-    const nextMeta: RearviewMeta = {
+    const clampedTarget = Math.min(requested, current.lastMilestone);
+    const ackedMilestone = Math.max(current.ackedMilestone, clampedTarget);
+    await writePrivateFileAtomic(
+      this.#ackPath,
+      `${JSON.stringify({ ackedMilestone })}\n`,
+    );
+    return {
       count: current.count,
       lastMilestone: current.lastMilestone,
-      ackedMilestone: Math.max(current.ackedMilestone, target),
+      ackedMilestone,
     };
-    await writePrivateFileAtomic(
-      this.#metaPath,
-      `${JSON.stringify(nextMeta)}\n`,
-    );
-    return nextMeta;
   }
 
   async readAllChronological(): Promise<RearviewLedgerRecord[]> {
@@ -918,8 +1033,8 @@ export class RearviewLedger {
     const allLines = [...header, ...dataLines];
     const content = `${allLines.join("\n")}\n`;
 
-    const ts36 = Math.max(0, Math.floor(nowMs)).toString(36);
-    const filename = `rearview-${formatUtcDate(nowMs)}-${ts36}.txt`;
+    const token = randomBytes(4).toString("hex");
+    const filename = `rearview-${formatUtcDateMinuteCompact(nowMs)}-${token}.txt`;
     const filePath = path.join(this.#snapshotsDir, filename);
 
     await ensurePrivateDir(this.#snapshotsDir);
@@ -1030,6 +1145,7 @@ export class RearviewLedger {
     let size: number;
     try {
       const info = await stat(this.#ledgerPath);
+      if (!info.isFile()) return;
       size = info.size;
     } catch {
       return;
@@ -1037,14 +1153,41 @@ export class RearviewLedger {
     if (size + incomingBytes <= this.#maxLedgerFileBytes) return;
 
     const ym = formatUtcYearMonth(this.#now());
-    let archivePath = path.join(this.#directory, `ledger-${ym}.jsonl`);
-    try {
-      await stat(archivePath);
-      // Avoid clobbering an existing monthly archive if rolled twice in a month.
-      const suffix = Math.max(0, Math.floor(this.#now())).toString(36);
-      archivePath = path.join(this.#directory, `ledger-${ym}-${suffix}.jsonl`);
-    } catch {
-      // Base monthly archive name is available.
+    const baseArchivePath = path.join(this.#directory, `ledger-${ym}.jsonl`);
+    let archivePath = baseArchivePath;
+    const baseExists = await lstat(baseArchivePath)
+      .then(() => true)
+      .catch(() => false);
+    if (baseExists) {
+      const existingNames = await readdir(this.#directory).catch(
+        () => [] as string[],
+      );
+      let maxSeq = 0;
+      const monthSeqRegex = new RegExp(`^ledger-${ym}-(\\d+)\\.jsonl$`);
+      for (const name of existingNames) {
+        const match = monthSeqRegex.exec(name);
+        if (match) {
+          const parsed = Number.parseInt(match[1]!, 10);
+          if (Number.isFinite(parsed) && parsed > maxSeq) {
+            maxSeq = parsed;
+          }
+        }
+      }
+      let seq = maxSeq + 1;
+      while (true) {
+        const candidate = path.join(
+          this.#directory,
+          `ledger-${ym}-${String(seq).padStart(4, "0")}.jsonl`,
+        );
+        const exists = await lstat(candidate)
+          .then(() => true)
+          .catch(() => false);
+        if (!exists) {
+          archivePath = candidate;
+          break;
+        }
+        seq += 1;
+      }
     }
     await rename(this.#ledgerPath, archivePath).catch(() => undefined);
   }
@@ -1058,7 +1201,7 @@ export class RearviewLedger {
     }
     const archives = entries
       .filter((name) => ARCHIVE_FILE_REGEX.test(name))
-      .sort()
+      .sort(compareArchiveFilenames)
       .slice(-MAX_READ_ARCHIVE_FILES)
       .map((name) => path.join(this.#directory, name));
     if (entries.includes("ledger.jsonl")) {

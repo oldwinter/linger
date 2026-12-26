@@ -138,6 +138,15 @@ export function useComposerSend({
       return;
     }
 
+    const baseBody = excerpt
+      ? blockQuote.bodyWithQuote(excerpt, normalized)
+      : normalized;
+    const bodyWithRearview = rearviewComposer.appendPublicTrailToBody(baseBody);
+    if (bodyWithRearview.length > TEAMHUB_MESSAGE_MAX_LENGTH) {
+      setMessageError(messageLengthError());
+      return;
+    }
+
     sendingRef.current = true;
     setSubmitting(true);
     try {
@@ -145,11 +154,6 @@ export function useComposerSend({
       const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
       const committedDocumentContexts = documentContexts;
       const hasMentionTokens = Object.keys(mentionTokens).length > 0;
-      const baseBody = excerpt
-        ? blockQuote.bodyWithQuote(excerpt, normalized)
-        : normalized;
-      const bodyWithRearview =
-        rearviewComposer.appendPublicTrailToBody(baseBody);
       const value: MessageComposition = {
         ...(attachmentIdempotencyKey && onStageAttachment
           ? {

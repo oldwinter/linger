@@ -12,7 +12,6 @@ import { rearviewMessages as m } from "./rearview.messages";
 const WAYPOINT_MESSAGE_MAP: Readonly<Record<string, Message>> = {
   turn: m.wpTurn,
   agent: m.wpAgent,
-  support: m.wpSupport,
   provider: m.wpProvider,
   reference: m.wpReference,
   airlock: m.wpAirlock,
@@ -46,6 +45,40 @@ export function translateWaypoint(
 ): string {
   const msg = WAYPOINT_MESSAGE_MAP[waypoint];
   return msg ? t(msg) : t(m.wpTool);
+}
+
+/**
+ * Translates an Everyday localized step search term (e.g. "Read file" or its
+ * zh-CN equivalent) onto the canonical closed-vocabulary waypoint token so
+ * Desktop IPC searches across the entire ledger. Falls back to the trimmed raw
+ * query for `rv_*` IDs, timestamps, or raw waypoint names.
+ */
+export function resolveRearviewSearchQuery(
+  rawQuery: string,
+  t: ReturnType<typeof useT>,
+): string {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return "";
+  const lowered = trimmed.toLowerCase();
+  if (lowered.startsWith("rv_") || /^\d{4}-\d{2}/.test(lowered)) {
+    return trimmed;
+  }
+  const exactMatches: string[] = [];
+  const partialMatches: string[] = [];
+  for (const [waypoint, msg] of Object.entries(WAYPOINT_MESSAGE_MAP)) {
+    const label = t(msg).trim().toLowerCase();
+    if (!label) continue;
+    if (label === lowered) {
+      exactMatches.push(waypoint);
+    } else if (label.includes(lowered)) {
+      partialMatches.push(waypoint);
+    }
+  }
+  if (exactMatches.length === 1) return exactMatches[0]!;
+  if (exactMatches.length === 0 && partialMatches.length === 1) {
+    return partialMatches[0]!;
+  }
+  return trimmed;
 }
 
 /**

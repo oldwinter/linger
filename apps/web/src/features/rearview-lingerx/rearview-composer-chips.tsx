@@ -64,13 +64,13 @@ export function RearviewComposerChips({
       {entries.map((entry) => {
         const clock = formatRearviewClockOnly(entry.t);
         const humanChain = formatHumanRearviewChain(entry.c, t);
-        const canJump = Boolean(entry.x?.roomId && onJumpToRoom);
+        const canJump = Boolean(entry.x?.roomId && onJumpToRoom && inRouter);
         return (
           <div
             className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/80 bg-muted/60 py-1 pr-1.5 pl-2 text-xs text-foreground"
             data-testid={`rearview-composer-chip-${entry.i}`}
             key={entry.i}
-            title={`${humanChain} (${entry.c}) \u2014 ${t(m.chipPublicOnlyTitle)}`}
+            title={`${humanChain} \u2014 ${t(m.chipPublicOnlyTitle)}`}
           >
             <span
               aria-hidden="true"
