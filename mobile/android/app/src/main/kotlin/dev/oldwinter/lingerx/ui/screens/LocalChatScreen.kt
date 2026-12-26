@@ -39,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,7 +57,6 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
-import dev.oldwinter.lingerx.core.NativePackInstallSource
 import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
@@ -93,9 +93,13 @@ import dev.oldwinter.lingerx.ui.components.VlmAttachmentPreviewStrip
 import dev.oldwinter.lingerx.ui.components.copyPickedImageToLocalCache
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 /**
@@ -131,48 +135,107 @@ fun LocalChatScreen(
     var showModeSwitcher by remember { mutableStateOf(false) }
     var showSessionsSheet by remember { mutableStateOf(false) }
     var parkingInProgress by remember { mutableStateOf(false) }
+    var freeingMemoryInProgress by remember { mutableStateOf(false) }
     var lastParkResult by remember(state.loadedModelId) { mutableStateOf<ExpertMemoryParkResult?>(null) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
-    var pendingUpgradeAfterRemove by rememberSaveable { mutableStateOf(false) }
+    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
+    val latestLoadedModelId by rememberUpdatedState(state.loadedModelId)
 
     val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
     fun triggerInferPackUpgrade() {
-        if (packGuidance.needsUpgrade &&
-            state.inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED
-        ) {
-            pendingUpgradeAfterRemove = true
-            controller.removeInferPackBase()
-        } else {
-            controller.installInferPackBase()
-        }
-    }
-
-    LaunchedEffect(state.inferPack.phase, pendingUpgradeAfterRemove) {
-        if (!pendingUpgradeAfterRemove) return@LaunchedEffect
-        when (state.inferPack.phase) {
-            NativePackPhase.NOT_INSTALLED -> {
-                pendingUpgradeAfterRemove = false
+        val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = packGuidance,
+            canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+        )
+        pendingUpgradeState = nextPending
+        when (action) {
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION ->
+                ApkInstaller.openUnknownSourcesSettings(context)
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL ->
+                controller.removeInferPackBase()
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT ->
                 controller.installInferPackBase()
-            }
-            NativePackPhase.ERROR -> {
-                pendingUpgradeAfterRemove = false
-            }
-            else -> Unit
         }
     }
 
-    fun triggerManualParkExpertMemory() {
+    fun cancelInferPackUpgrade() {
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+        controller.cancelInferPackBaseDownload()
+    }
+
+    LaunchedEffect(state.inferPack.phase, pendingUpgradeState) {
+        val (nextState, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            state = pendingUpgradeState,
+            phase = state.inferPack.phase,
+        )
+        if (nextState != pendingUpgradeState) {
+            pendingUpgradeState = nextState
+        }
+        when (action) {
+            OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR ->
+                controller.installInferPackBase()
+            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> Unit
+            OnDeviceUiProjections.PendingPackUpgradeAction.NONE -> {
+                if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
+                    delay(1_500L)
+                    if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+                    }
+                }
+            }
+        }
+    }
+
+    fun triggerManualParkExpertMemory(refreshHardwareAfter: Boolean = false) {
         if (parkingInProgress) return
         if (!OnDeviceUiProjections.isElasticMoeActive(state)) return
+        val expectedModelId = state.loadedModelId ?: return
         parkingInProgress = true
         scope.launch {
-            val result = try {
-                withContext(Dispatchers.IO) { controller.parkExpertMemory(0L) }
-            } catch (err: Throwable) {
-                ExpertMemoryParkResult(ok = false, error = err.message ?: "Failed to release cache")
+            try {
+                val result = try {
+                    withContext(Dispatchers.IO) { controller.parkExpertMemory(0L) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    ExpertMemoryParkResult(ok = false, error = err.message ?: "Failed to release cache")
+                }
+                if (latestLoadedModelId == expectedModelId) {
+                    lastParkResult = result
+                }
+                if (refreshHardwareAfter) {
+                    controller.refreshHardwareAndDisk()
+                }
+            } finally {
+                parkingInProgress = false
             }
-            lastParkResult = result
-            parkingInProgress = false
+        }
+    }
+
+    fun triggerFreeMemoryForPreflight(elasticLoaded: Boolean) {
+        if (elasticLoaded) {
+            triggerManualParkExpertMemory(refreshHardwareAfter = true)
+            return
+        }
+        if (freeingMemoryInProgress) return
+        freeingMemoryInProgress = true
+        scope.launch {
+            try {
+                controller.unloadModel()
+                withTimeoutOrNull(5_000L) {
+                    controller.state.first {
+                        it.loadedModelId == null && it.enginePhase != EngineRuntimePhase.LOADING
+                    }
+                }
+                controller.refreshHardwareAndDisk()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                controller.refreshHardwareAndDisk()
+            } finally {
+                freeingMemoryInProgress = false
+            }
         }
     }
 
@@ -626,9 +689,6 @@ fun LocalChatScreen(
                 showModeSwitcher = false
             },
             onSelectAndLoadModel = { modelId ->
-                if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
-                    sourceSwitchNotice = sourceSwitchStoppedText
-                }
                 showModeSwitcher = false
                 val targetSpec = state.allModels.firstOrNull { it.id == modelId }
                 val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
@@ -644,6 +704,9 @@ fun LocalChatScreen(
                 if (targetSpec != null && launchProj?.requiresConfirmation == true) {
                     launchPreflightTarget = targetSpec
                 } else {
+                    if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                        sourceSwitchNotice = sourceSwitchStoppedText
+                    }
                     controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
                     controller.selectModel(modelId, explicitStorageSaverOptIn = targetSpec?.manualOptInOnly == true)
                     controller.loadModel(modelId)
@@ -698,25 +761,33 @@ fun LocalChatScreen(
             inferPack = state.inferPack,
             interfaceMode = interfaceMode,
             onContinueLoad = {
+                if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                    sourceSwitchNotice = sourceSwitchStoppedText
+                }
                 launchPreflightTarget = null
                 controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
                 controller.selectModel(target.id, explicitStorageSaverOptIn = target.manualOptInOnly)
                 controller.loadModel(target.id)
             },
             onFreeMemory = {
-                if (elasticLoaded) {
-                    triggerManualParkExpertMemory()
-                } else {
-                    controller.unloadModel()
-                }
-                controller.refreshHardwareAndDisk()
+                triggerFreeMemoryForPreflight(elasticLoaded = elasticLoaded)
             },
-            onChooseLighterModel = { _ ->
+            onChooseLighterModel = { altId ->
                 launchPreflightTarget = null
-                onOpenSettings()
+                if (OnDeviceUiProjections.isModelDownloadedForQuickSwitch(state, altId)) {
+                    val altSpec = state.allModels.firstOrNull { it.id == altId }
+                    if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                        sourceSwitchNotice = sourceSwitchStoppedText
+                    }
+                    controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                    controller.selectModel(altId, explicitStorageSaverOptIn = altSpec?.manualOptInOnly == true)
+                    controller.loadModel(altId)
+                } else {
+                    onOpenSettings()
+                }
             },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
-            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onCancelInferPack = { cancelInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
             onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             onDismiss = { launchPreflightTarget = null },

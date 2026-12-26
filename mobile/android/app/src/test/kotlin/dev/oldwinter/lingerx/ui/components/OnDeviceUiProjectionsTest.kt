@@ -191,6 +191,13 @@ class OnDeviceUiProjectionsTest {
             "ondevice_model_simple_parts_with_opt_fmt",
             "ondevice_preflight_40gb_simple_note",
             "ondevice_preflight_test_speed_btn",
+            "ondevice_preflight_block_storage_simple",
+            "ondevice_preflight_block_ram_simple",
+            "ondevice_preflight_block_battery_simple",
+            "ondevice_preflight_block_thermal_simple",
+            "ondevice_preflight_block_optin_simple",
+            "ondevice_preflight_block_coming_soon_simple",
+            "ondevice_preflight_block_generic_simple",
             "ondevice_launch_preflight_title",
             "ondevice_launch_preflight_subtitle_simple",
             "ondevice_launch_preflight_ram_title",
@@ -205,9 +212,16 @@ class OnDeviceUiProjectionsTest {
             "ondevice_pack_upgrade_simple_body",
             "ondevice_pack_upgrade_simple_btn",
             "ondevice_pack_upgrade_simple_busy",
+            "ondevice_pack_upgrade_bundled_simple_body",
             "ondevice_pack_missing_moe_simple",
             "ondevice_hud_simple_memory_protected",
         )
+
+        // Ensure standalone Q4 / Q3 / Q2 quantization tokens are caught by Simple-mode jargon guard.
+        assertTrue(OnDeviceUiProjections.findForbiddenSimpleJargon("Use Q4 edition").isNotEmpty())
+        assertTrue(OnDeviceUiProjections.findForbiddenSimpleJargon("Use Q3 option").isNotEmpty())
+        assertTrue(OnDeviceUiProjections.findForbiddenSimpleJargon("Never Q2 downgrade").isNotEmpty())
+        assertTrue(OnDeviceUiProjections.findForbiddenSimpleJargon("IQ4_NL weights").isNotEmpty())
 
         // Full 1:1 EN/zh-rCN key parity + 0 raw CJK in EN XML.
         assertEquals("EN and zh-rCN strings_ondevice.xml keys must match 1:1", enStrings.keys, zhStrings.keys)
@@ -236,7 +250,7 @@ class OnDeviceUiProjectionsTest {
             assertTrue("Sanitized name '$simpleName' leaked jargon $hits", hits.isEmpty())
         }
 
-        // Verify neither locale hardcodes legacy Chinese mode labels (must use 日常模式 / 工程模式).
+        // Verify neither locale hardcodes legacy Chinese mode labels (must use Daily / Engineering labels).
         val legacyModeNames = listOf("\u6781\u7B80\u6A21\u5F0F", "\u4E13\u5BB6\u6A21\u5F0F")
         for ((k, v) in enStrings + zhStrings) {
             for (legacy in legacyModeNames) {
@@ -1043,5 +1057,200 @@ class OnDeviceUiProjectionsTest {
         assertTrue(OnDeviceUiProjections.compareSemver("0.1.0", "0.2.0") < 0)
         assertEquals(0, OnDeviceUiProjections.compareSemver("v0.2.0", "0.2.0"))
         assertTrue(OnDeviceUiProjections.compareSemver("0.2.1", "0.2.0") > 0)
+    }
+
+    @Test
+    fun `Infer pack upgrade state machine keeps IN_PROGRESS alive, resets pending flag on cancel or permission deny, and handles BUNDLED honestly`() {
+        val hwApi35 = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val splitV010 = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.1.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val splitGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, splitV010)
+        assertTrue(splitGuidance.canReplaceSplitInPlace)
+        assertFalse(splitGuidance.requiresAppPackageUpdate)
+        assertTrue(OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(splitGuidance))
+
+        // 1. IN_PROGRESS busy phases (REMOVING / DOWNLOADING / INSTALLING) MUST keep banner mounted.
+        for (busyPhase in listOf(
+            NativePackPhase.REMOVING,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+        )) {
+            val busyPack = splitV010.copy(phase = busyPhase)
+            val busyGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, busyPack)
+            assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.IN_PROGRESS, busyGuidance.status)
+            assertTrue("Banner must stay mounted during $busyPhase", busyGuidance.needsInstallOrUpgradeForPhase2Moe)
+            assertTrue(
+                "Hardware upgrade banner must stay mounted during $busyPhase",
+                OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(busyGuidance),
+            )
+            assertTrue(
+                "Simple mode hardware card must keep upgrade banner mounted during $busyPhase",
+                OnDeviceUiProjections.projectHardwareHealth(hwApi35, busyPack).showInferPackUpgradeInSimple,
+            )
+        }
+
+        // 2. Missing unknown-sources install permission opens settings and MUST NOT arm pendingAfterRemove.
+        val (permState, permAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = splitGuidance,
+            canRequestInstalls = false,
+        )
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION, permAction)
+        assertFalse("Missing install permission must leave pendingAfterRemove=false", permState.pendingAfterRemove)
+
+        // 3. With permission granted: arm pendingAfterRemove -> REMOVING -> user cancels uninstall (READY) -> MUST reset!
+        val (armedState, armedAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = splitGuidance,
+            canRequestInstalls = true,
+        )
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL, armedAction)
+        assertTrue(armedState.pendingAfterRemove)
+        assertFalse(armedState.observedRemoving)
+
+        val (removingState, removingAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            armedState,
+            NativePackPhase.REMOVING,
+        )
+        assertTrue(removingState.pendingAfterRemove)
+        assertTrue(removingState.observedRemoving)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, removingAction)
+
+        // User cancelled uninstall dialog -> phase returns to READY -> pending flag resets so later manual remove won't auto-reinstall!
+        val (cancelledState, cancelledAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.READY,
+        )
+        assertFalse(cancelledState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY, cancelledAction)
+
+        // Later manual remove reaching NOT_INSTALLED must NOT auto-reinstall!
+        val (laterManualState, laterManualAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            cancelledState,
+            NativePackPhase.NOT_INSTALLED,
+        )
+        assertFalse(laterManualState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, laterManualAction)
+
+        // 4. Successful remove flow: REMOVING -> NOT_INSTALLED -> clears flag and triggers install.
+        val (doneState, doneAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.NOT_INSTALLED,
+        )
+        assertFalse(doneState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR, doneAction)
+
+        // 5. ERROR / PERMISSION_REQUIRED also clears pending flag.
+        val (errState, errAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.ERROR,
+        )
+        assertFalse(errState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY, errAction)
+
+        // 6. BUNDLED + outdated v0.1.0 -> canReplaceSplitInPlace=false, requiresAppPackageUpdate=true, NO_OP trigger.
+        val bundledV010 = splitV010.copy(installSource = NativePackInstallSource.BUNDLED)
+        val bundledGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, bundledV010)
+        assertTrue(bundledGuidance.needsUpgrade)
+        assertFalse(bundledGuidance.canReplaceSplitInPlace)
+        assertTrue(bundledGuidance.requiresAppPackageUpdate)
+        val (bundledPending, bundledAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = bundledGuidance,
+            canRequestInstalls = true,
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED,
+            bundledAction,
+        )
+        assertFalse(bundledPending.pendingAfterRemove)
+    }
+
+    @Test
+    fun `Preflight block kind maps storage, RAM, battery, thermal, opt-in accurately and quick-switch detects downloaded lighter model`() {
+        val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val qwen4Q3k = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID)!!
+        val hw12 = DeviceHardwareProfile(totalRamBytes = gib(12), availableRamBytes = gib(6), batteryPercent = 80)
+
+        // Storage block -> INSUFFICIENT_STORAGE (never misclassified as generic network failure).
+        val storageBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(15),
+                blockReason = "Not enough free storage on device for Qwen4-35B-A3B Q4 (requires >= 40 GB free).",
+                storageOk = false,
+            ),
+            hardware = hw12,
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q4,
+        )
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_STORAGE, storageBlocked.blockKind)
+
+        // RAM block -> INSUFFICIENT_RAM.
+        val ramBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(80),
+                blockReason = "Requires at least 12 GB RAM",
+                storageOk = true,
+                ramOk = false,
+            ),
+            hardware = DeviceHardwareProfile(totalRamBytes = gib(8), availableRamBytes = gib(4)),
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q4,
+        )
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_RAM, ramBlocked.blockKind)
+
+        // Manual opt-in unconfirmed -> MANUAL_OPT_IN_REQUIRED.
+        val optInBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = true,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(80),
+                storageOk = true,
+            ),
+            hardware = hw12,
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q3k,
+            manualOptInConfirmed = false,
+        )
+        assertFalse(optInBlocked.allowed)
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.MANUAL_OPT_IN_REQUIRED, optInBlocked.blockKind)
+
+        // Quick-switch helper detects downloaded lighter model (MiniCPM5-15B) vs non-downloaded model.
+        val stateWithMiniDownloaded = OnDeviceUiState(
+            downloads = mapOf(
+                OnDeviceModelCatalog.MINICPM5_15B_Q4_ID to ModelDownloadProgress(
+                    modelId = OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+                    phase = DownloadPhase.DOWNLOADED,
+                ),
+            ),
+        )
+        assertTrue(
+            OnDeviceUiProjections.isModelDownloadedForQuickSwitch(
+                stateWithMiniDownloaded,
+                OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+            ),
+        )
+        assertFalse(
+            OnDeviceUiProjections.isModelDownloadedForQuickSwitch(
+                stateWithMiniDownloaded,
+                OnDeviceModelCatalog.SPARK_X2_6_4B_ID,
+            ),
+        )
     }
 }

@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
-import dev.oldwinter.lingerx.core.NativePackInstallSource
 import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
@@ -59,9 +58,13 @@ import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.rememberCoroutineScope
 
 /**
@@ -96,32 +99,98 @@ fun OnDeviceSettingsScreen(
     var preflightLoading by remember { mutableStateOf(false) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var externalHighlightModelId by remember { mutableStateOf<String?>(null) }
-    var pendingUpgradeAfterRemove by rememberSaveable { mutableStateOf(false) }
+    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
+    var upgradeFlowActive by rememberSaveable { mutableStateOf(false) }
+    var freeingMemoryInProgress by remember { mutableStateOf(false) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
     fun triggerInferPackUpgrade() {
-        if (packGuidance.needsUpgrade &&
-            state.inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED
-        ) {
-            pendingUpgradeAfterRemove = true
-            controller.removeInferPackBase()
-        } else {
-            controller.installInferPackBase()
+        val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = packGuidance,
+            canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+        )
+        pendingUpgradeState = nextPending
+        when (action) {
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION -> {
+                upgradeFlowActive = false
+                ApkInstaller.openUnknownSourcesSettings(context)
+            }
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL -> {
+                upgradeFlowActive = true
+                controller.removeInferPackBase()
+            }
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT -> {
+                upgradeFlowActive = true
+                controller.installInferPackBase()
+            }
         }
     }
 
-    LaunchedEffect(state.inferPack.phase, pendingUpgradeAfterRemove) {
-        if (!pendingUpgradeAfterRemove) return@LaunchedEffect
-        when (state.inferPack.phase) {
-            NativePackPhase.NOT_INSTALLED -> {
-                pendingUpgradeAfterRemove = false
+    fun cancelInferPackUpgrade() {
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+        upgradeFlowActive = false
+        controller.cancelInferPackBaseDownload()
+    }
+
+    fun triggerFreeMemoryForPreflight(elasticLoaded: Boolean) {
+        if (freeingMemoryInProgress) return
+        freeingMemoryInProgress = true
+        scope.launch {
+            try {
+                if (elasticLoaded) {
+                    withContext(Dispatchers.IO) { controller.parkExpertMemory(0L) }
+                } else {
+                    controller.unloadModel()
+                    withTimeoutOrNull(5_000L) {
+                        controller.state.first {
+                            it.loadedModelId == null && it.enginePhase != EngineRuntimePhase.LOADING
+                        }
+                    }
+                }
+                controller.refreshHardwareAndDisk()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                controller.refreshHardwareAndDisk()
+            } finally {
+                freeingMemoryInProgress = false
+            }
+        }
+    }
+
+    LaunchedEffect(state.inferPack.phase, pendingUpgradeState) {
+        val (nextState, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            state = pendingUpgradeState,
+            phase = state.inferPack.phase,
+        )
+        if (nextState != pendingUpgradeState) {
+            pendingUpgradeState = nextState
+        }
+        when (action) {
+            OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR -> {
                 controller.installInferPackBase()
             }
-            NativePackPhase.ERROR -> {
-                pendingUpgradeAfterRemove = false
+            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> {
+                if (!state.inferPack.isBusy && state.inferPack.phase == NativePackPhase.READY) {
+                    upgradeFlowActive = false
+                }
             }
-            else -> Unit
+            OnDeviceUiProjections.PendingPackUpgradeAction.NONE -> {
+                if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
+                    delay(1_500L)
+                    if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+                        upgradeFlowActive = false
+                    }
+                }
+            }
+        }
+        if (packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE ||
+            packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UNSUPPORTED
+        ) {
+            upgradeFlowActive = false
         }
     }
 
@@ -207,10 +276,11 @@ fun OnDeviceSettingsScreen(
         OnDeviceHardwareHealthCard(
             state = state,
             interfaceMode = interfaceMode,
+            upgradeInFlight = upgradeFlowActive || pendingUpgradeState.pendingAfterRemove,
             onInstallInferPack = { controller.installInferPackBase() },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
-            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onCancelInferPack = { cancelInferPackUpgrade() },
             onRemoveInferPack = { controller.removeInferPackBase() },
             onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             onRunUfsBenchmark = { controller.runUfsReadBenchmark(forceRefresh = true) },
@@ -251,7 +321,7 @@ fun OnDeviceSettingsScreen(
             onImportSingleFile = { importFileLauncher.launch(arrayOf("*/*")) },
             onImportBundleFolder = { importFolderLauncher.launch(null) },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
-            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onCancelInferPack = { cancelInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
             onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             highlightedModelIdExternal = externalHighlightModelId,
@@ -787,7 +857,7 @@ fun OnDeviceSettingsScreen(
                 )
             },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
-            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onCancelInferPack = { cancelInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
             onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             onRunUfsBenchmark = { controller.runUfsReadBenchmark(forceRefresh = true) },
@@ -822,22 +892,14 @@ fun OnDeviceSettingsScreen(
                 controller.loadModel(target.id)
             },
             onFreeMemory = {
-                if (elasticLoaded) {
-                    scope.launch {
-                        withContext(Dispatchers.IO) { controller.parkExpertMemory(0L) }
-                        controller.refreshHardwareAndDisk()
-                    }
-                } else {
-                    controller.unloadModel()
-                    controller.refreshHardwareAndDisk()
-                }
+                triggerFreeMemoryForPreflight(elasticLoaded = elasticLoaded)
             },
             onChooseLighterModel = { altId ->
                 launchPreflightTarget = null
                 externalHighlightModelId = altId
             },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
-            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onCancelInferPack = { cancelInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
             onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             onDismiss = { launchPreflightTarget = null },

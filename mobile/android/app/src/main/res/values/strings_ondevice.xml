@@ -409,6 +409,17 @@
     <string name="ondevice_preflight_40gb_simple_note">Requires at least 40 GB of free storage and runs slower in streaming mode on 12 GB phones to preserve full quality.</string>
     <string name="ondevice_preflight_40gb_expert_note">Requires >=40 GB free storage for 2-split Q4 streaming. 12 GB devices use elastic streaming without silent Q2 downgrade.</string>
     <string name="ondevice_preflight_test_speed_btn">Test storage speed</string>
+    <string name="ondevice_preflight_block_storage_simple">Not enough free storage on this phone. Free up space before downloading.</string>
+    <string name="ondevice_preflight_block_ram_simple">This model needs a phone with more memory. Try the recommended lighter model instead.</string>
+    <string name="ondevice_preflight_block_battery_simple">Battery is low. Plug in a charger before starting this download.</string>
+    <string name="ondevice_preflight_block_thermal_simple">Phone is warm right now. Wait a moment for it to cool down before downloading.</string>
+    <string name="ondevice_preflight_block_optin_simple">Please confirm the compact storage option first before downloading.</string>
+    <string name="ondevice_preflight_block_coming_soon_simple">This model is not ready to download yet.</string>
+    <string name="ondevice_preflight_block_generic_simple">This phone cannot download this model right now. Check the items above.</string>
+    <string name="ondevice_ufs_tier_fast_ufs4">Fast flash (UFS 4 class)</string>
+    <string name="ondevice_ufs_tier_good_ufs3">Standard flash (UFS 3 class)</string>
+    <string name="ondevice_ufs_tier_slow_ufs2">Slower flash (UFS 2 class)</string>
+    <string name="ondevice_ufs_tier_untested">Not measured yet</string>
     <string name="ondevice_launch_preflight_title">Before loading · %1$s</string>
     <string name="ondevice_launch_preflight_subtitle_simple">Check phone memory and storage speed so the phone stays smooth.</string>
     <string name="ondevice_launch_preflight_subtitle_expert">Launch preflight checks RAM headroom, UFS read tier, and v0.2.0 engine pack.</string>
@@ -418,8 +429,8 @@
     <string name="ondevice_launch_preflight_ram_expert_fmt">%1$d MB free · model estimates ~%2$d MB</string>
     <string name="ondevice_launch_preflight_ufs_slow_simple">Storage speed is slower for large models; replies may take longer to start.</string>
     <string name="ondevice_launch_preflight_ufs_untested_simple">Storage speed has not been checked yet; loading still works.</string>
-    <string name="ondevice_launch_preflight_ufs_expert_fmt">UFS tier: %1$s (%2$d MB/s)</string>
-    <string name="ondevice_launch_preflight_ufs_untested_expert">UFS tier: UNTESTED — run benchmark for accurate streaming estimate</string>
+    <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s (%2$d MB/s)</string>
+    <string name="ondevice_launch_preflight_ufs_untested_expert">Storage speed not measured yet — run benchmark for an accurate streaming estimate</string>
     <string name="ondevice_launch_preflight_continue_btn">Load anyway</string>
     <string name="ondevice_launch_preflight_free_cache_simple">Free current model memory</string>
     <string name="ondevice_launch_preflight_free_cache_expert">Release cache / unload model</string>
@@ -431,6 +442,9 @@
     <string name="ondevice_pack_upgrade_simple_body">Update offline acceleration component to enable larger models.</string>
     <string name="ondevice_pack_upgrade_simple_btn">Update component</string>
     <string name="ondevice_pack_upgrade_simple_busy">Updating offline acceleration component…</string>
+    <string name="ondevice_pack_upgrade_bundled_simple_body">Update the LingerX app to get the latest offline acceleration component.</string>
+    <string name="ondevice_pack_upgrade_bundled_expert_body">Bundled %1$s (v%2$s) cannot be replaced in place. Update the LingerX app package to get v%3$s.</string>
+    <string name="ondevice_pack_upgrade_bundled_tile_note">Bundled · update app</string>
     <string name="ondevice_pack_upgrade_expert_title">Engine pack update available</string>
     <string name="ondevice_pack_upgrade_expert_body">%1$s · v%2$s → v%3$s · %4$d KB ELF aligned</string>
     <string name="ondevice_pack_upgrade_expert_btn">Upgrade to v%1$s</string>

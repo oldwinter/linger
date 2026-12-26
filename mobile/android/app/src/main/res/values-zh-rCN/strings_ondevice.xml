@@ -409,6 +409,17 @@
     <string name="ondevice_preflight_40gb_simple_note">需要至少 40 GB 可用存储空间；在 12 GB 手机上将以省内存流式运行以守住回答质量，回复速度偏慢。</string>
     <string name="ondevice_preflight_40gb_expert_note">需 >=40 GB 可用存储空间支持双分片 Q4 流式运行；12 GB 机型走弹性流式窗口，绝不静默降质至 Q2。</string>
     <string name="ondevice_preflight_test_speed_btn">立即测速</string>
+    <string name="ondevice_preflight_block_storage_simple">手机可用存储空间不足，请先清理部分空间后再下载。</string>
+    <string name="ondevice_preflight_block_ram_simple">该模型需要更大运行内存的机型，建议改选推荐的轻量模型。</string>
+    <string name="ondevice_preflight_block_battery_simple">当前电量偏低，请先连接充电器后再开始下载。</string>
+    <string name="ondevice_preflight_block_thermal_simple">当前机身温度偏高，请稍候降温后再开始下载。</string>
+    <string name="ondevice_preflight_block_optin_simple">请先勾选确认省空间版本说明后再开始下载。</string>
+    <string name="ondevice_preflight_block_coming_soon_simple">该模型暂未开放下载。</string>
+    <string name="ondevice_preflight_block_generic_simple">当前暂无法下载该模型，请先查看上方检查项。</string>
+    <string name="ondevice_ufs_tier_fast_ufs4">高速闪存（UFS 4 级别）</string>
+    <string name="ondevice_ufs_tier_good_ufs3">主流闪存（UFS 3 级别）</string>
+    <string name="ondevice_ufs_tier_slow_ufs2">偏慢闪存（UFS 2 级别）</string>
+    <string name="ondevice_ufs_tier_untested">尚未测速</string>
     <string name="ondevice_launch_preflight_title">启动前检查 · %1$s</string>
     <string name="ondevice_launch_preflight_subtitle_simple">加载前先确认当前内存与存储读取状态，避免手机卡顿或闪退。</string>
     <string name="ondevice_launch_preflight_subtitle_expert">加载大模型前核对可用 RAM、UFS 读速档位与 v0.2.0 加速包状态。</string>
@@ -418,8 +429,8 @@
     <string name="ondevice_launch_preflight_ram_expert_fmt">当前可用 %1$d MB · 预计占用约 %2$d MB</string>
     <string name="ondevice_launch_preflight_ufs_slow_simple">当前存储读取速度运行大型模型偏慢，首条回复等待时间会更长。</string>
     <string name="ondevice_launch_preflight_ufs_untested_simple">尚未检测存储速度，仍可继续加载使用。</string>
-    <string name="ondevice_launch_preflight_ufs_expert_fmt">UFS 档位：%1$s（%2$d MB/s）</string>
-    <string name="ondevice_launch_preflight_ufs_untested_expert">UFS 档位：未测速（建议先测速以评估流式读速预期）</string>
+    <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s（%2$d MB/s）</string>
+    <string name="ondevice_launch_preflight_ufs_untested_expert">闪存读速：尚未测速（建议先测速以评估流式读速预期）</string>
     <string name="ondevice_launch_preflight_continue_btn">知情并继续加载</string>
     <string name="ondevice_launch_preflight_free_cache_simple">先释放当前模型内存</string>
     <string name="ondevice_launch_preflight_free_cache_expert">释放缓存 / 卸载当前模型</string>
@@ -431,6 +442,9 @@
     <string name="ondevice_pack_upgrade_simple_body">升级离线加速组件以启用大型模型。</string>
     <string name="ondevice_pack_upgrade_simple_btn">升级加速组件</string>
     <string name="ondevice_pack_upgrade_simple_busy">正在升级离线加速组件…</string>
+    <string name="ondevice_pack_upgrade_bundled_simple_body">请更新 LingerX 应用主包，以获取最新的离线加速组件。</string>
+    <string name="ondevice_pack_upgrade_bundled_expert_body">内置 %1$s（v%2$s）不支持原地替换，请更新 LingerX 应用主包以升级至 v%3$s。</string>
+    <string name="ondevice_pack_upgrade_bundled_tile_note">应用内置 · 请更新主包</string>
     <string name="ondevice_pack_upgrade_expert_title">加速引擎包有新版本</string>
     <string name="ondevice_pack_upgrade_expert_body">%1$s · v%2$s → v%3$s · %4$d KB 页对齐</string>
     <string name="ondevice_pack_upgrade_expert_btn">升级至 v%1$s</string>

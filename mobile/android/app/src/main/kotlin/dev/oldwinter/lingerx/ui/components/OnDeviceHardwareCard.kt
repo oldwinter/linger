@@ -68,6 +68,7 @@ fun OnDeviceHardwareHealthCard(
     onOpenLocalChat: () -> Unit,
     onUnloadModel: () -> Unit,
     modifier: Modifier = Modifier,
+    upgradeInFlight: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val telemetry = TownTheme.telemetry
@@ -99,6 +100,7 @@ fun OnDeviceHardwareHealthCard(
                 SimpleHardwareHealthBody(
                     state = state,
                     projection = projection,
+                    upgradeInFlight = upgradeInFlight,
                     onInstallInferPack = onInstallInferPack,
                     onUpgradeInferPack = onUpgradeInferPack,
                     onInstallStagedInferPack = onInstallStagedInferPack,
@@ -107,7 +109,11 @@ fun OnDeviceHardwareHealthCard(
                 )
             } else {
                 val guidance = projection.inferPackGuidance
-                if (guidance.needsUpgrade) {
+                val showTopUpgradeBanner = OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(
+                    guidance = guidance,
+                    upgradeInFlight = upgradeInFlight,
+                )
+                if (showTopUpgradeBanner) {
                     InferPackUpgradeBanner(
                         guidance = guidance,
                         pack = state.inferPack,
@@ -309,6 +315,7 @@ fun OnDeviceHardwareHealthCard(
                                 ExpertInferPackTileContent(
                                     pack = state.inferPack,
                                     guidance = guidance,
+                                    suppressPrimaryUpgradeButton = showTopUpgradeBanner,
                                     onInstall = onInstallInferPack,
                                     onUpgrade = onUpgradeInferPack,
                                     onInstallStaged = onInstallStagedInferPack,
@@ -410,6 +417,7 @@ fun InferPackUpgradeBanner(
     val shape = RoundedCornerShape(10.dp)
     val isUpgrade = guidance.needsUpgrade
     val isBusy = pack.isBusy
+    val isBundledBlocked = guidance.requiresAppPackageUpdate
 
     Column(
         modifier = modifier
@@ -434,7 +442,7 @@ fun InferPackUpgradeBanner(
             Text(
                 text = if (interfaceMode == InterfaceMode.SIMPLE) {
                     stringResource(
-                        if (isUpgrade) R.string.ondevice_pack_upgrade_simple_title
+                        if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_title
                         else R.string.ondevice_hw_simple_pack_cta,
                     )
                 } else {
@@ -453,26 +461,36 @@ fun InferPackUpgradeBanner(
             }
         }
 
-        val bodyText = if (interfaceMode == InterfaceMode.SIMPLE) {
-            stringResource(
-                if (isUpgrade) R.string.ondevice_pack_upgrade_simple_body
-                else R.string.ondevice_pack_missing_moe_simple,
-            )
-        } else if (isUpgrade) {
-            stringResource(
-                R.string.ondevice_pack_upgrade_expert_body,
-                guidance.splitName,
-                guidance.installedEngineVersion,
-                guidance.targetEngineVersion,
-                guidance.pageAlignKb,
-            )
-        } else {
-            stringResource(
-                R.string.ondevice_pack_missing_moe_expert,
-                guidance.splitName,
-                guidance.targetEngineVersion,
-                guidance.pageAlignKb,
-            )
+        val bodyText = when {
+            isBundledBlocked && interfaceMode == InterfaceMode.SIMPLE ->
+                stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
+            isBundledBlocked ->
+                stringResource(
+                    R.string.ondevice_pack_upgrade_bundled_expert_body,
+                    guidance.splitName,
+                    guidance.installedEngineVersion,
+                    guidance.targetEngineVersion,
+                )
+            interfaceMode == InterfaceMode.SIMPLE ->
+                stringResource(
+                    if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_body
+                    else R.string.ondevice_pack_missing_moe_simple,
+                )
+            isUpgrade ->
+                stringResource(
+                    R.string.ondevice_pack_upgrade_expert_body,
+                    guidance.splitName,
+                    guidance.installedEngineVersion,
+                    guidance.targetEngineVersion,
+                    guidance.pageAlignKb,
+                )
+            else ->
+                stringResource(
+                    R.string.ondevice_pack_missing_moe_expert,
+                    guidance.splitName,
+                    guidance.targetEngineVersion,
+                    guidance.pageAlignKb,
+                )
         }
         Text(
             text = bodyText,
@@ -531,6 +549,8 @@ fun InferPackUpgradeBanner(
                     )
                 }
             }
+        } else if (isBundledBlocked) {
+            // Honest guidance only: bundled engine pack cannot be replaced via Split APK uninstall/install.
         } else {
             when (pack.phase) {
                 NativePackPhase.PERMISSION_REQUIRED -> {
@@ -606,6 +626,7 @@ fun InferPackUpgradeBanner(
 private fun SimpleHardwareHealthBody(
     state: OnDeviceUiState,
     projection: OnDeviceUiProjections.HardwareHealthProjection,
+    upgradeInFlight: Boolean,
     onInstallInferPack: () -> Unit,
     onUpgradeInferPack: () -> Unit,
     onInstallStagedInferPack: () -> Unit,
@@ -641,7 +662,14 @@ private fun SimpleHardwareHealthBody(
         color = colors.inkMuted,
     )
 
-    if (projection.showInferPackUpgradeInSimple) {
+    val showSimpleUpgradeBanner = projection.showInferPackUpgradeInSimple ||
+        (
+            upgradeInFlight &&
+                !projection.apiBelowMinNotice &&
+                state.hardware.supportsFastGgmlEngine &&
+                projection.inferPackGuidance.status != OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE
+            )
+    if (showSimpleUpgradeBanner) {
         InferPackUpgradeBanner(
             guidance = projection.inferPackGuidance,
             pack = state.inferPack,
@@ -742,6 +770,7 @@ private fun SimpleHardwareHealthBody(
 private fun ExpertInferPackTileContent(
     pack: NativePackUiState,
     guidance: OnDeviceUiProjections.InferPackGuidanceProjection,
+    suppressPrimaryUpgradeButton: Boolean,
     onInstall: () -> Unit,
     onUpgrade: () -> Unit,
     onInstallStaged: () -> Unit,
@@ -827,14 +856,25 @@ private fun ExpertInferPackTileContent(
     }
 
     when {
-        guidance.needsUpgrade -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_pack_upgrade_expert_btn, guidance.targetEngineVersion),
-                primary = true,
-                fillWidth = true,
-                onClick = onUpgrade,
-                modifier = Modifier.fillMaxWidth(),
+        guidance.requiresAppPackageUpdate -> {
+            Text(
+                text = stringResource(R.string.ondevice_pack_upgrade_bundled_tile_note),
+                style = TownTheme.typography.navLabel.copy(fontWeight = FontWeight.Medium),
+                color = colors.warnText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+        guidance.needsUpgrade -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_pack_upgrade_expert_btn, guidance.targetEngineVersion),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onUpgrade,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         pack.phase == NativePackPhase.READY -> {
             TownCompactButton(
@@ -845,42 +885,50 @@ private fun ExpertInferPackTileContent(
             )
         }
         pack.phase == NativePackPhase.DOWNLOADING || pack.phase == NativePackPhase.RESOLVING -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_cancel_btn),
-                fillWidth = true,
-                onClick = onCancel,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_cancel_btn),
+                    fillWidth = true,
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         pack.phase == NativePackPhase.PERMISSION_REQUIRED -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_allow_btn),
-                primary = true,
-                fillWidth = true,
-                onClick = onOpenPermission,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_allow_btn),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onOpenPermission,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         pack.phase == NativePackPhase.READY_TO_INSTALL -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_finish_btn),
-                primary = true,
-                fillWidth = true,
-                onClick = onInstallStaged,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_finish_btn),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onInstallStaged,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         pack.phase == NativePackPhase.NOT_INSTALLED || pack.phase == NativePackPhase.ERROR -> {
-            TownCompactButton(
-                label = stringResource(
-                    if (pack.phase == NativePackPhase.ERROR) R.string.ondevice_hw_pack_retry_btn
-                    else R.string.ondevice_hw_pack_install_btn,
-                ),
-                primary = true,
-                fillWidth = true,
-                onClick = onInstall,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(
+                        if (pack.phase == NativePackPhase.ERROR) R.string.ondevice_hw_pack_retry_btn
+                        else R.string.ondevice_hw_pack_install_btn,
+                    ),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onInstall,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         else -> Unit
     }

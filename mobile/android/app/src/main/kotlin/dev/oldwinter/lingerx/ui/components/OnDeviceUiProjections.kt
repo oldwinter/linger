@@ -47,11 +47,9 @@ object OnDeviceUiProjections {
         Regex("""Flash-MoE""", RegexOption.IGNORE_CASE),
         Regex("""\bRAM\b"""),
         Regex("""\bSlab\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bQ4_K_M\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bIQ4_NL\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bQ3_K(_XL)?\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bI?Q4(_[A-Z0-9]+)?\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bI?Q3(_[A-Z0-9]+)?\b""", RegexOption.IGNORE_CASE),
         Regex("""\bI?Q2(_[A-Z0-9]+)?\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bQ4_0\b""", RegexOption.IGNORE_CASE),
         Regex("""\bQ8_0\b""", RegexOption.IGNORE_CASE),
         Regex("""\bKV\s*Cache\b""", RegexOption.IGNORE_CASE),
         Regex("""\bTTFT\b""", RegexOption.IGNORE_CASE),
@@ -126,6 +124,24 @@ object OnDeviceUiProjections {
         UNSUPPORTED,
     }
 
+    enum class InferPackUpgradeTriggerAction {
+        NO_OP_BUNDLED_APP_UPDATE_REQUIRED,
+        OPEN_INSTALL_PERMISSION,
+        REMOVE_THEN_INSTALL,
+        START_INSTALL_DIRECT,
+    }
+
+    enum class PendingPackUpgradeAction {
+        NONE,
+        START_INSTALL_AND_CLEAR,
+        CLEAR_ONLY,
+    }
+
+    data class PendingPackUpgradeState(
+        val pendingAfterRemove: Boolean = false,
+        val observedRemoving: Boolean = false,
+    )
+
     data class InferPackGuidanceProjection(
         val status: InferPackUpgradeStatus,
         val installedEngineVersion: String,
@@ -136,7 +152,92 @@ object OnDeviceUiProjections {
         val pageAlignKb: Int,
         val signatureVerified: Boolean,
         val canReplaceSplitInPlace: Boolean,
+        val requiresAppPackageUpdate: Boolean = false,
     )
+
+    /**
+     * Determines whether the top [InferPackUpgradeBanner] on the Hardware Health Card
+     * must stay mounted (keeping `IN_PROGRESS` progress/cancel controls alive across busy
+     * upgrade transitions, as well as permission/staged/error steps during an active upgrade).
+     */
+    fun shouldShowHardwareUpgradeBanner(
+        guidance: InferPackGuidanceProjection,
+        upgradeInFlight: Boolean = false,
+    ): Boolean = when (guidance.status) {
+        InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+        InferPackUpgradeStatus.IN_PROGRESS,
+        -> true
+        InferPackUpgradeStatus.ACTION_REQUIRED,
+        InferPackUpgradeStatus.ERROR,
+        InferPackUpgradeStatus.NOT_INSTALLED,
+        -> upgradeInFlight
+        InferPackUpgradeStatus.UP_TO_DATE,
+        InferPackUpgradeStatus.UNSUPPORTED,
+        -> false
+    }
+
+    /**
+     * Pure state-machine entry for clicking the engine pack upgrade CTA:
+     * - `BUNDLED` + outdated (`!canReplaceSplitInPlace`) never triggers a dead click or remove.
+     * - Missing unknown-sources install permission opens settings without arming `pendingAfterRemove`.
+     * - Outdated `SPLIT_INSTALLED` arms `pendingAfterRemove` and removes the old split first.
+     */
+    fun beginInferPackUpgrade(
+        guidance: InferPackGuidanceProjection,
+        canRequestInstalls: Boolean,
+    ): Pair<PendingPackUpgradeState, InferPackUpgradeTriggerAction> {
+        if (guidance.needsUpgrade && !guidance.canReplaceSplitInPlace) {
+            return PendingPackUpgradeState() to InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED
+        }
+        if (guidance.needsUpgrade && guidance.canReplaceSplitInPlace) {
+            return if (!canRequestInstalls) {
+                PendingPackUpgradeState() to InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION
+            } else {
+                PendingPackUpgradeState(pendingAfterRemove = true, observedRemoving = false) to
+                    InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL
+            }
+        }
+        return PendingPackUpgradeState() to InferPackUpgradeTriggerAction.START_INSTALL_DIRECT
+    }
+
+    /**
+     * Pure state-machine transition for `pendingUpgradeAfterRemove` across every [NativePackPhase]:
+     * - `REMOVING` marks `observedRemoving = true`.
+     * - `NOT_INSTALLED` clears the pending flag and starts installing v0.2.0.
+     * - Returning to `READY` after `REMOVING` (e.g. user cancelled uninstall confirmation) resets the flag.
+     * - Any interrupted/error/permission/unsupported phase resets the flag so future manual removes
+     *   never accidentally auto-reinstall.
+     */
+    fun advancePendingPackUpgradeState(
+        state: PendingPackUpgradeState,
+        phase: NativePackPhase,
+    ): Pair<PendingPackUpgradeState, PendingPackUpgradeAction> {
+        if (!state.pendingAfterRemove) {
+            return state to PendingPackUpgradeAction.NONE
+        }
+        return when (phase) {
+            NativePackPhase.REMOVING ->
+                state.copy(observedRemoving = true) to PendingPackUpgradeAction.NONE
+            NativePackPhase.NOT_INSTALLED ->
+                PendingPackUpgradeState() to PendingPackUpgradeAction.START_INSTALL_AND_CLEAR
+            NativePackPhase.READY ->
+                if (state.observedRemoving) {
+                    PendingPackUpgradeState() to PendingPackUpgradeAction.CLEAR_ONLY
+                } else {
+                    state to PendingPackUpgradeAction.NONE
+                }
+            NativePackPhase.ERROR,
+            NativePackPhase.PERMISSION_REQUIRED,
+            NativePackPhase.READY_TO_INSTALL,
+            NativePackPhase.UNSUPPORTED_DEVICE,
+            NativePackPhase.COMING_SOON,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            -> PendingPackUpgradeState() to PendingPackUpgradeAction.CLEAR_ONLY
+        }
+    }
 
     data class HardwareHealthProjection(
         val tier: HardwareHealthTier,
@@ -216,8 +317,10 @@ object OnDeviceUiProjections {
         val needsUpgrade = status == InferPackUpgradeStatus.UPGRADE_AVAILABLE
         val needsForMoe = status == InferPackUpgradeStatus.UPGRADE_AVAILABLE ||
             status == InferPackUpgradeStatus.NOT_INSTALLED ||
+            status == InferPackUpgradeStatus.IN_PROGRESS ||
             status == InferPackUpgradeStatus.ACTION_REQUIRED ||
             status == InferPackUpgradeStatus.ERROR
+        val canReplace = inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED
 
         return InferPackGuidanceProjection(
             status = status,
@@ -228,7 +331,8 @@ object OnDeviceUiProjections {
             needsInstallOrUpgradeForPhase2Moe = needsForMoe,
             pageAlignKb = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES / 1024,
             signatureVerified = inferPack.isReady && !inferPack.installedSha256.isNullOrBlank(),
-            canReplaceSplitInPlace = inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED,
+            canReplaceSplitInPlace = canReplace,
+            requiresAppPackageUpdate = needsUpgrade && !canReplace,
         )
     }
 
@@ -301,7 +405,7 @@ object OnDeviceUiProjections {
             inferPack.phase != NativePackPhase.UNSUPPORTED_DEVICE
         val showSimpleUpgrade = !apiBelowMin &&
             hardware.supportsFastGgmlEngine &&
-            inferPackGuidance.needsUpgrade
+            (inferPackGuidance.needsUpgrade || inferPackGuidance.status == InferPackUpgradeStatus.IN_PROGRESS)
 
         return HardwareHealthProjection(
             tier = tier,
@@ -414,6 +518,18 @@ object OnDeviceUiProjections {
         val isChecksumFailure: Boolean,
     )
 
+    enum class PreflightBlockKind {
+        NONE,
+        INSUFFICIENT_STORAGE,
+        INSUFFICIENT_RAM,
+        LOW_BATTERY,
+        THERMAL_HOT,
+        WIFI_ONLY,
+        MANUAL_OPT_IN_REQUIRED,
+        COMING_SOON,
+        GENERIC,
+    }
+
     data class PreflightCheckProjection(
         val storageOk: Boolean,
         val requiredFreeBytes: Long,
@@ -441,6 +557,7 @@ object OnDeviceUiProjections {
         val inferPackGuidance: InferPackGuidanceProjection?,
         val allowed: Boolean,
         val blockReason: String?,
+        val blockKind: PreflightBlockKind = PreflightBlockKind.NONE,
     )
 
     data class LaunchPreflightProjection(
@@ -862,6 +979,19 @@ object OnDeviceUiProjections {
             else -> null
         }
 
+        val effectiveAllowed = result.allowed && optInOk
+        val blockKind = when {
+            effectiveAllowed -> PreflightBlockKind.NONE
+            spec?.comingSoon == true -> PreflightBlockKind.COMING_SOON
+            !ramOk -> PreflightBlockKind.INSUFFICIENT_RAM
+            !storageOk -> PreflightBlockKind.INSUFFICIENT_STORAGE
+            !optInOk -> PreflightBlockKind.MANUAL_OPT_IN_REQUIRED
+            !batteryOk -> PreflightBlockKind.LOW_BATTERY
+            !thermalOk -> PreflightBlockKind.THERMAL_HOT
+            wifiBlocked -> PreflightBlockKind.WIFI_ONLY
+            else -> PreflightBlockKind.GENERIC
+        }
+
         return PreflightCheckProjection(
             storageOk = storageOk,
             requiredFreeBytes = result.requiredFreeBytes,
@@ -887,8 +1017,9 @@ object OnDeviceUiProjections {
             isManualOptInVariant = isManualOptIn,
             manualOptInConfirmed = optInOk,
             inferPackGuidance = packGuidance,
-            allowed = result.allowed && optInOk,
+            allowed = effectiveAllowed,
             blockReason = result.blockReason,
+            blockKind = blockKind,
         )
     }
 
@@ -950,6 +1081,17 @@ object OnDeviceUiProjections {
             isElasticMoeCurrentlyLoaded = isElasticMoeCurrentlyLoaded,
             recommendedAlternativeModelId = recAlt,
         )
+    }
+
+    /**
+     * Returns true when [modelId] is already downloaded/installed on disk so
+     * [dev.oldwinter.lingerx.ui.screens.LocalChatScreen] can switch and load it directly
+     * from [LaunchPreflightSheet] instead of navigating away to Model Center.
+     */
+    fun isModelDownloadedForQuickSwitch(state: OnDeviceUiState, modelId: String): Boolean {
+        if (modelId.isBlank()) return false
+        return state.downloads[modelId]?.phase == DownloadPhase.DOWNLOADED ||
+            state.downloadedModels.any { it.id == modelId }
     }
 
     /**

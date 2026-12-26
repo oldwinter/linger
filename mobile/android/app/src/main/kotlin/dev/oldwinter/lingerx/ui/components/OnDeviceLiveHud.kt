@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -150,9 +151,10 @@ fun OnDeviceLiveHudCapsule(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Active backend pill
+            // Active backend pill (bounded width so long GPU names never squeeze right-side tok/s)
             Box(
                 modifier = Modifier
+                    .widthIn(max = 112.dp)
                     .clip(RoundedCornerShape(5.dp))
                     .background(colors.muted)
                     .border(0.5.dp, colors.borderHairline, RoundedCornerShape(5.dp))
@@ -163,6 +165,7 @@ fun OnDeviceLiveHudCapsule(
                     style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
                     color = colors.ink,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
@@ -251,6 +254,14 @@ fun OnDeviceLiveHudCapsule(
                 // single-file dense models or MiniCPM5-15B-A2.5B).
                 if (expert.isElasticMoeActive) {
                     TownHairline(color = colors.borderHairline)
+
+                    Text(
+                        text = stringResource(R.string.ondevice_hud_expert_moe_section),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
 
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),

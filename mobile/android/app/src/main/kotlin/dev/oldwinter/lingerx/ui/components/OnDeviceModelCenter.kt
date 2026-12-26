@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
@@ -708,72 +709,134 @@ private fun ModelCenterRow(
                         ArtifactManifestBox(spec = q3kVariant)
                     }
 
-                    if (vProgress.phase == DownloadPhase.DOWNLOADED) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (vIsLoaded) {
-                                TownBadge(
-                                    label = stringResource(R.string.ondevice_model_loaded_badge),
-                                    dotColor = colors.successDot,
+                    when (vProgress.phase) {
+                        DownloadPhase.DOWNLOADED -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (vIsLoaded) {
+                                    TownBadge(
+                                        label = stringResource(R.string.ondevice_model_loaded_badge),
+                                        dotColor = colors.successDot,
+                                    )
+                                } else {
+                                    TownCompactButton(
+                                        label = stringResource(R.string.ondevice_model_load_btn),
+                                        primary = true,
+                                        loading = vIsLoading,
+                                        enabled = !vIsLoading,
+                                        fillWidth = true,
+                                        onClick = { onLoad(q3kVariant) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                TownCompactIconButton(
+                                    iconRes = R.drawable.ic_town_trash,
+                                    contentDescription = stringResource(R.string.ondevice_model_delete_a11y),
+                                    tint = colors.inkMuted,
+                                    iconSize = 16.dp,
+                                    onClick = { onDelete(q3kVariant) },
                                 )
-                            } else {
+                            }
+                        }
+                        DownloadPhase.DOWNLOADING -> {
+                            DownloadProgressBlock(
+                                spec = q3kVariant,
+                                progress = vProgress,
+                                interfaceMode = interfaceMode,
+                                activeMirror = activeMirror,
+                                onCancel = { onCancel(q3kVariant) },
+                                onRetryWithMirror = { m -> onRetryWithMirror(q3kVariant, m) },
+                            )
+                            TownCompactButton(
+                                label = stringResource(R.string.ondevice_model_pause_btn),
+                                fillWidth = true,
+                                onClick = { onPause(q3kVariant.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        DownloadPhase.PAUSED -> {
+                            DownloadProgressBlock(
+                                spec = q3kVariant,
+                                progress = vProgress,
+                                interfaceMode = interfaceMode,
+                                activeMirror = activeMirror,
+                                onCancel = { onCancel(q3kVariant) },
+                                onRetryWithMirror = { m -> onRetryWithMirror(q3kVariant, m) },
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 TownCompactButton(
-                                    label = stringResource(R.string.ondevice_model_load_btn),
+                                    label = stringResource(R.string.ondevice_model_resume_btn),
                                     primary = true,
-                                    loading = vIsLoading,
-                                    enabled = !vIsLoading,
                                     fillWidth = true,
-                                    onClick = { onLoad(q3kVariant) },
+                                    onClick = { onDownload(q3kVariant, true) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TownCompactButton(
+                                    label = stringResource(R.string.ondevice_dl_cancel_btn),
+                                    fillWidth = true,
+                                    onClick = { onCancel(q3kVariant) },
                                     modifier = Modifier.weight(1f),
                                 )
                             }
-                            TownCompactIconButton(
-                                iconRes = R.drawable.ic_town_trash,
-                                contentDescription = stringResource(R.string.ondevice_model_delete_a11y),
-                                tint = colors.inkMuted,
-                                iconSize = 16.dp,
-                                onClick = { onDelete(q3kVariant) },
+                        }
+                        DownloadPhase.FAILED -> {
+                            DownloadProgressBlock(
+                                spec = q3kVariant,
+                                progress = vProgress,
+                                interfaceMode = interfaceMode,
+                                activeMirror = activeMirror,
+                                onCancel = { onCancel(q3kVariant) },
+                                onRetryWithMirror = { m -> onRetryWithMirror(q3kVariant, m) },
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                TownCompactButton(
+                                    label = stringResource(R.string.ondevice_hw_pack_retry_btn),
+                                    primary = true,
+                                    fillWidth = true,
+                                    onClick = { onDownload(q3kVariant, true) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (vProgress.downloadedBytes > 0L) {
+                                    TownCompactButton(
+                                        label = stringResource(R.string.ondevice_dl_cancel_btn),
+                                        fillWidth = true,
+                                        onClick = { onCancel(q3kVariant) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                        DownloadPhase.NOT_DOWNLOADED -> {
+                            // Explicit manual confirmation checkbox (48dp accessible hit target)
+                            ManualOptInCheckboxRow(
+                                checked = q3kOptInConfirmed,
+                                label = stringResource(
+                                    if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_model_q3k_confirm_checkbox_simple
+                                    else R.string.ondevice_model_q3k_confirm_checkbox_expert,
+                                ),
+                                onToggle = { q3kOptInConfirmed = !q3kOptInConfirmed },
+                            )
+                            TownCompactButton(
+                                label = stringResource(
+                                    if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_model_q3k_download_btn
+                                    else R.string.ondevice_model_q3k_download_expert_btn,
+                                ),
+                                primary = q3kProj.canProceed,
+                                enabled = q3kProj.canProceed,
+                                fillWidth = true,
+                                onClick = { onDownload(q3kVariant, true) },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                    } else if (vProgress.phase == DownloadPhase.DOWNLOADING) {
-                        DownloadProgressBlock(
-                            spec = q3kVariant,
-                            progress = vProgress,
-                            interfaceMode = interfaceMode,
-                            activeMirror = activeMirror,
-                            onCancel = { onCancel(q3kVariant) },
-                            onRetryWithMirror = { m -> onRetryWithMirror(q3kVariant, m) },
-                        )
-                        TownCompactButton(
-                            label = stringResource(R.string.ondevice_model_pause_btn),
-                            fillWidth = true,
-                            onClick = { onPause(q3kVariant.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else {
-                        // Explicit manual confirmation checkbox (48dp accessible hit target)
-                        ManualOptInCheckboxRow(
-                            checked = q3kOptInConfirmed,
-                            label = stringResource(
-                                if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_model_q3k_confirm_checkbox_simple
-                                else R.string.ondevice_model_q3k_confirm_checkbox_expert,
-                            ),
-                            onToggle = { q3kOptInConfirmed = !q3kOptInConfirmed },
-                        )
-                        TownCompactButton(
-                            label = stringResource(
-                                if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_model_q3k_download_btn
-                                else R.string.ondevice_model_q3k_download_expert_btn,
-                            ),
-                            primary = q3kProj.canProceed,
-                            enabled = q3kProj.canProceed,
-                            fillWidth = true,
-                            onClick = { onDownload(q3kVariant, true) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                     }
                 }
             }
@@ -867,7 +930,11 @@ private fun ManualOptInCheckboxRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = TownTheme.spacing.touchTarget)
             .clip(RoundedCornerShape(8.dp))
-            .clickable(role = Role.Checkbox, onClick = onToggle)
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = { onToggle() },
+            )
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -986,6 +1053,15 @@ private fun DownloadProgressBlock(
             color = colors.inkMuted,
         )
     } else if (progress.phase == DownloadPhase.PAUSED) {
+        val pausedFrac = progress.fraction
+        if (pausedFrac != null) {
+            LinearProgressIndicator(
+                progress = { pausedFrac },
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.warn,
+                trackColor = colors.muted,
+            )
+        }
         Text(
             text = stringResource(
                 R.string.ondevice_download_paused_fmt,
@@ -996,6 +1072,24 @@ private fun DownloadProgressBlock(
             color = colors.warnText,
         )
     } else if (progress.phase == DownloadPhase.FAILED) {
+        val failedFrac = progress.fraction
+        if (progress.downloadedBytes > 0L && failedFrac != null) {
+            LinearProgressIndicator(
+                progress = { failedFrac },
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.danger,
+                trackColor = colors.muted,
+            )
+            Text(
+                text = stringResource(
+                    R.string.ondevice_download_paused_fmt,
+                    formatByteSize(progress.downloadedBytes),
+                    formatByteSize(progress.totalBytes),
+                ),
+                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                color = colors.inkMuted,
+            )
+        }
         val errMsg = when {
             dlProjection.isChecksumFailure && interfaceMode == InterfaceMode.SIMPLE ->
                 stringResource(R.string.ondevice_dl_checksum_failed_simple)
@@ -1160,32 +1254,36 @@ fun DownloadPreflightSheet(
                 )
             }
 
-            if (preflight.requires40GbNotice && preflight.show12GbElasticStreamingNotice) {
-                PreflightCheckRow(
-                    title = stringResource(R.string.ondevice_preflight_storage_title),
-                    detail = stringResource(
-                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_preflight_40gb_simple_note
-                        else R.string.ondevice_preflight_40gb_expert_note,
-                    ),
-                    dotColor = colors.warn,
-                )
-            }
-
-            // 1. Storage headroom
+            // 1. Unified Storage headroom card (merges >=40 GB / 12 GB streaming advisory cleanly with headroom)
             val freeText = if (preflight.availableFreeBytes == Long.MAX_VALUE) {
                 "--"
             } else {
                 formatByteSize(preflight.availableFreeBytes)
             }
             val reqText = formatByteSize(preflight.requiredFreeBytes)
+            val baseStorageDetail = if (preflight.storageOk) {
+                stringResource(R.string.ondevice_preflight_storage_ok_fmt, freeText, reqText)
+            } else {
+                stringResource(R.string.ondevice_preflight_storage_low_fmt, freeText, reqText)
+            }
+            val storageDetail = if (preflight.requires40GbNotice && preflight.show12GbElasticStreamingNotice) {
+                val streamingNote = stringResource(
+                    if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_preflight_40gb_simple_note
+                    else R.string.ondevice_preflight_40gb_expert_note,
+                )
+                "$baseStorageDetail\n$streamingNote"
+            } else {
+                baseStorageDetail
+            }
+            val storageDotColor = when {
+                !preflight.storageOk -> colors.dangerDot
+                preflight.requires40GbNotice && preflight.show12GbElasticStreamingNotice -> colors.warn
+                else -> colors.successDot
+            }
             PreflightCheckRow(
                 title = stringResource(R.string.ondevice_preflight_storage_title),
-                detail = if (preflight.storageOk) {
-                    stringResource(R.string.ondevice_preflight_storage_ok_fmt, freeText, reqText)
-                } else {
-                    stringResource(R.string.ondevice_preflight_storage_low_fmt, freeText, reqText)
-                },
-                dotColor = if (preflight.storageOk) colors.successDot else colors.dangerDot,
+                detail = storageDetail,
+                dotColor = storageDotColor,
             )
 
             // 2. Storage / UFS speed advisory
@@ -1264,15 +1362,34 @@ fun DownloadPreflightSheet(
                 },
             )
 
-            if (!preflight.allowed && !preflight.canOverrideMeteredOnce && !preflight.blockReason.isNullOrBlank()) {
-                val safeBlockMsg = if (interfaceMode == InterfaceMode.SIMPLE &&
-                    OnDeviceUiProjections.statusNoticeContainsTechnicalJargon(preflight.blockReason)
-                ) {
-                    stringResource(R.string.ondevice_dl_failed_simple)
+            if (!preflight.allowed && !preflight.canOverrideMeteredOnce) {
+                val safeBlockMsg = if (interfaceMode == InterfaceMode.SIMPLE) {
+                    when (preflight.blockKind) {
+                        OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_STORAGE ->
+                            stringResource(R.string.ondevice_preflight_block_storage_simple)
+                        OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_RAM ->
+                            stringResource(R.string.ondevice_preflight_block_ram_simple)
+                        OnDeviceUiProjections.PreflightBlockKind.LOW_BATTERY ->
+                            stringResource(R.string.ondevice_preflight_block_battery_simple)
+                        OnDeviceUiProjections.PreflightBlockKind.THERMAL_HOT ->
+                            stringResource(R.string.ondevice_preflight_block_thermal_simple)
+                        OnDeviceUiProjections.PreflightBlockKind.WIFI_ONLY ->
+                            stringResource(R.string.ondevice_preflight_network_blocked)
+                        OnDeviceUiProjections.PreflightBlockKind.MANUAL_OPT_IN_REQUIRED ->
+                            stringResource(R.string.ondevice_preflight_block_optin_simple)
+                        OnDeviceUiProjections.PreflightBlockKind.COMING_SOON ->
+                            stringResource(R.string.ondevice_preflight_block_coming_soon_simple)
+                        else ->
+                            stringResource(R.string.ondevice_preflight_block_generic_simple)
+                    }
                 } else {
-                    preflight.blockReason
+                    preflight.blockReason.orEmpty().ifBlank {
+                        stringResource(R.string.ondevice_preflight_block_generic_simple)
+                    }
                 }
-                TownNoticeBanner(message = safeBlockMsg, isError = true)
+                if (safeBlockMsg.isNotBlank()) {
+                    TownNoticeBanner(message = safeBlockMsg, isError = true)
+                }
             }
 
             Row(
@@ -1406,9 +1523,15 @@ fun LaunchPreflightSheet(
                     if (projection.ufsTier == UfsReadSpeedTier.UNTESTED) {
                         stringResource(R.string.ondevice_launch_preflight_ufs_untested_expert)
                     } else {
+                        val localizedTier = when (projection.ufsTier) {
+                            UfsReadSpeedTier.FAST_UFS4 -> stringResource(R.string.ondevice_ufs_tier_fast_ufs4)
+                            UfsReadSpeedTier.GOOD_UFS3 -> stringResource(R.string.ondevice_ufs_tier_good_ufs3)
+                            UfsReadSpeedTier.SLOW_UFS2 -> stringResource(R.string.ondevice_ufs_tier_slow_ufs2)
+                            UfsReadSpeedTier.UNTESTED -> stringResource(R.string.ondevice_ufs_tier_untested)
+                        }
                         stringResource(
                             R.string.ondevice_launch_preflight_ufs_expert_fmt,
-                            projection.ufsTier.name,
+                            localizedTier,
                             hardwareUfsReadMbPerSec.roundToInt(),
                         )
                     }
