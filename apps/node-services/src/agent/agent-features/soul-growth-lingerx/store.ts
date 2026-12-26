@@ -2,13 +2,19 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import {
   chmod,
@@ -53,6 +59,7 @@ export const MAX_DIRECT_MESSAGE_CHARS = 500;
 export const MAX_CONVERSATION_TOTAL_CHARS = 24_000;
 
 const TENANTS_DIRNAME = "tenants";
+const REGISTRY_FILENAME = "registry.json";
 const MAX_RENAME_RACE_RETRIES = 3;
 const NOFOLLOW_FLAG =
   typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
@@ -97,6 +104,28 @@ export interface SoulGrowthStateFile {
   readonly version: 1;
   readonly config: SoulGrowthConfig;
   readonly agents: Readonly<Record<string, SoulGrowthAgentState>>;
+}
+
+export interface SoulGrowthPersistedAgentRegistration {
+  readonly rawAgentId?: string;
+  readonly agentName?: string;
+  readonly agentType?: "anotherme" | "general";
+  readonly ownerActorId?: string;
+  readonly computerId?: string;
+  readonly localModel?: string;
+  readonly registeredAt: string;
+}
+
+export interface SoulGrowthRegistryFile {
+  readonly version: 1;
+  readonly agents: Readonly<
+    Record<string, SoulGrowthPersistedAgentRegistration>
+  >;
+}
+
+export interface ParsedSoulGrowthRegistryResult {
+  readonly valid: boolean;
+  readonly file: SoulGrowthRegistryFile;
 }
 
 export interface SoulGrowthDirectMessage {
@@ -198,8 +227,8 @@ function sanitizeAgentState(raw: unknown): SoulGrowthAgentState {
   };
 }
 
-function parseStateFile(rawText: string): SoulGrowthStateFile {
-  const fallback: SoulGrowthStateFile = {
+function emptyStateFile(): SoulGrowthStateFile {
+  return {
     version: 1,
     config: {
       enabled: DEFAULT_SOUL_GROWTH_ENABLED,
@@ -207,13 +236,37 @@ function parseStateFile(rawText: string): SoulGrowthStateFile {
     },
     agents: Object.create(null) as Record<string, SoulGrowthAgentState>,
   };
+}
+
+function emptyRegistryFile(): SoulGrowthRegistryFile {
+  return {
+    version: 1,
+    agents: Object.create(null) as Record<
+      string,
+      SoulGrowthPersistedAgentRegistration
+    >,
+  };
+}
+
+function parseStateFileWithValidity(rawText: string): {
+  readonly valid: boolean;
+  readonly file: SoulGrowthStateFile;
+} {
+  const fallback = emptyStateFile();
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return fallback;
+    return { valid: false, file: fallback };
   }
-  if (!isPlainRecord(parsed)) return fallback;
+  if (!isPlainRecord(parsed)) return { valid: false, file: fallback };
+  const hasRecognizedShape =
+    parsed.version === 1 ||
+    isPlainRecord(parsed.config) ||
+    isPlainRecord(parsed.agents);
+  if (!hasRecognizedShape) {
+    return { valid: false, file: fallback };
+  }
 
   const rawConfig = isPlainRecord(parsed.config) ? parsed.config : {};
   const config: SoulGrowthConfig = {
@@ -231,7 +284,92 @@ function parseStateFile(rawText: string): SoulGrowthStateFile {
       agents[key] = sanitizeAgentState(value);
     }
   }
-  return { version: 1, config, agents };
+  return { valid: true, file: { version: 1, config, agents } };
+}
+
+function parseStateFile(rawText: string): SoulGrowthStateFile {
+  return parseStateFileWithValidity(rawText).file;
+}
+
+function sanitizePersistedAgentRegistration(
+  raw: unknown,
+): SoulGrowthPersistedAgentRegistration | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const registeredAt = sanitizeOptionalString(raw.registeredAt, 64);
+  if (!registeredAt) return undefined;
+  const rawAgentId =
+    typeof raw.rawAgentId === "string" &&
+    isValidSoulGrowthAgentId(raw.rawAgentId)
+      ? raw.rawAgentId
+      : undefined;
+  const agentName = sanitizeOptionalString(raw.agentName, 160);
+  const agentType =
+    raw.agentType === "anotherme" || raw.agentType === "general"
+      ? raw.agentType
+      : undefined;
+  const ownerActorId = sanitizeOptionalString(raw.ownerActorId, 160);
+  const computerId = sanitizeOptionalString(raw.computerId, 160);
+  const localModel = sanitizeOptionalString(raw.localModel, 200);
+  return {
+    ...(rawAgentId ? { rawAgentId } : {}),
+    ...(agentName ? { agentName } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(ownerActorId ? { ownerActorId } : {}),
+    ...(computerId ? { computerId } : {}),
+    ...(localModel ? { localModel } : {}),
+    registeredAt,
+  };
+}
+
+function parseRegistryFile(rawText: string): ParsedSoulGrowthRegistryResult {
+  const fallback = emptyRegistryFile();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { valid: false, file: fallback };
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.agents)
+  ) {
+    return { valid: false, file: fallback };
+  }
+
+  const agents = Object.create(null) as Record<
+    string,
+    SoulGrowthPersistedAgentRegistration
+  >;
+  for (const [key, value] of Object.entries(parsed.agents)) {
+    if (!isValidSoulGrowthAgentId(key)) continue;
+    const entry = sanitizePersistedAgentRegistration(value);
+    if (!entry) continue;
+    agents[key] = entry;
+  }
+  return { valid: true, file: { version: 1, agents } };
+}
+
+function isValidMessagesFile(rawText: string): boolean {
+  try {
+    return Array.isArray(JSON.parse(rawText));
+  } catch {
+    return false;
+  }
+}
+
+function samePersistedRegistrationMetadata(
+  left: SoulGrowthPersistedAgentRegistration,
+  right: SoulGrowthPersistedAgentRegistration,
+): boolean {
+  return (
+    left.rawAgentId === right.rawAgentId &&
+    left.agentName === right.agentName &&
+    left.agentType === right.agentType &&
+    left.ownerActorId === right.ownerActorId &&
+    left.computerId === right.computerId &&
+    left.localModel === right.localModel
+  );
 }
 
 function parseMessagesFile(rawText: string): SoulGrowthDirectMessage[] {
@@ -343,6 +481,102 @@ export class SoulGrowthStore {
       await this.#assertNonSymlinkDir(dirPath);
     }
     await chmod(dirPath, 0o700).catch(() => undefined);
+  }
+
+  #ensureSafeDirSync(dirPath: string): void {
+    try {
+      this.#assertNonSymlinkDirSync(dirPath);
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      this.#assertNonSymlinkDirSync(dirPath);
+    }
+    try {
+      chmodSync(dirPath, 0o700);
+    } catch {
+      // Ignore chmod errors on platforms without POSIX permission bits.
+    }
+  }
+
+  #ensureTenantDirSync(rawTenantId: string): string {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    this.#ensureSafeDirSync(this.#rootDir);
+    const realRoot = realpathSync(this.#rootDir);
+
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    this.#ensureSafeDirSync(tenantsDir);
+
+    const tenantDir = path.resolve(tenantsDir, tenantId);
+    const relTenant = path.relative(tenantsDir, tenantDir);
+    if (
+      !relTenant ||
+      relTenant.startsWith("..") ||
+      path.isAbsolute(relTenant) ||
+      relTenant.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth tenant path escaped storage root");
+    }
+    this.#ensureSafeDirSync(tenantDir);
+    return tenantDir;
+  }
+
+  #writeAtomicFileSync(
+    rawTenantId: string,
+    filename: string,
+    content: string,
+  ): void {
+    assertSafeFilename(filename);
+    const tenantDir = this.#ensureTenantDirSync(rawTenantId);
+    const targetPath = path.resolve(tenantDir, filename);
+    const relative = path.relative(tenantDir, targetPath);
+    if (
+      !relative ||
+      relative.startsWith("..") ||
+      path.isAbsolute(relative) ||
+      relative.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth path escaped tenant directory");
+    }
+    const assertTargetNotSymlink = (): void => {
+      try {
+        const info = lstatSync(targetPath);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new SoulGrowthSymlinkError(
+            "Refusing to access non-regular file in soul-growth dir",
+          );
+        }
+      } catch (error) {
+        if (!isEnoent(error)) {
+          throw error;
+        }
+      }
+    };
+    assertTargetNotSymlink();
+
+    const tempPath = path.join(
+      tenantDir,
+      `.${filename}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    let moved = false;
+    try {
+      writeFileSync(tempPath, content, { encoding: "utf8", mode: 0o600 });
+      try {
+        chmodSync(tempPath, 0o600);
+      } catch {
+        // Ignore chmod errors on platforms without POSIX permission bits.
+      }
+      assertTargetNotSymlink();
+      renameSync(tempPath, targetPath);
+      moved = true;
+    } finally {
+      if (!moved) {
+        try {
+          unlinkSync(tempPath);
+        } catch {
+          // Best-effort temp cleanup.
+        }
+      }
+    }
   }
 
   async #ensureTenantDir(rawTenantId: string): Promise<string> {
@@ -608,6 +842,254 @@ export class SoulGrowthStore {
   readStateSync(rawTenantId: string): SoulGrowthStateFile {
     const raw = this.readTextIfExistsSync(rawTenantId, "state.json");
     return raw === undefined ? parseStateFile("") : parseStateFile(raw);
+  }
+
+  readRegistrySync(rawTenantId: string): ParsedSoulGrowthRegistryResult {
+    const raw = this.readTextIfExistsSync(rawTenantId, REGISTRY_FILENAME);
+    if (raw === undefined) {
+      return { valid: false, file: emptyRegistryFile() };
+    }
+    return parseRegistryFile(raw);
+  }
+
+  readPersistedAgentSync(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): SoulGrowthPersistedAgentRegistration | undefined {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const registry = this.readRegistrySync(tenantId);
+    if (!registry.valid) return undefined;
+    return registry.file.agents[agentId];
+  }
+
+  /**
+   * Atomically persists one registered agent's ownership and routing metadata
+   * into `<tenantId>/registry.json`. Returns `false` without touching disk
+   * when an identical record is already persisted.
+   */
+  upsertRegisteredAgentSync(
+    rawTenantId: string,
+    rawAgentId: string,
+    metadata: Omit<SoulGrowthPersistedAgentRegistration, "registeredAt">,
+    nowIso: string = new Date().toISOString(),
+  ): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const current = this.readRegistrySync(tenantId);
+    const existing = current.valid ? current.file.agents[agentId] : undefined;
+
+    const mergedRaw: Record<string, unknown> = {
+      ...(existing ?? {}),
+      ...(metadata.rawAgentId !== undefined
+        ? { rawAgentId: metadata.rawAgentId }
+        : {}),
+      ...(metadata.agentName !== undefined
+        ? { agentName: metadata.agentName }
+        : {}),
+      ...(metadata.agentType !== undefined
+        ? { agentType: metadata.agentType }
+        : {}),
+      ...(metadata.ownerActorId !== undefined
+        ? { ownerActorId: metadata.ownerActorId }
+        : {}),
+      ...(metadata.computerId !== undefined
+        ? { computerId: metadata.computerId }
+        : {}),
+      ...(metadata.localModel !== undefined
+        ? { localModel: metadata.localModel }
+        : {}),
+      registeredAt: existing?.registeredAt ?? nowIso,
+    };
+    const nextEntry = sanitizePersistedAgentRegistration(mergedRaw);
+    if (!nextEntry) return false;
+
+    if (
+      existing &&
+      samePersistedRegistrationMetadata(existing, nextEntry) &&
+      current.valid
+    ) {
+      return false;
+    }
+
+    const nextAgents = Object.create(null) as Record<
+      string,
+      SoulGrowthPersistedAgentRegistration
+    >;
+    if (current.valid) {
+      for (const [key, value] of Object.entries(current.file.agents)) {
+        nextAgents[key] = value;
+      }
+    }
+    nextAgents[agentId] = nextEntry;
+
+    const nextFile: SoulGrowthRegistryFile = {
+      version: 1,
+      agents: nextAgents,
+    };
+    this.#writeAtomicFileSync(
+      tenantId,
+      REGISTRY_FILENAME,
+      `${JSON.stringify(nextFile, null, 2)}\n`,
+    );
+    return true;
+  }
+
+  /**
+   * Returns true when `tenantId` has valid persisted non-symlink soul-growth
+   * state on disk. Corrupted JSON files fail closed (return false).
+   */
+  hasPersistedTenantSync(rawTenantId: string): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+    if (!tenantDir) return false;
+
+    const registry = this.readRegistrySync(tenantId);
+    if (registry.valid && Object.keys(registry.file.agents).length > 0) {
+      return true;
+    }
+
+    const rawState = this.readTextIfExistsSync(tenantId, "state.json");
+    if (rawState !== undefined && parseStateFileWithValidity(rawState).valid) {
+      return true;
+    }
+
+    const entries = readdirSync(tenantDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      if (!entry.name.endsWith(".md")) continue;
+      const base = entry.name.slice(0, -3);
+      if (!isValidSoulGrowthAgentId(base)) continue;
+      // Confirm regular non-symlink target before authorizing tenant scope.
+      if (this.readTextIfExistsSync(tenantId, entry.name) !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns true when `(tenantId, agentId)` has a valid persisted ownership
+   * record or non-symlink sidecar file on disk under `tenants/<tenantId>/`.
+   */
+  hasPersistedAgentSync(rawTenantId: string, rawAgentId: string): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+    if (!tenantDir) return false;
+
+    const registry = this.readRegistrySync(tenantId);
+    if (
+      registry.valid &&
+      Object.prototype.hasOwnProperty.call(registry.file.agents, agentId)
+    ) {
+      return true;
+    }
+
+    const rawState = this.readTextIfExistsSync(tenantId, "state.json");
+    if (rawState !== undefined) {
+      const parsedState = parseStateFileWithValidity(rawState);
+      if (
+        parsedState.valid &&
+        Object.prototype.hasOwnProperty.call(parsedState.file.agents, agentId)
+      ) {
+        return true;
+      }
+    }
+
+    if (this.readTextIfExistsSync(tenantId, `${agentId}.md`) !== undefined) {
+      return true;
+    }
+
+    const rawMessages = this.readTextIfExistsSync(
+      tenantId,
+      `${agentId}.messages.json`,
+    );
+    if (rawMessages !== undefined && isValidMessagesFile(rawMessages)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Checks whether `agentId` (or any persisted `rawAgentId`) is already owned
+   * by a different valid tenant on disk so cross-tenant requests fail closed
+   * with 403 instead of silently leaking or claiming ownership.
+   */
+  isAgentOwnedByOtherTenantSync(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+
+    try {
+      this.#assertNonSymlinkDirSync(this.#rootDir);
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+    const realRoot = realpathSync(this.#rootDir);
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    try {
+      this.#assertNonSymlinkDirSync(tenantsDir);
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+
+    const entries = readdirSync(tenantsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (entry.name === tenantId) continue;
+      if (!isValidSoulGrowthTenantId(entry.name)) continue;
+      const otherTenantId = entry.name;
+      try {
+        const registry = this.readRegistrySync(otherTenantId);
+        if (registry.valid) {
+          for (const [otherAgentId, meta] of Object.entries(
+            registry.file.agents,
+          )) {
+            if (otherAgentId === agentId || meta.rawAgentId === agentId) {
+              return true;
+            }
+          }
+        }
+
+        const rawState = this.readTextIfExistsSync(otherTenantId, "state.json");
+        if (rawState !== undefined) {
+          const parsedState = parseStateFileWithValidity(rawState);
+          if (
+            parsedState.valid &&
+            Object.prototype.hasOwnProperty.call(
+              parsedState.file.agents,
+              agentId,
+            )
+          ) {
+            return true;
+          }
+        }
+
+        if (
+          this.readTextIfExistsSync(otherTenantId, `${agentId}.md`) !==
+          undefined
+        ) {
+          return true;
+        }
+
+        const rawMessages = this.readTextIfExistsSync(
+          otherTenantId,
+          `${agentId}.messages.json`,
+        );
+        if (rawMessages !== undefined && isValidMessagesFile(rawMessages)) {
+          return true;
+        }
+      } catch {
+        // Ignore corrupted or symlinked sibling tenant entries.
+      }
+    }
+    return false;
   }
 
   async #writeStateUnlocked(
@@ -1041,10 +1523,21 @@ export class SoulGrowthStore {
       if (!isValidSoulGrowthTenantId(entry.name)) continue;
       const tenantId = entry.name;
       try {
+        const seen = new Set<string>();
         const stateFile = await this.readState(tenantId);
         for (const agentId of Object.keys(stateFile.agents)) {
-          if (isValidSoulGrowthAgentId(agentId)) {
+          if (isValidSoulGrowthAgentId(agentId) && !seen.has(agentId)) {
+            seen.add(agentId);
             scopes.push({ tenantId, agentId });
+          }
+        }
+        const registry = this.readRegistrySync(tenantId);
+        if (registry.valid) {
+          for (const agentId of Object.keys(registry.file.agents)) {
+            if (isValidSoulGrowthAgentId(agentId) && !seen.has(agentId)) {
+              seen.add(agentId);
+              scopes.push({ tenantId, agentId });
+            }
           }
         }
       } catch {
