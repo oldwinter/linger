@@ -95,17 +95,6 @@ function createFakePage(options?: {
     route: routeSpy,
     unrouteAll: unrouteAllSpy,
     url: () => currentUrl,
-    waitForResponse(predicate: (res: Response) => boolean) {
-      return new Promise<Response>((resolve) => {
-        const listener = (res: unknown) => {
-          const response = res as Response;
-          if (!predicate(response)) return;
-          page.off("response", listener);
-          resolve(response);
-        };
-        page.on("response", listener);
-      });
-    },
   } as unknown as Page;
 
   const harness: FakePageHarness = {
@@ -166,8 +155,10 @@ function makeResponse(
   status: number,
   body: string | (() => Promise<string>),
   responseUrl = req.url(),
+  headers: Record<string, string> = {},
 ): Response {
   return {
+    headers: () => headers,
     request: () => req,
     status: () => status,
     text: typeof body === "function" ? body : async () => body,
@@ -804,7 +795,7 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     expect(h.activeListenerCount()).toBe(0);
   });
 
-  it("handles reload() on the current URL while clearing failed nav chains and ignoring pre-commit hash changes", async () => {
+  it("handles reload() with non-tautological failed-chain, stale-hash, and partial-response assertions", async () => {
     const currentUrl =
       "http://127.0.0.1:3008/t/tenant_acme/settings/models?computer=A&tab=local";
     const h = createFakePage({ initialUrl: currentUrl });
@@ -817,43 +808,136 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
       {
         includeStatus: true,
         settleObservedRequests: async () => undefined,
+        timeoutMs: 1_000,
       },
-      async () => {
-        // Failed nav attempt clears navChain so stale framenavigated cannot commit.
-        const failedNav = makeRequest(currentUrl, "GET", null, {
-          frame: h.mainFrame,
-          isNavigationRequest: true,
-        });
-        h.emitRequest(failedNav);
-        h.emitRequestFailed(failedNav);
-        h.emitFrameNavigated(currentUrl);
-        h.emitFrameNavigated(`${currentUrl}#stale`);
-
-        const stalePolicyReq = makeRequest(SECURITY_POLICY_URL);
-        h.emitRequest(stalePolicyReq);
-        h.emitResponse(
-          makeResponse(
-            stalePolicyReq,
-            404,
-            jsonError("ENTERPRISE_MODE_DISABLED"),
-          ),
-        );
-
-        // Actual reload request + commit on currentUrl.
-        const reloadReq = makeRequest(currentUrl, "GET", null, {
-          frame: h.mainFrame,
-          isNavigationRequest: true,
-        });
-        h.emitRequest(reloadReq);
-        h.emitFrameNavigated(currentUrl);
-      },
+      async () => undefined,
     ).then(() => {
       done = true;
     });
 
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // 1. Failed reload clears navChain: framenavigated + BOTH stale status & policy must NOT resolve wait.
+    const failedNav = makeRequest(currentUrl, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(failedNav);
+    h.emitRequestFailed(failedNav);
+    h.emitFrameNavigated(currentUrl);
+    const staleStatus1 = makeRequest(ENTERPRISE_STATUS_URL);
+    const stalePolicy1 = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(staleStatus1);
+    h.emitRequest(stalePolicy1);
+    h.emitResponse(
+      makeResponse(staleStatus1, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    h.emitResponse(
+      makeResponse(stalePolicy1, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(done).toBe(false);
 
+    // 2. Start active second reload; inject stale #hash + BOTH stale status & policy -> must stay pending.
+    const reloadReq = makeRequest(currentUrl, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(reloadReq);
+    h.emitFrameNavigated(`${currentUrl}#stale`);
+    const staleStatus2 = makeRequest(ENTERPRISE_STATUS_URL);
+    const stalePolicy2 = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(staleStatus2);
+    h.emitRequest(stalePolicy2);
+    h.emitResponse(
+      makeResponse(staleStatus2, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    h.emitResponse(
+      makeResponse(stalePolicy2, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // 3. Real reload commit + fresh status ALONE -> must stay pending until policy arrives.
+    h.emitFrameNavigated(currentUrl);
+    const postStatusReq = makeRequest(ENTERPRISE_STATUS_URL);
+    h.emitRequest(postStatusReq);
+    h.emitResponse(
+      makeResponse(postStatusReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // 4. Fresh policy arrives -> resolves cleanly and detaches all listeners.
+    const postPolicyReq = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(postPolicyReq);
+    h.emitResponse(
+      makeResponse(postPolicyReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+
+    await navPromise;
+    expect(done).toBe(true);
+    expect(h.activeListenerCount()).toBe(0);
+  });
+
+  it("tracks redirect Location fragments (/A -> /B -> 302 /A#new) and resolves both enterprise waits", async () => {
+    const startUrl =
+      "http://127.0.0.1:3008/t/tenant_acme/settings/models?computer=A&tab=local";
+    const intermediateUrl =
+      "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat";
+    const redirectedWithFragment = `${startUrl}#new`;
+    const h = createFakePage({ initialUrl: startUrl });
+
+    let done = false;
+    const navPromise = navigateAndAwaitEnterprise(
+      h.page,
+      "tenant_acme",
+      intermediateUrl,
+      {
+        includeStatus: true,
+        settleObservedRequests: async () => undefined,
+        timeoutMs: 1_000,
+      },
+      async () => undefined,
+    ).then(() => {
+      done = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const navReq1 = makeRequest(intermediateUrl, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq1);
+    h.emitResponse(
+      makeResponse(navReq1, 302, "", intermediateUrl, {
+        Location: "/t/tenant_acme/settings/models?computer=A&tab=local#new",
+      }),
+    );
+    const navReq2 = makeRequest(startUrl, "GET", navReq1, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq2);
+
+    // Wrong fragment on start URL + BOTH enterprise responses must NOT commit or resolve.
+    h.emitFrameNavigated(`${startUrl}#wrong`);
+    const wrongStatus = makeRequest(ENTERPRISE_STATUS_URL);
+    const wrongPolicy = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(wrongStatus);
+    h.emitRequest(wrongPolicy);
+    h.emitResponse(
+      makeResponse(wrongStatus, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    h.emitResponse(
+      makeResponse(wrongPolicy, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // Actual commit with the Location fragment #new -> post-commit responses resolve wait.
+    h.emitFrameNavigated(redirectedWithFragment);
     const postStatusReq = makeRequest(ENTERPRISE_STATUS_URL);
     const postPolicyReq = makeRequest(SECURITY_POLICY_URL);
     h.emitRequest(postStatusReq);
@@ -868,5 +952,58 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     await navPromise;
     expect(done).toBe(true);
     expect(h.activeListenerCount()).toBe(0);
+  });
+
+  it("detaches all listeners immediately when navigate() rejects or post-commit wait times out", async () => {
+    const hReject = createFakePage({
+      initialUrl: "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat",
+    });
+    await expect(
+      navigateAndAwaitEnterprise(
+        hReject.page,
+        "tenant_acme",
+        "http://127.0.0.1:3008/t/tenant_acme/settings/models?computer=A&tab=local",
+        {
+          includeStatus: true,
+          settleObservedRequests: async () => undefined,
+          timeoutMs: 1_000,
+        },
+        async () => {
+          throw new Error("navigation aborted");
+        },
+      ),
+    ).rejects.toThrow(/navigation aborted/);
+    expect(hReject.activeListenerCount()).toBe(0);
+    expect(hReject.offCalls).toHaveLength(hReject.onCalls.length);
+
+    const targetUrl =
+      "http://127.0.0.1:3008/t/tenant_acme/settings/models?computer=A&tab=local";
+    const hTimeout = createFakePage({
+      initialUrl: "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat",
+    });
+    await expect(
+      navigateAndAwaitEnterprise(
+        hTimeout.page,
+        "tenant_acme",
+        targetUrl,
+        {
+          includeStatus: true,
+          settleObservedRequests: async () => undefined,
+          timeoutMs: 30,
+        },
+        async () => {
+          const navReq = makeRequest(targetUrl, "GET", null, {
+            frame: hTimeout.mainFrame,
+            isNavigationRequest: true,
+          });
+          hTimeout.emitRequest(navReq);
+          hTimeout.emitFrameNavigated(targetUrl);
+        },
+      ),
+    ).rejects.toThrow(
+      /Timed out after 30ms waiting for post-commit enterprise responses/,
+    );
+    expect(hTimeout.activeListenerCount()).toBe(0);
+    expect(hTimeout.offCalls).toHaveLength(hTimeout.onCalls.length);
   });
 });

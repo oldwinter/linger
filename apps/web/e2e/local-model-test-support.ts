@@ -327,10 +327,12 @@ export async function navigateAndAwaitEnterprise(
     includeStatus = false,
     requirePolicy = false,
     settleObservedRequests,
+    timeoutMs = 15_000,
   }: {
     includeStatus?: boolean;
     requirePolicy?: boolean;
     settleObservedRequests: () => Promise<void>;
+    timeoutMs?: number;
   },
   navigate: () => Promise<unknown>,
 ) {
@@ -338,12 +340,29 @@ export async function navigateAndAwaitEnterprise(
   const beforeNoHash = stripHash(page.url());
   const resolvedTarget = new URL(targetUrl, page.url());
   const targetNoHash = stripHash(resolvedTarget.href);
+  const remaining = new Set<string>();
+  if (includeStatus) {
+    remaining.add(`/v0/tenants/${tenantId}/enterprise/status`);
+  }
+  if (requirePolicy || isLocalHost(resolvedTarget.hostname)) {
+    remaining.add(`/v0/tenants/${tenantId}/enterprise/security-policy`);
+  }
+  if (remaining.size === 0) {
+    await navigate();
+    return;
+  }
+
   const mainFrame = page.mainFrame();
   const navChain = new Set<Request>();
   const postCommitRequests = new WeakSet<Request>();
   let latestNavReq: Request | null = null;
   let expectedCommitUrl: string | null = null;
+  let expectedHash = resolvedTarget.hash;
   let committed = false;
+  let resolveMatched!: () => void;
+  const allMatched = new Promise<void>((resolve) => {
+    resolveMatched = resolve;
+  });
 
   const onRequest = (req: Request) => {
     if (!committed && req.isNavigationRequest() && req.frame() === mainFrame) {
@@ -365,6 +384,7 @@ export async function navigateAndAwaitEnterprise(
     navChain.clear();
     latestNavReq = null;
     expectedCommitUrl = null;
+    expectedHash = resolvedTarget.hash;
   };
   const onFrameNavigated = (frame: Frame) => {
     if (
@@ -375,41 +395,57 @@ export async function navigateAndAwaitEnterprise(
     ) {
       return;
     }
-    const expectedUrl = resolvedTarget.hash
-      ? `${expectedCommitUrl}${resolvedTarget.hash}`
-      : expectedCommitUrl;
-    const matchesCommit =
-      expectedCommitUrl === beforeNoHash
-        ? frame.url() === expectedUrl
-        : stripHash(frame.url()) === expectedCommitUrl;
-    if (matchesCommit) committed = true;
+    const frameUrl = frame.url();
+    if (stripHash(frameUrl) !== expectedCommitUrl) return;
+    if (expectedCommitUrl === beforeNoHash) {
+      if ((URL.parse(frameUrl)?.hash ?? "") !== expectedHash) return;
+    }
+    committed = true;
+  };
+  const onResponse = (res: Response) => {
+    const req = res.request();
+    const status = res.status();
+    if (!committed && status >= 300 && status < 400 && navChain.has(req)) {
+      const headers = typeof res.headers === "function" ? res.headers() : {};
+      const locKey = Object.keys(headers).find(
+        (k) => k.toLowerCase() === "location",
+      );
+      const loc = locKey ? headers[locKey] : undefined;
+      if (loc) {
+        const locUrl = URL.parse(loc, res.url());
+        if (locUrl?.hash) expectedHash = locUrl.hash;
+      }
+    }
+    if (!postCommitRequests.has(req) || req.method() !== "GET") return;
+    if (!remaining.delete(pathOf(res.url()))) return;
+    if (remaining.size === 0) resolveMatched();
   };
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     page.on("request", onRequest);
     page.on("requestfailed", onRequestFailed);
     page.on("framenavigated", onFrameNavigated);
-    const waitPath = (suffix: "status" | "security-policy") => {
-      const responsePromise = page.waitForResponse(
-        (response) =>
-          postCommitRequests.has(response.request()) &&
-          response.request().method() === "GET" &&
-          pathOf(response.url()) ===
-            `/v0/tenants/${tenantId}/enterprise/${suffix}`,
-      );
-      void responsePromise.catch(() => undefined);
-      return responsePromise;
-    };
-    const waits: Promise<unknown>[] = [];
-    if (includeStatus) waits.push(waitPath("status"));
-    if (requirePolicy || isLocalHost(resolvedTarget.hostname)) {
-      waits.push(waitPath("security-policy"));
-    }
+    page.on("response", onResponse);
     await navigate();
-    await Promise.all(waits);
+    if (remaining.size > 0) {
+      const timedOut = await Promise.race([
+        allMatched.then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), timeoutMs);
+        }),
+      ]);
+      if (timedOut) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for post-commit enterprise responses: ${[...remaining].join(", ")}`,
+        );
+      }
+    }
   } finally {
+    clearTimeout(timer);
     page.off("request", onRequest);
     page.off("requestfailed", onRequestFailed);
     page.off("framenavigated", onFrameNavigated);
+    page.off("response", onResponse);
   }
 }
