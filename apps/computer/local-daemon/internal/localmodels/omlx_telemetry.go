@@ -67,8 +67,8 @@ type OMLXStatsSnapshot struct {
 // OldestActiveSeconds preserves display/telemetry compatibility and may reflect
 // wall-clock elapsed request duration when oMLX does not report idle time.
 // LastActivityAgeSeconds is populated strictly when oMLX explicitly reports
-// idle time since the last token/activity (never from elapsed_seconds or
-// duration_s).
+// idle time since the last token/activity for an executing request (never from
+// elapsed_seconds, duration_s, or waiting-queue entries).
 type OMLXActivitySnapshot struct {
 	WaitingRequests        int       `json:"waiting_requests"`
 	PrefillingRequests     int       `json:"prefilling_requests"`
@@ -110,17 +110,19 @@ type OMLXTelemetryOptions struct {
 	Now          func() time.Time
 }
 
+const omlxRolloverOldestDropThresholdSeconds = 1.0
+
 // OMLXStallDetector tracks consecutive /admin/api/activity polls to detect
 // wedged inference loops where /health still returns HTTP 200.
 type OMLXStallDetector struct {
-	mu                     sync.Mutex
-	stallTimeout           time.Duration
-	activeSince            time.Time
-	lastCompletedRequests  uint64
-	lastGeneratedTokens    uint64
-	lastPrefillingRequests int
-	lastGeneratingRequests int
-	hasProgressWatermark   bool
+	mu                      sync.Mutex
+	stallTimeout            time.Duration
+	activeSince             time.Time
+	lastCompletedRequests   uint64
+	lastGeneratedTokens     uint64
+	lastOldestActiveSeconds float64
+	highestPhaseStage       int
+	hasProgressWatermark    bool
 }
 
 // NewOMLXStallDetector returns a detector that flags an inference loop as
@@ -150,12 +152,46 @@ func sanitizeReportedIdleDuration(raw *float64) (time.Duration, bool) {
 	return time.Duration(v * float64(time.Second)), true
 }
 
+func isOMLXActivityExplicitlyStalled(activity OMLXActivitySnapshot, stallTimeout time.Duration) bool {
+	if activity.ActiveRequests <= 0 {
+		return false
+	}
+	if stallTimeout <= 0 {
+		stallTimeout = defaultOMLXStallTimeout
+	}
+	reportedIdle, ok := sanitizeReportedIdleDuration(activity.LastActivityAgeSeconds)
+	return ok && reportedIdle >= stallTimeout
+}
+
+func cloneOMLXActivitySnapshot(src *OMLXActivitySnapshot) *OMLXActivitySnapshot {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	if src.LastActivityAgeSeconds != nil {
+		v := *src.LastActivityAgeSeconds
+		copied.LastActivityAgeSeconds = &v
+	}
+	return &copied
+}
+
+func omlxActivityPhaseStage(activity OMLXActivitySnapshot) int {
+	switch {
+	case activity.GeneratingRequests > 0:
+		return 2
+	case activity.PrefillingRequests > 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (d *OMLXStallDetector) recordWatermarkLocked(activity OMLXActivitySnapshot, now time.Time) {
 	d.activeSince = now
 	d.lastCompletedRequests = activity.CompletedRequests
 	d.lastGeneratedTokens = activity.TotalGeneratedTokens
-	d.lastPrefillingRequests = activity.PrefillingRequests
-	d.lastGeneratingRequests = activity.GeneratingRequests
+	d.lastOldestActiveSeconds = sanitizeNonNegativeFloat(activity.OldestActiveSeconds)
+	d.highestPhaseStage = omlxActivityPhaseStage(activity)
 	d.hasProgressWatermark = true
 }
 
@@ -163,8 +199,8 @@ func (d *OMLXStallDetector) resetLocked() {
 	d.activeSince = time.Time{}
 	d.lastCompletedRequests = 0
 	d.lastGeneratedTokens = 0
-	d.lastPrefillingRequests = 0
-	d.lastGeneratingRequests = 0
+	d.lastOldestActiveSeconds = 0
+	d.highestPhaseStage = 0
 	d.hasProgressWatermark = false
 }
 
@@ -191,6 +227,8 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	}
 
 	reportedIdle, hasIdleAge := sanitizeReportedIdleDuration(activity.LastActivityAgeSeconds)
+	curOldest := sanitizeNonNegativeFloat(activity.OldestActiveSeconds)
+	stage := omlxActivityPhaseStage(activity)
 
 	if !d.hasProgressWatermark {
 		d.recordWatermarkLocked(activity, now)
@@ -204,30 +242,60 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		return false, 0
 	}
 
-	// Detect genuine forward progress across polls:
-	// - CompletedRequests changes (completions or engine counter rollover)
-	// - TotalGeneratedTokens increases (token emission) or decreases while active
-	//   (back-to-back oMLX turn turnover without an intervening idle poll)
-	// - Active requests advance forward into prefilling or generating phases
-	//   (queue buildup in WaitingRequests alone must not mask a wedged loop)
-	progressed := activity.CompletedRequests != d.lastCompletedRequests ||
-		activity.TotalGeneratedTokens != d.lastGeneratedTokens ||
-		activity.PrefillingRequests > d.lastPrefillingRequests ||
-		activity.GeneratingRequests > d.lastGeneratingRequests
+	// Detect genuine work or back-to-back turn rollover across polls:
+	// - CompletedRequests strictly increases
+	// - TotalGeneratedTokens strictly increases (token emission) or drops from a
+	//   non-zero watermark once on turn turnover without an intervening idle poll
+	// - OldestActiveSeconds drops strictly by >1s from a positive watermark
+	//   (equal-token / equal-phase back-to-back turn rollover)
+	completedIncreased := activity.CompletedRequests > d.lastCompletedRequests
+	tokensIncreased := activity.TotalGeneratedTokens > d.lastGeneratedTokens
+	tokensRolledOver := d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
+	oldestActiveDropped := curOldest > 0 && d.lastOldestActiveSeconds > 0 &&
+		curOldest+omlxRolloverOldestDropThresholdSeconds < d.lastOldestActiveSeconds
+	workOrRollover := completedIncreased || tokensIncreased || tokensRolledOver || oldestActiveDropped
 
 	if hasIdleAge {
-		if progressed {
-			d.recordWatermarkLocked(activity, now)
+		// Explicit executing-request idle age takes precedence over aggregate
+		// token/phase counters so healthy concurrent traffic cannot mask a
+		// wedged sibling request. Keep watermark counters aligned and anchor
+		// activeSince to now - reportedIdle so subsequent polls without
+		// last_activity_age_seconds continue seamlessly.
+		d.lastCompletedRequests = activity.CompletedRequests
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		if workOrRollover || curOldest > d.lastOldestActiveSeconds {
+			d.lastOldestActiveSeconds = curOldest
 		}
-		// Anchor activeSince to oMLX's explicit idle age so monotonic tracking
-		// continues seamlessly if a subsequent poll omits last_activity_age_seconds.
+		if workOrRollover {
+			d.highestPhaseStage = stage
+		} else if stage > d.highestPhaseStage {
+			d.highestPhaseStage = stage
+		}
 		d.activeSince = now.Add(-reportedIdle)
 		return reportedIdle >= stallTimeout, reportedIdle
 	}
 
-	if progressed {
+	if workOrRollover {
 		d.recordWatermarkLocked(activity, now)
 		return false, 0
+	}
+
+	// Monotonic forward phase-stage ratchet (waiting=0 -> prefilling=1 ->
+	// generating=2): each higher stage resets the timer at most once per active
+	// window until token emission, completion, or turn rollover resets the window.
+	// This prevents prefilling <-> generating flapping or concurrent arrivals
+	// without token progress from masking a wedged loop.
+	if stage > d.highestPhaseStage {
+		d.highestPhaseStage = stage
+		d.activeSince = now
+		if curOldest > d.lastOldestActiveSeconds {
+			d.lastOldestActiveSeconds = curOldest
+		}
+		return false, 0
+	}
+
+	if curOldest > d.lastOldestActiveSeconds {
+		d.lastOldestActiveSeconds = curOldest
 	}
 
 	if now.Before(d.activeSince) {
@@ -736,6 +804,15 @@ type omlxActivityInFlightItem struct {
 	GeneratedTokens        *float64 `json:"generated_tokens"`
 }
 
+func firstNonEmptyTrimmed(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -748,6 +825,8 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		PrefillingRequests     int      `json:"prefilling_requests"`
 		Generating             int      `json:"generating"`
 		GeneratingRequests     int      `json:"generating_requests"`
+		Running                int      `json:"running"`
+		RunningRequests        int      `json:"running_requests"`
 		ActiveRequests         int      `json:"active_requests"`
 		OldestActiveSeconds    *float64 `json:"oldest_active_seconds"`
 		LastActivityAgeSeconds *float64 `json:"last_activity_age_seconds"`
@@ -756,6 +835,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		Requests               []struct {
 			State                  string   `json:"state"`
 			Status                 string   `json:"status"`
+			Phase                  string   `json:"phase"`
 			ElapsedSeconds         *float64 `json:"elapsed_seconds"`
 			DurationS              *float64 `json:"duration_s"`
 			LastActivityAgeSeconds *float64 `json:"last_activity_age_seconds"`
@@ -769,6 +849,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 				Waiting         []omlxActivityInFlightItem `json:"waiting"`
 				Prefilling      []omlxActivityInFlightItem `json:"prefilling"`
 				Generating      []omlxActivityInFlightItem `json:"generating"`
+				Running         []omlxActivityInFlightItem `json:"running"`
 			} `json:"models"`
 			ModelMemoryUsed      *float64 `json:"model_memory_used"`
 			ModelMemoryMax       *float64 `json:"model_memory_max"`
@@ -786,17 +867,23 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
 
+	topGenerating := max(raw.Generating, raw.GeneratingRequests, 0)
+	if topGenerating == 0 {
+		topGenerating = max(raw.Running, raw.RunningRequests, 0)
+	}
 	snap := OMLXActivitySnapshot{
 		WaitingRequests:    max(raw.Waiting, raw.WaitingRequests, 0),
 		PrefillingRequests: max(raw.Prefilling, raw.PrefillingRequests, 0),
-		GeneratingRequests: max(raw.Generating, raw.GeneratingRequests, 0),
+		GeneratingRequests: topGenerating,
 		ObservedAt:         now,
 	}
 	var (
-		hasIdleAge bool
-		maxIdleAge float64
+		hasExecIdleAge bool
+		maxExecIdleAge float64
+		hasTopIdleAge  bool
+		topIdleAge     float64
 	)
-	recordIdleAge := func(rawVal *float64) {
+	recordExecIdleAge := func(rawVal *float64) {
 		if rawVal == nil {
 			return
 		}
@@ -804,9 +891,36 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			return
 		}
-		if !hasIdleAge || v > maxIdleAge {
-			maxIdleAge = v
-			hasIdleAge = true
+		if !hasExecIdleAge || v > maxExecIdleAge {
+			maxExecIdleAge = v
+			hasExecIdleAge = true
+		}
+	}
+	observeItemAge := func(lastAge, elapsed, durationS *float64, executing bool) {
+		// Record explicit last_activity_age_seconds separately from wall-clock
+		// elapsed_seconds/duration_s, and only from executing requests (never
+		// waiting-queue entries) so a queued request waiting behind a healthy
+		// generation never triggers a false stall.
+		if lastAge != nil && !math.IsNaN(*lastAge) && !math.IsInf(*lastAge, 0) && *lastAge >= 0 {
+			if executing {
+				recordExecIdleAge(lastAge)
+			}
+			if *lastAge > snap.OldestActiveSeconds {
+				snap.OldestActiveSeconds = *lastAge
+			}
+			return
+		}
+		if elapsed != nil {
+			v := sanitizeNonNegativeFloat(*elapsed)
+			if v > snap.OldestActiveSeconds {
+				snap.OldestActiveSeconds = v
+			}
+		}
+		if durationS != nil {
+			v := sanitizeNonNegativeFloat(*durationS)
+			if v > snap.OldestActiveSeconds {
+				snap.OldestActiveSeconds = v
+			}
 		}
 	}
 
@@ -814,10 +928,11 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		snap.OldestActiveSeconds = sanitizeNonNegativeFloat(*raw.OldestActiveSeconds)
 	}
 	if raw.LastActivityAgeSeconds != nil {
-		recordIdleAge(raw.LastActivityAgeSeconds)
-		if raw.OldestActiveSeconds == nil {
-			v := sanitizeNonNegativeFloat(*raw.LastActivityAgeSeconds)
-			if v > snap.OldestActiveSeconds {
+		v := *raw.LastActivityAgeSeconds
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+			hasTopIdleAge = true
+			topIdleAge = v
+			if raw.OldestActiveSeconds == nil && v > snap.OldestActiveSeconds {
 				snap.OldestActiveSeconds = v
 			}
 		}
@@ -833,38 +948,18 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	if len(raw.Requests) > 0 {
 		listWaiting, listPrefilling, listGenerating := 0, 0, 0
 		for _, item := range raw.Requests {
-			state := strings.ToLower(strings.TrimSpace(item.State))
-			if state == "" {
-				state = strings.ToLower(strings.TrimSpace(item.Status))
-			}
+			state := strings.ToLower(firstNonEmptyTrimmed(item.State, item.Status, item.Phase))
+			executing := true
 			switch state {
 			case "waiting", "queued", "pending":
 				listWaiting++
+				executing = false
 			case "prefilling", "prefill":
 				listPrefilling++
 			case "generating", "decoding", "running", "streaming":
 				listGenerating++
 			}
-			if item.LastActivityAgeSeconds != nil {
-				recordIdleAge(item.LastActivityAgeSeconds)
-				v := sanitizeNonNegativeFloat(*item.LastActivityAgeSeconds)
-				if v > snap.OldestActiveSeconds {
-					snap.OldestActiveSeconds = v
-				}
-			} else {
-				if item.ElapsedSeconds != nil {
-					v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
-					if v > snap.OldestActiveSeconds {
-						snap.OldestActiveSeconds = v
-					}
-				}
-				if item.DurationS != nil {
-					v := sanitizeNonNegativeFloat(*item.DurationS)
-					if v > snap.OldestActiveSeconds {
-						snap.OldestActiveSeconds = v
-					}
-				}
-			}
+			observeItemAge(item.LastActivityAgeSeconds, item.ElapsedSeconds, item.DurationS, executing)
 			if item.Tokens != nil && !math.IsNaN(*item.Tokens) && !math.IsInf(*item.Tokens, 0) && *item.Tokens > 0 {
 				listTokens += uint64(*item.Tokens)
 			}
@@ -888,27 +983,8 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	if am := raw.ActiveModels; am != nil {
 		var nestedWaiting, nestedPrefilling, nestedGenerating int
 		var nestedTokens uint64
-		observeAge := func(item omlxActivityInFlightItem) {
-			// Record explicit last_activity_age_seconds separately from wall-clock
-			// elapsed_seconds/duration_s so stall detection never mistakes total
-			// request age for idle time since the last emitted token.
-			if item.LastActivityAgeSeconds != nil {
-				recordIdleAge(item.LastActivityAgeSeconds)
-				v := sanitizeNonNegativeFloat(*item.LastActivityAgeSeconds)
-				if v > snap.OldestActiveSeconds {
-					snap.OldestActiveSeconds = v
-				}
-			} else if item.ElapsedSeconds != nil {
-				v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
-				if v > snap.OldestActiveSeconds {
-					snap.OldestActiveSeconds = v
-				}
-			} else if item.DurationS != nil {
-				v := sanitizeNonNegativeFloat(*item.DurationS)
-				if v > snap.OldestActiveSeconds {
-					snap.OldestActiveSeconds = v
-				}
-			}
+		observeNestedItem := func(item omlxActivityInFlightItem, executing bool) {
+			observeItemAge(item.LastActivityAgeSeconds, item.ElapsedSeconds, item.DurationS, executing)
 			if item.GeneratedTokens != nil && !math.IsNaN(*item.GeneratedTokens) && !math.IsInf(*item.GeneratedTokens, 0) && *item.GeneratedTokens > 0 {
 				nestedTokens += uint64(*item.GeneratedTokens)
 			}
@@ -916,17 +992,20 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		for _, m := range am.Models {
 			nestedWaiting += max(m.WaitingRequests, len(m.Waiting))
 			nestedPrefilling += len(m.Prefilling)
-			nestedGenerating += len(m.Generating)
-			modelActive := max(m.ActiveRequests, len(m.Waiting)+len(m.Prefilling)+len(m.Generating))
+			nestedGenerating += len(m.Generating) + len(m.Running)
+			modelActive := max(m.ActiveRequests, len(m.Waiting)+len(m.Prefilling)+len(m.Generating)+len(m.Running))
 			nestedActive += modelActive
 			for _, item := range m.Waiting {
-				observeAge(item)
+				observeNestedItem(item, false)
 			}
 			for _, item := range m.Prefilling {
-				observeAge(item)
+				observeNestedItem(item, true)
 			}
 			for _, item := range m.Generating {
-				observeAge(item)
+				observeNestedItem(item, true)
+			}
+			for _, item := range m.Running {
+				observeNestedItem(item, true)
 			}
 		}
 		if am.TotalWaitingRequests > nestedWaiting {
@@ -974,13 +1053,22 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		}
 	}
 
-	if hasIdleAge {
-		v := maxIdleAge
-		snap.LastActivityAgeSeconds = &v
-	}
-
 	sumActive := snap.WaitingRequests + snap.PrefillingRequests + snap.GeneratingRequests
 	snap.ActiveRequests = max(raw.ActiveRequests, nestedActive, sumActive, len(raw.Requests), 0)
+
+	waitingOnly := snap.WaitingRequests > 0 &&
+		snap.PrefillingRequests == 0 &&
+		snap.GeneratingRequests == 0 &&
+		snap.ActiveRequests <= snap.WaitingRequests
+
+	switch {
+	case hasExecIdleAge:
+		v := maxExecIdleAge
+		snap.LastActivityAgeSeconds = &v
+	case hasTopIdleAge && !waitingOnly:
+		v := topIdleAge
+		snap.LastActivityAgeSeconds = &v
+	}
 	return snap, nil
 }
 
