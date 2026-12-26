@@ -1119,6 +1119,7 @@ ${renderExcerpts(
           payload,
           this.#previous(page.path),
           meta?.model,
+          page.removedRefs,
         );
         if (result.ok) done.add(page.path);
         return result;
@@ -1139,6 +1140,7 @@ ${renderExcerpts(
     payload: Readonly<Record<string, unknown>>,
     previous: string | undefined,
     compilerModel?: string,
+    deletedRefs?: readonly string[],
   ): Promise<AgentObservation> {
     try {
       const markdown = renderWikiPage(
@@ -1149,6 +1151,7 @@ ${renderExcerpts(
         new Date(),
         this.request.outputLanguage,
         compilerModel,
+        deletedRefs,
       );
       const file = join(this.directory, path);
       await mkdir(dirname(file), { recursive: true });
@@ -1504,14 +1507,6 @@ ${renderExcerpts(
           detail: error instanceof Error ? error.message : String(error),
         });
       }
-    }
-    const removedUrls = new Set(
-      changes.removed.map((source) => canonicalRawSourceUrl(source.sourceUrl)),
-    );
-    const requiredSourceUrlsByPage = new Map<string, string[]>();
-    for (const [page, urls] of this.existingUrls) {
-      const kept = urls.filter((url) => !removedUrls.has(url));
-      if (kept.length > 0) requiredSourceUrlsByPage.set(page, kept);
     }
     const inspection = await inspectWikiCandidate(this.directory, {
       contentBaseline: this.baseline,

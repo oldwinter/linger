@@ -283,6 +283,7 @@ async function generate(
   model = fakeModel(),
   existing: Record<string, string> = {},
   extra: Partial<LlmWikiGenerateRequest> = {},
+  removed: LlmWikiGenerateRequest["changes"]["removed"] = [],
 ) {
   const root = await temporary();
   const inputsDirectory = join(root, "inputs");
@@ -296,7 +297,7 @@ async function generate(
     onPreviewPage: (path, content) => {
       previews.set(path, content);
     },
-    changes: { added: changes, modified: [], removed: [] },
+    changes: { added: changes, modified: [], removed },
     generator,
     existingOutputDirectory: join(root, "existing"),
     inputsDirectory,
@@ -323,6 +324,124 @@ async function generate(
 }
 
 describe("AgentWikiBackend", () => {
+  it.each(["update", "merge", "retract", "source deletion"])(
+    "protects the last citation of a tracked item during %s",
+    async (operation) => {
+      const path = "clients/acme-robotics.md";
+      const contract = "teamhub://documents/contract/versions/v1";
+      const schedule = "teamhub://documents/schedule/versions/v1";
+      const signed = rawSourceReference(contract);
+      const plan = rawSourceReference(schedule);
+      const progress = rawSourceReference("teamhub://rooms/room1/messages/m1");
+      const client = clientPayload(signed);
+      client.sections["Open Items"] = [
+        { text: `Run the pilot in March. [[source:${plan}]]` },
+        { text: `Review the contract. [[source:${signed}]]` },
+      ];
+      const before = renderWikiPage(
+        path,
+        { ...client, source_refs: [signed, plan], relations: {} },
+        new Map([
+          [signed, contract],
+          [plan, schedule],
+        ]),
+      );
+      const model = fakeModel();
+      const drafts: string[] = [];
+      const modelCall = stubModelCall({
+        chain: (spec, body) =>
+          model.modelCall.chain(spec, (task) =>
+            body({
+              ...task,
+              call: async (request) => {
+                if (request.step.startsWith("route:"))
+                  return task.call(request);
+                drafts.push(request.input);
+                const corrected = drafts.length > 1;
+                const text = [
+                  ...(operation === "source deletion"
+                    ? []
+                    : ["Run the pilot in March."]),
+                  ...(corrected ? [`[[source:${plan}]]`] : []),
+                  ...(operation === "merge"
+                    ? [`Review the contract. [[source:${signed}]]`]
+                    : []),
+                  `Lina leads the pilot. [[source:${progress}]]`,
+                ].join(" ");
+                const item =
+                  operation === "retract"
+                    ? { id: "i1", retracted: "The March pilot was cancelled." }
+                    : operation === "merge"
+                      ? { merge: ["i1", "i2"], text }
+                      : { id: "i1", text };
+                return {
+                  model: "test",
+                  output: {
+                    actions: [
+                      {
+                        tool: "propose",
+                        object: "wiki.client",
+                        target: path,
+                        payload: {
+                          ...client,
+                          language: "en",
+                          relations: [],
+                          source_refs: corrected
+                            ? [progress, plan, signed]
+                            : [progress, signed],
+                          sections: {
+                            "Basic Info": { keep: true },
+                            "Collaboration Style": { keep: true },
+                            "Needs And Constraints": { keep: true },
+                            Related: [],
+                            "Open Items": [item],
+                            "Closed Items": [],
+                          },
+                        },
+                      },
+                      { tool: "finish", summary: "done" },
+                    ],
+                  },
+                };
+              },
+            }),
+          ),
+      });
+      const { result, request } = await generate(
+        async (directory) => [await chatInput(directory)],
+        { ...model, modelCall },
+        { [path]: before },
+        {},
+        operation === "source deletion"
+          ? [
+              {
+                title: "Schedule",
+                assetKey: "schedule",
+                sourceUrl: schedule,
+                contentSha256: "0".repeat(64),
+              },
+            ]
+          : [],
+      );
+      expect(result.unsettled).toEqual([]);
+      const page = await readFile(join(request.outputDirectory, path), "utf8");
+      if (operation === "retract" || operation === "source deletion") {
+        expect(drafts).toHaveLength(1);
+        expect(page).not.toContain(schedule);
+        expect(page).toContain(
+          operation === "retract"
+            ? "The March pilot was cancelled."
+            : "Lina leads the pilot.",
+        );
+      } else {
+        expect(page).toContain(schedule);
+        expect(page).toMatch(/Run the pilot in March\. \[R\d+\]/u);
+        expect(page).toContain("Lina leads the pilot.");
+        expect(drafts[1]).toContain(`lost their last citations: ${plan}`);
+      }
+    },
+  );
+
   it.each(["en", "zh-CN"] as const)(
     "uses %s for routing, meeting and entity prose",
     async (outputLanguage) => {

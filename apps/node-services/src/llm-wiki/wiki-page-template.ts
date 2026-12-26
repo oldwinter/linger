@@ -794,6 +794,7 @@ export function renderWikiPage(
   now = new Date(),
   newPageLanguage?: LlmWikiGenerateRequest["outputLanguage"],
   compilerModel?: string,
+  deletedRefs?: readonly string[],
 ): string {
   const definition = definitionFor(path);
   validate(payload, definition, references);
@@ -828,6 +829,7 @@ export function renderWikiPage(
         payload,
         previous ? priorPage(previous, references, published) : undefined,
         now.toISOString().slice(0, 10),
+        deletedRefs,
       )
     : undefined;
   const bodies =
@@ -1032,6 +1034,7 @@ function reconcileEntitySections(
   payload: Page,
   prior: PriorPage | undefined,
   date: string,
+  deletedRefs: readonly string[] = [],
 ): {
   bodies: Record<string, string>;
   items: Record<string, Item[]>;
@@ -1046,6 +1049,7 @@ function reconcileEntitySections(
    * added, merged or changed. Entries it left as they were do not count, or an
    * old history entry citing the same source would hide a dropped fact. */
   const writtenRefs = new Set<string>();
+  const editedItemRefs = new Set<string>();
   const keptSections = new Set<string>();
   // Summary issues of every section come back together, so one retry can fix
   // them all.
@@ -1138,6 +1142,10 @@ function reconcileEntitySections(
       let mergedAt: Item | undefined;
       for (const item of previous) {
         const input = operations.get(item.id);
+        // A merge consumes every input, even though it emits only one item.
+        // Explicit retractions have their own reason and release their refs.
+        if (input && "text" in input)
+          citedRefs(item.text).forEach((ref) => editedItemRefs.add(ref));
         if (!input) {
           result.push(item);
         } else if ("merge" in input) {
@@ -1193,6 +1201,20 @@ function reconcileEntitySections(
     issues.push(
       `${heading} lost citation markers ${dropped.join(", ")} from the text this write authored. The previous text cited them in:\n${lost.map((passage) => `  "${passage}"`).join("\n")}\nKeep each fact and its citation in a section you write or an entry you add or change, or list the ref in this section's "removed_refs" and say why in "reason".`,
     );
+  }
+  // A source may move within the page. Listing it only in frontmatter
+  // cannot replace the last inline citation for a surviving item.
+  if (editedItemRefs.size) {
+    const cited = new Set(Object.values(bodies).flatMap(citedRefs));
+    const lost = [...editedItemRefs].filter(
+      (ref) => !cited.has(ref) && !deletedRefs.includes(ref),
+    );
+    if (lost.length) {
+      evidenceIssue = true;
+      issues.push(
+        `Edited or merged items lost their last citations: ${lost.join(", ")}. Keep the citations with the facts, or retract obsolete items by ID with a reason.`,
+      );
+    }
   }
   if (issues.length) {
     const message = `Wiki page update: fix every issue below in your draft and resend it in full; keep the rest of the draft as it is.\n${issues.map((issue) => `- ${issue.replaceAll("\n", "\n  ")}`).join("\n")}`;
