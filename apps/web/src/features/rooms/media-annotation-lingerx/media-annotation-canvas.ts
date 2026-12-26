@@ -16,10 +16,16 @@ import {
   MAX_EXPORT_EDGE_PX,
   computeScaledDimensions,
 } from "./media-annotation-model";
+import {
+  burnIrreversibleMosaicMask,
+  computePixelRedactionRect,
+  stripPngMetadataChunks,
+} from "./media-annotation-redaction";
 import type {
   BoxAnnotation,
   MediaAnnotationItem,
   PinAnnotation,
+  RedactAnnotation,
 } from "./media-annotation-types";
 import { isCanvasSecurityError } from "./media-annotation-video-capture";
 
@@ -311,6 +317,9 @@ export async function renderAnnotatedImageFile({
     ctx.drawImage(source, 0, 0, width, height);
 
     const metrics = computeMarkerMetrics(width, height);
+    const redactions = annotations.filter(
+      (item): item is RedactAnnotation => item.kind === "redact",
+    );
     const boxes = annotations.filter(
       (item): item is BoxAnnotation => item.kind === "box",
     );
@@ -318,7 +327,18 @@ export async function renderAnnotatedImageFile({
       (item): item is PinAnnotation => item.kind === "pin",
     );
 
-    // Draw timestamp badge first using the single canonical export-space
+    // Burn irreversible privacy mosaic masks directly onto the pixel buffer
+    // before any overlays so original sensitive pixels are completely wiped.
+    for (const mask of redactions) {
+      burnIrreversibleMosaicMask(
+        ctx,
+        computePixelRedactionRect(mask, width, height),
+        width,
+        height,
+      );
+    }
+
+    // Draw timestamp badge next using the single canonical export-space
     // placement shared with live stage preview.
     if (timestampLabel) {
       const { pill } = resolveCanonicalTimestampPlacement({
@@ -358,7 +378,13 @@ export async function renderAnnotatedImageFile({
     if (!blob) {
       return { ok: false, reason: "export_failed" };
     }
-    const file = new File([blob], filename, {
+    let outputBlob = blob;
+    if (typeof blob.arrayBuffer === "function") {
+      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      const sanitizedBytes = stripPngMetadataChunks(rawBytes);
+      outputBlob = new Blob([sanitizedBytes], { type: "image/png" });
+    }
+    const file = new File([outputBlob], filename, {
       lastModified: Date.now(),
       type: "image/png",
     });

@@ -10,7 +10,10 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import type { CuaHumanTakeoverState } from "@/features/open-kitchen/open-kitchen-types";
+import type {
+  CuaHumanTakeoverHintCapsule,
+  CuaHumanTakeoverState,
+} from "@/features/open-kitchen/open-kitchen-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -28,6 +31,7 @@ import {
   stopCuaHumanControl,
   useCuaHumanTakeoverState,
 } from "./cua-human-takeover-store";
+import { CuaTakeoverHintCapsuleStrip } from "./cua-takeover-hint-capsule-strip";
 
 export interface CuaHumanTakeoverBannerProps {
   readonly className?: string;
@@ -38,6 +42,78 @@ export interface CuaHumanTakeoverBannerProps {
   readonly onResumeNow?: () => Promise<{ readonly ok: boolean }> | void;
   readonly onKeepControl?: () => Promise<{ readonly ok: boolean }> | void;
   readonly onStopControl?: () => Promise<{ readonly ok: boolean }> | void;
+  readonly onRememberCapsule?: (
+    capsule: CuaHumanTakeoverHintCapsule,
+  ) => Promise<{ readonly ok: boolean }> | void;
+  readonly onDismissCapsule?: (
+    capsule: CuaHumanTakeoverHintCapsule,
+  ) => Promise<{ readonly ok: boolean }> | void;
+}
+
+function CuaHumanTakeoverBannerActions({
+  controlsAvailable,
+  isCountdown,
+  isRunningListenerFault,
+  onKeep,
+  onResume,
+  onStop,
+  pendingAction,
+}: {
+  readonly controlsAvailable: boolean;
+  readonly isCountdown: boolean;
+  readonly isRunningListenerFault: boolean;
+  readonly onKeep: () => void;
+  readonly onResume: () => void;
+  readonly onStop: () => void;
+  readonly pendingAction: "resume" | "keep" | "stop" | null;
+}) {
+  const t = useT();
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-9 sm:pl-0">
+      {!isRunningListenerFault ? (
+        <Button
+          data-testid="cua-human-takeover-resume-btn"
+          data-voice-risk="never"
+          disabled={!controlsAvailable || pendingAction !== null}
+          loading={pendingAction === "resume"}
+          onClick={onResume}
+          size="compact"
+          tone="primary"
+        >
+          <Icon icon={PlayIcon} size={12} />
+          <span>{t(m.bannerResumeNowAction)}</span>
+        </Button>
+      ) : null}
+
+      {isCountdown ? (
+        <Button
+          data-testid="cua-human-takeover-keep-btn"
+          data-voice-risk="never"
+          disabled={!controlsAvailable || pendingAction !== null}
+          loading={pendingAction === "keep"}
+          onClick={onKeep}
+          size="compact"
+          tone="secondary"
+        >
+          <Icon icon={PauseIcon} size={12} />
+          <span>{t(m.bannerKeepControlAction)}</span>
+        </Button>
+      ) : (
+        <Button
+          data-testid="cua-human-takeover-stop-btn"
+          data-voice-risk="never"
+          disabled={!controlsAvailable || pendingAction !== null}
+          loading={pendingAction === "stop"}
+          onClick={onStop}
+          size="compact"
+          tone="danger"
+        >
+          <Icon icon={StopIcon} size={12} />
+          <span>{t(m.bannerStopControlAction)}</span>
+        </Button>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -47,7 +123,9 @@ export interface CuaHumanTakeoverBannerProps {
  */
 export function CuaHumanTakeoverBanner({
   className,
+  onDismissCapsule,
   onKeepControl,
+  onRememberCapsule,
   onResumeNow,
   onStopControl,
   roomId,
@@ -101,8 +179,24 @@ export function CuaHumanTakeoverBanner({
     };
   }, [isCountdown, anchorKey]);
 
-  if (!isVisible || !state || !view) {
+  const pendingCapsule = view?.pendingCapsule ?? null;
+
+  if ((!isVisible && !pendingCapsule) || !state || !view) {
     return null;
+  }
+
+  if (!isVisible && pendingCapsule) {
+    return (
+      <CuaTakeoverHintCapsuleStrip
+        key={pendingCapsule.capsuleId}
+        capsule={pendingCapsule}
+        className={className}
+        controlsAvailable={controlsAvailable}
+        onDismiss={onDismissCapsule}
+        onRemember={onRememberCapsule}
+        roomId={roomId}
+      />
+    );
   }
 
   const remainingMs = isCountdown
@@ -189,7 +283,7 @@ export function CuaHumanTakeoverBanner({
       : "listener_degraded"
     : view.status;
 
-  return (
+  const bannerSection = (
     <section
       aria-label={t(m.bannerAriaLabel)}
       className={cn(
@@ -253,66 +347,30 @@ export function CuaHumanTakeoverBanner({
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-9 sm:pl-0">
-          {!isRunningListenerFault ? (
-            <Button
-              data-testid="cua-human-takeover-resume-btn"
-              data-voice-risk="never"
-              disabled={!controlsAvailable || pendingAction !== null}
-              loading={pendingAction === "resume"}
-              onClick={() =>
-                void runAction(
-                  "resume",
-                  onResumeNow ??
-                    (() => resumeCuaHumanTakeoverNow(controlOptions)),
-                )
-              }
-              size="compact"
-              tone="primary"
-            >
-              <Icon icon={PlayIcon} size={12} />
-              <span>{t(m.bannerResumeNowAction)}</span>
-            </Button>
-          ) : null}
-
-          {isCountdown ? (
-            <Button
-              data-testid="cua-human-takeover-keep-btn"
-              data-voice-risk="never"
-              disabled={!controlsAvailable || pendingAction !== null}
-              loading={pendingAction === "keep"}
-              onClick={() =>
-                void runAction(
-                  "keep",
-                  onKeepControl ?? (() => keepCuaHumanControl(controlOptions)),
-                )
-              }
-              size="compact"
-              tone="secondary"
-            >
-              <Icon icon={PauseIcon} size={12} />
-              <span>{t(m.bannerKeepControlAction)}</span>
-            </Button>
-          ) : (
-            <Button
-              data-testid="cua-human-takeover-stop-btn"
-              data-voice-risk="never"
-              disabled={!controlsAvailable || pendingAction !== null}
-              loading={pendingAction === "stop"}
-              onClick={() =>
-                void runAction(
-                  "stop",
-                  onStopControl ?? (() => stopCuaHumanControl(controlOptions)),
-                )
-              }
-              size="compact"
-              tone="danger"
-            >
-              <Icon icon={StopIcon} size={12} />
-              <span>{t(m.bannerStopControlAction)}</span>
-            </Button>
-          )}
-        </div>
+        <CuaHumanTakeoverBannerActions
+          controlsAvailable={controlsAvailable}
+          isCountdown={isCountdown}
+          isRunningListenerFault={isRunningListenerFault}
+          onKeep={() =>
+            void runAction(
+              "keep",
+              onKeepControl ?? (() => keepCuaHumanControl(controlOptions)),
+            )
+          }
+          onResume={() =>
+            void runAction(
+              "resume",
+              onResumeNow ?? (() => resumeCuaHumanTakeoverNow(controlOptions)),
+            )
+          }
+          onStop={() =>
+            void runAction(
+              "stop",
+              onStopControl ?? (() => stopCuaHumanControl(controlOptions)),
+            )
+          }
+          pendingAction={pendingAction}
+        />
       </div>
 
       {isCountdown ? (
@@ -332,5 +390,24 @@ export function CuaHumanTakeoverBanner({
         </div>
       ) : null}
     </section>
+  );
+
+  if (!pendingCapsule) {
+    return bannerSection;
+  }
+
+  return (
+    <>
+      {bannerSection}
+      <CuaTakeoverHintCapsuleStrip
+        key={pendingCapsule.capsuleId}
+        capsule={pendingCapsule}
+        className={className}
+        controlsAvailable={controlsAvailable}
+        onDismiss={onDismissCapsule}
+        onRemember={onRememberCapsule}
+        roomId={roomId}
+      />
+    </>
   );
 }

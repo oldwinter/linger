@@ -128,7 +128,11 @@ afterEach(() => {
 describe("runtime-slash copy & i18n discipline", () => {
   it("contains zero developer jargon in English messages and isolated zh-CN shard", () => {
     for (const [key, msg] of Object.entries(runtimeSlashMessages)) {
-      const enText = translate(msg, { command: "voice", name: "custom" });
+      const enText = translate(msg, {
+        command: "voice",
+        duration: "00m 42s",
+        name: "custom",
+      });
       expect(
         enText,
         `English message ${key} contains forbidden jargon`,

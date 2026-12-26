@@ -25,15 +25,15 @@ const val INFER_PACK_HEXAGON_SPLIT_NAME: String = "infer_pack_hexagon_arm64"
 const val NATIVE_PACK_MIN_PAGE_ALIGN_BYTES: Int = 16_384
 
 /** Pinned upstream `oldwinter/linger-infer-android` engine version for `infer_pack_base_arm64`. */
-const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.1.0"
+const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.2.0"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball URL for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_URL: String =
-    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/linger-infer-android-0.1.0-arm64-v8a.tar.gz"
+    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/linger-infer-android-0.2.0-arm64-v8a.tar.gz"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball SHA-256 for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256: String =
-    "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+    "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e"
 
 /** Maximum allowed download size for an inference native pack Split APK (128 MiB). */
 const val NATIVE_PACK_MAX_DOWNLOAD_BYTES: Long = 128L * 1024L * 1024L
@@ -97,7 +97,7 @@ data class NativePackSpec(
             requiredLibraryNames = listOf("linger_infer", "linger_infer_jni"),
             supportedAbis = listOf("arm64-v8a"),
             minAndroidApi = 29,
-            estimatedBytes = 66_073_082L,
+            estimatedBytes = 69_128_726L,
             maxDownloadBytes = NATIVE_PACK_MAX_DOWNLOAD_BYTES,
             engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
             pinnedEngineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,

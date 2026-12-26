@@ -62,6 +62,14 @@ type Options struct {
 	// HumanTakeoverMonitor optionally overrides the platform physical input
 	// monitor (used by tests to inject deterministic or no-op monitors).
 	HumanTakeoverMonitor uiruntime.InputMonitor
+	// HumanTakeoverBoundarySnapshotter optionally overrides read-only boundary
+	// AX snapshot capture for takeover demonstration capsules.
+	HumanTakeoverBoundarySnapshotter func(ctx context.Context, op uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error)
+	// HumanTakeoverCapsuleSummarizer optionally supplies a local background
+	// small-model summarizer for privacy-cleared AX diffs.
+	HumanTakeoverCapsuleSummarizer func(ctx context.Context, req uiruntime.TakeoverSummaryRequest) (string, error)
+	// HumanTakeoverPrivacyExclusions seeds #1952 Privacy Shield exclusions.
+	HumanTakeoverPrivacyExclusions []uiruntime.PrivacyExclusionRule
 }
 
 // defaultHumanTakeoverMonitorFn is nil in production binaries (using the real
@@ -189,13 +197,25 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	browserEnvMu       sync.Mutex
+	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
+	// environment deletion against concurrent launches, cookie imports, and
+	// visited-site writes. Lock order:
+	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu    sync.Mutex
+	browserEnvLocks     map[string]*sync.RWMutex
+	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
 	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
 	// hosts the cross-platform throttled CUA Watch PiP feed.
 	cuaPip *cuaPipController
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
-	humanTakeover      *uiruntime.HumanTakeoverController
-	humanTakeoverUnsub func()
+	humanTakeover          *uiruntime.HumanTakeoverController
+	humanTakeoverUnsub     func()
+	takeoverBoundaryMu     sync.Mutex
+	takeoverBoundaries     map[string]uiruntime.TakeoverBoundarySnapshot
+	takeoverRoomWorkspaces map[string]string
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -236,6 +256,11 @@ func New(options Options) (*Manager, error) {
 		Monitor:             htMonitor,
 		OnStopControl:       m.handleHumanTakeoverStop,
 		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
+		BoundarySnapshotter: m.captureTakeoverBoundarySnapshot,
+		CapsuleSummarizer:   options.HumanTakeoverCapsuleSummarizer,
+		PrivacyExclusions:   options.HumanTakeoverPrivacyExclusions,
+		WorkspaceResolver:   m.resolveTakeoverHintsWorkspaceDir,
+		OnHintRemembered:    m.recordRememberedTakeoverHintsWorkspace,
 	})
 	initSucceeded := false
 	defer func() {
@@ -386,6 +411,7 @@ type operation struct {
 	preview       *workspacePreview
 	nativeBrowser *nativeBrowser
 	nativeProxy   *nativeCDPProxy
+	browserEnvID  string
 	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.
@@ -639,10 +665,11 @@ func (op *operation) ensureHumanTakeoverActive() string {
 			opID = strings.TrimSpace(op.label)
 		}
 		meta := uiruntime.HumanTakeoverOperation{
-			OperationID: opID,
-			RoomID:      strings.TrimSpace(op.spec.ScopeID),
-			RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
-			AgentID:     strings.TrimSpace(op.spec.AgentID),
+			OperationID:  opID,
+			RoomID:       strings.TrimSpace(op.spec.ScopeID),
+			RunRef:       strings.TrimSpace(op.spec.ExecutionRunRef),
+			AgentID:      strings.TrimSpace(op.spec.AgentID),
+			WorkspaceDir: strings.TrimSpace(op.spec.ContextWorkspaceDir()),
 		}
 		op.mu.Unlock()
 
@@ -1326,13 +1353,13 @@ func describeBrowserMode(tools []tool, userChrome, chromeRequired, connectable b
 	}
 	for index := range tools {
 		if tools[index].Name == "browser_navigate" || tools[index].Name == "browser_tabs" {
-			tools[index].Description += note
+			tools[index].Description += note + browserEnvToolNote
 		}
 		if tools[index].Name == "browser_navigate" {
 			tools[index].Description += siteSkillNote
 		}
 	}
-	return tools
+	return attachBrowserEnvToToolSchemas(tools)
 }
 
 // siteSkillNote leaves the choice of tools on a site to a Skill written for
