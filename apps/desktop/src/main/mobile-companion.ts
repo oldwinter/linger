@@ -1,3 +1,4 @@
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -38,6 +39,7 @@ import {
 import { MdnsResponder } from "./companion/mdns.js";
 import {
   discoverAddresses,
+  mergeManualVirtualNetHosts,
   normalizeCustomHost,
   type DiscoveredAddresses,
 } from "./companion/network.js";
@@ -528,6 +530,7 @@ export class MobileCompanionModule implements Module {
       addresses: {
         lan: addresses.lan,
         tailscale: addresses.tailscale,
+        vpn: addresses.vpn ?? [],
       },
       reachableUrls,
       ...(listenPort !== undefined ? { listenPort } : {}),
@@ -737,6 +740,55 @@ export class MobileCompanionModule implements Module {
     return this.#gateway !== undefined;
   }
 
+  async refreshManualVirtualNetHosts(): Promise<void> {
+    if (this.#stopping || !this.#started) return;
+    await this.#enqueueReconcile(async () => {
+      if (this.#stopping) return;
+      this.#gateway?.invalidateAddressCache();
+      const cfg = this.#config();
+      if (
+        cfg.tls &&
+        (this.#tlsMaterial !== undefined || this.#effectivelyEnabled())
+      ) {
+        const manualHosts = this.#manualVirtualNetHosts();
+        const extraIpAddresses = manualHosts.filter(
+          (host) => net.isIP(host) > 0,
+        );
+        const extraDnsNames = [
+          ...this.#tailscaleDnsNames,
+          ...manualHosts.filter((host) => net.isIP(host) === 0),
+        ];
+        const prevCertPem = this.#tlsMaterial?.certPem;
+        try {
+          const updated = ensureTlsMaterial(this.#companionDir, {
+            hostname: os.hostname(),
+            ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+            ...(extraDnsNames.length > 0 ? { extraDnsNames } : {}),
+            ...(extraIpAddresses.length > 0 ? { extraIpAddresses } : {}),
+          });
+          this.#tlsMaterial = updated;
+          if (
+            this.#effectivelyEnabled() &&
+            (updated.certPem !== prevCertPem || !this.#gateway?.running())
+          ) {
+            await this.#stopGateway();
+            if (!this.#stopping) {
+              await this.#startGateway();
+            }
+          }
+        } catch (error) {
+          this.#ctx?.log.warn("companion.tls_refresh_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (!this.#stopping) {
+        this.#updateMdnsAnnouncement();
+        this.#pushState();
+      }
+    });
+  }
+
   #reconcileGateway(): Promise<void> {
     return this.#enqueueReconcile(async () => {
       if (!this.#effectivelyEnabled()) {
@@ -774,13 +826,18 @@ export class MobileCompanionModule implements Module {
     }
 
     if (cfg.tls) {
+      const manualHosts = this.#manualVirtualNetHosts();
+      const extraIpAddresses = manualHosts.filter((host) => net.isIP(host) > 0);
+      const extraDnsNames = [
+        ...this.#tailscaleDnsNames,
+        ...manualHosts.filter((host) => net.isIP(host) === 0),
+      ];
       try {
         this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
           hostname: os.hostname(),
           ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
-          ...(this.#tailscaleDnsNames.length > 0
-            ? { extraDnsNames: this.#tailscaleDnsNames }
-            : {}),
+          ...(extraDnsNames.length > 0 ? { extraDnsNames } : {}),
+          ...(extraIpAddresses.length > 0 ? { extraIpAddresses } : {}),
         });
       } catch (error) {
         this.#lastError =
@@ -804,7 +861,9 @@ export class MobileCompanionModule implements Module {
       getHostName: () => this.#hostName(),
       desktopVersion: this.#options.version,
       ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+      getAddresses: () => this.#discoverAddresses(),
       getTailscaleDnsNames: () => this.#tailscaleDnsNames,
+      getManualVirtualNetHosts: () => this.#manualVirtualNetHosts(),
       getTeamHubBaseUrl: () => this.#teamHubBaseUrl(),
       getDocumentRuntimeUrl: () => this.#documentRuntimeUrl(),
       getStatusSnapshot: () => this.#runtimeStatusSnapshot(),
@@ -923,17 +982,54 @@ export class MobileCompanionModule implements Module {
     );
   }
 
+  #manualVirtualNetHosts(): readonly string[] {
+    return this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+  }
+
   #discoverAddresses(): DiscoveredAddresses {
-    return this.#options.discoverAddresses
+    const base = this.#options.discoverAddresses
       ? this.#options.discoverAddresses()
       : discoverAddresses();
+    const manualHosts = this.#manualVirtualNetHosts();
+    if (manualHosts.length === 0) {
+      return {
+        ...base,
+        vpn: base.vpn ?? [],
+      };
+    }
+    const merged = mergeManualVirtualNetHosts(
+      {
+        lan: base.lan,
+        tailscale: base.tailscale,
+        vpn: base.vpn ?? [],
+      },
+      manualHosts,
+    );
+    const mergedIps = [...merged.tailscale, ...merged.vpn].filter(
+      (host) => net.isIP(host) > 0,
+    );
+    return {
+      lan: merged.lan,
+      ...(base.lanCidrs ? { lanCidrs: base.lanCidrs } : {}),
+      tailscale: merged.tailscale,
+      autoTailscale: base.autoTailscale ?? base.tailscale,
+      vpn: merged.vpn,
+      autoVpn: base.autoVpn ?? base.vpn ?? [],
+      ...(base.vpnCidrs ? { vpnCidrs: base.vpnCidrs } : {}),
+      allIps: Array.from(new Set([...base.allIps, ...mergedIps])),
+    };
   }
 
   #reachableHost(
     cfg: MobileCompanionConfigState,
     addresses: DiscoveredAddresses,
   ): string | undefined {
-    return cfg.customHost ?? addresses.lan[0] ?? addresses.tailscale[0];
+    return (
+      cfg.customHost ??
+      addresses.lan[0] ??
+      addresses.tailscale[0] ??
+      addresses.vpn?.[0]
+    );
   }
 
   #reachableUrls(
@@ -947,6 +1043,7 @@ export class MobileCompanionModule implements Module {
       ...(cfg.customHost ? [cfg.customHost] : []),
       ...addresses.lan,
       ...addresses.tailscale,
+      ...(addresses.vpn ?? []),
     ];
     const seen = new Set<string>();
     const urls: string[] = [];

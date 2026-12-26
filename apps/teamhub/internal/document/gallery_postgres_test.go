@@ -531,3 +531,407 @@ func TestLibraryGalleryPostgresCursorPagination65Items(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryGalleryPostgresRestoreAndHiddenOnlyIsolation(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	env := seedGalleryFixture(t, pool)
+	ctx := t.Context()
+
+	baseTime := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+
+	// Tenant 1 images.
+	genShared := env.putAndPostImage("msg_r_gen_shared", env.roomPub, true, "shared-one.png", "image/png", encodeTestPNG(t, 320, 240), baseTime.Add(1*time.Minute), 1)
+	upShared := env.putAndPostImage("msg_r_up_shared", env.roomPub, false, "shared-two.jpg", "image/jpeg", encodeTestJPEG(t, 640, 480), baseTime.Add(2*time.Minute), 2)
+	genThread := env.putAndPostImage("msg_r_gen_thread", env.threadPub, true, "thread-three.webp", "image/webp", buildTestWebPVP8X(256, 512), baseTime.Add(3*time.Minute), 3)
+	genPriv := env.putAndPostImage("msg_r_gen_priv", env.roomPrivA, true, "alice-private.png", "image/png", encodeTestPNG(t, 800, 600), baseTime.Add(4*time.Minute), 4)
+	svgDoc := env.putAndPostImage("msg_r_svg", env.roomPub, true, "vector.svg", "image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), baseTime.Add(5*time.Minute), 5)
+
+	// Seed Tenant 2 with Account C to prove strict cross-tenant isolation.
+	tenant2 := "tenant_gallery_2"
+	accountC := "account_gallery_c"
+	actorCT2 := "actor_gallery_c_t2"
+	agentT2 := "actor_gallery_agent_t2"
+	roomT2 := "room_gallery_t2"
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES($1, 'carol@example.test', 'hash_c')`, accountC)
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
+		($1, $2, 'human', 'Carol T2', $3, NULL),
+		($4, $2, 'agent', 'Artist T2', NULL, 'artist_t2')`,
+		actorCT2, tenant2, accountC, agentT2)
+	mustExec(`INSERT INTO agent_registrations(
+		actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+		created_by_actor_id, computer_id, local_runtime_type, workspace_grant_id
+	) VALUES($1, $2, 'agm_gallery_artist_t2', 'active', 'Generate images', 'local/mflux', $3, 'comp_gallery_2', 'codex', 'grant_gallery_2')`,
+		agentT2, tenant2, actorCT2)
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES($1, $2, 'Tenant 2 Studio', $3)`,
+		roomT2, tenant2, actorCT2)
+	for _, actorID := range []string{actorCT2, agentT2} {
+		mustExec(`INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+			VALUES($1, $2, $3, 'member', $4, $5)`,
+			roomT2, tenant2, actorID, actorCT2, "epoch_t2_"+actorID)
+	}
+	envT2 := &gallerySeedEnv{
+		t:        t,
+		ctx:      ctx,
+		pool:     pool,
+		objects:  env.objects,
+		svc:      env.svc,
+		tenantID: tenant2,
+		accountA: accountC,
+		actorA:   actorCT2,
+		agentID:  agentT2,
+		roomPub:  roomT2,
+	}
+	t2Image := envT2.putAndPostImage("msg_t2_img", roomT2, true, "tenant2-art.png", "image/png", encodeTestPNG(t, 400, 300), baseTime.Add(6*time.Minute), 6)
+
+	// 1. Single hide -> disappears from default -> visible in hidden_only=true -> restore (restored=true) -> second restore (restored=false).
+	initial, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil || initial.TotalCount != 4 || initial.HiddenCount != 0 {
+		t.Fatalf("initial alice=%+v err=%v want total=4 hidden=0", initial, err)
+	}
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genShared.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("alice hide genShared: %v", err)
+	}
+
+	afterHide, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil || afterHide.TotalCount != 3 || afterHide.HiddenCount != 1 {
+		t.Fatalf("after hide alice=%+v err=%v want total=3 hidden=1", afterHide, err)
+	}
+	// Even under a narrower filter (origin=uploaded), hidden_count reports all accessible hidden images in tenant.
+	filteredVisible, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginUploaded, Limit: 30,
+	})
+	if err != nil || filteredVisible.TotalCount != 1 || filteredVisible.HiddenCount != 1 {
+		t.Fatalf("filtered visible=%+v err=%v want total=1 hidden=1", filteredVisible, err)
+	}
+
+	hiddenPage, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || hiddenPage.TotalCount != 1 || hiddenPage.HiddenCount != 1 || len(hiddenPage.Items) != 1 || hiddenPage.Items[0].DocumentVersionID != genShared.DocumentVersionID {
+		t.Fatalf("hidden_only page=%+v err=%v want genShared", hiddenPage, err)
+	}
+	if len(hiddenPage.Rooms) != 1 || hiddenPage.Rooms[0].ID != env.roomPub || hiddenPage.Rooms[0].ImageCount != 1 {
+		t.Fatalf("hidden_only rooms=%+v want Shared Studio count=1", hiddenPage.Rooms)
+	}
+
+	// Restore first time -> restored=true.
+	restored1, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genShared.DocumentVersionID,
+	})
+	if err != nil || !restored1.Restored || restored1.DocumentVersionID != genShared.DocumentVersionID {
+		t.Fatalf("restore 1=%+v err=%v want restored=true", restored1, err)
+	}
+	// Default list restored, hidden_only empty, hidden_count=0.
+	afterRestore, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil || afterRestore.TotalCount != 4 || afterRestore.HiddenCount != 0 {
+		t.Fatalf("after restore=%+v err=%v want total=4 hidden=0", afterRestore, err)
+	}
+	hiddenEmpty, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || hiddenEmpty.TotalCount != 0 || hiddenEmpty.HiddenCount != 0 || len(hiddenEmpty.Items) != 0 {
+		t.Fatalf("hidden_only after restore=%+v err=%v want empty", hiddenEmpty, err)
+	}
+	// Second restore is idempotent -> restored=false.
+	restored2, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genShared.DocumentVersionID,
+	})
+	if err != nil || restored2.Restored || restored2.DocumentVersionID != genShared.DocumentVersionID {
+		t.Fatalf("restore 2=%+v err=%v want restored=false", restored2, err)
+	}
+
+	// 2. Multi-account and cross-tenant isolation across clear / restore-all / restore / hidden_only.
+	// Alice hides genPriv in Tenant 1 and Carol hides t2Image in Tenant 2.
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genPriv.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("alice hide genPriv: %v", err)
+	}
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: accountC, TenantID: tenant2, DocumentVersionID: t2Image.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("carol hide t2Image: %v", err)
+	}
+
+	// Bob clears all 3 visible images in Tenant 1 -> hidden_only=true returns all 3 -> restore-all returns 3 -> second restore-all returns 0.
+	bobCleared, err := env.svc.ClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll,
+	})
+	if err != nil || bobCleared.HiddenCount != 3 {
+		t.Fatalf("bob clear=%+v err=%v want 3", bobCleared, err)
+	}
+	bobHidden, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || bobHidden.TotalCount != 3 || bobHidden.HiddenCount != 3 || len(bobHidden.Items) != 3 {
+		t.Fatalf("bob hidden_only=%+v err=%v want 3", bobHidden, err)
+	}
+	// Verify room filter works under hidden_only=true for Bob (matches shared + thread = 3; non-member private room = 0).
+	bobHiddenPrivFilter, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll, RoomID: env.roomPrivA, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || bobHiddenPrivFilter.TotalCount != 0 || len(bobHiddenPrivFilter.Items) != 0 || bobHiddenPrivFilter.HiddenCount != 3 {
+		t.Fatalf("bob hidden_only priv filter=%+v err=%v", bobHiddenPrivFilter, err)
+	}
+	// Bob restore-all restores exactly 3 and MUST NOT affect Alice in Tenant 1 or Carol in Tenant 2.
+	bobRestoreAll1, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID,
+	})
+	if err != nil || bobRestoreAll1.RestoredCount != 3 {
+		t.Fatalf("bob restore-all 1=%+v err=%v want 3", bobRestoreAll1, err)
+	}
+	bobRestoreAll2, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID,
+	})
+	if err != nil || bobRestoreAll2.RestoredCount != 0 {
+		t.Fatalf("bob restore-all 2=%+v err=%v want 0", bobRestoreAll2, err)
+	}
+	// Alice's hidden item in Tenant 1 and Carol's hidden item in Tenant 2 MUST still be hidden!
+	aliceT1Hidden, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || aliceT1Hidden.TotalCount != 1 || aliceT1Hidden.Items[0].DocumentVersionID != genPriv.DocumentVersionID {
+		t.Fatalf("alice T1 hidden after bob restore-all=%+v err=%v", aliceT1Hidden, err)
+	}
+	carolT2Hidden, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: accountC, TenantID: tenant2, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || carolT2Hidden.TotalCount != 1 || carolT2Hidden.Items[0].DocumentVersionID != t2Image.DocumentVersionID {
+		t.Fatalf("carol T2 hidden after bob restore-all=%+v err=%v", carolT2Hidden, err)
+	}
+	// Alice restore-all in Tenant 1 MUST NOT affect Carol's hidden item in Tenant 2!
+	aliceT1RestoreAll, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID,
+	})
+	if err != nil || aliceT1RestoreAll.RestoredCount != 1 {
+		t.Fatalf("alice T1 restore-all=%+v err=%v want 1", aliceT1RestoreAll, err)
+	}
+	carolT2StillHidden, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: accountC, TenantID: tenant2, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || carolT2StillHidden.TotalCount != 1 || carolT2StillHidden.HiddenCount != 1 {
+		t.Fatalf("carol T2 hidden after T1 restore-all=%+v err=%v want 1", carolT2StillHidden, err)
+	}
+	// Carol restore-all in Tenant 2 restores 1 cleanly and leaves Tenant 1 untouched.
+	carolT2RestoreAll, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: accountC, TenantID: tenant2,
+	})
+	if err != nil || carolT2RestoreAll.RestoredCount != 1 {
+		t.Fatalf("carol T2 restore-all=%+v err=%v want 1", carolT2RestoreAll, err)
+	}
+
+	// 3. Fail-Closed on unauthorized, cross-tenant, nonexistent, and non-raster SVG document versions.
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountB, TenantID: env.tenantID, DocumentVersionID: genPriv.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("bob restore alice private err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: t2Image.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant restore (T1->T2 doc) err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: accountC, TenantID: tenant2, DocumentVersionID: genShared.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant restore (T2->T1 doc) err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: "doc_ver_nonexistent",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("nonexistent restore err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: svgDoc.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("svg restore err=%v want ErrNotFound", err)
+	}
+	// Non-member account in Tenant 2 fails closed on restore-all and hidden_only too.
+	if _, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB, TenantID: tenant2,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("non-member restore-all err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: tenant2, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("non-member hidden_only err=%v want ErrNotFound", err)
+	}
+
+	// 4. Permission revocation: Bob hides upShared and genThread, then is removed from Shared Studio.
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountB, TenantID: env.tenantID, DocumentVersionID: upShared.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("bob hide upShared: %v", err)
+	}
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountB, TenantID: env.tenantID, DocumentVersionID: genThread.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("bob hide genThread: %v", err)
+	}
+	bobBeforeRevoke, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || bobBeforeRevoke.TotalCount != 2 || bobBeforeRevoke.HiddenCount != 2 {
+		t.Fatalf("bob hidden before revoke=%+v err=%v want 2", bobBeforeRevoke, err)
+	}
+
+	// Remove Bob from Shared Studio.
+	mustExec(`DELETE FROM room_members WHERE room_id = $1 AND actor_id = $2`, env.roomPub, env.actorB)
+
+	bobHiddenAfterRevoke, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || bobHiddenAfterRevoke.TotalCount != 0 || bobHiddenAfterRevoke.HiddenCount != 0 || len(bobHiddenAfterRevoke.Items) != 0 {
+		t.Fatalf("revoked room leak in hidden_only: %+v err=%v", bobHiddenAfterRevoke, err)
+	}
+	bobDefaultAfterRevoke, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil || bobDefaultAfterRevoke.TotalCount != 0 || bobDefaultAfterRevoke.HiddenCount != 0 {
+		t.Fatalf("revoked room leak in hidden_count: %+v err=%v", bobDefaultAfterRevoke, err)
+	}
+	// Bob CANNOT restore the revoked image version (Fail-Closed 404).
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountB, TenantID: env.tenantID, DocumentVersionID: upShared.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("bob restore revoked image err=%v want ErrNotFound", err)
+	}
+	// Bob restore-all returns 0 (does not leak existence of revoked hidden items) and cleans stale tombstones.
+	bobRevokedRestoreAll, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB, TenantID: env.tenantID,
+	})
+	if err != nil || bobRevokedRestoreAll.RestoredCount != 0 {
+		t.Fatalf("bob restore-all after revoke=%+v err=%v want 0", bobRevokedRestoreAll, err)
+	}
+
+	// 5. Trashed document is excluded from hidden_only, hidden_count, and restore.
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genPriv.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("alice hide genPriv before trash: %v", err)
+	}
+	mustExec(`UPDATE documents SET status = 'trashed' WHERE id = $1`, genPriv.DocumentID)
+	aliceTrashedHidden, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, HiddenOnly: true, Limit: 30,
+	})
+	if err != nil || aliceTrashedHidden.TotalCount != 0 || aliceTrashedHidden.HiddenCount != 0 || len(aliceTrashedHidden.Items) != 0 {
+		t.Fatalf("trashed document leaked in hidden_only: %+v err=%v", aliceTrashedHidden, err)
+	}
+	if _, err := env.svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: genPriv.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("restore trashed document err=%v want ErrNotFound", err)
+	}
+}
+
+func TestLibraryGalleryPostgresHiddenOnlyCursorPagination65Items(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	env := seedGalleryFixture(t, pool)
+	ctx := t.Context()
+
+	baseTime := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	pngBytes := encodeTestPNG(t, 120, 90)
+	const totalItems = 65
+	for i := 0; i < totalItems; i++ {
+		ts := baseTime.Add(time.Duration(i/2) * time.Second)
+		env.putAndPostImage(
+			fmt.Sprintf("msg_hidden_page_%03d", i),
+			env.roomPub,
+			true,
+			fmt.Sprintf("hidden-%03d.png", i),
+			"image/png",
+			pngBytes,
+			ts,
+			int64(200+i),
+		)
+	}
+
+	cleared, err := env.svc.ClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll,
+	})
+	if err != nil || cleared.HiddenCount != totalItems {
+		t.Fatalf("clear 65 items=%+v err=%v", cleared, err)
+	}
+
+	seen := make(map[string]struct{}, totalItems)
+	var collected []GalleryItem
+	cursor := ""
+	firstNextCursor := ""
+	pages := 0
+	for {
+		page, err := env.svc.ListGallery(ctx, ListGalleryInput{
+			AccountID:  env.accountA,
+			TenantID:   env.tenantID,
+			Origin:     GalleryOriginGenerated,
+			HiddenOnly: true,
+			Cursor:     cursor,
+			Limit:      30,
+		})
+		if err != nil {
+			t.Fatalf("hidden_only page %d error: %v", pages, err)
+		}
+		if page.TotalCount != totalItems || page.HiddenCount != totalItems {
+			t.Fatalf("hidden_only page %d total=%d hidden=%d want %d", pages, page.TotalCount, page.HiddenCount, totalItems)
+		}
+		for _, item := range page.Items {
+			if _, dup := seen[item.DocumentVersionID]; dup {
+				t.Fatalf("duplicate version across hidden_only pages: %s", item.DocumentVersionID)
+			}
+			seen[item.DocumentVersionID] = struct{}{}
+			collected = append(collected, item)
+		}
+		if pages == 0 {
+			firstNextCursor = page.NextCursor
+		}
+		pages++
+		if !page.HasMore {
+			break
+		}
+		if page.NextCursor == "" {
+			t.Fatal("HasMore=true with empty NextCursor")
+		}
+		cursor = page.NextCursor
+	}
+	if pages != 3 {
+		t.Fatalf("hidden_only pages=%d want 3 (30+30+5)", pages)
+	}
+	if len(collected) != totalItems {
+		t.Fatalf("hidden_only collected=%d want %d", len(collected), totalItems)
+	}
+	for i := 1; i < len(collected); i++ {
+		prev := collected[i-1]
+		curr := collected[i]
+		if curr.CreatedAt.After(prev.CreatedAt) ||
+			(curr.CreatedAt.Equal(prev.CreatedAt) && curr.DocumentVersionID >= prev.DocumentVersionID) {
+			t.Fatalf("hidden_only out of strict descending order at %d: prev=(%s,%s) curr=(%s,%s)",
+				i, prev.CreatedAt, prev.DocumentVersionID, curr.CreatedAt, curr.DocumentVersionID)
+		}
+	}
+
+	// Cursor from hidden_only=true MUST be rejected when replayed with hidden_only=false.
+	if _, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID:  env.accountA,
+		TenantID:   env.tenantID,
+		Origin:     GalleryOriginGenerated,
+		HiddenOnly: false,
+		Cursor:     firstNextCursor,
+		Limit:      30,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("cross-mode cursor err=%v want ErrInvalidInput", err)
+	}
+}

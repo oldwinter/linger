@@ -7,9 +7,11 @@ import {
   CodeIcon,
   CommandLineIcon,
   File01Icon,
+  GitForkIcon,
   Image01Icon,
   InformationCircleIcon,
   SparklesIcon,
+  Undo02Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
@@ -646,8 +648,18 @@ interface ConversationV2ItemRowProps {
   readonly simple: boolean;
   readonly pendingSubagentIds?: ReadonlySet<string>;
   readonly turnSummary?: AssistantTurnSummary;
+  readonly rewindPointMessageIds?: ReadonlySet<string>;
+  readonly canBranchTurns?: boolean;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
+  readonly onRequestRewind?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
+  readonly onRequestBranch?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
 }
 
 const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
@@ -657,8 +669,12 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
   simple,
   pendingSubagentIds,
   turnSummary,
+  rewindPointMessageIds,
+  canBranchTurns = false,
   onOpenLightbox,
   onInspectSubagent,
+  onRequestRewind,
+  onRequestBranch,
 }: ConversationV2ItemRowProps) {
   const t = useT();
   const images = Array.isArray(item.images) ? item.images : [];
@@ -731,7 +747,16 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
     }
     case "user":
     case "assistant":
-    default:
+    default: {
+      const canRewindTurn = Boolean(
+        item.kind === "user" &&
+        onRequestRewind &&
+        rewindPointMessageIds?.has(item.id),
+      );
+      const canBranchTurn = Boolean(
+        item.kind === "user" && onRequestBranch && canBranchTurns && item.id,
+      );
+      const turnPreview = item.text.trim().slice(0, 48) || item.id;
       return (
         <li
           className={cn(
@@ -771,9 +796,45 @@ const ConversationV2ItemRow = memo(function ConversationV2ItemRow({
               ))}
             </div>
           ) : null}
+          {canRewindTurn || canBranchTurn ? (
+            <div
+              className="mt-0.5 flex flex-wrap items-center justify-end gap-1"
+              data-testid={`herdr-turn-actions-${item.id}`}
+            >
+              {canRewindTurn ? (
+                <button
+                  aria-label={t(ux.rewindTurnTarget, { preview: turnPreview })}
+                  className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card/90 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid={`herdr-turn-rewind-${item.id}`}
+                  onClick={(event) =>
+                    onRequestRewind?.(item, event.currentTarget)
+                  }
+                  type="button"
+                >
+                  <Icon icon={Undo02Icon} size={11} />
+                  <span>{t(ux.rewindTurnAction)}</span>
+                </button>
+              ) : null}
+              {canBranchTurn ? (
+                <button
+                  aria-label={t(ux.branchTurnTarget, { preview: turnPreview })}
+                  className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card/90 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid={`herdr-turn-branch-${item.id}`}
+                  onClick={(event) =>
+                    onRequestBranch?.(item, event.currentTarget)
+                  }
+                  type="button"
+                >
+                  <Icon icon={GitForkIcon} size={11} />
+                  <span>{t(ux.branchTurnAction)}</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {turnFooter}
         </li>
       );
+    }
   }
 });
 
@@ -785,8 +846,18 @@ interface ItemsSegmentListProps {
   readonly client: HerdrCoreClient;
   readonly simple: boolean;
   readonly pendingSubagentIds?: ReadonlySet<string>;
+  readonly rewindPointMessageIds?: ReadonlySet<string>;
+  readonly canBranchTurns?: boolean;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
+  readonly onRequestRewind?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
+  readonly onRequestBranch?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
 }
 
 export const SettledItemsList = memo(function SettledItemsList({
@@ -797,20 +868,28 @@ export const SettledItemsList = memo(function SettledItemsList({
   client,
   simple,
   pendingSubagentIds,
+  rewindPointMessageIds,
+  canBranchTurns,
   onOpenLightbox,
   onInspectSubagent,
+  onRequestRewind,
+  onRequestBranch,
 }: ItemsSegmentListProps) {
   return (
     <>
       {items.map((item, offset) => (
         <ConversationV2ItemRow
           assistantLabel={assistantLabel}
+          canBranchTurns={canBranchTurns}
           client={client}
           item={item}
           key={item.id}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          onRequestBranch={onRequestBranch}
+          onRequestRewind={onRequestRewind}
           pendingSubagentIds={pendingSubagentIds}
+          rewindPointMessageIds={rewindPointMessageIds}
           simple={simple}
           turnSummary={turnSummaries.get(baseIndex + offset)}
         />
@@ -828,10 +907,20 @@ export interface ConversationV2TimelineProps {
   readonly client: HerdrCoreClient;
   readonly simple: boolean;
   readonly pendingSubagentIds?: ReadonlySet<string>;
+  readonly rewindPointMessageIds?: ReadonlySet<string>;
+  readonly canBranchTurns?: boolean;
   readonly optimisticBubbles?: readonly OptimisticSentBubble[];
   readonly fallbackTimestampMs?: number | null;
   readonly onOpenLightbox: (payload: LightboxImageState) => void;
   readonly onInspectSubagent?: (toolId: string, role?: string) => void;
+  readonly onRequestRewind?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
+  readonly onRequestBranch?: (
+    item: HerdrCoreConversationItem,
+    triggerEl: HTMLElement,
+  ) => void;
 }
 
 /**
@@ -848,10 +937,14 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
   client,
   simple,
   pendingSubagentIds,
+  rewindPointMessageIds,
+  canBranchTurns = false,
   optimisticBubbles,
   fallbackTimestampMs,
   onOpenLightbox,
   onInspectSubagent,
+  onRequestRewind,
+  onRequestBranch,
 }: ConversationV2TimelineProps) {
   const t = useT();
   const assistantLabel = formatV2AgentName(agent, t(m.conversationAssistant));
@@ -886,11 +979,15 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
         <SettledItemsList
           assistantLabel={assistantLabel}
           baseIndex={0}
+          canBranchTurns={canBranchTurns}
           client={client}
           items={settled}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          onRequestBranch={onRequestBranch}
+          onRequestRewind={onRequestRewind}
           pendingSubagentIds={pendingSubagentIds}
+          rewindPointMessageIds={rewindPointMessageIds}
           simple={simple}
           turnSummaries={settledTurnSummaries}
         />
@@ -899,12 +996,16 @@ export const ConversationV2Timeline = memo(function ConversationV2Timeline({
       {live.map((item, offset) => (
         <ConversationV2ItemRow
           assistantLabel={assistantLabel}
+          canBranchTurns={canBranchTurns}
           client={client}
           item={item}
           key={item.id || `live-${liveStartIndex + offset}`}
           onInspectSubagent={onInspectSubagent}
           onOpenLightbox={onOpenLightbox}
+          onRequestBranch={onRequestBranch}
+          onRequestRewind={onRequestRewind}
           pendingSubagentIds={pendingSubagentIds}
+          rewindPointMessageIds={rewindPointMessageIds}
           simple={simple}
           turnSummary={liveTurnSummaries.get(offset)}
         />

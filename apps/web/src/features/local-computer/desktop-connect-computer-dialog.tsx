@@ -20,6 +20,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
+import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -258,8 +259,14 @@ export function DesktopConnectComputerDialog({
         return t(m.endpointLan);
       case "tailscale":
         return t(m.endpointTailscale);
+      case "vpn":
+        return t(vl.meshEndpointVpn);
       case "custom":
         return t(m.endpointCustom);
+      default: {
+        const _exhaustive: never = kind;
+        return _exhaustive;
+      }
     }
   }
 

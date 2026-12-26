@@ -12,6 +12,7 @@ import type {
   HerdrCoreEventNotification,
   HerdrCoreEventSnapshot,
   HerdrCoreMachine,
+  HerdrCorePermissionMode,
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
   HerdrCoreTerminalForeground,
@@ -176,6 +177,20 @@ function isMachineLike(value: unknown): value is HerdrCoreMachine {
   );
 }
 
+const VALID_PERMISSION_MODES = new Set<HerdrCorePermissionMode>([
+  "ask",
+  "auto",
+  "bypass",
+]);
+
+function readPermissionMode(
+  value: unknown,
+): HerdrCorePermissionMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim() as HerdrCorePermissionMode;
+  return VALID_PERMISSION_MODES.has(trimmed) ? trimmed : undefined;
+}
+
 export function normalizeHerdrCoreTerminal(
   value: unknown,
 ): HerdrCoreTerminal | null {
@@ -189,6 +204,7 @@ export function normalizeHerdrCoreTerminal(
   const parent = readOptionalString(raw.parent);
   const foregroundCwd = readOptionalString(raw.foreground_cwd);
   const machine = readOptionalString(raw.machine);
+  const permissionMode = readPermissionMode(raw.permission_mode);
   return {
     ...value,
     cwd: readString(raw.cwd) ?? "",
@@ -205,6 +221,12 @@ export function normalizeHerdrCoreTerminal(
       ? { foreground_cwd: foregroundCwd ?? null }
       : {}),
     ...(raw.machine !== undefined ? { machine: machine ?? null } : {}),
+    ...(typeof raw.muted === "boolean" ? { muted: raw.muted } : {}),
+    ...(typeof raw.pinned === "boolean" ? { pinned: raw.pinned } : {}),
+    ...(typeof raw.sleeping === "boolean" ? { sleeping: raw.sleeping } : {}),
+    ...(permissionMode !== undefined
+      ? { permission_mode: permissionMode }
+      : {}),
     ...(raw.status !== undefined
       ? {
           status:
@@ -379,12 +401,19 @@ export function applyHerdrCoreEvent(
           ? null
           : normalizeTerminalHealth(data!.health)
         : existing.health;
+      const permMode = readPermissionMode(data?.permission_mode);
       updated = {
         ...existing,
         status: nextStatus,
         status_ms: statusMs,
         reported,
         ...(hasHealth ? { health: nextHealth } : {}),
+        ...(typeof data?.muted === "boolean" ? { muted: data.muted } : {}),
+        ...(typeof data?.pinned === "boolean" ? { pinned: data.pinned } : {}),
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
+        ...(permMode !== undefined ? { permission_mode: permMode } : {}),
       };
       break;
     }
@@ -407,11 +436,16 @@ export function applyHerdrCoreEvent(
           ? null
           : normalizeTerminalHealth(data!.health)
         : existing.health;
+      const permMode = readPermissionMode(data?.permission_mode);
       updated = {
         ...existing,
         ...(turn !== undefined ? { turn } : {}),
         status: nextStatus,
         ...(hasHealth ? { health: nextHealth } : {}),
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
+        ...(permMode !== undefined ? { permission_mode: permMode } : {}),
       };
       break;
     }
@@ -425,7 +459,34 @@ export function applyHerdrCoreEvent(
       updated = {
         ...existing,
         health: nextHealth,
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
       };
+      break;
+    }
+    case "sleep":
+    case "mutes":
+    case "pins":
+    case "permission_mode":
+    case "metadata": {
+      const permMode = readPermissionMode(data?.permission_mode ?? data?.mode);
+      if (
+        typeof data?.muted === "boolean" ||
+        typeof data?.pinned === "boolean" ||
+        typeof data?.sleeping === "boolean" ||
+        permMode !== undefined
+      ) {
+        updated = {
+          ...existing,
+          ...(typeof data?.muted === "boolean" ? { muted: data.muted } : {}),
+          ...(typeof data?.pinned === "boolean" ? { pinned: data.pinned } : {}),
+          ...(typeof data?.sleeping === "boolean"
+            ? { sleeping: data.sleeping }
+            : {}),
+          ...(permMode !== undefined ? { permission_mode: permMode } : {}),
+        };
+      }
       break;
     }
     case "title": {

@@ -158,6 +158,14 @@ describe("CompanionGateway end-to-end", () => {
         head: Buffer,
       ) => void;
       readonly customHost?: string;
+      readonly getAddresses?: () => {
+        readonly lan: readonly string[];
+        readonly tailscale: readonly string[];
+        readonly vpn?: readonly string[];
+        readonly vpnCidrs?: readonly string[];
+        readonly allIps: readonly string[];
+      };
+      readonly getManualVirtualNetHosts?: () => readonly string[];
       readonly pairRateLimitMax?: number;
       readonly pairRateLimitWindowMs?: number;
       readonly maxSsePerDevice?: number;
@@ -240,11 +248,16 @@ describe("CompanionGateway end-to-end", () => {
       desktopVersion: "0.16.20",
       ...(options.customHost ? { customHost: options.customHost } : {}),
       hostname: "test-mac.local",
-      getAddresses: () => ({
-        lan: ["192.168.1.25"],
-        tailscale: ["100.64.0.9"],
-        allIps: ["127.0.0.1", "::1", "192.168.1.25", "100.64.0.9"],
-      }),
+      getAddresses:
+        options.getAddresses ??
+        (() => ({
+          lan: ["192.168.1.25"],
+          tailscale: ["100.64.0.9"],
+          allIps: ["127.0.0.1", "::1", "192.168.1.25", "100.64.0.9"],
+        })),
+      ...(options.getManualVirtualNetHosts
+        ? { getManualVirtualNetHosts: options.getManualVirtualNetHosts }
+        : {}),
       getTeamHubBaseUrl: () => options.teamhubUrlOverride ?? teamhub.url,
       getDocumentRuntimeUrl: () =>
         options.documentRuntimeUrlOverride ?? docRuntime.url,
@@ -3571,5 +3584,94 @@ describe("CompanionGateway end-to-end", () => {
     expect(serializedLogs).not.toContain("dummy-secret-tok");
     expect(serializedLogs).not.toContain("dummy-rtc-tok");
     expect(serializedLogs).not.toContain(rawMsgMarker);
+  });
+
+  it("permits configured manual virtual LAN hosts on Host validation, exposes only auto-discovered vpn addresses in unauthenticated /companion/v1/info, and rejects unconfigured hosts", async () => {
+    const h = await createHarness({
+      tls: false,
+      getAddresses: () => ({
+        lan: ["192.168.1.25"],
+        tailscale: ["100.64.0.9", "mac-mini.tail123.ts.net"],
+        autoTailscale: ["100.64.0.9"],
+        vpn: ["10.126.126.2", "10.126.126.9", "studio.easytier.local"],
+        autoVpn: ["10.126.126.2"],
+        allIps: [
+          "127.0.0.1",
+          "::1",
+          "192.168.1.25",
+          "100.64.0.9",
+          "10.126.126.2",
+        ],
+      }),
+      getManualVirtualNetHosts: () => [
+        "10.126.126.9",
+        "studio.easytier.local",
+        "mac-mini.tail123.ts.net",
+      ],
+    });
+
+    for (const allowedHost of [
+      `10.126.126.9:${h.port}`,
+      `studio.easytier.local:${h.port}`,
+    ]) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        path: "/companion/v1/info",
+        headers: { host: allowedHost },
+      });
+      expect(res.status, `manual host ${allowedHost} should pass`).toBe(200);
+      expect(JSON.parse(res.body).addresses).toEqual({
+        lan: ["192.168.1.25"],
+        tailscale: ["100.64.0.9"],
+        vpn: ["10.126.126.2"],
+      });
+      expect(res.body).not.toContain("10.126.126.9");
+      expect(res.body).not.toContain("studio.easytier.local");
+      expect(res.body).not.toContain("mac-mini.tail123.ts.net");
+    }
+
+    // When ONLY manual virtual LAN hosts exist (no auto-discovered VPN interface),
+    // unauthenticated /companion/v1/info omits vpn completely without leaking manual entries.
+    const manualOnly = await createHarness({
+      tls: false,
+      getAddresses: () => ({
+        lan: ["192.168.1.25"],
+        tailscale: ["100.64.0.9"],
+        vpn: ["10.126.126.9", "studio.easytier.local"],
+        allIps: ["127.0.0.1", "::1", "192.168.1.25", "100.64.0.9"],
+      }),
+      getManualVirtualNetHosts: () => ["10.126.126.9", "studio.easytier.local"],
+    });
+    const manualOnlyRes = await requestRaw({
+      tls: false,
+      port: manualOnly.port,
+      path: "/companion/v1/info",
+      headers: { host: `studio.easytier.local:${manualOnly.port}` },
+    });
+    expect(manualOnlyRes.status).toBe(200);
+    expect(JSON.parse(manualOnlyRes.body).addresses).toEqual({
+      lan: ["192.168.1.25"],
+      tailscale: ["100.64.0.9"],
+    });
+    expect(manualOnlyRes.body).not.toContain("studio.easytier.local");
+    expect(manualOnlyRes.body).not.toContain("10.126.126.9");
+
+    for (const rejectedHost of [
+      `unconfigured.easytier.local:${h.port}`,
+      `192.168.99.99:${h.port}`,
+      `10.126.126.88:${h.port}`,
+    ]) {
+      const denied = await requestRaw({
+        tls: false,
+        port: h.port,
+        path: "/companion/v1/info",
+        headers: { host: rejectedHost },
+      });
+      expect(denied.status, `host ${rejectedHost} must be rejected`).toBe(403);
+      expect(JSON.parse(denied.body)).toMatchObject({
+        error: { code: "INVALID_HOST" },
+      });
+    }
   });
 });

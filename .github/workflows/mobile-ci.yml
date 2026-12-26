@@ -119,6 +119,7 @@ jobs:
         run: |
           bash -n mobile/scripts/build-android-core.sh
           bash -n mobile/scripts/build-android-voice-pack.sh
+          bash -n mobile/scripts/build-android-infer-pack.sh
           bash -n mobile/scripts/check-hybrid-v2.sh
           bash mobile/scripts/check-hybrid-v2.sh --all-go
       - name: Populate full mobile Go module cache and prune stale build entries
@@ -137,6 +138,36 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
+
+  mobile-ios-and-bridge-parity:
+    name: Mobile iOS Parity & CoreBridge AST Guard
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      # Restore-only: mobile-go-test is the single writer for the shared Linux
+      # mobile Go cache on ubuntu-24.04.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Verify iOS asset/strings/manifest parity and CoreBridge Go/Swift/Kotlin AST parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n mobile/scripts/check-ios.sh
+          bash -n mobile/scripts/check-corebridge-drift.sh
+          bash mobile/scripts/check-ios.sh
+          bash mobile/scripts/check-corebridge-drift.sh
 
   mobile-android-debug:
     name: Mobile Android Debug Unit Tests & APKs
@@ -366,6 +397,10 @@ jobs:
             --variant release \
             --abi arm64-v8a \
             --libs-dir app/build/intermediates/voice-pack-libs/arm64-v8a
+          # Package and verify the signed infer_pack_base_arm64 Split APK (pinned v0.1.0 native runtime).
+          bash ../scripts/build-android-infer-pack.sh \
+            --variant release \
+            --abi arm64-v8a
       - name: Verify slim release APK & Voice Pack Split APK (native libs, 16 KB zipalign, signature)
         run: |
           set -euo pipefail
@@ -386,6 +421,17 @@ jobs:
           bash mobile/scripts/check-hybrid-v2.sh --verify-voice-pack "$vp_apk" arm64-v8a
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$vp_apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$vp_apk"
+
+          ip_apks=(mobile/android/app/build/outputs/infer-pack/release/lingerx-android-infer-pack-base-arm64-v8a-*.apk)
+          if [ "${#ip_apks[@]}" -ne 1 ] || [ ! -f "${ip_apks[0]}" ]; then
+            echo "ERROR: expected exactly one Infer Pack Split APK, found ${#ip_apks[@]}" >&2
+            exit 1
+          fi
+          ip_apk="${ip_apks[0]}"
+          ls -lh "$ip_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-infer-pack "$ip_apk" arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$ip_apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$ip_apk"
 
   # Reports the top-level Android build/test check name from the parallel debug
   # and release jobs. When mobile paths changed, both must succeed; otherwise
@@ -489,6 +535,7 @@ jobs:
   prune-caches:
     needs:
       - mobile-go-test
+      - mobile-ios-and-bridge-parity
       - mobile-android-debug
       - mobile-android-release
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}

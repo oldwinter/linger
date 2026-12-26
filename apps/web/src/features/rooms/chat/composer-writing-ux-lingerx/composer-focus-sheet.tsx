@@ -23,6 +23,10 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  RearviewComposerChips,
+  type RearviewComposerChipsProps,
+} from "@/features/rearview-lingerx/rearview-composer-chips";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubMessage,
@@ -58,6 +62,7 @@ export interface ComposerFocusSheetProps {
   readonly initialSelection: FocusSheetSelection;
   readonly maxLength: number;
   readonly messageError: string | null;
+  readonly rearview?: Pick<RearviewComposerChipsProps, "entries" | "onRemove">;
   readonly onClose: (selection: FocusSheetSelection) => void;
   readonly onDismissQuoteReply: () => void;
   readonly onEditBody: (
@@ -73,7 +78,9 @@ export interface ComposerFocusSheetProps {
   ) => void;
   readonly onRetryAttachment: (attachment: ComposerAttachment) => void;
   readonly onSend: (overrideDeliveryMode?: TeamHubMessageDeliveryMode) => void;
+  readonly onTextareaElement?: (element: HTMLTextAreaElement | null) => void;
   readonly placeholder: string;
+  readonly promptOptimizeControls?: ReactNode;
   readonly selectedContextMessages: readonly TeamHubMessage[];
   readonly selectedFiles: readonly ComposerAttachment[];
   readonly sendDisabled: boolean;
@@ -131,6 +138,7 @@ export function ComposerFocusSheet({
   initialSelection,
   maxLength,
   messageError,
+  rearview,
   onClose,
   onDismissQuoteReply,
   onEditBody,
@@ -140,7 +148,9 @@ export function ComposerFocusSheet({
   onRemoveDocumentContext,
   onRetryAttachment,
   onSend,
+  onTextareaElement,
   placeholder,
+  promptOptimizeControls,
   selectedContextMessages,
   selectedFiles,
   sendDisabled,
@@ -163,6 +173,13 @@ export function ComposerFocusSheet({
     onCloseRef.current = onClose;
     fallbackReturnFocusRef.current = fallbackReturnFocus;
   }, [fallbackReturnFocus, onClose]);
+
+  useLayoutEffect(() => {
+    onTextareaElement?.(textareaRef.current);
+    return () => {
+      onTextareaElement?.(null);
+    };
+  }, [onTextareaElement]);
 
   const readCurrentSelection = useCallback((): FocusSheetSelection => {
     const textarea = textareaRef.current;
@@ -364,6 +381,7 @@ export function ComposerFocusSheet({
   const sendTitle = t(m.sendButtonTitle, { shortcut: sendKeyLabel });
   const isOverLimit = body.length > maxLength;
   const hasAttachmentsOrContext =
+    Boolean(rearview) ||
     documentContexts.length > 0 ||
     selectedContextMessages.length > 0 ||
     Boolean(stagedQuoteReply) ||
@@ -429,6 +447,9 @@ export function ComposerFocusSheet({
 
         {hasAttachmentsOrContext ? (
           <div className="max-h-44 shrink-0 space-y-2 overflow-y-auto border-b border-app-border/80 bg-app-surface-soft/45 px-4 py-2.5 sm:px-5">
+            {rearview ? (
+              <RearviewComposerChips {...rearview} editorRef={textareaRef} />
+            ) : null}
             {documentContexts.length > 0 ? (
               <div
                 aria-label={t(composerMessages.artifactContexts)}
@@ -669,6 +690,7 @@ export function ComposerFocusSheet({
             </span>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {promptOptimizeControls}
             <Button
               aria-keyshortcuts={sendShortcutAriaKeyShortcuts(sendShortcutMode)}
               aria-label={sendAriaLabel}

@@ -40,12 +40,15 @@ const (
 	HostModeRelay HostMode = "relay"
 )
 
-// RoutePreference controls 3-tier transport selection for a saved host.
+// RoutePreference controls transport selection for a saved host.
 const (
-	RoutePreferenceAuto      = "auto"
-	RoutePreferenceLAN       = "lan"
-	RoutePreferenceTailscale = "tailscale"
-	RoutePreferenceRelay     = "relay"
+	RoutePreferenceAuto           = "auto"
+	RoutePreferenceLAN            = "lan"
+	RoutePreferenceTailscale      = "tailscale"
+	RoutePreferenceVPN            = "vpn"
+	RoutePreferenceVirtualLANOnly = "virtual_lan_only"
+	RoutePreferenceSkipVirtualLAN = "skip_virtual_lan"
+	RoutePreferenceRelay          = "relay"
 )
 
 // ThemePreference controls whether the app follows the OS theme or forces Light/Dark.
@@ -73,6 +76,7 @@ type HostProfile struct {
 	RelaySPKIPins         map[string][]string `json:"relay_spki_pins,omitempty"`
 	RelayStaticPublicKeys map[string]string   `json:"relay_static_public_keys,omitempty"`
 	LANNoiseURLs          []string            `json:"lan_noise_urls,omitempty"`
+	VPNNoiseURLs          []string            `json:"vpn_noise_urls,omitempty"`
 	HostPublicKey         string              `json:"host_public_key,omitempty"`
 	RelayHostID           string              `json:"relay_host_id,omitempty"`
 	PhoneID               string              `json:"phone_id,omitempty"`
@@ -97,12 +101,12 @@ type HostProfile struct {
 }
 
 // HasRelayConfig reports whether this host has a pinned computer static public
-// key and at least one Noise_XK Relay or direct LAN Noise endpoint.
+// key and at least one Noise_XK Relay, direct LAN, or virtual LAN endpoint.
 func (h HostProfile) HasRelayConfig() bool {
 	if strings.TrimSpace(h.HostPublicKey) == "" {
 		return false
 	}
-	return len(h.EffectiveRelayURLs()) > 0 || len(h.LANNoiseURLs) > 0
+	return len(h.EffectiveRelayURLs()) > 0 || len(h.LANNoiseURLs) > 0 || len(h.VPNNoiseURLs) > 0
 }
 
 // EffectiveRelayURLs returns all unique configured relay URLs with RelayURL first.
@@ -158,6 +162,12 @@ func NormalizeRoutePreference(raw string) string {
 		return RoutePreferenceLAN
 	case RoutePreferenceTailscale:
 		return RoutePreferenceTailscale
+	case RoutePreferenceVPN:
+		return RoutePreferenceVPN
+	case RoutePreferenceVirtualLANOnly, "tailscale_vpn", "overlay":
+		return RoutePreferenceVirtualLANOnly
+	case RoutePreferenceSkipVirtualLAN, "skip_vpn":
+		return RoutePreferenceSkipVirtualLAN
 	case RoutePreferenceRelay:
 		return RoutePreferenceRelay
 	default:
@@ -531,6 +541,9 @@ func cloneHostProfile(h HostProfile) HostProfile {
 	if len(h.LANNoiseURLs) > 0 {
 		h.LANNoiseURLs = append([]string(nil), h.LANNoiseURLs...)
 	}
+	if len(h.VPNNoiseURLs) > 0 {
+		h.VPNNoiseURLs = append([]string(nil), h.VPNNoiseURLs...)
+	}
 	if len(h.RelaySPKIPins) > 0 {
 		pins := make(map[string][]string, len(h.RelaySPKIPins))
 		for k, v := range h.RelaySPKIPins {
@@ -605,6 +618,9 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	}
 	if len(profile.LANNoiseURLs) > 0 {
 		profile.LANNoiseURLs = normalizeURLSlice(profile.LANNoiseURLs)
+	}
+	if len(profile.VPNNoiseURLs) > 0 {
+		profile.VPNNoiseURLs = normalizeURLSlice(profile.VPNNoiseURLs)
 	}
 	if profile.ID == "" {
 		return errors.New("config: host ID is required")
@@ -855,6 +871,29 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 			if strings.TrimSpace(relayHostID) != "" {
 				s.hosts[i].RelayHostID = strings.TrimSpace(relayHostID)
 			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostVPNNoiseURLs updates dynamically advertised virtual LAN direct
+// Noise URLs received from a Noise_XK welcome payload. A nil slice indicates
+// an older server that omitted the optional vpn field and leaves stored URLs
+// unchanged; a non-nil empty slice clears stale virtual LAN endpoints.
+func (s *Store) UpdateHostVPNNoiseURLs(id string, vpnNoiseURLs []string) (bool, error) {
+	if vpnNoiseURLs == nil {
+		return false, nil
+	}
+	normalized := normalizeURLSlice(vpnNoiseURLs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if slices.Equal(s.hosts[i].VPNNoiseURLs, normalized) {
+				return false, nil
+			}
+			s.hosts[i].VPNNoiseURLs = normalized
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}
 	}

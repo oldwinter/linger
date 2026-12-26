@@ -433,16 +433,18 @@ function serveNegotiatedFile(serveFiles, request, response, onNoMatch) {
 }
 
 function setBrowserSecurityHeaders(response, pathname) {
-  const isMermaidRuntime = pathname === "/mermaid-preview-runtime.html";
+  const isPreviewRuntime =
+    pathname === "/mermaid-preview-runtime.html" ||
+    pathname === "/infographic-preview-runtime.html";
   response.setHeader(
     "content-security-policy",
-    `base-uri 'self'; frame-ancestors ${isMermaidRuntime ? "'self'" : "'none'"}; object-src 'none'`,
+    `base-uri 'self'; frame-ancestors ${isPreviewRuntime ? "'self'" : "'none'"}; object-src 'none'`,
   );
   response.setHeader("referrer-policy", "same-origin");
   response.setHeader("x-content-type-options", "nosniff");
   response.setHeader(
     "x-frame-options",
-    isMermaidRuntime ? "SAMEORIGIN" : "DENY",
+    isPreviewRuntime ? "SAMEORIGIN" : "DENY",
   );
 }
 
